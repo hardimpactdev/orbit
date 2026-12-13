@@ -10,12 +10,13 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use super::{Owned, Secret, Settings, Step, fetch, pins, render, script};
+use super::{Owned, Secret, Settings, Step, fetch, pins, render};
 use orbit_caddy::config::KeyPair;
 use orbit_caddy::{self as caddy, Authority, Base, State};
 
 const UNIT: &str = include_str!("../../../../../node/systemd/caddy.service");
-const BINARY: &str = include_str!("../../../../../node/scripts/caddy-binary.sh");
+
+pub(super) mod binary;
 
 pub fn user(s: &Settings) -> String {
     format!("{}-caddy", s.prefix)
@@ -271,7 +272,11 @@ pub fn install_for(s: &Settings, server: &Server) -> Vec<Step> {
     let mut steps = vec![
         Step::Packages(vec!["ca-certificates".into(), "curl".into()]),
         fetch(&pins::CADDY_DEB, deb(s)),
-        script("caddy-binary", BINARY, vec![deb(s), bin.clone()]),
+        Step::CaddyBinary {
+            deb: deb(s),
+            binary: bin.clone(),
+            version: pins::CADDY_VERSION.into(),
+        },
         Step::User {
             name: user.clone(),
             home: server.home.clone(),

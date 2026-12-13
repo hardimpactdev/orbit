@@ -245,6 +245,20 @@ impl<'a> Source<'a> {
     }
 }
 
+/// Unpacks the uncompressed tar stream `stream` into the empty folder `folder` with the same bounds and refusals as
+/// [`unpack_tree`], for a caller that decodes the archive itself, such as a Debian package's file system tree.
+///
+/// # Errors
+///
+/// Fails when the stream cannot be read, is not a whole tar archive, or holds an entry [`unpack_tree`] refuses.
+pub fn unpack_tar_stream(
+    stream: impl io::Read,
+    folder: &Path,
+    symlinks: Symlinks,
+) -> io::Result<()> {
+    extract_from(stream, None, folder, MAX_UNPACKED_BYTES, symlinks)
+}
+
 /// The most bytes a tarball may unpack to, across all its files.
 const MAX_UNPACKED_BYTES: u64 = 2 * MAX_TARBALL_BYTES;
 /// The most entries a tarball may hold.
@@ -297,18 +311,30 @@ fn refuse_through_symlink(folder: &Path, relative: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Unpacks the `.tar.gz` `tarball` into the empty folder `folder`: regular files (mode masked to 0755 at most),
-/// directories and, when `symlinks` allows, relative symlinks that stay inside `folder`; every path relative and free
-/// of `..`, no entry written through a symlink, no path named twice (a folder may repeat), and at most `max_bytes` of
-/// file content in all. Hardlinks, devices and FIFOs never unpack.
+/// Unpacks the tarball `source` into the empty folder `folder` ([`extract_from`]).
 fn extract(
     source: Source<'_>,
     folder: &Path,
     max_bytes: u64,
     symlinks: Symlinks,
 ) -> io::Result<()> {
+    extract_from(source.open()?, source.top, folder, max_bytes, symlinks)
+}
+
+/// Unpacks the uncompressed tar stream `stream` into the empty folder `folder`, without the one folder `top` every
+/// entry must lie in when it is given: regular files (mode masked to 0755 at most), directories and, when `symlinks`
+/// allows, relative symlinks that stay inside `folder`; every path relative and free of `..`, no entry written through
+/// a symlink, no path named twice (a folder may repeat), no regular entry cut short of its recorded size, and at most
+/// `max_bytes` of file content in all. Hardlinks, devices and FIFOs never unpack.
+fn extract_from(
+    stream: impl io::Read,
+    top: Option<&Path>,
+    folder: &Path,
+    max_bytes: u64,
+    symlinks: Symlinks,
+) -> io::Result<()> {
     let refuse = |what: String| Err(io::Error::new(io::ErrorKind::InvalidData, what));
-    let mut archive = tar::Archive::new(source.open()?);
+    let mut archive = tar::Archive::new(stream);
     let mut left = max_bytes;
     let mut seen: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
     for (count, entry) in archive.entries()?.enumerate() {
@@ -326,7 +352,7 @@ fn extract(
             }
         }
         let kind = entry.header().entry_type();
-        if let Some(top) = source.top
+        if let Some(top) = top
             && kind != tar::EntryType::XGlobalHeader
         {
             let Ok(inner) = relative.strip_prefix(top) else {
@@ -411,6 +437,9 @@ fn extract(
                 let written = io::copy(&mut (&mut entry).take(left.saturating_add(1)), &mut file)?;
                 if written > left {
                     return refuse(format!("it unpacks to more than {max_bytes} bytes"));
+                }
+                if written != entry.size() {
+                    return refuse(format!("entry {} is cut short", path.display()));
                 }
                 left -= written;
                 fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;

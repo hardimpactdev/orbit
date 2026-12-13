@@ -397,6 +397,13 @@ pub enum Step {
         cache_dir: String,
         keep: Box<runtime::Layout>,
     },
+    /// Caddy's binary taken out of its pinned Debian package `deb`, without installing the package, at `binary`
+    /// (`<versions>/<version>/caddy`), checked by its version before it is published ([`caddy::binary::install`]).
+    CaddyBinary {
+        deb: String,
+        binary: String,
+        version: String,
+    },
     /// Best-effort cleanup of superseded Caddy binaries and stale `.deb` cache files.
     CaddyPrune {
         versions_dir: String,
@@ -697,15 +704,6 @@ pub(crate) fn fetch(pin: &pins::Artifact, dest: String) -> Step {
     }
 }
 
-fn script(name: &'static str, body: &'static str, args: Vec<String>) -> Step {
-    Step::Script {
-        name,
-        body,
-        args,
-        user: None,
-    }
-}
-
 /// Whether `value` is exactly 12 lowercase ASCII hexadecimal characters (`[0-9a-f]{12}`).
 pub(crate) fn is_lower_hex_12(value: &str) -> bool {
     value.len() == 12
@@ -879,6 +877,7 @@ pub(crate) mod tests {
                 vec![root.clone()]
             }
             Step::RuntimeTool(tool) => vec![tool.paths()[0].to_owned()],
+            Step::CaddyBinary { binary, .. } => vec![binary.clone()],
             Step::CaddyPrune {
                 versions_dir,
                 cache_dir,

@@ -40,7 +40,7 @@ use super::{Owned, Settings, Step, fetch, pins};
 
 mod agent_cli;
 mod release;
-mod stage;
+pub(super) mod stage;
 mod tools;
 
 pub use agent_cli::AgentCli;

@@ -581,6 +581,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         | Step::RuntimeRelease { .. }
         | Step::RuntimeAgentCli { .. }
         | Step::RuntimeTool(_)
+        | Step::CaddyBinary { .. }
         | Step::RuntimePrune { .. }
         | Step::CaddyPrune { .. }
         | Step::IncusInstall { .. }

@@ -50,6 +50,7 @@ pub(super) fn describe(step: &Step) -> String {
             format!("runtime {} {version}", cli.folder())
         }
         Step::RuntimePrune { root, .. } => format!("prune runtime {root}"),
+        Step::CaddyBinary { binary, .. } => format!("caddy binary {binary}"),
         Step::CaddyPrune { versions_dir, .. } => format!("prune caddy {versions_dir}"),
         Step::IncusInstall { .. } => "incus install".into(),
         Step::InstanceHostFree(r) => format!("instance host {} free", r.project),
@@ -251,6 +252,18 @@ impl Run {
                 // As the script step did: a change marks the paths it names.
                 self.mark(root, changed);
                 self.mark(archive, changed);
+                Ok(changed)
+            }
+            Step::CaddyBinary {
+                deb,
+                binary,
+                version,
+            } => {
+                let changed =
+                    super::caddy::binary::install(Path::new(deb), Path::new(binary), version)?;
+                // As the script step did: a change marks the paths it names, so the binary restarts Caddy.
+                self.mark(binary, changed);
+                self.mark(deb, changed);
                 Ok(changed)
             }
             Step::RuntimePrune {
@@ -1609,6 +1622,167 @@ exit 1
         let remove = Step::Remove { path: dir.clone() };
         assert_eq!(run.step(&remove), Ok(true));
         assert_eq!(run.step(&remove), Ok(false));
+    }
+
+    /// A Caddy binary the step takes out of the package marks exactly the path Caddy's service restarts on; a kept
+    /// binary or a refused package marks nothing.
+    #[test]
+    fn a_new_caddy_binary_marks_the_path_its_service_restarts_on() {
+        use super::super::caddy::binary::tests::{caddy, deb, package};
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let binary = format!("{}/opt/orbit/caddy/9.9.2/caddy", dir.display());
+        let step = |deb: &Path| Step::CaddyBinary {
+            deb: deb.to_str().unwrap().to_owned(),
+            binary: binary.clone(),
+            version: "9.9.2".into(),
+        };
+        let unit = "orbit-caddy.service";
+        let restart = super::super::check::restart_paths(unit, std::slice::from_ref(&binary));
+        let good = deb(dir, "good.deb", &package(&caddy("9.9.2")));
+        let bad = deb(dir, "bad.deb", &package(&caddy("9.9.1")));
+
+        let mut run = Run::default();
+        assert!(run.step(&step(&bad)).is_err());
+        assert_eq!(run.action(&restart, &[], || false), None);
+        assert_eq!(run.step(&step(&good)), Ok(true));
+        assert!(run.changed.contains(&binary));
+        assert_eq!(run.action(&restart, &[], || false), Some("restart"));
+        let mut again = Run::default();
+        assert_eq!(again.step(&step(&good)), Ok(false));
+        assert_eq!(again.action(&restart, &[], || false), None);
+        assert_eq!(describe(&step(&good)), format!("caddy binary {binary}"));
+    }
+
+    /// The pinned Caddy package through the runner beside a real systemd unit that runs its binary, as Caddy's role
+    /// does: a fresh install starts it, a repeat leaves it alone, a binary that lost its execute bits is installed again
+    /// and restarts it, a refused package leaves the binary and the running process alone, and a new version beside the
+    /// previous one restarts it onto the new binary. Opt-in: set `ORBIT_TEST_CADDY_DEB` to the verified pinned `.deb`
+    /// and run as root in a throwaway guest with systemd; it removes its unit and folder at the end.
+    #[test]
+    #[ignore = "needs root, systemd and the pinned package in ORBIT_TEST_CADDY_DEB; run in a throwaway guest"]
+    fn the_real_pinned_caddy_binary_restarts_its_service_through_the_runner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let deb = std::env::var("ORBIT_TEST_CADDY_DEB").unwrap();
+        let pin = super::super::pins::CADDY_VERSION;
+        let unit = "orbit-caddy-binary-proof.service";
+        let unit_path = format!("/etc/systemd/system/{unit}");
+        let versions = "/opt/orbit-caddy-binary-proof/caddy";
+        let config = "/opt/orbit-caddy-binary-proof/caddy.json";
+        let binary = |version: &str| format!("{versions}/{version}/caddy");
+        fs::create_dir_all(versions).unwrap();
+        fs::write(config, r#"{"admin":{"disabled":true}}"#).unwrap();
+        let unit_file = |runs: &str| Step::File {
+            owned: Owned::root(unit_path.clone(), 0o644),
+            content: format!(
+                "[Service]\nExecStart={runs} run --config {config}\n\n[Install]\nWantedBy=multi-user.target\n"
+            ),
+            check: None,
+        };
+        let service = |runs: &str| Step::Service {
+            unit: unit.into(),
+            restart_when: vec![runs.into(), unit_path.clone()],
+            reload_when: vec![],
+        };
+        let plan = |deb: &str| {
+            vec![
+                unit_file(&binary(pin)),
+                Step::CaddyBinary {
+                    deb: deb.into(),
+                    binary: binary(pin),
+                    version: pin.into(),
+                },
+                service(&binary(pin)),
+            ]
+        };
+        let changed = |steps: &[Step]| -> Result<Vec<bool>, String> {
+            Ok(run(steps)?
+                .iter()
+                .map(|s| s["changed"].as_bool().unwrap())
+                .collect())
+        };
+        let pid = || {
+            let out = std::process::Command::new("systemctl")
+                .args(["show", "-p", "MainPID", "--value", unit])
+                .output()
+                .unwrap();
+            let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+            assert_ne!(pid, 0, "{unit} runs");
+            pid
+        };
+        // A unit is active from its fork, before systemd's executor has run the binary.
+        let exe = |pid: u32| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let exe = fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+                if !exe.ends_with("systemd-executor") || std::time::Instant::now() > deadline {
+                    return exe;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        let strip =
+            |path: &str| fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        let started = std::time::Instant::now();
+
+        assert_eq!(changed(&plan(&deb)), Ok(vec![true; 3]), "fresh");
+        let fresh = pid();
+        assert_eq!(exe(fresh), Path::new(&binary(pin)));
+        assert_eq!(changed(&plan(&deb)), Ok(vec![false; 3]), "repeat");
+        assert_eq!(pid(), fresh, "a repeat leaves Caddy running");
+
+        strip(&binary(pin));
+        assert_eq!(changed(&plan(&deb)), Ok(vec![false, true, true]), "retry");
+        let retried = pid();
+        assert_ne!(retried, fresh, "a new binary restarts Caddy");
+        assert_eq!(exe(retried), Path::new(&binary(pin)));
+
+        strip(&binary(pin));
+        let bytes = fs::read(binary(pin)).unwrap();
+        let cut = format!("{versions}/../cut.deb");
+        fs::write(&cut, &fs::read(&deb).unwrap()[..4 * 1024 * 1024]).unwrap();
+        let error = changed(&plan(&cut)).unwrap_err();
+        eprintln!("refused: {error}");
+        assert_eq!(fs::read(binary(pin)).unwrap(), bytes);
+        assert_eq!(pid(), retried, "a refused package leaves Caddy running");
+        assert_eq!(changed(&plan(&deb)), Ok(vec![false, true, true]), "recover");
+        let recovered = pid();
+        assert_ne!(recovered, retried);
+        assert_eq!(exe(recovered), Path::new(&binary(pin)));
+
+        // The pinned binary moved aside stands in for the previous pin, which Caddy runs before the upgrade.
+        let previous = binary("0.0.1");
+        fs::rename(format!("{versions}/{pin}"), format!("{versions}/0.0.1")).unwrap();
+        assert_eq!(
+            changed(&[unit_file(&previous), service(&previous)]),
+            Ok(vec![true, true])
+        );
+        assert_eq!(exe(pid()), Path::new(&previous));
+        assert_eq!(changed(&plan(&deb)), Ok(vec![true; 3]), "upgrade");
+        let upgraded = pid();
+        assert_eq!(exe(upgraded), Path::new(&binary(pin)));
+        assert!(
+            fs::symlink_metadata(&previous).unwrap().is_file(),
+            "the previous version stays"
+        );
+        eprintln!(
+            "fresh, repeat, retry, refusal, recovery and upgrade: {:?}",
+            started.elapsed()
+        );
+
+        let installed = std::process::Command::new("dpkg-query")
+            .args(["-W", "caddy"])
+            .output()
+            .unwrap();
+        assert!(
+            !installed.status.success(),
+            "the caddy package is never installed"
+        );
+        assert_eq!(
+            run(&[Step::RemoveUnit { unit: unit.into() }]).map(|r| r.len()),
+            Ok(1)
+        );
+        fs::remove_dir_all("/opt/orbit-caddy-binary-proof").unwrap();
     }
 
     #[test]

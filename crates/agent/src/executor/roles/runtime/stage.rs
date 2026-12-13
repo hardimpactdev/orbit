@@ -17,7 +17,7 @@ pub(super) fn plain_name(name: &str) -> bool {
 
 /// What publishing does when the version folder already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Existing {
+pub(in crate::executor::roles) enum Existing {
     /// Refuse: a folder that exists is already complete.
     Keep,
     /// Swap it out in one exchange, then remove it: it holds an incomplete earlier install of the same version.
@@ -27,7 +27,7 @@ pub(super) enum Existing {
 /// The staging folder `<parent>/.<name>.stage` beside a version folder `<parent>/<name>`. It is removed when dropped
 /// unless [`Staged::publish`] moved it into place.
 #[derive(Debug)]
-pub(super) struct Staged {
+pub(in crate::executor::roles) struct Staged {
     path: PathBuf,
     dir: PathBuf,
     /// Whether the staging path no longer exists because it became the version folder.
@@ -36,7 +36,7 @@ pub(super) struct Staged {
 
 impl Staged {
     /// A new, empty staging folder (mode 0755) beside `dir`, replacing whatever an interrupted run left there.
-    pub(super) fn new(dir: &Path) -> io::Result<Self> {
+    pub(in crate::executor::roles) fn new(dir: &Path) -> io::Result<Self> {
         let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -58,14 +58,14 @@ impl Staged {
         })
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(in crate::executor::roles) fn path(&self) -> &Path {
         &self.path
     }
 
     /// Moves the staging folder to the version folder in one rename. With [`Existing::Replace`] an existing version
     /// folder is exchanged with the staging folder atomically, so its path always names a whole install, and the old
     /// one is removed afterwards (a process still running from it keeps its open files).
-    pub(super) fn publish(mut self, existing: Existing) -> io::Result<()> {
+    pub(in crate::executor::roles) fn publish(mut self, existing: Existing) -> io::Result<()> {
         match renameat_with(CWD, &self.path, CWD, &self.dir, RenameFlags::NOREPLACE) {
             Ok(()) => {
                 self.published = true;
@@ -93,7 +93,7 @@ impl Drop for Staged {
             return;
         }
         if let Err(error) = remove(&self.path) {
-            tracing::warn!(path = %self.path.display(), %error, "failed to remove runtime staging folder");
+            tracing::warn!(path = %self.path.display(), %error, "failed to remove staging folder");
         }
     }
 }
@@ -109,7 +109,7 @@ fn remove(path: &Path) -> io::Result<()> {
 
 /// Makes every entry under `root` readable by all and writable by its owner alone (`chmod -R go-w,a+rX`), owned by
 /// root when the agent runs as root. Links are never followed and keep their own mode.
-pub(super) fn seal(root: &Path) -> io::Result<()> {
+pub(in crate::executor::roles) fn seal(root: &Path) -> io::Result<()> {
     seal_with(root, 0)
 }
 
