@@ -578,7 +578,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         Step::OsRelease { .. }
         | Step::DisableStockUnit { .. }
         | Step::Fetch { .. }
-        | Step::RuntimeCheck { .. }
+        | Step::RuntimeRelease { .. }
         | Step::RuntimeAgentCli { .. }
         | Step::RuntimePrune { .. }
         | Step::CaddyPrune { .. }

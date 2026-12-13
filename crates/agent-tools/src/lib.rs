@@ -34,6 +34,7 @@ pub mod repository;
 #[cfg(target_os = "linux")]
 pub mod reserved;
 pub mod tarball;
+pub mod zip;
 
 #[cfg(target_os = "linux")]
 mod linux;

@@ -91,7 +91,17 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
             _ => None,
         })
         .collect();
-    assert_eq!(scripts, ["runtime-build", "runtime-php"]);
+    assert_eq!(scripts, ["runtime-build"]);
+    let releases: Vec<(Language, &str)> = steps
+        .iter()
+        .filter_map(|st| match st {
+            Step::RuntimeRelease {
+                language, version, ..
+            } => Some((*language, version.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(releases, [(Language::Php, php.version)]);
     // Claude Code and Codex unpack in Rust, each before the links that name it, and the plan stays deterministic.
     let position = |wanted: &dyn Fn(&Step) -> bool| steps.iter().position(wanted).unwrap();
     for (cli, version) in [
@@ -203,26 +213,26 @@ fn each_served_minor_is_unpacked_and_checked_before_its_link_flips() {
     let s = with_runtimes("orbit", &[php.minor], &[bun.minor]);
     let steps = install(&s);
     let at = |pred: &dyn Fn(&Step) -> bool| steps.iter().position(pred).unwrap();
-    let unpack = at(
-        &|st| matches!(st, Step::Script { name: "runtime-php", args, .. } if args[1] == php.version),
-    );
-    let check = at(&|st| {
-        matches!(st, Step::RuntimeCheck { php_dir, minor }
-            if php_dir == &format!("/opt/orbit-runtime/php/{}", php.version) && minor == php.minor)
-    });
+    let release = |language: Language, version: &str| {
+        at(&|st| {
+            matches!(st, Step::RuntimeRelease { language: l, root, minor: _, version: v, archive }
+                if *l == language && root == "/opt/orbit-runtime" && v == version
+                    && archive.ends_with(if language == Language::Php { php.artifact.sha256 } else { bun.artifact.sha256 }))
+        })
+    };
+    let unpack = release(Language::Php, php.version);
+    assert!(matches!(&steps[unpack], Step::RuntimeRelease { minor, .. } if minor == php.minor));
     let flip = at(&|st| {
         matches!(st, Step::Link { path, target }
             if path == &format!("/opt/orbit-runtime/php/{}", php.minor) && target == php.version)
     });
-    assert!(unpack < check && check < flip);
-    let bun_unpack = at(
-        &|st| matches!(st, Step::Script { name: "runtime-bun", args, .. } if args[1] == bun.version),
-    );
+    assert!(unpack < flip);
+    let bun_unpack = release(Language::Bun, bun.version);
     let bun_flip = at(&|st| {
         matches!(st, Step::Link { path, target }
             if path == &format!("/opt/orbit-runtime/bun/{}", bun.minor) && target == bun.version)
     });
-    assert!(bun_unpack < bun_flip);
+    assert!(flip < bun_unpack && bun_unpack < bun_flip);
     let links = links(&steps);
     assert_eq!(
         links["/opt/orbit-runtime/bin/bunx"],
@@ -447,99 +457,6 @@ esac
     let again = run_script(TOOLS, &args);
     assert!(again.status.success());
     assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), "unchanged");
-}
-
-#[test]
-fn runtime_php_unpacks_a_patch_once_and_refuses_a_build_without_frankenphp() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    let root = dir.join("opt/orbit-runtime");
-    let src = dir.join("php");
-    write_exec(&src.join("bin/php"), "#!/bin/sh\necho php\n");
-    write_exec(&src.join("bin/frankenphp"), "#!/bin/sh\necho frankenphp\n");
-    let archive = dir.join("php.tar.gz");
-    tar(&["-czf"], &archive, &src, ".");
-    let args = [root.to_str().unwrap(), "8.5.13", archive.to_str().unwrap()];
-    let out = run_script(PHP, &args);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
-    assert!(root.join("php/8.5.13/bin/frankenphp").is_file());
-    assert_eq!(
-        String::from_utf8_lossy(&run_script(PHP, &args).stdout).trim(),
-        "unchanged"
-    );
-
-    fs::remove_file(src.join("bin/frankenphp")).unwrap();
-    let broken = dir.join("broken.tar.gz");
-    tar(&["-czf"], &broken, &src, ".");
-    let out = run_script(
-        PHP,
-        &[root.to_str().unwrap(), "8.4.1", broken.to_str().unwrap()],
-    );
-    assert!(!out.status.success());
-    assert!(!root.join("php/8.4.1").exists());
-    assert!(!root.join("php/.8.4.1.stage").exists());
-}
-
-/// Runs `runtime-bun.sh` with a stub Bun release zip. Needs `unzip` and Python's `zipfile` to make the zip.
-#[test]
-fn runtime_bun_unpacks_bun_and_bunx_and_proves_the_version() {
-    let tools = ["unzip", "python3"];
-    if tools.iter().any(|t| {
-        Command::new("sh")
-            .args(["-c", &format!("command -v {t}")])
-            .output()
-            .map_or(true, |o| !o.status.success())
-    }) {
-        eprintln!("unzip or python3 missing; skipping the Bun unpack check");
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    let root = dir.join("opt/orbit-runtime");
-    let zip = |name: &str, version: &str| {
-        let path = dir.join(name);
-        let script = format!(
-            "import zipfile,sys\nz=zipfile.ZipFile(sys.argv[1],'w')\ni=zipfile.ZipInfo('bun-linux-x64-baseline/bun')\ni.external_attr=0o755<<16\nz.writestr(i,'#!/bin/sh\\necho {version}\\n')\nz.close()\n"
-        );
-        assert!(
-            Command::new("python3")
-                .args(["-I", "-c", &script])
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
-        );
-        path
-    };
-    let good = zip("bun.zip", "1.4.5");
-    let out = run_script(
-        BUN,
-        &[root.to_str().unwrap(), "1.4.5", good.to_str().unwrap()],
-    );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
-    assert!(root.join("bun/1.4.5/bin/bun").is_file());
-    assert_eq!(
-        fs::read_link(root.join("bun/1.4.5/bin/bunx")).unwrap(),
-        Path::new("bun")
-    );
-    // An archive that holds another version is refused and leaves nothing.
-    let wrong = zip("wrong.zip", "1.3.0");
-    let out = run_script(
-        BUN,
-        &[root.to_str().unwrap(), "1.4.6", wrong.to_str().unwrap()],
-    );
-    assert!(!out.status.success());
-    assert!(!root.join("bun/1.4.6").exists());
 }
 
 fn layout(php: &[(&str, &str)], bun: &[(&str, &str)]) -> Layout {

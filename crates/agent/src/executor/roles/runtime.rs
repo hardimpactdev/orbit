@@ -39,14 +39,15 @@ use sha2::{Digest as _, Sha256};
 use super::{Owned, Settings, Step, fetch, pins, script};
 
 mod agent_cli;
+mod release;
 mod stage;
 
 pub use agent_cli::AgentCli;
 pub(super) use agent_cli::install as install_agent_cli;
+pub use release::Language;
+pub(super) use release::install as install_release;
 
 const TOOLS: &str = include_str!("../../../../../node/scripts/runtime-build.sh");
-const PHP: &str = include_str!("../../../../../node/scripts/runtime-php.sh");
-const BUN: &str = include_str!("../../../../../node/scripts/runtime-bun.sh");
 
 /// The Phpactor release, installed as a PHAR and run with the Instance's PHP.
 pub(in crate::executor) const PHPACTOR_VERSION: &str = "2026.11.22.0";
@@ -221,7 +222,6 @@ pub fn install(s: &Settings) -> Vec<Step> {
             "ca-certificates".into(),
             "curl".into(),
             "xz-utils".into(),
-            "unzip".into(),
         ]),
         Step::Dir(Owned::root(root.clone(), 0o755)),
         fetch(&pins::COMPOSER, composer.clone()),
@@ -262,29 +262,37 @@ pub fn install(s: &Settings) -> Vec<Step> {
         },
     ];
     // Each served minor: its patch unpacked and checked, then its live link.
-    for minor in runtimes.php.iter().filter_map(|m| pins::php(m)) {
-        let archive = cached(s, minor.artifact.sha256);
-        steps.push(fetch(&minor.artifact, archive.clone()));
-        steps.push(script(
-            "runtime-php",
-            PHP,
-            vec![root.clone(), minor.version.into(), archive],
-        ));
-        steps.push(Step::RuntimeCheck {
-            php_dir: format!("{root}/php/{}", minor.version),
-            minor: minor.minor.into(),
-        });
-        steps.push(link(format!("{root}/php/{}", minor.minor), minor.version));
-    }
-    for minor in runtimes.bun.iter().filter_map(|m| pins::bun(m)) {
-        let archive = cached(s, minor.artifact.sha256);
-        steps.push(fetch(&minor.artifact, archive.clone()));
-        steps.push(script(
-            "runtime-bun",
-            BUN,
-            vec![root.clone(), minor.version.into(), archive],
-        ));
-        steps.push(link(format!("{root}/bun/{}", minor.minor), minor.version));
+    let served = [
+        (
+            Language::Php,
+            runtimes
+                .php
+                .iter()
+                .filter_map(|m| pins::php(m))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            Language::Bun,
+            runtimes.bun.iter().filter_map(|m| pins::bun(m)).collect(),
+        ),
+    ];
+    for (language, minors) in served {
+        let folder = language.folder();
+        for minor in minors {
+            let archive = cached(s, minor.artifact.sha256);
+            steps.push(fetch(&minor.artifact, archive.clone()));
+            steps.push(Step::RuntimeRelease {
+                language,
+                root: root.clone(),
+                minor: minor.minor.into(),
+                version: minor.version.into(),
+                archive,
+            });
+            steps.push(link(
+                format!("{root}/{folder}/{}", minor.minor),
+                minor.version,
+            ));
+        }
     }
     let node_minor = node_minor();
     steps.extend([
@@ -402,8 +410,8 @@ fn modules(output: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Checks one unpacked PHP build (`<root>/php/<patch>`) of `minor` and its required modules before its minor links to
-/// it.
+/// Checks one unpacked PHP build (`<root>/php/<patch>` or its staging folder) of `minor`: PHP and FrankenPHP, and the
+/// modules the static PHP definition requires.
 pub(super) fn verify_php(php_root: &Path, minor: &str, system: &impl System) -> Result<(), String> {
     let build: PhpBuild = serde_json::from_str(PHP_DEFINITION)
         .map_err(|error| format!("static PHP definition: {error}"))?;

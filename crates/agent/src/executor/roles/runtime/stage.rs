@@ -4,9 +4,16 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+/// Whether `name` is one plain, visible folder name: no separator, `.` or `..`, and no leading dot (which would collide
+/// with a staging folder).
+pub(super) fn plain_name(name: &str) -> bool {
+    let parts = Path::new(name).components().collect::<Vec<_>>();
+    matches!(parts.as_slice(), [Component::Normal(_)]) && !name.starts_with('.')
+}
 
 /// What publishing does when the version folder already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

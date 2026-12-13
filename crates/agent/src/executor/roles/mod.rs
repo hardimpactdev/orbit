@@ -368,10 +368,15 @@ pub enum Step {
         sha256: String,
         dest: String,
     },
-    /// Checks an unpacked PHP build (`<root>/php/<patch>`) of `minor` before its minor link flips to it.
-    RuntimeCheck {
-        php_dir: String,
+    /// One PHP or Bun patch release of `minor` unpacked from its pinned archive at `<root>/<language>/<version>`, checked
+    /// before it is published and (PHP) again whenever it exists, so its minor link only ever flips to a checked
+    /// release ([`runtime::install_release`]).
+    RuntimeRelease {
+        language: runtime::Language,
+        root: String,
         minor: String,
+        version: String,
+        archive: String,
     },
     /// Claude Code or the Codex CLI unpacked from its pinned archive at `<root>/<cli>/<version>`, checked by its version
     /// before it is published ([`runtime::install_agent_cli`]).
@@ -863,14 +868,13 @@ pub(crate) mod tests {
     /// Every name a step creates or removes on the node.
     fn names(step: &Step, s: &Settings) -> Vec<String> {
         match step {
-            Step::OsRelease { .. }
-            | Step::Packages(_)
-            | Step::WaitHttp { .. }
-            | Step::RuntimeCheck { .. } => vec![],
+            Step::OsRelease { .. } | Step::Packages(_) | Step::WaitHttp { .. } => vec![],
             Step::RuntimePrune {
                 root, cache_dir, ..
             } => vec![root.clone(), cache_dir.clone()],
-            Step::RuntimeAgentCli { root, .. } => vec![root.clone()],
+            Step::RuntimeAgentCli { root, .. } | Step::RuntimeRelease { root, .. } => {
+                vec![root.clone()]
+            }
             Step::CaddyPrune {
                 versions_dir,
                 cache_dir,

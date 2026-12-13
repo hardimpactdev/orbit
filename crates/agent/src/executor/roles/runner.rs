@@ -42,7 +42,9 @@ pub(super) fn describe(step: &Step) -> String {
         }
         Step::Link { path, target } => format!("link {path} -> {target}"),
         Step::Fetch { dest, .. } => format!("fetch {dest}"),
-        Step::RuntimeCheck { php_dir, .. } => format!("check runtime {php_dir}"),
+        Step::RuntimeRelease {
+            language, version, ..
+        } => format!("runtime {} {version}", language.folder()),
         Step::RuntimeAgentCli { cli, version, .. } => {
             format!("runtime {} {version}", cli.folder())
         }
@@ -205,13 +207,25 @@ impl Run {
                 self.mark(dest, changed);
                 Ok(changed)
             }
-            Step::RuntimeCheck { php_dir, minor } => {
-                super::runtime::verify_php(
-                    Path::new(php_dir),
+            Step::RuntimeRelease {
+                language,
+                root,
+                minor,
+                version,
+                archive,
+            } => {
+                let changed = super::runtime::install_release(
+                    *language,
+                    Path::new(root),
                     minor,
+                    version,
+                    Path::new(archive),
                     &orbit_host::NodeSystem::new(),
                 )?;
-                Ok(false)
+                // As the script step did: a change marks the paths it names.
+                self.mark(root, changed);
+                self.mark(archive, changed);
+                Ok(changed)
             }
             Step::RuntimeAgentCli {
                 cli,
