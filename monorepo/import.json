@@ -10,7 +10,10 @@
     "ref": "refs/heads/main",
     "commit": "3e128d4654bb8da7fe230fabe7c1f210eb996042",
     "tree": "1786c2a7cad7f496ea23deb950e9d9c517dd2e51",
-    "path": "conn",
-    "tags_namespace": "refs/imports/conn/tags"
+    "path": "conn"
+  },
+  "snapshot": {
+    "commit": "d14514f362419461fbe02b1028a404632cd19468",
+    "parent": "a1040a94118022f478c1b807e8be84e71538f51b"
   }
 }

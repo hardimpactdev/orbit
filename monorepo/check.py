@@ -4,12 +4,10 @@
     python3 monorepo/check.py plan  [--diff A..B | --paths P... | --worktree]   # which checks a change needs
     python3 monorepo/check.py run   [--diff A..B | --paths P... | --worktree] [--report out.json]
     python3 monorepo/check.py workspaces      # `cargo metadata --locked` in every Cargo workspace, lockfiles unchanged
-    python3 monorepo/check.py verify-import   # the import commit holds both source trees and both parents
+    python3 monorepo/check.py verify-import   # the Conn snapshot, its Orbit parent and the history's roots, offline
     python3 monorepo/check.py api-drift       # conn-gateway-api's operations and pin against Orbit's docs/openapi.json
 
-With no selector, `plan` and `run` use the commits since `main` plus uncommitted changes. A range inside
-Conn's imported history (before the import) maps its paths under conn/, so an old Conn pull request
-selects the same checks it would select here.
+With no selector, `plan` and `run` use the commits since `main` plus uncommitted changes.
 
 Each product keeps its own workspaces, toolchains and commands. The selection comes from
 tools/ci-plan, the planner CI uses, so a local plan and CI's plan never disagree; this file turns
@@ -75,10 +73,6 @@ def git(*args: str) -> str:
     return subprocess.run(["git", "-C", str(ROOT), *args], check=True, capture_output=True, text=True).stdout
 
 
-def is_ancestor(a: str, b: str) -> bool:
-    return subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", a, b], capture_output=True).returncode == 0
-
-
 # ---------------------------------------------------------------- changed paths
 
 
@@ -89,11 +83,7 @@ def changed_paths(args: argparse.Namespace) -> list[str]:
     if args.diff:
         base, _, head = args.diff.partition("..")
         head = head or "HEAD"
-        names = git("diff", "--name-only", "--no-renames", base, head).split()
-        # A range from Conn's history before the import: its paths live under conn/ now.
-        conn = IMPORT["conn"]["commit"]
-        prefix = "conn/" if is_ancestor(head, conn) and not is_ancestor(head, IMPORT["orbit"]["commit"]) else ""
-        paths.update(prefix + n for n in names)
+        paths.update(git("diff", "--name-only", "--no-renames", base, head).split())
         return sorted(paths)
     base = git("merge-base", "HEAD", "main").strip() if not args.worktree else "HEAD"
     paths.update(git("diff", "--name-only", "--no-renames", base).split())
@@ -278,7 +268,7 @@ def plan(paths: list[str]) -> tuple[list[Step], dict]:
         steps += [
             Step("tooling", "ci-plan unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "tools/ci-plan"]),
             Step("tooling", "check.py unit tests", ".", ["python3", "-m", "unittest", "monorepo/test_check.py", "monorepo/test_task_check.py"]),
-            Step("tooling", "import holds both trees", ".", [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "verify-import"]),
+            Step("tooling", "import snapshot and history roots", ".", [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "verify-import"]),
             Step("tooling", "actionlint", ".", ["actionlint"], needs="" if shutil.which("actionlint") else "actionlint"),
         ]
     info = {
@@ -408,26 +398,42 @@ def cmd_workspaces() -> int:
     return 1 if failed else 0
 
 
-def cmd_verify_import() -> int:
-    o, c = IMPORT["orbit"], IMPORT["conn"]
-    merges = git("log", "--format=%H %P", "--merges", "--ancestry-path", f"{c['commit']}..HEAD").splitlines()
-    merge = next((m.split()[0] for m in merges if m.split()[1:] == [o["commit"], c["commit"]]), None)
-    checks = {
-        "Orbit commit is reachable": is_ancestor(o["commit"], "HEAD"),
-        "Conn commit is reachable": is_ancestor(c["commit"], "HEAD"),
-        "import merge has parents Orbit, Conn": merge is not None,
+def verify_import(repo: Path, record: dict) -> dict[str, bool]:
+    """The import snapshot's checks. They read only commits and trees in `repo`, so they run offline
+    and need neither Conn's history nor its tags: the snapshot commit adds Conn's pinned tree as
+    conn/ to the Orbit base, its only parent, and the history has no root the Orbit base lacks."""
+
+    def out(*args: str) -> str:
+        done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+        return done.stdout.strip() if done.returncode == 0 else ""
+
+    def ancestor(a: str, b: str) -> bool:
+        return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", a, b],
+                              capture_output=True).returncode == 0
+
+    snapshot, base = record["snapshot"]["commit"], record["snapshot"]["parent"]
+    conn = f"040000 tree {record['conn']['tree']}\tconn"
+    rest = [line for line in out("ls-tree", snapshot).splitlines() if line != conn]
+    roots = sorted(out("rev-list", "--max-parents=0", base).split())
+    return {
+        # A shallow history's cut-off commits would look like roots.
+        "the history is complete (not shallow)": out("rev-parse", "--is-shallow-repository") == "false",
+        "the snapshot is in HEAD's history": ancestor(snapshot, "HEAD"),
+        "the snapshot's only parent is the Orbit base": out("rev-parse", f"{snapshot}^@") == base,
+        "the Orbit source pin is in the base's history": ancestor(record["orbit"]["commit"], base),
+        "conn/ in the snapshot is Conn's pinned tree": out("rev-parse", f"{snapshot}:conn") == record["conn"]["tree"],
+        "the rest of the snapshot is the base's tree": bool(rest) and rest == out("ls-tree", base).splitlines(),
+        # Merging a branch that still carries Conn's history would add Conn's root commits.
+        "HEAD's history has only the Orbit base's roots": bool(roots) and sorted(out("rev-list", "--max-parents=0", "HEAD").split()) == roots,
     }
-    if merge:
-        checks["conn/ at the import equals Conn's tree"] = git("rev-parse", f"{merge}:conn").strip() == c["tree"] == git("rev-parse", f"{c['commit']}^{{tree}}").strip()
-        root_entries = [l for l in git("ls-tree", merge).splitlines() if not l.endswith("\tconn")]
-        checks["root at the import equals Orbit's tree"] = root_entries == git("ls-tree", o["commit"]).splitlines()
-        # Since the import, conn/ changes only through commits that say so; report them.
-        later = git("log", "--format=%h %s", f"{merge}..HEAD", "--", "conn").splitlines()
-        print(f"commits changing conn/ after the import: {len(later)}")
-        for line in later:
-            print(f"   {line}")
-    tags = git("for-each-ref", "--format=%(refname)", c["tags_namespace"]).split()
-    print(f"Conn tags kept under {c['tags_namespace']}: {len(tags)}")
+
+
+def cmd_verify_import() -> int:
+    checks = verify_import(ROOT, IMPORT)
+    snapshot = IMPORT["snapshot"]["commit"]
+    if checks["the snapshot is in HEAD's history"]:
+        later = git("log", "--format=%h %s", f"{snapshot}..HEAD", "--", "conn").splitlines()
+        print(f"commits changing conn/ after the snapshot: {len(later)}")
     for name, ok in checks.items():
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     return 0 if all(checks.values()) else 1

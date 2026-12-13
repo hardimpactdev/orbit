@@ -584,5 +584,94 @@ class LocalSteps(unittest.TestCase):
         self.assertEqual(info["orbit_releases"], [])
 
 
+class VerifyImport(unittest.TestCase):
+    """verify-import on small repositories that hold no Conn commit, history or tag: only the
+    snapshot's trees. Each negative control breaks one property of the snapshot."""
+
+    def setUp(self):
+        import tempfile
+        self.repo = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, self.repo)
+        self.env = {"PATH": os.environ["PATH"], "HOME": str(self.repo), "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        self.git("init", "-q", "-b", "main")
+        self.pin = self.commit(self.tree(a="1"))                       # the original Orbit pin
+        self.base = self.commit(self.tree(a="2"), self.pin)            # the snapshot's Orbit base
+        self.conn = self.tree(x="conn")                                 # Conn's pinned tree, no commit
+        self.snapshot = self.commit(self.tree(a="2", conn=self.conn), self.base)
+        self.head = self.commit(self.tree(a="3", conn=self.tree(x="later")), self.snapshot)
+        self.git("update-ref", "HEAD", self.head)
+
+    def git(self, *args, stdin=None):
+        return subprocess.run(["git", "-C", str(self.repo), *args], input=stdin, env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def tree(self, **entries):
+        lines = []
+        for name, value in entries.items():
+            if len(value) == 40:
+                lines.append(f"040000 tree {value}\t{name}")
+            else:
+                lines.append(f"100644 blob {self.git('hash-object', '-w', '--stdin', stdin=value)}\t{name}")
+        return self.git("mktree", stdin="".join(line + "\n" for line in lines))
+
+    def commit(self, tree, *parents):
+        return self.git("commit-tree", tree, *[a for p in parents for a in ("-p", p)], "-m", "c")
+
+    def failed(self, pin=None, **snapshot):
+        record = {"orbit": {"commit": pin or self.pin}, "conn": {"tree": self.conn},
+                  "snapshot": {"commit": self.snapshot, "parent": self.base, **snapshot}}
+        return [name for name, ok in check.verify_import(self.repo, record).items() if not ok]
+
+    def test_the_snapshot_passes_with_no_conn_commit_or_tag(self):
+        self.assertEqual(self.git("for-each-ref", "--format=%(refname)"), "refs/heads/main")
+        self.assertEqual(self.failed(), [])
+
+    def test_a_different_conn_tree_fails(self):
+        other = self.commit(self.tree(a="2", conn=self.tree(x="edited")), self.base)
+        self.assertEqual(self.failed(commit=other), ["the snapshot is in HEAD's history", "conn/ in the snapshot is Conn's pinned tree",
+                                                     "the rest of the snapshot is the base's tree"])
+
+    def test_a_change_outside_conn_fails(self):
+        other = self.commit(self.tree(a="changed", conn=self.conn), self.base)
+        self.git("update-ref", "HEAD", other)
+        self.assertEqual(self.failed(commit=other), ["the rest of the snapshot is the base's tree"])
+
+    def test_a_second_parent_fails(self):
+        conn_root = self.commit(self.conn)
+        other = self.commit(self.tree(a="2", conn=self.conn), self.base, conn_root)
+        self.git("update-ref", "HEAD", other)
+        self.assertEqual(self.failed(commit=other), ["the snapshot's only parent is the Orbit base",
+                                                     "HEAD's history has only the Orbit base's roots"])
+
+    def test_another_parent_than_the_base_fails(self):
+        other = self.commit(self.tree(a="2", conn=self.conn), self.pin)
+        self.git("update-ref", "HEAD", other)
+        self.assertEqual(self.failed(commit=other), ["the snapshot's only parent is the Orbit base"])
+
+    def test_a_snapshot_outside_heads_history_fails(self):
+        self.git("update-ref", "HEAD", self.base)
+        self.assertEqual(self.failed(), ["the snapshot is in HEAD's history"])
+
+    def test_an_orbit_pin_outside_the_base_fails(self):
+        elsewhere = self.commit(self.tree(a="elsewhere"))
+        self.assertEqual(self.failed(pin=elsewhere), ["the Orbit source pin is in the base's history"])
+
+    def test_merging_old_conn_history_fails(self):
+        old_conn = self.commit(self.tree(x="old"), self.commit(self.tree(x="older")))
+        self.git("update-ref", "HEAD", self.commit(self.git("rev-parse", f"{self.head}^{{tree}}"), self.head, old_conn))
+        self.assertEqual(self.failed(), ["HEAD's history has only the Orbit base's roots"])
+
+    def test_a_shallow_history_fails(self):
+        shallow = self.repo / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth=2", f"file://{self.repo}", str(shallow)], env=self.env,
+                       check=True, capture_output=True)
+        self.repo = shallow
+        failed = self.failed()
+        self.assertIn("the history is complete (not shallow)", failed)
+        self.assertIn("HEAD's history has only the Orbit base's roots", failed)
+
+
 if __name__ == "__main__":
     unittest.main()
