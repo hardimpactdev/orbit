@@ -58,7 +58,7 @@ pub(crate) fn failure_code(code: &str) -> &'static str {
 }
 
 /// `linkedEnvironmentsOff` in `PeerForwarding.ts`.
-pub(crate) const LINKED_ENVIRONMENTS_OFF: &str = "Linked environments is off on this machine. For an Orbit instance, use Orbit's conn-environment-list and conn-environment-session. For an external machine the user explicitly requests, enable Linked environments in Settings → Labs.";
+pub(crate) const LINKED_ENVIRONMENTS_OFF: &str = "Linked environments is off on this machine. To reach an Orbit instance or an external machine the user explicitly requests, enable Linked environments in Settings → Labs; then list them with `conn_environment_links`.";
 
 /// `LINKED_ENVIRONMENTS_OFF` in `PeerLinks.ts`.
 pub const LINKS_OFF_HERE: &str =

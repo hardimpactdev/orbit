@@ -33,6 +33,23 @@ DesignKit is private and never reaches pull request CI, so CI does not build the
 it, or run `ConnTests` and `ConnUITests`. Before an iPhone release, build and test the `Conn`
 scheme on the maintainer's Mac with DesignKit checked out, and keep that result with the release.
 
+### Thread inventory fixture
+
+`scripts/thread-inventory-fixture.mjs` runs the inventory UI tests (`testAtomicThreadInventory`,
+`testChildArtifactFollowUpProject`, `testSavedSleepingMachineInventory`) against local synthetic Conn
+Servers and a mock Orbit Gateway. Run it with Bun from `conn/` in the Apple build guest:
+`bun apps/ios/scripts/thread-inventory-fixture.mjs <simulator UDID> [inventory|child-project|archived-child-project|sleeping]`.
+
+The Gateway mock is `scripts/thread-inventory-gateway.mjs`. By default it serves the current held-session
+contract (`dev/conn-client.md` at the monorepo root): the core node, Instance and Project lists,
+`GET /api/v1/conn/environments/{environment}/session` with its `conn.session_hold` Operation, `operation:show`
+and `instance:wake`. Retired discovery and pairing routes answer 404, and the run fails if the app calls them.
+`CONN_FIXTURE_GATEWAY=legacy-pairing-v0` replays the retired pairing Gateway for old builds only. Held bearers
+are random per run and never printed. Check the mock on Linux with
+`node --test apps/ios/scripts/thread-inventory-gateway.test.mjs`; the iOS script tests
+(`scripts/test_scripts.py`) run it in CI, and it also compares the held-session answers with
+`contracts/conn-session.json` at the monorepo root.
+
 The app's custom symbols (`Conn/ConnSymbols.xcassets`, `Conn/ConnSymbolNames.swift`) are hand-owned.
 To add one, add its `.symbolset` and list its SF name in `ConnSymbolNames.swift`.
 

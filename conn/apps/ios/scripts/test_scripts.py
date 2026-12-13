@@ -1,9 +1,11 @@
-"""check_project.py and designkit_free.py on small fixture trees.
+"""check_project.py and designkit_free.py on small fixture trees, and the scripts' Node tests.
 
     python3 -I -m unittest discover -s apps/ios/scripts -p 'test_*.py'   # from conn/
 """
 
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -87,6 +89,22 @@ class DesignKitFree(unittest.TestCase):
         for name in kept:
             self.assertNotIn("import DesignKit", (designkit_free.IOS / name).read_text())
         self.assertTrue(any(reason == "imports DesignKit" for reason in why.values()))
+
+
+class NodeTests(unittest.TestCase):
+    """Every *.test.mjs beside this file, with the node on PATH (no install, no network)."""
+
+    def test_the_node_tests_pass(self):
+        here = Path(__file__).resolve().parent
+        tests = sorted(str(p) for p in here.glob("*.test.mjs"))
+        self.assertTrue(tests)
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node is required for the iOS script tests")
+        result = subprocess.run([node, "--test", *tests], cwd=here, capture_output=True, text=True,
+                                timeout=300)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r"(?m)^\S* ?tests [1-9]")
+        self.assertRegex(result.stdout, r"(?m)^\S* ?fail 0$")
 
 
 if __name__ == "__main__":

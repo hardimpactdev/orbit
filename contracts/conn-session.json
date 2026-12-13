@@ -1,0 +1,94 @@
+{
+  "held": {
+    "status": 200,
+    "answer": {
+      "data": {
+        "environment_id": "env-default",
+        "url": "http://10.44.0.5:3800",
+        "token_type": "Bearer",
+        "access_token": "fixture-token",
+        "expires_at": null
+      }
+    }
+  },
+  "pending": {
+    "status": 202,
+    "answer": {
+      "data": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "node": "dev",
+        "kind": "conn.session_hold",
+        "input": {"held_id": 1, "instance_id": 1, "consumer": "phone"},
+        "status": "running",
+        "result": null,
+        "error": null,
+        "error_code": null,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "finished_at": null,
+        "poll_after_seconds": 2
+      }
+    }
+  },
+  "succeeded": {
+    "status": 200,
+    "answer": {
+      "data": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "node": "dev",
+        "kind": "conn.session_hold",
+        "input": {"held_id": 1, "instance_id": 1, "consumer": "phone"},
+        "status": "succeeded",
+        "result": {"instance_id": 1, "consumer": "phone", "session_id": "00000000-0000-4000-8000-000000000002"},
+        "error": null,
+        "error_code": null,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "finished_at": "2026-01-01T00:00:01+00:00",
+        "poll_after_seconds": null,
+        "progress": []
+      }
+    }
+  },
+  "failed": {
+    "status": 200,
+    "answer": {
+      "data": {
+        "id": "00000000-0000-4000-8000-000000000003",
+        "node": "dev",
+        "kind": "conn.session_hold",
+        "input": {"held_id": 2, "instance_id": 1, "consumer": "tablet"},
+        "status": "failed",
+        "result": null,
+        "error": "conn.environment_asleep: instance 1 is asleep",
+        "error_code": "conn.environment_asleep",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "finished_at": "2026-01-01T00:00:01+00:00",
+        "poll_after_seconds": null,
+        "progress": []
+      }
+    }
+  },
+  "session_pending": {
+    "status": 409,
+    "answer": {"error": {"code": "conn.session_pending", "message": "Node access is changing. Read again."}}
+  },
+  "environment_unavailable": {
+    "status": 409,
+    "answer": {"error": {"code": "conn.environment_unavailable", "message": "instance 1 is destroying"}}
+  },
+  "admin_session_expired": {
+    "status": 409,
+    "answer": {"error": {"code": "conn.admin_session_expired", "message": "Orbit Gateway's admin session on dev was rejected (HTTP 401 Unauthorized)"}}
+  },
+  "session_failed": {
+    "status": 502,
+    "answer": {"error": {"code": "conn.session_failed", "message": "host Conn Server dev failed to issue pairing token (HTTP 500 Internal Server Error)"}}
+  },
+  "unregister_session_pending": {
+    "status": 409,
+    "answer": {"error": {"code": "conn.session_pending", "message": "A Conn session was issued during the unregistration. Repeat the request."}}
+  },
+  "unregister_revoke_failed": {
+    "status": 502,
+    "answer": {"error": {"code": "conn.revoke_failed", "message": "Revoking the held Conn sessions failed. Repeat the request to finish revocation, or force it (Gateway authority) when the server is gone."}}
+  }
+}

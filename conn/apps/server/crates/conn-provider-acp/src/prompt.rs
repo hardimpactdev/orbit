@@ -102,4 +102,32 @@ mod tests {
             );
         }
     }
+
+    /// Every prompt that carries the orchestration text sends agents to
+    /// `conn_environment_links` and an `environmentId`, with the line Claude gets, and never to
+    /// Orbit's session tools, which a model cannot call.
+    #[test]
+    fn prompts_target_linked_environments_not_session_tools() {
+        let line = conn_provider::AGENT_INSTRUCTIONS
+            .lines()
+            .find(|line| line.contains("`conn_environment_links`"))
+            .unwrap();
+        let mut carried = 0;
+        for plan_mode in [false, true] {
+            for has_device_tools in [false, true] {
+                let state = InstructionState {
+                    plan_mode,
+                    has_t3_mcp: true,
+                    has_device_tools,
+                };
+                let text = wrap("hi", state, None);
+                assert!(text.contains(line), "{state:?}");
+                for stale in ["conn-environment-session", "conn-environment-list"] {
+                    assert!(!text.contains(stale), "{stale} {state:?}");
+                }
+                carried += 1;
+            }
+        }
+        assert_eq!(carried, 4);
+    }
 }

@@ -675,7 +675,7 @@ pub async fn link(
         return Err(link_error(
             "environment_not_found",
             format!(
-                "Orbit lists no environment {environment_id}. Use an environment_id from conn-environment-list."
+                "Orbit lists no environment {environment_id}. Use an environmentId from conn_environment_links."
             ),
         ));
     };

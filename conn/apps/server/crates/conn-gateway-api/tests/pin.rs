@@ -2,9 +2,10 @@
 //! and generated operations build requests and decode the Gateway's answers.
 
 use conn_gateway_api::ops::{
-    ConnEnvironmentSession, ConnMe, ConnMeProfile, ConnProfileCreate, ConnProfileList,
-    ConnProfileSettingsPatch, ConnProfileSettingsShow, OPERATION_IDS, OperationShow, RealtimeAuth,
-    RealtimeShow, UNSUPPORTED_OPERATION_IDS,
+    ConnEnvironmentSession, ConnEnvironmentSessionSuccess, ConnEnvironmentUnregister, ConnMe,
+    ConnMeProfile, ConnProfileCreate, ConnProfileList, ConnProfileSettingsPatch,
+    ConnProfileSettingsShow, OPERATION_IDS, OperationShow, RealtimeAuth, RealtimeShow,
+    UNSUPPORTED_OPERATION_IDS,
 };
 use conn_gateway_api::{AuthKind, DecodeError, GatewayOperation, Method, OPENAPI_SHA256, types};
 use serde::Serialize;
@@ -441,6 +442,116 @@ fn realtime_auth_asks_for_replay_and_decodes_the_grant() {
             Err(DecodeError::UnexpectedStatus(204))
         ),
         "an undocumented status is refused"
+    );
+}
+
+/// `contracts/conn-session.json`: the held session and the `conn.session_hold` Operation decode and re-encode
+/// without losing a field, `error_code` included.
+#[test]
+fn conn_environment_session_decodes_the_held_and_operation_contract() {
+    let contract = contract("conn-session.json");
+    let status = |case: &str| {
+        u16::try_from(contract[case]["status"].as_u64().expect("status")).expect("u16")
+    };
+    let answer = |case: &str| bytes(&contract[case]["answer"]);
+
+    match ConnEnvironmentSession::decode_success(status("held"), &answer("held")) {
+        Ok(ConnEnvironmentSessionSuccess::Status200(held)) => assert_eq!(
+            serde_json::to_value(held).expect("re-encodes"),
+            contract["held"]["answer"],
+            "held keeps every field"
+        ),
+        other => panic!("CONTRACT conn-environment-session held: {other:?}"),
+    }
+    match ConnEnvironmentSession::decode_success(status("pending"), &answer("pending")) {
+        Ok(ConnEnvironmentSessionSuccess::Status202(pending)) => assert_eq!(
+            serde_json::to_value(pending).expect("re-encodes"),
+            contract["pending"]["answer"],
+            "pending keeps every field"
+        ),
+        other => panic!("CONTRACT conn-environment-session pending: {other:?}"),
+    }
+    for case in ["succeeded", "failed"] {
+        let shown = OperationShow::decode_success(status(case), &answer(case))
+            .unwrap_or_else(|error| panic!("CONTRACT operation-show {case}: {error}"));
+        assert!(shown.data.progress.is_empty(), "{case}: no phases reported");
+        // The generated type leaves an empty optional `progress` out when it encodes.
+        let mut expected = contract[case]["answer"].clone();
+        expected["data"]
+            .as_object_mut()
+            .expect("data")
+            .remove("progress");
+        assert_eq!(
+            serde_json::to_value(&shown).expect("re-encodes"),
+            expected,
+            "{case} keeps every field"
+        );
+    }
+    let failed = OperationShow::decode_success(status("failed"), &answer("failed"))
+        .expect("CONTRACT operation-show failed");
+    assert_eq!(
+        failed.data.error_code.as_deref(),
+        Some("conn.environment_asleep"),
+        "a failed Operation carries its code"
+    );
+}
+
+/// Every documented failure of `conn-environment-session` and `conn-environment-unregister` decodes as
+/// `ErrorResponse` with the fixture's code; an undocumented status is refused. `contracts/check-gateway-api.sh`
+/// step 5d expects exactly this test to fail, on `session_failed`, when the document drops the session's 502.
+#[test]
+fn conn_environment_session_decodes_every_documented_failure() {
+    let contract = contract("conn-session.json");
+    let decoded = |case: &str, error: Result<types::ErrorResponse, DecodeError>| {
+        let error = error
+            .unwrap_or_else(|error| panic!("CONTRACT conn-environment-session {case}: {error}"));
+        assert_eq!(
+            error.error.code,
+            contract[case]["answer"]["error"]["code"]
+                .as_str()
+                .expect("code"),
+            "{case}"
+        );
+    };
+    let status = |case: &str| {
+        u16::try_from(contract[case]["status"].as_u64().expect("status")).expect("u16")
+    };
+    for case in [
+        "session_pending",
+        "environment_unavailable",
+        "admin_session_expired",
+        "session_failed",
+    ] {
+        decoded(
+            case,
+            ConnEnvironmentSession::decode_error(status(case), &bytes(&contract[case]["answer"])),
+        );
+    }
+    for case in ["unregister_session_pending", "unregister_revoke_failed"] {
+        decoded(
+            case,
+            ConnEnvironmentUnregister::decode_error(
+                status(case),
+                &bytes(&contract[case]["answer"]),
+            ),
+        );
+    }
+    let failed = bytes(&contract["session_failed"]["answer"]);
+    for status in [500, 503] {
+        assert!(
+            matches!(
+                ConnEnvironmentSession::decode_error(status, &failed),
+                Err(DecodeError::UnexpectedStatus(s)) if s == status
+            ),
+            "{status} is not documented"
+        );
+    }
+    assert!(
+        matches!(
+            ConnEnvironmentSession::decode_success(409, &failed),
+            Err(DecodeError::UnexpectedStatus(409))
+        ),
+        "an error status is not a success"
     );
 }
 
