@@ -15,8 +15,8 @@
 //!   starts; `instance.create` writes that file and then restarts the job with `launchctl kickstart -k`.
 //! - Node.js 22.3 or later on the job's `PATH`, which Conn Server needs.
 //! - `/usr/bin/git` (the Command Line Tools), `/usr/bin/curl`, `/bin/bash` and `/bin/launchctl`.
-//! - A Git identity (`user.name` and `user.email`) in the guest account's global Git configuration, so the task
-//!   agent's commits work. The host's Git calls in the guest use none of it.
+//! - No Git identity: `instance.create` sets `user.name` and `user.email` in the checkout's own Git configuration,
+//!   so the task agent's commits work. The host's Git calls in the guest use none of it.
 //! - Codex and the other model clients read `~/.codex/config.toml` and `~/.config/orbit/model.env`, which
 //!   `instance.create` writes; the template carries neither.
 //!
@@ -46,6 +46,10 @@ pub(crate) const GUEST_CONN_STATE: &str = "/opt/conn-server/state";
 /// The task checkout in the guest. It is the Instance workspace path; the golden template provides `/srv` through
 /// `/etc/synthetic.conf`.
 pub(crate) const GUEST_WORKSPACE: &str = orbit_proto::INSTANCE_WORKSPACE;
+/// The task checkout as Conn Server stores it. macOS keeps `/` read-only, so `/etc/synthetic.conf` maps `/srv` to
+/// `Users/Shared/srv`, and `conn-server project add` records the real path as the project's `workspaceRoot`. The Conn
+/// relay matches this value against `conn_project_list`; [`GUEST_WORKSPACE`] is the path the guest's commands use.
+pub(crate) const GUEST_CONN_WORKSPACE_ROOT: &str = "/Users/Shared/srv/workspace";
 /// The guest account's LaunchAgent that runs Conn Server.
 pub(crate) const GUEST_CONN_LAUNCH_AGENT: &str = "com.nckrtl.conn-server";
 

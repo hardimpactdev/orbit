@@ -43,7 +43,8 @@ orbit_git rev-parse --verify "$3^{commit}"
 
 /// Makes the workspace (`$PWD`) a checkout of the bundle `$1` (a plain name in the guest's home): `$2`, the base branch,
 /// lands at its tracking ref, and the new branch `$3` starts at `$4`, the pinned commit. `origin` becomes `$5`, the plain
-/// repository URL. Answers HEAD's commit. Every `[[ ]]` ends in `|| exit 1`: macOS bash 3.2 does not stop on a failed
+/// repository URL. The checkout's own `user.name` and `user.email` let the task agent commit without a global Git
+/// identity in the template. Answers HEAD's commit. Every `[[ ]]` ends in `|| exit 1`: macOS bash 3.2 does not stop on a failed
 /// `[[ ]]` under `-e`.
 const FIRST_CHECKOUT_SCRIPT: &str = r#"
 bundle="$(cd ~ && pwd)/$1"
@@ -55,6 +56,8 @@ orbit_git_with_protocol file -c gc.auto=0 -c maintenance.auto=false fetch --quie
 orbit_git checkout --quiet -B "$3" "$4"
 orbit_git config remote.origin.url "$5"
 orbit_git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+orbit_git config user.name Orbit
+orbit_git config user.email orbit@orbit.test
 head=$(orbit_git rev-parse --verify 'HEAD^{commit}')
 [[ "$head" == "$4" ]] || exit 1
 printf '%s\n' "$head"
@@ -705,6 +708,12 @@ mod tests {
             pinned
         );
         assert_eq!(guest.git(&["config", "remote.origin.url"]), url);
+        // The task agent commits here without a global identity in the template.
+        assert_eq!(guest.git(&["config", "--local", "user.name"]), "Orbit");
+        assert_eq!(
+            guest.git(&["config", "--local", "user.email"]),
+            "orbit@orbit.test"
+        );
         assert_eq!(
             origin.seen_token.borrow().as_deref(),
             Some("ghs_secrettoken123")
