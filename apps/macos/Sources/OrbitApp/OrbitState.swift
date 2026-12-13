@@ -202,21 +202,64 @@ final class OrbitState {
         }
     }
 
-    /// Registration may return before launchd publishes the socket. Retry only connection failures.
+    /// Paths that show an externally managed `orbit-agent` (the `/opt/orbit-agent` install).
+    static let externalDaemonPaths = [
+        "/opt/orbit-agent/current/bin/orbit-agent",
+        "/Library/LaunchDaemons/dev.hardimpact.orbit-agent.plist",
+    ]
+
+    static func externalDaemonInstalled(
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> Bool {
+        externalDaemonPaths.contains(where: fileExists)
+    }
+
+    /// Returns the daemon status without ever registering a competing `SMAppService` daemon.
+    /// A live socket wins. An external install is only waited on. Otherwise the bundled daemon
+    /// is registered (fresh installs), and its socket may appear after registration returns.
     func readyDaemon() async throws -> AgentStatus {
         let service = SMAppService.daemon(plistName: daemonPlistName)
-        try Self.requireDaemonApproval(
-            status: { service.status },
-            register: { try service.register() },
-            openSettings: { SMAppService.openSystemSettingsLoginItems() }
+        return try await Self.readyDaemon(
+            status: { [client] in try await Task.detached { try client.status() }.value },
+            externalInstalled: { Self.externalDaemonInstalled() },
+            approveBundledDaemon: {
+                try Self.requireDaemonApproval(
+                    status: { service.status },
+                    register: { try service.register() },
+                    openSettings: { SMAppService.openSystemSettingsLoginItems() }
+                )
+            }
         )
+    }
 
-        let deadline = ContinuousClock.now + .seconds(5)
+    static func readyDaemon(
+        status: () async throws -> AgentStatus,
+        externalInstalled: () -> Bool,
+        approveBundledDaemon: () throws -> Void,
+        timeout: Duration = .seconds(5),
+        pollInterval: Duration = .milliseconds(200)
+    ) async throws -> AgentStatus {
+        // Probe first: an answering socket needs no SMAppService at all.
+        do {
+            return try await status()
+        } catch AgentClientError.socketUnavailable {}
+
+        let external = externalInstalled()
+        if !external {
+            try approveBundledDaemon()
+        }
+
+        // The daemon may still be starting or restarting. Retry only connection failures.
+        let deadline = ContinuousClock.now + timeout
         while true {
             do {
-                return try await Task.detached { [client] in try client.status() }.value
+                return try await status()
             } catch AgentClientError.socketUnavailable where ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(200))
+                try await Task.sleep(for: pollInterval)
+            } catch AgentClientError.socketUnavailable where external {
+                throw AgentClientError.daemonError(
+                    "The externally managed dev.hardimpact.orbit-agent daemon is not responding. Check that it is running, then try again."
+                )
             }
         }
     }
