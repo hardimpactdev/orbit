@@ -69,6 +69,8 @@ pub(crate) fn is_vm_limit_error(stdout: &str, stderr: &str) -> bool {
         let text = text.to_ascii_lowercase();
         text.contains("vzerrorvirtualmachinelimitexceeded")
             || text.contains("maximum number of virtual machines")
+            || text.contains("macos vms are running already")
+            || text.contains("as many as macos allows")
     })
 }
 
@@ -145,6 +147,14 @@ mod tests {
         ));
         assert!(!is_vm_limit_error("", "disk image is locked"));
         assert!(!is_vm_limit_error("", ""));
+    }
+
+    #[test]
+    fn detects_vmpals_own_vm_limit_wording() {
+        assert!(is_vm_limit_error(
+            "",
+            "vmpal: Two macOS VMs are running already, as many as macOS allows. Stop or suspend one first."
+        ));
     }
 
     #[test]
