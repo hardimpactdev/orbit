@@ -12,6 +12,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
+use tungstenite::protocol::Role;
+use tungstenite::{Message, WebSocket};
 
 use crate::read::encode;
 
@@ -61,6 +64,62 @@ struct State {
     volume_migration_error: Option<String>,
     /// When set, `POST` custom volume migration is refused immediately with `(status, error)`.
     volume_migration_refuse: Option<(u16, String)>,
+    /// How a command run through the exec API ends, when the test gives one.
+    exec: Option<ExecHandler>,
+    /// The exec operations whose websockets are open or still to connect, by secret.
+    sockets: BTreeMap<String, (String, Channel)>,
+    /// The exec operations by id: their reply and the output websockets once connected.
+    runs: BTreeMap<String, Run>,
+    /// Guest files when no file exchange is queued, by file URL.
+    guest_files: BTreeMap<String, GuestFile>,
+    /// When set, a publish makes its image and alias, then its operation fails, as a lost answer looks.
+    publish_fails: bool,
+}
+
+/// How [`Fake::on_exec`] answers one command: its exit code and outputs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecReply {
+    /// The exit code.
+    pub code: i64,
+    /// What the command writes to standard output.
+    pub stdout: Vec<u8>,
+    /// What the command writes to standard error.
+    pub stderr: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct ExecHandler(Arc<ExecFn>);
+
+type ExecFn = dyn Fn(&str, &[String]) -> ExecReply + Send + Sync;
+
+impl std::fmt::Debug for ExecHandler {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("ExecHandler")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Channel {
+    Control,
+    Stdin,
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug)]
+struct Run {
+    reply: ExecReply,
+    stdout: Option<WebSocket<UnixStream>>,
+    stderr: Option<WebSocket<UnixStream>>,
+}
+
+#[derive(Debug, Clone)]
+struct GuestFile {
+    kind: String,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    content: Vec<u8>,
 }
 
 /// The socket and the documents behind it. Dropping it closes the directory; the listener thread ends on the next accept.
@@ -96,6 +155,11 @@ impl Fake {
             next_op: 0,
             volume_migration_error: None,
             volume_migration_refuse: None,
+            exec: None,
+            sockets: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            guest_files: BTreeMap::new(),
+            publish_fails: false,
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -248,9 +312,63 @@ impl Fake {
         self.state.lock().expect("state").volume_migration_refuse =
             error.map(|(code, msg)| (code, msg.to_owned()));
     }
+
+    /// Answers every command run through the exec API of a running instance with `handler`, given the instance name and
+    /// the argv. Each exec is recorded as a `POST` call with its request body.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn on_exec(&self, handler: impl Fn(&str, &[String]) -> ExecReply + Send + Sync + 'static) {
+        self.state.lock().expect("state").exec = Some(ExecHandler(Arc::new(handler)));
+    }
+
+    /// Makes each later image publish create its image and alias, then fail its operation, as a lost answer looks.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn lose_publish_answers(&self) {
+        self.state.lock().expect("state").publish_fails = true;
+    }
+
+    /// Stores a guest file at the file `url` (`/1.0/instances/<name>/files?project=<p>&path=<path>`), as Incus would hold
+    /// it, for the file requests answered when no exchange is queued.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn put_guest_file(&self, url: &str, owner: (u32, u32, u32), content: &[u8]) {
+        self.state.lock().expect("state").guest_files.insert(
+            url.to_owned(),
+            GuestFile {
+                kind: "file".into(),
+                uid: owner.0,
+                gid: owner.1,
+                mode: owner.2,
+                content: content.to_vec(),
+            },
+        );
+    }
+
+    /// The guest file at the file `url`: its owner, group, mode and content.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn guest_file(&self, url: &str) -> Option<((u32, u32, u32), Vec<u8>)> {
+        self.state
+            .lock()
+            .expect("state")
+            .guest_files
+            .get(url)
+            .map(|file| ((file.uid, file.gid, file.mode), file.content.clone()))
+    }
 }
 
-fn serve(mut stream: UnixStream, state: &Mutex<State>) {
+fn serve(mut stream: UnixStream, state_ref: &Mutex<State>) {
+    let state = state_ref;
     let mut raw = Vec::new();
     let mut buffer = [0_u8; 4096];
     let (head, body) = loop {
@@ -279,6 +397,30 @@ fn serve(mut stream: UnixStream, state: &Mutex<State>) {
         parts.next().expect("a target").to_owned(),
     );
     let mut state = state.lock().expect("state");
+    let queued = state.files.is_some();
+    if !queued && target.contains("/websocket?secret=") {
+        drop(state);
+        let key = head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("sec-websocket-key")
+                .then(|| value.trim().to_owned())
+        });
+        websocket(stream, &target, key, state_ref);
+        return;
+    }
+    if !queued && target.starts_with("/1.0/instances/") && target.contains("/files?") {
+        let reply = guest_file(&mut state, &method, &target, &head, &body);
+        state.calls.push(Call {
+            method,
+            target,
+            if_match: None,
+            body: Value::Null,
+            response: Value::Null,
+        });
+        drop(state);
+        let _ = stream.write_all(&reply);
+        return;
+    }
     let file_requests = state
         .files
         .as_mut()
@@ -402,8 +544,18 @@ fn answer(
             if let Some(volumes) = list_custom_volumes(&state.docs, target) {
                 return FakeReply::sync(200, volumes, None);
             }
+            if let Some(images) = list_images(&state.docs, target) {
+                return FakeReply::sync(200, images, None);
+            }
             not_found()
         }
+        "POST" if exec_target(target).is_some() => exec(state, target, body),
+        "POST"
+            if split_query(target).0 == "/1.0/images" && body["source"]["type"] == "instance" =>
+        {
+            publish(state, target, body)
+        }
+        "PUT" if state_target(target).is_some() => power(state, target, body),
         "DELETE" => state
             .docs
             .remove(&canonical_target(target))
@@ -551,7 +703,9 @@ fn create(state: &mut State, target: &str, body: &Value) -> FakeReply {
     let mut stored = body.clone();
     if collection == "/1.0/instances" && body["source"]["type"] == "image" {
         stored["status"] = json!("Stopped");
-        stored["config"]["volatile.base_image"] = body["source"]["fingerprint"].clone();
+        if let Some(fingerprint) = body["source"]["fingerprint"].as_str() {
+            stored["config"]["volatile.base_image"] = json!(fingerprint);
+        }
     }
     {
         let object = stored.as_object_mut().expect("an object body");
@@ -933,4 +1087,308 @@ fn query_unescape(input: &str) -> Option<String> {
 
 fn not_found() -> FakeReply {
     FakeReply::sync(404, json!({"error": "not found"}), None)
+}
+
+/// The instance an exec request names: `/1.0/instances/<name>/exec`.
+fn exec_target(target: &str) -> Option<&str> {
+    let name = split_query(target)
+        .0
+        .strip_prefix("/1.0/instances/")?
+        .strip_suffix("/exec")?;
+    (!name.is_empty() && !name.contains('/')).then_some(name)
+}
+
+/// The instance a state change names: `/1.0/instances/<name>/state`.
+fn state_target(target: &str) -> Option<&str> {
+    let name = split_query(target)
+        .0
+        .strip_prefix("/1.0/instances/")?
+        .strip_suffix("/state")?;
+    (!name.is_empty() && !name.contains('/')).then_some(name)
+}
+
+/// The document of the instance `name` in the query of `target`.
+fn instance_key(target: &str, name: &str) -> String {
+    let query = split_query(target)
+        .1
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    format!("/1.0/instances/{name}{query}")
+}
+
+/// Starts or stops an instance at once, as a finished Incus operation leaves it.
+fn power(state: &mut State, target: &str, body: &Value) -> FakeReply {
+    let key = instance_key(target, state_target(target).unwrap_or_default());
+    let Some(doc) = state.docs.get_mut(&key) else {
+        return not_found();
+    };
+    let status = match body["action"].as_str() {
+        Some("start") => "Running",
+        Some("stop") => "Stopped",
+        _ => return FakeReply::sync(400, json!({"error": "action"}), None),
+    };
+    doc.body["status"] = json!(status);
+    doc.version += 1;
+    FakeReply::sync(200, Value::Null, None)
+}
+
+fn next_operation(state: &mut State, wait: Value) -> (String, String) {
+    state.next_op += 1;
+    let id = format!("00000000-0000-0000-0000-{:012x}", state.next_op);
+    let operation = format!("/1.0/operations/{id}");
+    state.docs.insert(
+        format!("{operation}/wait"),
+        Doc {
+            body: wait,
+            version: 1,
+            etag: false,
+            next_get: None,
+        },
+    );
+    (id, operation)
+}
+
+/// Answers an exec of a running instance with the test's handler, behind four websockets.
+fn exec(state: &mut State, target: &str, body: &Value) -> FakeReply {
+    let name = exec_target(target).unwrap_or_default().to_owned();
+    let running = state
+        .docs
+        .get(&instance_key(target, &name))
+        .is_some_and(|doc| doc.body["status"] == "Running");
+    let Some(handler) = state.exec.clone().filter(|_| running) else {
+        return FakeReply::sync(400, json!({"error": "Instance is not running"}), None);
+    };
+    let argv: Vec<String> = body["command"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part.as_str().map(str::to_owned))
+        .collect();
+    let reply = (handler.0)(&name, &argv);
+    let (id, operation) = next_operation(
+        state,
+        json!({"status": "Success", "status_code": 200, "metadata": {"return": reply.code}}),
+    );
+    let mut fds = serde_json::Map::new();
+    for (fd, channel) in [
+        ("control", Channel::Control),
+        ("0", Channel::Stdin),
+        ("1", Channel::Stdout),
+        ("2", Channel::Stderr),
+    ] {
+        let secret = format!("s{}{}", state.next_op, fd.replace("control", "c"));
+        fds.insert(fd.to_owned(), json!(secret));
+        state.sockets.insert(secret, (id.clone(), channel));
+    }
+    state.runs.insert(
+        id,
+        Run {
+            reply,
+            stdout: None,
+            stderr: None,
+        },
+    );
+    FakeReply::async_op(operation, json!({"metadata": {"fds": fds}}))
+}
+
+/// Serves one exec websocket: standard input is read to its end, then both outputs are written and closed.
+fn websocket(mut stream: UnixStream, target: &str, key: Option<String>, state: &Mutex<State>) {
+    let secret = target.split("?secret=").nth(1).unwrap_or_default();
+    let found = state.lock().expect("state").sockets.get(secret).cloned();
+    let (Some((id, channel)), Some(key)) = (found, key) else {
+        let _ = stream.write_all(b"HTTP/1.0 404 X\r\nContent-Length: 0\r\n\r\n");
+        return;
+    };
+    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+    let _ = write!(
+        stream,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    let mut socket = WebSocket::from_raw_socket(stream, Role::Server, None);
+    match channel {
+        Channel::Control => while socket.read().is_ok() {},
+        Channel::Stdout | Channel::Stderr => {
+            let mut state = state.lock().expect("state");
+            if let Some(run) = state.runs.get_mut(&id) {
+                if channel == Channel::Stdout {
+                    run.stdout = Some(socket);
+                } else {
+                    run.stderr = Some(socket);
+                }
+            }
+        }
+        Channel::Stdin => {
+            while let Ok(message) = socket.read() {
+                if matches!(message, Message::Text(_) | Message::Close(_)) {
+                    break;
+                }
+            }
+            // The command runs once both outputs are connected.
+            for _ in 0..3000 {
+                let mut held = state.lock().expect("state");
+                let ready = held
+                    .runs
+                    .get(&id)
+                    .is_some_and(|run| run.stdout.is_some() && run.stderr.is_some());
+                if ready {
+                    let run = held.runs.remove(&id).expect("a run");
+                    drop(held);
+                    for (socket, bytes) in [
+                        (run.stdout, run.reply.stdout),
+                        (run.stderr, run.reply.stderr),
+                    ] {
+                        let mut socket = socket.expect("an output socket");
+                        if !bytes.is_empty() {
+                            let _ = socket.send(Message::binary(bytes));
+                        }
+                        let _ = socket.close(None);
+                        let _ = socket.flush();
+                    }
+                    return;
+                }
+                drop(held);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+/// Publishes a stopped instance as an image with its aliases, in one operation.
+fn publish(state: &mut State, target: &str, body: &Value) -> FakeReply {
+    let query = split_query(target)
+        .1
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    let name = body["source"]["name"].as_str().unwrap_or_default();
+    let stopped = state
+        .docs
+        .get(&format!("/1.0/instances/{name}{query}"))
+        .is_some_and(|doc| doc.body["status"] == "Stopped");
+    if !stopped {
+        return FakeReply::sync(400, json!({"error": "the instance must be stopped"}), None);
+    }
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(format!("{name}{query}#{}", state.next_op).as_bytes())
+    );
+    for alias in body["aliases"].as_array().into_iter().flatten() {
+        let alias = alias["name"].as_str().unwrap_or_default();
+        let key = format!("/1.0/images/aliases/{}{query}", encode(alias));
+        if state.docs.contains_key(&key) {
+            return FakeReply::sync(409, json!({"error": "alias exists"}), None);
+        }
+        state.docs.insert(
+            key,
+            Doc {
+                body: json!({"name": alias, "target": fingerprint, "description": ""}),
+                version: 1,
+                etag: true,
+                next_get: None,
+            },
+        );
+    }
+    state.docs.insert(
+        format!("/1.0/images/{fingerprint}{query}"),
+        Doc {
+            body: json!({"fingerprint": fingerprint}),
+            version: 1,
+            etag: true,
+            next_get: None,
+        },
+    );
+    let wait = if state.publish_fails {
+        json!({"status": "Failure", "status_code": 400, "err": "the answer was lost"})
+    } else {
+        json!({"status": "Success", "status_code": 200, "metadata": {"fingerprint": fingerprint}})
+    };
+    let (_, operation) = next_operation(state, wait);
+    FakeReply::async_op(operation, json!({"status_code": 103}))
+}
+
+/// `GET /1.0/images?project=<p>&recursion=1` without a stored answer: every image of the project with the aliases that
+/// target it.
+fn list_images(docs: &BTreeMap<String, Doc>, target: &str) -> Option<Value> {
+    let (path, query) = split_query(target);
+    let project = query?.strip_suffix("&recursion=1")?;
+    if path != "/1.0/images" {
+        return None;
+    }
+    let suffix = format!("?{project}");
+    let aliases: Vec<&Value> = docs
+        .iter()
+        .filter(|(key, _)| key.starts_with("/1.0/images/aliases/") && key.ends_with(&suffix))
+        .map(|(_, doc)| &doc.body)
+        .collect();
+    let images = docs
+        .iter()
+        .filter_map(|(key, doc)| {
+            let fingerprint = key.strip_prefix("/1.0/images/")?.strip_suffix(&suffix)?;
+            (!fingerprint.contains('/')).then(|| {
+                let names: Vec<Value> = aliases
+                    .iter()
+                    .filter(|alias| alias["target"] == fingerprint)
+                    .map(|alias| json!({"name": alias["name"]}))
+                    .collect();
+                json!({"fingerprint": doc.body["fingerprint"], "aliases": names})
+            })
+        })
+        .collect();
+    Some(Value::Array(images))
+}
+
+/// Answers one file request from the guest files, as Incus's file API does.
+fn guest_file(state: &mut State, method: &str, target: &str, head: &str, body: &[u8]) -> Vec<u8> {
+    let header = |name: &str| {
+        head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+    };
+    let ok = |file: &GuestFile, content: &[u8]| {
+        let mut reply = format!(
+            "HTTP/1.0 200 OK\r\nX-Incus-type: {}\r\nX-Incus-uid: {}\r\nX-Incus-gid: {}\r\nX-Incus-mode: {:04o}\r\nContent-Length: {}\r\n\r\n",
+            file.kind, file.uid, file.gid, file.mode, content.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(content);
+        reply
+    };
+    let missing = b"HTTP/1.0 404 X\r\nContent-Length: 0\r\n\r\n".to_vec();
+    let done = b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec();
+    match method {
+        "HEAD" => state
+            .guest_files
+            .get(target)
+            .map_or(missing, |file| ok(file, b"")),
+        "GET" => state
+            .guest_files
+            .get(target)
+            .map_or(missing, |file| ok(file, &file.content)),
+        "DELETE" => match state.guest_files.remove(target) {
+            Some(_) => done,
+            None => missing,
+        },
+        "POST" => {
+            let number = |name: &str, radix| {
+                header(name)
+                    .and_then(|value| u32::from_str_radix(&value, radix).ok())
+                    .unwrap_or_default()
+            };
+            // An overwrite keeps the metadata of a file that exists.
+            let file = state
+                .guest_files
+                .entry(target.to_owned())
+                .or_insert_with(|| GuestFile {
+                    kind: header("X-Incus-type").unwrap_or_else(|| "file".into()),
+                    uid: number("X-Incus-uid", 10),
+                    gid: number("X-Incus-gid", 10),
+                    mode: number("X-Incus-mode", 8),
+                    content: Vec::new(),
+                });
+            file.content = body.to_vec();
+            done
+        }
+        _ => b"HTTP/1.0 405 X\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    }
 }

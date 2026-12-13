@@ -15,6 +15,8 @@
 //! - [`profile_ensure`], [`profile_read`]: one profile's description and admitted keys, or its absence.
 //! - [`project_ensure`]: selected configuration of one project, or its absence.
 //! - [`snapshot_ensure`]: one snapshot of one instance, or its absence.
+//! - [`Local::image_alias`], [`Local::point_image_alias`], [`Local::launch`], [`Local::power`], [`Local::publish_image`]:
+//!   local images, their aliases, and the containers that build them.
 //! - [`Local`]: the node's own Incus, for reads and for one command run in a container with its output held in memory only.
 //! - [`Inner`]: one command run inside one instance through the exec API, with its folder, user, group and environment
 //!   ([`Session`]); an instance's address and a network's address, read only.
@@ -43,6 +45,7 @@ mod exec_tests;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
 mod files;
+mod image;
 mod instance;
 mod instance_profiles;
 mod local;
@@ -56,6 +59,8 @@ mod snapshot;
 mod trust;
 mod volume;
 
+#[cfg(test)]
+mod image_tests;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]
@@ -90,6 +95,7 @@ pub use device::device_ensure;
 pub use device::Input as DeviceRequest;
 pub use exec::{plain_path, Executed, Inner, Session};
 pub use files::{FileInfo, FileKind, FileOwner, FilePath, FILE_NOT_REGULAR};
+pub use image::{AliasTarget, Builder, Power, RemoteImage};
 pub use instance::instance_ensure;
 pub use instance::{
     Input as InstanceRequest, Socket, Source as SnapshotSource, State as InstanceState,

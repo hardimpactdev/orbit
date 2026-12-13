@@ -13,6 +13,7 @@ pub mod caddy;
 pub mod check;
 pub mod database;
 pub mod egress;
+mod instance_image;
 pub mod instances;
 pub mod mailpit;
 pub mod pins;

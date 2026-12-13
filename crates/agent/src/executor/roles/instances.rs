@@ -12,8 +12,8 @@
 //! ([`Selection`]). Containers reach the internet only through the node's egress proxy on the
 //! bridge's gateway address.
 //!
-//! The pool, bridge, project and profile go through `orbit-incus` ([`converge`]). The image build
-//! and the removal stay scripts: `orbit-incus` has no image primitives.
+//! The pool, bridge, project and profile go through `orbit-incus` ([`converge`]), and so does the
+//! image build ([`build_image`]). The removal stays a script.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::DirBuilderExt;
@@ -26,11 +26,11 @@ use orbit_incus::{
 };
 use serde_json::{Value, json};
 
+use super::instance_image::{self, Definition, Pace};
 use super::{Settings, Step, access, egress, fetch, pins, render, runner, runtime};
 use crate::executor::schedules::reporter;
 use runtime::Flavor;
 
-const IMAGE: &str = include_str!("../../../../../node/scripts/instance-image.sh");
 const PREPARE: &str = include_str!("../../../../../node/instances/image-prepare.sh");
 
 /// The stock image the Instance image starts from (Orbit's `ubuntu-26.04-instance-stock`).
@@ -532,8 +532,7 @@ pub fn container_no_dns_files(prefix: &str) -> [(String, &'static str, &'static 
 
 /// What [`Step::InstanceImage`] needs to build the node's Instance image once the bridge (and
 /// therefore the node's egress proxy address `http://<gateway>:3128`) exists. Carries the embedded
-/// `prepare` and `build_script` templates so `check::plan_digest` changes whenever the image
-/// definition changes.
+/// `prepare` template so `check::plan_digest` changes whenever the image definition changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageBuild {
     pub project: String,
@@ -553,7 +552,6 @@ pub struct ImageBuild {
     /// name, so a new root builds a new image.
     pub fleet_root: Option<String>,
     pub prepare: &'static str,
-    pub build_script: &'static str,
 }
 
 impl ImageBuild {
@@ -572,7 +570,6 @@ impl ImageBuild {
             apt_egress_conf: apt_egress_conf(s),
             fleet_root: s.effective().pki.map(|p| p.root),
             prepare: PREPARE,
-            build_script: IMAGE,
         }
     }
 
@@ -601,21 +598,10 @@ impl ImageBuild {
     }
 }
 
-/// The image build script's arguments: `project stable stock prepare`, then the SHA-256 of the Fleet Root CA the image
-/// trusts.
-fn image_args(build: &ImageBuild, prepare: String) -> Vec<String> {
-    vec![
-        build.project.clone(),
-        build.image.clone(),
-        build.stock.clone(),
-        prepare,
-        build.fleet_root_sha256(),
-    ]
-}
-
-/// Builds the Instance image using the bridge's egress proxy (`http://<gateway>:3128`), then
-/// best-effort prunes superseded `<stable>-<12hex>` images in the same project not aliased as
-/// `stable` and not referenced by any container's `volatile.base_image`.
+/// Builds the Instance image using the bridge's egress proxy (`http://<gateway>:3128`)
+/// ([`instance_image::converge`]), then best-effort prunes superseded `<stable>-<12hex>` images in
+/// the same project not aliased as `stable` and not referenced by any container's
+/// `volatile.base_image`.
 pub fn build_image(build: &ImageBuild) -> Result<bool, String> {
     let gateway = crate::executor::instance::incus::bridge_address(&build.bridge)?
         .ok_or_else(|| format!("bridge {} has no IPv4 address", build.bridge))?;
@@ -624,9 +610,40 @@ pub fn build_image(build: &ImageBuild) -> Result<bool, String> {
     let dev_pkg_cache = build.flavor == Flavor::Development
         && dev_pkg_cache_supported(&local, in_container(), &build.pool)?;
     let prepare = build.render_prepare(&proxy, dev_pkg_cache);
-    let changed = runner::run_script(IMAGE, &image_args(build, prepare), None)?;
-    let pruned = prune_old_images(&local, &build.project, &build.image);
+    converge_image(&local, build, &prepare, &Pace::node())
+}
+
+/// Builds or keeps the image of `build` with the rendered `prepare` script and points its stable
+/// alias at it; prunes only once the stable alias reads back at the current image.
+fn converge_image(
+    local: &Local,
+    build: &ImageBuild,
+    prepare: &str,
+    pace: &Pace,
+) -> Result<bool, String> {
+    let fleet_root_sha256 = build.fleet_root_sha256();
+    let changed = instance_image::converge(
+        local,
+        &image_definition(build, prepare, &fleet_root_sha256),
+        pace,
+    )?;
+    let pruned = prune_old_images(local, &build.project, &build.image);
     Ok(changed || !pruned.is_empty())
+}
+
+/// What names and makes the image of `build` with the rendered `prepare` script.
+fn image_definition<'a>(
+    build: &'a ImageBuild,
+    prepare: &'a str,
+    fleet_root_sha256: &'a str,
+) -> Definition<'a> {
+    Definition {
+        project: &build.project,
+        stable: &build.image,
+        stock: &build.stock,
+        prepare,
+        fleet_root_sha256,
+    }
 }
 
 /// Best-effort pruning of stale `<dir>/*.deb` files not in `keep`.
@@ -3595,8 +3612,10 @@ mod tests {
         // The root installs before the image's packages are cleaned, and the key never reaches the image.
         assert!(p.find("update-ca-certificates").unwrap() < p.find("apt-get clean").unwrap());
         assert!(!p.contains("KEY") && !p.contains("INTERMEDIATE"));
-        let args = image_args(&build, String::new());
-        assert_eq!(args[4], orbit_proto::pki::sha256_hex(root.as_bytes()));
+        assert_eq!(
+            build.fleet_root_sha256(),
+            orbit_proto::pki::sha256_hex(root.as_bytes())
+        );
         // A new root changes the plan, so the role converges and builds again.
         let other = ImageBuild::from_settings(&with_root("OTHER"), Flavor::Production);
         let again = ImageBuild::from_settings(&with_root(root), Flavor::Production);
@@ -3604,31 +3623,43 @@ mod tests {
             crate::executor::roles::check::plan_digest(&[Step::InstanceImage(Box::new(b))])
         };
         assert_ne!(digest(other.clone()), digest(again.clone()));
-        assert_ne!(
-            image_args(&other, String::new())[4],
-            image_args(&again, String::new())[4]
-        );
+        assert_ne!(other.fleet_root_sha256(), again.fleet_root_sha256());
         // Without a PKI the image installs no root.
         let bare = prepare(&settings("orbit"), Flavor::Development);
         assert!(!bare.contains("fleet-root"));
+    }
+
+    /// The image builds in the Instance project the host step makes for the flavor's containers,
+    /// which is where its reserved build container names live.
+    #[test]
+    fn the_image_builds_in_the_host_steps_instance_project() {
+        let mut configured = settings("orbit");
+        configured.instance_project = Some("orbit-dev".into());
+        for (s, flavor) in [
+            (settings("orbit"), Flavor::Development),
+            (settings("orbit"), Flavor::Production),
+            (configured, Flavor::Development),
+        ] {
+            let steps = install(&s, flavor);
+            let host = steps.iter().find_map(|step| match step {
+                Step::InstanceHost(host) => Some(host.project.clone()),
+                _ => None,
+            });
+            let image = steps.iter().find_map(|step| match step {
+                Step::InstanceImage(image) => Some(image.project.clone()),
+                _ => None,
+            });
+            assert_eq!(image, host, "{flavor:?}");
+            assert_eq!(image, Some(project(&s, flavor)));
+        }
     }
 
     /// The image's name (`<stable>-<digest>`) follows the root's SHA-256: the same build with another root publishes
     /// another image.
     #[test]
     fn the_image_name_changes_with_the_fleet_root() {
-        let alias = |root: &str| {
-            let (ok, _, err, log) = image_build_trusting(0, root);
-            assert!(ok, "{err}");
-            log.lines()
-                .find_map(|l| {
-                    l.strip_prefix("incus publish ")?
-                        .split(" --alias ")
-                        .nth(1)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| panic!("{log}"))
-        };
+        let build = ImageBuild::from_settings(&settings("orbit"), Flavor::Development);
+        let alias = |root: &str| image_definition(&build, "true", root).versioned_alias();
         let a = alias(&"a".repeat(64));
         assert_eq!(a, alias(&"a".repeat(64)));
         assert_ne!(a, alias(&"b".repeat(64)));
@@ -3636,138 +3667,18 @@ mod tests {
     }
 
     #[test]
-    fn image_build_plan_digest_tracks_prepare_and_build_scripts() {
+    fn image_build_plan_digest_tracks_the_prepare_script_and_the_stock_image() {
         let s = settings("orbit");
         let base = ImageBuild::from_settings(&s, Flavor::Development);
         let mut changed_prepare = base.clone();
         changed_prepare.prepare = "changed";
         let mut changed_script = base.clone();
-        changed_script.build_script = "changed";
+        changed_script.stock = "images:ubuntu/27.04".into();
         let digest = |b: ImageBuild| {
             crate::executor::roles::check::plan_digest(&[Step::InstanceImage(Box::new(b))])
         };
         assert_ne!(digest(base.clone()), digest(changed_prepare));
         assert_ne!(digest(base), digest(changed_script));
-    }
-
-    /// Runs the image build with a stub `incus` whose build container has no DNS and whose `apt-get update` fails
-    /// `apt_failures` times before it reaches the archive (through the proxy), and a stub `sleep`. Answers the exit
-    /// status, stdout, stderr and the `incus` calls.
-    fn image_build(apt_failures: u32) -> (bool, String, String, String) {
-        image_build_trusting(apt_failures, "")
-    }
-
-    /// [`image_build`] for an image that trusts the Fleet Root CA whose SHA-256 is `fleet_root`.
-    fn image_build_trusting(apt_failures: u32, fleet_root: &str) -> (bool, String, String, String) {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("orbit-image-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let stub = |name: &str, script: &str| {
-            let path = dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\nd={}\n{script}", dir.display())).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        stub(
-            "incus",
-            &format!(
-                r#"echo "incus $*" >> "$d/log"
-case "$*" in
-"image info orbit-instance-"*) [ -e "$d/published" ] && echo 'Fingerprint: f00d' ;;
-"image info orbit-instance "*) ;;
-"publish "*) touch "$d/published" ;;
-"file push "*) echo "pushed $(wc -c) bytes" >> "$d/log" ;;
-"exec "*getent*) exit 2 ;;
-"exec "*"apt-get update"*)
-  n=$(cat "$d/tries" 2>/dev/null || echo 0); echo $((n + 1)) > "$d/tries"
-  [ "$n" -ge {apt_failures} ] || {{ echo 'Temporary failure resolving archive.ubuntu.com'; exit 100; }} ;;
-esac
-exit 0
-"#
-            ),
-        );
-        stub("sleep", "exit 0\n");
-        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
-        let out = std::process::Command::new("sh")
-            .args([
-                "-c",
-                IMAGE,
-                "sh",
-                "orbit-instances",
-                "orbit-instance",
-                STOCK_IMAGE,
-                "true",
-                fleet_root,
-            ])
-            .env("PATH", path)
-            .output()
-            .unwrap();
-        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
-        std::fs::remove_dir_all(&dir).ok();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-            log,
-        )
-    }
-
-    #[test]
-    fn the_image_build_needs_no_dns_and_retries_the_package_index_through_the_proxy() {
-        let (ok, out, err, log) = image_build(3);
-        assert!(ok, "{err}");
-        assert_eq!(out, "changed\n");
-        assert!(!log.contains("getent"), "{log}");
-        let index = log.lines().filter(|l| l.contains("apt-get update")).count();
-        assert_eq!(index, 4, "{log}");
-        assert!(log.contains("--env DEBIAN_FRONTEND=noninteractive -- apt-get update -q"));
-        let publish = log.find("incus publish").unwrap();
-        assert!(log.find("sh -c true").unwrap() < publish);
-        assert!(
-            log.contains("incus image alias create --project orbit-instances orbit-instance f00d")
-        );
-    }
-
-    /// The booted build container holds its machine-id mounted read-only until systemd commits it, so the build
-    /// empties the file on the stopped container's disk before it publishes, and the prepare script never writes it.
-    #[test]
-    fn the_image_build_empties_the_machine_id_of_the_stopped_container() {
-        let (ok, _, err, log) = image_build(0);
-        assert!(ok, "{err}");
-        let push = "incus file push --project orbit-instances --uid 0 --gid 0 --mode 0444 - \
-                    orbit-instance-";
-        let at = log.find(push).unwrap_or_else(|| panic!("{log}"));
-        let line = log[at..].lines().next().unwrap();
-        assert!(line.ends_with("-build/etc/machine-id"), "{line}");
-        assert!(log[at..].lines().nth(1) == Some("pushed 0 bytes"), "{log}");
-        assert!(log.find("incus stop").unwrap() < at, "{log}");
-        assert!(at < log.find("incus publish").unwrap(), "{log}");
-        let prepare = prepare(&settings("orbit"), Flavor::Development);
-        let writes = prepare
-            .lines()
-            .filter(|l| !l.starts_with('#') && l.contains(" /etc/machine-id"));
-        assert_eq!(writes.count(), 0, "{prepare}");
-    }
-
-    #[test]
-    fn an_image_build_without_a_package_index_fails_and_removes_its_container() {
-        let (ok, _, err, log) = image_build(u32::MAX);
-        assert!(!ok);
-        assert!(
-            err.contains("cannot read the package index through its proxy"),
-            "{err}"
-        );
-        assert!(err.contains("Temporary failure resolving"), "{err}");
-        assert_eq!(
-            log.lines().filter(|l| l.contains("apt-get update")).count(),
-            30
-        );
-        assert!(!log.contains("incus publish"));
-        assert!(
-            log.lines()
-                .last()
-                .unwrap()
-                .starts_with("incus delete --force")
-        );
     }
 
     /// A fake Incus holding the development host's project and pool, and the removal that acts on them.
@@ -4015,99 +3926,30 @@ exit 0
     }
 
     /// No image carries the runtime: development and production image builds take the same arguments.
+    /// The booted build container holds its machine-id mounted read-only until systemd commits it,
+    /// so the build empties the file on the stopped container's disk and the prepare script never
+    /// writes it.
+    #[test]
+    fn the_prepare_script_never_writes_the_machine_id() {
+        let prepare = prepare(&settings("orbit"), Flavor::Development);
+        let writes = prepare
+            .lines()
+            .filter(|l| !l.starts_with('#') && l.contains(" /etc/machine-id"));
+        assert_eq!(writes.count(), 0, "{prepare}");
+    }
+
     #[test]
     fn no_image_bakes_the_runtime() {
         let s = settings("orbit");
         for flavor in [Flavor::Development, Flavor::Production] {
             let build = ImageBuild::from_settings(&s, flavor);
-            let args = image_args(&build, "prepare".into());
-            assert_eq!(args.len(), 5);
-            assert_eq!(args[4], "");
+            assert_eq!(build.fleet_root_sha256(), "");
+            assert_eq!(build.stock, STOCK_IMAGE);
             assert_eq!(
                 build.shared_vp_home,
                 "/opt/orbit-runtime/current/vite-plus-home"
             );
         }
-        assert!(IMAGE.contains(r#""$stock" "$prepare" "$fleet_root""#));
-        assert!(!IMAGE.contains("tar -C /"));
-    }
-
-    /// Runs `instance-image.sh` with a built image already present and a stub `incus`, whose stable alias points at
-    /// `stable` (none when empty). Answers (output, the stub's non-read calls).
-    fn run_image_script(stable: &str) -> (String, Vec<String>) {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("calls");
-        let incus = dir.path().join("incus");
-        std::fs::write(
-            &incus,
-            format!(
-                "#!/bin/sh\n\
-                 if [ \"$1 $2\" = \"image info\" ]; then\n\
-                 \tif [ \"$3\" = orbit-instance ]; then [ -z '{stable}' ] || echo 'Fingerprint: {stable}'; else echo 'Fingerprint: fresh'; fi\n\
-                 \texit 0\n\
-                 fi\n\
-                 printf '%s\\n' \"$*\" >> {log}\n",
-                log = log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&incus, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!(
-            "{}:{}",
-            dir.path().display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let out = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                IMAGE,
-                "image",
-                "p",
-                "orbit-instance",
-                "images:ubuntu",
-                "prepare",
-                "",
-            ])
-            .env("PATH", path)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let calls = std::fs::read_to_string(&log).unwrap_or_default();
-        (
-            String::from_utf8(out.stdout).unwrap(),
-            calls.lines().map(str::to_owned).collect(),
-        )
-    }
-
-    /// The stable alias moves to a new image in one `PUT`, never a delete then a create that leaves a window without
-    /// it; only a missing alias is created, and an alias already at the image is left alone.
-    #[test]
-    fn the_image_script_moves_the_stable_alias_atomically() {
-        let (out, calls) = run_image_script("old");
-        assert_eq!(out, "changed\n");
-        assert_eq!(
-            calls,
-            [
-                r#"query -X PUT /1.0/images/aliases/orbit-instance?project=p --data {"target": "fresh", "description": ""}"#
-            ]
-        );
-
-        let (out, calls) = run_image_script("");
-        assert_eq!(out, "changed\n");
-        assert_eq!(
-            calls,
-            ["image alias create --project p orbit-instance fresh"]
-        );
-
-        let (out, calls) = run_image_script("fresh");
-        assert_eq!(out, "unchanged\n");
-        assert!(calls.is_empty(), "{calls:?}");
-        assert!(!IMAGE.contains("alias delete"));
     }
 
     /// A container records its PHP and Bun minors in its Incus configuration and its `PATH` names them first.
@@ -6087,6 +5929,227 @@ exit 0
                 format!("/1.0/images/{unused_old_fp}?project=orbit-instances"),
                 format!("/1.0/images/{failing_old_fp}?project=orbit-instances"),
             ]
+        );
+    }
+
+    /// A build that ends with the stable alias read back at the new image prunes superseded images
+    /// no container uses and keeps the ones a container was made from; a failed build prunes nothing.
+    #[test]
+    fn a_new_image_retires_unused_old_images_and_a_failed_build_retires_none() {
+        let old_used = "b".repeat(64);
+        let old_unused = "c".repeat(64);
+        let project = "orbit-instances";
+        let seed = |fake: &orbit_incus::fake::Fake| {
+            for (fp, alias) in [
+                (&old_used, "orbit-instance-222222222222"),
+                (&old_unused, "orbit-instance-333333333333"),
+            ] {
+                fake.insert(
+                    &format!("/1.0/images/{fp}?project={project}"),
+                    json!({"fingerprint": fp}),
+                );
+                fake.insert(
+                    &format!("/1.0/images/aliases/{alias}?project={project}"),
+                    json!({"name": alias, "target": fp, "description": ""}),
+                );
+            }
+            fake.insert(
+                &format!("/1.0/images/aliases/orbit-instance?project={project}"),
+                json!({"name": "orbit-instance", "target": old_used, "description": ""}),
+            );
+            fake.insert(
+                &format!("/1.0/instances?project={project}&recursion=1"),
+                json!([{"name": "instance-1", "config": {"volatile.base_image": old_used}}]),
+            );
+        };
+        let build = ImageBuild::from_settings(&settings("orbit"), Flavor::Development);
+        let pace = Pace {
+            deadline: Instant::now() + Duration::from_secs(60),
+            index_attempts: 2,
+            index_pause: Duration::ZERO,
+            index_limit: Duration::from_secs(30),
+        };
+        let builder = format!(
+            "{}-build",
+            image_definition(&build, "true", "").versioned_alias()
+        );
+        let machine_id =
+            format!("/1.0/instances/{builder}/files?project={project}&path=%2Fetc%2Fmachine-id");
+
+        for (exit, built) in [(1, false), (0, true)] {
+            let fake = orbit_incus::fake::Fake::new();
+            seed(&fake);
+            fake.on_exec(move |_, _| orbit_incus::fake::ExecReply {
+                code: exit,
+                ..Default::default()
+            });
+            fake.put_guest_file(&machine_id, (0, 0, 0o444), b"id\n");
+            let local = Local::at(&fake.socket());
+            let result = converge_image(&local, &build, "true", &pace);
+            assert_eq!(result.is_ok(), built, "{result:?}");
+            let image = |fp: &str| fake.doc(&format!("/1.0/images/{fp}?project={project}"));
+            assert!(image(&old_used).is_some(), "a used image stays");
+            assert_eq!(image(&old_unused).is_none(), built);
+            let stable = fake
+                .doc(&format!(
+                    "/1.0/images/aliases/orbit-instance?project={project}"
+                ))
+                .expect("the stable alias");
+            if built {
+                assert_ne!(stable["target"], json!(old_used));
+                assert!(image(stable["target"].as_str().expect("a target")).is_some());
+            } else {
+                assert_eq!(stable["target"], json!(old_used));
+                assert!(
+                    !fake
+                        .calls()
+                        .iter()
+                        .any(|c| c.method == "DELETE" && c.target.starts_with("/1.0/images/"))
+                );
+            }
+        }
+    }
+
+    /// Builds real images through the Incus at `ORBIT_TEST_INCUS_IMAGE_SOCKET` in its project
+    /// `orbit-instances`, under the private stable alias `orbit-proof-instance`, with the node's
+    /// rendered prepare script made unique by `ORBIT_TEST_INCUS_IMAGE_NONCE` so no cached image
+    /// hides the build: a full build publishes, a repeat changes nothing, a build cut off by its
+    /// deadline or a failing prepare script keeps the last good image and leaves no container, a
+    /// build beside an unmarked container in its reserved `-build` name takes the next name and
+    /// leaves it, and a new definition retires the unused old image. Run it only on a disposable
+    /// Incus whose project is the test's own.
+    #[test]
+    #[ignore = "builds real images; needs a disposable Incus named by ORBIT_TEST_INCUS_IMAGE_SOCKET"]
+    fn a_real_incus_builds_repeats_and_retires_the_instance_image() {
+        let socket = std::env::var("ORBIT_TEST_INCUS_IMAGE_SOCKET").expect("the socket");
+        let proxy = std::env::var("ORBIT_TEST_INCUS_IMAGE_PROXY").expect("the egress proxy");
+        let nonce = std::env::var("ORBIT_TEST_INCUS_IMAGE_NONCE").expect("a nonce");
+        let mut build = ImageBuild::from_settings(&settings("orbit"), Flavor::Development);
+        build.image = "orbit-proof-instance".into();
+        let local = Local::at(&socket);
+        let rendered = build.render_prepare(&proxy, false);
+        let prepare = |round: &str| format!("{rendered}# proof {nonce} {round}\n");
+        let builder = |prepare: &str| {
+            format!(
+                "{}-build",
+                image_definition(&build, prepare, "").versioned_alias()
+            )
+        };
+        let stable = |deadline| {
+            local
+                .image_alias(&build.project, &build.image, deadline)
+                .expect("a read")
+                .map(|alias| alias.fingerprint)
+        };
+        let soon = || Instant::now() + Duration::from_secs(30);
+
+        let first = prepare("1");
+        let started = Instant::now();
+        assert_eq!(
+            converge_image(&local, &build, &first, &Pace::node()),
+            Ok(true)
+        );
+        eprintln!("build: {:?}", started.elapsed());
+        let good = stable(soon()).expect("the stable alias");
+        let started = Instant::now();
+        assert_eq!(
+            converge_image(&local, &build, &first, &Pace::node()),
+            Ok(false)
+        );
+        eprintln!("repeat: {:?}", started.elapsed());
+
+        let second = prepare("2");
+        let cut = Pace {
+            deadline: Instant::now() + Duration::from_secs(20),
+            ..Pace::node()
+        };
+        let started = Instant::now();
+        let error = converge_image(&local, &build, &second, &cut).expect_err("a cut-off build");
+        eprintln!("cut off after {:?}: {error}", started.elapsed());
+        assert_eq!(stable(soon()), Some(good.clone()));
+        assert!(
+            local
+                .builder(&build.project, &builder(&second), soon())
+                .expect("a read")
+                .is_none()
+        );
+
+        // A prepare script that fails ends the build with its error and keeps the last good image.
+        let failing = format!("echo proof {nonce} failing >&2\nexit 3\n");
+        let started = Instant::now();
+        let error =
+            converge_image(&local, &build, &failing, &Pace::node()).expect_err("a failed prepare");
+        eprintln!("failed prepare after {:?}: {error}", started.elapsed());
+        assert!(
+            error.contains("failed with exit 3") && error.contains("failing"),
+            "{error}"
+        );
+        assert_eq!(stable(soon()), Some(good.clone()));
+        assert!(
+            local
+                .builder(&build.project, &builder(&failing), soon())
+                .expect("a read")
+                .is_none()
+        );
+
+        // A container without the build's mark holds the reserved `-build` name, as an interrupted
+        // run of the old script would leave it: the build takes the next reserved name and leaves it.
+        let unknown = builder(&second);
+        let stock = orbit_incus::RemoteImage::parse(&build.stock).expect("the stock image");
+        local
+            .launch(
+                &build.project,
+                &unknown,
+                &stock,
+                &BTreeMap::new(),
+                soon() + Duration::from_secs(120),
+            )
+            .expect("an unmarked container");
+        let started = Instant::now();
+        assert_eq!(
+            converge_image(&local, &build, &second, &Pace::node()),
+            Ok(true)
+        );
+        eprintln!(
+            "rebuild beside an unknown container: {:?}",
+            started.elapsed()
+        );
+        let held = local
+            .builder(&build.project, &unknown, soon())
+            .expect("a read")
+            .expect("the unknown container stays");
+        assert_eq!(held.status, "Running");
+        assert!(!held.config.contains_key(instance_image::BUILDER_KEY));
+        let versioned = image_definition(&build, &second, "").versioned_alias();
+        for name in instance_image::builder_names(&versioned).iter().skip(1) {
+            assert!(
+                local
+                    .builder(&build.project, name, soon())
+                    .expect("a read")
+                    .is_none(),
+                "{name}"
+            );
+        }
+        // The test made the unknown container, so the test removes it.
+        local
+            .power(&build.project, &unknown, orbit_incus::Power::Kill, soon())
+            .expect("a kill");
+        local
+            .delete_instance(&build.project, &unknown, soon())
+            .expect("a delete");
+        let current = stable(soon()).expect("the stable alias");
+        assert_ne!(current, good);
+        assert_eq!(local.image_exists(&build.project, &good, soon()), Ok(false));
+        assert_eq!(
+            local.image_exists(&build.project, &current, soon()),
+            Ok(true)
+        );
+        assert_eq!(
+            local
+                .image_alias(&build.project, &versioned, soon())
+                .expect("a read")
+                .map(|alias| alias.fingerprint),
+            Some(current)
         );
     }
 
