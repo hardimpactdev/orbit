@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib.parse import quote
 
 import publishing
 
@@ -80,29 +81,81 @@ def commit_tree(sha):
     return api(f"git/commits/{sha}")["tree"]["sha"]
 
 
+def carries(tree, trusted):
+    """`tree` holds main's own copy of every trusted input."""
+    entries = {}
+    return all(object_at(tree, path, entries) == sha for path, sha in trusted.items())
+
+
 def runs_mains_ci(run, trusted):
     """The run's commit carries main's CI definition, so its artifact name and Required checks are main's own."""
-    head_tree = commit_tree(run["head_sha"])
-    entries = {}
-    return all(object_at(head_tree, path, entries) == sha for path, sha in trusted.items())
+    return carries(commit_tree(run["head_sha"]), trusted)
 
 
-def tested_for_main(run, tree, repo):
-    """Whether the run tested `tree` on its way into main."""
+# Events that move a pull request to another base (issue events API; the timeline API omits them).
+RETARGETS = {"base_ref_changed", "automatic_base_change_succeeded", "automatic_base_change_failed"}
+COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def tested_merge(run, repo):
+    """The pull request number and merge commit GitHub recorded for the exact run attempt, or None.
+
+    For a pull_request run GitHub resolves ci.yml's local reusable workflows (`./.github/...`) at
+    the commit the run checked out, refs/pull/N/merge, and records each call on the attempt."""
+    attempt = api(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}")
+    if (attempt.get("id") != run["id"] or attempt.get("run_attempt") != run["run_attempt"]
+            or attempt.get("head_sha") != run["head_sha"] or attempt.get("event") != "pull_request"
+            or attempt.get("path") != WORKFLOW):
+        return None
+    callees = {path for path in TRUSTED if path.startswith(".github/workflows/") and path != WORKFLOW}
+    found = set()
+    for call in attempt.get("referenced_workflows") or []:
+        ref, sha = call.get("ref") or "", call.get("sha") or ""
+        number = re.fullmatch(r"refs/pull/([1-9][0-9]*)/merge", ref)
+        prefix = f"{repo}/"
+        path = call.get("path") or ""
+        callee = path[len(prefix):-len(f"@{sha}")] if path.startswith(prefix) and path.endswith(f"@{sha}") else None
+        # Every call is a local one of main's, recorded at the merge commit: one pull request, one commit.
+        if not (number and COMMIT.fullmatch(sha) and callee in callees):
+            return None
+        found.add((int(number[1]), sha))
+    return found.pop() if len(found) == 1 else None
+
+
+def tested_for_main(run, tree, base_tree, repo, trusted):
+    """Whether the run tested `tree` against `base_tree`, with main's CI, on a pull request that only ever targeted main."""
     if run["event"] == "merge_group":
         # GitHub names a merge group's branch gh-readonly-queue/<base>/...; its commit is the tree it tested.
         return (run.get("head_branch") or "").startswith(f"gh-readonly-queue/{BRANCH}/") and commit_tree(run["head_sha"]) == tree
     head_repository = (run.get("head_repository") or {}).get("full_name")
-    if run["event"] != "pull_request" or head_repository != repo:
+    branch, head = run.get("head_branch") or "", run["head_sha"]
+    if run["event"] != "pull_request" or head_repository != repo or not branch or not COMMIT.fullmatch(head):
         return False
-    for listed in run.get("pull_requests") or []:
-        pull = api(f"pulls/{listed['number']}")
-        # The pull request's merge commit is the tree the run tested (refs/pull/N/merge), and after the merge main's commit.
-        merge = pull.get("merge_commit_sha")
-        if (pull["base"]["ref"] == BRANCH and pull["base"]["repo"]["full_name"] == repo
-                and pull["head"]["sha"] == run["head_sha"] and merge and commit_tree(merge) == tree):
-            return True
-    return False
+    if not (recorded := tested_merge(run, repo)):
+        return False
+    number, merge = recorded
+    if any(listed["number"] != number for listed in run.get("pull_requests") or []):
+        return False
+    # The run's branch has exactly one pull request ever, and it is the one GitHub recorded.
+    owner = repo.split("/")[0]
+    pulls = [pull for page in pages(f"pulls?state=all&head={quote(f'{owner}:{branch}', safe='')}&per_page=100")
+             for pull in page]
+    if len(pulls) != 1 or pulls[0]["number"] != number:
+        return False
+    pull = api(f"pulls/{number}")
+    landed = pull.get("merge_commit_sha")
+    if not (pull["number"] == number and pull["base"]["ref"] == BRANCH and pull["base"]["repo"]["full_name"] == repo
+            and pull["head"]["ref"] == branch and (pull["head"].get("repo") or {}).get("full_name") == repo
+            and pull["head"]["sha"] == head and landed and commit_tree(landed) == tree):
+        return False
+    # Its base never changed, so the merge the run tested was into main.
+    if any(event.get("event") in RETARGETS for page in pages(f"issues/{number}/events?per_page=100") for event in page):
+        return False
+    # The recorded merge is main's base and this head, with exactly the tree, base tree and CI the proof names.
+    commit = api(f"git/commits/{merge}")
+    parents = [parent["sha"] for parent in commit.get("parents") or []]
+    return (commit["tree"]["sha"] == tree and len(parents) == 2 and parents[1] == head
+            and commit_tree(parents[0]) == base_tree and carries(tree, trusted))
 
 
 def proved(tree, base_tree, plan_digest):
@@ -116,13 +169,14 @@ def proved(tree, base_tree, plan_digest):
                 continue
             run_id = artifact["workflow_run"]["id"]
             run = api(f"actions/runs/{run_id}")
-            if run["path"] != WORKFLOW or not tested_for_main(run, tree, repo):
+            if run["path"] != WORKFLOW or run.get("id") != run_id:
                 continue
             # A run whose commit changes the CI definition could name and pass any proof it likes.
             if trusted is None:
                 entries = {}
                 trusted = {path: object_at(base_tree, path, entries) for path in TRUSTED}
-            if None in trusted.values() or not runs_mains_ci(run, trusted):
+            if (None in trusted.values() or not tested_for_main(run, tree, base_tree, repo, trusted)
+                    or not runs_mains_ci(run, trusted)):
                 continue
             attempt = run["run_attempt"]
             for jobs in pages(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"):
