@@ -29,6 +29,22 @@ npx mint validate
 npx mint broken-links
 ```
 
+## OpenAPI document
+
+`openapi.json` is the one copy of the Gateway's API document. The Gateway serves these bytes. Most of it is written by hand. The exporter in `contracts/gateway-openapi` writes two kinds of slot from Rust definitions in `contracts/gateway-operations`:
+
+- the operations defined there (`conn:environment:session` and `operation:show`), each marked with `x-orbit-http-only`
+- the component schemas their wire types derive (`ConnHeldSession`, `Operation`, `OperationEnvelope`, `OperationStatus` and `ErrorResponse`)
+
+Edit those in Rust, never in this file. The exporter replaces a hand edit there, and `--check` reports it as drift. Every other path and component is still edited here. Run from `contracts/` after changing either side:
+
+```bash
+cargo run --locked -p orbit-gateway-openapi -- --write   # rewrites the owned slots of docs/openapi.json
+cargo run --locked -p orbit-gateway-openapi -- --check   # fails, listing JSON pointers, unless the file is the exporter's output
+```
+
+The exporter works offline and reads no Gateway. It refuses an owned route the document lacks, a route defined twice, an owned `operationId` in another slot, a leftover derived operation, a path no operation owns, a missing component and a `$ref` that does not resolve.
+
 ## Flow charts
 
 A chart is drawn and agreed before its operation is implemented. After editing a chart or its placement on a page, run from the repository root:

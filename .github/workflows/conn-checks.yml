@@ -6,7 +6,9 @@ name: Conn checks
 # (contracts/check-gateway-api.sh: the candidate Gateway's served document through the generated
 # conn-gateway-api and the hand-written conn-orbit clients, against the shared fixtures), the
 # contracts/ workspace with the Cargo dependency boundary check, the decode-check fixture, and the
-# Conn docs. Panel steps come from monorepo/check.py, the same runner agents use.
+# Conn docs, and the TypeScript bridge contract (contracts/typescript/check.sh: offline, on the
+# panels lane's Node 24 and pinned Bun). Panel steps come from monorepo/check.py, the same runner
+# agents use.
 
 on:
   workflow_call:
@@ -22,6 +24,9 @@ on:
         type: boolean
         default: false
       overlay:
+        type: boolean
+        default: false
+      typescript:
         type: boolean
         default: false
       gateway_api:
@@ -49,7 +54,7 @@ env:
 jobs:
   panels:
     name: Panels
-    if: inputs.panels != '[]' || inputs.bundle || inputs.panel_starter || inputs.overlay
+    if: inputs.panels != '[]' || inputs.bundle || inputs.panel_starter || inputs.overlay || inputs.typescript
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -74,6 +79,11 @@ jobs:
           args=()
           [[ "$BUNDLE" == true ]] && args+=(--bundle)
           CONN_BUN="$(command -v bun)" python3 monorepo/check.py panels "${args[@]}" -- "${panels[@]}"
+      # Offline: the checked-in export is docs/openapi.json's, tsc, the runtime tests and the
+      # negative proofs, after a frozen install. check.py refuses a Bun other than the lane's pin.
+      - name: TypeScript bridge contract
+        if: inputs.typescript
+        run: CONN_BUN="$(command -v bun)" python3 monorepo/check.py typescript
       - name: Panel starter
         if: inputs.panel_starter
         run: CONN_BUN="$(command -v bun)" python3 monorepo/check.py panels -- tools/panel-starter
@@ -106,12 +116,14 @@ jobs:
         with:
           node-version: 24
       # Each crate builds from its own folder with its own pin: Orbit's root for the Gateway,
-      # conn/ for conn-orbit and conn/apps/server for conn-gateway-api and decode-check.
+      # conn/ for conn-orbit, conn/apps/server for conn-gateway-api and decode-check, and contracts/
+      # for step 0's exporter (the script runs `cargo fetch --locked` there first, explicitly, then
+      # every exporter run offline).
       - name: Install the pinned toolchains
         working-directory: .
         run: |
           set -euo pipefail
-          for dir in . conn conn/apps/server; do
+          for dir in . contracts conn conn/apps/server; do
             channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$dir/rust-toolchain.toml")
             rustup toolchain install "$channel" --profile minimal --no-self-update
             (cd "$dir" && rustup show active-toolchain)
@@ -162,6 +174,19 @@ jobs:
       - name: test
         working-directory: contracts
         run: cargo test --locked
+      # The exporter's offline negative proofs (a retyped or added wire field changes exactly its
+      # slots; a removed definition stops the export). check-shape.sh sets CARGO_NET_OFFLINE, so
+      # the locked dependencies are fetched first: a cold runner has none. It builds the exporter
+      # alone in contracts/target/check-shape, not the Gateway. The api job runs
+      # check-gateway-api.sh --no-negative, so this is the only hosted run of these proofs.
+      - name: Exporter shape proofs (contracts/gateway-openapi/check-shape.sh)
+        working-directory: contracts
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          gateway-openapi/check-shape.sh | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Boundary check unit tests
         run: python3 -m unittest contracts/test_check_boundaries.py
       - name: Cargo dependency boundaries
@@ -205,7 +230,7 @@ jobs:
           API: ${{ needs.api.result }}
           CONTRACTS: ${{ needs.contracts.result }}
           DOCS: ${{ needs.docs.result }}
-          WANT_PANELS: ${{ inputs.panels != '[]' || inputs.bundle || inputs.panel_starter || inputs.overlay }}
+          WANT_PANELS: ${{ inputs.panels != '[]' || inputs.bundle || inputs.panel_starter || inputs.overlay || inputs.typescript }}
           WANT_API: ${{ inputs.gateway_api || inputs.decode_check }}
           WANT_CONTRACTS: ${{ inputs.contracts }}
           WANT_DOCS: ${{ inputs.docs }}

@@ -1,9 +1,10 @@
 //! The shared held-session machine, driven by a scripted transport on a fake monotonic clock.
 //! Answers come from `contracts/conn-session.json` or are synthetic; nothing touches a network.
 //!
-//! `contracts/check-gateway-api.sh` step 5d drops the session's documented 502 and expects only
-//! `conn_environment_session_decodes_every_documented_failure` (tests/pin.rs) to fail, so the
-//! 502 case here follows whatever the generated operation documents.
+//! The machine decodes with the Rust definitions in `contracts/gateway-operations`, not with the
+//! document, so a document without the session's 502 does not change what it does here:
+//! `tests/contract.rs` catches that. `session_failed_502_ends_the_read_as_upstream_failed` is the
+//! one test here that a broken 502 decoding fails.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -12,8 +13,8 @@ use conn_gateway_api::held_session::{
     AccessToken, ErrorCode, HeldSession, HeldSessionFlow, HoldError, HoldTarget, Malformed,
     Mismatch, OperationId, PENDING_INTERVAL, Stage, Step,
 };
-use conn_gateway_api::ops::{ConnEnvironmentSession, OperationShow};
-use conn_gateway_api::{AuthKind, GatewayOperation, Method};
+use conn_gateway_api::{AuthKind, Method};
+use orbit_gateway_operations::{conn_environment_session as session, operation_show as show};
 use serde_json::{Value, json};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
@@ -170,19 +171,42 @@ fn error_answer(code: &str, message: &str) -> Value {
 }
 
 #[test]
-fn request_shapes_come_from_the_generated_operations() {
+fn request_shapes_come_from_the_rust_definitions() {
     let (_, trace) = drive(target(), None, [(SESSION_PATH, case(&contract(), "held"))]);
     assert_eq!(
-        ConnEnvironmentSession::PATH_TEMPLATE,
+        session::OPERATION.path,
         "/api/v1/conn/environments/{environment}/session",
         "session route"
     );
     assert_eq!(
-        OperationShow::PATH_TEMPLATE,
+        show::OPERATION.path,
         "/api/v1/operations/{id}",
         "operation route"
     );
     assert_eq!(trace.sent.len(), 1, "one read");
+    let now = Instant::now();
+    let mut flow = HeldSessionFlow::new(target(), now, None);
+    let Step::Send(request) = flow.start(now) else {
+        panic!("starts with a read");
+    };
+    assert_eq!(
+        request.operation_id, "conn-environment-session",
+        "session operationId"
+    );
+    let pending = serde_json::to_vec(&contract()["pending"]["answer"]).expect("encodes");
+    let Step::Wait(wait) = flow.on_response(now, 202, &pending) else {
+        panic!("waits poll_after_seconds before following the Operation");
+    };
+    let Step::Send(request) = flow.on_waited(now + wait) else {
+        panic!("follows the Operation");
+    };
+    assert_eq!(request.operation_id, "operation-show", "show operationId");
+    assert_eq!(
+        (request.method, request.auth),
+        (Method::Get, AuthKind::WireGuardPeer),
+        "a peer read"
+    );
+    assert_eq!(request.path_and_query, op_path(OP), "show path");
     let odd = HoldTarget::new("a/b").expect("usable");
     let (_, trace) = drive(
         odd,
@@ -527,22 +551,6 @@ fn refusals_are_terminal_and_kept_apart() {
         },
         "admin session conflict not retried"
     );
-    // 502 follows the generated decoder: documented now, refused as undocumented without it.
-    let expected_502 = if ConnEnvironmentSession::ERROR_STATUSES.contains(&502) {
-        HoldError::UpstreamFailed {
-            code: code("conn.session_failed"),
-        }
-    } else {
-        HoldError::UnexpectedStatus {
-            stage: Stage::Session,
-            status: 502,
-        }
-    };
-    assert_eq!(
-        one(case(&contract, "session_failed")),
-        expected_502,
-        "upstream failure"
-    );
     assert_eq!(
         one(answer(500, &error_answer("server.error", "boom"))),
         HoldError::UnexpectedStatus {
@@ -570,6 +578,304 @@ fn refusals_are_terminal_and_kept_apart() {
         },
         "operation denied"
     );
+}
+
+/// The session's `502 conn.session_failed`, decoded with the Rust definition, ends the read as
+/// [`HoldError::UpstreamFailed`] after one request. `contracts/check-gateway-api.sh` can break the
+/// 502 decoding and expect this test to fail with `CONTRACT conn-environment-session 502`.
+#[test]
+fn session_failed_502_ends_the_read_as_upstream_failed() {
+    let contract = contract();
+    let (result, trace) = drive(
+        target(),
+        None,
+        [(SESSION_PATH, case(&contract, "session_failed"))],
+    );
+    match result {
+        Err(HoldError::UpstreamFailed { code }) => {
+            assert_eq!(code.as_str(), "conn.session_failed", "the listed code");
+        }
+        other => panic!(
+            "CONTRACT conn-environment-session 502: conn.session_failed must end the read as UpstreamFailed, got {}",
+            other.map_or_else(
+                |error| format!("{error:?}"),
+                |_| "a held session".to_owned()
+            )
+        ),
+    }
+    assert_eq!(trace.sent.len(), 1, "not retried");
+    assert!(trace.waits.is_empty(), "no wait");
+}
+
+/// A documented status with a code its definition does not list ends the read by its status,
+/// with the checked code, after one request: never retried, never a session. The Gateway's
+/// middleware answers `403 peer.identity_unknown` on any route, and 1B kept unknown codes apart
+/// the same way.
+#[test]
+fn unlisted_codes_end_the_read_by_their_status() {
+    let contract = contract();
+    let code = |c: &str| ErrorCode::parse(c).expect("code");
+    let session_cases = [
+        (
+            403,
+            "peer.identity_unknown",
+            HoldError::Denied {
+                stage: Stage::Session,
+                code: code("peer.identity_unknown"),
+            },
+        ),
+        (
+            404,
+            "resource.not_found",
+            HoldError::NotFound {
+                stage: Stage::Session,
+                code: code("resource.not_found"),
+            },
+        ),
+        (
+            409,
+            "weird.leaked-code",
+            HoldError::Conflict {
+                code: code("weird.leaked-code"),
+            },
+        ),
+        // The pending code at another status is not the definition's pending refusal.
+        (
+            403,
+            "conn.session_pending",
+            HoldError::Denied {
+                stage: Stage::Session,
+                code: code("conn.session_pending"),
+            },
+        ),
+    ];
+    for (status, unlisted, expected) in session_cases {
+        let (result, trace) = drive(
+            target(),
+            None,
+            [(SESSION_PATH, answer(status, &error_answer(unlisted, "x")))],
+        );
+        assert_eq!(result.expect_err("ended"), expected, "{status} {unlisted}");
+        assert_eq!(trace.sent.len(), 1, "{status} {unlisted}: not retried");
+        assert!(trace.waits.is_empty(), "{status} {unlisted}: no wait");
+    }
+    let show_cases = [
+        (
+            403,
+            "peer.identity_unknown",
+            HoldError::Denied {
+                stage: Stage::Operation,
+                code: code("peer.identity_unknown"),
+            },
+        ),
+        (
+            404,
+            "resource.not_found",
+            HoldError::NotFound {
+                stage: Stage::Operation,
+                code: code("resource.not_found"),
+            },
+        ),
+        (
+            404,
+            "conn.session_pending",
+            HoldError::NotFound {
+                stage: Stage::Operation,
+                code: code("conn.session_pending"),
+            },
+        ),
+    ];
+    for (status, unlisted, expected) in show_cases {
+        let (result, trace) = drive(
+            target(),
+            None,
+            [
+                (SESSION_PATH, case(&contract, "pending")),
+                (op_path(OP), answer(status, &error_answer(unlisted, "x"))),
+            ],
+        );
+        assert_eq!(
+            result.expect_err("ended"),
+            expected,
+            "show {status} {unlisted}"
+        );
+        assert_eq!(trace.sent.len(), 2, "show {status} {unlisted}: not retried");
+    }
+    // An undocumented status ends the read whatever its code says.
+    for status in [400, 401, 409, 429, 502, 503] {
+        let (result, trace) = drive(
+            target(),
+            None,
+            [
+                (SESSION_PATH, case(&contract, "pending")),
+                (
+                    op_path(OP),
+                    answer(status, &error_answer("conn.session_pending", "x")),
+                ),
+            ],
+        );
+        assert_eq!(
+            result.expect_err("ended"),
+            HoldError::UnexpectedStatus {
+                stage: Stage::Operation,
+                status
+            },
+            "show {status}"
+        );
+        assert_eq!(trace.sent.len(), 2, "show {status}: not retried");
+    }
+    for status in [201, 204, 400, 401, 410, 429, 500, 503] {
+        let (result, trace) = drive(
+            target(),
+            None,
+            [(
+                SESSION_PATH,
+                answer(status, &error_answer("conn.session_pending", "x")),
+            )],
+        );
+        assert_eq!(
+            result.expect_err("ended"),
+            HoldError::UnexpectedStatus {
+                stage: Stage::Session,
+                status
+            },
+            "session {status}"
+        );
+        assert_eq!(trace.sent.len(), 1, "session {status}: not retried");
+    }
+}
+
+/// An Operation status the definition does not know, or a phase state a hold does not report,
+/// ends the read as malformed, without a retry, a wait or a session. `operation:show` publishes any
+/// phase state a node reports; the hold read stays closed to the ones it knows.
+#[test]
+fn unknown_operation_states_end_the_read() {
+    let contract = contract();
+    let mut paused = contract["pending"]["answer"].clone();
+    paused["data"]["status"] = json!("paused");
+    let (result, trace) = drive(target(), None, [(SESSION_PATH, answer(202, &paused))]);
+    assert!(
+        matches!(
+            result,
+            Err(HoldError::Malformed {
+                stage: Stage::Session,
+                status: 202,
+                reason: Malformed::Json { .. }
+            })
+        ),
+        "unknown status: {result:?}"
+    );
+    assert!(trace.waits.is_empty(), "no wait");
+    let mut odd_phase = contract["succeeded"]["answer"].clone();
+    odd_phase["data"]["progress"] = json!([{"phase": "hold", "state": "paused", "seconds": null}]);
+    let (result, trace) = drive(
+        target(),
+        None,
+        [
+            (SESSION_PATH, case(&contract, "pending")),
+            (op_path(OP), answer(200, &odd_phase)),
+        ],
+    );
+    assert!(
+        matches!(
+            result,
+            Err(HoldError::Malformed {
+                stage: Stage::Operation,
+                status: 200,
+                reason: Malformed::OperationField
+            })
+        ),
+        "unknown phase state: {result:?}"
+    );
+    assert_eq!(trace.sent.len(), 2, "the session is not read again");
+}
+
+/// `operation:show` publishes any JSON `input` and `result` (a `node.action` teardown report is an
+/// array), and the shared definition decodes them. A hold whose input or result is not an object
+/// still ends the read as malformed, at the `202` and at every poll, without a retry or a session.
+#[test]
+fn a_hold_with_a_non_object_input_or_result_ends_the_read() {
+    let contract = contract();
+    // The array the Gateway answers for a `node.action` teardown (`orbit-gateway-core`
+    // `operation_show_answers_the_shared_node_action_fixtures`).
+    let node_actions: Value = serde_json::from_str(
+        &std::fs::read_to_string(format!(
+            "{ROOT}/../../../../../contracts/gateway-operations/tests/operation-show-node-action.json"
+        ))
+        .expect("operation-show-node-action.json"),
+    )
+    .expect("JSON");
+    let teardown = node_actions["teardown"]["answer"]["data"]["result"].clone();
+    assert!(teardown.is_array(), "the fixture's teardown report");
+    let mut array_result = contract["succeeded"]["answer"].clone();
+    array_result["data"]["result"] = teardown.clone();
+    assert!(
+        matches!(
+            show::decode(200, &serde_json::to_vec(&array_result).expect("encodes")),
+            Ok(orbit_gateway_operations::Reply::Answer(ref op)) if op.result == teardown
+        ),
+        "the definition reads an array result"
+    );
+    let at = |stage, status| {
+        Err::<(), _>(HoldError::Malformed {
+            stage,
+            status,
+            reason: Malformed::OperationField,
+        })
+    };
+    let end = |replies: Vec<(&'static str, Reply)>| {
+        let (result, trace) = drive(target(), None, replies);
+        (result.map(|_| ()), trace)
+    };
+
+    let (result, trace) = end(vec![
+        (SESSION_PATH, case(&contract, "pending")),
+        (op_path(OP), answer(200, &array_result)),
+    ]);
+    assert_eq!(result, at(Stage::Operation, 200), "array result on show");
+    assert_eq!(trace.sent.len(), 2, "the session is not read again");
+
+    for input in [json!("Bearer [REDACTED]"), json!([1]), Value::Null] {
+        let mut pending = contract["pending"]["answer"].clone();
+        pending["data"]["input"] = input.clone();
+        let (result, trace) = end(vec![(SESSION_PATH, answer(202, &pending))]);
+        assert_eq!(result, at(Stage::Operation, 202), "{input} input on 202");
+        assert_eq!(trace.sent.len(), 1, "{input}: not followed");
+
+        let mut shown = contract["succeeded"]["answer"].clone();
+        shown["data"]["input"] = input.clone();
+        let (result, _) = end(vec![
+            (SESSION_PATH, case(&contract, "pending")),
+            (op_path(OP), answer(200, &shown)),
+        ]);
+        assert_eq!(result, at(Stage::Operation, 200), "{input} input on show");
+    }
+
+    let mut array_202 = contract["pending"]["answer"].clone();
+    array_202["data"]["result"] = teardown;
+    let (result, _) = end(vec![(SESSION_PATH, answer(202, &array_202))]);
+    assert_eq!(result, at(Stage::Operation, 202), "array result on 202");
+
+    // A required field stays required: absent, it is not read as null.
+    for field in ["input", "result"] {
+        let mut missing = contract["succeeded"]["answer"].clone();
+        missing["data"].as_object_mut().expect("data").remove(field);
+        let (result, _) = end(vec![
+            (SESSION_PATH, case(&contract, "pending")),
+            (op_path(OP), answer(200, &missing)),
+        ]);
+        assert!(
+            matches!(
+                result,
+                Err(HoldError::Malformed {
+                    stage: Stage::Operation,
+                    status: 200,
+                    reason: Malformed::Json { .. }
+                })
+            ),
+            "missing {field}: {result:?}"
+        );
+    }
 }
 
 #[test]

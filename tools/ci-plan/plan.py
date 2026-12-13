@@ -242,6 +242,11 @@ def plan(current, base, changed, full=False):
     # The updater's own sources: its check only, never orbit-core-yaml's dependents or releases.
     nightly |= any(p.startswith(NIGHTLY_SOURCES) for p in changed)
     changed = {p for p in changed if not p.startswith(NIGHTLY_SOURCES)}
+    # The contracts workspace's prose (README, each crate's PROVENANCE.md) is read by no build or
+    # test. orbit-gateway-operations is a root member, so without this its provenance would test
+    # and release the Gateway. Swamp still sees every contracts/ path (below).
+    prose = {p for p in changed if any(surfaces.match(p, glob) for glob in surfaces.CONTRACTS_INERT)}
+    swamp_paths, changed = changed, changed - prose
     if "docs/openapi.json" in changed:
         # The Gateway embeds and serves docs/openapi.json, and build.rs reads it to generate the
         # inputs checked by mcp_tests.rs. The fixtures in contracts/ reach Orbit only through
@@ -289,8 +294,10 @@ def plan(current, base, changed, full=False):
     else:
         tests.discard(PROOF)
     release = closure(release, current.normal)
+    # The TypeScript bridge contract reaches neither the Gateway nor Swamp: its own check runs it.
     swamp = all_tests or "docs/openapi.json" in changed or any(
-        p.startswith(("swamp/", "contracts/")) for p in changed)
+        p.startswith("swamp/") or (p.startswith("contracts/") and not p.startswith(surfaces.TYPESCRIPT))
+        for p in swamp_paths)
     return Plan(sorted(tests), sorted(tests & current.doctests),
                 [p for p in BINARIES if p in release],
                 full or any(p.startswith("docs/") for p in changed) or ".github/workflows/ci.yml" in changed,

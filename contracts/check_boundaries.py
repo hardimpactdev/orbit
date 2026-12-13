@@ -7,7 +7,10 @@ It reads `cargo metadata --locked` for each workspace, so a stale lockfile fails
 2. a contract crate (under `contracts/`) with a path dependency outside `contracts/` or a git
    dependency: a contract depends on no product implementation;
 3. a path dependency from one project (Orbit or Conn) into the other's tree: they meet only in
-   `contracts/`.
+   `contracts/`;
+4. a product crate (Orbit or Conn) that uses an export-only contract crate (the offline OpenAPI
+   exporter) or resolves an export-only feature (the wire types' JSON Schemas): no runtime build
+   carries the schema tooling.
 
 Usage: python3 contracts/check_boundaries.py [--offline] [--root DIR]
 Exit status 0 when the boundary holds, 1 with one line per violation otherwise.
@@ -34,6 +37,10 @@ CONTRACTS = Path("contracts")
 RETIRED_SOURCES = {
     "git+https://github.com/hardimpactdev/orbit-php": "the orbit-nats pin is retired; use contracts/",
 }
+# Contract crates only the contracts workspace builds: the exporter that writes docs/openapi.json.
+EXPORT_ONLY = {"orbit-gateway-openapi"}
+# Contract features only the exporter enables: product graphs resolve these crates without them.
+EXPORT_FEATURES = {"orbit-gateway-operations": {"schema"}}
 
 
 def project_of(root: Path, manifest: Path) -> str:
@@ -81,6 +88,15 @@ def violations(root: Path, manifest: str, data: dict) -> list[str]:
                 found.append(f"{where}: a contract crate may depend on no product crate ({path})")
             elif own != "contracts" and target not in (own, "contracts"):
                 found.append(f"{where}: {own} reaches into {target} ({path}); share it through contracts/")
+            if own != "contracts" and dependency["name"] in EXPORT_ONLY:
+                found.append(f"{where}: {dependency['name']} is export-only (contracts/ builds it, no product)")
+    if project_of(root, root / manifest) != "contracts":
+        # Resolved features, so one enabled through another path dependency is refused too.
+        names = {package.get("id"): package["name"] for package in data["packages"]}
+        for node in (data.get("resolve") or {}).get("nodes", []):
+            name = names.get(node["id"], "")
+            for feature in sorted(EXPORT_FEATURES.get(name, set()) & set(node.get("features", []))):
+                found.append(f"{manifest}: {name} resolves its export-only feature `{feature}`")
     return found
 
 

@@ -569,6 +569,8 @@ async fn http_only_operations_refuse_tool_calls(app: Application) {
         .filter_map(|tool| tool["name"].as_str())
         .collect();
     assert!(listed.contains("gateway-status"), "{listed:?}");
+    // Polling a started Operation, `conn.session_hold` included, stays a tool.
+    assert!(listed.contains("operation-show"), "{listed:?}");
     // Secret-bearing answers (session bearers, tokens, credentials) never reach a model.
     for name in [
         "github-app-adopt",

@@ -9,7 +9,10 @@
 //! - No HTTP client. A caller sends an operation through its own transport, so TLS, timeouts
 //!   and the iOS trust store stay where they are.
 //! - [`held_session`]: the shared, transport-free state machine that reads a held Conn session
-//!   (`conn-environment-session`, then the `conn.session_hold` Operation), hand-written.
+//!   (`conn-environment-session`, then the `conn.session_hold` Operation), hand-written. Those
+//!   two operations are not generated: `operations.txt` marks them `contract`, and the machine
+//!   uses their Rust definitions in `contracts/gateway-operations` (`orbit-gateway-operations`).
+//!   [`ops::CONTRACT_OPERATION_IDS`] names them.
 //!
 //! `src/types.rs` and `src/ops.rs` are generated: never edit them by hand. Regenerate with
 //! `cargo run -p conn-gateway-api --features gen` (see `README.md`). Checks such as

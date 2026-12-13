@@ -49,12 +49,14 @@ jobs:
           persist-credentials: false
           # rustfmt reads conn/rustfmt.toml; tools/check.sh reads the workflows' toolchain pin and
           # runs the release tools' tests over every workflow (the runner rules' whole inventory);
-          # conn-server builds orbit-target-notices from contracts/; `gateway-api --check` reads
-          # Orbit's docs/openapi.json.
+          # conn-server builds orbit-target-notices and, through conn-gateway-api,
+          # orbit-gateway-operations from contracts/ (neither inherits from contracts/Cargo.toml);
+          # `gateway-api --check` reads Orbit's docs/openapi.json.
           sparse-checkout: |
             /conn/rustfmt.toml
             /.github/workflows/
             /conn/apps/server/
+            /contracts/gateway-operations/
             /contracts/target-notices/
             /docs/openapi.json
           sparse-checkout-cone-mode: false

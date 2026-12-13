@@ -14,6 +14,9 @@ import check  # noqa: E402
 from check import ROOT, surfaces  # noqa: E402
 
 GRAPHS = surfaces.load_graphs(ROOT)
+SHARED_OPERATIONS = "contracts/gateway-operations"
+EXPORTER = "contracts/gateway-openapi"
+TYPESCRIPT = "contracts/typescript"
 
 
 def select(*paths):
@@ -306,6 +309,106 @@ class ProseOnlyChanges(unittest.TestCase):
                 self.assertEqual(check.cmd_prose(["conn/apps/ios/docs/features.md"]), 1)
 
 
+class ApiDrift(unittest.TestCase):
+    """api-drift reads operations.txt's three kinds: generated, `contract` (defined in
+    contracts/gateway-operations) and `unsupported`."""
+
+    def drift(self, listed, served, defined=("operation-show",), pin=True):
+        import contextlib
+        import hashlib
+        import io
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            api = root / "conn/apps/server/crates/conn-gateway-api"
+            api.mkdir(parents=True)
+            (root / "docs").mkdir()
+            doc = json.dumps({"paths": {f"/{o}": {"get": {"operationId": o}} for o in served}}).encode()
+            (root / "docs/openapi.json").write_bytes(doc)
+            digest = hashlib.sha256(doc).hexdigest() if pin else "0" * 64
+            (api / "openapi.source").write_text(f'document = "../../../../../docs/openapi.json"\nsha256 = "{digest}"\n')
+            (api / "operations.txt").write_text(listed)
+            src = root / "contracts/gateway-operations/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text("pub struct Operation { pub operation_id: &'static str }\n")
+            (src / "ops.rs").write_text("".join(f'const X: Operation = Operation {{ operation_id: "{o}" }};\n'
+                                                for o in defined))
+            out = io.StringIO()
+            with patch.object(check, "ROOT", root), contextlib.redirect_stdout(out):
+                code = check.cmd_api_drift()
+        return code, out.getvalue()
+
+    def test_contract_ids_are_counted_apart_and_must_be_served_and_defined(self):
+        listed = ("a\ncontract operation-show # GET /operation-show\n"
+                  "unsupported gone # GAP: still called\nunsupported old # no caller\n")
+        code, out = self.drift(listed, ["a", "operation-show"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("generated: 1; contract (contracts/gateway-operations): 1; unsupported: 2", out)
+        self.assertIn("listed: 4", out)
+        self.assertIn("CONTRACT operation-show: GET /operation-show", out)
+        self.assertNotIn("FAIL", out)
+
+    def test_refusals(self):
+        cases = {
+            "contract but not served: operation-show": ("contract operation-show\n", ["x"], ("operation-show",)),
+            "contract but not defined in contracts/gateway-operations: other": ("contract other\n", ["other"], ()),
+            "unsupported but served: old": ("unsupported old # r\n", ["old"], ()),
+            "generated but not served: a": ("a\n", [], ()),
+            "operations.txt lists a twice": ("a\ncontract a\n", ["a"], ("a",)),
+            "cannot read": ("contract\n", [], ()),
+        }
+        for problem, (listed, served, defined) in cases.items():
+            with self.subTest(problem):
+                code, out = self.drift(listed, served, defined)
+                self.assertEqual(code, 1, out)
+                self.assertIn(problem, out)
+        code, out = self.drift("a\n", ["a"], pin=False)
+        self.assertEqual(code, 1)
+        self.assertIn("pin is not the sha256", out)
+
+    def test_the_real_list_keeps_the_historical_46(self):
+        import io
+        import contextlib
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            check.cmd_api_drift()
+        self.assertIn("generated: 14; contract (contracts/gateway-operations): 2; unsupported: 30", out.getvalue())
+        self.assertIn("listed: 46", out.getvalue())
+        self.assertTrue(check.shared_operation_ids() >= {"conn-environment-session", "operation-show"})
+        self.assertNotIn("contract but not", out.getvalue())
+
+
+class TypeScriptLane(unittest.TestCase):
+    def test_steps_use_the_pinned_bun_and_node_24(self):
+        os.environ["CONN_BUN"] = "/opt/bun-pinned/bin/bun"
+        try:
+            steps = check.typescript_steps()
+        finally:
+            del os.environ["CONN_BUN"]
+        self.assertEqual([s.label.split(" (")[0] for s in steps],
+                         [f"bun {check.typescript_bun_pin()}", "node 24", "install", "check.sh"])
+        self.assertTrue(all(s.cwd == "contracts/typescript" for s in steps))
+        self.assertTrue(all(s.env["PATH"].startswith("/opt/bun-pinned/bin" + os.pathsep) for s in steps))
+        self.assertEqual(steps[2].argv, ["/opt/bun-pinned/bin/bun", "install", "--frozen-lockfile"])
+        self.assertEqual(steps[3].argv, ["sh", "check.sh"])
+        # The version gate names the package pin and the lane's; both must be one Bun.
+        self.assertEqual(steps[0].argv[-2:], [check.typescript_bun_pin(), check.pinned_bun(check.LANE_BUN)])
+
+    def test_differing_bun_pins_fail(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with patch_argv(["check.py", "bun-version", "1.4.3", "1.4.0"]), contextlib.redirect_stdout(out):
+            self.assertEqual(check.main(), 1)
+        self.assertIn("bun pins differ", out.getvalue())
+
+
+def patch_argv(argv):
+    from unittest.mock import patch
+    return patch.object(sys, "argv", argv)
+
+
 class SelectorOnRealGraphs(unittest.TestCase):
     def test_the_products_share_no_path_dependency(self):
         # Conn reaches outside conn/ only into the neutral contracts/ workspace.
@@ -315,9 +418,164 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(folder.startswith(("conn/", "contracts/")), folder)
                 if folder.startswith("contracts/"):
                     shared.add(folder)
-        self.assertEqual(shared, {"contracts/target-notices"})
+        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/target-notices"})
+        # Orbit reaches contracts/ only for the operations its Gateway answers from. The crate sits
+        # below the root, so the root workspace resolves it as a member: plan.py plans and releases
+        # it like an Orbit crate. The exporter (gateway-openapi) is in no product's graph.
         orbit = check.ci_plan.metadata(ROOT)
-        self.assertTrue(all(not path.startswith(("conn", "contracts")) for path in orbit.paths.values()))
+        self.assertTrue(all(not path.startswith("conn") for path in orbit.paths.values()))
+        self.assertEqual({p for p in orbit.paths.values() if p.startswith("contracts")}, {SHARED_OPERATIONS})
+        self.assertEqual(orbit.paths["orbit-gateway-operations"], SHARED_OPERATIONS)
+        self.assertTrue({"orbit-gateway", "orbit-gateway-core", "orbit-extension"}
+                        <= check.ci_plan.closure({"orbit-gateway-operations"}, orbit.normal))
+
+    def test_the_shared_operations_crate_selects_hub_and_clients(self):
+        """contracts/gateway-operations is a path package of Orbit's Gateway and of conn-gateway-api
+        (so conn-orbit, conn-ffi, Desktop and Server), and the source of the document's derived
+        slots: its sources and tests run every user's checks, the contracts workspace, the Gateway
+        API contract and the TypeScript bridge's check. Only its library releases, and only the
+        Gateway. Its PROVENANCE.md is prose: no check beyond Swamp's, no release."""
+        users = {"conn-checks", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-ios"}
+        self.assertTrue({"conn/apps/server/crates/conn-gateway-api"} <= GRAPHS.normal[SHARED_OPERATIONS])
+        files = sorted(str(p.relative_to(ROOT)) for p in (ROOT / SHARED_OPERATIONS).rglob("*") if p.is_file())
+        self.assertIn(f"{SHARED_OPERATIONS}/Cargo.toml", files)
+        provenance = f"{SHARED_OPERATIONS}/PROVENANCE.md"
+        self.assertIn(provenance, files)
+        for path in files:
+            if path == provenance:
+                continue
+            with self.subTest(path):
+                result = select(path)
+                self.assertEqual(result.jobs(), users)
+                self.assertTrue(result.contracts and result.gateway_api and result.typescript
+                                and result.server and result.gpui and result.ios)
+                self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core)
+                self.assertFalse(result.full or result.unknown)
+        sources = [p for p in files if "/src/" in p]
+        orbit, conn = check.selection(sources)
+        self.assertTrue({"orbit-gateway-operations", "orbit-gateway", "orbit-gateway-core"} <= set(orbit.packages))
+        self.assertEqual(orbit.releases, ["orbit-gateway"])
+        self.assertTrue(orbit.swamp)
+        out = check.ci_plan.outputs(orbit, conn)
+        self.assertEqual((out["gateway_changed"], out["agent_changed"]), (True, False))
+        orbit, conn = check.selection([p for p in files if "/tests/" in p])
+        self.assertIn("orbit-gateway-operations", orbit.packages)
+        self.assertTrue(conn.gateway_api and conn.typescript)
+        self.assertEqual(orbit.releases, [])
+        orbit, conn = check.selection([provenance])
+        self.assertEqual((orbit.packages, orbit.releases, conn.jobs()), ([], [], set()))
+        self.assertEqual(check.ci_plan.orbit_jobs(orbit), {"swamp"})
+
+    def test_the_exporter_runs_its_consumers_checks_and_releases_nothing(self):
+        """contracts/gateway-openapi is only in the contracts workspace, but it writes the document's
+        derived slots: its sources, tests, manifest and check-shape.sh run the contracts job (fmt,
+        clippy, its tests, the shape proofs), the Gateway API contract (export twice, served bytes,
+        every pin, Orbit's fixture answers, Conn regenerated) and the TypeScript bridge's check.
+        No product Cargo graph holds it, so no product build, Rust job or release follows; the
+        selected checks and the releases are decided apart. Its PROVENANCE.md is prose."""
+        for ws, packages in GRAPHS.packages.items():
+            self.assertNotIn(EXPORTER, packages, ws)
+        files = sorted(str(p.relative_to(ROOT)) for p in (ROOT / EXPORTER).rglob("*") if p.is_file())
+        provenance = f"{EXPORTER}/PROVENANCE.md"
+        self.assertTrue({f"{EXPORTER}/tests/assemble.rs", f"{EXPORTER}/check-shape.sh",
+                         f"{EXPORTER}/Cargo.toml", provenance} <= set(files))
+        sources = [p for p in files if p != provenance]
+        for path in sources:
+            with self.subTest(path):
+                result = select(path)
+                self.assertEqual(result.jobs(), {"conn-checks"})
+                self.assertTrue(result.contracts and result.gateway_api and result.typescript)
+                self.assertFalse(result.server or result.server_release or result.core or result.gpui
+                                 or result.ios or result.full or result.unknown)
+                orbit, conn = check.selection([path])
+                # Checks: the contracts lane, the API lane, the panels lane's TypeScript step, Swamp.
+                out = check.ci_plan.outputs(orbit, conn)
+                self.assertEqual(json.loads(out["selected"]), ["conn-checks", "swamp"])
+                self.assertEqual((out["conn_contracts"], out["conn_gateway_api"], out["conn_typescript"]),
+                                 (True, True, True))
+                # Releases: none, whatever the publishing switch says.
+                self.assertEqual((orbit.packages, orbit.releases, orbit.docs), ([], [], False))
+                self.assertEqual((out["releases"], out["gateway_changed"], out["agent_changed"]),
+                                 ("[]", False, False))
+                self.assertFalse(conn.server_release)
+        orbit, conn = check.selection([provenance])
+        self.assertEqual((orbit.packages, orbit.releases, conn.jobs()), ([], [], set()))
+        self.assertIn("docs/openapi.json", surfaces.included_by(ROOT))
+        self.assertIn(f"{EXPORTER}/tests/assemble.rs", surfaces.included_by(ROOT)["docs/openapi.json"])
+        for path in ("docs/openapi.json", "contracts/conn-session.json"):
+            with self.subTest(path):
+                self.assertTrue(select(path).contracts and select(path).typescript)
+        # A fixture no contract crate includes stays the API job's alone.
+        self.assertFalse(select("contracts/conn-me.json").contracts or select("contracts/conn-me.json").typescript)
+
+    def test_the_shape_proofs_run_once_per_lane(self):
+        """CI's contracts job runs check-shape.sh after fetching the locked dependencies (it is
+        offline); the api job runs check-gateway-api.sh --no-negative, so not again. Locally the full
+        check-gateway-api.sh runs it as step 5g, so check.py adds it to the contracts group only
+        when the API contract is not selected."""
+        import yaml
+        jobs = yaml.safe_load((ROOT / ".github/workflows/conn-checks.yml").read_text())["jobs"]
+        runs = [(job, step.get("run", "")) for job, spec in jobs.items() for step in spec.get("steps", [])]
+        shape = [(job, run) for job, run in runs if "check-shape.sh" in run]
+        self.assertEqual([job for job, _ in shape], ["contracts"])
+        script = shape[0][1]
+        self.assertLess(script.index("cargo fetch --locked"), script.index("gateway-openapi/check-shape.sh"))
+        api = " ".join(run for job, run in runs if job == "api")
+        self.assertIn("contracts/check-gateway-api.sh --no-negative", api)
+        label = "exporter shape proofs (gateway-openapi/check-shape.sh)"
+        steps, _ = selected("contracts/Cargo.lock")
+        self.assertIn(("contracts", label), steps)
+        self.assertIn(("contracts", "fetch (check-shape.sh is offline)"), steps)
+        steps, _ = selected(f"{EXPORTER}/src/lib.rs")
+        self.assertNotIn(("contracts", label), steps)
+        self.assertTrue(any(g == "api-contract" and "negatives" in l for g, l in steps))
+        self.assertIn(("contracts-typescript", "check.sh (export current, tsc, runtime, negatives)"), steps)
+
+    def test_the_typescript_contract_runs_its_own_check_only(self):
+        """contracts/typescript is no Cargo package: every file in it runs check.sh in the panels lane
+        and nothing else (no Cargo, Swamp, docs or release), and its inputs outside it run it too."""
+        files = sorted(str(p.relative_to(ROOT)) for p in (ROOT / TYPESCRIPT).rglob("*")
+                       if p.is_file() and "node_modules" not in p.relative_to(ROOT / TYPESCRIPT).parts)
+        self.assertTrue({f"{TYPESCRIPT}/check.sh", f"{TYPESCRIPT}/bun.lock", f"{TYPESCRIPT}/package.json",
+                         f"{TYPESCRIPT}/README.md", f"{TYPESCRIPT}/gateway-bridge.export.ts"} <= set(files))
+        for path in files:
+            with self.subTest(path):
+                result = select(path)
+                self.assertEqual(result.jobs(), {"conn-checks"})
+                self.assertTrue(result.typescript)
+                self.assertFalse(result.contracts or result.gateway_api or result.panels or result.bundle
+                                 or result.full or result.unknown)
+                self.assertEqual(result.conn_jobs()["conn_typescript"], True)
+        orbit, _ = check.selection(files)
+        self.assertEqual((orbit.packages, orbit.releases, orbit.docs, orbit.swamp), ([], [], False, False))
+        self.assertEqual(check.ci_plan.orbit_jobs(orbit), set())
+        # Every file check.sh reads outside its folder selects it.
+        script = (ROOT / TYPESCRIPT / "check.sh").read_text() + (ROOT / TYPESCRIPT / "export.mjs").read_text()
+        self.assertIn("docs/openapi.json", script)
+        for path in surfaces.TYPESCRIPT_INPUTS:
+            self.assertTrue((ROOT / path).is_file(), path)
+            self.assertTrue(select(path).typescript, path)
+        steps, _ = selected(f"{TYPESCRIPT}/src/bridge.ts")
+        self.assertEqual({g for g, _ in steps}, {"contracts-typescript"})
+        self.assertIn(("contracts-typescript", "check.sh (export current, tsc, runtime, negatives)"), steps)
+
+    def test_contract_edits_beside_unrelated_docs_neither_narrow_nor_widen(self):
+        docs = ("docs/concepts/fleet-releases.mdx", "conn/docs/README.md", "contracts/README.md",
+                "monorepo/README.md", "conn/apps/server/README.md", f"{EXPORTER}/PROVENANCE.md",
+                f"{SHARED_OPERATIONS}/PROVENANCE.md")
+        for change in (f"{SHARED_OPERATIONS}/src/lib.rs", f"{EXPORTER}/src/lib.rs", f"{EXPORTER}/check-shape.sh",
+                       f"{TYPESCRIPT}/src/bridge.ts",
+                       "conn/apps/server/crates/conn-gateway-api/operations.txt"):
+            alone = select(change)
+            releases = check.selection([change])[0].releases
+            for doc in docs:
+                with self.subTest(change, doc=doc):
+                    mixed = select(change, doc)
+                    self.assertEqual(mixed.jobs(), alone.jobs() | select(doc).jobs())
+                    self.assertEqual((mixed.core, mixed.typescript, mixed.contracts, mixed.gateway_api),
+                                     (alone.core, alone.typescript, alone.contracts, alone.gateway_api))
+                    self.assertFalse(mixed.full)
+                    self.assertEqual(check.selection([change, doc])[0].releases, releases)
 
     def test_contracts_on_the_real_graphs(self):
         # A contract crate reaches its users through the real conn-server graph, runs the
@@ -443,6 +701,66 @@ class SelectorOnRealGraphs(unittest.TestCase):
         for name in ("conn-gpui-checks.yml", "conn-ios-checks.yml", "conn-checks.yml"):
             with self.subTest(name):
                 self.assertEqual(set(checkouts(name)), {None})
+
+    def test_sparse_server_checkouts_hold_every_path_package_they_build(self):
+        """Every sparse checkout that builds the Conn Server (its checks, the musl build, both
+        release builds) holds each path package the real server graphs resolve outside
+        conn/apps/server, and no such package inherits from a workspace manifest the checkout
+        lacks. Then `cargo metadata --locked` resolves in a copy of exactly those files (tracked
+        and new), and fails once the shared operations crate is dropped from the list."""
+        import shutil
+        import tempfile
+        import tomllib
+        import yaml
+
+        def covered(path, entries):
+            return any(path == e.strip("/") or (e.endswith("/") and path.startswith(e.lstrip("/")))
+                       for e in entries)
+
+        builds = {}
+        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-server-release.yml"):
+            for job_name, job in yaml.safe_load((ROOT / ".github/workflows" / name).read_text())["jobs"].items():
+                for step in job.get("steps", []):
+                    sparse = (step.get("with") or {}).get("sparse-checkout")
+                    if sparse and "/conn/apps/server/" in sparse.split():
+                        builds[f"{name}:{job_name}"] = sparse.split()
+        self.assertEqual(set(builds), {"conn-server-checks.yml:check", "conn-server-ci.yml:musl",
+                                       "conn-server-release.yml:linux", "conn-server-release.yml:macos"})
+        workspaces = ("conn-server", "conn-gateway-api", "conn-decode-check")
+        outside = {f for ws in workspaces for f in GRAPHS.packages[ws] if not f.startswith("conn/apps/server/")}
+        self.assertEqual(outside, {SHARED_OPERATIONS, "contracts/target-notices"})
+        for folder in sorted(outside):
+            manifest = tomllib.loads((ROOT / folder / "Cargo.toml").read_text())
+            # `x.workspace = true` (package keys, dependencies, lints) reads the workspace manifest,
+            # contracts/Cargo.toml, which no list below holds.
+            self.assertNotIn('"workspace": true', json.dumps(manifest), f"{folder} inherits from its workspace")
+            for build, entries in builds.items():
+                with self.subTest(build, package=folder):
+                    self.assertTrue(covered(f"{folder}/Cargo.toml", entries) and covered(f"{folder}/src/lib.rs", entries))
+        files = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-co", "--exclude-standard", "-z"],
+                               check=True, capture_output=True, text=True).stdout.split("\0")
+
+        def resolves(entries, folder):
+            with tempfile.TemporaryDirectory() as tmp:
+                for path in files:
+                    if path and covered(path, entries) and (ROOT / path).is_file():
+                        (Path(tmp) / path).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(ROOT / path, Path(tmp) / path)
+                done = subprocess.run(["cargo", "metadata", "--locked", "--offline", "--format-version", "1"],
+                                      cwd=Path(tmp) / folder, capture_output=True, text=True)
+                return done.returncode == 0, done.stderr
+        server = "conn/apps/server"
+        for build, entries in sorted(builds.items()):
+            folders = [server, surfaces.GATEWAY_API] if build.startswith("conn-server-checks") else [server]
+            for folder in folders:
+                with self.subTest(build, resolves=folder):
+                    ok, err = resolves(entries, folder)
+                    self.assertTrue(ok, err)
+        # The negative: the same checkout without the shared crate does not resolve.
+        entries = [e for e in builds["conn-server-ci.yml:musl"] if e.strip("/") != SHARED_OPERATIONS]
+        ok, err = resolves(entries, server)
+        self.assertFalse(ok)
+        self.assertIn("orbit-gateway-operations", err)
 
     def test_cross_workspace_users(self):
         result = select("conn/apps/server/crates/conn-ws/src/lib.rs")

@@ -90,7 +90,25 @@ GATEWAY_API_INPUTS = ("contracts/*.json", "contracts/check-gateway-api.sh")
 # contracts/ is its own Cargo workspace of wire crates (consumed by path from Conn's workspaces),
 # with the dependency boundary check between all the workspaces.
 CONTRACTS = CargoWorkspace("contracts", "contracts")
-CONTRACTS_INERT = ("contracts/README.md",)
+# The TypeScript bridge contract: no Cargo package, derived from docs/openapi.json and checked
+# offline by its own check.sh (Node and the pinned Bun) in the panels lane. Every file in it,
+# its README too, runs that check alone: it is cheap, and a change here never selects nothing.
+TYPESCRIPT = "contracts/typescript/"
+# The contracts workspace's standalone prose: no build, test or checker reads it (Cargo packages a
+# crate's PROVENANCE.md but no source includes it). It selects no Conn check and is no Orbit
+# package's test or release input (plan.py), so a contract crate's provenance releases nothing.
+CONTRACTS_INERT = ("contracts/README.md", "contracts/*/PROVENANCE.md")
+# The crates the document's derived slots come from: the definitions (gateway-operations) and the
+# offline exporter (gateway-openapi) that writes them into docs/openapi.json. A change to either
+# can change what the document must hold, so it runs every check of the document's consumers, not
+# only their Cargo users: the Gateway API contract (step 0 exports twice and compares, then the
+# served bytes, every pin, Orbit's fixture answers and conn-gateway-api regenerated, and the
+# exporter's check-shape.sh) and the TypeScript bridge's check. The exporter is in no product's
+# Cargo graph, so it builds and releases nothing else.
+DOCUMENT_SOURCES = ("contracts/gateway-operations/", "contracts/gateway-openapi/")
+# Files outside contracts/typescript/ that its check reads: the document it exports from (step 1
+# checks the export is current) and the shared fixture its runtime tests decode.
+TYPESCRIPT_INPUTS = ("docs/openapi.json", "contracts/conn-session.json")
 # conn-gateway-api is standalone, and conn-orbit and conn-server use its library by path (no
 # `gen`). Every file in it, the generator and its inputs included, is in that path package, so the
 # Cargo graphs carry it to the core, Desktop, iPhone and Server checks. The generator writes the
@@ -190,15 +208,16 @@ _INCLUDES: dict[Path, dict[str, set[str]]] = {}
 
 
 def included_by(root: Path) -> dict[str, set[str]]:
-    """Every path a Conn Rust source includes at compile time -> the including source files.
+    """Every path a Conn or contracts Rust source includes at compile time -> the including files.
 
     A file such as a panel's conn-panel.json can be a panel's own file and a Rust crate's input
     at once; its crate must build and test when it changes, is renamed or is deleted (the include
-    still names the old path)."""
+    still names the old path). The contract crates include Orbit's docs/openapi.json and the
+    shared fixtures (the exporter's tests prove the checked-in document is its output)."""
     key = Path(root).resolve()
     if key not in _INCLUDES:
         index: dict[str, set[str]] = defaultdict(set)
-        for folder, dirs, files in os.walk(key / "conn"):
+        for folder, dirs, files in (walk for top in ("conn", CONTRACTS.dir) for walk in os.walk(key / top)):
             dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
             for file in files:
                 if not file.endswith(".rs"):
@@ -310,6 +329,7 @@ class Selection:
     server_release: bool = False  # the production musl build
     gateway_api: bool = False  # contracts/check-gateway-api.sh: served document to generated client
     contracts: bool = False  # contracts/ workspace fmt/clippy/test and the Cargo boundary check
+    typescript: bool = False  # contracts/typescript/check.sh, in the panels lane (Node and Bun)
     decode_check: bool = False  # standalone; the server checks already run it
     panels: set[str] = field(default_factory=set)  # folders under conn/
     bundle: bool = False
@@ -335,6 +355,7 @@ class Selection:
             "conn_server_release": self.server_release,
             "conn_gateway_api": self.gateway_api,
             "conn_contracts": self.contracts,
+            "conn_typescript": self.typescript,
             "conn_decode_check": self.decode_check,
             "conn_panels": json.dumps(sorted(self.panels), separators=(",", ":")),
             "conn_bundle": self.bundle,
@@ -358,7 +379,7 @@ class Selection:
             jobs.add("conn-server-checks")
         if self.server_release:
             jobs.add("conn-server-ci")
-        if (self.gateway_api or self.contracts or self.decode_check or self.panels or self.bundle
+        if (self.gateway_api or self.contracts or self.typescript or self.decode_check or self.panels or self.bundle
                 or self.panel_starter or self.overlay or self.conn_docs):
             jobs.add("conn-checks")
         if self.ios:
@@ -376,7 +397,7 @@ def everything(root: Path, reason: str, *, clean: bool = False) -> Selection:
     """Every check: the reference that a selection is compared with."""
     return Selection(
         orbit_paths=set(), core={""}, gpui=True, server=True, server_release=True,
-        gateway_api=True, contracts=True, decode_check=False, panels=set(panel_folders(root)), bundle=True,
+        gateway_api=True, contracts=True, typescript=True, decode_check=False, panels=set(panel_folders(root)), bundle=True,
         panel_starter=True, overlay=True, conn_docs=True, ios=True, tooling=True,
         macos_ipc=True, static_php=True, full=[reason], clean=clean,
     )
@@ -433,14 +454,34 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             result.contracts = True
         if not under(path, "conn"):
             result.orbit_paths.add(path)
-            if any(path == s or (s.endswith("/") and path.startswith(s)) for s in SCHEMAS) \
-                    or any(match(path, pattern) for pattern in GATEWAY_API_INPUTS):
+            api_input = any(path == s or (s.endswith("/") and path.startswith(s)) for s in SCHEMAS) \
+                or any(match(path, pattern) for pattern in GATEWAY_API_INPUTS)
+            if api_input:
                 result.gateway_api = True
                 if path == GATEWAY_API_DOCUMENT:
                     # The generator's input: what conn-gateway-api's users build from.
                     seeds.add(GATEWAY_API)
                     surfaced.append(path)
-            elif under(path, CONTRACTS.dir) and path not in CONTRACTS_INERT:
+            inert = any(match(path, pattern) for pattern in CONTRACTS_INERT)
+            if path.startswith(DOCUMENT_SOURCES) and not inert:
+                result.contracts = result.gateway_api = result.typescript = True
+                surfaced.append(path)
+            if path in TYPESCRIPT_INPUTS or path.startswith(TYPESCRIPT):
+                # No Cargo package: its own check only, never the contracts workspace's.
+                result.typescript = True
+                surfaced.append(path)
+            # A contract crate that includes this path (docs/openapi.json, a fixture): the contracts
+            # job tests it. Only a library include changes what the crate's users build.
+            for source in sorted(s for s in included_by(root).get(path, ()) if under(s, CONTRACTS.dir)):
+                result.contracts = True
+                surfaced.append(path)
+                if not {"tests", "benches", "examples"} & set(PurePosixPath(source).parts[2:]):
+                    package = next((found for key in graph().packages
+                                    if (found := graph().package_of(key, source)) is not None), None)
+                    if package is not None:
+                        seeds.add(package)
+            if not api_input and under(path, CONTRACTS.dir) and not path.startswith(TYPESCRIPT) \
+                    and not inert:
                 # The contracts workspace, its crates and the boundary check. A contract crate
                 # is a path package in the workspaces that use it, so its dependents follow.
                 result.contracts = True

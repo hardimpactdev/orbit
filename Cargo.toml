@@ -31,6 +31,9 @@ regex = "1"
 sha2 = "0.10"
 tempfile = "3"
 zeroize = "1"
+# Gateway HTTP operations defined once, shared with Conn through contracts/: the Gateway registers and answers
+# the routes it defines (`conn:environment:session`, `operation:show`) from it.
+orbit-gateway-operations = { path = "contracts/gateway-operations" }
 
 # The lints of the executor crates (incus, git, docker, host, firewall, power, redact). Each of them sets
 # `[lints] workspace = true`; the Gateway, the agent and proto do not.

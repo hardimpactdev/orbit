@@ -1,0 +1,32 @@
+[package]
+name = "orbit-gateway-operations"
+description = "Orbit Gateway HTTP operations defined once: method, path, parameters, auth, answers by status, stable error codes and their wire types."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+# Definitions and wire types only: no HTTP client or server, no retries. The Gateway produces
+# these answers and Conn's clients read them; the OpenAPI document comes from
+# `orbit-gateway-openapi`, which only the exporter builds.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The wire types' JSON Schemas, for the exporter only. Pinned exactly: its output is the published
+# document's bytes. A runtime consumer leaves `schema` off and builds no schema tooling.
+schemars = { version = "=1.0.4", optional = true, default-features = false, features = ["derive", "std"] }
+
+[features]
+schema = ["dep:schemars"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

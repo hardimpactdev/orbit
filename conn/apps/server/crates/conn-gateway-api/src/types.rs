@@ -33,31 +33,6 @@ pub struct ConnEnvironmentRegisterResponseData {
     pub node: ::std::string::String,
     pub url: ::std::string::String,
 }
-///`ConnEnvironmentSessionResponse200`
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
-pub struct ConnEnvironmentSessionResponse200 {
-    pub data: ConnHeldSession,
-}
-///`ConnEnvironmentSessionResponse202`
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
-#[serde(transparent)]
-pub struct ConnEnvironmentSessionResponse202(pub OperationEnvelope);
-impl ::std::ops::Deref for ConnEnvironmentSessionResponse202 {
-    type Target = OperationEnvelope;
-    fn deref(&self) -> &OperationEnvelope {
-        &self.0
-    }
-}
-impl ::std::convert::From<ConnEnvironmentSessionResponse202> for OperationEnvelope {
-    fn from(value: ConnEnvironmentSessionResponse202) -> Self {
-        value.0
-    }
-}
-impl ::std::convert::From<OperationEnvelope> for ConnEnvironmentSessionResponse202 {
-    fn from(value: OperationEnvelope) -> Self {
-        Self(value)
-    }
-}
 ///`ConnEnvironmentUnregisterRequest`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
@@ -75,71 +50,6 @@ pub struct ConnEnvironmentUnregisterResponse {
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ConnEnvironmentUnregisterResponseData {
     pub removed: bool,
-}
-///`ConnHeldSession`
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
-pub struct ConnHeldSession {
-    ///Held bearer token presented directly to `url`. Returned with `Cache-Control: no-store`.
-    pub access_token: ::std::string::String,
-    ///Conn Server environment identifier.
-    pub environment_id: ::std::string::String,
-    ///UTC expiry timestamp, or null for a session that lasts until it is revoked.
-    #[serde(deserialize_with = "::std::option::Option::deserialize")]
-    pub expires_at: ::std::option::Option<::std::string::String>,
-    ///Authentication scheme for `access_token`.
-    pub token_type: ConnHeldSessionTokenType,
-    ///Direct URL of the Instance's Conn Server.
-    pub url: ::std::string::String,
-}
-///Authentication scheme for `access_token`.
-#[derive(
-    ::serde::Deserialize,
-    ::serde::Serialize,
-    Clone,
-    Copy,
-    Debug,
-    Eq,
-    Hash,
-    Ord,
-    PartialEq,
-    PartialOrd
-)]
-pub enum ConnHeldSessionTokenType {
-    Bearer,
-}
-impl ::std::fmt::Display for ConnHeldSessionTokenType {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match *self {
-            Self::Bearer => f.write_str("Bearer"),
-        }
-    }
-}
-impl ::std::str::FromStr for ConnHeldSessionTokenType {
-    type Err = self::error::ConversionError;
-    fn from_str(
-        value: &str,
-    ) -> ::std::result::Result<Self, self::error::ConversionError> {
-        match value {
-            "Bearer" => Ok(Self::Bearer),
-            _ => Err("invalid value".into()),
-        }
-    }
-}
-impl ::std::convert::TryFrom<&str> for ConnHeldSessionTokenType {
-    type Error = self::error::ConversionError;
-    fn try_from(
-        value: &str,
-    ) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
-impl ::std::convert::TryFrom<::std::string::String> for ConnHeldSessionTokenType {
-    type Error = self::error::ConversionError;
-    fn try_from(
-        value: ::std::string::String,
-    ) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
 }
 ///`ConnMeProfileRequest`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
@@ -373,12 +283,12 @@ impl ::std::default::Default for DevelopmentMail {
         DevelopmentMail::Mailpit
     }
 }
-///`ErrorResponse`
+///The Gateway's error body, `{"error": {...}}`.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ErrorResponse {
     pub error: ErrorResponseError,
 }
-///`ErrorResponseError`
+///The refusal. Branch on its `code`.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ErrorResponseError {
     ///Machine-readable error code.
@@ -428,7 +338,7 @@ pub struct NestedFleet {
     #[serde(default = "defaults::nested_fleet_swap")]
     pub swap: ::std::string::String,
 }
-///`Operation`
+///An Operation as the Gateway shows it, with its redacted public input.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct Operation {
     ///UTC timestamp when the Operation was created.
@@ -444,8 +354,8 @@ pub struct Operation {
     pub finished_at: ::std::option::Option<::std::string::String>,
     ///Operation UUID.
     pub id: ::std::string::String,
-    ///Public input parameters for the Operation with internal fields removed and secret patterns in string values redacted to `[REDACTED]`. `operation:show` returns a compact view keeping only scalars (`null`, booleans, numbers) and strings up to 512 bytes; `202 Accepted` responses return the full public input.
-    pub input: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
+    ///Public input parameters for the Operation with internal fields removed and secret patterns in string values redacted to `[REDACTED]`. `operation:show` returns a compact view keeping only scalars (`null`, booleans, numbers) and strings up to 512 bytes; `202 Accepted` responses return the full public input. An object for most kinds; a `node.action` may carry any JSON value.
+    pub input: ::serde_json::Value,
     ///Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.action`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.clone`, `instance.rollback`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `conn.session_hold`, or `conn.pairing_revoke`.
     pub kind: ::std::string::String,
     ///Target node name, or `*` for a `node.converge` over several nodes.
@@ -456,11 +366,8 @@ pub struct Operation {
     ///Shown by `operation:show`: the phases of a whole action as the node reported them, in the order they started.
     #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
     pub progress: ::std::vec::Vec<OperationProgressItem>,
-    ///Result payload once finished, or null.
-    #[serde(deserialize_with = "::std::option::Option::deserialize")]
-    pub result: ::std::option::Option<
-        ::serde_json::Map<::std::string::String, ::serde_json::Value>,
-    >,
+    ///Result payload once finished, or null. Its shape depends on the kind: an object for most kinds, while a `node.action` (such as `instance.destroy`'s teardown report, an array) may answer any JSON value.
+    pub result: ::serde_json::Value,
     pub status: OperationStatus,
 }
 ///`OperationCancelResponse`
@@ -488,106 +395,16 @@ impl ::std::convert::From<OperationEnvelope> for OperationCancelResponse {
 pub struct OperationEnvelope {
     pub data: Operation,
 }
-///`OperationProgressItem`
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug, Default)]
-pub struct OperationProgressItem {
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub phase: ::std::option::Option<::std::string::String>,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub seconds: ::std::option::Option<f64>,
-    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
-    pub state: ::std::option::Option<OperationProgressItemState>,
-}
-///`OperationProgressItemState`
-#[derive(
-    ::serde::Deserialize,
-    ::serde::Serialize,
-    Clone,
-    Copy,
-    Debug,
-    Eq,
-    Hash,
-    Ord,
-    PartialEq,
-    PartialOrd
-)]
-pub enum OperationProgressItemState {
-    #[serde(rename = "running")]
-    Running,
-    #[serde(rename = "done")]
-    Done,
-    #[serde(rename = "skipped")]
-    Skipped,
-    #[serde(rename = "failed")]
-    Failed,
-    #[serde(rename = "interrupted")]
-    Interrupted,
-    #[serde(rename = "cancelled")]
-    Cancelled,
-}
-impl ::std::fmt::Display for OperationProgressItemState {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match *self {
-            Self::Running => f.write_str("running"),
-            Self::Done => f.write_str("done"),
-            Self::Skipped => f.write_str("skipped"),
-            Self::Failed => f.write_str("failed"),
-            Self::Interrupted => f.write_str("interrupted"),
-            Self::Cancelled => f.write_str("cancelled"),
-        }
-    }
-}
-impl ::std::str::FromStr for OperationProgressItemState {
-    type Err = self::error::ConversionError;
-    fn from_str(
-        value: &str,
-    ) -> ::std::result::Result<Self, self::error::ConversionError> {
-        match value {
-            "running" => Ok(Self::Running),
-            "done" => Ok(Self::Done),
-            "skipped" => Ok(Self::Skipped),
-            "failed" => Ok(Self::Failed),
-            "interrupted" => Ok(Self::Interrupted),
-            "cancelled" => Ok(Self::Cancelled),
-            _ => Err("invalid value".into()),
-        }
-    }
-}
-impl ::std::convert::TryFrom<&str> for OperationProgressItemState {
-    type Error = self::error::ConversionError;
-    fn try_from(
-        value: &str,
-    ) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
-impl ::std::convert::TryFrom<::std::string::String> for OperationProgressItemState {
-    type Error = self::error::ConversionError;
-    fn try_from(
-        value: ::std::string::String,
-    ) -> ::std::result::Result<Self, self::error::ConversionError> {
-        value.parse()
-    }
-}
-///`OperationShowResponse`
+///One phase of a whole action, as the node reported it.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
-#[serde(transparent)]
-pub struct OperationShowResponse(pub OperationEnvelope);
-impl ::std::ops::Deref for OperationShowResponse {
-    type Target = OperationEnvelope;
-    fn deref(&self) -> &OperationEnvelope {
-        &self.0
-    }
-}
-impl ::std::convert::From<OperationShowResponse> for OperationEnvelope {
-    fn from(value: OperationShowResponse) -> Self {
-        value.0
-    }
-}
-impl ::std::convert::From<OperationEnvelope> for OperationShowResponse {
-    fn from(value: OperationEnvelope) -> Self {
-        Self(value)
-    }
+pub struct OperationProgressItem {
+    ///The phase name.
+    pub phase: ::std::string::String,
+    ///Seconds the phase took, or null while it runs.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub seconds: ::std::option::Option<f64>,
+    ///The phase's state as the node reported it, such as `running`, `done`, `skipped`, `failed`, `interrupted` or `cancelled`. A node may report others; treat an unknown state as unknown, not as an end.
+    pub state: ::std::string::String,
 }
 ///Operation lifecycle status.
 #[derive(

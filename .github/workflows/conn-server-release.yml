@@ -33,7 +33,8 @@ name: Conn Server Release
 #
 # The Conn tree lives at conn/ (provisional root). The paths that name it are CONN_SERVER below,
 # `defaults.run.working-directory`, and the sparse-checkout lists. conn-server builds
-# orbit-target-notices from the monorepo's contracts/, so the build checkouts include it.
+# orbit-target-notices and, through conn-gateway-api, orbit-gateway-operations from the monorepo's
+# contracts/, so the build checkouts include both.
 # Action pins follow ci.yml.
 
 on:
@@ -125,6 +126,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             /conn/apps/server/
+            /contracts/gateway-operations/
             /contracts/target-notices/
           sparse-checkout-cone-mode: false
 
@@ -200,6 +202,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             /conn/apps/server/
+            /contracts/gateway-operations/
             /contracts/target-notices/
             /conn/apps/gpui/icons/Conn.icns
           sparse-checkout-cone-mode: false

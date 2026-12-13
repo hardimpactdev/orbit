@@ -288,6 +288,45 @@ impl ApiError {
     pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, code, message)
     }
+
+    /// A refusal an operation in `orbit-gateway-operations` documents: its status and stable code come from the shared
+    /// definition, so a client branches on the same code the contract names.
+    pub fn refusal(
+        code: &'static orbit_gateway_operations::ErrorCode,
+        message: impl Into<String>,
+    ) -> Self {
+        let status = StatusCode::from_u16(code.status)
+            .expect("a defined error code carries a valid HTTP status");
+        Self::new(status, code.code, message)
+    }
+}
+
+/// A success answer of an operation in `orbit-gateway-operations`: `body` sent with the documented `status` and every
+/// fixed header that answer carries (`Cache-Control: no-store` on a held session).
+///
+/// # Panics
+///
+/// When `defined` documents no success with `status`: the handler answers outside its contract.
+pub fn defined_answer(
+    defined: &orbit_gateway_operations::Operation,
+    status: u16,
+    body: Value,
+) -> Response {
+    let documented = defined
+        .response(status)
+        .filter(|response| response.is_success())
+        .unwrap_or_else(|| panic!("{} documents no {status} answer", defined.name));
+    let status =
+        StatusCode::from_u16(status).expect("a defined answer carries a valid HTTP status");
+    let mut response = (status, Json(body)).into_response();
+    for fixed in documented.headers {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_bytes(fixed.name.as_bytes())
+                .expect("a defined header name is a valid HTTP header name"),
+            axum::http::HeaderValue::from_static(fixed.value),
+        );
+    }
+    response
 }
 
 impl From<JsonRejection> for ApiError {

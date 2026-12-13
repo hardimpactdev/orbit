@@ -6,6 +6,12 @@
 //! cargo run -p conn-gateway-api --features gen -- --check --document <served copy>
 //! ```
 //!
+//! `contract <id>` lines in `operations.txt` name operations defined once in Rust, in
+//! `contracts/gateway-operations` (`orbit-gateway-operations`). Nothing is generated for them: the
+//! generator only checks that the document serves each one at the method and path its
+//! definition names, and lists them in `ops::CONTRACT_OPERATION_IDS`. Their answers and wire
+//! types are the definition's, so no generated type is kept for them.
+//!
 //! The document is Orbit's `docs/openapi.json` in this monorepo: the bytes the Gateway embeds and
 //! serves at `GET /api/v1/openapi.json`. `openapi.source` names it relative to this crate and pins
 //! its sha256. `--document` reads another copy of it instead, such as the body the Gateway served;
@@ -180,12 +186,22 @@ impl Source {
     }
 }
 
-/// `operations.txt`: the operations to generate, and the ones Conn used that the document no
-/// longer serves, each with its reason. Both lists are sorted and hold no id twice.
+/// `operations.txt`: the operations to generate, the ones defined in Rust in
+/// `orbit-gateway-operations`, and the ones Conn used that the document no longer serves, each
+/// with its reason. Every list is sorted, and no id is listed twice.
 #[derive(Debug, Default)]
 struct Listed {
     generated: Vec<String>,
+    contract: Vec<String>,
     unsupported: Vec<(String, String)>,
+}
+
+/// How `operations.txt` lists an id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Generated,
+    Contract,
+    Unsupported,
 }
 
 impl Listed {
@@ -195,28 +211,35 @@ impl Listed {
         for line in text.lines() {
             let (entry, comment) = line.split_once('#').unwrap_or((line, ""));
             let mut words = entry.split_whitespace();
-            let (id, unsupported) = match (words.next(), words.next(), words.next()) {
+            let (id, kind) = match (words.next(), words.next(), words.next()) {
                 (None, _, _) => continue,
-                (Some("unsupported"), Some(id), None) => (id, true),
-                (Some(id), None, None) => (id, false),
+                (Some("unsupported"), Some(id), None) => (id, Kind::Unsupported),
+                (Some("contract"), Some(id), None) => (id, Kind::Contract),
+                (Some(word @ ("unsupported" | "contract")), None, _) => {
+                    return Err(format!("operations.txt: `{word}` needs an id"));
+                }
+                (Some(id), None, None) => (id, Kind::Generated),
                 _ => return Err(format!("operations.txt: cannot read {line:?}")),
             };
             if !seen.insert(id.to_owned()) {
                 return Err(format!("operations.txt lists {id} twice"));
             }
-            if unsupported {
-                let reason = comment.trim();
-                if reason.is_empty() {
-                    return Err(format!(
-                        "operations.txt: unsupported {id} needs a `# reason` on its line"
-                    ));
+            match kind {
+                Kind::Unsupported => {
+                    let reason = comment.trim();
+                    if reason.is_empty() {
+                        return Err(format!(
+                            "operations.txt: unsupported {id} needs a `# reason` on its line"
+                        ));
+                    }
+                    listed.unsupported.push((id.to_owned(), reason.to_owned()));
                 }
-                listed.unsupported.push((id.to_owned(), reason.to_owned()));
-            } else {
-                listed.generated.push(id.to_owned());
+                Kind::Contract => listed.contract.push(id.to_owned()),
+                Kind::Generated => listed.generated.push(id.to_owned()),
             }
         }
         listed.generated.sort();
+        listed.contract.sort();
         listed.unsupported.sort();
         Ok(listed)
     }
@@ -406,6 +429,32 @@ impl Model {
             }
         }
 
+        for id in &listed.contract {
+            let (method, path, _) = found.get(id).ok_or_else(|| {
+                format!(
+                    "operations.txt: the document does not serve {id}, which Conn reads with its \
+                     Rust definition (`contract {id}`)"
+                )
+            })?;
+            let definition = orbit_gateway_operations::OPERATIONS
+                .iter()
+                .find(|op| op.operation_id == id)
+                .ok_or_else(|| {
+                    format!(
+                        "operations.txt: `contract {id}`, but orbit-gateway-operations defines no \
+                         operation {id}; list it as generated"
+                    )
+                })?;
+            if definition.method.openapi_key() != method || definition.path != path {
+                return Err(format!(
+                    "{id}: the document serves {} {path}, its Rust definition {} {}",
+                    method.to_ascii_uppercase(),
+                    definition.method.as_str(),
+                    definition.path
+                ));
+            }
+        }
+
         let document_security = document.get("security");
         let mut definitions = BTreeMap::new();
         let mut operations = Vec::new();
@@ -508,6 +557,17 @@ impl Model {
             code,
             "pub const OPERATION_IDS: &[&str] = &[{}];",
             ids.join(", ")
+        );
+        let contract: Vec<String> = listed.contract.iter().map(|id| format!("{id:?}")).collect();
+        let _ = writeln!(
+            code,
+            "/// Operations Conn reads with their Rust definitions in `orbit-gateway-operations` \
+             (`contract` in operations.txt). Nothing is generated for them."
+        );
+        let _ = writeln!(
+            code,
+            "pub const CONTRACT_OPERATION_IDS: &[&str] = &[{}];",
+            contract.join(", ")
         );
         let _ = writeln!(
             code,
@@ -1145,6 +1205,56 @@ mod tests {
             "unsupported y z # why\n",
             "a b\n",
         ] {
+            assert!(Listed::parse(bad).is_err(), "{bad:?} is refused");
+        }
+    }
+
+    #[test]
+    fn contract_operations_must_be_served_where_their_definition_says() {
+        let session = &orbit_gateway_operations::conn_environment_session::OPERATION;
+        let served = |method: &str, path: &str| {
+            let mut doc = document(json!([{"wireguardPeer": []}]));
+            doc["paths"][path] = json!({method: {
+                "operationId": session.operation_id,
+                "responses": {"200": {"description": "ok"}}
+            }});
+            doc
+        };
+        let ids = listed(&format!("x\ncontract {} # Rust\n", session.operation_id));
+        assert_eq!(ids.contract, [session.operation_id], "parsed");
+        assert!(
+            ids.generated == ["x"] && ids.unsupported.is_empty(),
+            "kept apart"
+        );
+        let model = Model::build(&served("get", session.path), &ids, &[]).expect("served");
+        assert_eq!(
+            model.operations.len(),
+            1,
+            "nothing generated for a contract id"
+        );
+
+        let error = Model::build(&document(json!([{"wireguardPeer": []}])), &ids, &[])
+            .expect_err("a contract id the document does not serve");
+        assert!(
+            error.contains("does not serve conn-environment-session"),
+            "{error}"
+        );
+        let error =
+            Model::build(&served("post", session.path), &ids, &[]).expect_err("another method");
+        assert!(error.contains("its Rust definition GET"), "{error}");
+        let error =
+            Model::build(&served("get", "/api/v1/elsewhere"), &ids, &[]).expect_err("another path");
+        assert!(error.contains("its Rust definition GET"), "{error}");
+
+        let unknown = listed("x\ncontract x-undefined\n");
+        let mut doc = document(json!([{"wireguardPeer": []}]));
+        doc["paths"]["/api/v1/y"] = json!({"get": {"operationId": "x-undefined", "responses": {}}});
+        let error = Model::build(&doc, &unknown, &[]).expect_err("no Rust definition");
+        assert!(
+            error.contains("defines no operation x-undefined"),
+            "{error}"
+        );
+        for bad in ["contract\n", "contract a b\n", "x\ncontract x\n"] {
             assert!(Listed::parse(bad).is_err(), "{bad:?} is refused");
         }
     }

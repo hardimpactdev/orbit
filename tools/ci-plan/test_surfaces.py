@@ -181,6 +181,56 @@ class SelectorTests(unittest.TestCase):
         self.assertTrue(self.select("Cargo.lock").contracts)
         self.assertTrue(everything(self.root, "").contracts)
 
+    def test_the_typescript_contract_runs_its_own_check(self):
+        for path in ("contracts/typescript/src/bridge.ts", "contracts/typescript/check.sh",
+                     "contracts/typescript/bun.lock", "contracts/typescript/README.md"):
+            with self.subTest(path):
+                result = self.select(path)
+                self.assertTrue(result.typescript and result.conn_jobs()["conn_typescript"])
+                self.assertFalse(result.contracts or result.gateway_api or result.full or result.panels)
+                self.assertEqual(result.jobs(), {"conn-checks"})
+        self.assertEqual(self.loads, 0)  # no Cargo graph is read for it
+        # Its inputs outside its folder: the document it exports and the fixture its tests decode.
+        for path in ("docs/openapi.json", "contracts/conn-session.json"):
+            self.assertTrue(self.select(path).typescript, path)
+        self.assertFalse(self.select("contracts/conn-me.json").typescript)
+        self.assertTrue(everything(self.root, "").typescript)
+
+    def test_the_document_sources_run_every_consumer_check(self):
+        # The definitions and the offline exporter write docs/openapi.json's derived slots: the
+        # contracts job, the Gateway API contract and the TypeScript bridge's check, even for a
+        # crate in no product graph (the exporter). Their provenance and the contracts README are
+        # prose and select nothing.
+        for path in ("contracts/gateway-openapi/src/lib.rs", "contracts/gateway-openapi/check-shape.sh",
+                     "contracts/gateway-openapi/Cargo.toml", "contracts/gateway-openapi/tests/assemble.rs",
+                     "contracts/gateway-operations/tests/session_contract.rs"):
+            with self.subTest(path):
+                result = self.select(path)
+                self.assertTrue(result.contracts and result.gateway_api and result.typescript)
+                self.assertEqual(result.jobs(), {"conn-checks"})
+                self.assertFalse(result.full or result.server_release)
+        for path in ("contracts/gateway-openapi/PROVENANCE.md", "contracts/gateway-operations/PROVENANCE.md",
+                     "contracts/target-notices/PROVENANCE.md", "contracts/README.md"):
+            with self.subTest(path):
+                result = self.select(path)
+                self.assertEqual(result.jobs(), set())
+                self.assertEqual(result.orbit_paths, {path})
+                self.assertFalse(result.full or result.unknown)
+        # Only a crate's own top-level PROVENANCE.md is prose; a nested one is still the crate's.
+        self.assertTrue(self.select("contracts/gateway-openapi/src/PROVENANCE.md").gateway_api)
+
+    def test_a_contract_crate_include_runs_the_contracts_job(self):
+        # A test include runs the contracts job only; a library include also reaches the users.
+        tests = self.root / "contracts/exporter/tests"
+        tests.mkdir(parents=True)
+        (tests / "doc.rs").write_text('const D: &[u8] = include_bytes!("../../../docs/openapi.json");\n')
+        (self.root / "contracts/exporter/Cargo.toml").write_text("[package]\n")
+        surfaces._INCLUDES.clear()
+        self.addCleanup(surfaces._INCLUDES.clear)
+        result = self.select("docs/openapi.json")
+        self.assertTrue(result.contracts and result.gateway_api)
+        self.assertEqual(self.select("contracts/conn-me.json").contracts, False)
+
     def test_nats_wire_reaches_every_conn_nats_user(self):
         for path in ("crates/proto/src/conn.rs", "crates/gateway-websockets/src/lib.rs"):
             with self.subTest(path):

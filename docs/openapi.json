@@ -8794,7 +8794,8 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           }
-        }
+        },
+        "x-orbit-http-only": false
       }
     },
     "/api/v1/operations/{operation}/cancel": {
@@ -9115,6 +9116,15 @@
         "responses": {
           "200": {
             "description": "The calling node's held bearer session (`Cache-Control: no-store`).",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always `no-store`: the answer carries a bearer token.",
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -9180,14 +9190,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (`node_access.required`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
@@ -9252,7 +9255,8 @@
               }
             }
           }
-        }
+        },
+        "x-orbit-http-only": true
       }
     },
     "/api/v1/instances/{instance}/environment/{key}": {
@@ -23146,24 +23150,13 @@
             "description": "Operation kind, such as `node.add`, `node.remove`, `node.converge`, `node.action`, `node.role_add`, `node.role_remove`, `instance.create`, `instance.destroy`, `instance.deploy`, `instance.clone`, `instance.rollback`, `instance.sync_environment`, `process.create`, `process.start`, `process.stop`, `process.restart`, `process.destroy`, `process.install_instance_definitions`, `route.create`, `route.target_set`, `route.destroy`, `route.caddy_converge`, `database_server.create`, `database.create`, `database.destroy`, `database_user.create`, `websocket.app_create`, `websocket.app_destroy`, `tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`, `conn.session_hold`, or `conn.pairing_revoke`."
           },
           "input": {
-            "type": "object",
-            "additionalProperties": true,
-            "description": "Public input parameters for the Operation with internal fields removed and secret patterns in string values redacted to `[REDACTED]`. `operation:show` returns a compact view keeping only scalars (`null`, booleans, numbers) and strings up to 512 bytes; `202 Accepted` responses return the full public input."
+            "description": "Public input parameters for the Operation with internal fields removed and secret patterns in string values redacted to `[REDACTED]`. `operation:show` returns a compact view keeping only scalars (`null`, booleans, numbers) and strings up to 512 bytes; `202 Accepted` responses return the full public input. An object for most kinds; a `node.action` may carry any JSON value."
           },
           "status": {
             "$ref": "#/components/schemas/OperationStatus"
           },
           "result": {
-            "oneOf": [
-              {
-                "type": "object",
-                "additionalProperties": true
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Result payload once finished, or null."
+            "description": "Result payload once finished, or null. Its shape depends on the kind: an object for most kinds, while a `node.action` (such as `instance.destroy`'s teardown report, an array) may answer any JSON value."
           },
           "error": {
             "type": [
@@ -23204,31 +23197,33 @@
             "description": "Shown by `operation:show`: the phases of a whole action as the node reported them, in the order they started.",
             "items": {
               "type": "object",
+              "required": [
+                "phase",
+                "state",
+                "seconds"
+              ],
               "properties": {
                 "phase": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "The phase name."
                 },
                 "state": {
                   "type": "string",
-                  "enum": [
-                    "running",
-                    "done",
-                    "skipped",
-                    "failed",
-                    "interrupted",
-                    "cancelled"
-                  ]
+                  "description": "The phase's state as the node reported it, such as `running`, `done`, `skipped`, `failed`, `interrupted` or `cancelled`. A node may report others; treat an unknown state as unknown, not as an end."
                 },
                 "seconds": {
                   "type": [
                     "number",
                     "null"
-                  ]
+                  ],
+                  "description": "Seconds the phase took, or null while it runs."
                 }
-              }
+              },
+              "description": "One phase of a whole action, as the node reported it."
             }
           }
-        }
+        },
+        "description": "An Operation as the Gateway shows it, with its redacted public input."
       },
       "OperationSummary": {
         "type": "object",
@@ -23417,9 +23412,11 @@
                 "additionalProperties": true,
                 "description": "Optional structured fields describing a refusal: for `validation.failed`, maps each invalid field name to an array of error messages; for extension conflicts, names `extension` and `dependency` or `required_by`."
               }
-            }
+            },
+            "description": "The refusal. Branch on its `code`."
           }
-        }
+        },
+        "description": "The Gateway's error body, `{\"error\": {...}}`."
       },
       "ProjectType": {
         "type": "string",
@@ -25880,7 +25877,8 @@
             "format": "date-time",
             "description": "UTC expiry timestamp, or null for a session that lasts until it is revoked."
           }
-        }
+        },
+        "description": "The calling node's held bearer session for a Conn Server."
       },
       "GitHubToken": {
         "type": "object",

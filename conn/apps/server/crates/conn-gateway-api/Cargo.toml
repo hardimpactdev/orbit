@@ -6,7 +6,7 @@
 # Run: cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check
 [package]
 name = "conn-gateway-api"
-description = "Typed Orbit Gateway operations, generated from the Gateway's OpenAPI document. No HTTP client."
+description = "Typed Orbit Gateway operations, generated from the Gateway's OpenAPI document or defined in contracts/. No HTTP client."
 version = "0.7.2"
 edition = "2024"
 license = "MIT"
@@ -26,6 +26,9 @@ path = "src/bin/gen.rs"
 required-features = ["gen"]
 
 [dependencies]
+# The Gateway operations defined once in Rust (`contracts/gateway-operations`): the held-session
+# read uses `conn-environment-session` and `operation-show` from there, not generated code.
+orbit-gateway-operations = { path = "../../../../../contracts/gateway-operations" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 typify = { version = "0.10.1", default-features = false, optional = true }

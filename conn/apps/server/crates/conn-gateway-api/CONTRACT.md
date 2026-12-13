@@ -5,10 +5,12 @@ Gateway). The crate now generates from Orbit's `docs/openapi.json` in this monor
 the Gateway embeds and serves. This file maps each of the 46 ids. `tests/pin.rs` fails when an
 id leaves without a decision.
 
-Summary: 16 generated (14 unchanged, 2 moved), 30 unsupported. Of the unsupported, 5 are still
-called by Conn code (marked GAP); 25 have no caller. No endpoint was added to Orbit's document
-for Conn, and no permission changed. Every generated route authenticates the WireGuard peer, as
-before.
+Summary: 14 generated, 2 Rust contract, 30 unsupported (46). Of the served 16, 14 keep their
+release 2214 route and 2 moved. The 2 Rust contract operations, `conn-environment-session` and
+`operation-show`, are read with their definitions in `contracts/gateway-operations`, not
+generated (`contract` in `operations.txt`). Of the unsupported, 5 are still called by Conn code
+(marked GAP); 25 have no caller. No endpoint was added to Orbit's document for Conn, and no
+permission changed. Every served route authenticates the WireGuard peer, as before.
 
 | operationId | Release 2214 route | Orbit route | Auth | Decision |
 | --- | --- | --- | --- | --- |
@@ -16,7 +18,7 @@ before.
 | `conn-environment-list` | `GET /api/v1/conn/environments` | none | peer | unsupported: no caller; Conn lists environments with node-list and instance-list |
 | `conn-environment-register` | `POST /api/v1/conn/environments` | same | peer → peer | generated |
 | `conn-environment-renew` | `POST /api/v1/conn/environments/{environment}/renew` | none | peer | unsupported: no caller; Gateway-side session renewal |
-| `conn-environment-session` | `GET /api/v1/conn/environments/{environment}/session` | same | peer → peer | generated |
+| `conn-environment-session` | `GET /api/v1/conn/environments/{environment}/session` | same | peer → peer | Rust contract |
 | `conn-environment-unregister` | `DELETE /api/v1/conn/environments/{environment}` | same | peer → peer | generated |
 | `conn-instance-create` | `POST /api/v1/conn/projects/{project}/instances` | none | peer | unsupported: no caller; conn-orbit creates clones with core POST /api/v1/instances |
 | `conn-instance-destroy` | `POST /api/v1/conn/instances/{instance_id}/destroy` | none | peer | unsupported: no caller |
@@ -53,7 +55,7 @@ before.
 | `instance-complete` | `POST /api/v1/instances/{instance}/complete` | none | peer | unsupported: no caller |
 | `instance-wake` | `POST /api/v1/instances/{instance}/wake` | same | peer → peer | generated |
 | `operation-cancel` | `POST /api/v1/operations/{operation}/cancel` | same | peer → peer | generated |
-| `operation-show` | `GET /api/v1/operations/{operation}` | `GET /api/v1/operations/{id}` | peer → peer | generated |
+| `operation-show` | `GET /api/v1/operations/{operation}` | `GET /api/v1/operations/{id}` | peer → peer | Rust contract |
 | `project-list` | `GET /api/v1/projects` | same | peer → peer | generated |
 | `realtime-auth` | `POST /api/v1/broadcasting/auth` | `POST /api/v1/realtime/auth` | peer → peer | generated |
 | `realtime-show` | `GET /api/v1/realtime` | same | peer → peer | generated |
@@ -61,8 +63,9 @@ before.
 
 ## Changes in the generated API
 
-- `operation-show`: path `{operation}` (integer) became `{id}`, an Operation UUID. The field is
-  now `OperationShow::id: String`. The `after_sequence` query is gone.
+- `operation-show`: path `{operation}` (integer) became `{id}`, an Operation UUID. The
+  `after_sequence` query is gone. No generated `OperationShow` is left: the held-session read
+  uses the Rust definition `orbit_gateway_operations::operation_show`.
 - `operation-cancel`: same path, but `{operation}` is now an Operation UUID (`String`), not an
   integer.
 - `realtime-auth`: `POST /api/v1/broadcasting/auth` became `POST /api/v1/realtime/auth`. The
@@ -72,16 +75,37 @@ before.
 - Error bodies decode as `ErrorResponse` (was `Error`). `details` is an object.
 - `conn-me`, `conn-me-profile`: `name` and `profile` (nullable) are required, and so are the
   profile's `id`, `name`, `settings_version` and `updated_at`.
-- `conn-environment-session`: 502 `conn.session_failed` is documented, and its 409 names
-  `conn.admin_session_expired` too: a host Node's session is issued over HTTP during the request.
+- `conn-environment-session`: no generated `ConnEnvironmentSession` is left; the read uses
+  `orbit_gateway_operations::conn_environment_session`. 502 `conn.session_failed` is
+  documented, and its 409 names `conn.admin_session_expired` too: a host Node's session is
+  issued over HTTP during the request.
   `conn-environment-unregister`: 409 `conn.session_pending` and `node.busy`, and 502
   `conn.revoke_failed`, are documented. The Gateway already answered all of these.
 - `Operation` has `error_code` (string or null), which every Operation answer already carried.
 - `ADDED_FIELDS` is empty: its entries belonged to `conn-environment-list`.
 
 `conn-orbit` and `conn-server` now use the library without `gen`, but only for the held-session
-read (`conn-environment-session` and `operation-show`, through `src/held_session.rs`). Their other
-Gateway calls still use hand-written decoders.
+read (`conn-environment-session` and `operation-show`, through `src/held_session.rs`, on their
+Rust definitions). Their other Gateway calls still use hand-written decoders.
+
+## The two Rust contract operations
+
+The definitions are stricter than the generated decoders were in these ways. The Gateway's
+answers meet them; `tests/contract.rs` proves the document and the definitions agree otherwise.
+
+- An error answer's code is matched against the codes the definition lists for its status. A
+  well-formed code it does not list still ends the read by its status (`Denied`, `NotFound`,
+  `Conflict`, `UpstreamFailed`), as before, and is never retried: the session's 403 lists only
+  `node_access.required`, but the Gateway's middleware also answers `peer.identity_unknown` and
+  `peer.origin_forbidden` there. Only the listed `409 conn.session_pending` is retried.
+- `progress` phases must carry `phase`, `state` (a string) and `seconds` (a number or `null`);
+  the document requires all three. `operation-show` publishes any state a node reports, and an
+  Operation's `input` and `result` as any JSON value (a `node.action` teardown report is an
+  array). The held-session read stays closed for `conn.session_hold`: its `input` must be an
+  object, its `result` an object or `null`, and each phase state one of `HOLD_PHASE_STATES`, at
+  the `202` and at every poll; anything else ends the read as `Malformed::OperationField`.
+- `poll_after_seconds` must be a non-negative integer or `null`; the document allows any
+  integer.
 
 ## Installed Conn Server releases
 

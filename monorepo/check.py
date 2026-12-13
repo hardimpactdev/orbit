@@ -7,6 +7,7 @@
     python3 monorepo/check.py verify-import   # the Conn snapshot, its Orbit parent and the history's roots, offline
     python3 monorepo/check.py api-drift       # conn-gateway-api's operations and pin against Orbit's docs/openapi.json
     python3 monorepo/check.py prose P...      # links in exempt standalone prose (what a prose-only change runs)
+    python3 monorepo/check.py typescript      # contracts/typescript/check.sh with its pinned Bun and Node 24
 
 With no selector, `plan` and `run` use the commits since `main` plus uncommitted changes.
 
@@ -131,6 +132,37 @@ def panel_steps(panels: list[str], bundle: bool) -> list[Step]:
     return steps
 
 
+TYPESCRIPT = "contracts/typescript"
+# The lane's Bun: the panels lane installs this pin (conn-checks.yml `bun-version-file`), and the
+# TypeScript contract runs there. A pin of its own, once it declares one, must be the same Bun.
+LANE_BUN = "apps/gpui/panels/tasks"
+
+
+def typescript_bun_pin() -> str:
+    m = re.search(r'"packageManager":\s*"bun@([^"]+)"', (ROOT / TYPESCRIPT / "package.json").read_text())
+    return m.group(1) if m else pinned_bun(LANE_BUN)
+
+
+def typescript_steps() -> list[Step]:
+    """contracts/typescript/check.sh offline, after a frozen install with the pinned Bun on Node 24."""
+    bun = os.environ.get("CONN_BUN", "bun")
+    env = {"PATH": f"{Path(bun).parent}{os.pathsep}{os.environ.get('PATH', '')}"} if os.sep in bun else {}
+    node = shutil.which("node")
+    major = subprocess.run([node, "-p", "process.versions.node.split('.')[0]"], capture_output=True,
+                           text=True).stdout.strip() if node else ""
+    pin = typescript_bun_pin()
+    lane = pinned_bun(LANE_BUN)
+    check = [sys.executable, "-I", str(ROOT / "monorepo/check.py")]
+    return [
+        # One Bun in the lane: a package pin that differs from the lane's fails here, not later.
+        Step("contracts-typescript", f"bun {pin} (lane {lane})", TYPESCRIPT, [*check, "bun-version", pin, lane], env),
+        Step("contracts-typescript", "node 24", TYPESCRIPT, ["node", "--version"], env,
+             "" if major == "24" else f"node 24 (found {major or 'none'})"),
+        Step("contracts-typescript", "install", TYPESCRIPT, [bun, "install", "--frozen-lockfile"], env),
+        Step("contracts-typescript", "check.sh (export current, tsc, runtime, negatives)", TYPESCRIPT, ["sh", "check.sh"], env),
+    ]
+
+
 def selection(paths: list[str]):
     sel = surfaces.select(set(paths), ROOT)
     orbit = ci_plan.plan(ci_plan.metadata(ROOT), None, sel.orbit_paths, bool(sel.full))
@@ -226,10 +258,20 @@ def plan(paths: list[str]) -> tuple[list[Step], dict]:
         ]
     if sel.contracts:
         steps += cargo_group("contracts", "contracts", None, True)
+        if not sel.gateway_api:
+            # CI's contracts job runs the exporter's shape proofs; the full local
+            # check-gateway-api.sh (above) already runs them as its step 5g.
+            steps += [
+                Step("contracts", "fetch (check-shape.sh is offline)", "contracts", ["cargo", "fetch", "--locked"]),
+                Step("contracts", "exporter shape proofs (gateway-openapi/check-shape.sh)", "contracts",
+                     ["gateway-openapi/check-shape.sh"], {} if IS_LINUX else {"CHECK_SHAPE_CARGO": "cargo"}),
+            ]
         steps += [
             Step("contracts", "boundary check unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_check_boundaries.py"]),
             Step("contracts", "Cargo dependency boundaries", ".", [sys.executable, "-I", "contracts/check_boundaries.py"]),
         ]
+    if sel.typescript:
+        steps += typescript_steps()
     if sel.decode_check:
         steps.append(Step("conn-decode-check", "decode-check", "conn/apps/server",
                           ["cargo", "test", "--locked", "--manifest-path", "fixtures/decode-check/Cargo.toml"], {"CARGO_INCREMENTAL": "0"}))
@@ -455,11 +497,24 @@ def operation_ids(doc: dict) -> dict[str, tuple[str, str]]:
     return out
 
 
+SHARED_OPERATIONS = "contracts/gateway-operations"
+OPERATION_ID = re.compile(r'\boperation_id:\s*"([^"]+)"')
+
+
+def shared_operation_ids() -> set[str]:
+    """The operation ids defined in Rust in the shared contract crate (`operation_id: "..."`)."""
+    return {m for path in sorted((ROOT / SHARED_OPERATIONS / "src").rglob("*.rs"))
+            for m in OPERATION_ID.findall(path.read_text())}
+
+
 def cmd_api_drift() -> int:
     """conn-gateway-api's operation list and pin against the document Orbit's Gateway serves.
 
-    Generated ids must be served, `unsupported` ids must not be, and the pin must be the sha256 of
-    docs/openapi.json. contracts/check-gateway-api.sh proves the same from the served bytes."""
+    Generated and `contract` ids must be served, `unsupported` ids must not be, and the pin must be
+    the sha256 of docs/openapi.json. A `contract <id>` is defined once in Rust in
+    contracts/gateway-operations (the Gateway answers from it and the exporter writes it into the
+    document), so its definition must name that id. contracts/check-gateway-api.sh proves the same
+    from the served bytes; the generator checks each contract's method and path."""
     api = ROOT / "conn/apps/server/crates/conn-gateway-api"
     source = (api / "openapi.source").read_text()
     document_rel = re.search(r'^document = "([^"]+)"', source, re.M)
@@ -468,23 +523,37 @@ def cmd_api_drift() -> int:
     raw = document.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     orbit = operation_ids(json.loads(raw))
-    generated, unsupported, gaps = [], [], []
+    generated, contract, unsupported, gaps, problems = [], [], [], [], []
     for line in (api / "operations.txt").read_text().splitlines():
         body, _, comment = line.partition("#")
         words = body.split()
         if not words:
             continue
+        if len(words) != (2 if words[0] in ("unsupported", "contract") else 1):
+            problems.append(f"operations.txt: cannot read {line.strip()!r}")
+            continue
         if words[0] == "unsupported":
             unsupported.append(words[1])
             if comment.strip().startswith("GAP:"):
                 gaps.append((words[1], comment.strip().removeprefix("GAP:").strip()))
+        elif words[0] == "contract":
+            contract.append(words[1])
         else:
             generated.append(words[0])
+    defined = shared_operation_ids()
     print(f"document: {document.relative_to(ROOT)} sha256 {digest}; conn-gateway-api pin {pinned.group(1) if pinned else 'none'}")
-    print(f"generated: {len(generated)}; unsupported: {len(unsupported)}, of them still called by Conn (GAP): {len(gaps)}")
+    print(f"generated: {len(generated)}; contract ({SHARED_OPERATIONS}): {len(contract)}; "
+          f"unsupported: {len(unsupported)}, of them still called by Conn (GAP): {len(gaps)}; "
+          f"listed: {len(generated) + len(contract) + len(unsupported)}")
+    for op in contract:
+        print(f"   CONTRACT {op}: {' '.join(orbit[op]) if op in orbit else 'not served'}")
     for op, why in gaps:
         print(f"   GAP {op}: {why}")
-    problems = [f"generated but not served: {o}" for o in generated if o not in orbit]
+    listed = generated + contract + unsupported
+    problems += [f"operations.txt lists {o} twice" for o in sorted({o for o in listed if listed.count(o) > 1})]
+    problems += [f"generated but not served: {o}" for o in generated if o not in orbit]
+    problems += [f"contract but not served: {o}" for o in contract if o not in orbit]
+    problems += [f"contract but not defined in {SHARED_OPERATIONS}: {o}" for o in contract if o not in defined]
     problems += [f"unsupported but served: {o} {orbit[o]}" for o in unsupported if o in orbit]
     if not pinned or pinned.group(1) != digest:
         problems.append("conn-gateway-api's pin is not the sha256 of the document")
@@ -581,7 +650,8 @@ def main() -> int:
     pr = sub.add_parser("prose", help="links in exempt standalone prose (a prose-only change's check)")
     pr.add_argument("paths", nargs="*")
     bv = sub.add_parser("bun-version")
-    bv.add_argument("pin")
+    bv.add_argument("pin", nargs="+", help="every pin must be the same version, and bun --version that one")
+    sub.add_parser("typescript", help="contracts/typescript/check.sh with its pinned Bun; CI's panels lane")
     pn = sub.add_parser("panels", help="run the steps for these panel folders (relative to conn/); CI's panel job")
     pn.add_argument("--bundle", action="store_true", help="also stage every bundled panel")
     pn.add_argument("folders", nargs="*")
@@ -593,7 +663,12 @@ def main() -> int:
     if args.cmd == "api-drift":
         return cmd_api_drift()
     if args.cmd == "bun-version":
-        return cmd_bun_version(args.pin)
+        if len(set(args.pin)) != 1:
+            print(f"bun pins differ: {', '.join(args.pin)}; the lane installs one Bun")
+            return 1
+        return cmd_bun_version(args.pin[0])
+    if args.cmd == "typescript":
+        return run_steps(typescript_steps(), None)
     if args.cmd == "prose":
         return cmd_prose(args.paths)
     if args.cmd == "panels":

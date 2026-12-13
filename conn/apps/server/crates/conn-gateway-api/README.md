@@ -1,27 +1,29 @@
 # conn-gateway-api
 
-Typed Orbit Gateway operations for Conn, generated from the Gateway's OpenAPI document. Plan:
+Typed Orbit Gateway operations for Conn, generated from the Gateway's OpenAPI document, or read
+with their Rust definitions in `contracts/gateway-operations` (`orbit-gateway-operations`). Plan:
 nckrtl/conn#227. The generator checks the pinned document. For a Gateway change, also [verify both products at the same revision](../../../../../monorepo/README.md#checks).
 
 | File | What it is |
 | --- | --- |
 | `openapi.source` | The Gateway document: Orbit's `docs/openapi.json` in this monorepo (path relative to this crate), and its pinned sha256. |
-| `operations.txt` | The operations Conn calls, by `operationId`. Only these are generated. `unsupported` lines keep the ones the document no longer serves, with the reason. |
-| `CONTRACT.md` | How the 46 operations of release 2214 map onto Orbit's document, and what Conn code really calls. |
+| `operations.txt` | The operations Conn calls, by `operationId`. Plain ids are generated. `contract` lines name the ones Conn reads with their Rust definitions; nothing is generated for them. `unsupported` lines keep the ones the document no longer serves, with the reason. |
+| `CONTRACT.md` | How the 46 operations of release 2214 map onto Orbit's document (14 generated, 2 Rust contract, 30 unsupported), and what Conn code really calls. |
 | `src/types.rs` | Generated serde types (typify) for every schema those operations use. |
 | `src/ops.rs` | Generated: one struct per operation, implementing `GatewayOperation`, and `UNSUPPORTED_OPERATION_IDS`. |
-| `src/held_session.rs` | Hand-written: the transport-free held-session read (`conn-environment-session`, then its `conn.session_hold` Operation) that `conn-orbit` and `conn-server` drive. |
+| `src/held_session.rs` | Hand-written: the transport-free held-session read (`conn-environment-session`, then its `conn.session_hold` Operation through `operation-show`) that `conn-orbit` and `conn-server` drive. It uses the two operations' Rust definitions, not generated code. |
+| `tests/contract.rs` | The document against those Rust definitions: path, method, parameters, statuses, codes, bodies, examples, and the schemas' fields, required and nullable fields, types and enums. |
 | `src/bin/gen.rs` | The generator, behind the `gen` feature. |
 
 No HTTP client. A caller builds an operation value and sends it through its own transport:
 
 ```rust
-use conn_gateway_api::{GatewayOperation, ops::OperationShow};
+use conn_gateway_api::{GatewayOperation, ops::OperationCancel};
 
-let op = OperationShow { id: "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81".to_owned() };
-let target = op.path_and_query(); // "/api/v1/operations/9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81"
-// send OperationShow::METHOD to target with your client, then:
-// OperationShow::decode_success(status, &body) or OperationShow::decode_error(status, &body)
+let op = OperationCancel { operation: "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81".to_owned() };
+let target = op.path_and_query(); // "/api/v1/operations/9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81/cancel"
+// send OperationCancel::METHOD to target with your client, then:
+// OperationCancel::decode_success(status, &body) or OperationCancel::decode_error(status, &body)
 ```
 
 ## Generate
@@ -43,7 +45,31 @@ proves an incompatible schema edit fails.
 To take a Gateway change: review the `docs/openapi.json` diff, set its sha256 in `openapi.source`,
 regenerate, and commit `openapi.source` and `src/`. `--check` fails until then. The generator
 also fails when a listed operation is gone from the document (mark it `unsupported` with its
-reason) or when an `unsupported` one is served again (list it as generated).
+reason), when an `unsupported` one is served again (list it as generated), and when a `contract`
+one is not served at the method and path of its Rust definition.
+
+## Operations defined in Rust
+
+`contract conn-environment-session` and `contract operation-show` in `operations.txt` name the
+operations the held-session read uses. Their definitions in `contracts/gateway-operations` give
+the method, path, parameters, answers by status, error codes and wire types; the Gateway answers
+from the same values and the exporter writes them into `docs/openapi.json`. The generator writes
+nothing for them and lists them in `ops::CONTRACT_OPERATION_IDS`. `Operation`,
+`OperationEnvelope` and `ErrorResponse` are still generated for the other operations.
+
+The generator cannot see a document that drifts from those definitions, so `tests/contract.rs`
+does: `published_conn_environment_session_matches_its_rust_definition` and
+`published_operation_show_matches_its_rust_definition` compare each operation, and
+`published_session_schemas_match_the_rust_wire_types` compares the schemas with the wire types by
+decoding samples. A field must be required, nullable and typed alike in both, and every compared
+property must publish a `type`; a `oneOf` or an untyped property that constrains anything fails the
+test. A property that publishes only a `description` (`Operation.input`, `Operation.result`) is
+any JSON value, and Rust must read every JSON type there.
+
+The read decodes each answer with the definition. A documented status with a code the definition
+does not list ends the read by its status with the checked code, like a listed one, and is never
+retried: the Gateway's middleware answers `403 peer.identity_unknown` on every route. Only the
+definition's `409 conn.session_pending` is read again.
 
 ## What the generator changes in its copy
 
@@ -65,7 +91,7 @@ reason) or when an `unsupported` one is served again (list it as generated).
 
 ## The current document
 
-Orbit's `docs/openapi.json` declares no `security`; every generated route authenticates the
-WireGuard peer. It types every schema the listed operations use except two untyped objects in
+Orbit's `docs/openapi.json` declares no `security`; every generated route, and both Rust contract
+routes, authenticate the WireGuard peer. It types every schema the listed operations use except two untyped objects in
 the profile settings operations (`TODO(6200)`). `CONTRACT.md` lists what changed against
 release 2214 and the routes Conn still calls that the document does not serve.
