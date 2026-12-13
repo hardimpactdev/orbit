@@ -194,6 +194,118 @@ class StrictRun(unittest.TestCase):
                 self.assertIn(message, run.stdout)
 
 
+class ProseOnlyChanges(unittest.TestCase):
+    """The exempt prose selects no CI job; a change of only that prose runs its own offline link
+    check, so `run --strict` (the task check) passes it, and nothing else gains a step from it."""
+
+    # Exempt prose by pattern that no tree has: the check's deleted-file branch, whatever the real
+    # docs are. The tracked prose, if any, is checked too, so a real delete or rename is fine.
+    FIXTURES = ["conn/apps/ios/ZZ-TEST-FIXTURE-ABSENT.md", "conn/apps/ios/docs/zz-test-fixture-absent.md"]
+
+    def setUp(self):
+        for path in self.FIXTURES:
+            self.assertTrue(surfaces.is_prose(path) and not (ROOT / path).exists(), path)
+        self.tracked_prose = sorted(p for p in tracked() if surfaces.is_prose(p))
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, "-I", str(ROOT / "monorepo/check.py"), *args],
+                              cwd=ROOT, capture_output=True, text=True)
+
+    def test_strict_runs_pass_for_each_prose_file_and_together(self):
+        for paths in ([p] for p in self.FIXTURES + self.tracked_prose):
+            with self.subTest(paths=paths):
+                run = self.cli("run", "--strict", "--paths", *paths)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("PASS  [prose] links in the changed prose", run.stdout)
+                self.assertIn("1 passed, 0 inapplicable (platform or live), 0 failed", run.stdout)
+        run = self.cli("run", "--strict", "--paths", *self.FIXTURES, *self.tracked_prose)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_agent_instructions_beside_prose_are_checked_with_it(self):
+        fixture = self.FIXTURES[0]
+        for paths in ([fixture, "AGENTS.md"], [fixture, "conn/AGENTS.md"],
+                      [fixture, "AGENTS.md", "AGENTS.orbit.md", "conn/AGENTS.md"]):
+            with self.subTest(paths=paths):
+                run = self.cli("run", "--strict", "--paths", *paths)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn(f"{len(paths)} prose path(s), 0 problem(s)", run.stdout)
+                self.assertIn("1 passed, 0 inapplicable (platform or live), 0 failed", run.stdout)
+        # Alone, the instructions are unchanged: no step, so a strict run fails.
+        for path in ("AGENTS.md", "conn/AGENTS.md"):
+            with self.subTest(path):
+                run = self.cli("run", "--strict", "--paths", path)
+                self.assertEqual(run.returncode, 1, run.stdout)
+                self.assertIn("FAIL  the selection has no check step", run.stdout)
+                self.assertEqual(self.cli("prose", path).returncode, 2)
+
+    def test_other_changes_gain_no_prose_step(self):
+        for paths in (["AGENTS.md"], ["conn/AGENTS.md", "AGENTS.orbit.md"], ["conn/README.md"],
+                      ["monorepo/README.md", "CLAUDE.md"], ["monorepo/README.md", "conn/CLAUDE.md"],
+                      ["monorepo/README.md", "AGENTS.md", "newtop/x"],
+                      ["monorepo/README.md", "AGENTS.md", "apps/macos/Sources/x.swift"],
+                      ["conn/apps/ios/docs/features.md", "conn/apps/ios/Conn/features.md", "AGENTS.md"],
+                      ["conn/apps/ios/README.md", "conn/apps/server/README.md"],
+                      ["conn/apps/ios/README.md", "apps/macos/Sources/x.swift"],
+                      ["conn/apps/ios/README.md", "conn/apps/ios/project.yml"],
+                      ["conn/apps/ios/docs/sub/x.md"], ["conn/apps/ios/Conn/README.md"]):
+            with self.subTest(paths=paths):
+                steps, _ = check.plan(paths)
+                self.assertNotIn("prose", {s.group for s in steps})
+        # Empty, and prose beside another inert file, still fail strict runs.
+        for paths in (["AGENTS.md"], ["monorepo/README.md", "CLAUDE.md"]):
+            with self.subTest(paths=paths):
+                run = self.cli("run", "--strict", "--paths", *paths)
+                self.assertEqual(run.returncode, 1, run.stdout)
+                self.assertIn("FAIL  the selection has no check step", run.stdout)
+        # Beside a step that cannot run here, prose does not make a strict run pass.
+        if not check.IS_MAC:
+            for extra in ([], ["AGENTS.md"]):
+                run = self.cli("run", "--strict", "--paths", "conn/apps/ios/README.md", "apps/macos/Sources/x.swift", *extra)
+                self.assertEqual(run.returncode, 1, run.stdout)
+                self.assertIn("no check step ran", run.stdout)
+
+    def test_trusted_and_ios_inputs_keep_their_checks(self):
+        steps, info = check.plan(["monorepo/README.md", "monorepo/check.py"])
+        self.assertTrue(info["full"])
+        self.assertNotIn("prose", {s.group for s in steps})
+        steps, _ = check.plan(["conn/apps/ios/README.md", "conn/apps/ios/project.yml"])
+        self.assertEqual({s.group for s in steps}, {"conn-ios"})
+
+    def test_the_prose_command_refuses_other_paths(self):
+        for paths in ([], ["README.md"], ["conn/apps/ios/docs/sub/x.md"], ["monorepo/README.md", "monorepo/check.py"],
+                      ["AGENTS.md"], ["AGENTS.md", "conn/AGENTS.md"], ["monorepo/README.md", "CLAUDE.md"]):
+            with self.subTest(paths=paths):
+                run = self.cli("prose", *paths)
+                self.assertEqual(run.returncode, 2, run.stdout)
+                self.assertIn("not exempt prose", run.stdout)
+
+    def test_broken_links_conflicts_and_links_to_a_deleted_file_fail(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            ios = root / "conn/apps/ios"
+            (ios / "docs").mkdir(parents=True)
+            (ios / "README.md").write_text("[ok](docs/features.md) [web](https://x.invalid) [a](#b)\n"
+                                           "```\n[code](missing.md)\n```\n")
+            (ios / "docs/features.md").write_text("[up](../README.md#x)\n")
+            (root / "monorepo").mkdir()
+            (root / "monorepo/README.md").write_text("[gone](../conn/apps/ios/scripts/thread-qa/README.md)\n")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            with patch.object(check, "ROOT", root):
+                self.assertEqual(check.cmd_prose(["conn/apps/ios/README.md", "conn/apps/ios/docs/features.md"]), 0)
+                # Deleted, and still linked from tracked Markdown.
+                self.assertEqual(check.cmd_prose(["conn/apps/ios/scripts/thread-qa/README.md"]), 1)
+                self.assertEqual(check.cmd_prose(["monorepo/README.md"]), 1)  # its link is broken
+                (ios / "docs/features.md").write_text("[missing](nope.md)\n")
+                self.assertEqual(check.cmd_prose(["conn/apps/ios/docs/features.md"]), 1)
+                (ios / "docs/features.md").write_text("[out](../../../../../outside.md)\n")
+                self.assertEqual(check.cmd_prose(["conn/apps/ios/docs/features.md"]), 1)
+                (ios / "docs/features.md").write_text("<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n")
+                self.assertEqual(check.cmd_prose(["conn/apps/ios/docs/features.md"]), 1)
+
+
 class SelectorOnRealGraphs(unittest.TestCase):
     def test_the_products_share_no_path_dependency(self):
         # Conn reaches outside conn/ only into the neutral contracts/ workspace.
@@ -335,9 +447,14 @@ class SelectorOnRealGraphs(unittest.TestCase):
     def test_ios_selection_on_the_real_graphs(self):
         tracked_ios = sorted(p for p in tracked() if p.startswith("conn/apps/ios/"))
         self.assertTrue(any(p.startswith("conn/apps/ios/ConnCore/Generated/") for p in tracked_ios))
+        prose = {p for p in tracked_ios if surfaces.is_prose(p)}  # may be empty
+        for path in ("conn/apps/ios/README.md", "conn/apps/ios/docs/features.md",
+                     "conn/apps/ios/scripts/thread-qa/README.md", "conn/apps/ios/docs/zz-test-fixture-absent.md"):
+            with self.subTest(fixture=path):
+                self.assertEqual(select(path).jobs(), set())
         for path in tracked_ios:
             with self.subTest(path):
-                self.assertEqual(select(path).jobs(), {"conn-ios"})
+                self.assertEqual(select(path).jobs(), set() if path in prose else {"conn-ios"})
         result = select("conn/crates/conn-ffi/src/lib.rs")
         self.assertTrue({"conn-gpui", "conn-ios"} <= result.jobs())
         # conn-ffi builds from conn-ws, so a server wire change checks the Swift bindings too.
@@ -519,6 +636,49 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(result.tooling)
         # Conn's parser test includes conn/t3.json, so it also checks the shared core.
         self.assertIn("conn-state", select("conn/t3.json").core)
+
+    def test_the_prose_exemptions_are_no_checks_input(self):
+        """monorepo/README.md and the iPhone app's standalone prose select nothing, so nothing may
+        read them: no Xcode target or project file, no compile-time include, no CI definition or
+        check script, and neither docs site."""
+        # Every tracked file the patterns match, whatever they are now; none at all is fine.
+        prose = sorted(p for p in tracked() if surfaces.is_prose(p))
+        ios = ROOT / "conn/apps/ios"
+        import yaml
+        spec = yaml.safe_load((ios / "project.yml").read_text())
+        sources = {(s["path"] if isinstance(s, dict) else s) for target in spec["targets"].values()
+                   for s in (target.get("sources") or [])}
+        project = (ios / "Conn.xcodeproj/project.pbxproj").read_text()
+        self.assertNotIn(".md", project)
+        workspace = check.ci_plan.metadata(ROOT)
+        # Check definitions and scripts that could open one. The selector and these tests name them
+        # to exempt them, check.py names the iPhone README only in a comment, and thread-qa's lab
+        # only in an error message (asserted below).
+        readers = [p for p in tracked() if p.startswith((".github/", "monorepo/", "tools/ci-plan/",
+                                                         "conn/apps/ios/scripts/", "contracts/"))
+                   and not p.endswith(".md") and p not in {
+                       "tools/ci-plan/surfaces.py", "tools/ci-plan/test_surfaces.py",
+                       "monorepo/check.py", "monorepo/test_check.py", "conn/apps/ios/scripts/thread-qa/lab.py"}]
+        site = [(ROOT / "docs/docs.json").read_text(), (ROOT / "conn/docs/docs.json").read_text()]
+        for path in prose:
+            with self.subTest(path):
+                self.assertEqual(select(path).jobs(), set())
+                orbit, sel = check.selection([path])
+                self.assertEqual((orbit.releases, orbit.docs, sel.full, sel.clean), ([], False, [], False))
+                if path.startswith("conn/apps/ios/"):
+                    rel = path.removeprefix("conn/apps/ios/")
+                    self.assertFalse(any(rel == s or rel.startswith(s.rstrip("/") + "/") for s in sources), rel)
+                # Compile-time includes in Conn's and Orbit's Rust, as the planner reads them.
+                self.assertNotIn(path, surfaces.included_by(ROOT))
+                self.assertEqual(workspace.includes({path})[:2], (set(), set()))
+                for file in readers:
+                    self.assertNotIn(path, (ROOT / file).read_text(errors="replace"), file)
+                for document in site:
+                    self.assertNotIn(path.removesuffix(".md"), document)
+        # thread-qa's lab names its README only in an error message; it reads no file by that name.
+        lab = ios / "scripts/thread-qa/lab.py"
+        if lab.exists():
+            self.assertNotIn('"README.md"', lab.read_text())
 
     def test_conn_only_and_docs_only_changes_release_nothing(self):
         for paths in (["conn/apps/ios/project.yml"], ["conn/crates/conn-ffi/src/lib.rs"],
