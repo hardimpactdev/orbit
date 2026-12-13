@@ -1,7 +1,12 @@
 //! Builds one project's Instance image through the node's own Incus, as Orbit's `instance-image.yml` does: a build
-//! container from the stock image reads the package index through its egress proxy, runs the prepare script, stops, has
-//! its `/etc/machine-id` emptied, and is published as `<stable>-<12 hex>`, a digest of the whole definition, so a changed
-//! definition is a new image. The stable alias, which Instance creates use, then points at it in one request.
+//! container from the stock image reads the package index through its egress proxy, runs the image's guest recipe, stops,
+//! has its `/etc/machine-id` emptied, and is published as `<stable>-<12 hex>`, a digest of the whole definition, so a
+//! changed definition is a new image. The stable alias, which Instance creates use, then points at it in one request.
+//!
+//! The recipe is an ordered list of typed [`GuestStep`]s: commands with explicit argv, and directories, files, lines and
+//! links written through the Incus file API with their owner and mode read back. File contents never travel in a command
+//! line, and a command's standard output is never kept. The image's name covers every step's every field, so the same
+//! inputs always name the same image and any change to them names a new one.
 //!
 //! The stable alias keeps naming the last good image until a new one is published and read back: a failed or interrupted
 //! build never moves it. A publish whose answer is lost is decided by reading its alias back.
@@ -15,8 +20,12 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use orbit_incus::{Failure, FileOwner, FilePath, Local, LocalCommand, Power, RemoteImage};
+use orbit_incus::{
+    Failure, FileKind, FileOwner, FilePath, Local, LocalCommand, Power, RemoteImage,
+};
 use sha2::{Digest as _, Sha256};
+
+use crate::executor::instance::incus as guest;
 
 /// The configuration key that marks a build container as this role's own; its value is the image alias it builds.
 pub(super) const BUILDER_KEY: &str = "user.orbit.image-build";
@@ -46,8 +55,8 @@ fn reserved_alias<'n>(name: &'n str, stable: &str) -> Option<&'n str> {
     })
 }
 
-/// The most bytes one output of a build command may hold. The prepare script's standard output is discarded in the
-/// container; its standard error and the package index read stay well under this.
+/// The most bytes one output of a build command may hold. Standard output is read and dropped; standard error and the
+/// package index read stay well under this.
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 
 /// How long cleanup of a failed build may take after the build's own deadline.
@@ -61,30 +70,157 @@ const MACHINE_ID_OWNER: FileOwner = FileOwner {
     mode: 0o444,
 };
 
-/// What makes one Instance image: the project, the stable alias, the stock image, the rendered prepare script and the
-/// SHA-256 of the Fleet Root CA it trusts (empty without one).
+/// The version of the recipe's identity encoding. It is the first field the image name covers.
+///
+/// The name covers only what the steps carry. Bump this version whenever the image would change while every step's fields
+/// stay the same: how a variant is carried out in [`Guest::apply`] (its commands, checks, or the parents it makes), the
+/// build container's configuration, how the package index is read, or the machine-id handling. Without a bump, nodes keep
+/// the image built by the old behavior under the same name and never rebuild it.
+const RECIPE_FORMAT: &str = "orbit.instance-image.recipe/1";
+
+/// One step of an image's guest recipe, run as root in the build container in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GuestStep {
+    /// A command with its explicit argv, which must exit with one of `ok`. Its standard output is dropped.
+    Run { argv: Vec<String>, ok: Vec<i64> },
+    /// A directory with exactly `owner`, made when missing, as `install -d` leaves it. Its parent must exist.
+    Dir { path: String, owner: FileOwner },
+    /// A regular file holding exactly `content` with `owner`; missing parents are made `root:root 0755`.
+    File {
+        path: String,
+        owner: FileOwner,
+        content: Vec<u8>,
+    },
+    /// `line` added at the end of the existing regular file `path` unless a line of it already is `line`; its owner and
+    /// mode stay.
+    Line { path: String, line: String },
+    /// A symbolic link to `target` in an existing directory.
+    Link { path: String, target: String },
+    /// `systemd-networkd-wait-online.service` masked ([`guest::WAIT_ONLINE_UNIT_PATH`] linked to `/dev/null`).
+    MaskWaitOnline,
+    /// `path` removed when it is a regular file; a link, a directory or nothing there is left as it is.
+    RemoveFile { path: String },
+}
+
+impl GuestStep {
+    /// A command step that must exit 0.
+    pub(super) fn run(argv: &[&str]) -> Self {
+        Self::run_ok(argv, &[0])
+    }
+
+    /// A command step that may exit with any of `ok`.
+    pub(super) fn run_ok(argv: &[&str], ok: &[i64]) -> Self {
+        Self::Run {
+            argv: argv.iter().map(|part| (*part).to_owned()).collect(),
+            ok: ok.to_vec(),
+        }
+    }
+
+    /// What the step does, for an error: never a file's content.
+    fn describe(&self) -> String {
+        match self {
+            Self::Run { argv, .. } => format!("run {}", argv.join(" ")),
+            Self::Dir { path, .. } => format!("directory {path}"),
+            Self::File { path, .. } => format!("file {path}"),
+            Self::Line { path, .. } => format!("line in {path}"),
+            Self::Link { path, .. } => format!("link {path}"),
+            Self::MaskWaitOnline => format!("mask {}", guest::WAIT_ONLINE_UNIT_PATH),
+            Self::RemoveFile { path } => format!("remove {path}"),
+        }
+    }
+
+    /// Feeds every field of the step to `hash`, each length-prefixed after a tag naming the variant.
+    fn feed(&self, hash: &mut Sha256) {
+        let owner = |hash: &mut Sha256, owner: &FileOwner| {
+            field(
+                hash,
+                format!("{}:{}:{:o}", owner.uid, owner.gid, owner.mode).as_bytes(),
+            );
+        };
+        match self {
+            Self::Run { argv, ok } => {
+                field(hash, b"run");
+                field(hash, &(argv.len() as u64).to_be_bytes());
+                for part in argv {
+                    field(hash, part.as_bytes());
+                }
+                field(hash, &(ok.len() as u64).to_be_bytes());
+                for code in ok {
+                    field(hash, &code.to_be_bytes());
+                }
+            }
+            Self::Dir { path, owner: held } => {
+                field(hash, b"dir");
+                field(hash, path.as_bytes());
+                owner(hash, held);
+            }
+            Self::File {
+                path,
+                owner: held,
+                content,
+            } => {
+                field(hash, b"file");
+                field(hash, path.as_bytes());
+                owner(hash, held);
+                field(hash, content);
+            }
+            Self::Line { path, line } => {
+                field(hash, b"line");
+                field(hash, path.as_bytes());
+                field(hash, line.as_bytes());
+            }
+            Self::Link { path, target } => {
+                field(hash, b"link");
+                field(hash, path.as_bytes());
+                field(hash, target.as_bytes());
+            }
+            Self::MaskWaitOnline => field(hash, b"mask-wait-online"),
+            Self::RemoveFile { path } => {
+                field(hash, b"remove-file");
+                field(hash, path.as_bytes());
+            }
+        }
+    }
+}
+
+/// One length-prefixed field of the recipe identity, so no two different recipes feed the same bytes.
+fn field(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_be_bytes());
+    hash.update(bytes);
+}
+
+/// What makes one Instance image: the project, the stable alias, the stock image and the guest recipe.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Definition<'a> {
     pub project: &'a str,
     pub stable: &'a str,
     pub stock: &'a str,
-    pub prepare: &'a str,
-    pub fleet_root_sha256: &'a str,
+    pub recipe: &'a [GuestStep],
+}
+
+/// The SHA-256 of [`RECIPE_FORMAT`], the stock image and every field of every step of `recipe`, in lowercase hex.
+pub(super) fn recipe_identity(stock: &str, recipe: &[GuestStep]) -> String {
+    let mut hash = Sha256::new();
+    field(&mut hash, RECIPE_FORMAT.as_bytes());
+    field(&mut hash, stock.as_bytes());
+    field(&mut hash, &(recipe.len() as u64).to_be_bytes());
+    for step in recipe {
+        step.feed(&mut hash);
+    }
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl Definition<'_> {
-    /// `<stable>-<12 hex>`: the first twelve hex digits of the SHA-256 of the stock image, the prepare script and the Fleet
-    /// Root CA digest, one per line without a final newline.
+    /// `<stable>-<12 hex>`: the first twelve hex digits of [`recipe_identity`].
     pub(super) fn versioned_alias(&self) -> String {
-        let digest = Sha256::digest(
-            format!(
-                "{}\n{}\n{}",
-                self.stock, self.prepare, self.fleet_root_sha256
-            )
-            .as_bytes(),
-        );
-        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        format!("{}-{}", self.stable, &hex[..12])
+        format!(
+            "{}-{}",
+            self.stable,
+            &recipe_identity(self.stock, self.recipe)[..12]
+        )
     }
 }
 
@@ -316,20 +452,7 @@ pub(super) fn index_argv() -> Vec<String> {
     ])
 }
 
-/// The prepare script run by `sh -c` with its standard output discarded in the container.
-pub(super) fn prepare_argv(prepare: &str) -> Vec<String> {
-    argv(&[
-        "env",
-        "DEBIAN_FRONTEND=noninteractive",
-        "sh",
-        "-c",
-        "sh -c \"$1\" >/dev/null",
-        "sh",
-        prepare,
-    ])
-}
-
-/// Reads the package index, runs the prepare script, stops the container and empties its machine-id.
+/// Reads the package index, runs the recipe, stops the container and empties its machine-id.
 fn prepare(local: &Local, def: &Definition<'_>, builder: &str, pace: &Pace) -> Result<(), String> {
     let project = def.project;
     // The stock image starts its network a moment after the container: read the package index until the proxy answers.
@@ -351,19 +474,27 @@ fn prepare(local: &Local, def: &Definition<'_>, builder: &str, pace: &Pace) -> R
         }
         std::thread::sleep(pace.index_pause);
     }
-    let out = run(
+    let guest = Guest {
         local,
         project,
         builder,
-        &prepare_argv(def.prepare),
-        pace.deadline,
-    )?;
-    if out.code != 0 {
-        return Err(format!(
-            "the image prepare script failed with exit {}: {}",
-            out.code,
-            orbit_redact::redact_tail(&String::from_utf8_lossy(&out.stderr), 5)
-        ));
+        deadline: pace.deadline,
+    };
+    for (index, step) in def.recipe.iter().enumerate() {
+        if Instant::now() >= pace.deadline {
+            return Err(format!(
+                "image.step_failed: step {} ({}) not started: the build's deadline passed",
+                index + 1,
+                step.describe()
+            ));
+        }
+        guest.apply(step).map_err(|error| {
+            format!(
+                "image.step_failed: step {} ({}): {error}",
+                index + 1,
+                step.describe()
+            )
+        })?;
     }
     local
         .power(project, builder, Power::Stop, pace.deadline)
@@ -394,6 +525,188 @@ fn prepare(local: &Local, def: &Definition<'_>, builder: &str, pace: &Pace) -> R
         ));
     }
     stopped(local, project, builder, pace.deadline)
+}
+
+/// The build container a recipe runs in, within the build's deadline.
+struct Guest<'a> {
+    local: &'a Local,
+    project: &'a str,
+    builder: &'a str,
+    deadline: Instant,
+}
+
+impl Guest<'_> {
+    fn path<'p>(&'p self, path: &'p str) -> Result<FilePath<'p>, String> {
+        FilePath::new(self.project, self.builder, path).map_err(|f| failed(&f))
+    }
+
+    fn apply(&self, step: &GuestStep) -> Result<(), String> {
+        match step {
+            GuestStep::Run { argv, ok } => self.command(argv, ok),
+            GuestStep::Dir { path, owner } => self.dir(path, *owner),
+            GuestStep::File {
+                path,
+                owner,
+                content,
+            } => guest::ensure_guest_file(
+                self.local,
+                self.project,
+                self.builder,
+                path,
+                *owner,
+                content,
+                self.deadline,
+            )
+            .map(drop),
+            GuestStep::Line { path, line } => self.line(path, line),
+            GuestStep::Link { path, target } => self.link(path, target),
+            GuestStep::MaskWaitOnline => {
+                guest::ensure_mask(self.local, self.project, self.builder, self.deadline).map(drop)
+            }
+            GuestStep::RemoveFile { path } => self.remove_file(path),
+        }
+    }
+
+    /// Runs `argv`; an exit outside `ok` fails with the redacted tail of its standard error.
+    fn command(&self, argv: &[String], ok: &[i64]) -> Result<(), String> {
+        let out = run(self.local, self.project, self.builder, argv, self.deadline)?;
+        if ok.contains(&out.code) {
+            return Ok(());
+        }
+        Err(format!(
+            "exit {}: {}",
+            out.code,
+            orbit_redact::redact_tail(&String::from_utf8_lossy(&out.stderr), 5)
+        ))
+    }
+
+    fn info(&self, path: &str) -> Result<Option<orbit_incus::FileInfo>, String> {
+        self.local
+            .stat_file(self.path(path)?, self.deadline)
+            .map_err(|f| failed(&f))
+    }
+
+    /// Makes the directory when missing, then sets its owner and mode with `chown` and `chmod` when they differ (an
+    /// existing directory) or carry setuid, setgid or sticky bits, and reads it back. Incus's file API reports only the
+    /// permission bits, so those three are read back with `stat`.
+    fn dir(&self, path: &str, owner: FileOwner) -> Result<(), String> {
+        match self.info(path)? {
+            None => self
+                .local
+                .make_dir(self.path(path)?, owner, self.deadline)
+                .map_err(|f| failed(&f))?,
+            Some(info) if info.kind == FileKind::Directory => {}
+            Some(info) => return Err(format!("{path} is a {:?}, not a directory", info.kind)),
+        }
+        let perm = owner.mode & 0o777;
+        let plain = |info: &orbit_incus::FileInfo| {
+            info.kind == FileKind::Directory
+                && info.owner.uid == owner.uid
+                && info.owner.gid == owner.gid
+                && info.owner.mode & 0o777 == perm
+        };
+        let mode = format!("{:o}", owner.mode);
+        if !self.info(path)?.as_ref().is_some_and(plain) {
+            let ids = format!("{}:{}", owner.uid, owner.gid);
+            self.command(&argv(&["chown", &ids, "--", path]), &[0])?;
+            self.command(&argv(&["chmod", &mode, "--", path]), &[0])?;
+        } else if owner.mode != perm {
+            self.command(&argv(&["chmod", &mode, "--", path]), &[0])?;
+        }
+        let held = self.info(path)?;
+        if !held.as_ref().is_some_and(plain) {
+            return Err(format!("{path} reads back as {held:?}, not {owner:?}"));
+        }
+        if owner.mode != perm {
+            let out = run(
+                self.local,
+                self.project,
+                self.builder,
+                &argv(&["stat", "-c", "%a", "--", path]),
+                self.deadline,
+            )?;
+            let held = String::from_utf8_lossy(&out.stdout);
+            if out.code != 0 || held.trim() != mode {
+                return Err(format!(
+                    "{path} reads back as mode {:?}, not {mode}",
+                    held.trim()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn line(&self, path: &str, line: &str) -> Result<(), String> {
+        let mut content = Vec::new();
+        let owner = self
+            .local
+            .get_file(self.path(path)?, &mut content, self.deadline)
+            .map_err(|f| failed(&f))?
+            .ok_or_else(|| format!("{path} is missing"))?;
+        if content
+            .split(|byte| *byte == b'\n')
+            .any(|held| held == line.as_bytes())
+        {
+            return Ok(());
+        }
+        if !content.is_empty() && !content.ends_with(b"\n") {
+            content.push(b'\n');
+        }
+        content.extend_from_slice(line.as_bytes());
+        content.push(b'\n');
+        guest::ensure_guest_file(
+            self.local,
+            self.project,
+            self.builder,
+            path,
+            owner,
+            &content,
+            self.deadline,
+        )
+        .map(drop)
+    }
+
+    fn link(&self, path: &str, target: &str) -> Result<(), String> {
+        let at = self.path(path)?;
+        let read = || {
+            self.local
+                .read_symlink(at, self.deadline)
+                .map_err(|f| failed(&f))
+        };
+        match self.info(path)? {
+            None => {}
+            Some(info) if info.kind == FileKind::Symlink && read()?.as_deref() == Some(target) => {
+                return Ok(());
+            }
+            Some(info) if info.kind == FileKind::Directory => {
+                return Err(format!("{path} is a directory, not a link"));
+            }
+            Some(_) => {
+                self.local
+                    .delete_file(at, self.deadline)
+                    .map_err(|f| failed(&f))?;
+            }
+        }
+        self.local
+            .make_symlink(at, target, self.deadline)
+            .map_err(|f| failed(&f))?;
+        match read()? {
+            Some(held) if held == target => Ok(()),
+            held => Err(format!("{path} reads back as a link to {held:?}")),
+        }
+    }
+
+    fn remove_file(&self, path: &str) -> Result<(), String> {
+        if self
+            .info(path)?
+            .is_some_and(|info| info.kind == FileKind::File)
+        {
+            self.local
+                .delete_file(self.path(path)?, self.deadline)
+                .map_err(|f| failed(&f))?;
+        }
+        Ok(())
+    }
 }
 
 fn stopped(local: &Local, project: &str, builder: &str, deadline: Instant) -> Result<(), String> {
@@ -448,16 +761,54 @@ mod tests {
     const PROJECT: &str = "orbit-instances";
     const STABLE: &str = "orbit-instance";
     const STOCK: &str = "images:ubuntu/26.04";
-    const PREPARE: &str = "echo prepared";
     const OLD: &str = "0000000000000000000000000000000000000000000000000000000000000001";
+    const SUDOERS: &[u8] = b"agent ALL=(ALL) NOPASSWD:ALL\n";
+
+    /// A recipe with one step of each kind.
+    fn steps() -> Vec<GuestStep> {
+        vec![
+            GuestStep::run(&["apt-get", "install", "--yes", "acl"]),
+            GuestStep::run_ok(&["userdel", "--remove", "ubuntu"], &[0, 6]),
+            GuestStep::Dir {
+                path: "/srv/workspace".into(),
+                owner: FileOwner {
+                    uid: 2750,
+                    gid: 33,
+                    mode: 0o2770,
+                },
+            },
+            GuestStep::File {
+                path: "/etc/sudoers.d/orbit-agent".into(),
+                owner: FileOwner {
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o440,
+                },
+                content: SUDOERS.to_vec(),
+            },
+            GuestStep::Line {
+                path: "/etc/fstab".into(),
+                line: "proc /proc proc defaults,hidepid=invisible 0 0".into(),
+            },
+            GuestStep::Link {
+                path: "/var/lib/orbit/vite-plus-home/bin".into(),
+                target: "/opt/orbit-runtime/current/vite-plus-home/bin".into(),
+            },
+            GuestStep::MaskWaitOnline,
+            GuestStep::RemoveFile {
+                path: "/etc/ld.so.cache".into(),
+            },
+        ]
+    }
+
+    static RECIPE: std::sync::LazyLock<Vec<GuestStep>> = std::sync::LazyLock::new(steps);
 
     fn def() -> Definition<'static> {
         Definition {
             project: PROJECT,
             stable: STABLE,
             stock: STOCK,
-            prepare: PREPARE,
-            fleet_root_sha256: "",
+            recipe: &RECIPE,
         }
     }
 
@@ -478,8 +829,15 @@ mod tests {
         machine_id_of(&builder())
     }
 
+    fn file_of(name: &str, path: &str) -> String {
+        format!(
+            "/1.0/instances/{name}/files?project={PROJECT}&path={}",
+            path.replace('/', "%2F")
+        )
+    }
+
     fn machine_id_of(name: &str) -> String {
-        format!("/1.0/instances/{name}/files?project={PROJECT}&path=%2Fetc%2Fmachine-id")
+        file_of(name, MACHINE_ID)
     }
 
     fn instance_doc(name: &str) -> String {
@@ -499,12 +857,21 @@ mod tests {
         format!("/1.0/images/aliases/{name}?project={PROJECT}")
     }
 
-    /// The commands each build container ran, by container.
+    /// The commands each build container ran, by container, without the renames of file publishes.
     type Ran = Arc<Mutex<Vec<(String, Vec<String>)>>>;
 
-    /// A node's Incus whose build container fails its package index read `index_failures` times and its prepare script
-    /// with `prepare_code`. The booted container holds a machine-id.
-    fn node(index_failures: u32, prepare_code: i64) -> (Fake, Ran) {
+    fn recipe_runs(ran: &Ran) -> Vec<(String, Vec<String>)> {
+        ran.lock()
+            .expect("ran")
+            .iter()
+            .filter(|(_, argv)| argv.first().map(String::as_str) != Some("mv"))
+            .cloned()
+            .collect()
+    }
+
+    /// A node's Incus whose build container fails its package index read `index_failures` times and runs `apt-get`
+    /// with `install_code`. The booted container holds a machine-id, `/etc/fstab` and `/etc/ld.so.cache`.
+    fn node(index_failures: u32, install_code: i64) -> (Fake, Ran) {
         let fake = Fake::new();
         let ran: Ran = Arc::default();
         let seen = Arc::clone(&ran);
@@ -525,14 +892,24 @@ mod tests {
                 }
                 return ExecReply::default();
             }
-            ExecReply {
-                code: prepare_code,
-                stdout: Vec::new(),
-                stderr: if prepare_code == 0 {
-                    Vec::new()
-                } else {
-                    b"E: Unable to locate package gcc\n".to_vec()
+            match argv.first().map(String::as_str) {
+                Some("apt-get") if install_code != 0 => ExecReply {
+                    code: install_code,
+                    stdout: b"Reading package lists...\n".to_vec(),
+                    stderr: b"E: Unable to locate package acl\nproxy password=hunter2\n".to_vec(),
                 },
+                // The fake keeps what the file API wrote, setgid included.
+                Some("stat") => ExecReply {
+                    code: 0,
+                    stdout: b"2770\n".to_vec(),
+                    stderr: Vec::new(),
+                },
+                Some("userdel") => ExecReply {
+                    code: 6,
+                    stdout: Vec::new(),
+                    stderr: b"userdel: user 'ubuntu' does not exist\n".to_vec(),
+                },
+                _ => ExecReply::default(),
             }
         });
         for name in builder_names(&def().versioned_alias()) {
@@ -541,6 +918,12 @@ mod tests {
                 (0, 0, 0o444),
                 b"0123456789abcdef0123456789abcdef\n",
             );
+            fake.put_guest_file(
+                &file_of(&name, "/etc/fstab"),
+                (0, 0, 0o644),
+                b"# UNCONFIGURED FSTAB\n",
+            );
+            fake.put_guest_file(&file_of(&name, "/etc/ld.so.cache"), (0, 0, 0o644), b"cache");
         }
         (fake, ran)
     }
@@ -557,26 +940,105 @@ mod tests {
             .map(|doc| doc["target"].clone())
     }
 
-    /// The identity of an image is the shell's: `printf '%s\n%s\n%s' stock prepare fleet_root | sha256sum | cut -c1-12`.
+    /// The image's name covers the identity format, the stock image and every field of every step in order, without
+    /// ambiguity between fields; the same recipe always names the same image. The vector is pinned so an encoding change
+    /// is deliberate.
     #[test]
-    fn the_versioned_alias_keeps_the_scripts_twelve_hex_identity() {
-        let root = "a".repeat(64);
-        let with_root = Definition {
-            prepare: "true",
-            fleet_root_sha256: &root,
-            ..def()
+    fn the_versioned_alias_covers_every_field_of_every_step() {
+        let alias = def().versioned_alias();
+        assert_eq!(alias, def().versioned_alias());
+        assert_eq!(alias, "orbit-instance-870e629bd8fc");
+        let changed = |edit: &dyn Fn(&mut Vec<GuestStep>)| {
+            let mut recipe = steps();
+            edit(&mut recipe);
+            recipe
         };
-        assert_eq!(with_root.versioned_alias(), "orbit-instance-fac60b74b125");
-        let multiline = Definition {
-            prepare: "echo hi\ntwo lines",
-            ..def()
+        let set = |at: usize, step: GuestStep| move |r: &mut Vec<GuestStep>| r[at] = step.clone();
+        let owner = |uid, gid, mode| FileOwner { uid, gid, mode };
+        let file = |mode, content: &[u8]| GuestStep::File {
+            path: "/etc/sudoers.d/orbit-agent".into(),
+            owner: owner(0, 0, mode),
+            content: content.to_vec(),
         };
-        assert_eq!(multiline.versioned_alias(), "orbit-instance-e2e8a856d2fb");
+        let recipes = [
+            changed(&set(
+                0,
+                GuestStep::run(&["apt-get", "install", "--yes", "acl", "git"]),
+            )),
+            changed(&set(
+                0,
+                GuestStep::run(&["apt-get", "install", "--yes acl"]),
+            )),
+            changed(&set(1, GuestStep::run(&["userdel", "--remove", "ubuntu"]))),
+            changed(&set(
+                2,
+                GuestStep::Dir {
+                    path: "/srv/workspace".into(),
+                    owner: owner(2750, 33, 0o770),
+                },
+            )),
+            changed(&set(
+                2,
+                GuestStep::Dir {
+                    path: "/srv/workspace".into(),
+                    owner: owner(2750, 2750, 0o2770),
+                },
+            )),
+            changed(&set(
+                2,
+                GuestStep::Dir {
+                    path: "/srv/work".into(),
+                    owner: owner(2750, 33, 0o2770),
+                },
+            )),
+            changed(&set(3, file(0o440, b"agent ALL=(ALL) ALL\n"))),
+            changed(&set(3, file(0o640, SUDOERS))),
+            changed(&set(
+                4,
+                GuestStep::Line {
+                    path: "/etc/fstab".into(),
+                    line: "proc /proc proc defaults 0 0".into(),
+                },
+            )),
+            changed(&set(
+                5,
+                GuestStep::Link {
+                    path: "/var/lib/orbit/vite-plus-home/bin".into(),
+                    target: "/opt/orbit-runtime/vite-plus-home/bin".into(),
+                },
+            )),
+            changed(&set(
+                7,
+                GuestStep::RemoveFile {
+                    path: "/var/lib/dbus/machine-id".into(),
+                },
+            )),
+            changed(&|r| drop(r.remove(6))),
+            changed(&|r| r.swap(0, 1)),
+            changed(&|r| r.push(GuestStep::MaskWaitOnline)),
+        ];
+        let mut names = std::collections::BTreeSet::from([alias]);
+        for recipe in &recipes {
+            assert!(
+                names.insert(Definition { recipe, ..def() }.versioned_alias()),
+                "{recipe:?}"
+            );
+        }
+        assert!(
+            names.insert(
+                Definition {
+                    stock: "images:ubuntu/24.04",
+                    ..def()
+                }
+                .versioned_alias()
+            )
+        );
+        assert_eq!(names.len(), recipes.len() + 2);
     }
 
     /// A first build launches an owned, isolated container from the stock remote with the project's default profile (which
     /// carries the egress proxy into every exec, the first package index read included), retries the index read, runs the
-    /// prepare script, stops the container, empties its machine-id, publishes it under the versioned alias, removes it,
+    /// recipe's steps in order, stops the container, empties its machine-id, publishes it under the versioned alias, removes it,
     /// and creates the missing stable alias.
     #[test]
     fn a_first_build_publishes_the_image_and_creates_the_stable_alias() {
@@ -599,11 +1061,59 @@ mod tests {
         assert_eq!(create.body["config"][BUILDER_KEY], alias.as_str());
         assert_eq!(calls[1].body["action"], "start");
 
-        let ran = ran.lock().expect("ran").clone();
-        assert_eq!(ran.len(), 5, "{ran:?}");
+        let ran = recipe_runs(&ran);
         assert!(ran.iter().all(|(name, _)| *name == builder()));
-        assert!(ran[..4].iter().all(|(_, argv)| *argv == index_argv()));
-        assert_eq!(ran[4].1, prepare_argv(PREPARE));
+        let argvs: Vec<Vec<String>> = ran.into_iter().map(|(_, argv)| argv).collect();
+        assert!(argvs[..4].iter().all(|argv| *argv == index_argv()));
+        let explicit = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|part| (*part).to_owned())
+                .collect::<Vec<_>>()
+        };
+        // Each command runs with its own argv, never a shell. The directory's setgid bit is set and read back with
+        // `chmod` and `stat`, which the file API cannot.
+        assert_eq!(
+            argvs[4..],
+            [
+                explicit(&["apt-get", "install", "--yes", "acl"]),
+                explicit(&["userdel", "--remove", "ubuntu"]),
+                explicit(&["chmod", "2770", "--", "/srv/workspace"]),
+                explicit(&["stat", "-c", "%a", "--", "/srv/workspace"]),
+            ]
+        );
+        assert_eq!(
+            fake.guest_file(&file_of(&builder(), "/etc/sudoers.d/orbit-agent")),
+            Some(((0, 0, 0o440), SUDOERS.to_vec()))
+        );
+        assert_eq!(
+            fake.guest_file(&file_of(&builder(), "/etc/fstab")),
+            Some((
+                (0, 0, 0o644),
+                b"# UNCONFIGURED FSTAB\nproc /proc proc defaults,hidepid=invisible 0 0\n".to_vec()
+            ))
+        );
+        assert_eq!(
+            fake.guest_file(&file_of(&builder(), "/var/lib/orbit/vite-plus-home/bin")),
+            Some((
+                (0, 0, 0),
+                b"/opt/orbit-runtime/current/vite-plus-home/bin".to_vec()
+            ))
+        );
+        assert_eq!(
+            fake.guest_file(&file_of(&builder(), guest::WAIT_ONLINE_UNIT_PATH))
+                .map(|(_, target)| target),
+            Some(b"/dev/null".to_vec())
+        );
+        assert_eq!(
+            fake.guest_file(&file_of(&builder(), "/etc/ld.so.cache")),
+            None
+        );
+        assert_eq!(
+            fake.guest_file(&file_of(&builder(), "/srv/workspace"))
+                .map(|(owner, _)| owner),
+            Some((2750, 33, 0o2770))
+        );
         // Every exec runs with an empty request environment as root, so the profile's proxy variables apply.
         let execs: Vec<&Call> = calls
             .iter()
@@ -634,7 +1144,19 @@ mod tests {
             .position(|c| c.target.contains("/state?") && c.body["action"] == "stop")
             .expect("a stop");
         assert_eq!(calls[stop].body["force"], false);
-        let emptied = at(&format!("POST /1.0/instances/{}/files", builder()));
+        let emptied = calls
+            .iter()
+            .position(|c| c.method == "POST" && c.target == machine_id_url())
+            .expect("the machine-id emptied");
+        // Every recipe step ran before the container stopped.
+        let last_step = calls
+            .iter()
+            .rposition(|c| {
+                c.target.contains("/exec?")
+                    || (c.target.contains("/files?") && c.target != machine_id_url())
+            })
+            .expect("the recipe's requests");
+        assert!(last_step < stop, "{order:?}");
         let publish = at("POST /1.0/images");
         assert!(stop < emptied && emptied < publish, "{order:?}");
         assert_eq!(
@@ -727,10 +1249,12 @@ mod tests {
         assert_failed_cleanly(&fake);
     }
 
-    /// A failed prepare script fails the build with its error tail; nothing is published.
+    /// A failed step fails the build naming the step, with the redacted tail of its standard error and none of its
+    /// standard output; nothing is published, the container goes and the stable alias keeps the last good image. A retry
+    /// with the cause fixed builds the same image name.
     #[test]
-    fn a_failed_prepare_script_fails_and_keeps_the_last_good_image() {
-        let (fake, _) = node(0, 2);
+    fn a_failed_step_fails_and_keeps_the_last_good_image_until_a_retry() {
+        let (fake, ran) = node(0, 100);
         fake.insert(
             &alias_doc(STABLE),
             json!({"name": STABLE, "target": OLD, "description": ""}),
@@ -738,11 +1262,29 @@ mod tests {
         let local = Local::at(&fake.socket());
         let error = converge(&local, &def(), &pace()).unwrap_err();
         assert!(
-            error.contains("the image prepare script failed with exit 2"),
+            error.starts_with(
+                "image.step_failed: step 1 (run apt-get install --yes acl): exit 100: E: Unable to locate package acl"
+            ),
             "{error}"
         );
-        assert!(error.contains("Unable to locate package gcc"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(!error.contains("Reading package lists"), "{error}");
+        // No later step ran.
+        assert!(
+            !recipe_runs(&ran)
+                .iter()
+                .any(|(_, argv)| argv[0] == "userdel")
+        );
         assert_failed_cleanly(&fake);
+
+        let (retry, _) = node(0, 0);
+        retry.insert(
+            &alias_doc(STABLE),
+            json!({"name": STABLE, "target": OLD, "description": ""}),
+        );
+        let local = Local::at(&retry.socket());
+        assert_eq!(converge(&local, &def(), &pace()), Ok(true));
+        assert!(retry.doc(&alias_doc(&def().versioned_alias())).is_some());
     }
 
     fn assert_failed_cleanly(fake: &Fake) {
