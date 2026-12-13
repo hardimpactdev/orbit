@@ -198,26 +198,33 @@ class ProseOnlyChanges(unittest.TestCase):
     """The exempt prose selects no CI job; a change of only that prose runs its own offline link
     check, so `run --strict` (the task check) passes it, and nothing else gains a step from it."""
 
-    PROSE = ["monorepo/README.md", "conn/apps/ios/README.md", "conn/apps/ios/docs/features.md",
-             "conn/apps/ios/scripts/thread-qa/README.md"]
+    # Exempt prose by pattern that no tree has: the check's deleted-file branch, whatever the real
+    # docs are. The tracked prose, if any, is checked too, so a real delete or rename is fine.
+    FIXTURES = ["conn/apps/ios/ZZ-TEST-FIXTURE-ABSENT.md", "conn/apps/ios/docs/zz-test-fixture-absent.md"]
+
+    def setUp(self):
+        for path in self.FIXTURES:
+            self.assertTrue(surfaces.is_prose(path) and not (ROOT / path).exists(), path)
+        self.tracked_prose = sorted(p for p in tracked() if surfaces.is_prose(p))
 
     def cli(self, *args):
         return subprocess.run([sys.executable, "-I", str(ROOT / "monorepo/check.py"), *args],
                               cwd=ROOT, capture_output=True, text=True)
 
     def test_strict_runs_pass_for_each_prose_file_and_together(self):
-        for paths in ([p] for p in self.PROSE):
+        for paths in ([p] for p in self.FIXTURES + self.tracked_prose):
             with self.subTest(paths=paths):
                 run = self.cli("run", "--strict", "--paths", *paths)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn("PASS  [prose] links in the changed prose", run.stdout)
                 self.assertIn("1 passed, 0 inapplicable (platform or live), 0 failed", run.stdout)
-        run = self.cli("run", "--strict", "--paths", *self.PROSE)
+        run = self.cli("run", "--strict", "--paths", *self.FIXTURES, *self.tracked_prose)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_agent_instructions_beside_prose_are_checked_with_it(self):
-        for paths in (["monorepo/README.md", "AGENTS.md"], ["monorepo/README.md", "conn/AGENTS.md"],
-                      ["conn/apps/ios/README.md", "AGENTS.md", "AGENTS.orbit.md", "conn/AGENTS.md"]):
+        fixture = self.FIXTURES[0]
+        for paths in ([fixture, "AGENTS.md"], [fixture, "conn/AGENTS.md"],
+                      [fixture, "AGENTS.md", "AGENTS.orbit.md", "conn/AGENTS.md"]):
             with self.subTest(paths=paths):
                 run = self.cli("run", "--strict", "--paths", *paths)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -440,9 +447,11 @@ class SelectorOnRealGraphs(unittest.TestCase):
     def test_ios_selection_on_the_real_graphs(self):
         tracked_ios = sorted(p for p in tracked() if p.startswith("conn/apps/ios/"))
         self.assertTrue(any(p.startswith("conn/apps/ios/ConnCore/Generated/") for p in tracked_ios))
-        prose = {p for p in tracked_ios if surfaces.is_prose(p)}
-        self.assertLessEqual({"conn/apps/ios/README.md", "conn/apps/ios/docs/features.md",
-                              "conn/apps/ios/scripts/thread-qa/README.md"}, prose)
+        prose = {p for p in tracked_ios if surfaces.is_prose(p)}  # may be empty
+        for path in ("conn/apps/ios/README.md", "conn/apps/ios/docs/features.md",
+                     "conn/apps/ios/scripts/thread-qa/README.md", "conn/apps/ios/docs/zz-test-fixture-absent.md"):
+            with self.subTest(fixture=path):
+                self.assertEqual(select(path).jobs(), set())
         for path in tracked_ios:
             with self.subTest(path):
                 self.assertEqual(select(path).jobs(), set() if path in prose else {"conn-ios"})
@@ -632,9 +641,8 @@ class SelectorOnRealGraphs(unittest.TestCase):
         """monorepo/README.md and the iPhone app's standalone prose select nothing, so nothing may
         read them: no Xcode target or project file, no compile-time include, no CI definition or
         check script, and neither docs site."""
+        # Every tracked file the patterns match, whatever they are now; none at all is fine.
         prose = sorted(p for p in tracked() if surfaces.is_prose(p))
-        self.assertLessEqual({"monorepo/README.md", "conn/apps/ios/README.md", "conn/apps/ios/docs/features.md",
-                              "conn/apps/ios/scripts/thread-qa/README.md"}, set(prose))
         ios = ROOT / "conn/apps/ios"
         import yaml
         spec = yaml.safe_load((ios / "project.yml").read_text())
@@ -668,8 +676,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 for document in site:
                     self.assertNotIn(path.removesuffix(".md"), document)
         # thread-qa's lab names its README only in an error message; it reads no file by that name.
-        lab = (ios / "scripts/thread-qa/lab.py").read_text()
-        self.assertNotIn('"README.md"', lab)
+        lab = ios / "scripts/thread-qa/lab.py"
+        if lab.exists():
+            self.assertNotIn('"README.md"', lab.read_text())
 
     def test_conn_only_and_docs_only_changes_release_nothing(self):
         for paths in (["conn/apps/ios/project.yml"], ["conn/crates/conn-ffi/src/lib.rs"],
