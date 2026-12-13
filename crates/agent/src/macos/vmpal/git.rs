@@ -142,6 +142,10 @@ pub(crate) trait Origin {
         exclude: &str,
         file: &Path,
     ) -> Result<(), String>;
+
+    /// Deletes the mirror of `instance_id`, which holds the repository's data. A mirror that is not there is
+    /// progress; any other failure is logged and never replaces the error of the caller's own work.
+    fn remove(&self, instance_id: u64);
 }
 
 /// Mirrors under `<root>/instance-repositories/<id>.git`, through `orbit-git`: the token reaches Git only as an askpass
@@ -155,10 +159,14 @@ impl MirrorOrigin {
         Self { root: root.into() }
     }
 
-    fn mirror(&self, instance_id: u64) -> Result<String, String> {
+    fn mirror_path(&self, instance_id: u64) -> PathBuf {
         self.root
             .join("instance-repositories")
             .join(format!("{instance_id}.git"))
+    }
+
+    fn mirror(&self, instance_id: u64) -> Result<String, String> {
+        self.mirror_path(instance_id)
             .to_str()
             .map(str::to_owned)
             .ok_or_else(|| "the mirror path is not UTF-8".to_owned())
@@ -227,6 +235,17 @@ impl Origin for MirrorOrigin {
         bundle_ensure(&NodeSystem::new(), &input)
             .map(drop)
             .map_err(|e| e.to_string())
+    }
+
+    fn remove(&self, instance_id: u64) {
+        let path = self.mirror_path(instance_id);
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(error = %e, instance_id, "cannot remove the host mirror");
+            }
+        }
     }
 }
 
@@ -503,6 +522,8 @@ mod tests {
             ]);
             Ok(())
         }
+
+        fn remove(&self, _: u64) {}
 
         fn bundle_head(&self, _: u64, branch: &str, file: &Path) -> Result<(), String> {
             self.bundles.borrow_mut().push(file.to_path_buf());

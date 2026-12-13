@@ -146,11 +146,21 @@ struct CreateParams {
     #[serde(default)]
     branch: Option<String>,
     /// Files installed under the guest account's `~/.orbit` before anything else runs.
-    #[serde(default)]
+    /// A missing field and `null` both mean none.
+    #[serde(default, deserialize_with = "null_to_default")]
     agent_home_files: Vec<AgentHomeFile>,
     /// The Instance's Conn Server, as the Gateway sends it for every node: its node port is the host port that
     /// forwards to the guest's Conn Server, and its title names the workspace's project.
     conn: ConnParams,
+}
+
+/// Reads `null` as the type's default, as the Gateway sends it for an empty list.
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,6 +286,8 @@ pub(crate) fn create(
 
     let fail = |phase: &str, detail: String| -> ActionError {
         let error = failed(phase, detail);
+        // The mirror holds the repository's data and outlives no failed create.
+        services.origin.remove(params.instance_id);
         match remove_clone(host, &name) {
             Ok(()) => error,
             Err(cleanup) => failed(
@@ -510,15 +522,21 @@ fn start_conn(
     (services.environment)(host_port)
 }
 
-/// `instance.destroy`: turns the VM off and deletes it. A VM already gone is progress.
+/// `instance.destroy`: turns the VM off and deletes it, then deletes the Instance's host mirror. A VM already gone is
+/// progress.
 ///
 /// # Errors
 /// `validation.failed` for bad params, and an uncoded failure with phase `cleanup` while the VM remains.
-pub(crate) fn destroy(host: &dyn Host, params: &Value) -> Result<Value, ActionError> {
+pub(crate) fn destroy(
+    host: &dyn Host,
+    origin: &dyn Origin,
+    params: &Value,
+) -> Result<Value, ActionError> {
     let params: DestroyParams = serde_json::from_value(params.clone())
         .map_err(|e| invalid(format!("invalid instance.destroy params: {e}")))?;
     let name = clone_name(params.instance_id);
     remove_clone(host, &name).map_err(|e| failed("cleanup", e))?;
+    origin.remove(params.instance_id);
     Ok(json!({"platform": "macos", "clone": name, "removed": true}))
 }
 
@@ -600,6 +618,7 @@ pub(crate) mod fake {
     use std::cell::RefCell;
     use std::collections::{BTreeSet, VecDeque};
 
+    use super::super::git::MirrorOrigin;
     use super::*;
 
     type Queue = VecDeque<Result<CmdOutput, String>>;
@@ -629,18 +648,41 @@ pub(crate) mod fake {
     pub(crate) struct FakeOrigin {
         pub(crate) missing: bool,
         pub(crate) tokens: RefCell<Vec<Option<String>>>,
+        /// The state folder whose mirror a fetch fills and a removal deletes, through the real [`MirrorOrigin`].
+        pub(crate) state: Option<std::path::PathBuf>,
+    }
+
+    impl FakeOrigin {
+        /// The mirror folder of `instance_id` under this origin's state folder.
+        pub(crate) fn mirror_dir(state: &std::path::Path, instance_id: u64) -> std::path::PathBuf {
+            state
+                .join("instance-repositories")
+                .join(format!("{instance_id}.git"))
+        }
     }
 
     impl Origin for FakeOrigin {
         fn fetch(
             &self,
-            _: u64,
+            instance_id: u64,
             _: &str,
             _: &str,
             token: Option<&str>,
         ) -> Result<Option<String>, String> {
             self.tokens.borrow_mut().push(token.map(str::to_owned));
+            if let Some(state) = &self.state {
+                let mirror = Self::mirror_dir(state, instance_id);
+                std::fs::create_dir_all(&mirror).map_err(|e| e.to_string())?;
+                std::fs::write(mirror.join("HEAD"), "ref: refs/heads/main\n")
+                    .map_err(|e| e.to_string())?;
+            }
             Ok((!self.missing).then(|| BASE_COMMIT.to_owned()))
+        }
+
+        fn remove(&self, instance_id: u64) {
+            if let Some(state) = &self.state {
+                MirrorOrigin::new(state).remove(instance_id);
+            }
         }
 
         fn bundle(&self, _: u64, _: &str, _: &str, _: &std::path::Path) -> Result<(), String> {
@@ -1121,6 +1163,81 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_create_deletes_the_host_mirror() {
+        let state = tempfile::tempdir().unwrap();
+        let mirror = FakeOrigin::mirror_dir(state.path(), 7);
+        let origin = FakeOrigin {
+            state: Some(state.path().to_path_buf()),
+            ..FakeOrigin::default()
+        };
+        // The checkout fetched into the mirror; the project phase after it fails.
+        let host = FakeHost::with_template("mac-base");
+        host.fail_when
+            .borrow_mut()
+            .push(("project add", exit_error("already registered")));
+        let error = create(&host, &services(&origin), &task_order()).unwrap_err();
+        assert_eq!(error.phase(), Some("project"));
+        assert!(!host.has_vm("orbit-task-7"));
+        assert!(!mirror.exists(), "the failed create left its mirror");
+    }
+
+    #[test]
+    fn a_successful_create_keeps_the_mirror_and_destroy_deletes_it() {
+        let state = tempfile::tempdir().unwrap();
+        let mirror = FakeOrigin::mirror_dir(state.path(), 7);
+        let origin = FakeOrigin {
+            state: Some(state.path().to_path_buf()),
+            ..FakeOrigin::default()
+        };
+        let host = FakeHost::with_template("mac-base");
+        create(&host, &services(&origin), &task_order()).unwrap();
+        assert!(mirror.exists(), "the merge-base fetch reuses the mirror");
+
+        destroy(&host, &origin, &json!({"instance_id": 7})).unwrap();
+        assert!(!host.has_vm("orbit-task-7"));
+        assert!(!mirror.exists(), "destroy left the mirror");
+        // A mirror that is already gone is progress.
+        destroy(&host, &origin, &json!({"instance_id": 7})).unwrap();
+    }
+
+    #[test]
+    fn a_destroy_that_leaves_the_vm_keeps_the_mirror() {
+        let state = tempfile::tempdir().unwrap();
+        let mirror = FakeOrigin::mirror_dir(state.path(), 7);
+        std::fs::create_dir_all(&mirror).unwrap();
+        let origin = FakeOrigin {
+            state: Some(state.path().to_path_buf()),
+            ..FakeOrigin::default()
+        };
+        let host = FakeHost::default();
+        host.vms.borrow_mut().insert("orbit-task-7".into());
+        *host.delete_fails.borrow_mut() = true;
+        destroy(&host, &origin, &json!({"instance_id": 7})).unwrap_err();
+        assert!(mirror.exists());
+    }
+
+    #[test]
+    fn agent_home_files_accepts_missing_null_and_empty() {
+        let params = |files: Option<Value>| -> CreateParams {
+            let mut order = order(json!({}));
+            if let Some(files) = files {
+                order["agent_home_files"] = files;
+            }
+            serde_json::from_value(order).unwrap()
+        };
+        assert!(params(None).agent_home_files.is_empty());
+        assert!(params(Some(Value::Null)).agent_home_files.is_empty());
+        assert!(params(Some(json!([]))).agent_home_files.is_empty());
+        let one = json!([{"path": ".orbit/notes", "content": "n", "executable": false}]);
+        assert_eq!(params(Some(one)).agent_home_files.len(), 1);
+
+        // End to end: a null list creates without installing any home file.
+        let host = FakeHost::with_template("mac-base");
+        run(&host, &order(json!({"agent_home_files": null}))).unwrap();
+        assert_eq!(host.words(), PLAIN_CREATE);
+    }
+
+    #[test]
     fn the_task_branch_defaults_to_the_base_branch() {
         let host = FakeHost::with_template("mac-base");
         let mut params = task_order();
@@ -1269,11 +1386,16 @@ mod tests {
     fn destroy_deletes_and_is_repeatable() {
         let host = FakeHost::default();
         host.vms.borrow_mut().insert("orbit-task-7".into());
-        let out = destroy(&host, &json!({"instance_id": 7, "nested": false})).unwrap();
+        let out = destroy(
+            &host,
+            &FakeOrigin::default(),
+            &json!({"instance_id": 7, "nested": false}),
+        )
+        .unwrap();
         assert_eq!(out["removed"], true);
         assert!(!host.has_vm("orbit-task-7"));
         // Again, with the VM gone: the delete fails, the list shows it absent, and that is progress.
-        destroy(&host, &json!({"instance_id": 7})).unwrap();
+        destroy(&host, &FakeOrigin::default(), &json!({"instance_id": 7})).unwrap();
         assert_eq!(host.words(), ["delete", "delete", "list"]);
     }
 
@@ -1282,7 +1404,7 @@ mod tests {
         let host = FakeHost::default();
         host.vms.borrow_mut().insert("orbit-task-7".into());
         *host.delete_fails.borrow_mut() = true;
-        let error = destroy(&host, &json!({"instance_id": 7})).unwrap_err();
+        let error = destroy(&host, &FakeOrigin::default(), &json!({"instance_id": 7})).unwrap_err();
         assert_eq!(error.phase(), Some("cleanup"));
         assert!(error.message().contains("cannot delete the VM"));
         assert!(host.has_vm("orbit-task-7"));
@@ -1290,9 +1412,9 @@ mod tests {
         let host = FakeHost::default();
         host.answer("delete", exit_error("busy"));
         host.answer("list", ok("garbage"));
-        let error = destroy(&host, &json!({"instance_id": 7})).unwrap_err();
+        let error = destroy(&host, &FakeOrigin::default(), &json!({"instance_id": 7})).unwrap_err();
         assert!(error.message().contains("confirm it is gone"));
-        assert!(destroy(&host, &json!({})).is_err());
+        assert!(destroy(&host, &FakeOrigin::default(), &json!({})).is_err());
     }
 
     #[test]

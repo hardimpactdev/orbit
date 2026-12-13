@@ -100,6 +100,8 @@ impl Origin for HostOrigin {
         self.bundle(instance_id, branch, "", file)
     }
 
+    fn remove(&self, _: u64) {}
+
     fn bundle(&self, _: u64, branch: &str, _: &str, file: &Path) -> Result<(), String> {
         let out = Command::new("/usr/bin/git")
             .args(["bundle", "create", "--quiet"])

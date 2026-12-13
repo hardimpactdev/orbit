@@ -43,6 +43,7 @@ use serde_json::Value;
 // The Linux build of this module has no order consumer to hold a sink.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use export::{BundleSink, JetStreamSink};
+use git::Origin;
 use guest::{HostSource, VmGuest};
 pub(crate) use lifecycle::ModelFiles;
 use lifecycle::{Host, Services};
@@ -125,7 +126,12 @@ pub(crate) fn destroy(
     params: &Value,
 ) -> Result<Value, ActionError> {
     let _exclusive = exclusive();
-    releasing(&SystemHost::new(run_as), &Ports::new(state_dir), params)
+    releasing(
+        &SystemHost::new(run_as),
+        &Ports::new(state_dir),
+        &git::MirrorOrigin::new(state_dir),
+        params,
+    )
 }
 
 fn reserving(
@@ -146,6 +152,7 @@ fn reserving(
     if let Err(error) = ports.reserve(instance, port) {
         return Err(cleanup_after(
             host,
+            services.origin,
             instance,
             format!("cannot record the Conn forward port: {error}"),
         ));
@@ -153,8 +160,13 @@ fn reserving(
     created
 }
 
-fn releasing(host: &dyn Host, ports: &Ports, params: &Value) -> Result<Value, ActionError> {
-    let removed = lifecycle::destroy(host, params)?;
+fn releasing(
+    host: &dyn Host,
+    ports: &Ports,
+    origin: &dyn Origin,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    let removed = lifecycle::destroy(host, origin, params)?;
     if let Some(instance) = params["instance_id"].as_u64() {
         release(ports, instance)?;
     }
@@ -176,8 +188,13 @@ fn release(ports: &Ports, instance: u64) -> Result<(), ActionError> {
 }
 
 /// A VM that runs without a recorded port is unreachable: remove it, so the order's retry starts clean.
-fn cleanup_after(host: &dyn Host, instance: u64, reason: String) -> ActionError {
-    let removal = lifecycle::destroy(host, &serde_json::json!({"instance_id": instance}));
+fn cleanup_after(
+    host: &dyn Host,
+    origin: &dyn Origin,
+    instance: u64,
+    reason: String,
+) -> ActionError {
+    let removal = lifecycle::destroy(host, origin, &serde_json::json!({"instance_id": instance}));
     let detail = match removal {
         Ok(_) => reason,
         Err(error) => format!("{reason}; the clone is still there: {}", error.message()),
@@ -242,7 +259,13 @@ mod tests {
         let host = FakeHost::with_template("mac-base");
         reserving(&host, &ports, &services(&FakeOrigin::default()), &order()).unwrap();
         assert_eq!(ports.get(7), Some(41000));
-        releasing(&host, &ports, &json!({"instance_id": 7})).unwrap();
+        releasing(
+            &host,
+            &ports,
+            &FakeOrigin::default(),
+            &json!({"instance_id": 7}),
+        )
+        .unwrap();
         assert_eq!(ports.get(7), None);
         assert!(!host.has_vm("orbit-task-7"));
     }
@@ -266,7 +289,15 @@ mod tests {
         let host = FakeHost::with_template("mac-base");
         reserving(&host, &ports, &services(&FakeOrigin::default()), &order()).unwrap();
         *host.delete_fails.borrow_mut() = true;
-        assert!(releasing(&host, &ports, &json!({"instance_id": 7})).is_err());
+        assert!(
+            releasing(
+                &host,
+                &ports,
+                &FakeOrigin::default(),
+                &json!({"instance_id": 7})
+            )
+            .is_err()
+        );
         assert_eq!(ports.get(7), Some(41000));
     }
 }
