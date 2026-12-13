@@ -6,7 +6,8 @@
 //! 1. `clone`, `network`, `start`: the clone of the template, `shared` NAT with the Conn Server forward, and a boot.
 //! 2. `home`: the order's `agent_home_files` under the guest account's `~/.orbit`.
 //! 3. `model`: the clone's AI forwarder identity is admitted, and `~/.config/orbit/model.env` and
-//!    `~/.codex/config.toml` land in the guest. Conn Server is then restarted so it starts with the model environment.
+//!    `~/.codex/config.toml` land in the guest. Conn Server is then restarted on an empty state folder, so it starts
+//!    with the model environment and its own environment id.
 //! 4. `conn`: the guest's Conn Server answers on its port, then once through the host forward, which names the
 //!    environment id.
 //! 5. `checkout`: with a `repository_url`, the base branch is checked out in `/srv/workspace` as the task branch.
@@ -27,7 +28,7 @@ use zeroize::Zeroizing;
 
 use super::cli::{GUEST_CONN_PORT, VmpalCommand};
 use super::git::{FirstCheckout, Origin, first_checkout};
-use super::guest::{GUEST_CONN_LAUNCH_AGENT, GUEST_WORKSPACE, conn_cli};
+use super::guest::{GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE, GUEST_WORKSPACE, conn_cli};
 use super::names::{clone_name, orbit_clone_instance, validate_template_name};
 use super::parse::{VmEntry, is_vm_limit_error, orphans, parse_list, parse_status};
 use super::ports::MIN_PORT;
@@ -68,8 +69,16 @@ const GUEST_CODEX_CONFIG: &str = ".codex/config.toml";
 /// The folder the order's home files live in, relative to the guest account's home.
 const GUEST_ORBIT_DIR: &str = ".orbit";
 
-/// Restarts the guest's Conn Server job, so it starts again with the model environment in place.
-const CONN_RESTART_SCRIPT: &str = r#"exec /bin/launchctl kickstart -k "gui/$(/usr/bin/id -u)/$1""#;
+/// Restarts the guest's Conn Server job on a fresh state folder, so it starts again with the model environment in place
+/// and generates its own environment id and signing keys. `$1` is the job label and `$2` the state folder.
+///
+/// Every clone of a template starts with the template's state, so two clones would share one environment id and the
+/// Gateway's unique constraint would refuse the second. Removing the folder detaches the running server's open files,
+/// and `kickstart -k` then kills that server and starts a new one on the empty `0700` folder.
+const CONN_RESTART_SCRIPT: &str = r#"set -eu
+/bin/rm -rf -- "$2"
+/bin/mkdir -p -m 0700 -- "$2"
+exec /bin/launchctl kickstart -k "gui/$(/usr/bin/id -u)/$1""#;
 
 /// Waits up to `$2` seconds for the guest's Conn Server to answer its environment document at `$1`.
 const CONN_READY_SCRIPT: &str = r#"
@@ -493,8 +502,9 @@ fn deliver_model(host: &dyn Host, name: &str, files: &ModelFiles) -> Result<(), 
     )
 }
 
-/// Restarts the guest's Conn Server so it reads the model environment, waits in the guest until it answers, and then
-/// reads its environment document once through the host forward.
+/// Restarts the guest's Conn Server on a fresh state folder so it reads the model environment and generates its own
+/// environment id, waits in the guest until it answers, and then reads its environment document once through the host
+/// forward.
 fn start_conn(
     host: &dyn Host,
     name: &str,
@@ -508,7 +518,7 @@ fn start_conn(
     };
     bash(
         CONN_RESTART_SCRIPT,
-        &[GUEST_CONN_LAUNCH_AGENT],
+        &[GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE],
         DELIVERY_TIMEOUT,
     )
     .map_err(|e| format!("cannot restart Conn Server: {e}"))?;
@@ -1072,6 +1082,30 @@ mod tests {
             ready[4..],
             ["http://127.0.0.1:3773/.well-known/t3/environment", "45"]
         );
+    }
+
+    #[test]
+    fn conn_server_restarts_on_a_fresh_private_state_folder_before_it_is_read() {
+        let host = FakeHost::with_template("mac-base");
+        run(&host, &task_order()).unwrap();
+        let commands = guest_commands(&host);
+        let restart = commands
+            .iter()
+            .find(|c| c[2].contains("kickstart"))
+            .unwrap();
+        // The script gets the job label and the state folder as arguments, never spliced into its text.
+        assert_eq!(
+            restart[4..],
+            ["com.nckrtl.conn-server", "/opt/conn-server/state"]
+        );
+        let script = restart[2].as_str();
+        let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("no {needle}"));
+        assert!(at(r#"/bin/rm -rf -- "$2""#) < at(r#"/bin/mkdir -p -m 0700 -- "$2""#));
+        assert!(at(r#"/bin/mkdir -p -m 0700 -- "$2""#) < at("launchctl kickstart -k"));
+        assert!(script.starts_with("set -eu"));
+        // The server restarts before readiness is awaited and before the environment id is read.
+        assert!(position(&host, "kickstart") < position(&host, "/usr/bin/curl"));
+        assert!(position(&host, "/usr/bin/curl") < position(&host, "project add"));
     }
 
     #[test]
