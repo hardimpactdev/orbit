@@ -8,6 +8,8 @@
 //!   template, path, query and header parameters, request body, success and error types, auth.
 //! - No HTTP client. A caller sends an operation through its own transport, so TLS, timeouts
 //!   and the iOS trust store stay where they are.
+//! - [`held_session`]: the shared, transport-free state machine that reads a held Conn session
+//!   (`conn-environment-session`, then the `conn.session_hold` Operation), hand-written.
 //!
 //! `src/types.rs` and `src/ops.rs` are generated: never edit them by hand. Regenerate with
 //! `cargo run -p conn-gateway-api --features gen` (see `README.md`). Checks such as
@@ -15,6 +17,7 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 
+pub mod held_session;
 #[rustfmt::skip]
 pub mod ops;
 #[rustfmt::skip]

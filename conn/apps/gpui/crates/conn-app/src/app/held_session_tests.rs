@@ -1,0 +1,734 @@
+//! The two Desktop entry points that read an Orbit held session, driven end to end through the
+//! shared `OrbitFleetClient::held_session` by a scripted Gateway:
+//!
+//! - `connect_orbit_target` (Settings › Connections, the environment chip), in `connection.rs`;
+//! - `pair_linked` (the linked-environment planner), in `linked.rs`. Orbit sync is off in tests,
+//!   so the planner's pairing is started through `pair_planned_for_test`, which only pairs what
+//!   the planner plans.
+//!
+//! Answers come from `contracts/conn-session.json` or are synthetic. Each held session points at
+//! the discard port on loopback, so no test reaches a real Conn Server, and the bearer is a
+//! synthetic canary. Every case checks that each request passes the Gateway allowlist, and that
+//! a denied, cancelled or pending read never wakes an Instance and never pairs another way: the
+//! only requests are reads of the session and of its hold Operation.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use conn_desktop::orbit::gateway::{BoxFuture, GatewayMethod, checked_url_with_base};
+use conn_desktop::orbit::tasks::PowerState;
+use conn_desktop::orbit::{
+    GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitFleet, OrbitServerTarget,
+    OrbitTargetKind, OrbitTargetStatus,
+};
+use gpui_kit::{Entity, TestAppContext};
+use serde_json::{Value, json};
+
+use super::ConnApp;
+use crate::orbit_sync::held_session_gateway;
+use crate::ui_tests::mount_app;
+
+/// A synthetic bearer. It must reach the session store and nowhere visible.
+const CANARY: &str = "canary-held-SECRET-5d21";
+/// Where every scripted session points: loopback's discard port, which refuses at once.
+const SILENT_URL: &str = "http://127.0.0.1:9";
+/// The contract's hold Operation (`pending`, `succeeded`).
+const OP: &str = "00000000-0000-4000-8000-000000000001";
+/// The longest a case waits for the app to settle: one pending wait and one Operation poll.
+const SETTLE: Duration = Duration::from_secs(20);
+
+fn contract() -> Value {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../../../contracts/conn-session.json"
+    );
+    let text = std::fs::read_to_string(path).expect("contracts/conn-session.json");
+    serde_json::from_str(&text).expect("the contract is JSON")
+}
+
+/// One contract answer: its status and body.
+fn case(name: &str) -> (u16, Value) {
+    let contract = contract();
+    let case = &contract[name];
+    let status = case["status"]
+        .as_u64()
+        .and_then(|s| u16::try_from(s).ok())
+        .unwrap_or_else(|| panic!("contract case {name} has a status"));
+    (status, case["answer"].clone())
+}
+
+/// The contract's held session, for `environment` at [`SILENT_URL`] with the [`CANARY`] bearer.
+fn held(environment: &str) -> (u16, Value) {
+    let (status, mut body) = case("held");
+    body["data"]["environment_id"] = json!(environment);
+    body["data"]["url"] = json!(SILENT_URL);
+    body["data"]["access_token"] = json!(CANARY);
+    (status, body)
+}
+
+/// The `pending` answer's hold Operation ([`OP`], same input), ended with `status`. A `failed`
+/// end takes the contract's `failed` error; a `cancelled` one is synthetic.
+fn ended_operation(status: &str) -> (u16, Value) {
+    let (_, pending) = case("pending");
+    let (code, failed) = case("failed");
+    let mut body = pending;
+    body["data"]["status"] = json!(status);
+    body["data"]["finished_at"] = failed["data"]["finished_at"].clone();
+    body["data"]["poll_after_seconds"] = Value::Null;
+    body["data"]["progress"] = json!([]);
+    if status == "failed" {
+        body["data"]["error"] = failed["data"]["error"].clone();
+        body["data"]["error_code"] = failed["data"]["error_code"].clone();
+    }
+    (code, body)
+}
+
+/// A synthetic refusal of the session read.
+fn denied() -> (u16, Value) {
+    (
+        403,
+        json!({"error": {"code": "auth.forbidden", "message": "This node may not read that session."}}),
+    )
+}
+
+/// One request the app sent, and whether the Gateway allowlist accepts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    method: GatewayMethod,
+    path: String,
+    root: bool,
+    allowed: bool,
+}
+
+impl Seen {
+    fn session(environment: &str) -> Self {
+        Self {
+            method: GatewayMethod::Get,
+            path: format!("/environments/{environment}/session"),
+            root: false,
+            allowed: true,
+        }
+    }
+
+    fn operation(id: &str) -> Self {
+        Self {
+            method: GatewayMethod::Get,
+            path: format!("/operations/{id}"),
+            root: true,
+            allowed: true,
+        }
+    }
+}
+
+/// A Gateway that answers one environment's session reads in order and its hold Operation reads
+/// with one answer. Anything else is recorded and refused.
+struct ScriptedGateway {
+    environment: String,
+    session: Mutex<VecDeque<(u16, Value)>>,
+    operation: Option<(u16, Value)>,
+    /// When set, the first session read waits until the test releases it.
+    gate: Option<Arc<tokio::sync::Notify>>,
+    seen: Mutex<Vec<Seen>>,
+    /// How many requests have been answered (after any gate).
+    answered: Arc<AtomicUsize>,
+}
+
+impl ScriptedGateway {
+    fn new(environment: &str, session: Vec<(u16, Value)>) -> Self {
+        Self {
+            environment: environment.to_owned(),
+            session: Mutex::new(session.into()),
+            operation: None,
+            gate: None,
+            seen: Mutex::default(),
+            answered: Arc::default(),
+        }
+    }
+
+    fn with_operation(mut self, answer: (u16, Value)) -> Self {
+        self.operation = Some(answer);
+        self
+    }
+
+    fn gated(mut self, gate: Arc<tokio::sync::Notify>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn answered(&self) -> usize {
+        self.answered.load(Ordering::SeqCst)
+    }
+}
+
+impl GatewayTransport for ScriptedGateway {
+    fn send(
+        &self,
+        request: GatewayRequest,
+    ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        let base = url::Url::parse("https://gateway.invalid").expect("a base URL");
+        let allowed = checked_url_with_base(&base, &request).is_ok();
+        let first_read = {
+            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            seen.push(Seen {
+                method: request.method,
+                path: request.path.clone(),
+                root: request.root,
+                allowed,
+            });
+            seen.len() == 1
+        };
+        let session_path = format!("/environments/{}/session", self.environment);
+        let answer = if request.method != GatewayMethod::Get {
+            None
+        } else if !request.root && request.path == session_path {
+            self.session
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+        } else if request.root && request.path.starts_with("/operations/") {
+            self.operation.clone()
+        } else {
+            None
+        };
+        let (status, body) = answer.unwrap_or_else(|| {
+            (
+                404,
+                json!({"error": {"code": "test.unscripted", "message": "Not scripted."}}),
+            )
+        });
+        let gate = self.gate.clone().filter(|_| first_read);
+        let answered = Arc::clone(&self.answered);
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            answered.fetch_add(1, Ordering::SeqCst);
+            Ok(GatewayResponse {
+                status,
+                body: body.to_string(),
+            })
+        })
+    }
+}
+
+/// Routes `environment`'s held-session reads to `gateway` for the life of the guard.
+struct Installed(String);
+
+impl Installed {
+    fn new(environment: &str, gateway: &Arc<ScriptedGateway>) -> Self {
+        held_session_gateway::install(
+            environment,
+            Arc::clone(gateway) as Arc<dyn GatewayTransport>,
+        );
+        Self(environment.to_owned())
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        held_session_gateway::clear(&self.0);
+    }
+}
+
+fn node(environment: &str) -> OrbitServerTarget {
+    OrbitServerTarget {
+        server_id: environment.to_owned(),
+        label: environment.to_owned(),
+        url: SILENT_URL.to_owned(),
+        server_version: None,
+        registered_by: None,
+        status: OrbitTargetStatus::Registered,
+        cleanup_pending: false,
+        kind: OrbitTargetKind::Node {
+            node_name: environment.to_owned(),
+            roles: Vec::new(),
+            is_primary_agent: false,
+        },
+    }
+}
+
+/// The contract's Instance 1, in `power`.
+fn instance(environment: &str, power: PowerState) -> OrbitServerTarget {
+    OrbitServerTarget {
+        kind: OrbitTargetKind::Instance {
+            instance_id: 1,
+            instance_name: environment.to_owned(),
+            project_id: None,
+            project_name: None,
+            project_slug: None,
+            node_name: Some("dev".to_owned()),
+            instance_url: None,
+            power_state: Some(power),
+        },
+        ..node(environment)
+    }
+}
+
+fn mount_with(cx: &mut TestAppContext, targets: Vec<OrbitServerTarget>) -> Entity<ConnApp> {
+    cx.executor().allow_parking();
+    let (_window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.set_fleet_for_test(OrbitFleet::from_targets(targets, None));
+        });
+    });
+    app
+}
+
+/// Runs the app until `done` holds; the read itself runs on the live Tokio runtime.
+fn settle(cx: &mut TestAppContext, app: &Entity<ConnApp>, done: impl Fn(&ConnApp) -> bool) {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        cx.run_until_parked();
+        if cx.read(|cx| done(app.read(cx))) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the app did not settle in time");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn read<T>(cx: &mut TestAppContext, app: &Entity<ConnApp>, f: impl Fn(&ConnApp) -> T) -> T {
+    cx.read(|cx| f(app.read(cx)))
+}
+
+/// `connect_orbit_target` from the Settings list, run until it connects or fails.
+fn connect_target(cx: &mut TestAppContext, app: &Entity<ConnApp>, environment: &str) {
+    let id = environment.to_owned();
+    cx.update(|cx| app.update(cx, |app, cx| app.connect_orbit_target(id, cx)));
+    // "Connecting to …" until the read ends: a session clears it, a failure replaces it.
+    settle(cx, app, |app| {
+        !app.orbit
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with("Connecting to"))
+    });
+}
+
+/// The app failed `environment`'s read: no bearer kept, no connection, no wake, no secret shown.
+fn assert_refused(cx: &mut TestAppContext, app: &Entity<ConnApp>, environment: &str) {
+    let (bearer, active, waking, notice) = read(cx, app, |app| {
+        (
+            app.orbit
+                .sessions
+                .bearer_for(environment)
+                .map(str::to_owned),
+            app.orbit.active_server_id.clone(),
+            app.orbit.waking_instance_id,
+            app.orbit.notice.clone().unwrap_or_default(),
+        )
+    });
+    assert_eq!(bearer, None, "no bearer is kept");
+    assert_eq!(active, None, "no connection starts");
+    assert_eq!(waking, None, "no Instance is woken");
+    assert!(notice.starts_with("Pairing failed for"), "{notice}");
+    assert!(!notice.contains(CANARY));
+}
+
+#[gpui_kit::test]
+fn a_target_connects_with_the_held_session_it_reads(cx: &mut TestAppContext) {
+    let env = "env-1b-target-held";
+    let app = mount_with(cx, vec![instance(env, PowerState::Running)]);
+    let gateway = Arc::new(ScriptedGateway::new(env, vec![held(env)]));
+    let _installed = Installed::new(env, &gateway);
+
+    connect_target(cx, &app, env);
+
+    assert_eq!(gateway.seen(), vec![Seen::session(env)]);
+    let (bearer, url, active, instance) = read(cx, &app, |app| {
+        (
+            app.orbit.sessions.bearer_for(env).map(str::to_owned),
+            app.orbit.sessions.sessions.get(env).map(|s| s.url.clone()),
+            app.orbit.active_server_id.clone(),
+            app.orbit.sessions.instance_server_ids.contains(env),
+        )
+    });
+    assert_eq!(bearer.as_deref(), Some(CANARY));
+    assert_eq!(url.as_deref(), Some("http://127.0.0.1:9/"));
+    assert_eq!(
+        active.as_deref(),
+        Some(env),
+        "it connects to that environment"
+    );
+    assert!(instance, "an Instance's session is kept as an Instance's");
+}
+
+#[gpui_kit::test]
+fn a_target_follows_the_hold_operation_then_reads_again(cx: &mut TestAppContext) {
+    let env = "env-1b-target-hold";
+    let app = mount_with(cx, vec![node(env)]);
+    let gateway = Arc::new(
+        ScriptedGateway::new(env, vec![case("pending"), held(env)])
+            .with_operation(case("succeeded")),
+    );
+    let _installed = Installed::new(env, &gateway);
+
+    connect_target(cx, &app, env);
+
+    assert_eq!(
+        gateway.seen(),
+        vec![Seen::session(env), Seen::operation(OP), Seen::session(env)]
+    );
+    assert_eq!(
+        read(cx, &app, |app| app.orbit.active_server_id.clone()).as_deref(),
+        Some(env)
+    );
+}
+
+#[gpui_kit::test]
+fn a_denied_target_fails_without_waking_its_stopped_instance(cx: &mut TestAppContext) {
+    let env = "env-1b-target-denied";
+    let app = mount_with(cx, vec![instance(env, PowerState::Stopped)]);
+    let gateway = Arc::new(ScriptedGateway::new(env, vec![denied()]));
+    let _installed = Installed::new(env, &gateway);
+
+    connect_target(cx, &app, env);
+
+    assert_eq!(gateway.seen(), vec![Seen::session(env)]);
+    assert_refused(cx, &app, env);
+}
+
+#[gpui_kit::test]
+fn a_pending_target_reads_again_and_never_falls_back(cx: &mut TestAppContext) {
+    let env = "env-1b-target-pending";
+    let app = mount_with(cx, vec![instance(env, PowerState::Stopped)]);
+    let gateway = Arc::new(ScriptedGateway::new(
+        env,
+        vec![case("session_pending"), case("environment_unavailable")],
+    ));
+    let _installed = Installed::new(env, &gateway);
+
+    connect_target(cx, &app, env);
+
+    assert_eq!(gateway.seen(), vec![Seen::session(env), Seen::session(env)]);
+    assert_refused(cx, &app, env);
+}
+
+#[gpui_kit::test]
+fn a_failed_or_cancelled_hold_ends_the_target_read(cx: &mut TestAppContext) {
+    let cases = [
+        ("env-1b-target-hold-failed", "failed"),
+        ("env-1b-target-hold-cancelled", "cancelled"),
+    ];
+    let app = mount_with(
+        cx,
+        cases
+            .iter()
+            .map(|(env, _)| instance(env, PowerState::Stopped))
+            .collect(),
+    );
+    for (env, status) in cases {
+        let gateway = Arc::new(
+            ScriptedGateway::new(env, vec![case("pending"), held(env)])
+                .with_operation(ended_operation(status)),
+        );
+        let _installed = Installed::new(env, &gateway);
+
+        connect_target(cx, &app, env);
+
+        assert_eq!(
+            gateway.seen(),
+            vec![Seen::session(env), Seen::operation(OP)],
+            "{status}: only the hold Operation is read after it starts, and the session is \
+             not read again"
+        );
+        assert_refused(cx, &app, env);
+        let notice = read(cx, &app, |app| app.orbit.notice.clone().unwrap_or_default());
+        let end = if status == "failed" {
+            format!("hold Operation {OP} failed: conn.environment_asleep")
+        } else {
+            format!("hold Operation {OP} was cancelled")
+        };
+        assert!(notice.contains(&end), "{status}: {notice}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_target_refuses_a_session_for_another_destination(cx: &mut TestAppContext) {
+    let wrong = |env: &str, field: &str, value: Value| {
+        let (status, mut body) = held(env);
+        body["data"][field] = value;
+        (status, body)
+    };
+    let cases = [
+        (
+            "env-1b-target-other-env",
+            "environment_id",
+            json!("env-somewhere-else"),
+        ),
+        (
+            "env-1b-target-userinfo",
+            "url",
+            json!("http://user:pw@127.0.0.1:9"),
+        ),
+        ("env-1b-target-scheme", "url", json!("ftp://127.0.0.1:9")),
+        ("env-1b-target-token-type", "token_type", json!("Basic")),
+        ("env-1b-target-empty-token", "access_token", json!("  ")),
+    ];
+    let app = mount_with(cx, cases.iter().map(|(env, ..)| node(env)).collect());
+    for (env, field, value) in cases {
+        let gateway = Arc::new(ScriptedGateway::new(env, vec![wrong(env, field, value)]));
+        let _installed = Installed::new(env, &gateway);
+
+        connect_target(cx, &app, env);
+
+        assert_eq!(gateway.seen(), vec![Seen::session(env)], "{field}");
+        assert_refused(cx, &app, env);
+    }
+}
+
+/// Plans the linked environments, which pairs `environment` through `pair_linked`, and runs
+/// until that read ends.
+fn pair(cx: &mut TestAppContext, app: &Entity<ConnApp>, environment: &str) {
+    let started =
+        cx.update(|cx| app.update(cx, |app, cx| app.pair_planned_for_test(environment, cx)));
+    assert!(started, "the planner pairs {environment}");
+    assert!(read(cx, app, |app| app.pairing_for_test(environment)));
+    settle(cx, app, |app| !app.pairing_for_test(environment));
+}
+
+/// `pair_linked` failed `environment`: it backs off, keeps no bearer and holds no connection.
+fn assert_backed_off(cx: &mut TestAppContext, app: &Entity<ConnApp>, environment: &str) {
+    let (failures, bearer, held, waking) = read(cx, app, |app| {
+        (
+            app.pair_failures_for_test(environment),
+            app.orbit
+                .sessions
+                .bearer_for(environment)
+                .map(str::to_owned),
+            app.linked_generation_for_test(environment),
+            app.orbit.waking_instance_id,
+        )
+    });
+    assert_eq!(failures, Some(1), "one failure, waiting out its backoff");
+    assert_eq!(bearer, None);
+    assert_eq!(held, None, "no linked connection");
+    assert_eq!(waking, None, "no Instance is woken");
+    assert!(read(cx, app, |app| app.planned_pairings_for_test()).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_linked_environment_pairs_with_the_held_session_it_reads(cx: &mut TestAppContext) {
+    let env = "env-1b-linked-held";
+    let app = mount_with(cx, vec![node(env)]);
+    let gateway = Arc::new(ScriptedGateway::new(
+        env,
+        vec![case("session_pending"), held(env)],
+    ));
+    let _installed = Installed::new(env, &gateway);
+
+    pair(cx, &app, env);
+
+    assert_eq!(gateway.seen(), vec![Seen::session(env), Seen::session(env)]);
+    let (bearer, held, failures) = read(cx, &app, |app| {
+        (
+            app.orbit.sessions.bearer_for(env).map(str::to_owned),
+            app.linked_generation_for_test(env),
+            app.pair_failures_for_test(env).is_some(),
+        )
+    });
+    assert_eq!(bearer.as_deref(), Some(CANARY));
+    assert!(held.is_some(), "the linked connection starts");
+    assert!(!failures);
+}
+
+#[gpui_kit::test]
+fn a_denied_linked_environment_backs_off_without_another_route(cx: &mut TestAppContext) {
+    let env = "env-1b-linked-denied";
+    let app = mount_with(cx, vec![node(env)]);
+    let gateway = Arc::new(ScriptedGateway::new(env, vec![denied()]));
+    let _installed = Installed::new(env, &gateway);
+
+    pair(cx, &app, env);
+
+    assert_eq!(gateway.seen(), vec![Seen::session(env)]);
+    assert_backed_off(cx, &app, env);
+}
+
+#[gpui_kit::test]
+fn a_cancelled_hold_backs_the_linked_environment_off(cx: &mut TestAppContext) {
+    let env = "env-1b-linked-cancelled";
+    let app = mount_with(cx, vec![node(env)]);
+    let gateway = Arc::new(
+        ScriptedGateway::new(env, vec![case("pending"), held(env)])
+            .with_operation(ended_operation("cancelled")),
+    );
+    let _installed = Installed::new(env, &gateway);
+
+    pair(cx, &app, env);
+
+    assert_eq!(
+        gateway.seen(),
+        vec![Seen::session(env), Seen::operation(OP)]
+    );
+    assert_backed_off(cx, &app, env);
+}
+
+#[gpui_kit::test]
+fn a_session_read_for_a_replaced_primary_is_dropped(cx: &mut TestAppContext) {
+    let env = "env-1b-linked-replaced";
+    let app = mount_with(cx, vec![node(env)]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let gateway = Arc::new(ScriptedGateway::new(env, vec![held(env)]).gated(Arc::clone(&gate)));
+    let _installed = Installed::new(env, &gateway);
+
+    let started = cx.update(|cx| app.update(cx, |app, cx| app.pair_planned_for_test(env, cx)));
+    assert!(started, "the planner pairs {env}");
+    let deadline = Instant::now() + SETTLE;
+    while gateway.seen().is_empty() {
+        assert!(Instant::now() < deadline, "the read did not start");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Another primary connection replaces the one the read was for.
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.connection_gen = app.connection_gen.wrapping_add(1);
+        });
+    });
+    gate.notify_one();
+    settle(cx, &app, |app| !app.pairing_for_test(env));
+
+    let (bearer, held) = read(cx, &app, |app| {
+        (
+            app.orbit.sessions.bearer_for(env).map(str::to_owned),
+            app.linked_generation_for_test(env),
+        )
+    });
+    assert_eq!(bearer, None, "the late session is not kept");
+    assert_eq!(held, None, "and does not connect");
+    assert_eq!(gateway.seen(), vec![Seen::session(env)]);
+}
+
+/// Runs the app until `gateway` has answered `count` requests and the app has taken them in.
+fn settle_answered(cx: &mut TestAppContext, gateway: &ScriptedGateway, count: usize) {
+    let deadline = Instant::now() + SETTLE;
+    while gateway.answered() < count {
+        assert!(
+            Instant::now() < deadline,
+            "the Gateway was not read in time"
+        );
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The read's task ends on the Tokio runtime, then its answer lands on the app.
+    for _ in 0..20 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Starts `connect_orbit_target` for `environment` and runs until its gated read is in flight.
+fn start_target(
+    cx: &mut TestAppContext,
+    app: &Entity<ConnApp>,
+    environment: &str,
+    gateway: &ScriptedGateway,
+) {
+    let id = environment.to_owned();
+    cx.update(|cx| app.update(cx, |app, cx| app.connect_orbit_target(id, cx)));
+    let deadline = Instant::now() + SETTLE;
+    while gateway.seen().is_empty() {
+        assert!(Instant::now() < deadline, "the read did not start");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The user picks target A, then target B while A's read is still out (a hold can take up to
+/// 60 s). A's late session must not keep A's bearer, connect A or replace B's "Connecting"
+/// notice; B's own answer connects B. Then the user picks C and, while C's read is out, B
+/// again, which connects at once with B's cached bearer: C's late session changes nothing.
+#[gpui_kit::test]
+fn a_late_target_read_does_not_replace_a_later_choice(cx: &mut TestAppContext) {
+    let (first, second) = ("env-1b-target-first", "env-1b-target-second");
+    let app = mount_with(cx, vec![node(first), node(second)]);
+    let first_gate = Arc::new(tokio::sync::Notify::new());
+    let second_gate = Arc::new(tokio::sync::Notify::new());
+    let first_gateway =
+        Arc::new(ScriptedGateway::new(first, vec![held(first)]).gated(Arc::clone(&first_gate)));
+    let second_gateway =
+        Arc::new(ScriptedGateway::new(second, vec![held(second)]).gated(Arc::clone(&second_gate)));
+    let _first = Installed::new(first, &first_gateway);
+    let _second = Installed::new(second, &second_gateway);
+
+    start_target(cx, &app, first, &first_gateway);
+    start_target(cx, &app, second, &second_gateway);
+    // A answers while B is still being read.
+    first_gate.notify_one();
+    settle_answered(cx, &first_gateway, 1);
+
+    let (bearer, active, connecting, notice) = read(cx, &app, |app| {
+        (
+            app.orbit.sessions.bearer_for(first).map(str::to_owned),
+            app.orbit.active_server_id.clone(),
+            app.orbit.connecting_server_id.clone(),
+            app.orbit.notice.clone().unwrap_or_default(),
+        )
+    });
+    assert_eq!(bearer, None, "the late session is not kept");
+    assert_eq!(active, None, "and does not connect");
+    assert_eq!(connecting.as_deref(), Some(second), "B is still the choice");
+    assert!(notice.starts_with("Connecting to"), "{notice}");
+
+    second_gate.notify_one();
+    settle(cx, &app, |app| {
+        app.orbit.active_server_id.as_deref() == Some(second)
+    });
+    assert_eq!(
+        read(cx, &app, |app| app
+            .orbit
+            .sessions
+            .bearer_for(first)
+            .map(str::to_owned)),
+        None
+    );
+    assert_eq!(first_gateway.seen(), vec![Seen::session(first)]);
+    assert_eq!(second_gateway.seen(), vec![Seen::session(second)]);
+
+    let third = "env-1b-target-third";
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.set_fleet_for_test(OrbitFleet::from_targets(
+                vec![node(first), node(second), node(third)],
+                None,
+            ));
+        });
+    });
+    let third_gate = Arc::new(tokio::sync::Notify::new());
+    let third_gateway =
+        Arc::new(ScriptedGateway::new(third, vec![held(third)]).gated(Arc::clone(&third_gate)));
+    let _third = Installed::new(third, &third_gateway);
+    start_target(cx, &app, third, &third_gateway);
+    let id = second.to_owned();
+    cx.update(|cx| app.update(cx, |app, cx| app.connect_orbit_target(id, cx)));
+    third_gate.notify_one();
+    settle_answered(cx, &third_gateway, 1);
+
+    let (bearer, active) = read(cx, &app, |app| {
+        (
+            app.orbit.sessions.bearer_for(third).map(str::to_owned),
+            app.orbit.active_server_id.clone(),
+        )
+    });
+    assert_eq!(bearer, None, "the late session is not kept");
+    assert_eq!(
+        active.as_deref(),
+        Some(second),
+        "the cached-bearer choice stays"
+    );
+    assert_eq!(
+        second_gateway.seen(),
+        vec![Seen::session(second)],
+        "B reused its bearer"
+    );
+}

@@ -79,8 +79,9 @@ before.
 - `Operation` has `error_code` (string or null), which every Operation answer already carried.
 - `ADDED_FIELDS` is empty: its entries belonged to `conn-environment-list`.
 
-No production crate imports `conn-gateway-api`, so none of these changes breaks a build. Conn's
-active clients (`conn-orbit`, `conn-server`) use hand-written decoders.
+`conn-orbit` and `conn-server` now use the library without `gen`, but only for the held-session
+read (`conn-environment-session` and `operation-show`, through `src/held_session.rs`). Their other
+Gateway calls still use hand-written decoders.
 
 ## Installed Conn Server releases
 

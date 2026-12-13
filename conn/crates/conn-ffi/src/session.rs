@@ -1446,7 +1446,12 @@ impl ConnSession {
             }
             match self
                 .orbit
-                .connect_environment(environment_id.clone(), cached.take(), Arc::clone(&listener))
+                .connect_environment_for(
+                    environment_id.clone(),
+                    target.instance_id,
+                    cached.take(),
+                    Arc::clone(&listener),
+                )
                 .await
             {
                 Ok(core) => {

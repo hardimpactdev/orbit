@@ -33,6 +33,8 @@ pub(crate) mod details_schedules;
 pub(crate) mod details_tasks;
 mod draft_actions;
 mod events;
+#[cfg(test)]
+mod held_session_tests;
 mod hover_prefetch;
 mod linked;
 mod messages;

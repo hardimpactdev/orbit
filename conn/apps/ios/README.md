@@ -38,12 +38,20 @@ scheme on the maintainer's Mac with DesignKit checked out, and keep that result 
 `scripts/thread-inventory-fixture.mjs` runs the inventory UI tests (`testAtomicThreadInventory`,
 `testChildArtifactFollowUpProject`, `testSavedSleepingMachineInventory`) against local synthetic Conn
 Servers and a mock Orbit Gateway. Run it with Bun from `conn/` in the Apple build guest:
-`bun apps/ios/scripts/thread-inventory-fixture.mjs <simulator UDID> [inventory|child-project|archived-child-project|sleeping]`.
+`bun apps/ios/scripts/thread-inventory-fixture.mjs <simulator UDID> [inventory|child-project|archived-child-project|sleeping|session-open]`.
+
+`session-open` runs `testHeldSessionOpensLinkedThread`, the focused proof that the app opens a linked Instance
+thread through the shared client's held session. It needs no cached history. The Gateway first refuses the session
+(403 `node_access.required`), then cancels its hold (`operation.cancelled`), then answers 409 `conn.session_pending`
+once, 202 with a running hold and 200 with the held bearer. The linked server accepts only that bearer. The test reads
+the fixture's redacted proof: the session reads, the holds, the Instance wakes, any retired calls, and which threads
+were subscribed with the held bearer.
 
 The Gateway mock is `scripts/thread-inventory-gateway.mjs`. By default it serves the current held-session
 contract (`dev/conn-client.md` at the monorepo root): the core node, Instance and Project lists,
-`GET /api/v1/conn/environments/{environment}/session` with its `conn.session_hold` Operation, `operation:show`
-and `instance:wake`. Retired discovery and pairing routes answer 404, and the run fails if the app calls them.
+`GET /api/v1/conn/environments/{environment}/session` with its `conn.session_hold` Operation, `operation:show`,
+`operation:cancel` and `instance:wake`. Its Operations carry the producer's public fields: a v4 UUID, the Instance's
+node, and the input `{held_id, instance_id, consumer}` with `held_id` from the held row. Retired discovery and pairing routes answer 404, and the run fails if the app calls them.
 `CONN_FIXTURE_GATEWAY=legacy-pairing-v0` replays the retired pairing Gateway for old builds only. Held bearers
 are random per run and never printed. Check the mock on Linux with
 `node --test apps/ios/scripts/thread-inventory-gateway.test.mjs`; the iOS script tests

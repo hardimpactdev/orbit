@@ -528,3 +528,627 @@ async fn old_server(called: Arc<Mutex<Vec<String>>>) -> String {
     tokio::spawn(async move { axum::serve(listener, router).await });
     format!("http://{addr}")
 }
+
+// ---- The held session read over real HTTP from a scripted Orbit Gateway ----
+
+const HOLD_ID: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
+const OTHER_HOLD_ID: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6b";
+/// A synthetic secret: it must never reach a reply, a log line or a stored error.
+const CANARY: &str = "canary-SECRET-d1e9c3";
+
+/// One scripted answer: status, body, and how long the Gateway waits before it.
+type Answer = (u16, String, Duration);
+type Script = Arc<dyn Fn(&str, usize) -> Answer + Send + Sync>;
+
+/// An Orbit Gateway on loopback that answers each request from a script (by path and the
+/// number of times that path was asked), and records every `(method, path)`. Reached through
+/// the Server's own held-session transport (`held_transport`), over real HTTP.
+struct ScriptedGateway {
+    url: String,
+    asked: Arc<Mutex<Vec<(String, String)>>>,
+    script: Arc<Mutex<Script>>,
+}
+
+impl ScriptedGateway {
+    async fn start() -> Self {
+        let asked: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let script: Arc<Mutex<Script>> = Arc::new(Mutex::new(Arc::new(|path: &str, _| {
+            (
+                404,
+                refused_json("resource.not_found", path),
+                Duration::ZERO,
+            )
+        })));
+        let (log, current) = (asked.clone(), script.clone());
+        let router = Router::new().fallback(any(move |request: axum::extract::Request| {
+            let (log, current) = (log.clone(), current.clone());
+            async move {
+                let path = request.uri().path().to_owned();
+                // The `/mcp` preflight lists Orbit's environments; that is not the session
+                // read under test, so it gets an empty page and is not counted.
+                if request.method() == axum::http::Method::GET
+                    && matches!(path.as_str(), "/api/v1/nodes" | "/api/v1/instances")
+                {
+                    let page = json!({"data": [], "meta": {"next_cursor": null}});
+                    return axum::Json(page).into_response();
+                }
+                let n = {
+                    let mut log = log.lock().unwrap();
+                    let n = log.iter().filter(|(_, p)| *p == path).count();
+                    log.push((request.method().to_string(), path.clone()));
+                    n
+                };
+                let script = current.lock().unwrap().clone();
+                let (status, body, delay) = script(&path, n);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    [("content-type", "application/json")],
+                    body,
+                )
+                    .into_response()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        Self {
+            url: format!("http://{addr}"),
+            asked,
+            script,
+        }
+    }
+
+    /// This Gateway as the Server reaches it: the held-session transport, never a proxy.
+    fn orbit(&self) -> OrbitAccess {
+        OrbitAccess {
+            gateway: crate::orbit_link::Gateway::new(
+                crate::orbit_link::held_transport(&self.url, None).unwrap(),
+            ),
+            configured: true,
+        }
+    }
+
+    /// Replaces the script and forgets what was asked.
+    fn script(&self, script: impl Fn(&str, usize) -> Answer + Send + Sync + 'static) {
+        *self.script.lock().unwrap() = Arc::new(script);
+        self.asked.lock().unwrap().clear();
+    }
+
+    fn asked(&self) -> Vec<(String, String)> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    /// Asserts only reads of the session and of the hold Operations went out: no pairing, no
+    /// wake, no other route.
+    fn assert_only_held_reads(&self, environment: &str) {
+        let session = session_path(environment);
+        for (method, path) in self.asked() {
+            assert_eq!(method, "GET", "{path}");
+            assert!(
+                path == session || path.starts_with("/api/v1/operations/"),
+                "an unexpected Gateway request: {method} {path}"
+            );
+        }
+    }
+}
+
+fn session_path(environment: &str) -> String {
+    format!(
+        "/api/v1/conn/environments/{}/session",
+        conn_support::ids::encode_component(environment)
+    )
+}
+
+fn hold_path(id: &str) -> String {
+    format!("/api/v1/operations/{id}")
+}
+
+fn now() -> Duration {
+    Duration::ZERO
+}
+
+/// The held session as the deployed Gateway answers it.
+fn held_session_json(environment: &str, url: &str, token: &str, expires_at: Value) -> String {
+    json!({"data": {"environment_id": environment, "url": url, "token_type": "Bearer",
+        "access_token": token, "expires_at": expires_at}})
+    .to_string()
+}
+
+/// A `conn.session_hold` Operation as the deployed Gateway sends it: every field, a UUID id,
+/// `error_code`, and the Operation's own `error` text (which holds the canary: it must never
+/// be read).
+fn hold_json(id: &str, kind: &str, status: &str, error_code: Option<&str>) -> String {
+    let running = matches!(status, "queued" | "running");
+    json!({"data": {
+        "id": id, "node": "dev", "kind": kind,
+        "input": {"held_id": 3, "instance_id": 21, "consumer": "node:here"},
+        "status": status,
+        "result": if status == "succeeded" {
+            json!({"instance_id": 21, "consumer": "node:here", "session_id": OTHER_HOLD_ID})
+        } else {
+            Value::Null
+        },
+        "error": error_code.map(|_| format!("failed: {CANARY}")),
+        "error_code": error_code,
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "finished_at": if running { Value::Null } else { json!("2026-12-01T00:00:01+00:00") },
+        "poll_after_seconds": if running { json!(1) } else { Value::Null },
+        "progress": []
+    }})
+    .to_string()
+}
+
+fn refused_json(code: &str, detail: &str) -> String {
+    json!({"error": {"code": code, "message": format!("{CANARY} {detail}")}}).to_string()
+}
+
+/// The shell's thread ids: a delegate that was refused started nothing.
+async fn thread_ids(server: &Server) -> Value {
+    server.engine.shell_snapshot().await.unwrap()["threads"].clone()
+}
+
+/// A held session issued through a pending hold Operation, read over real HTTP: `409
+/// conn.session_pending`, then `202` with the Operation, followed by its UUID to success,
+/// then read again. The delegate goes through, the session is kept and reused without a
+/// Gateway read, and once the environment revokes it, one fresh read replaces it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_held_session_is_followed_over_http_and_delegates() {
+    let there = Server::start("hold-http-there", "There", None).await;
+    let first = there.orbit_session(r#"{"orbitHeld":true}"#).await.token;
+    let second = there.orbit_session(r#"{"orbitHeld":true}"#).await.token;
+    let gateway = ScriptedGateway::start().await;
+    let (id, url) = (there.id(), there.url.clone());
+    let (session, hold) = (session_path(&id), hold_path(HOLD_ID));
+    {
+        let (id, url, first, second) = (id.clone(), url.clone(), first.clone(), second.clone());
+        let (session, hold) = (session.clone(), hold.clone());
+        gateway.script(move |path, n| {
+            let answer = |status, body| (status, body, now());
+            if path == session {
+                return match n {
+                    0 => answer(409, refused_json("conn.session_pending", "read again")),
+                    1 => answer(
+                        202,
+                        hold_json(HOLD_ID, "conn.session_hold", "running", None),
+                    ),
+                    2 => answer(200, held_session_json(&id, &url, &first, Value::Null)),
+                    _ => answer(200, held_session_json(&id, &url, &second, Value::Null)),
+                };
+            }
+            assert_eq!(path, hold, "only the started Operation is followed");
+            match n {
+                0 => answer(
+                    200,
+                    hold_json(HOLD_ID, "conn.session_hold", "running", None),
+                ),
+                _ => answer(
+                    200,
+                    hold_json(HOLD_ID, "conn.session_hold", "succeeded", None),
+                ),
+            }
+        });
+    }
+    let here = Server::start("hold-http-here", "Here", Some(gateway.orbit())).await;
+    let (parent, token) = here.running_thread().await;
+    let started = std::time::Instant::now();
+    assert_child_is_a_subagent(&here, &token, &parent, &there).await;
+    let took = started.elapsed();
+    let paths: Vec<String> = gateway.asked().into_iter().map(|(_, p)| p).collect();
+    assert_eq!(
+        paths,
+        [
+            session.clone(),
+            session.clone(),
+            hold.clone(),
+            hold.clone(),
+            session.clone()
+        ]
+    );
+    // 2 s after the pending 409, then 1 s and 1 s of `poll_after_seconds`.
+    assert!(took >= Duration::from_secs(4), "{took:?}");
+    assert!(took < Duration::from_secs(30), "{took:?}");
+    gateway.assert_only_held_reads(&id);
+    let cached = here.peers.cached_held(&id).expect("the session is kept");
+    assert_eq!(cached.token, Secret::new(first.clone()));
+
+    // Cached: the next delegate reads nothing from the Gateway.
+    let mark = gateway.asked().len();
+    let reply = here.delegate(&token, &there).await;
+    assert!(ok(&reply)["taskId"].is_string(), "{reply}");
+    assert_eq!(gateway.asked().len(), mark, "{:?}", gateway.asked());
+
+    // Revoked there: one fresh read, and the call goes through with the new session.
+    there
+        .auth()
+        .logout(&first)
+        .unwrap()
+        .expect("a live session");
+    let reply = here.delegate(&token, &there).await;
+    assert!(ok(&reply)["taskId"].is_string(), "{reply}");
+    let paths: Vec<String> = gateway.asked()[mark..]
+        .iter()
+        .map(|(_, p)| p.clone())
+        .collect();
+    assert_eq!(paths, std::slice::from_ref(&session), "one fresh read");
+    assert_eq!(
+        here.peers.cached_held(&id).unwrap().token,
+        Secret::new(second)
+    );
+    let text = reply.to_string();
+    assert!(!text.contains(&first) && !text.contains(CANARY), "{text}");
+}
+
+/// Every terminal answer refuses the delegate, typed and in our words, after exactly the
+/// requests it takes: no retry but `conn.session_pending`, no wake, no pairing, nothing
+/// started there, no bearer sent, no canary shown, nothing kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_session_refusals_end_the_delegate_over_http() {
+    let there = Server::start("hold-refuse-there", "There", None).await;
+    let held = there.orbit_session(r#"{"orbitHeld":true}"#).await.token;
+    let gateway = ScriptedGateway::start().await;
+    let here = Server::start("hold-refuse-here", "Here", Some(gateway.orbit())).await;
+    let (_, token) = here.running_thread().await;
+    let (id, url) = (there.id(), there.url.clone());
+    let session = session_path(&id);
+    let hold = hold_path(HOLD_ID);
+    let ended = conn_support::time::iso_from_ms(now_ms() - 1_000);
+
+    type Case = (
+        &'static str,
+        Box<dyn Fn(&str, usize) -> (u16, String) + Send + Sync>,
+        usize,
+        &'static str,
+        &'static str,
+    );
+    let started = {
+        let session = session.clone();
+        move |path: &str, then: Box<dyn Fn(usize) -> (u16, String) + Send + Sync>| {
+            let session = session.clone();
+            let path = path.to_owned();
+            Box::new(move |asked: &str, n: usize| {
+                if asked == session && n == 0 {
+                    (
+                        202,
+                        hold_json(HOLD_ID, "conn.session_hold", "running", None),
+                    )
+                } else {
+                    assert_eq!(asked, path);
+                    then(n)
+                }
+            }) as Box<dyn Fn(&str, usize) -> (u16, String) + Send + Sync>
+        }
+    };
+    let only = |status: u16, body: String| {
+        Box::new(move |_: &str, _: usize| (status, body.clone()))
+            as Box<dyn Fn(&str, usize) -> (u16, String) + Send + Sync>
+    };
+    let cases: Vec<Case> = vec![
+        (
+            "403 node access",
+            only(403, refused_json("node_access.required", "no access")),
+            1,
+            "capability_denied",
+            "node access",
+        ),
+        (
+            "a distinct 409 is not retried",
+            only(
+                409,
+                refused_json("conn.environment_unavailable", "destroying"),
+            ),
+            1,
+            "orchestration_error",
+            "not available",
+        ),
+        (
+            "502",
+            only(502, refused_json("conn.session_failed", "upstream")),
+            1,
+            "orchestration_error",
+            "could not open a session",
+        ),
+        (
+            "cancelled Operation",
+            started(
+                &hold,
+                Box::new(|_| {
+                    (
+                        200,
+                        hold_json(HOLD_ID, "conn.session_hold", "cancelled", None),
+                    )
+                }),
+            ),
+            2,
+            "orchestration_error",
+            "was cancelled",
+        ),
+        (
+            "failed Operation, asleep: no implicit wake",
+            started(
+                &hold,
+                Box::new(|_| {
+                    (
+                        200,
+                        hold_json(
+                            HOLD_ID,
+                            "conn.session_hold",
+                            "failed",
+                            Some("conn.environment_asleep"),
+                        ),
+                    )
+                }),
+            ),
+            2,
+            "orchestration_error",
+            "asleep",
+        ),
+        (
+            "access revoked while the Operation runs",
+            started(
+                &hold,
+                Box::new(|_| (403, refused_json("node_access.required", "revoked"))),
+            ),
+            2,
+            "capability_denied",
+            "node access",
+        ),
+        (
+            "202 of another kind",
+            only(202, hold_json(HOLD_ID, "instance.wake", "running", None)),
+            1,
+            "orchestration_error",
+            "cannot use",
+        ),
+        (
+            "another Operation shown",
+            started(
+                &hold,
+                Box::new(|_| {
+                    (
+                        200,
+                        hold_json(OTHER_HOLD_ID, "conn.session_hold", "running", None),
+                    )
+                }),
+            ),
+            2,
+            "orchestration_error",
+            "cannot use",
+        ),
+        (
+            "a session for another environment",
+            only(
+                200,
+                held_session_json("environment:else", &url, &held, Value::Null),
+            ),
+            1,
+            "orchestration_error",
+            "another environment",
+        ),
+        (
+            "a session that expired during issuance",
+            only(200, held_session_json(&id, &url, &held, json!(ended))),
+            1,
+            "orchestration_error",
+            "ended before it was used",
+        ),
+        (
+            "a destination that answers as another server",
+            only(200, held_session_json(&id, &here.url, &held, Value::Null)),
+            1,
+            "orchestration_error",
+            "answers as",
+        ),
+        (
+            "a malformed bearer carrying the canary",
+            only(
+                200,
+                held_session_json(&id, &url, &format!("{CANARY} x"), Value::Null),
+            ),
+            1,
+            "orchestration_error",
+            "cannot use",
+        ),
+        (
+            "a held body under status 500",
+            only(500, held_session_json(&id, &url, CANARY, Value::Null)),
+            1,
+            "orchestration_error",
+            "cannot use",
+        ),
+        (
+            "a truncated body",
+            only(200, format!("{{\"data\": {{\"access_token\": \"{CANARY}")),
+            1,
+            "orchestration_error",
+            "cannot use",
+        ),
+    ];
+    let before = thread_ids(&there).await;
+    for (name, answer, requests, code, words) in cases {
+        let answer = Arc::new(answer);
+        gateway.script(move |path, n| {
+            let (status, body) = answer(path, n);
+            (status, body, now())
+        });
+        let (refused, message) = refusal(&here.delegate(&token, &there).await);
+        assert_eq!(refused, code, "{name}: {message}");
+        assert!(message.contains(words), "{name}: {message}");
+        assert!(
+            !message.contains(CANARY) && !message.contains(&held),
+            "{name}: {message}"
+        );
+        assert_eq!(
+            gateway.asked().len(),
+            requests,
+            "{name}: {:?}",
+            gateway.asked()
+        );
+        gateway.assert_only_held_reads(&id);
+        assert!(here.peers.cached_held(&id).is_none(), "{name}: kept");
+        assert!(
+            crate::lock(&here.peers.fetching).is_empty(),
+            "{name}: slot left"
+        );
+    }
+    assert_eq!(
+        thread_ids(&there).await,
+        before,
+        "a refused delegate started a thread"
+    );
+    // Nothing from outside reached what this server stores.
+    let stored = std::fs::read_to_string(&here.peers.file).unwrap_or_default();
+    assert!(
+        !stored.contains(CANARY) && !stored.contains(&held),
+        "{stored}"
+    );
+}
+
+/// One deadline per caller over real HTTP: a repeated `409 conn.session_pending` and a hanging
+/// Gateway end at a caller's shorter limit; callers share one read; a waiter whose leader ran
+/// out of its own shorter time reads again; and when every caller goes away the in-flight
+/// slot goes too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_session_deadlines_and_sharing_over_http() {
+    let there = Server::start("hold-time-there", "There", None).await;
+    let held = there.orbit_session(r#"{"orbitHeld":true}"#).await.token;
+    let gateway = ScriptedGateway::start().await;
+    let here = Server::start("hold-time-here", "Here", Some(gateway.orbit())).await;
+    let peers = here.peers.clone();
+    let (id, url) = (there.id(), there.url.clone());
+    let session = session_path(&id);
+
+    // Pending forever, with a 5 s caller limit: reads at 0, 2 and 4 s, then out of time.
+    gateway.script(|_, _| (409, refused_json("conn.session_pending", "again"), now()));
+    let started = std::time::Instant::now();
+    let error = peers
+        .orbit_session_within(&id, None, Some(Duration::from_secs(5)))
+        .await
+        .err()
+        .expect("out of time");
+    let took = started.elapsed();
+    assert!(error.message.contains("in time"), "{}", error.message);
+    assert_eq!(gateway.asked().len(), 3, "{:?}", gateway.asked());
+    assert!(
+        took >= Duration::from_secs(4) && took <= Duration::from_millis(5_500),
+        "{took:?}"
+    );
+
+    // A Gateway that does not answer: the request is cut at the caller's limit.
+    gateway.script(|_, _| (200, String::new(), Duration::from_secs(30)));
+    let started = std::time::Instant::now();
+    let error = peers
+        .orbit_session_within(&id, None, Some(Duration::from_secs(1)))
+        .await
+        .err()
+        .expect("out of time");
+    assert!(error.message.contains("in time"), "{}", error.message);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(crate::lock(&peers.fetching).is_empty());
+
+    // Concurrent callers share one read through the Operation.
+    {
+        let (id, url, held, session) = (id.clone(), url.clone(), held.clone(), session.clone());
+        gateway.script(move |path, n| {
+            if path == session && n == 0 {
+                (
+                    202,
+                    hold_json(HOLD_ID, "conn.session_hold", "running", None),
+                    now(),
+                )
+            } else if path == session {
+                (200, held_session_json(&id, &url, &held, Value::Null), now())
+            } else {
+                (
+                    200,
+                    hold_json(HOLD_ID, "conn.session_hold", "succeeded", None),
+                    now(),
+                )
+            }
+        });
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let (peers, id) = (peers.clone(), id.clone());
+        set.spawn(async move { peers.resolve(&id).await.map(|r| r.token) });
+    }
+    while let Some(done) = set.join_next().await {
+        assert_eq!(done.unwrap().unwrap(), Secret::new(held.clone()));
+    }
+    assert_eq!(gateway.asked().len(), 3, "{:?}", gateway.asked());
+    assert!(crate::lock(&peers.fetching).is_empty());
+    peers.forget_orbit(&id);
+
+    // A leader with a 1 s limit runs out; its waiter, with its own time left, reads again.
+    {
+        let (id, url, held) = (id.clone(), url.clone(), held.clone());
+        gateway.script(move |_, n| {
+            let delay = if n == 0 {
+                Duration::from_secs(3)
+            } else {
+                now()
+            };
+            (200, held_session_json(&id, &url, &held, Value::Null), delay)
+        });
+    }
+    let leader = {
+        let (peers, id) = (peers.clone(), id.clone());
+        tokio::spawn(async move {
+            peers
+                .orbit_session_within(&id, None, Some(Duration::from_secs(1)))
+                .await
+                .map(|r| r.token)
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let waiter = {
+        let (peers, id) = (peers.clone(), id.clone());
+        tokio::spawn(async move { peers.orbit_session(&id, None).await.map(|r| r.token) })
+    };
+    let leader = leader.await.unwrap().unwrap_err();
+    assert!(leader.message.contains("in time"), "{}", leader.message);
+    assert_eq!(waiter.await.unwrap().unwrap(), Secret::new(held.clone()));
+    assert_eq!(gateway.asked().len(), 2, "{:?}", gateway.asked());
+    peers.forget_orbit(&id);
+
+    // Every caller goes away mid-read: the slot goes with the last one, and a later call
+    // reads afresh.
+    gateway.script(|_, _| (200, String::new(), Duration::from_secs(30)));
+    let callers: Vec<_> = (0..3)
+        .map(|_| {
+            let (peers, id) = (peers.clone(), id.clone());
+            tokio::spawn(async move { peers.resolve(&id).await.is_ok() })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !crate::lock(&peers.fetching).is_empty(),
+        "no read in flight"
+    );
+    for caller in &callers {
+        caller.abort();
+    }
+    for caller in callers {
+        assert!(caller.await.unwrap_err().is_cancelled());
+    }
+    assert!(
+        crate::lock(&peers.fetching).is_empty(),
+        "the last caller left its slot"
+    );
+    {
+        let (id, url, held) = (id.clone(), url.clone(), held.clone());
+        gateway.script(move |_, _| (200, held_session_json(&id, &url, &held, Value::Null), now()));
+    }
+    assert_eq!(
+        peers.resolve(&id).await.unwrap().token,
+        Secret::new(held.clone())
+    );
+    assert_eq!(gateway.asked().len(), 1);
+    gateway.assert_only_held_reads(&id);
+}

@@ -1,6 +1,8 @@
-# Standalone (own workspace, like `fixtures/decode-check`): excluded from `apps/server`
-# workspace members until a crate depends on it, so `--workspace --all-features` and `cargo deny`
-# do not build `typify`/`schemars`/`syn 3`/`prettyplease` on every server edit.
+# Standalone (own workspace and lockfile, like `fixtures/decode-check`): excluded from `apps/server`
+# workspace members, so `--workspace --all-features` and `cargo deny` do not build
+# `typify`/`schemars`/`syn 3`/`prettyplease` on every server edit. conn-server and the shared core's
+# conn-orbit use the library by path without `gen`; each consuming workspace locks it in its own
+# Cargo.lock, and every change here, the generator and its inputs included, runs their checks.
 # Run: cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check
 [package]
 name = "conn-gateway-api"

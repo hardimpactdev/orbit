@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::gateway::{GatewayRequest, GatewayTransport, OrbitGateway};
+use super::held_session::{HeldSessionError, HeldSessionRequest, read_held_session};
 use super::profile::{ProfileError, ProfileResult};
 use super::projects::list_rows;
 use super::tasks::PowerState;
@@ -652,47 +653,34 @@ impl OrbitFleetClient {
         Err(ProfileError::Unsupported)
     }
 
-    /// Reads the current held session, polling the hold Operation before reading it again.
+    /// Reads the environment's held session within 60 s, following a hold Operation when the
+    /// Gateway starts one. See [`crate::held_session`] for the rules; errors keep the Gateway's
+    /// status and code.
     pub async fn held_session(&self, server_id: &str) -> ProfileResult<OrbitHeldSession> {
-        let path = format!("/environments/{server_id}/session");
-        let read = || self.transport.send(GatewayRequest::get(&path));
-        tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                let response = read()
-                    .await
-                    .map_err(|error| ProfileError::Unreachable(error.to_string()))?;
-                let status = response.status;
-                let data = match super::thread_start::parse_response_envelope(&path, response) {
-                    Ok(envelope) => envelope
-                        .get("data")
-                        .cloned()
-                        .ok_or_else(|| invalid(&path))?,
-                    Err(ProfileError::Gateway {
-                        code, status: 409, ..
-                    }) if code == "conn.session_pending" => {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                match status {
-                    200 => {
-                        return decode_held_session(&data, server_id).ok_or_else(|| invalid(&path));
-                    }
-                    202 => {
-                        let op = decode_operation(&data, &path)?;
-                        poll_operation(&*self.transport, op, Duration::from_secs(60)).await?;
-                    }
-                    _ => return Err(invalid(&path)),
-                }
-            }
-        })
-        .await
-        .map_err(|_| ProfileError::Gateway {
-            code: "conn.session_timeout".to_owned(),
-            message: "Timed out waiting for an Orbit held session.".to_owned(),
-            status: 504,
-        })?
+        self.read_held_session(&HeldSessionRequest::new(server_id))
+            .await
+            .map_err(ProfileError::from)
+    }
+
+    /// Reads a held session with its typed errors: the known Instance, a shorter limit.
+    pub async fn read_held_session(
+        &self,
+        request: &HeldSessionRequest,
+    ) -> Result<OrbitHeldSession, HeldSessionError> {
+        read_held_session(&*self.transport, request, std::future::pending()).await
+    }
+
+    /// [`Self::read_held_session`] that ends with [`HeldSessionError::Cancelled`] once `cancel`
+    /// completes. Dropping the returned future also stops the read.
+    pub async fn read_held_session_until<C>(
+        &self,
+        request: &HeldSessionRequest,
+        cancel: C,
+    ) -> Result<OrbitHeldSession, HeldSessionError>
+    where
+        C: Future<Output = ()>,
+    {
+        read_held_session(&*self.transport, request, cancel).await
     }
 
     async fn start_wake(
@@ -727,19 +715,47 @@ impl OrbitFleetClient {
         F: FnOnce(String, String) -> Fut,
         Fut: Future<Output = BearerCheckOutcome>,
     {
+        self.resolve_environment_connect_for(
+            HeldSessionRequest::new(server_id),
+            cached_bearer,
+            verify_bearer,
+        )
+        .await
+    }
+
+    /// [`Self::resolve_environment_connect`] for a held-session read the caller describes: the
+    /// Instance it expects (filled from the fleet when this lists it) and a shorter limit.
+    pub async fn resolve_environment_connect_for<F, Fut>(
+        &self,
+        mut request: HeldSessionRequest,
+        cached_bearer: Option<&str>,
+        verify_bearer: F,
+    ) -> ProfileResult<EnvironmentConnectPlan>
+    where
+        F: FnOnce(String, String) -> Fut,
+        Fut: Future<Output = BearerCheckOutcome>,
+    {
+        let server_id = request.environment_id.clone();
         if let Some(bearer) = cached_bearer.map(str::trim).filter(|s| !s.is_empty()) {
             let fleet = self.list_fleet(None).await?;
-            if let Some(target) = fleet.find_by_server_id(server_id)
-                && verify_bearer(target.url.clone(), bearer.to_owned()).await
+            if let Some(target) = fleet.find_by_server_id(&server_id) {
+                if request.instance_id.is_none() {
+                    request.instance_id = target.instance_id();
+                }
+                if verify_bearer(target.url.clone(), bearer.to_owned()).await
                     != BearerCheckOutcome::Rejected
-            {
-                return Ok(EnvironmentConnectPlan::ReuseBearer {
-                    server_url: target.url.clone(),
-                    bearer: bearer.to_owned(),
-                });
+                {
+                    return Ok(EnvironmentConnectPlan::ReuseBearer {
+                        server_url: target.url.clone(),
+                        bearer: bearer.to_owned(),
+                    });
+                }
             }
         }
-        let session = self.held_session(server_id).await?;
+        let session = self
+            .read_held_session(&request)
+            .await
+            .map_err(ProfileError::from)?;
         Ok(EnvironmentConnectPlan::ReuseBearer {
             server_url: session.url.to_string(),
             bearer: session.access_token,
@@ -810,7 +826,7 @@ impl std::fmt::Debug for OrbitHeldSession {
     }
 }
 
-fn server_url(raw: &str) -> Option<url::Url> {
+pub(crate) fn server_url(raw: &str) -> Option<url::Url> {
     let url = url::Url::parse(raw).ok()?;
     (matches!(url.scheme(), "http" | "https")
         && url.has_host()
@@ -819,22 +835,6 @@ fn server_url(raw: &str) -> Option<url::Url> {
         && url.query().is_none()
         && url.fragment().is_none())
     .then_some(url)
-}
-
-fn decode_held_session(data: &Value, id: &str) -> Option<OrbitHeldSession> {
-    if data["environment_id"] != id || data["token_type"] != "Bearer" {
-        return None;
-    }
-    let access_token = data["access_token"].as_str()?.trim();
-    if access_token.is_empty() {
-        return None;
-    }
-    Some(OrbitHeldSession {
-        environment_id: id.to_owned(),
-        url: server_url(data["url"].as_str()?)?,
-        access_token: access_token.to_owned(),
-        expires_at: data["expires_at"].as_str().map(str::to_owned),
-    })
 }
 
 pub(crate) fn decode_node_target(row: &Value) -> Option<OrbitServerTarget> {
@@ -974,9 +974,13 @@ mod tests {
                 0 => (
                     session_path,
                     202,
+                    // The Gateway's Operation shape (`contracts/conn-session.json`, `pending`).
                     serde_json::json!({
-                        "id": id, "kind":"conn.session_hold", "status":"running", "poll_after_seconds":2,
-                        "input":{"held_id":7,"instance_id":42,"consumer":"phone"}
+                        "id": id, "node": "dev", "kind": "conn.session_hold",
+                        "input": {"held_id": 7, "instance_id": 42, "consumer": "phone"},
+                        "status": "running", "result": null, "error": null, "error_code": null,
+                        "created_at": "2026-01-01T00:00:00+00:00", "finished_at": null,
+                        "poll_after_seconds": 2
                     }),
                 ),
                 1 => {
@@ -986,7 +990,14 @@ mod tests {
                         "/operations/9e0ca5d8-da15-4f2c-a30a-5e11629c94ec",
                         200,
                         serde_json::json!({
-                            "id":id,"kind":"conn.session_hold","status":"succeeded","result":{"instance_id":42}
+                            "id": id, "node": "dev", "kind": "conn.session_hold",
+                            "input": {"held_id": 7, "instance_id": 42, "consumer": "phone"},
+                            "status": "succeeded",
+                            "result": {"instance_id": 42, "consumer": "phone"},
+                            "error": null, "error_code": null,
+                            "created_at": "2026-01-01T00:00:00+00:00",
+                            "finished_at": "2026-01-01T00:00:01+00:00",
+                            "poll_after_seconds": null, "progress": []
                         }),
                     )
                 }

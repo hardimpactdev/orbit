@@ -30,6 +30,7 @@ pub mod fixtures;
 pub mod fleet;
 pub mod format;
 pub mod gateway;
+pub mod held_session;
 pub mod insights;
 pub mod linked;
 pub mod panels;
@@ -53,6 +54,7 @@ pub use gateway::{
     DEFAULT_ORBIT_GATEWAY_URL, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
     OrbitGateway,
 };
+pub use held_session::{HeldSessionError, HeldSessionRequest};
 pub use panels::{
     OrbitPanelDescriptor, OrbitPanelPlatform, OrbitPanelTool, OrbitPanelsClient, decode_panels,
     panel_to_wire,

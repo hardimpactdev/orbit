@@ -28,16 +28,17 @@ use conn_orbit::tasks::{
 };
 use conn_orbit::{
     APPEARANCE_SECTION, BearerCheckOutcome, EnvironmentConnectPlan, GatewayTransport,
-    ORBIT_CLONE_WORKSPACE, OrbitBranch, OrbitBranchInstance, OrbitBranchPullRequest,
-    OrbitBranchSelection, OrbitBranches, OrbitConnProject, OrbitConnProjectCheck,
-    OrbitConnProjectCheckStatus, OrbitFleetClient, OrbitGateway, OrbitInstanceNameCheck,
-    OrbitInstanceNameReason, OrbitNode, OrbitProfile, OrbitProfileClient, OrbitProfileSettings,
-    OrbitRealtimeEvent, OrbitReservation, OrbitReservationState, OrbitServerTarget,
-    OrbitTargetKind, OrbitTargetStatus, OrbitTasksClient, OrbitThreadStartClient, OrbitWorkspace,
-    ProfileAppearance, ProfileAppearanceMode, ProfileCustomTheme, ProfileThemeAppearance,
-    ProfileThemeSlot, TasksFollower, TasksInvalidation, TasksLiveStatus, ThemeSlotSource,
-    check_bearer_session, extract_section, follow_orbit_tasks, orbit_thread_instance_name,
-    parse_profile_appearance, select_primary_agent_node, workspace_matches_project,
+    HeldSessionRequest, ORBIT_CLONE_WORKSPACE, OrbitBranch, OrbitBranchInstance,
+    OrbitBranchPullRequest, OrbitBranchSelection, OrbitBranches, OrbitConnProject,
+    OrbitConnProjectCheck, OrbitConnProjectCheckStatus, OrbitFleetClient, OrbitGateway,
+    OrbitInstanceNameCheck, OrbitInstanceNameReason, OrbitNode, OrbitProfile, OrbitProfileClient,
+    OrbitProfileSettings, OrbitRealtimeEvent, OrbitReservation, OrbitReservationState,
+    OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus, OrbitTasksClient,
+    OrbitThreadStartClient, OrbitWorkspace, ProfileAppearance, ProfileAppearanceMode,
+    ProfileCustomTheme, ProfileThemeAppearance, ProfileThemeSlot, TasksFollower, TasksInvalidation,
+    TasksLiveStatus, ThemeSlotSource, check_bearer_session, extract_section, follow_orbit_tasks,
+    orbit_thread_instance_name, parse_profile_appearance, select_primary_agent_node,
+    workspace_matches_project,
 };
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -1903,9 +1904,47 @@ impl OrbitCore {
             .map_err(|_| FfiError::Closed)?
     }
 
+    /// [`Self::spawn_on_rt`] for a read the caller may abandon: dropping the returned future
+    /// aborts the task, so a cancelled held-session read sends nothing more.
+    pub(crate) async fn spawn_cancellable_on_rt<F, T>(&self, fut: F) -> Result<T, FfiError>
+    where
+        F: std::future::Future<Output = Result<T, FfiError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        struct AbortOnDrop<T>(JoinHandle<T>);
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let mut task = AbortOnDrop(self.runtime_handle.spawn(fut));
+        (&mut task.0).await.map_err(|_| FfiError::Closed)?
+    }
+
+    /// [`OrbitCore::connect_environment`] for an environment whose Instance the caller knows:
+    /// a hold Operation must then name that Instance.
+    pub(crate) async fn connect_environment_for(
+        &self,
+        server_id: String,
+        instance_id: Option<i64>,
+        cached_bearer: Option<String>,
+        listener: Arc<dyn CoreListener>,
+    ) -> Result<Arc<ConnCore>, FfiError> {
+        let expected = server_id.clone();
+        self.connect_environment_with_probe(
+            server_id,
+            instance_id,
+            cached_bearer,
+            listener,
+            move |url, bearer| checked_bearer(expected, url, bearer),
+        )
+        .await
+    }
+
     async fn connect_environment_with_probe<F, Fut>(
         &self,
         server_id: String,
+        instance_id: Option<i64>,
         cached_bearer: Option<String>,
         listener: Arc<dyn CoreListener>,
         verify_bearer: F,
@@ -1915,11 +1954,15 @@ impl OrbitCore {
         Fut: std::future::Future<Output = BearerCheckOutcome> + Send + 'static,
     {
         let fleet = self.fleet_client();
-        let id = server_id.clone();
+        let request = HeldSessionRequest::new(server_id.clone()).with_instance_id(instance_id);
         let plan = self
-            .spawn_on_rt(async move {
+            .spawn_cancellable_on_rt(async move {
                 fleet
-                    .resolve_environment_connect(&id, cached_bearer.as_deref(), verify_bearer)
+                    .resolve_environment_connect_for(
+                        request,
+                        cached_bearer.as_deref(),
+                        verify_bearer,
+                    )
                     .await
                     .map_err(FfiError::from)
             })
@@ -2065,11 +2108,12 @@ impl OrbitCore {
         let label = target.display_title();
         let server_id = target.server_id.clone();
         let fleet = self.fleet_client();
+        let request = HeldSessionRequest::new(server_id).with_instance_id(target.instance_id());
         let plan = self
-            .spawn_on_rt(async move {
+            .spawn_cancellable_on_rt(async move {
                 fleet
-                    .resolve_environment_connect(
-                        &server_id,
+                    .resolve_environment_connect_for(
+                        request,
                         cached_bearer.as_deref(),
                         verify_bearer,
                     )
@@ -2202,14 +2246,8 @@ impl OrbitCore {
         cached_bearer: Option<String>,
         listener: Arc<dyn CoreListener>,
     ) -> Result<Arc<ConnCore>, FfiError> {
-        let expected = server_id.clone();
-        self.connect_environment_with_probe(
-            server_id,
-            cached_bearer,
-            listener,
-            move |url, bearer| checked_bearer(expected, url, bearer),
-        )
-        .await
+        self.connect_environment_for(server_id, None, cached_bearer, listener)
+            .await
     }
 
     /// The app's launch path (`docs/scope.md` §5.4): selects the primary `agent`-role Node and
@@ -2538,7 +2576,12 @@ impl OrbitCore {
                     .await?;
 
                 let core = self
-                    .connect_environment(prepared.environment_id.clone(), None, listener)
+                    .connect_environment_for(
+                        prepared.environment_id.clone(),
+                        prepared.instance_id,
+                        None,
+                        listener,
+                    )
                     .await?;
 
                 let clone_project_id = core
@@ -2599,7 +2642,12 @@ impl OrbitCore {
                 }
 
                 let core = self
-                    .connect_environment(environment_id.clone(), cached_bearer, listener)
+                    .connect_environment_for(
+                        environment_id.clone(),
+                        instance_id,
+                        cached_bearer,
+                        listener,
+                    )
                     .await?;
                 let clone_project_id = core
                     .wait_for_project(ORBIT_CLONE_WORKSPACE, CLONE_READY_TIMEOUT)
@@ -3273,6 +3321,231 @@ pub(crate) mod tests {
         }));
         core.disconnect();
         task.abort();
+    }
+
+    const HOLD_OP: &str = "00000000-0000-4000-8000-000000000001";
+    /// A synthetic secret: it must never reach an FFI error.
+    const HOLD_CANARY: &str = "canary-SECRET-7f3a91";
+
+    /// A `conn.session_hold` Operation in the Gateway's shape (`contracts/conn-session.json`).
+    fn hold_operation(status: &str, error_code: Value) -> Value {
+        json!({"data": {
+            "id": HOLD_OP, "node": "dev", "kind": "conn.session_hold",
+            "input": {"held_id": 1, "instance_id": 1, "consumer": "phone"},
+            "status": status,
+            "result": if status == "succeeded" {
+                json!({"instance_id": 1, "consumer": "phone"})
+            } else {
+                Value::Null
+            },
+            "error": if status == "failed" { json!(format!("agent said {HOLD_CANARY}")) } else { Value::Null },
+            "error_code": error_code,
+            "created_at": "2026-01-01T00:00:00+00:00", "finished_at": null,
+            "poll_after_seconds": if status == "running" { json!(1) } else { Value::Null }
+        }})
+    }
+
+    fn hold_answer(status: u16, body: &Value) -> Result<GatewayResponse, GatewayError> {
+        Ok(GatewayResponse {
+            status,
+            body: body.to_string(),
+        })
+    }
+
+    #[test]
+    fn connects_after_a_hold_operation_for_the_known_instance() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (url, task) = rt.block_on(spawn_mock_conn_server(
+            "env-feature",
+            "held-bearer",
+            "unused",
+            "unused",
+            ORBIT_CLONE_WORKSPACE,
+        ));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let transport = MockGateway::new(move |req| {
+            assert!(conn_orbit::gateway::checked_url(&req).is_ok());
+            let mut seen = seen.lock().expect("calls");
+            seen.push((req.path.clone(), req.root, req.timeout));
+            match (seen.len(), req.path.as_str()) {
+                (1, "/environments/env-feature/session") => {
+                    hold_answer(202, &hold_operation("running", Value::Null))
+                }
+                (2, path) if path == format!("/operations/{HOLD_OP}") => {
+                    hold_answer(200, &hold_operation("succeeded", Value::Null))
+                }
+                (3, "/environments/env-feature/session") => hold_answer(
+                    200,
+                    &json!({"data": {
+                        "environment_id": "env-feature", "url": url, "token_type": "Bearer",
+                        "access_token": "held-bearer", "expires_at": null,
+                    }}),
+                ),
+                other => panic!("unexpected call: {other:?}"),
+            }
+        });
+        let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
+        let listener = Arc::new(TestCoreListener::default());
+        let core = futures::executor::block_on(orbit.connect_environment_for(
+            "env-feature".to_owned(),
+            Some(1),
+            None,
+            listener.clone(),
+        ))
+        .expect("connect after the hold");
+        assert!(listener.wait_for(Duration::from_secs(5), |state| {
+            state.connected && state.bearer.as_deref() == Some("held-bearer")
+        }));
+        core.disconnect();
+        let calls = calls.lock().expect("calls").clone();
+        assert_eq!(calls.len(), 3, "session, Operation, session: {calls:?}");
+        assert!(calls[1].1, "the Operation is read below /api/v1");
+        let timeouts: Vec<_> = calls.iter().map(|(_, _, t)| t.expect("bounded")).collect();
+        assert!(
+            timeouts.windows(2).all(|pair| pair[1] < pair[0]),
+            "one shrinking deadline: {timeouts:?}"
+        );
+        task.abort();
+    }
+
+    #[test]
+    fn held_session_ends_map_to_distinct_ffi_errors_without_secrets() {
+        let hold_error =
+            |instance_id: Option<i64>, replies: Vec<Result<GatewayResponse, GatewayError>>| {
+                let mut replies = replies.into_iter();
+                let transport = MockGateway::new(move |_| replies.next().expect("scripted reply"));
+                let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
+                futures::executor::block_on(orbit.connect_environment_for(
+                    "env-feature".to_owned(),
+                    instance_id,
+                    None,
+                    Arc::new(TestCoreListener::default()),
+                ))
+                .expect_err("no session")
+            };
+        let orbit_error = |error: FfiError| match error {
+            FfiError::Orbit { message, reason } => {
+                assert!(!message.contains(HOLD_CANARY), "leaked: {message}");
+                (message, reason)
+            }
+            other => panic!("expected an Orbit error: {other:?}"),
+        };
+        // Revoked access.
+        let (_, reason) = orbit_error(hold_error(
+            None,
+            vec![hold_answer(
+                403,
+                &json!({"error": {"code": "node_access.required", "message": HOLD_CANARY}}),
+            )],
+        ));
+        assert_eq!(reason, FfiOrbitErrorReason::AccessRequired);
+        // Another 409: not retried (one reply scripted), and named by its code.
+        let (message, reason) = orbit_error(hold_error(
+            None,
+            vec![hold_answer(
+                409,
+                &json!({"error": {"code": "conn.environment_unavailable", "message": HOLD_CANARY}}),
+            )],
+        ));
+        assert_eq!(reason, FfiOrbitErrorReason::Gateway);
+        assert!(
+            message.contains("conn.environment_unavailable"),
+            "{message}"
+        );
+        // A failed hold: its code, never its error text, and no wake.
+        let (message, _) = orbit_error(hold_error(
+            None,
+            vec![hold_answer(
+                202,
+                &hold_operation("failed", json!("conn.environment_asleep")),
+            )],
+        ));
+        assert!(message.contains("conn.environment_asleep"), "{message}");
+        assert!(message.contains(HOLD_OP), "{message}");
+        // The hold names another Instance than the caller knows.
+        let (message, _) = orbit_error(hold_error(
+            Some(7),
+            vec![hold_answer(202, &hold_operation("running", Value::Null))],
+        ));
+        assert!(message.contains("InstanceId"), "{message}");
+        // A held session whose bearer would leak through a decode error.
+        let (message, reason) = orbit_error(hold_error(
+            None,
+            vec![hold_answer(
+                200,
+                &json!({"data": {
+                    "environment_id": "env-feature", "url": "http://10.44.0.5:3800",
+                    "token_type": HOLD_CANARY, "access_token": HOLD_CANARY, "expires_at": null,
+                }}),
+            )],
+        ));
+        assert_eq!(reason, FfiOrbitErrorReason::Gateway, "{message}");
+        assert!(
+            !message.contains("10.44.0.5"),
+            "the descriptor stays out: {message}"
+        );
+    }
+
+    #[test]
+    fn dropping_a_connect_stops_its_held_session_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Hanging {
+            dropped: Arc<AtomicBool>,
+        }
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl conn_orbit::gateway::GatewayTransport for Hanging {
+            fn send(
+                &self,
+                _request: GatewayRequest,
+            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+                let flag = Flag(Arc::clone(&self.dropped));
+                Box::pin(async move {
+                    let _flag = flag;
+                    std::future::pending().await
+                })
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let orbit = OrbitCore::with_transport(Arc::new(Hanging {
+            dropped: Arc::clone(&dropped),
+        }))
+        .expect("OrbitCore");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("caller runtime");
+        rt.block_on(async {
+            let connect = orbit.connect_environment(
+                "env-feature".to_owned(),
+                None,
+                Arc::new(TestCoreListener::default()),
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), connect)
+                    .await
+                    .is_err(),
+                "still reading when the caller gives up"
+            );
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !dropped.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the in-flight Gateway request was dropped with the connect"
+        );
     }
 
     pub(crate) fn gateway_error(status: u16, code: &str) -> Result<GatewayResponse, GatewayError> {

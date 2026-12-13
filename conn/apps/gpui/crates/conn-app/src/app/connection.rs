@@ -211,6 +211,10 @@ impl ConnApp {
         cx.notify();
 
         let target_title = target.display_title();
+        // The read can take up to 60 s. A later choice of primary, another target read or any
+        // connection, replaces it; its answer then changes nothing.
+        self.orbit.target_read_generation = self.orbit.target_read_generation.wrapping_add(1);
+        let read = (self.orbit.target_read_generation, self.connection_gen);
         cx.spawn(async move |this, cx| {
             let task =
                 crate::live::RT.spawn(crate::orbit_sync::orbit_held_session(server_id.clone()));
@@ -221,6 +225,7 @@ impl ConnApp {
                 )),
             };
             let _ = this.update(cx, |app, cx| match outcome {
+                _ if (app.orbit.target_read_generation, app.connection_gen) != read => {}
                 Ok(session) => {
                     let config = ServerConfig {
                         http_base_url: session.url,

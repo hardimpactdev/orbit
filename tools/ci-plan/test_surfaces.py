@@ -9,27 +9,31 @@ import surfaces
 from surfaces import Graphs, everything, select
 
 NATS = "async-nats 0.53.0 (git+https://github.com/nats-io/nats.rs?rev=5e70#5e70)"
+API = "conn/apps/server/crates/conn-gateway-api"
 # workspace -> {folder: (name, member, [(dependency folder or NATS, kind)])}
 LAYOUT = {
     "conn-core": {
         "conn/crates/conn-state": ("conn-state", True, [("conn/apps/server/crates/conn-ws", None)]),
-        "conn/crates/conn-orbit": ("conn-orbit", True, [(NATS, None)]),
+        "conn/crates/conn-orbit": ("conn-orbit", True, [(NATS, None), (API, None)]),
         "conn/crates/conn-ffi": ("conn-ffi", True, [("conn/crates/conn-state", None), ("conn/crates/conn-orbit", None)]),
         "conn/crates/conn-theme": ("conn-theme", True, []),
         "conn/crates/conn-testkit": ("conn-testkit", True, [("conn/crates/conn-theme", None)]),
         "conn/crates/conn-cache": ("conn-cache", True, [("conn/crates/conn-testkit", "dev")]),
         "conn/apps/server/crates/conn-ws": ("conn-ws", False, []),
+        API: ("conn-gateway-api", False, []),
     },
     "conn-desktop": {
         "conn/apps/gpui/crates/conn-desktop": ("conn-desktop", True, [("conn/crates/conn-state", None), ("conn/crates/conn-orbit", None)]),
         "conn/apps/gpui/crates/conn-panel-browser": ("conn-panel-browser", True, []),
         "conn/crates/conn-state": ("conn-state", False, [("conn/apps/server/crates/conn-ws", None)]),
-        "conn/crates/conn-orbit": ("conn-orbit", False, [(NATS, None)]),
+        "conn/crates/conn-orbit": ("conn-orbit", False, [(NATS, None), (API, None)]),
         "conn/apps/server/crates/conn-ws": ("conn-ws", False, []),
+        API: ("conn-gateway-api", False, []),
     },
     "conn-server": {
         "conn/apps/server/crates/conn-ws": ("conn-ws", True, []),
-        "conn/apps/server/crates/conn-server": ("conn-server", True, [("conn/apps/server/crates/conn-ws", None), (NATS, None)]),
+        "conn/apps/server/crates/conn-server": ("conn-server", True, [("conn/apps/server/crates/conn-ws", None), (NATS, None), (API, None)]),
+        API: ("conn-gateway-api", False, []),
     },
     "conn-gateway-api": {
         "conn/apps/server/crates/conn-gateway-api": ("conn-gateway-api", True, []),
@@ -109,21 +113,58 @@ class SelectorTests(unittest.TestCase):
         self.assertFalse(result.gpui)
 
     def test_standalone_workspaces_win_over_the_server(self):
-        result = self.select("conn/apps/server/crates/conn-gateway-api/operations.txt")
-        self.assertTrue(result.gateway_api)
-        self.assertFalse(result.server)
-        self.assertEqual(result.jobs(), {"conn-checks"})
         result = self.select("conn/apps/server/fixtures/decode-check/src/main.rs")
         self.assertTrue(result.decode_check)
         self.assertFalse(result.server)
         self.assertTrue(self.select("conn/apps/server/fixtures/sessions/a.jsonl").decode_check)
 
+    def test_every_gateway_api_file_reaches_its_users(self):
+        # conn-orbit and conn-server use the library by path, and the generator writes that
+        # library's checked-in src/. So the shared runtime sources, the generator, its inputs, its
+        # tests, prose, manifest and lockfile all reach both clients and the server.
+        for path in (f"{API}/src/ops.rs", f"{API}/src/held_session.rs", f"{API}/src/lib.rs",
+                     f"{API}/Cargo.toml", f"{API}/src/bin/gen.rs", f"{API}/operations.txt",
+                     f"{API}/openapi.source", f"{API}/tests/held_session.rs", f"{API}/tests/pin.rs",
+                     f"{API}/README.md", f"{API}/CONTRACT.md", f"{API}/Cargo.lock"):
+            with self.subTest(path):
+                result = self.select(path)
+                self.assertEqual(result.core, {"conn-orbit", "conn-ffi"})
+                self.assertTrue(result.gateway_api and result.server and result.gpui and result.ios)
+                self.assertEqual(result.jobs(), {"conn-checks", "conn-gpui", "conn-server-checks",
+                                                 "conn-server-ci", "conn-ios"})
+                self.assertFalse(result.full or result.unknown)
+                self.assertEqual(result.orbit_paths, set())
+
+    def test_the_generators_document_reaches_the_gateway_api_users(self):
+        # openapi.source names docs/openapi.json: the generator's third input.
+        result = self.select("docs/openapi.json")
+        self.assertEqual(result.core, {"conn-orbit", "conn-ffi"})
+        self.assertTrue(result.gateway_api and result.server and result.gpui and result.ios)
+        self.assertFalse(result.contracts or result.full)
+        self.assertEqual(result.orbit_paths, {"docs/openapi.json"})
+
+    def test_docs_beside_a_gateway_api_change_neither_narrow_nor_widen(self):
+        alone = self.select(f"{API}/src/bin/gen.rs")
+        for docs in ("docs/concepts/x.mdx", "conn/docs/x.md", "contracts/README.md", "monorepo/README.md",
+                     "conn/apps/ios/README.md", "conn/apps/server/README.md"):
+            with self.subTest(docs):
+                mixed = self.select(f"{API}/src/bin/gen.rs", docs)
+                self.assertEqual(mixed.jobs(), alone.jobs())
+                self.assertEqual(mixed.core, alone.core)
+                self.assertTrue(mixed.server and mixed.gpui and mixed.ios and mixed.gateway_api)
+                self.assertFalse(mixed.full)
+                # The docs alone select no Conn check but their own.
+                narrow = self.select(docs)
+                self.assertFalse(narrow.server or narrow.gpui or narrow.ios or narrow.core
+                                 or narrow.gateway_api or narrow.full, docs)
+
     def test_schema_edges(self):
-        for path in ("docs/openapi.json", "contracts/conn-me.json", "contracts/check-gateway-api.sh"):
+        for path in ("contracts/conn-me.json", "contracts/conn-session.json", "contracts/check-gateway-api.sh"):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertTrue(result.gateway_api)
                 self.assertFalse(result.contracts)
+                # The fixtures and the checker are read by the API job's tests only.
                 self.assertEqual(result.jobs(), {"conn-checks"})
                 self.assertFalse(result.full)
 
