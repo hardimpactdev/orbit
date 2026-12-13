@@ -4,13 +4,20 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 
+/// Whether `name` is one plain, visible folder name: no separator, `.` or `..`, and no leading dot (which would collide
+/// with a staging folder).
+pub(super) fn plain_name(name: &str) -> bool {
+    let parts = Path::new(name).components().collect::<Vec<_>>();
+    matches!(parts.as_slice(), [Component::Normal(_)]) && !name.starts_with('.')
+}
+
 /// What publishing does when the version folder already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Existing {
+pub(in crate::executor::roles) enum Existing {
     /// Refuse: a folder that exists is already complete.
     Keep,
     /// Swap it out in one exchange, then remove it: it holds an incomplete earlier install of the same version.
@@ -20,7 +27,7 @@ pub(super) enum Existing {
 /// The staging folder `<parent>/.<name>.stage` beside a version folder `<parent>/<name>`. It is removed when dropped
 /// unless [`Staged::publish`] moved it into place.
 #[derive(Debug)]
-pub(super) struct Staged {
+pub(in crate::executor::roles) struct Staged {
     path: PathBuf,
     dir: PathBuf,
     /// Whether the staging path no longer exists because it became the version folder.
@@ -29,7 +36,7 @@ pub(super) struct Staged {
 
 impl Staged {
     /// A new, empty staging folder (mode 0755) beside `dir`, replacing whatever an interrupted run left there.
-    pub(super) fn new(dir: &Path) -> io::Result<Self> {
+    pub(in crate::executor::roles) fn new(dir: &Path) -> io::Result<Self> {
         let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -51,14 +58,14 @@ impl Staged {
         })
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(in crate::executor::roles) fn path(&self) -> &Path {
         &self.path
     }
 
     /// Moves the staging folder to the version folder in one rename. With [`Existing::Replace`] an existing version
     /// folder is exchanged with the staging folder atomically, so its path always names a whole install, and the old
     /// one is removed afterwards (a process still running from it keeps its open files).
-    pub(super) fn publish(mut self, existing: Existing) -> io::Result<()> {
+    pub(in crate::executor::roles) fn publish(mut self, existing: Existing) -> io::Result<()> {
         match renameat_with(CWD, &self.path, CWD, &self.dir, RenameFlags::NOREPLACE) {
             Ok(()) => {
                 self.published = true;
@@ -86,7 +93,7 @@ impl Drop for Staged {
             return;
         }
         if let Err(error) = remove(&self.path) {
-            tracing::warn!(path = %self.path.display(), %error, "failed to remove runtime staging folder");
+            tracing::warn!(path = %self.path.display(), %error, "failed to remove staging folder");
         }
     }
 }
@@ -102,7 +109,17 @@ fn remove(path: &Path) -> io::Result<()> {
 
 /// Makes every entry under `root` readable by all and writable by its owner alone (`chmod -R go-w,a+rX`), owned by
 /// root when the agent runs as root. Links are never followed and keep their own mode.
-pub(super) fn seal(root: &Path) -> io::Result<()> {
+pub(in crate::executor::roles) fn seal(root: &Path) -> io::Result<()> {
+    seal_with(root, 0)
+}
+
+/// As [`seal`], and writable by its owner too (`chmod -R u+rwX,go+rX,go-w`), for a tree its owner rewrites, such as
+/// the Vite+ home.
+pub(super) fn seal_writable(root: &Path) -> io::Result<()> {
+    seal_with(root, 0o600)
+}
+
+fn seal_with(root: &Path, owner: u32) -> io::Result<()> {
     // SAFETY: `geteuid` returns this process's effective user id and cannot fail.
     let as_root = unsafe { libc::geteuid() } == 0;
     let mut pending = vec![root.to_path_buf()];
@@ -120,7 +137,7 @@ pub(super) fn seal(root: &Path) -> io::Result<()> {
         } else {
             0
         };
-        let sealed = (mode & !0o022) | 0o444 | search;
+        let sealed = (mode & !0o022) | 0o444 | owner | search;
         if sealed != mode {
             fs::set_permissions(&path, fs::Permissions::from_mode(sealed))?;
         }

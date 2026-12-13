@@ -42,16 +42,19 @@ pub(super) fn describe(step: &Step) -> String {
         }
         Step::Link { path, target } => format!("link {path} -> {target}"),
         Step::Fetch { dest, .. } => format!("fetch {dest}"),
-        Step::RuntimeCheck { php_dir, .. } => format!("check runtime {php_dir}"),
+        Step::RuntimeRelease {
+            language, version, ..
+        } => format!("runtime {} {version}", language.folder()),
+        Step::RuntimeTool(tool) => tool.describe(),
         Step::RuntimeAgentCli { cli, version, .. } => {
             format!("runtime {} {version}", cli.folder())
         }
         Step::RuntimePrune { root, .. } => format!("prune runtime {root}"),
+        Step::CaddyBinary { binary, .. } => format!("caddy binary {binary}"),
         Step::CaddyPrune { versions_dir, .. } => format!("prune caddy {versions_dir}"),
         Step::IncusInstall { .. } => "incus install".into(),
         Step::InstanceHostFree(r) => format!("instance host {} free", r.project),
         Step::InstanceHostRemove(r) => format!("remove instance host {}", r.project),
-        Step::Script { name, .. } => format!("script {name}"),
         Step::Service { unit, .. } => format!("service {unit}"),
         Step::DisableStockUnit { unit } => format!("disable stock unit {unit}"),
         Step::InstanceHost(h) => format!("instance host {}", h.project),
@@ -205,13 +208,33 @@ impl Run {
                 self.mark(dest, changed);
                 Ok(changed)
             }
-            Step::RuntimeCheck { php_dir, minor } => {
-                super::runtime::verify_php(
-                    Path::new(php_dir),
+            Step::RuntimeRelease {
+                language,
+                root,
+                minor,
+                version,
+                archive,
+            } => {
+                let changed = super::runtime::install_release(
+                    *language,
+                    Path::new(root),
                     minor,
+                    version,
+                    Path::new(archive),
                     &orbit_host::NodeSystem::new(),
                 )?;
-                Ok(false)
+                // As the script step did: a change marks the paths it names.
+                self.mark(root, changed);
+                self.mark(archive, changed);
+                Ok(changed)
+            }
+            Step::RuntimeTool(tool) => {
+                let changed = super::runtime::install_tool(tool)?;
+                // As the script step did: a change marks the paths it names.
+                for path in tool.paths() {
+                    self.mark(path, changed);
+                }
+                Ok(changed)
             }
             Step::RuntimeAgentCli {
                 cli,
@@ -228,6 +251,18 @@ impl Run {
                 // As the script step did: a change marks the paths it names.
                 self.mark(root, changed);
                 self.mark(archive, changed);
+                Ok(changed)
+            }
+            Step::CaddyBinary {
+                deb,
+                binary,
+                version,
+            } => {
+                let changed =
+                    super::caddy::binary::install(Path::new(deb), Path::new(binary), version)?;
+                // As the script step did: a change marks the paths it names, so the binary restarts Caddy.
+                self.mark(binary, changed);
+                self.mark(deb, changed);
                 Ok(changed)
             }
             Step::RuntimePrune {
@@ -266,16 +301,6 @@ impl Run {
                     return Ok(false);
                 }
                 super::instances::host_remove(&orbit_incus::Local::default(), r)
-            }
-            Step::Script {
-                body, args, user, ..
-            } => {
-                let changed = script(body, args, user.as_deref())?;
-                // A script that changed something wrote the paths it names, such as Caddy's binary.
-                for path in args.iter().filter(|a| a.starts_with('/')) {
-                    self.mark(path, changed);
-                }
-                Ok(changed)
             }
             Step::Service {
                 unit,
@@ -964,28 +989,6 @@ fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<bool, String> {
     result
 }
 
-fn script(body: &str, args: &[String], user: Option<&str>) -> Result<bool, String> {
-    let mut argv: Vec<&str> = Vec::new();
-    if let Some(user) = user {
-        argv.extend(["runuser", "-u", user, "--"]);
-    }
-    argv.extend(["sh", "-c", body, "sh"]);
-    argv.extend(args.iter().map(String::as_str));
-    let out = command(&argv)?;
-    match out
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .map(str::trim)
-    {
-        Some("changed") => Ok(true),
-        Some("unchanged") => Ok(false),
-        other => Err(format!(
-            "script printed {other:?}, not changed or unchanged"
-        )),
-    }
-}
-
 fn wait_http(url: &str, secs: u32) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(secs.into());
     loop {
@@ -1502,18 +1505,6 @@ mod tests {
     }
 
     #[test]
-    fn script_reports_its_last_line() {
-        assert_eq!(script("echo hi; echo changed", &[], None), Ok(true));
-        assert_eq!(
-            script("echo \"$1\"", &["unchanged".into()], None),
-            Ok(false)
-        );
-        assert!(script("echo maybe", &[], None).is_err());
-        let err = script("echo oops >&2; exit 3", &[], None).unwrap_err();
-        assert!(err.contains("oops"), "{err}");
-    }
-
-    #[test]
     fn failed_command_redacts_pem_block_and_colored_token_before_tail() {
         let body = r#"
 printf '%s\n' \
@@ -1528,7 +1519,8 @@ printf '%s\n' \
 printf '\033[31mghp_0123456789abcdefghijABCDEFGHIJ\033[0m denied\n' >&2
 exit 1
 "#;
-        let err = script(body, &[], None).unwrap_err();
+        let err = command(&["sh", "-c", body]).unwrap_err();
+        assert!(err.starts_with("sh exited with "), "{err}");
         assert!(!err.contains("KEY_LINE_"), "{err}");
         assert!(!err.contains("ghp_"), "{err}");
         assert!(err.contains("[REDACTED]"), "{err}");
@@ -1588,6 +1580,167 @@ exit 1
         assert_eq!(run.step(&remove), Ok(false));
     }
 
+    /// A Caddy binary the step takes out of the package marks exactly the path Caddy's service restarts on; a kept
+    /// binary or a refused package marks nothing.
+    #[test]
+    fn a_new_caddy_binary_marks_the_path_its_service_restarts_on() {
+        use super::super::caddy::binary::tests::{caddy, deb, package};
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let binary = format!("{}/opt/orbit/caddy/9.9.2/caddy", dir.display());
+        let step = |deb: &Path| Step::CaddyBinary {
+            deb: deb.to_str().unwrap().to_owned(),
+            binary: binary.clone(),
+            version: "9.9.2".into(),
+        };
+        let unit = "orbit-caddy.service";
+        let restart = super::super::check::restart_paths(unit, std::slice::from_ref(&binary));
+        let good = deb(dir, "good.deb", &package(&caddy("9.9.2")));
+        let bad = deb(dir, "bad.deb", &package(&caddy("9.9.1")));
+
+        let mut run = Run::default();
+        assert!(run.step(&step(&bad)).is_err());
+        assert_eq!(run.action(&restart, &[], || false), None);
+        assert_eq!(run.step(&step(&good)), Ok(true));
+        assert!(run.changed.contains(&binary));
+        assert_eq!(run.action(&restart, &[], || false), Some("restart"));
+        let mut again = Run::default();
+        assert_eq!(again.step(&step(&good)), Ok(false));
+        assert_eq!(again.action(&restart, &[], || false), None);
+        assert_eq!(describe(&step(&good)), format!("caddy binary {binary}"));
+    }
+
+    /// The pinned Caddy package through the runner beside a real systemd unit that runs its binary, as Caddy's role
+    /// does: a fresh install starts it, a repeat leaves it alone, a binary that lost its execute bits is installed again
+    /// and restarts it, a refused package leaves the binary and the running process alone, and a new version beside the
+    /// previous one restarts it onto the new binary. Opt-in: set `ORBIT_TEST_CADDY_DEB` to the verified pinned `.deb`
+    /// and run as root in a throwaway guest with systemd; it removes its unit and folder at the end.
+    #[test]
+    #[ignore = "needs root, systemd and the pinned package in ORBIT_TEST_CADDY_DEB; run in a throwaway guest"]
+    fn the_real_pinned_caddy_binary_restarts_its_service_through_the_runner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let deb = std::env::var("ORBIT_TEST_CADDY_DEB").unwrap();
+        let pin = super::super::pins::CADDY_VERSION;
+        let unit = "orbit-caddy-binary-proof.service";
+        let unit_path = format!("/etc/systemd/system/{unit}");
+        let versions = "/opt/orbit-caddy-binary-proof/caddy";
+        let config = "/opt/orbit-caddy-binary-proof/caddy.json";
+        let binary = |version: &str| format!("{versions}/{version}/caddy");
+        fs::create_dir_all(versions).unwrap();
+        fs::write(config, r#"{"admin":{"disabled":true}}"#).unwrap();
+        let unit_file = |runs: &str| Step::File {
+            owned: Owned::root(unit_path.clone(), 0o644),
+            content: format!(
+                "[Service]\nExecStart={runs} run --config {config}\n\n[Install]\nWantedBy=multi-user.target\n"
+            ),
+            check: None,
+        };
+        let service = |runs: &str| Step::Service {
+            unit: unit.into(),
+            restart_when: vec![runs.into(), unit_path.clone()],
+            reload_when: vec![],
+        };
+        let plan = |deb: &str| {
+            vec![
+                unit_file(&binary(pin)),
+                Step::CaddyBinary {
+                    deb: deb.into(),
+                    binary: binary(pin),
+                    version: pin.into(),
+                },
+                service(&binary(pin)),
+            ]
+        };
+        let changed = |steps: &[Step]| -> Result<Vec<bool>, String> {
+            Ok(run(steps)?
+                .iter()
+                .map(|s| s["changed"].as_bool().unwrap())
+                .collect())
+        };
+        let pid = || {
+            let out = std::process::Command::new("systemctl")
+                .args(["show", "-p", "MainPID", "--value", unit])
+                .output()
+                .unwrap();
+            let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+            assert_ne!(pid, 0, "{unit} runs");
+            pid
+        };
+        // A unit is active from its fork, before systemd's executor has run the binary.
+        let exe = |pid: u32| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let exe = fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+                if !exe.ends_with("systemd-executor") || std::time::Instant::now() > deadline {
+                    return exe;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        let strip =
+            |path: &str| fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        let started = std::time::Instant::now();
+
+        assert_eq!(changed(&plan(&deb)), Ok(vec![true; 3]), "fresh");
+        let fresh = pid();
+        assert_eq!(exe(fresh), Path::new(&binary(pin)));
+        assert_eq!(changed(&plan(&deb)), Ok(vec![false; 3]), "repeat");
+        assert_eq!(pid(), fresh, "a repeat leaves Caddy running");
+
+        strip(&binary(pin));
+        assert_eq!(changed(&plan(&deb)), Ok(vec![false, true, true]), "retry");
+        let retried = pid();
+        assert_ne!(retried, fresh, "a new binary restarts Caddy");
+        assert_eq!(exe(retried), Path::new(&binary(pin)));
+
+        strip(&binary(pin));
+        let bytes = fs::read(binary(pin)).unwrap();
+        let cut = format!("{versions}/../cut.deb");
+        fs::write(&cut, &fs::read(&deb).unwrap()[..4 * 1024 * 1024]).unwrap();
+        let error = changed(&plan(&cut)).unwrap_err();
+        eprintln!("refused: {error}");
+        assert_eq!(fs::read(binary(pin)).unwrap(), bytes);
+        assert_eq!(pid(), retried, "a refused package leaves Caddy running");
+        assert_eq!(changed(&plan(&deb)), Ok(vec![false, true, true]), "recover");
+        let recovered = pid();
+        assert_ne!(recovered, retried);
+        assert_eq!(exe(recovered), Path::new(&binary(pin)));
+
+        // The pinned binary moved aside stands in for the previous pin, which Caddy runs before the upgrade.
+        let previous = binary("0.0.1");
+        fs::rename(format!("{versions}/{pin}"), format!("{versions}/0.0.1")).unwrap();
+        assert_eq!(
+            changed(&[unit_file(&previous), service(&previous)]),
+            Ok(vec![true, true])
+        );
+        assert_eq!(exe(pid()), Path::new(&previous));
+        assert_eq!(changed(&plan(&deb)), Ok(vec![true; 3]), "upgrade");
+        let upgraded = pid();
+        assert_eq!(exe(upgraded), Path::new(&binary(pin)));
+        assert!(
+            fs::symlink_metadata(&previous).unwrap().is_file(),
+            "the previous version stays"
+        );
+        eprintln!(
+            "fresh, repeat, retry, refusal, recovery and upgrade: {:?}",
+            started.elapsed()
+        );
+
+        let installed = std::process::Command::new("dpkg-query")
+            .args(["-W", "caddy"])
+            .output()
+            .unwrap();
+        assert!(
+            !installed.status.success(),
+            "the caddy package is never installed"
+        );
+        assert_eq!(
+            run(&[Step::RemoveUnit { unit: unit.into() }]).map(|r| r.len()),
+            Ok(1)
+        );
+        fs::remove_dir_all("/opt/orbit-caddy-binary-proof").unwrap();
+    }
+
     #[test]
     fn a_running_service_restarts_on_its_unit_or_binary_and_reloads_on_config_only() {
         let unit = "orbit-caddy.service";
@@ -1626,30 +1779,27 @@ exit 1
 
     #[test]
     fn a_path_one_role_changes_restarts_a_later_role_in_the_same_run() {
-        let current = "/opt/orbit-runtime/current";
+        let (user, group) = me();
+        let dir = tempfile::tempdir().unwrap();
+        let current = format!("{}/current", dir.path().display());
         let reverb = [
             "/etc/systemd/system/orbit-websocket.service".to_string(),
-            current.to_string(),
+            current.clone(),
         ];
-        // One role's step changed `current` (a script that names it, standing in for app-dev's link flip).
-        let flip = |out: &str| Step::Script {
-            name: "flip",
-            body: if out == "changed" {
-                "echo changed"
-            } else {
-                "echo unchanged"
-            },
-            args: vec![current.into()],
-            user: None,
+        // One role's step changes the file at `current` (standing in for app-dev's link flip).
+        let flip = Step::File {
+            owned: Owned::new(current.clone(), &user, &group, 0o644),
+            content: "v1\n".into(),
+            check: None,
         };
         let mut run = Run::default();
-        run.steps(&[flip("changed")]).unwrap();
+        assert_eq!(run.step(&flip), Ok(true));
         // The later role's own step finds it in place, yet its service still restarts in the same run.
-        run.steps(&[flip("unchanged")]).unwrap();
+        assert_eq!(run.step(&flip), Ok(false));
         assert_eq!(run.action(&reverb, &[], || false), Some("restart"));
         // A run of its own (a separate role action) would not know.
         let mut alone = Run::default();
-        alone.steps(&[flip("unchanged")]).unwrap();
+        assert_eq!(alone.step(&flip), Ok(false));
         assert_eq!(alone.action(&reverb, &[], || false), None);
     }
 

@@ -3790,14 +3790,6 @@ mod tests {
     fn install_ends_with_the_host_then_the_image() {
         let s = settings("orbit");
         let steps = install(&s, Flavor::Production);
-        let names: Vec<&str> = steps
-            .iter()
-            .filter_map(|st| match st {
-                Step::Script { name, .. } => Some(*name),
-                _ => None,
-            })
-            .collect();
-        assert!(names.is_empty(), "unexpected scripts: {names:?}");
         assert!(
             steps
                 .iter()

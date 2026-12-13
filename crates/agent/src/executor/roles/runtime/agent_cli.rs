@@ -12,7 +12,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::time::Duration;
 
 use orbit_agent_tools::tarball::{self, Symlinks};
@@ -62,8 +62,7 @@ pub(in crate::executor::roles) fn install(
     archive: &Path,
 ) -> Result<bool, String> {
     let label = cli.label();
-    let plain = Path::new(version).components().collect::<Vec<_>>();
-    if !matches!(plain.as_slice(), [Component::Normal(_)]) || version.starts_with('.') {
+    if !stage::plain_name(version) {
         return Err(format!("{label} version {version:?} is no folder name"));
     }
     let dir = root.join(cli.folder()).join(version);

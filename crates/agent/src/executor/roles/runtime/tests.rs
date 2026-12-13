@@ -1,6 +1,6 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::*;
@@ -46,18 +46,57 @@ fn one_runtime_folder_follows_orbit_names() {
     assert!(super::super::is_lower_hex_12(&vite_plus_home_id()));
 }
 
-/// The Vite+ home follows the `vp` release and Node alone: no lock file of our own goes into it.
+/// The Vite+ home follows the `vp` release and Node alone: no lock file of our own goes into it, and it is built from
+/// the shared Node and `vp` after both are in place.
 #[test]
 fn the_vite_plus_home_follows_the_vp_release_and_node() {
     assert_eq!(
         vite_plus_home_id(),
         short_digest(&[pins::VP_CLI.sha256, pins::NODE.sha256])
     );
-    assert!(!TOOLS.contains("npm ci"), "the build must not run npm");
-    assert!(
-        !TOOLS.contains("package-lock"),
-        "the build must not read a lock of ours"
+    let steps = install(&settings("orbit"));
+    let tools: Vec<&Tool> = steps
+        .iter()
+        .filter_map(|st| match st {
+            Step::RuntimeTool(tool) => Some(tool),
+            _ => None,
+        })
+        .collect();
+    let r = "/opt/orbit-runtime".to_owned();
+    let cached = |sha: &str| format!("/var/cache/orbit/runtime-parts/{sha}");
+    assert_eq!(
+        tools,
+        [
+            &Tool::Composer {
+                root: r.clone(),
+                version: pins::COMPOSER_VERSION.into(),
+                phar: cached(pins::COMPOSER.sha256),
+            },
+            &Tool::Node {
+                root: r.clone(),
+                version: pins::NODE_VERSION.into(),
+                archive: cached(pins::NODE.sha256),
+            },
+            &Tool::Vp {
+                root: r.clone(),
+                version: pins::VITE_PLUS_VERSION.into(),
+                archive: cached(pins::VP_CLI.sha256),
+            },
+            &Tool::ViteHome {
+                root: r,
+                id: vite_plus_home_id(),
+                node_version: pins::NODE_VERSION.into(),
+                node_archive: cached(pins::NODE.sha256),
+                vp_version: pins::VITE_PLUS_VERSION.into(),
+            },
+        ]
     );
+    // Each download is fetched before the tools build, and every tool before the links that name it.
+    let at = |pred: &dyn Fn(&Step) -> bool| steps.iter().position(pred).unwrap();
+    let first_tool = at(&|st| matches!(st, Step::RuntimeTool(_)));
+    let last_fetch = at(&|st| matches!(st, Step::Fetch { url, .. } if url == pins::VP_CLI.url));
+    let first_link = at(&|st| matches!(st, Step::Link { .. }));
+    assert!(last_fetch < first_tool && first_tool + 3 < first_link);
 }
 
 #[test]
@@ -84,14 +123,40 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
             php.artifact.url,
         ]
     );
-    let scripts: Vec<&str> = steps
+    // Every download is installed by a typed step, in plan order: the shared tools, the agent CLIs, then each served
+    // release.
+    let installers: Vec<String> = steps
+        .iter()
+        .filter(|st| {
+            matches!(
+                st,
+                Step::RuntimeTool(_) | Step::RuntimeAgentCli { .. } | Step::RuntimeRelease { .. }
+            )
+        })
+        .map(super::super::runner::describe)
+        .collect();
+    assert_eq!(
+        installers,
+        [
+            format!("runtime composer {}", pins::COMPOSER_VERSION),
+            format!("runtime node {}", pins::NODE_VERSION),
+            format!("runtime vp {}", pins::VITE_PLUS_VERSION),
+            format!("runtime vite-plus home {}", vite_plus_home_id()),
+            format!("runtime claude {}", pins::CLAUDE_CODE_VERSION),
+            format!("runtime codex {}", pins::CODEX_VERSION),
+            format!("runtime php {}", php.version),
+        ]
+    );
+    let releases: Vec<(Language, &str)> = steps
         .iter()
         .filter_map(|st| match st {
-            Step::Script { name, .. } => Some(*name),
+            Step::RuntimeRelease {
+                language, version, ..
+            } => Some((*language, version.as_str())),
             _ => None,
         })
         .collect();
-    assert_eq!(scripts, ["runtime-build", "runtime-php"]);
+    assert_eq!(releases, [(Language::Php, php.version)]);
     // Claude Code and Codex unpack in Rust, each before the links that name it, and the plan stays deterministic.
     let position = |wanted: &dyn Fn(&Step) -> bool| steps.iter().position(wanted).unwrap();
     for (cli, version) in [
@@ -203,26 +268,26 @@ fn each_served_minor_is_unpacked_and_checked_before_its_link_flips() {
     let s = with_runtimes("orbit", &[php.minor], &[bun.minor]);
     let steps = install(&s);
     let at = |pred: &dyn Fn(&Step) -> bool| steps.iter().position(pred).unwrap();
-    let unpack = at(
-        &|st| matches!(st, Step::Script { name: "runtime-php", args, .. } if args[1] == php.version),
-    );
-    let check = at(&|st| {
-        matches!(st, Step::RuntimeCheck { php_dir, minor }
-            if php_dir == &format!("/opt/orbit-runtime/php/{}", php.version) && minor == php.minor)
-    });
+    let release = |language: Language, version: &str| {
+        at(&|st| {
+            matches!(st, Step::RuntimeRelease { language: l, root, minor: _, version: v, archive }
+                if *l == language && root == "/opt/orbit-runtime" && v == version
+                    && archive.ends_with(if language == Language::Php { php.artifact.sha256 } else { bun.artifact.sha256 }))
+        })
+    };
+    let unpack = release(Language::Php, php.version);
+    assert!(matches!(&steps[unpack], Step::RuntimeRelease { minor, .. } if minor == php.minor));
     let flip = at(&|st| {
         matches!(st, Step::Link { path, target }
             if path == &format!("/opt/orbit-runtime/php/{}", php.minor) && target == php.version)
     });
-    assert!(unpack < check && check < flip);
-    let bun_unpack = at(
-        &|st| matches!(st, Step::Script { name: "runtime-bun", args, .. } if args[1] == bun.version),
-    );
+    assert!(unpack < flip);
+    let bun_unpack = release(Language::Bun, bun.version);
     let bun_flip = at(&|st| {
         matches!(st, Step::Link { path, target }
             if path == &format!("/opt/orbit-runtime/bun/{}", bun.minor) && target == bun.version)
     });
-    assert!(bun_unpack < bun_flip);
+    assert!(flip < bun_unpack && bun_unpack < bun_flip);
     let links = links(&steps);
     assert_eq!(
         links["/opt/orbit-runtime/bin/bunx"],
@@ -316,60 +381,99 @@ fn tar(args: &[&str], archive: &Path, dir: &Path, member: &str) {
     );
 }
 
-fn run_script(body: &str, args: &[&str]) -> std::process::Output {
-    Command::new("sh")
-        .args(["-c", body, "sh"])
-        .args(args)
-        .output()
-        .unwrap()
+/// The environment variables `vp` may see: the ones the step sets, and those `sh` adds itself.
+const VP_ENV: [&str; 16] = [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "VP_HOME",
+    "VP_NO_UPDATE_CHECK",
+    "CI",
+    "VP_SETUP_NODE_VERSION",
+    "VP_SELF_SETUP_NO_MODIFY_PATH",
+    "VP_SELF_SETUP_SHELL",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "PWD",
+    "SHLVL",
+    "_",
+];
+
+/// A Node.js release `.tar.xz` named by `name` whose `node` prints `prints`, with `npm` and `npx` linked into `lib` as
+/// the real release has them. `build` changes the unpacked tree before it is packed.
+fn node_archive(
+    dir: &Path,
+    name: &str,
+    version: &str,
+    prints: &str,
+    build: &dyn Fn(&Path),
+) -> PathBuf {
+    let src = dir.join(format!("{name}.src"));
+    let top = format!("node-v{version}-linux-x64");
+    let release = src.join(&top);
+    write_exec(
+        &release.join("bin/node"),
+        &format!("#!/bin/sh\necho {prints}\n"),
+    );
+    for (bin, script) in [("npm", "npm-cli.js"), ("npx", "npx-cli.js")] {
+        write_exec(
+            &release.join("lib/node_modules/npm/bin").join(script),
+            "#!/bin/sh\nexit 1\n",
+        );
+        symlink(
+            format!("../lib/node_modules/npm/bin/{script}"),
+            release.join("bin").join(bin),
+        )
+        .unwrap();
+    }
+    build(&src);
+    let archive = dir.join(name);
+    let names: Vec<String> = names(&src);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert!(
+        Command::new("tar")
+            .arg("-cJf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&src)
+            .args(names)
+            .status()
+            .unwrap()
+            .success()
+    );
+    archive
 }
 
-/// Runs `runtime-build.sh` with stubbed Composer, Node and vp archives. The stub `vp` does what `vp`'s own setup does
-/// (installs `vite-plus` into `<home>/<version>` and links `bin/vp`), and records the Node version it was asked to
-/// install with and its `HOME`. The stub `npm` fails, so any npm use fails the build.
-#[test]
-fn runtime_build_sets_up_vite_plus_with_vp_alone_and_one_unpacked_node() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    let src = dir.join("src");
-    let root = dir.join("opt/orbit-runtime");
-    let record = dir.join("vp-setup");
-
-    let composer = dir.join("composer.phar");
-    write_exec(&composer, "#!/bin/sh\necho composer\n");
-
-    let node_ver = pins::NODE_VERSION;
-    let node_src = src.join("node");
-    let node_bin = node_src.join(format!("node-v{node_ver}-linux-x64/bin"));
+/// A `vp` release `.tar.gz` whose stub `vp` does what `vp`'s own setup does: installs `vite-plus` into
+/// `<home>/<version>`, links `bin/vp` by the home's own path, and records its environment at `record`. While `fail`
+/// exists the setup fails; while `pkg` exists the installed `vite-plus` reports the version it holds.
+fn vp_archive(
+    dir: &Path,
+    name: &str,
+    version: &str,
+    record: &Path,
+    fail: &Path,
+    pkg: &Path,
+) -> PathBuf {
+    let src = dir.join(format!("{name}.src"));
     write_exec(
-        &node_bin.join("node"),
-        &format!("#!/bin/sh\necho v{node_ver}\n"),
-    );
-    write_exec(&node_bin.join("npm"), "#!/bin/sh\nexit 1\n");
-    write_exec(&node_bin.join("npx"), "#!/bin/sh\nexit 1\n");
-    let node_archive = dir.join("node.tar.xz");
-    tar(
-        &["-cJf"],
-        &node_archive,
-        &node_src,
-        &format!("node-v{node_ver}-linux-x64"),
-    );
-
-    let vp_ver = pins::VITE_PLUS_VERSION;
-    let vp_src = src.join("vp");
-    write_exec(
-        &vp_src.join("vp"),
+        &src.join("vp"),
         &format!(
             r#"#!/bin/sh
 set -eu
 if [ -n "${{VP_SELF_SETUP_SHELL:-}}" ]; then
-    printf '%s %s %s\n' "$VP_SETUP_NODE_VERSION" "$HOME" "${{VP_SELF_SETUP_NO_MODIFY_PATH:-}}" > {record}
-    mkdir -p "$VP_HOME/{vp_ver}/bin" "$VP_HOME/{vp_ver}/node_modules/vite-plus" "$VP_HOME/bin"
-    cp "$0" "$VP_HOME/{vp_ver}/bin/vp"
-    : > "$VP_HOME/{vp_ver}/bin/.vp-setup-complete"
-    printf '{{"name":"vite-plus"}}\n' > "$VP_HOME/{vp_ver}/node_modules/vite-plus/package.json"
-    ln -s {vp_ver} "$VP_HOME/current"
+    env > {record}
+    if [ -e {fail} ]; then echo "setup broke" >&2; exit 3; fi
+    pkg={version}
+    if [ -e {pkg} ]; then pkg=$(cat {pkg}); fi
+    mkdir -p "$VP_HOME/{version}/bin" "$VP_HOME/{version}/node_modules/vite-plus" "$VP_HOME/bin" "$HOME/.cache"
+    cp "$0" "$VP_HOME/{version}/bin/vp"
+    printf '{{"name":"vite-plus","version":"%s"}}\n' "$pkg" > "$VP_HOME/{version}/node_modules/vite-plus/package.json"
+    ln -s {version} "$VP_HOME/current"
     ln -s "$VP_HOME/current/bin/vp" "$VP_HOME/bin/vp"
+    echo "Vite+ setup complete."
     exit 0
 fi
 case "$1 $2" in
@@ -383,163 +487,382 @@ case "$1 $2" in
 *) echo "vp $*" ;;
 esac
 "#,
-            record = record.display()
+            record = record.display(),
+            fail = fail.display(),
+            pkg = pkg.display(),
         ),
     );
-    let vp_archive = dir.join("vp.tar.gz");
-    tar(&["-czf"], &vp_archive, &vp_src, "vp");
-
-    let home_id = vite_plus_home_id();
-    let args = [
-        root.to_str().unwrap(),
-        pins::COMPOSER_VERSION,
-        composer.to_str().unwrap(),
-        node_ver,
-        node_archive.to_str().unwrap(),
-        vp_ver,
-        vp_archive.to_str().unwrap(),
-        &home_id,
-    ];
-    let out = run_script(TOOLS, &args);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
-
-    // vp's setup ran with the pinned Node, without touching the shell profile, in a scratch HOME it removed.
-    let recorded = fs::read_to_string(&record).unwrap();
-    let fields: Vec<&str> = recorded.split_whitespace().collect();
-    assert_eq!(fields[0], node_ver);
-    assert_eq!(fields[2], "1");
-    assert!(!Path::new(fields[1]).exists(), "scratch HOME stays");
-
-    assert!(
-        root.join(format!("composer/{}/composer.phar", pins::COMPOSER_VERSION))
-            .is_file()
-    );
-    assert!(root.join(format!("node/{node_ver}/bin/node")).is_file());
-    assert!(root.join(format!("vp/{vp_ver}/vp")).is_file());
-    let vp_home = root.join("vite-plus").join(&home_id);
-    assert!(vp_home.join(".complete").is_file());
-    assert!(
-        vp_home
-            .join(format!("{vp_ver}/node_modules/vite-plus/package.json"))
-            .is_file()
-    );
-    // The home's bundled Node is the shared unpacked Node, not a second copy.
-    assert_eq!(
-        fs::read_link(vp_home.join(format!("js_runtime/node/{node_ver}"))).unwrap(),
-        Path::new(&format!("../../../../node/{node_ver}"))
-    );
-    assert!(
-        vp_home
-            .join(format!("js_runtime/node/{node_ver}/bin/node"))
-            .is_file()
-    );
-    assert_eq!(
-        linked_node_versions(&vp_home),
-        BTreeSet::from([node_ver.to_owned()])
-    );
-
-    // A second run reports unchanged.
-    let again = run_script(TOOLS, &args);
-    assert!(again.status.success());
-    assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), "unchanged");
-}
-
-#[test]
-fn runtime_php_unpacks_a_patch_once_and_refuses_a_build_without_frankenphp() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    let root = dir.join("opt/orbit-runtime");
-    let src = dir.join("php");
-    write_exec(&src.join("bin/php"), "#!/bin/sh\necho php\n");
-    write_exec(&src.join("bin/frankenphp"), "#!/bin/sh\necho frankenphp\n");
-    let archive = dir.join("php.tar.gz");
+    fs::write(src.join("vp-install-lock.yaml"), "lockfileVersion: 1\n").unwrap();
+    let archive = dir.join(name);
     tar(&["-czf"], &archive, &src, ".");
-    let args = [root.to_str().unwrap(), "8.5.13", archive.to_str().unwrap()];
-    let out = run_script(PHP, &args);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
-    assert!(root.join("php/8.5.13/bin/frankenphp").is_file());
-    assert_eq!(
-        String::from_utf8_lossy(&run_script(PHP, &args).stdout).trim(),
-        "unchanged"
-    );
-
-    fs::remove_file(src.join("bin/frankenphp")).unwrap();
-    let broken = dir.join("broken.tar.gz");
-    tar(&["-czf"], &broken, &src, ".");
-    let out = run_script(
-        PHP,
-        &[root.to_str().unwrap(), "8.4.1", broken.to_str().unwrap()],
-    );
-    assert!(!out.status.success());
-    assert!(!root.join("php/8.4.1").exists());
-    assert!(!root.join("php/.8.4.1.stage").exists());
+    archive
 }
 
-/// Runs `runtime-bun.sh` with a stub Bun release zip. Needs `unzip` and Python's `zipfile` to make the zip.
-#[test]
-fn runtime_bun_unpacks_bun_and_bunx_and_proves_the_version() {
-    let tools = ["unzip", "python3"];
-    if tools.iter().any(|t| {
-        Command::new("sh")
-            .args(["-c", &format!("command -v {t}")])
-            .output()
-            .map_or(true, |o| !o.status.success())
-    }) {
-        eprintln!("unzip or python3 missing; skipping the Bun unpack check");
-        return;
+/// The four shared-tool steps of a plan for these pins, then a step that stands in for the link flips after them.
+fn tool_steps(
+    root: &Path,
+    composer: (&str, &Path),
+    node: (&str, &Path),
+    vp: (&str, &Path),
+    home_id: &str,
+    later: &Path,
+) -> Vec<Step> {
+    let r = root.to_str().unwrap().to_owned();
+    let path = |p: &Path| p.to_str().unwrap().to_owned();
+    vec![
+        Step::RuntimeTool(Tool::Composer {
+            root: r.clone(),
+            version: composer.0.into(),
+            phar: path(composer.1),
+        }),
+        Step::RuntimeTool(Tool::Node {
+            root: r.clone(),
+            version: node.0.into(),
+            archive: path(node.1),
+        }),
+        Step::RuntimeTool(Tool::Vp {
+            root: r.clone(),
+            version: vp.0.into(),
+            archive: path(vp.1),
+        }),
+        Step::RuntimeTool(Tool::ViteHome {
+            root: r,
+            id: home_id.into(),
+            node_version: node.0.into(),
+            node_archive: path(node.1),
+            vp_version: vp.0.into(),
+        }),
+        Step::Remove { path: path(later) },
+    ]
+}
+
+fn changed_steps(report: &[serde_json::Value]) -> Vec<bool> {
+    report
+        .iter()
+        .map(|s| s["changed"].as_bool().unwrap())
+        .collect()
+}
+
+/// What the last setup saw: only the step's own environment, and a scratch home it no longer finds.
+fn assert_isolated_setup(record: &Path, home: &Path, node_version: &str) {
+    let env = fs::read_to_string(record).unwrap();
+    let mut seen = BTreeMap::new();
+    for line in env.lines() {
+        let (name, value) = line.split_once('=').unwrap();
+        assert!(VP_ENV.contains(&name), "vp saw {name}");
+        seen.insert(name.to_owned(), value.to_owned());
     }
+    assert_eq!(seen["VP_HOME"], home.to_str().unwrap());
+    assert_eq!(seen["VP_SETUP_NODE_VERSION"], node_version);
+    assert_eq!(seen["VP_SELF_SETUP_NO_MODIFY_PATH"], "1");
+    assert_eq!(seen["PATH"], "/usr/bin:/bin");
+    assert!(
+        !Path::new(&seen["HOME"]).exists(),
+        "the scratch HOME is removed"
+    );
+    fs::remove_file(record).unwrap();
+}
+
+/// Composer, Node.js, `vp` and the Vite+ home through the runner, as a converge runs them: a fresh build that keeps one
+/// unpacked Node, a repeat that runs nothing, a retry after an interrupted run, refusals of a wrong, incomplete or
+/// malformed download and of a failing or wrong setup that stop the run before the links flip and leave the live
+/// tools as they were, a retry once the failure clears, and an upgrade beside the live tools.
+#[test]
+fn shared_tools_build_once_keep_one_node_and_leave_the_live_tools_on_failure() {
+    let _serial = stub_runs();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let root = dir.join("opt/orbit-runtime");
-    let zip = |name: &str, version: &str| {
-        let path = dir.join(name);
-        let script = format!(
-            "import zipfile,sys\nz=zipfile.ZipFile(sys.argv[1],'w')\ni=zipfile.ZipInfo('bun-linux-x64-baseline/bun')\ni.external_attr=0o755<<16\nz.writestr(i,'#!/bin/sh\\necho {version}\\n')\nz.close()\n"
-        );
-        assert!(
-            Command::new("python3")
-                .args(["-I", "-c", &script])
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
-        );
-        path
-    };
-    let good = zip("bun.zip", "1.4.5");
-    let out = run_script(
-        BUN,
-        &[root.to_str().unwrap(), "1.4.5", good.to_str().unwrap()],
+    let record = dir.join("vp-setup.env");
+    let fail = dir.join("vp-fail");
+    let pkg = dir.join("vp-pkg");
+    let later = dir.join("later-step");
+    let composer = dir.join("composer.phar");
+    write_exec(&composer, "#!/bin/sh\necho composer\n");
+    let none = |_: &Path| {};
+    let node = node_archive(dir, "node.tar.xz", "24.24.0", "v24.24.0", &none);
+    let vp = vp_archive(dir, "vp.tgz", "1.10.0", &record, &fail, &pkg);
+    let steps = tool_steps(
+        &root,
+        ("2.11.4", &composer),
+        ("24.24.0", &node),
+        ("1.10.0", &vp),
+        "aaaaaaaaaaaa",
+        &later,
     );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
-    assert!(root.join("bun/1.4.5/bin/bun").is_file());
+    let home = root.join("vite-plus/aaaaaaaaaaaa");
+    // SAFETY: `geteuid` returns this process's effective user id and cannot fail.
+    let me = unsafe { libc::geteuid() };
+
+    // Fresh: every tool builds, under its staging name first.
+    fs::write(&later, "").unwrap();
+    let report = super::super::runner::run(&steps).unwrap();
+    assert_eq!(changed_steps(&report), [true, true, true, true, true]);
+    assert_eq!(report[3]["step"], "runtime vite-plus home aaaaaaaaaaaa");
+    let phar = root.join("composer/2.11.4/composer.phar");
+    assert_eq!(sha256(&phar), sha256(&composer));
+    assert_eq!(mode(&phar), 0o755);
+    assert_eq!(names(&root.join("composer/2.11.4")), ["composer.phar"]);
+    assert_eq!(names(&root.join("node/24.24.0")), ["bin", "lib"]);
     assert_eq!(
-        fs::read_link(root.join("bun/1.4.5/bin/bunx")).unwrap(),
-        Path::new("bun")
+        fs::read_link(root.join("node/24.24.0/bin/npm")).unwrap(),
+        Path::new("../lib/node_modules/npm/bin/npm-cli.js")
     );
-    // An archive that holds another version is refused and leaves nothing.
-    let wrong = zip("wrong.zip", "1.3.0");
-    let out = run_script(
-        BUN,
-        &[root.to_str().unwrap(), "1.4.6", wrong.to_str().unwrap()],
+    assert_eq!(
+        names(&root.join("vp/1.10.0")),
+        ["vp", "vp-install-lock.yaml"]
     );
-    assert!(!out.status.success());
-    assert!(!root.join("bun/1.4.6").exists());
+    for tool in [
+        "composer/.2.11.4.stage",
+        "node/.24.24.0.stage",
+        "vp/.1.10.0.stage",
+    ] {
+        assert!(!root.join(tool).exists(), "{tool}");
+    }
+    assert_isolated_setup(&record, &home, "24.24.0");
+    assert!(home.join(".complete").is_file());
+    assert_eq!(mode(&home.join(".complete")), 0o644);
+    assert_eq!(
+        package_version_of(&home.join("1.10.0/node_modules/vite-plus/package.json")),
+        "1.10.0"
+    );
+    // The home's bundled Node is the shared unpacked Node, not a second copy, and the home still runs it.
+    assert_eq!(
+        fs::read_link(home.join("js_runtime/node/24.24.0")).unwrap(),
+        Path::new("../../../../node/24.24.0")
+    );
+    assert!(home.join("js_runtime/node/24.24.0/bin/node").is_file());
+    assert_eq!(
+        linked_node_versions(&home),
+        BTreeSet::from(["24.24.0".to_owned()])
+    );
+    let mut pending = vec![root.clone()];
+    while let Some(path) = pending.pop() {
+        assert_eq!(owner(&path), me, "{}", path.display());
+        if fs::symlink_metadata(&path).unwrap().is_symlink() {
+            continue;
+        }
+        assert_eq!(
+            mode(&path) & 0o022,
+            0,
+            "{} is writable by its owner alone",
+            path.display()
+        );
+        assert_eq!(
+            mode(&path) & 0o444,
+            0o444,
+            "{} is readable by all",
+            path.display()
+        );
+        if path.is_dir() {
+            assert_eq!(mode(&path) & 0o111, 0o111, "{}", path.display());
+            pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        }
+    }
+    symlink("vite-plus/aaaaaaaaaaaa", root.join("vite-plus-home")).unwrap();
+
+    // A repeat changes nothing and runs no setup.
+    fs::write(&later, "").unwrap();
+    let report = super::super::runner::run(&steps).unwrap();
+    assert_eq!(changed_steps(&report), [false, false, false, false, true]);
+    assert!(!record.exists(), "a whole home is not set up again");
+
+    // The live home that lost `.complete` gets it back, and only that, without a setup (which would fail now).
+    let before = tree(&home);
+    fs::remove_file(home.join(".complete")).unwrap();
+    fs::write(&fail, "").unwrap();
+    fs::write(&later, "").unwrap();
+    let report = super::super::runner::run(&steps).unwrap();
+    assert_eq!(changed_steps(&report), [false, false, false, true, true]);
+    assert_eq!(tree(&home), before);
+    assert!(!record.exists(), "no setup ran");
+    fs::remove_file(&fail).unwrap();
+
+    // Refusals stop the run before the links flip, publish nothing, leave no staging folder and keep the live tools.
+    let wrong_node = node_archive(dir, "wrong.tar.xz", "24.25.0", "v24.24.9", &none);
+    let no_npx = node_archive(dir, "no-npx.tar.xz", "24.25.0", "v24.25.0", &|src| {
+        fs::remove_file(src.join("node-v24.25.0-linux-x64/bin/npx")).unwrap();
+    });
+    let beside = node_archive(dir, "beside.tar.xz", "24.25.0", "v24.25.0", &|src| {
+        fs::create_dir(src.join("extra")).unwrap();
+    });
+    let corrupt = dir.join("corrupt.tar.xz");
+    let mut bytes = fs::read(&node).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0xff;
+    fs::write(&corrupt, bytes).unwrap();
+    let no_vp = dir.join("no-vp.tgz");
+    fs::create_dir_all(dir.join("no-vp.src")).unwrap();
+    fs::write(dir.join("no-vp.src/vp-install-lock.yaml"), "").unwrap();
+    tar(&["-czf"], &no_vp, &dir.join("no-vp.src"), ".");
+    let missing = dir.join("missing.phar");
+    let refusals: [(Vec<Step>, &str, &str); 6] = [
+        (
+            tool_steps(
+                &root,
+                ("2.11.5", &missing),
+                ("24.24.0", &node),
+                ("1.10.0", &vp),
+                "aaaaaaaaaaaa",
+                &later,
+            ),
+            "is no file",
+            "composer/2.11.5",
+        ),
+        (
+            tool_steps(
+                &root,
+                ("2.11.4", &composer),
+                ("24.25.0", &wrong_node),
+                ("1.10.0", &vp),
+                "bbbbbbbbbbbb",
+                &later,
+            ),
+            "holds Node v24.24.9",
+            "node/24.25.0",
+        ),
+        (
+            tool_steps(
+                &root,
+                ("2.11.4", &composer),
+                ("24.25.0", &no_npx),
+                ("1.10.0", &vp),
+                "bbbbbbbbbbbb",
+                &later,
+            ),
+            "has no executable npx",
+            "node/24.25.0",
+        ),
+        (
+            tool_steps(
+                &root,
+                ("2.11.4", &composer),
+                ("24.25.0", &beside),
+                ("1.10.0", &vp),
+                "bbbbbbbbbbbb",
+                &later,
+            ),
+            "outside node-v24.25.0-linux-x64",
+            "node/24.25.0",
+        ),
+        (
+            tool_steps(
+                &root,
+                ("2.11.4", &composer),
+                ("24.25.0", &corrupt),
+                ("1.10.0", &vp),
+                "bbbbbbbbbbbb",
+                &later,
+            ),
+            "does not unpack",
+            "node/24.25.0",
+        ),
+        (
+            tool_steps(
+                &root,
+                ("2.11.4", &composer),
+                ("24.24.0", &node),
+                ("1.11.0", &no_vp),
+                "bbbbbbbbbbbb",
+                &later,
+            ),
+            "has no executable vp",
+            "vp/1.11.0",
+        ),
+    ];
+    let live_home = |why: &str| {
+        assert!(root.join("vite-plus-home/.complete").is_file(), "{why}");
+        assert!(
+            root.join("vite-plus-home/js_runtime/node/24.24.0/bin/node")
+                .is_file(),
+            "{why}"
+        );
+        assert!(root.join("node/24.24.0/bin/node").is_file(), "{why}");
+    };
+    for (steps, why, folder) in &refusals {
+        fs::write(&later, "").unwrap();
+        let error = super::super::runner::run(steps).unwrap_err();
+        assert!(error.contains(why), "{why}: {error}");
+        assert!(later.exists(), "{why}: the run stops at the failing step");
+        assert!(!root.join(folder).exists(), "{why}");
+        let (parent, name) = folder.split_once('/').unwrap();
+        assert!(
+            !root.join(format!("{parent}/.{name}.stage")).exists(),
+            "{why}"
+        );
+        assert!(!root.join("vite-plus/bbbbbbbbbbbb").exists(), "{why}");
+        live_home(why);
+    }
+
+    // A setup that fails, or yields another vite-plus, leaves no home; the retry builds it once the failure clears.
+    let next = tool_steps(
+        &root,
+        ("2.11.4", &composer),
+        ("24.24.0", &node),
+        ("1.10.0", &vp),
+        "bbbbbbbbbbbb",
+        &later,
+    );
+    for (knob, content, why) in [
+        (
+            &fail,
+            "",
+            "vp setup exited with exit status: 3: setup broke",
+        ),
+        (
+            &pkg,
+            "1.9.0",
+            "is not vite-plus 1.10.0 on Node 24.24.0 alone",
+        ),
+    ] {
+        fs::write(knob, content).unwrap();
+        fs::write(&later, "").unwrap();
+        let error = super::super::runner::run(&next).unwrap_err();
+        assert!(error.contains(why), "{error}");
+        assert!(later.exists());
+        assert!(!root.join("vite-plus/bbbbbbbbbbbb").exists(), "{why}");
+        live_home(why);
+        fs::remove_file(knob).unwrap();
+        let _ = fs::remove_file(&record);
+    }
+    let report = super::super::runner::run(&next).unwrap();
+    assert_eq!(changed_steps(&report), [false, false, false, true, true]);
+    assert!(root.join("vite-plus/bbbbbbbbbbbb/.complete").is_file());
+    fs::remove_file(&record).unwrap();
+
+    // An upgrade lands beside the live tools, which stay whole until their links flip.
+    let node_next = node_archive(dir, "next.tar.xz", "24.25.0", "v24.25.0", &none);
+    let vp_next = vp_archive(dir, "vp-next.tgz", "1.11.0", &record, &fail, &pkg);
+    fs::write(&later, "").unwrap();
+    let report = super::super::runner::run(&tool_steps(
+        &root,
+        ("2.12.0", &composer),
+        ("24.25.0", &node_next),
+        ("1.11.0", &vp_next),
+        "cccccccccccc",
+        &later,
+    ))
+    .unwrap();
+    assert_eq!(changed_steps(&report), [true, true, true, true, true]);
+    assert_isolated_setup(&record, &root.join("vite-plus/cccccccccccc"), "24.25.0");
+    assert_eq!(
+        fs::read_link(root.join("vite-plus/cccccccccccc/js_runtime/node/24.25.0")).unwrap(),
+        Path::new("../../../../node/24.25.0")
+    );
+    for kept in [
+        "composer/2.11.4",
+        "node/24.24.0",
+        "vp/1.10.0",
+        "vite-plus/aaaaaaaaaaaa/.complete",
+    ] {
+        assert!(root.join(kept).exists(), "{kept}");
+    }
+    live_home("after the upgrade");
+}
+
+fn package_version_of(path: &Path) -> String {
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    manifest["version"].as_str().unwrap().to_owned()
 }
 
 fn layout(php: &[(&str, &str)], bun: &[(&str, &str)]) -> Layout {
@@ -1105,6 +1428,7 @@ fn run_agent_cli(
 /// of which leaves the live release, `current` and the staging name as they were.
 #[test]
 fn claude_code_installs_once_upgrades_beside_the_live_release_and_refuses_bad_archives() {
+    let _serial = stub_runs();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let root = dir.join("opt/orbit-runtime");
@@ -1216,6 +1540,7 @@ fn claude_code_installs_once_upgrades_beside_the_live_release_and_refuses_bad_ar
 /// a publish that cannot land leaves the live install usable.
 #[test]
 fn codex_installs_the_whole_package_replaces_a_bare_install_and_keeps_the_live_one_on_failure() {
+    let _serial = stub_runs();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let root = dir.join("opt/orbit-runtime");
@@ -1539,4 +1864,443 @@ fn real_pinned_agent_clis_install_as_root_through_the_runner() {
     eprintln!("bare exchange: {:?}", started.elapsed());
     assert!(!codex.join("codex").exists());
     assert_eq!(sha256(&codex.join("bin/codex")), digest);
+}
+
+/// The pinned Composer, Node.js and `vp` downloads built as root through the runner in a scratch runtime root, with the
+/// links the plan flips after them: every tool builds once with `vp`'s real setup through the egress proxy, the home
+/// keeps one unpacked Node, a repeat changes nothing, the live home that lost `.complete` gets it back without a setup,
+/// and an unused home without it is set up again alone.
+/// Opt-in: set `ORBIT_TEST_RUNTIME_TOOL_ARCHIVES` to a folder holding the pinned downloads named by their SHA-256 (the
+/// runtime parts cache), in a throwaway guest with egress.
+#[test]
+#[ignore = "needs root, egress and the pinned downloads in ORBIT_TEST_RUNTIME_TOOL_ARCHIVES; run in a throwaway guest"]
+fn real_pinned_shared_tools_build_as_root_through_the_runner() {
+    let archives = std::env::var("ORBIT_TEST_RUNTIME_TOOL_ARCHIVES")
+        .expect("ORBIT_TEST_RUNTIME_TOOL_ARCHIVES names the runtime parts cache");
+    // SAFETY: `geteuid` returns this process's effective user id and cannot fail.
+    assert_eq!(unsafe { libc::geteuid() }, 0, "the real build runs as root");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("opt/orbit-runtime");
+    let r = root.to_str().unwrap().to_owned();
+    let archive = |pin: &pins::Artifact| {
+        let path = Path::new(&archives).join(pin.sha256);
+        assert_eq!(sha256(&path), pin.sha256, "{}", path.display());
+        path
+    };
+    let (composer, node, vp) = (
+        archive(&pins::COMPOSER),
+        archive(&pins::NODE),
+        archive(&pins::VP_CLI),
+    );
+    let id = vite_plus_home_id();
+    let later = scratch.path().join("later");
+    let mut steps = tool_steps(
+        &root,
+        (pins::COMPOSER_VERSION, &composer),
+        (pins::NODE_VERSION, &node),
+        (pins::VITE_PLUS_VERSION, &vp),
+        &id,
+        &later,
+    );
+    steps.pop();
+    let minor = node_minor();
+    steps.extend([
+        link(format!("{r}/node/{minor}"), pins::NODE_VERSION),
+        link(format!("{r}/node/current"), minor),
+        link(format!("{r}/composer/current"), pins::COMPOSER_VERSION),
+        link(format!("{r}/vp/current"), pins::VITE_PLUS_VERSION),
+        link(format!("{r}/vite-plus-home"), format!("vite-plus/{id}")),
+        Step::Dir(Owned::root(format!("{r}/bin"), 0o755)),
+        link(
+            format!("{r}/bin/composer"),
+            "../composer/current/composer.phar",
+        ),
+        link(format!("{r}/bin/node"), "../node/current/bin/node"),
+        link(format!("{r}/bin/npm"), "../node/current/bin/npm"),
+        link(format!("{r}/bin/npx"), "../node/current/bin/npx"),
+        link(format!("{r}/bin/vp"), "../vite-plus-home/bin/vp"),
+    ]);
+    let count = steps.len();
+
+    let started = std::time::Instant::now();
+    let report = super::super::runner::run(&steps).unwrap();
+    eprintln!("fresh build: {:?}", started.elapsed());
+    assert_eq!(changed_steps(&report), vec![true; count]);
+    assert_eq!(
+        sha256(&root.join(format!("composer/{}/composer.phar", pins::COMPOSER_VERSION))),
+        pins::COMPOSER.sha256
+    );
+    let home = root.join("vite-plus").join(&id);
+    assert!(home.join(".complete").is_file());
+    assert_eq!(
+        package_version_of(&home.join(format!(
+            "{}/node_modules/vite-plus/package.json",
+            pins::VITE_PLUS_VERSION
+        ))),
+        pins::VITE_PLUS_VERSION
+    );
+    assert_eq!(
+        fs::read_link(home.join(format!("js_runtime/node/{}", pins::NODE_VERSION))).unwrap(),
+        Path::new(&format!("../../../../node/{}", pins::NODE_VERSION)),
+        "the home keeps one unpacked Node"
+    );
+    for tool in ["composer", "node", "vp"] {
+        let names = names(&root.join(tool));
+        assert!(
+            !names.iter().any(|n| n.ends_with(".stage")),
+            "{tool}: {names:?}"
+        );
+    }
+    let mut pending = vec![root.clone()];
+    let mut entries = 0;
+    while let Some(path) = pending.pop() {
+        entries += 1;
+        assert_eq!(owner(&path), 0, "{} is root's", path.display());
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.is_symlink() {
+            continue;
+        }
+        assert_eq!(
+            mode(&path) & 0o022,
+            0,
+            "{} is writable by its owner alone",
+            path.display()
+        );
+        if meta.is_dir() {
+            pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        }
+    }
+    eprintln!("entries under the runtime root: {entries}");
+    // Each live link runs the pinned release, the way a container's PATH runs it.
+    let run = |program: &str, args: &[&str]| {
+        let home_dir = tempfile::tempdir().unwrap();
+        let out = Command::new(root.join("bin").join(program))
+            .args(args)
+            .env_clear()
+            .env("PATH", format!("{r}/bin:/usr/bin:/bin"))
+            .env("HOME", home_dir.path())
+            .env("TMPDIR", home_dir.path())
+            .env("VP_HOME", &home)
+            .env("VP_NO_UPDATE_CHECK", "1")
+            .current_dir(home_dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{program}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
+    };
+    assert_eq!(
+        run("node", &["--version"]),
+        format!("v{}", pins::NODE_VERSION)
+    );
+    assert!(!run("npm", &["--version"]).is_empty());
+    assert!(!run("npx", &["--version"]).is_empty());
+
+    let started = std::time::Instant::now();
+    let report = super::super::runner::run(&steps).unwrap();
+    eprintln!("repeat: {:?}", started.elapsed());
+    assert_eq!(changed_steps(&report), vec![false; count]);
+
+    // The live home (`vite-plus-home` names it) that lost `.complete` proves whole as it is and gets its marker back:
+    // no setup runs and nothing else in it changes.
+    let whole = tree(&home);
+    fs::remove_file(home.join(".complete")).unwrap();
+    let started = std::time::Instant::now();
+    let report = super::super::runner::run(&steps).unwrap();
+    eprintln!("live home marker restored: {:?}", started.elapsed());
+    let mut expected = vec![false; count];
+    expected[3] = true;
+    assert_eq!(changed_steps(&report), expected);
+    assert_eq!(tree(&home), whole, "only the marker comes back");
+
+    // A home nothing names that lacks `.complete` is an interrupted build: it is set up again, then linked.
+    let home_link = steps
+        .iter()
+        .position(|st| matches!(st, Step::Link { path, .. } if path.ends_with("/vite-plus-home")))
+        .unwrap();
+    fs::remove_file(root.join("vite-plus-home")).unwrap();
+    fs::remove_file(home.join(".complete")).unwrap();
+    let started = std::time::Instant::now();
+    let report = super::super::runner::run(&steps).unwrap();
+    eprintln!("unused home rebuild: {:?}", started.elapsed());
+    expected[home_link] = true;
+    assert_eq!(changed_steps(&report), expected);
+    assert!(home.join(".complete").is_file());
+    // Last, as it writes into the home: the home runs the pinned Node through `vp`, as a container's PATH runs it.
+    assert_eq!(
+        run("vp", &["env", "exec", "node", "--version"]),
+        format!("v{}", pins::NODE_VERSION)
+    );
+    // `ORBIT_TEST_RUNTIME_TOOL_KEEP` keeps the built root for inspection.
+    if std::env::var_os("ORBIT_TEST_RUNTIME_TOOL_KEEP").is_some() {
+        eprintln!("kept {}", scratch.keep().display());
+    }
+}
+
+/// Every entry under `dir`, never following a link: its path, kind, mode and content or link target.
+fn tree(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let rel = path.strip_prefix(dir).unwrap().display().to_string();
+        let mode = meta.permissions().mode() & 0o7777;
+        if meta.is_symlink() {
+            out.push(format!(
+                "{rel} l {}",
+                fs::read_link(&path).unwrap().display()
+            ));
+        } else if meta.is_dir() {
+            out.push(format!("{rel} d {mode:o}"));
+            pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else {
+            out.push(format!("{rel} f {mode:o} {}", sha256(&path)));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// One change a test makes to a runtime folder, or undoes.
+type Change<'a> = &'a dyn Fn();
+
+/// A Vite+ home that lost `.complete` while something serves or uses it (the root's link, a retained view's link, a
+/// running process, or an inspection that fails) is never removed or set up again: a whole one gets its marker back,
+/// an invalid one fails and stays exactly as it is, links included, and a retry succeeds once it is whole. A home
+/// nothing uses is an interrupted build and is set up again; a failing setup leaves nothing and a retry builds it.
+#[test]
+fn a_vite_plus_home_that_lost_its_marker_is_kept_while_in_use_and_rebuilt_when_unused() {
+    let _serial = stub_runs();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let root = dir.join("opt/orbit-runtime");
+    let record = dir.join("vp-setup.env");
+    let fail = dir.join("vp-fail");
+    let pkg = dir.join("vp-pkg");
+    let later = dir.join("later-step");
+    let composer = dir.join("composer.phar");
+    write_exec(&composer, "#!/bin/sh\necho composer\n");
+    let node = node_archive(dir, "node.tar.xz", "24.24.0", "v24.24.0", &|_| {});
+    let vp = vp_archive(dir, "vp.tgz", "1.10.0", &record, &fail, &pkg);
+    let mut steps = tool_steps(
+        &root,
+        ("2.11.4", &composer),
+        ("24.24.0", &node),
+        ("1.10.0", &vp),
+        "aaaaaaaaaaaa",
+        &later,
+    );
+    steps.pop();
+    let Some(Step::RuntimeTool(home_tool)) = steps.pop() else {
+        panic!("the last tool step is the home")
+    };
+    super::super::runner::run(&steps).unwrap();
+
+    let proc_dir = dir.join("proc");
+    fs::create_dir(&proc_dir).unwrap();
+    let quiet = Inspect {
+        proc_root: proc_dir.clone(),
+        incus_socket: dir.join("no-incus.sock"),
+        incus_dir: dir.join("no-incus"),
+    };
+    let home = root.join("vite-plus/aaaaaaaaaaaa");
+    let install = |inspect: &Inspect| super::tools::install_with(&home_tool, inspect);
+    assert_eq!(install(&quiet), Ok(true));
+    fs::remove_file(&record).unwrap();
+    let whole = tree(&home);
+    let marker_lost = || {
+        fs::remove_file(home.join(".complete")).unwrap();
+        tree(&home)
+    };
+    // From here on any setup fails: a step that set the home up again would fail and remove it.
+    fs::write(&fail, "").unwrap();
+
+    // Each way something uses the home keeps it, and a whole one gets its marker back without a setup.
+    let root_link = root.join("vite-plus-home");
+    let view = root.join("0123456789ab");
+    let pid = proc_dir.join("700");
+    let uses: [(&str, Change<'_>, Change<'_>); 3] = [
+        (
+            "the root's link",
+            &|| symlink("vite-plus/aaaaaaaaaaaa", &root_link).unwrap(),
+            &|| fs::remove_file(&root_link).unwrap(),
+        ),
+        (
+            "a retained view's link",
+            &|| {
+                fs::create_dir(&view).unwrap();
+                symlink("../vite-plus/aaaaaaaaaaaa", view.join("vite-plus-home")).unwrap();
+            },
+            &|| fs::remove_dir_all(&view).unwrap(),
+        ),
+        (
+            "a running process",
+            &|| {
+                fs::create_dir(&pid).unwrap();
+                let vp = home.join("1.10.0/bin/vp");
+                fs::write(
+                    pid.join("cmdline"),
+                    format!("node\0{}\0dev\0", vp.display()),
+                )
+                .unwrap();
+            },
+            &|| fs::remove_dir_all(&pid).unwrap(),
+        ),
+    ];
+    for (why, add, remove) in uses {
+        add();
+        let lost = marker_lost();
+        assert_eq!(install(&quiet), Ok(true), "{why}");
+        assert_eq!(tree(&home), whole, "{why}: only the marker comes back");
+        assert!(!record.exists(), "{why}: no setup ran");
+        assert_eq!(
+            install(&quiet),
+            Ok(false),
+            "{why}: a repeat changes nothing"
+        );
+
+        // Invalid content in use fails, naming why, and changes nothing; the retry once it is whole succeeds.
+        let package = home.join("1.10.0/node_modules/vite-plus/package.json");
+        let breaks: [(&str, Change<'_>, Change<'_>); 4] = [
+            (
+                "does not hold vite-plus 1.10.0",
+                &|| fs::write(&package, "{\"version\":\"1.9.0\"}\n").unwrap(),
+                &|| {
+                    fs::write(
+                        &package,
+                        "{\"name\":\"vite-plus\",\"version\":\"1.10.0\"}\n",
+                    )
+                    .unwrap()
+                },
+            ),
+            (
+                "are not Node 24.24.0 alone",
+                &|| fs::create_dir(home.join("js_runtime/node/22.0.0")).unwrap(),
+                &|| fs::remove_dir(home.join("js_runtime/node/22.0.0")).unwrap(),
+            ),
+            (
+                "has no bin/vp",
+                &|| fs::rename(home.join("bin/vp"), home.join("bin-vp")).unwrap(),
+                &|| fs::rename(home.join("bin-vp"), home.join("bin/vp")).unwrap(),
+            ),
+            (
+                "has mode 666",
+                &|| {
+                    fs::set_permissions(home.join("config.json"), fs::Permissions::from_mode(0o666))
+                        .unwrap()
+                },
+                &|| {
+                    fs::set_permissions(home.join("config.json"), fs::Permissions::from_mode(0o644))
+                        .unwrap()
+                },
+            ),
+        ];
+        for (reason, damage, repair) in breaks {
+            fs::remove_file(home.join(".complete")).unwrap();
+            damage();
+            let damaged = tree(&home);
+            let error = install(&quiet).unwrap_err();
+            assert!(
+                error.contains("is in use") && error.contains(reason),
+                "{why}: {error}"
+            );
+            assert_eq!(tree(&home), damaged, "{why}: {reason}: nothing changes");
+            assert!(!record.exists());
+            repair();
+            assert_eq!(tree(&home), lost, "{why}: {reason}: repaired");
+            assert_eq!(install(&quiet), Ok(true), "{why}: {reason}: the retry");
+            assert_eq!(tree(&home), whole);
+        }
+        remove();
+    }
+    assert_eq!(
+        fs::read_dir(&root)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() == "vite-plus-home")
+            .count(),
+        0
+    );
+
+    // An inspection that fails counts as a use: an unused but invalid home is left as it is.
+    marker_lost();
+    fs::write(home.join("bin/extra"), "").unwrap();
+    fs::remove_file(home.join("bin/vp")).unwrap();
+    let damaged = tree(&home);
+    let blind = Inspect {
+        proc_root: dir.join("no-proc"),
+        ..quiet.clone()
+    };
+    let error = install(&blind).unwrap_err();
+    assert!(error.contains("cannot read running processes"), "{error}");
+    assert_eq!(tree(&home), damaged);
+
+    // Nothing uses it: an interrupted build. A failing setup leaves no home; the retry sets it up again.
+    let error = install(&quiet).unwrap_err();
+    assert!(error.contains("vp setup exited"), "{error}");
+    assert!(!home.exists());
+    fs::remove_file(&fail).unwrap();
+    fs::remove_file(&record).unwrap();
+    assert_eq!(install(&quiet), Ok(true));
+    assert!(record.exists(), "the unused home was set up again");
+    assert!(home.join(".complete").is_file());
+    assert!(!home.join("bin/extra").exists());
+}
+
+/// A just-unpacked program the kernel still refuses as busy (a write handle is open on it) is started again once the
+/// handle closes, and a program that stays busy fails after the bounded retries.
+#[test]
+fn a_busy_unpacked_program_is_started_again_once_it_is_free() {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("tool");
+    let open = |path: &Path| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o755)
+            .open(path)
+            .unwrap();
+        file.write_all(b"#!/bin/sh\necho ready\n").unwrap();
+        file
+    };
+    let command = |path: &Path| {
+        let mut command =
+            orbit_command::BoundedCommand::new(path, std::time::Duration::from_secs(10));
+        command.env_clear();
+        command
+    };
+
+    // The handle closes once the first start was refused.
+    let handle = std::cell::RefCell::new(Some(open(&program)));
+    let starts = std::cell::Cell::new(0);
+    let output = super::tools::run_unpacked(|| {
+        starts.set(starts.get() + 1);
+        if starts.get() > 1 {
+            handle.borrow_mut().take();
+        }
+        command(&program)
+    })
+    .unwrap();
+    assert_eq!(output.stdout_lossy(), "ready\n");
+    assert!(starts.get() >= 2, "started {} times", starts.get());
+
+    // A handle that stays open keeps it busy: the bounded retries end in the refusal.
+    let busy = dir.path().join("busy");
+    let _held = open(&busy);
+    let starts = std::cell::Cell::new(0);
+    let error = super::tools::run_unpacked(|| {
+        starts.set(starts.get() + 1);
+        command(&busy)
+    })
+    .unwrap_err();
+    assert!(
+        matches!(&error, orbit_command::Error::Spawn(e) if e.raw_os_error() == Some(libc::ETXTBSY)),
+        "{error:?}"
+    );
+    assert_eq!(starts.get(), 6);
 }

@@ -370,11 +370,19 @@ pub enum Step {
         sha256: String,
         dest: String,
     },
-    /// Checks an unpacked PHP build (`<root>/php/<patch>`) of `minor` before its minor link flips to it.
-    RuntimeCheck {
-        php_dir: String,
+    /// One PHP or Bun patch release of `minor` unpacked from its pinned archive at `<root>/<language>/<version>`, checked
+    /// before it is published and (PHP) again whenever it exists, so its minor link only ever flips to a checked
+    /// release ([`runtime::install_release`]).
+    RuntimeRelease {
+        language: runtime::Language,
+        root: String,
         minor: String,
+        version: String,
+        archive: String,
     },
+    /// Composer, Node.js, `vp` or the Vite+ home built from its pinned download in the runtime folder and checked
+    /// before it is published ([`runtime::install_tool`]).
+    RuntimeTool(runtime::Tool),
     /// Claude Code or the Codex CLI unpacked from its pinned archive at `<root>/<cli>/<version>`, checked by its version
     /// before it is published ([`runtime::install_agent_cli`]).
     RuntimeAgentCli {
@@ -390,6 +398,13 @@ pub enum Step {
         root: String,
         cache_dir: String,
         keep: Box<runtime::Layout>,
+    },
+    /// Caddy's binary taken out of its pinned Debian package `deb`, without installing the package, at `binary`
+    /// (`<versions>/<version>/caddy`), checked by its version before it is published ([`caddy::binary::install`]).
+    CaddyBinary {
+        deb: String,
+        binary: String,
+        version: String,
     },
     /// Best-effort cleanup of superseded Caddy binaries and stale `.deb` cache files.
     CaddyPrune {
@@ -409,14 +424,6 @@ pub enum Step {
     InstanceHostFree(Box<instances::Removal>),
     /// Removes a container host's project, pool, guard ACL and bridge ([`instances::host_remove`]).
     InstanceHostRemove(Box<instances::Removal>),
-    /// An embedded script from `node/scripts/`, run with `sh -c`. Its last output line is
-    /// `changed` or `unchanged`. With `user`, it runs as that user.
-    Script {
-        name: &'static str,
-        body: &'static str,
-        args: Vec<String>,
-        user: Option<String>,
-    },
     /// Stops and disables a distribution unit no role manages, such as the `varnish.service` the package starts, at
     /// best effort: a failure is logged and does not fail the run, and a failed disable or read still lets the stop run.
     /// Its unit files stay in place.
@@ -691,15 +698,6 @@ pub(crate) fn fetch(pin: &pins::Artifact, dest: String) -> Step {
     }
 }
 
-fn script(name: &'static str, body: &'static str, args: Vec<String>) -> Step {
-    Step::Script {
-        name,
-        body,
-        args,
-        user: None,
-    }
-}
-
 /// Whether `value` is exactly 12 lowercase ASCII hexadecimal characters (`[0-9a-f]{12}`).
 pub(crate) fn is_lower_hex_12(value: &str) -> bool {
     value.len() == 12
@@ -865,14 +863,15 @@ pub(crate) mod tests {
     /// Every name a step creates or removes on the node.
     fn names(step: &Step, s: &Settings) -> Vec<String> {
         match step {
-            Step::OsRelease { .. }
-            | Step::Packages(_)
-            | Step::WaitHttp { .. }
-            | Step::RuntimeCheck { .. } => vec![],
+            Step::OsRelease { .. } | Step::Packages(_) | Step::WaitHttp { .. } => vec![],
             Step::RuntimePrune {
                 root, cache_dir, ..
             } => vec![root.clone(), cache_dir.clone()],
-            Step::RuntimeAgentCli { root, .. } => vec![root.clone()],
+            Step::RuntimeAgentCli { root, .. } | Step::RuntimeRelease { root, .. } => {
+                vec![root.clone()]
+            }
+            Step::RuntimeTool(tool) => vec![tool.paths()[0].to_owned()],
+            Step::CaddyBinary { binary, .. } => vec![binary.clone()],
             Step::CaddyPrune {
                 versions_dir,
                 cache_dir,
@@ -886,11 +885,6 @@ pub(crate) mod tests {
             Step::DropIn { owned, .. } => vec![owned.path.clone()],
             Step::Sysctl { owned, .. } => vec![sysctl_name(&owned.path)],
             Step::DatabaseServersRunning { prefix, .. } => vec![format!("{prefix}-db-*")],
-            Step::Script { args, .. } => args
-                .iter()
-                .filter(|a| a.starts_with('/') && !a.starts_with("/var/cache/"))
-                .cloned()
-                .collect(),
             // A service step starts a unit another step wrote (or a system unit such as docker).
             Step::Service { .. } => vec![],
             // The distribution's unit: the step creates and removes nothing.

@@ -10,6 +10,7 @@ orbit-command = { path = "../command" }
 chrono.workspace = true
 flate2 = "1"
 libc.workspace = true
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "optimization", "xz"] }
 orbit-host = { path = "../host" }
 orbit-proto = { path = "../proto" }
 serde.workspace = true
@@ -18,6 +19,7 @@ sha2.workspace = true
 tar = { version = "0.4", default-features = false }
 tracing.workspace = true
 uuid.workspace = true
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 orbit-redact = { path = "../redact" }

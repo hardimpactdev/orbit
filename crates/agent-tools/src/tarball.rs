@@ -142,8 +142,13 @@ pub fn unpack(
     symlinks: Symlinks,
 ) -> Result<PathBuf, ToolError> {
     let mismatch = |what: String| ToolError::new("tool.release_layout_mismatch", what);
-    extract(tarball, folder, MAX_UNPACKED_BYTES, symlinks)
-        .map_err(|e| mismatch(format!("the tarball does not unpack: {e}")))?;
+    extract(
+        Source::new(tarball, Compression::Gzip),
+        folder,
+        MAX_UNPACKED_BYTES,
+        symlinks,
+    )
+    .map_err(|e| mismatch(format!("the tarball does not unpack: {e}")))?;
     let binary = folder.join(&release.source);
     let resolved = fs::canonicalize(&binary)
         .map_err(|_| mismatch(format!("the tarball has no executable {}", release.source)))?;
@@ -172,7 +177,86 @@ pub fn unpack(
 /// Fails when the tarball cannot be read or holds an entry [`unpack`] refuses: an escaping path, a duplicate path, a
 /// link `symlinks` does not allow, a hardlink, device or FIFO, or more content than the unpack bound.
 pub fn unpack_tree(tarball: &Path, folder: &Path, symlinks: Symlinks) -> io::Result<()> {
-    extract(tarball, folder, MAX_UNPACKED_BYTES, symlinks)
+    extract(
+        Source::new(tarball, Compression::Gzip),
+        folder,
+        MAX_UNPACKED_BYTES,
+        symlinks,
+    )
+}
+
+/// How a tarball is compressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compression {
+    /// `.tar.gz`.
+    Gzip,
+    /// `.tar.xz`.
+    Xz,
+}
+
+/// Unpacks `tarball`, whose entries all lie in the one folder `top` (`node-v24.24.0-linux-x64/...`), into the empty
+/// folder `folder` without that first part, with the same bounds and refusals as [`unpack_tree`]. A link must stay
+/// inside `folder` too.
+///
+/// # Errors
+///
+/// Fails when the tarball cannot be read, holds an entry outside `top`, or holds an entry [`unpack_tree`] refuses.
+pub fn unpack_tree_under(
+    tarball: &Path,
+    compression: Compression,
+    top: &str,
+    folder: &Path,
+    symlinks: Symlinks,
+) -> io::Result<()> {
+    let mut source = Source::new(tarball, compression);
+    source.top = Some(Path::new(top));
+    extract(source, folder, MAX_UNPACKED_BYTES, symlinks)
+}
+
+/// The most memory the XZ decoder may hold for its dictionary, in KiB: 256 MiB, above `xz -9`'s 64 MiB.
+const XZ_MEMORY_KIB: u32 = 256 * 1024;
+
+/// A tarball to unpack: its file, compression, and the one top folder every entry must lie in, which is left out.
+struct Source<'a> {
+    tarball: &'a Path,
+    compression: Compression,
+    top: Option<&'a Path>,
+}
+
+impl<'a> Source<'a> {
+    fn new(tarball: &'a Path, compression: Compression) -> Self {
+        Self {
+            tarball,
+            compression,
+            top: None,
+        }
+    }
+
+    fn open(&self) -> io::Result<Box<dyn io::Read>> {
+        let file = io::BufReader::new(fs::File::open(self.tarball)?);
+        Ok(match self.compression {
+            Compression::Gzip => Box::new(flate2::bufread::GzDecoder::new(file)),
+            Compression::Xz => Box::new(lzma_rust2::XzReader::new_mem_limit(
+                file,
+                true,
+                XZ_MEMORY_KIB,
+            )),
+        })
+    }
+}
+
+/// Unpacks the uncompressed tar stream `stream` into the empty folder `folder` with the same bounds and refusals as
+/// [`unpack_tree`], for a caller that decodes the archive itself, such as a Debian package's file system tree.
+///
+/// # Errors
+///
+/// Fails when the stream cannot be read, is not a whole tar archive, or holds an entry [`unpack_tree`] refuses.
+pub fn unpack_tar_stream(
+    stream: impl io::Read,
+    folder: &Path,
+    symlinks: Symlinks,
+) -> io::Result<()> {
+    extract_from(stream, None, folder, MAX_UNPACKED_BYTES, symlinks)
 }
 
 /// The most bytes a tarball may unpack to, across all its files.
@@ -227,13 +311,30 @@ fn refuse_through_symlink(folder: &Path, relative: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Unpacks the `.tar.gz` `tarball` into the empty folder `folder`: regular files (mode masked to 0755 at most),
-/// directories and, when `symlinks` allows, relative symlinks that stay inside `folder`; every path relative and free
-/// of `..`, no entry written through a symlink, no path named twice (a folder may repeat), and at most `max_bytes` of
-/// file content in all. Hardlinks, devices and FIFOs never unpack.
-fn extract(tarball: &Path, folder: &Path, max_bytes: u64, symlinks: Symlinks) -> io::Result<()> {
+/// Unpacks the tarball `source` into the empty folder `folder` ([`extract_from`]).
+fn extract(
+    source: Source<'_>,
+    folder: &Path,
+    max_bytes: u64,
+    symlinks: Symlinks,
+) -> io::Result<()> {
+    extract_from(source.open()?, source.top, folder, max_bytes, symlinks)
+}
+
+/// Unpacks the uncompressed tar stream `stream` into the empty folder `folder`, without the one folder `top` every
+/// entry must lie in when it is given: regular files (mode masked to 0755 at most), directories and, when `symlinks`
+/// allows, relative symlinks that stay inside `folder`; every path relative and free of `..`, no entry written through
+/// a symlink, no path named twice (a folder may repeat), no regular entry cut short of its recorded size, and at most
+/// `max_bytes` of file content in all. Hardlinks, devices and FIFOs never unpack.
+fn extract_from(
+    stream: impl io::Read,
+    top: Option<&Path>,
+    folder: &Path,
+    max_bytes: u64,
+    symlinks: Symlinks,
+) -> io::Result<()> {
     let refuse = |what: String| Err(io::Error::new(io::ErrorKind::InvalidData, what));
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(tarball)?));
+    let mut archive = tar::Archive::new(stream);
     let mut left = max_bytes;
     let mut seen: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
     for (count, entry) in archive.entries()?.enumerate() {
@@ -251,6 +352,24 @@ fn extract(tarball: &Path, folder: &Path, max_bytes: u64, symlinks: Symlinks) ->
             }
         }
         let kind = entry.header().entry_type();
+        if let Some(top) = top
+            && kind != tar::EntryType::XGlobalHeader
+        {
+            let Ok(inner) = relative.strip_prefix(top) else {
+                return refuse(format!(
+                    "entry {} is outside {}",
+                    path.display(),
+                    top.display()
+                ));
+            };
+            relative = inner.to_path_buf();
+            if relative.as_os_str().is_empty() {
+                if kind == tar::EntryType::Directory {
+                    continue;
+                }
+                return refuse(format!("entry {} is not a folder", path.display()));
+            }
+        }
         if kind != tar::EntryType::XGlobalHeader {
             refuse_through_symlink(folder, &relative)?;
             // A path named twice would let a later entry silently replace an earlier one; only folders may repeat.
@@ -318,6 +437,9 @@ fn extract(tarball: &Path, folder: &Path, max_bytes: u64, symlinks: Symlinks) ->
                 let written = io::copy(&mut (&mut entry).take(left.saturating_add(1)), &mut file)?;
                 if written > left {
                     return refuse(format!("it unpacks to more than {max_bytes} bytes"));
+                }
+                if written != entry.size() {
+                    return refuse(format!("entry {} is cut short", path.display()));
                 }
                 left -= written;
                 fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
@@ -433,7 +555,15 @@ mod tests {
             b.append_link(&mut header, "orbit-agent", "../../etc/passwd")
                 .unwrap();
         });
-        assert!(extract(&tarball, &dir.join("out"), 1 << 20, Symlinks::Reject).is_err());
+        assert!(
+            extract(
+                Source::new(&tarball, Compression::Gzip),
+                &dir.join("out"),
+                1 << 20,
+                Symlinks::Reject
+            )
+            .is_err()
+        );
 
         // A raw header lets a `..` path through the builder's own check.
         let tarball = archive(&dir, |b| {
@@ -445,7 +575,13 @@ mod tests {
             header.set_cksum();
             b.append(&header, &b"x"[..]).unwrap();
         });
-        let error = extract(&tarball, &dir.join("out"), 1 << 20, Symlinks::Reject).unwrap_err();
+        let error = extract(
+            Source::new(&tarball, Compression::Gzip),
+            &dir.join("out"),
+            1 << 20,
+            Symlinks::Reject,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("leaves the folder"), "{error}");
         assert!(!dir.join("escaped-ag").exists());
         fs::remove_dir_all(dir).unwrap();
@@ -486,12 +622,26 @@ mod tests {
             file(b, "a", &[0; 600]);
             file(b, "b", &[0; 600]);
         });
-        let error = extract(&tarball, &dir.join("out"), 1000, Symlinks::Reject).unwrap_err();
+        let error = extract(
+            Source::new(&tarball, Compression::Gzip),
+            &dir.join("out"),
+            1000,
+            Symlinks::Reject,
+        )
+        .unwrap_err();
         assert!(
             error.to_string().contains("more than 1000 bytes"),
             "{error}"
         );
-        assert!(extract(&tarball, &dir.join("out"), 1200, Symlinks::Reject).is_ok());
+        assert!(
+            extract(
+                Source::new(&tarball, Compression::Gzip),
+                &dir.join("out"),
+                1200,
+                Symlinks::Reject
+            )
+            .is_ok()
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -556,8 +706,13 @@ mod tests {
         ] {
             let dir = scratch();
             let tarball = archive(&dir, |b| link(b, "bin/tool", target));
-            let error =
-                extract(&tarball, &dir.join("out"), 1 << 20, Symlinks::AllowInRoot).unwrap_err();
+            let error = extract(
+                Source::new(&tarball, Compression::Gzip),
+                &dir.join("out"),
+                1 << 20,
+                Symlinks::AllowInRoot,
+            )
+            .unwrap_err();
             assert!(error.to_string().contains("symlink"), "{target}: {error}");
             assert!(fs::symlink_metadata(dir.join("out/bin/tool")).is_err());
             fs::remove_dir_all(dir).unwrap();
@@ -572,8 +727,13 @@ mod tests {
             link(b, "via", "real");
             file(b, "via/evil", b"x");
         });
-        let error =
-            extract(&tarball, &dir.join("out"), 1 << 20, Symlinks::AllowInRoot).unwrap_err();
+        let error = extract(
+            Source::new(&tarball, Compression::Gzip),
+            &dir.join("out"),
+            1 << 20,
+            Symlinks::AllowInRoot,
+        )
+        .unwrap_err();
         assert!(
             error.to_string().contains("passes through a symlink"),
             "{error}"
@@ -591,7 +751,15 @@ mod tests {
         });
         fs::remove_file(dir.join("out/via")).unwrap();
         fs::remove_file(dir.join("out/dir")).ok();
-        assert!(extract(&tarball, &dir.join("out"), 1 << 20, Symlinks::AllowInRoot).is_err());
+        assert!(
+            extract(
+                Source::new(&tarball, Compression::Gzip),
+                &dir.join("out"),
+                1 << 20,
+                Symlinks::AllowInRoot
+            )
+            .is_err()
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -615,10 +783,104 @@ mod tests {
                 }
             });
             assert!(
-                extract(&tarball, &dir.join("out"), 1 << 20, Symlinks::AllowInRoot).is_err(),
+                extract(
+                    Source::new(&tarball, Compression::Gzip),
+                    &dir.join("out"),
+                    1 << 20,
+                    Symlinks::AllowInRoot
+                )
+                .is_err(),
                 "{kind:?}"
             );
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    type Gz = tar::Builder<flate2::write::GzEncoder<fs::File>>;
+    type Add = fn(&mut Gz);
+
+    /// Recompresses the `.tar.gz` at `tarball` as `.tar.xz` with the system `xz`.
+    fn xz(tarball: &Path) -> PathBuf {
+        let mut tar = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(tarball).unwrap())
+            .read_to_end(&mut tar)
+            .unwrap();
+        let out = tarball.with_extension("xz");
+        let mut child = std::process::Command::new("xz")
+            .args(["-c", "-T1"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(fs::File::create(&out).unwrap())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), &tar).unwrap();
+        assert!(child.wait().unwrap().success());
+        out
+    }
+
+    #[test]
+    fn an_xz_tarball_unpacks_under_its_one_top_folder() {
+        let dir = scratch();
+        let tarball = xz(&archive(&dir, |b| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            b.append_data(&mut header, "node-v1/", std::io::empty())
+                .unwrap();
+            file(b, "node-v1/lib/npm-cli.js", b"npm");
+            link(b, "node-v1/bin/npm", "../lib/npm-cli.js");
+        }));
+        let out = dir.join("out");
+        unpack_tree_under(
+            &tarball,
+            Compression::Xz,
+            "node-v1",
+            &out,
+            Symlinks::AllowInRoot,
+        )
+        .unwrap();
+        assert_eq!(fs::read(out.join("bin/npm")).unwrap(), b"npm");
+        assert_eq!(
+            fs::read_link(out.join("bin/npm")).unwrap(),
+            Path::new("../lib/npm-cli.js")
+        );
+        assert!(!out.join("node-v1").exists());
+
+        // An entry beside the top folder, a link that leaves the folder once the top is gone, and a corrupt stream.
+        let refusals: [(Add, &str); 2] = [
+            (|b| file(b, "other/x", b"x"), "outside node-v1"),
+            (|b| link(b, "node-v1/up", "../x"), "outside the folder"),
+        ];
+        for (add, why) in refusals {
+            let dir = scratch();
+            let tarball = xz(&archive(&dir, add));
+            let error = unpack_tree_under(
+                &tarball,
+                Compression::Xz,
+                "node-v1",
+                &dir.join("out"),
+                Symlinks::AllowInRoot,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(why), "{error}");
+            fs::remove_dir_all(dir).unwrap();
+        }
+        let mut bytes = fs::read(&tarball).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        fs::write(&tarball, bytes).unwrap();
+        fs::remove_dir_all(&out).unwrap();
+        fs::create_dir(&out).unwrap();
+        assert!(
+            unpack_tree_under(
+                &tarball,
+                Compression::Xz,
+                "node-v1",
+                &out,
+                Symlinks::AllowInRoot
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

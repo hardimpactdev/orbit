@@ -578,14 +578,15 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         Step::OsRelease { .. }
         | Step::DisableStockUnit { .. }
         | Step::Fetch { .. }
-        | Step::RuntimeCheck { .. }
+        | Step::RuntimeRelease { .. }
         | Step::RuntimeAgentCli { .. }
+        | Step::RuntimeTool(_)
+        | Step::CaddyBinary { .. }
         | Step::RuntimePrune { .. }
         | Step::CaddyPrune { .. }
         | Step::IncusInstall { .. }
         | Step::InstanceHostFree(_)
         | Step::InstanceHostRemove(_)
-        | Step::Script { .. }
         | Step::InstanceHost(_)
         | Step::InstanceImage(_)
         | Step::DatabaseRemove { .. }
@@ -778,11 +779,10 @@ mod tests {
                 restart_when: vec![],
                 reload_when: vec![],
             },
-            Step::Script {
-                name: "fetch",
-                body: "exit 1",
-                args: vec![],
-                user: None,
+            Step::Fetch {
+                url: "https://invalid.invalid/never-fetched".into(),
+                sha256: "0".repeat(64),
+                dest: path("never-fetched"),
             },
         ];
         let facts = Facts {
@@ -793,7 +793,7 @@ mod tests {
         };
         assert_eq!(drift(&steps, &facts), Vec::<String>::new());
 
-        // Each kind of drift is named by its step; the script is never run.
+        // Each kind of drift is named by its step; the fetch is never run.
         fs::write(path("conf"), "edited").unwrap();
         fs::set_permissions(path("d"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_file(path("current")).unwrap();
