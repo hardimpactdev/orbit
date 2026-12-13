@@ -10,8 +10,6 @@ The agent embeds these files and installs them when applying a role. It fills in
 | `scripts/caddy-binary.sh` | Caddy | `/opt/<prefix>/caddy/<version>/caddy`, from Caddy's pinned `.deb` |
 | `scripts/runtime-build.sh` | app-dev, app-prod | the shared tools of `/opt/<prefix>-runtime` (Composer, Node.js, `vp`, the Vite+ home); the Vite+ home is `vp`'s own setup from the pinned `vp` archive (no npm, no lock file of ours) |
 | `scripts/runtime-php.sh`, `scripts/runtime-bun.sh` | app-dev, app-prod | one PHP or Bun patch release at `/opt/<prefix>-runtime/{php,bun}/<patch>` |
-| `scripts/runtime-claude.sh` | app-dev, app-prod | the pinned Claude Code at `/opt/<prefix>-runtime/claude/<version>/claude`, from npm's linux-x64 platform package (no npm runs), checked by its version |
-| `scripts/runtime-codex.sh` | app-dev, app-prod | the pinned Codex CLI at `/opt/<prefix>-runtime/codex/<version>/codex`, checked by its version |
 | `scripts/instance-image.sh`, `instances/image-prepare.sh` | app-dev, app-prod | the Instance image `<prefix>-instance` in the project; the build container reads the package index through `ORBIT_INSTANCE_PROXY`, and its `/etc/machine-id` is emptied once it has stopped. No image carries the runtime folder |
 | `instances/frankenphp.Caddyfile` | `instance.start` | `/etc/<prefix>/frankenphp.Caddyfile` in each Instance container |
 

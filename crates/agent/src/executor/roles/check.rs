@@ -578,6 +578,7 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         Step::OsRelease { .. }
         | Step::Fetch { .. }
         | Step::RuntimeCheck { .. }
+        | Step::RuntimeAgentCli { .. }
         | Step::RuntimePrune { .. }
         | Step::CaddyPrune { .. }
         | Step::IncusInstall { .. }

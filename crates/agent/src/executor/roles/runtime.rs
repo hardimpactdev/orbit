@@ -38,11 +38,15 @@ use sha2::{Digest as _, Sha256};
 
 use super::{Owned, Settings, Step, fetch, pins, script};
 
+mod agent_cli;
+mod stage;
+
+pub use agent_cli::AgentCli;
+pub(super) use agent_cli::install as install_agent_cli;
+
 const TOOLS: &str = include_str!("../../../../../node/scripts/runtime-build.sh");
 const PHP: &str = include_str!("../../../../../node/scripts/runtime-php.sh");
 const BUN: &str = include_str!("../../../../../node/scripts/runtime-bun.sh");
-const CLAUDE: &str = include_str!("../../../../../node/scripts/runtime-claude.sh");
-const CODEX: &str = include_str!("../../../../../node/scripts/runtime-codex.sh");
 
 /// The Phpactor release, installed as a PHAR and run with the Instance's PHP.
 pub(in crate::executor) const PHPACTOR_VERSION: &str = "2026.11.22.0";
@@ -243,17 +247,19 @@ pub fn install(s: &Settings) -> Vec<Step> {
             format!("{root}/phpactor/{PHPACTOR_VERSION}/phpactor.phar"),
         ),
         fetch(&pins::CLAUDE_CODE, claude.clone()),
-        script(
-            "runtime-claude",
-            CLAUDE,
-            vec![root.clone(), pins::CLAUDE_CODE_VERSION.into(), claude],
-        ),
+        Step::RuntimeAgentCli {
+            cli: AgentCli::Claude,
+            root: root.clone(),
+            version: pins::CLAUDE_CODE_VERSION.into(),
+            archive: claude,
+        },
         fetch(&pins::CODEX, codex.clone()),
-        script(
-            "runtime-codex",
-            CODEX,
-            vec![root.clone(), pins::CODEX_VERSION.into(), codex],
-        ),
+        Step::RuntimeAgentCli {
+            cli: AgentCli::Codex,
+            root: root.clone(),
+            version: pins::CODEX_VERSION.into(),
+            archive: codex,
+        },
     ];
     // Each served minor: its patch unpacked and checked, then its live link.
     for minor in runtimes.php.iter().filter_map(|m| pins::php(m)) {

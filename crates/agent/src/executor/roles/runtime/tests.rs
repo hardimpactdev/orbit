@@ -91,14 +91,25 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
             _ => None,
         })
         .collect();
+    assert_eq!(scripts, ["runtime-build", "runtime-php"]);
+    // Claude Code and Codex unpack in Rust, each before the links that name it, and the plan stays deterministic.
+    let position = |wanted: &dyn Fn(&Step) -> bool| steps.iter().position(wanted).unwrap();
+    for (cli, version) in [
+        (AgentCli::Claude, pins::CLAUDE_CODE_VERSION),
+        (AgentCli::Codex, pins::CODEX_VERSION),
+    ] {
+        let unpack = position(&|st| {
+            matches!(st, Step::RuntimeAgentCli { cli: c, root, version: v, archive }
+                if *c == cli && root == "/opt/orbit-runtime" && v == version
+                    && archive.starts_with("/var/cache/orbit/runtime-parts/"))
+        });
+        let current = format!("/opt/orbit-runtime/{}/current", cli.folder());
+        let link = position(&|st| matches!(st, Step::Link { path, .. } if *path == current));
+        assert!(unpack < link, "{cli:?} unpacks before its link flips");
+    }
     assert_eq!(
-        scripts,
-        [
-            "runtime-build",
-            "runtime-claude",
-            "runtime-codex",
-            "runtime-php"
-        ]
+        super::super::check::plan_digest(&steps),
+        super::super::check::plan_digest(&install(&s))
     );
     let links = links(&steps);
     let r = "/opt/orbit-runtime";
@@ -1001,135 +1012,531 @@ fn refs_from_processes_and_instances_name_minors_patches_views_and_vp_homes() {
     assert_eq!(incus_refs.vp_home_ids, BTreeSet::from(["vp222".to_owned()]));
 }
 
-/// Runs `runtime-claude.sh` with a stub Claude Code platform package: it unpacks once, proves the version without
-/// writing into the release, and refuses an archive that holds another version.
-#[test]
-fn runtime_claude_unpacks_claude_code_and_proves_the_version() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    let root = dir.join("opt/orbit-runtime");
-    let archive = |name: &str, version: &str| {
-        let src = dir.join(format!("{name}.src"));
-        // Claude Code writes its configuration on start; the stub does too, so a release folder that gains files fails.
-        write_exec(
-            &src.join("package/claude"),
-            &format!(
-                "#!/bin/sh\nmkdir -p \"$CLAUDE_CONFIG_DIR/state\"\necho '{version} (Claude Code)'\n"
-            ),
-        );
-        fs::write(src.join("package/package.json"), "{}").unwrap();
-        let path = dir.join(name);
-        tar(&["-czf"], &path, &src, "package");
-        path
-    };
-    let good = archive("claude.tgz", "2.1.337");
-    let args = [root.to_str().unwrap(), "2.1.337", good.to_str().unwrap()];
-    let out = run_script(CLAUDE, &args);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
-    let entries: Vec<_> = fs::read_dir(root.join("claude/2.1.337"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(
-        entries,
-        ["claude"],
-        "the release folder holds the binary alone"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&run_script(CLAUDE, &args).stdout).trim(),
-        "unchanged"
-    );
+/// The environment variables a version check may see: the ones it sets, and those `sh` adds itself.
+const CHECK_ENV: [&str; 8] = [
+    "PATH",
+    "HOME",
+    "CLAUDE_CONFIG_DIR",
+    "DISABLE_AUTOUPDATER",
+    "CODEX_HOME",
+    "PWD",
+    "SHLVL",
+    "_",
+];
 
-    let wrong = archive("wrong.tgz", "2.1.336");
-    let out = run_script(
-        CLAUDE,
-        &[root.to_str().unwrap(), "2.1.338", wrong.to_str().unwrap()],
-    );
-    assert!(!out.status.success());
-    assert!(!root.join("claude/2.1.338").exists());
-    assert!(!root.join("claude/.2.1.338.stage").exists());
+/// A stub agent CLI. On `--version` it proves it runs with an empty scratch home that every `home` variable names,
+/// records its environment at `env_log`, writes into that home as the real CLIs do (so a release folder that gains files
+/// fails), and prints `line`.
+fn cli_stub(env_log: &Path, homes: &[&str], line: &str) -> String {
+    let checks: String = homes
+        .iter()
+        .map(|var| format!("[ \"${var}\" = \"$HOME\" ] || exit 7\n"))
+        .collect();
+    format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] || exit 6\n[ -d \"$HOME\" ] && [ -z \"$(ls -A \"$HOME\")\" ] || exit 5\n\
+         {checks}env > '{}'\nmkdir -p \"$HOME/state\"\necho '{line}'\n",
+        env_log.display()
+    )
 }
 
-/// Runs `runtime-codex.sh` with a stub Codex package: it unpacks the whole package once, proves the version without
-/// writing into the release, replaces an earlier bare-binary install of the same version, and refuses a package that
-/// lacks the Code Mode host or holds another version.
-#[test]
-fn runtime_codex_unpacks_the_package_and_replaces_a_bare_install() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    let root = dir.join("opt/orbit-runtime");
-    let archive = |name: &str, version: &str, host: bool| {
-        let src = dir.join(format!("{name}.src"));
-        // Codex writes into its home on start; the stub does too, so a release folder that gains files fails below.
-        write_exec(
-            &src.join("bin/codex"),
-            &format!("#!/bin/sh\nmkdir -p \"$CODEX_HOME/tmp\"\necho codex-cli {version}\n"),
-        );
-        if host {
-            write_exec(&src.join("bin/codex-code-mode-host"), "#!/bin/sh\n");
+/// What the last version check saw: its environment's names and its home, which no longer exists.
+fn assert_isolated_check(env_log: &Path) {
+    let env = fs::read_to_string(env_log).unwrap();
+    let mut home = None;
+    for line in env.lines() {
+        let (name, value) = line.split_once('=').unwrap();
+        assert!(CHECK_ENV.contains(&name), "the check saw {name}");
+        if name == "HOME" {
+            home = Some(value.to_owned());
         }
-        write_exec(&src.join("codex-path/rg"), "#!/bin/sh\n");
-        fs::write(src.join("codex-package.json"), "{}\n").unwrap();
-        let path = dir.join(name);
-        tar(&["-czf"], &path, &src, ".");
-        path
-    };
-    let release = root.join("codex/0.177.1");
-    // An earlier install: the bare binary alone, which a running Codex may still use.
-    write_exec(
-        &release.join("codex"),
-        "#!/bin/sh\necho codex-cli 0.177.1\n",
-    );
-
-    let broken = archive("no-host.tar.gz", "0.177.1", false);
-    let out = run_script(
-        CODEX,
-        &[root.to_str().unwrap(), "0.177.1", broken.to_str().unwrap()],
-    );
-    assert!(!out.status.success());
+    }
+    let home = home.expect("the check had a HOME");
+    assert_ne!(Some(home.as_str()), std::env::var("HOME").ok().as_deref());
     assert!(
-        release.join("codex").exists(),
-        "a refused package leaves the earlier install"
+        !Path::new(&home).exists(),
+        "the scratch home {home} is removed"
     );
-    assert!(!root.join("codex/.0.177.1.stage").exists());
+    fs::remove_file(env_log).unwrap();
+}
 
-    let good = archive("codex.tar.gz", "0.177.1", true);
-    let args = [root.to_str().unwrap(), "0.177.1", good.to_str().unwrap()];
-    let out = run_script(CODEX, &args);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "changed");
-    let mut entries: Vec<_> = fs::read_dir(&release)
+fn sha256(path: &Path) -> String {
+    super::super::check::hex(&Sha256::digest(fs::read(path).unwrap()))
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+fn owner(path: &Path) -> u32 {
+    std::os::unix::fs::MetadataExt::uid(&fs::symlink_metadata(path).unwrap())
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
-    entries.sort();
-    assert_eq!(
-        entries,
-        ["bin", "codex-package.json", "codex-path"],
-        "the release folder holds the package alone"
-    );
-    assert!(release.join("bin/codex-code-mode-host").exists());
-    assert!(!root.join("codex/.0.177.1.old").exists());
-    assert_eq!(
-        String::from_utf8_lossy(&run_script(CODEX, &args).stdout).trim(),
-        "unchanged"
-    );
+    names.sort();
+    names
+}
 
-    let wrong = archive("wrong.tar.gz", "0.176.0", true);
-    let out = run_script(
-        CODEX,
-        &[root.to_str().unwrap(), "0.177.2", wrong.to_str().unwrap()],
+fn agent_cli_step(cli: AgentCli, root: &Path, version: &str, archive: &Path) -> Step {
+    Step::RuntimeAgentCli {
+        cli,
+        root: root.to_str().unwrap().to_owned(),
+        version: version.to_owned(),
+        archive: archive.to_str().unwrap().to_owned(),
+    }
+}
+
+/// Runs one agent CLI step through the role runner, as a converge does, and returns whether it changed anything.
+fn run_agent_cli(
+    cli: AgentCli,
+    root: &Path,
+    version: &str,
+    archive: &Path,
+) -> Result<bool, String> {
+    let report = super::super::runner::run(&[agent_cli_step(cli, root, version, archive)])?;
+    Ok(report[0]["changed"].as_bool().unwrap())
+}
+
+/// Claude Code through the runner: a fresh install, a repeat, a retry after an interrupted run, an upgrade beside the
+/// live release, and refusals of a wrong version, an incomplete or unsafe archive and a publish that cannot land, each
+/// of which leaves the live release, `current` and the staging name as they were.
+#[test]
+fn claude_code_installs_once_upgrades_beside_the_live_release_and_refuses_bad_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let root = dir.join("opt/orbit-runtime");
+    let env_log = dir.join("claude.env");
+    let archive = |name: &str, line: &str, build: &dyn Fn(&Path)| {
+        let src = dir.join(format!("{name}.src"));
+        write_exec(
+            &src.join("package/claude"),
+            &cli_stub(&env_log, &["CLAUDE_CONFIG_DIR"], line),
+        );
+        fs::write(src.join("package/package.json"), "{}").unwrap();
+        build(&src);
+        let path = dir.join(name);
+        tar(&["-czf"], &path, &src, "package");
+        (path, src.join("package/claude"))
+    };
+    let none = |_: &Path| {};
+    let claude =
+        |version: &str, archive: &Path| run_agent_cli(AgentCli::Claude, &root, version, archive);
+    let release = |version: &str| root.join("claude").join(version);
+    let stage = |version: &str| root.join(format!("claude/.{version}.stage"));
+
+    // Fresh install: the binary alone, sealed, checked in a scratch home.
+    let (v1, v1_binary) = archive("v1.tgz", "2.1.337 (Claude Code)", &none);
+    assert_eq!(claude("2.1.337", &v1), Ok(true));
+    assert_eq!(names(&release("2.1.337")), ["claude"]);
+    let installed = release("2.1.337").join("claude");
+    assert_eq!(sha256(&installed), sha256(&v1_binary));
+    assert_eq!(mode(&installed), 0o755);
+    assert_eq!(mode(&release("2.1.337")), 0o755);
+    // SAFETY: `geteuid` returns this process's effective user id and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    assert_eq!(owner(&installed), me);
+    assert!(!stage("2.1.337").exists());
+    assert_isolated_check(&env_log);
+
+    // A repeat changes nothing and runs nothing.
+    assert_eq!(claude("2.1.337", &v1), Ok(false));
+    assert!(!env_log.exists(), "a complete release is not checked again");
+
+    // A run interrupted before its rename left only its staging folder: the retry starts that over.
+    let (v2, v2_binary) = archive("v2.tgz", "2.1.338 (Claude Code)", &none);
+    fs::create_dir_all(stage("2.1.338").join("package")).unwrap();
+    fs::write(stage("2.1.338").join("claude"), "partial").unwrap();
+    assert_eq!(claude("2.1.338", &v2), Ok(true));
+    assert_eq!(
+        sha256(&release("2.1.338").join("claude")),
+        sha256(&v2_binary)
     );
-    assert!(!out.status.success());
-    assert!(!root.join("codex/0.177.2").exists());
-    assert!(!root.join("codex/.0.177.2.stage").exists());
+    assert!(!stage("2.1.338").exists());
+    assert_eq!(
+        sha256(&installed),
+        sha256(&v1_binary),
+        "the upgrade leaves the earlier release"
+    );
+    symlink("2.1.338", root.join("claude/current")).unwrap();
+
+    // Refusals: nothing published, nothing staged, `current` unchanged. A failing step stops the run before the link
+    // that would name its release.
+    let (wrong, _) = archive("wrong.tgz", "2.1.336 (Claude Code)", &none);
+    let (silent, _) = archive("silent.tgz", "", &none);
+    let (unsafe_link, _) = archive("link.tgz", "", &|src| {
+        fs::remove_file(src.join("package/claude")).unwrap();
+        symlink("/usr/bin/true", src.join("package/claude")).unwrap();
+    });
+    let (missing, _) = archive("missing.tgz", "", &|src| {
+        fs::remove_file(src.join("package/claude")).unwrap();
+    });
+    let refused = [
+        (wrong.as_path(), "holds 2.1.336 (Claude Code)"),
+        (silent.as_path(), "holds "),
+        (unsafe_link.as_path(), "does not unpack"),
+        (missing.as_path(), "has no package/claude"),
+    ];
+    let later = dir.join("later-step");
+    fs::write(&later, "").unwrap();
+    for (bad, why) in refused {
+        let error = super::super::runner::run(&[
+            agent_cli_step(AgentCli::Claude, &root, "2.1.339", bad),
+            // Stands in for the link flip that follows in the plan: a step a non-root test may run.
+            Step::Remove {
+                path: later.to_str().unwrap().to_owned(),
+            },
+        ])
+        .unwrap_err();
+        assert!(error.contains(why), "{}: {error}", bad.display());
+        assert!(!release("2.1.339").exists());
+        assert!(!stage("2.1.339").exists());
+        assert!(later.exists(), "the run stops at the failing step");
+        assert_eq!(
+            fs::read_link(root.join("claude/current")).unwrap(),
+            Path::new("2.1.338")
+        );
+        let _ = fs::remove_file(&env_log);
+    }
+
+    // A publish that cannot land (something else holds the release's name) keeps that and leaves no staging folder.
+    let (v4, _) = archive("v4.tgz", "2.1.340 (Claude Code)", &none);
+    fs::write(release("2.1.340"), "not a release").unwrap();
+    let error = claude("2.1.340", &v4).unwrap_err();
+    assert!(error.contains("publish"), "{error}");
+    assert_eq!(fs::read(release("2.1.340")).unwrap(), b"not a release");
+    assert!(!stage("2.1.340").exists());
+}
+
+/// Codex through the runner: the whole package replaces an earlier bare-binary install of its version in one exchange
+/// (an open handle on the old binary keeps working), a repeat changes nothing, a release that lost its manifest is
+/// published again, an upgrade lands beside the live release, and an incomplete, duplicated, unsafe or wrong package or
+/// a publish that cannot land leaves the live install usable.
+#[test]
+fn codex_installs_the_whole_package_replaces_a_bare_install_and_keeps_the_live_one_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let root = dir.join("opt/orbit-runtime");
+    let env_log = dir.join("codex.env");
+    let archive = |name: &str, line: &str, build: &dyn Fn(&Path)| {
+        let src = dir.join(format!("{name}.src"));
+        write_exec(
+            &src.join("bin/codex"),
+            &cli_stub(&env_log, &["CODEX_HOME"], line),
+        );
+        write_exec(
+            &src.join("bin/codex-code-mode-host"),
+            "#!/bin/sh\necho host\n",
+        );
+        write_exec(&src.join("bin/codex-exec-server"), "#!/bin/sh\necho exec\n");
+        write_exec(&src.join("codex-path/rg"), "#!/bin/sh\necho rg\n");
+        fs::set_permissions(src.join("codex-path/rg"), fs::Permissions::from_mode(0o700)).unwrap();
+        write_exec(
+            &src.join("codex-resources/bwrap"),
+            "#!/bin/sh\necho bwrap\n",
+        );
+        fs::write(src.join("codex-resources/voice.json"), "{\"voice\":1}\n").unwrap();
+        fs::set_permissions(
+            src.join("codex-resources/voice.json"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        fs::write(src.join("codex-package.json"), "{\"layoutVersion\":1}\n").unwrap();
+        build(&src);
+        let path = dir.join(name);
+        tar(&["-czf"], &path, &src, ".");
+        (path, src)
+    };
+    let none = |_: &Path| {};
+    let codex =
+        |version: &str, archive: &Path| run_agent_cli(AgentCli::Codex, &root, version, archive);
+    let release = |version: &str| root.join("codex").join(version);
+    let stage = |version: &str| root.join(format!("codex/.{version}.stage"));
+    const PARTS: [&str; 7] = [
+        "bin/codex",
+        "bin/codex-code-mode-host",
+        "bin/codex-exec-server",
+        "codex-path/rg",
+        "codex-resources/bwrap",
+        "codex-resources/voice.json",
+        "codex-package.json",
+    ];
+
+    // An earlier install: the bare binary alone, which a running Codex holds open.
+    let bare = release("0.177.1").join("codex");
+    write_exec(&bare, "#!/bin/sh\necho codex-cli 0.177.1\n");
+    let mut running = fs::File::open(&bare).unwrap();
+
+    let refused_while_bare = [
+        (
+            archive("no-host.tgz", "codex-cli 0.177.1", &|src| {
+                fs::remove_file(src.join("bin/codex-code-mode-host")).unwrap();
+            }),
+            "has no bin/codex-code-mode-host",
+        ),
+        (
+            archive("plain-host.tgz", "codex-cli 0.177.1", &|src| {
+                let host = src.join("bin/codex-code-mode-host");
+                fs::set_permissions(&host, fs::Permissions::from_mode(0o644)).unwrap();
+            }),
+            "has no bin/codex-code-mode-host",
+        ),
+        (
+            archive("escape.tgz", "codex-cli 0.177.1", &|src| {
+                symlink("../../../../etc/passwd", src.join("codex-path/passwd")).unwrap();
+            }),
+            "outside the folder",
+        ),
+        (
+            archive("wrong.tgz", "codex-cli 0.176.0", &none),
+            "holds codex-cli 0.176.0",
+        ),
+    ];
+    for ((bad, _), why) in &refused_while_bare {
+        let error = codex("0.177.1", bad).unwrap_err();
+        assert!(error.contains(why), "{}: {error}", bad.display());
+        assert_eq!(
+            names(&release("0.177.1")),
+            ["codex"],
+            "the bare install stays"
+        );
+        assert!(!stage("0.177.1").exists());
+        let _ = fs::remove_file(&env_log);
+    }
+    // A package that names one file twice is refused too.
+    let (_, src) = archive("dup.src.tgz", "codex-cli 0.177.1", &none);
+    let duplicated = dir.join("dup.tgz");
+    assert!(
+        Command::new("tar")
+            .arg("-czf")
+            .arg(&duplicated)
+            .arg("-C")
+            .arg(&src)
+            .args([
+                "bin",
+                "codex-path",
+                "codex-resources",
+                "codex-package.json",
+                "codex-package.json"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let error = codex("0.177.1", &duplicated).unwrap_err();
+    assert!(error.contains("appears twice"), "{error}");
+    assert_eq!(names(&release("0.177.1")), ["codex"]);
+
+    // The package replaces the bare install in one exchange; the open binary still reads.
+    let (good, good_src) = archive("good.tgz", "codex-cli 0.177.1", &none);
+    assert_eq!(codex("0.177.1", &good), Ok(true));
+    assert_eq!(
+        names(&release("0.177.1")),
+        ["bin", "codex-package.json", "codex-path", "codex-resources"]
+    );
+    for part in PARTS {
+        assert_eq!(
+            sha256(&release("0.177.1").join(part)),
+            sha256(&good_src.join(part)),
+            "{part}"
+        );
+    }
+    assert_eq!(mode(&release("0.177.1").join("codex-path/rg")), 0o755);
+    assert_eq!(
+        mode(&release("0.177.1").join("codex-resources/voice.json")),
+        0o644
+    );
+    assert_eq!(mode(&release("0.177.1").join("codex-package.json")), 0o644);
+    assert_eq!(mode(&release("0.177.1").join("bin")), 0o755);
+    assert!(!stage("0.177.1").exists());
+    let mut old = String::new();
+    std::io::Read::read_to_string(&mut running, &mut old).unwrap();
+    assert!(old.contains("codex-cli 0.177.1"));
+    assert_isolated_check(&env_log);
+
+    // A repeat changes nothing; a release that lost its manifest is unpacked and exchanged again.
+    assert_eq!(codex("0.177.1", &good), Ok(false));
+    assert!(!env_log.exists());
+    fs::remove_file(release("0.177.1").join("codex-package.json")).unwrap();
+    assert_eq!(codex("0.177.1", &good), Ok(true));
+    for part in PARTS {
+        assert_eq!(
+            sha256(&release("0.177.1").join(part)),
+            sha256(&good_src.join(part)),
+            "{part}"
+        );
+    }
+    let _ = fs::remove_file(&env_log);
+    symlink("0.177.1", root.join("codex/current")).unwrap();
+
+    // An upgrade lands beside the live release.
+    let (next, _) = archive("next.tgz", "codex-cli 0.178.0", &none);
+    assert_eq!(codex("0.178.0", &next), Ok(true));
+    assert_eq!(
+        sha256(&release("0.177.1").join("bin/codex")),
+        sha256(&good_src.join("bin/codex"))
+    );
+    let _ = fs::remove_file(&env_log);
+
+    // A publish that cannot land keeps what holds the name, and `current` still names the live release.
+    let (blocked, _) = archive("blocked.tgz", "codex-cli 0.179.0", &none);
+    fs::write(release("0.179.0"), "not a release").unwrap();
+    let error = codex("0.179.0", &blocked).unwrap_err();
+    assert!(error.contains("not a folder"), "{error}");
+    assert_eq!(fs::read(release("0.179.0")).unwrap(), b"not a release");
+    assert!(!stage("0.179.0").exists());
+    assert_eq!(
+        fs::read_link(root.join("codex/current")).unwrap(),
+        Path::new("0.177.1")
+    );
+}
+
+/// The pinned Claude Code and Codex archives, installed as root through the runner in a scratch runtime root with the
+/// links the plan flips after them: every step changes once, a repeat changes nothing, a release that lost its
+/// manifest is exchanged again, and a bare Codex install is replaced. Opt-in: set `ORBIT_TEST_AGENT_CLI_ARCHIVES` to
+/// a folder holding the pinned archives named by their SHA-256 (the runtime parts cache), in a throwaway guest.
+#[test]
+#[ignore = "needs root and the pinned archives in ORBIT_TEST_AGENT_CLI_ARCHIVES; run in a throwaway guest"]
+fn real_pinned_agent_clis_install_as_root_through_the_runner() {
+    let archives = std::env::var("ORBIT_TEST_AGENT_CLI_ARCHIVES")
+        .expect("ORBIT_TEST_AGENT_CLI_ARCHIVES names the runtime parts cache");
+    // SAFETY: `geteuid` returns this process's effective user id and cannot fail.
+    assert_eq!(
+        unsafe { libc::geteuid() },
+        0,
+        "the real install runs as root"
+    );
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("opt/orbit-runtime");
+    let r = root.to_str().unwrap();
+    let archive = |pin: &pins::Artifact| {
+        let path = Path::new(&archives).join(pin.sha256);
+        assert_eq!(sha256(&path), pin.sha256, "{}", path.display());
+        path
+    };
+    let clis = [
+        (
+            AgentCli::Claude,
+            pins::CLAUDE_CODE_VERSION,
+            archive(&pins::CLAUDE_CODE),
+            "claude",
+        ),
+        (
+            AgentCli::Codex,
+            pins::CODEX_VERSION,
+            archive(&pins::CODEX),
+            "bin/codex",
+        ),
+    ];
+    let mut steps = vec![Step::Dir(Owned::root(format!("{r}/bin"), 0o755))];
+    for (cli, version, archive, binary) in &clis {
+        let folder = cli.folder();
+        steps.extend([
+            agent_cli_step(*cli, &root, version, archive),
+            link(format!("{r}/{folder}/current"), *version),
+            link(
+                format!("{r}/bin/{folder}"),
+                format!("../{folder}/current/{binary}"),
+            ),
+        ]);
+    }
+    let changed = |report: Vec<serde_json::Value>| -> Vec<bool> {
+        report
+            .iter()
+            .map(|s| s["changed"].as_bool().unwrap())
+            .collect()
+    };
+
+    let started = std::time::Instant::now();
+    assert_eq!(
+        changed(super::super::runner::run(&steps).unwrap()),
+        [true; 7],
+        "a fresh root changes every step"
+    );
+    eprintln!("fresh install: {:?}", started.elapsed());
+    for (cli, version, _, _) in &clis {
+        let release = root.join(cli.folder()).join(version);
+        let mut pending = vec![release.clone()];
+        while let Some(path) = pending.pop() {
+            assert_eq!(owner(&path), 0, "{} is root's", path.display());
+            assert_eq!(
+                mode(&path) & 0o022,
+                0,
+                "{} is writable by its owner alone",
+                path.display()
+            );
+            if fs::symlink_metadata(&path).unwrap().is_dir() {
+                pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            }
+        }
+        assert!(
+            !root
+                .join(format!("{}/.{version}.stage", cli.folder()))
+                .exists()
+        );
+    }
+    assert_eq!(
+        names(&root.join("claude").join(pins::CLAUDE_CODE_VERSION)),
+        ["claude"]
+    );
+    let codex = root.join("codex").join(pins::CODEX_VERSION);
+    for part in [
+        "bin/codex",
+        "bin/codex-code-mode-host",
+        "codex-path/rg",
+        "codex-resources/bwrap",
+    ] {
+        assert_eq!(mode(&codex.join(part)) & 0o111, 0o111, "{part} runs");
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(codex.join("codex-package.json")).unwrap()).unwrap();
+    assert_eq!(manifest["version"], pins::CODEX_VERSION);
+    // Each live link resolves to the pinned version, run the way a container's PATH runs it.
+    for (cli, expected) in [
+        (
+            "claude",
+            format!("{} (Claude Code)", pins::CLAUDE_CODE_VERSION),
+        ),
+        ("codex", format!("codex-cli {}", pins::CODEX_VERSION)),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let out = Command::new(root.join("bin").join(cli))
+            .arg("--version")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .env("CLAUDE_CONFIG_DIR", home.path())
+            .env("CODEX_HOME", home.path())
+            .env("DISABLE_AUTOUPDATER", "1")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), expected);
+    }
+
+    let started = std::time::Instant::now();
+    assert_eq!(
+        changed(super::super::runner::run(&steps).unwrap()),
+        [false; 7]
+    );
+    eprintln!("repeat: {:?}", started.elapsed());
+
+    let digest = sha256(&codex.join("bin/codex"));
+    fs::remove_file(codex.join("codex-package.json")).unwrap();
+    assert_eq!(
+        changed(super::super::runner::run(&steps).unwrap()),
+        [false, false, false, false, true, false, false],
+        "a release that lost its manifest is unpacked again, and only that"
+    );
+    assert_eq!(sha256(&codex.join("bin/codex")), digest);
+
+    // A bare install of the pinned version is exchanged for the whole package.
+    fs::remove_dir_all(&codex).unwrap();
+    write_exec(&codex.join("codex"), "#!/bin/sh\n");
+    let started = std::time::Instant::now();
+    assert!(changed(super::super::runner::run(&steps).unwrap())[4]);
+    eprintln!("bare exchange: {:?}", started.elapsed());
+    assert!(!codex.join("codex").exists());
+    assert_eq!(sha256(&codex.join("bin/codex")), digest);
 }
