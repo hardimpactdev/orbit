@@ -31,6 +31,8 @@ use super::{Settings, Step, access, egress, fetch, pins, render, runner, runtime
 use crate::executor::schedules::reporter;
 use runtime::Flavor;
 
+pub(crate) mod pkg_cache;
+
 const PREPARE: &str = include_str!("../../../../../node/instances/image-prepare.sh");
 
 /// The stock image the Instance image starts from (Orbit's `ubuntu-26.04-instance-stock`).
@@ -1355,21 +1357,7 @@ fn runtime_mount_problems(
 
 /// A container's init process's mount table, read from the node: its `pid` from Incus, then `/proc/<pid>/mountinfo`.
 fn container_mountinfo(local: &Local, project: &str, name: &str) -> Result<Option<String>, String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let Some(state) = local
-        .query_optional::<Value>(
-            &format!("/1.0/instances/{name}/state?project={project}"),
-            deadline,
-        )
-        .map_err(|f| format!("{}: {}", f.code, f.detail))?
-    else {
-        return Ok(None);
-    };
-    let Some(pid) = state
-        .get("pid")
-        .and_then(Value::as_u64)
-        .filter(|pid| *pid > 0)
-    else {
+    let Some(pid) = container_pid(local, project, name)? else {
         return Ok(None);
     };
     match std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) {
@@ -1381,6 +1369,24 @@ fn container_mountinfo(local: &Local, project: &str, name: &str) -> Result<Optio
         }
         Err(error) => Err(format!("read /proc/{pid}/mountinfo: {error}")),
     }
+}
+
+/// The node's pid of a container's init process from Incus, or `None` when the container is missing or stopped.
+fn container_pid(local: &Local, project: &str, name: &str) -> Result<Option<u64>, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let Some(state) = local
+        .query_optional::<Value>(
+            &format!("/1.0/instances/{name}/state?project={project}"),
+            deadline,
+        )
+        .map_err(|f| format!("{}: {}", f.code, f.detail))?
+    else {
+        return Ok(None);
+    };
+    Ok(state
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid > 0))
 }
 
 /// The Incus side of a container host, as Orbit's `instance-host.yml`, `instance-egress.yml`,
@@ -1589,119 +1595,17 @@ pub(crate) fn ensure_prepare_profile(
     orbit_incus::profile_ensure(&request).map_err(|f| format!("{}: {}", f.code, f.detail))
 }
 
-/// Initializes `/srv/orbit-cache/{composer,npm,bun,pnpm}` once (guarded by `.initialized-v1` so
-/// subsequent wakes avoid redundant `install`/`setfacl` calls), then spawns a detached,
-/// non-blocking `flock -n /srv/orbit-cache/.prune.lock` pass (throttled every 24 hours, stamping
-/// `.last-prune` BEFORE cleanup) that prunes ONLY stale immutable Composer archive files
-/// (`*.zip`, `*.tar.gz`, `*.tgz`, `*.tar`) under `/srv/orbit-cache/composer/files/` older than
-/// 30 days and empty subdirectories there. Active extracted Bun/pnpm/npm trees are never mutated
-/// in place; their size is bounded by the ZFS volume quota.
-const PKG_CACHE_PREPARE_SCRIPT: &str = r#"cache=$1
-max_age_days=$2
-interval_mins=$3
-shift 3
-[ -d "$cache" ] || exit 0
-init_marker="$cache/.initialized-v1"
-needs_init=0
-if [ ! -f "$init_marker" ]; then
-    needs_init=1
-else
-    for sub in "$@"; do
-        if [ ! -d "$cache/$sub" ]; then
-            needs_init=1
-            break
-        fi
-    done
-fi
-if [ "$needs_init" -eq 1 ]; then
-    if [ "$(id -u)" -eq 0 ]; then
-        install -d -o agent -g www-data -m 2770 "$cache"
-        for sub in "$@"; do
-            install -d -o agent -g www-data -m 2770 "$cache/$sub"
-        done
-        if command -v setfacl >/dev/null 2>&1; then
-            setfacl -m u:agent:rwX,g:www-data:rwX -m d:u::rwX,d:u:agent:rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- "$cache" || true
-            for sub in "$@"; do
-                setfacl -m u:agent:rwX,g:www-data:rwX -m d:u::rwX,d:u:agent:rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- "$cache/$sub" || true
-            done
-        fi
-        : > "$init_marker" 2>/dev/null || true
-        chown agent:www-data "$init_marker" 2>/dev/null || true
-        chmod 0660 "$init_marker" 2>/dev/null || true
-    else
-        for sub in "$@"; do
-            mkdir -p "$cache/$sub"
-        done
-        : > "$init_marker" 2>/dev/null || true
-    fi
-fi
-stamp="$cache/.last-prune"
-if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +"$interval_mins" 2>/dev/null)" ]; then
-    exit 0
-fi
-lock="$cache/.prune.lock"
-if command -v flock >/dev/null 2>&1; then
-    nohup flock -n "$lock" sh -eu -c '
-        cache=$1
-        max_age_days=$2
-        interval_mins=$3
-        stamp="$cache/.last-prune"
-        if [ -f "$stamp" ] && [ -z "$(find "$stamp" -mmin +"$interval_mins" 2>/dev/null)" ]; then
-            exit 0
-        fi
-        : > "$stamp" 2>/dev/null || true
-        if [ "$(id -u)" -eq 0 ]; then
-            chown agent:www-data "$stamp" 2>/dev/null || true
-            chmod 0660 "$stamp" 2>/dev/null || true
-        fi
-        composer_files="$cache/composer/files"
-        if [ -d "$composer_files" ]; then
-            find "$composer_files" -type f \( -name "*.zip" -o -name "*.tar.gz" -o -name "*.tgz" -o -name "*.tar" \) -mtime +"$max_age_days" -delete 2>/dev/null || true
-            find "$composer_files" -mindepth 1 -type d -empty -delete 2>/dev/null || true
-        fi
-    ' sh "$cache" "$max_age_days" "$interval_mins" </dev/null >/dev/null 2>&1 &
-fi"#;
-
-/// Best-effort helper to initialize `/srv/orbit-cache/{composer,npm,bun,pnpm}` inside a running
-/// container and kick off detached throttled Composer archive cleanup. Never fails the caller:
-/// errors are logged with `tracing::warn!` and ignored.
+/// Best-effort preparation of `/srv/orbit-cache/{composer,npm,bun,pnpm}` inside a running
+/// container, with its detached throttled Composer archive prune ([`pkg_cache`]). Never fails the
+/// caller: errors are logged with `tracing::warn!` and ignored.
 pub(crate) fn prepare_pkg_cache(project: &str, name: &str) {
-    let _ = prepare_pkg_cache_with(project, name, |argv| {
-        crate::executor::instance::incus::exec(project, name, 30, argv)
-    });
-}
-
-/// Runs the package-cache preparation script through `exec_fn`, logging a warning and returning
-/// `false` on error instead of propagating failure.
-pub(crate) fn prepare_pkg_cache_with(
-    project: &str,
-    name: &str,
-    exec_fn: impl FnOnce(&[&str]) -> Result<String, String>,
-) -> bool {
-    let max_age = PKG_CACHE_MAX_AGE_DAYS.to_string();
-    let interval = PKG_CACHE_TRIM_INTERVAL_MINS.to_string();
-    let mut argv = vec![
-        "sh",
-        "-eu",
-        "-c",
-        PKG_CACHE_PREPARE_SCRIPT,
-        "sh",
-        PKG_CACHE_MOUNT,
-        &max_age,
-        &interval,
-    ];
-    argv.extend(PKG_CACHE_SUBDIRS);
-    match exec_fn(&argv) {
-        Ok(_) => true,
-        Err(error) => {
-            tracing::warn!(
-                %project,
-                container = %name,
-                %error,
-                "failed to prepare shared package cache; continuing"
-            );
-            false
-        }
+    if let Err(error) = pkg_cache::prepare(project, name) {
+        tracing::warn!(
+            %project,
+            container = %name,
+            %error,
+            "failed to prepare shared package cache; continuing"
+        );
     }
 }
 
@@ -6476,256 +6380,5 @@ mod tests {
             del_prepare < del_vol && put_profile < del_vol && del_vol < del_proj,
             "{writes:?}"
         );
-    }
-
-    #[test]
-    fn prepare_pkg_cache_with_swallows_errors_and_never_fails_caller() {
-        let mut saw_argv = false;
-        let ok = prepare_pkg_cache_with("orbit-instances", "instance-1", |argv| {
-            saw_argv = argv.contains(&PKG_CACHE_MOUNT) && argv.contains(&"pnpm");
-            Err("incus.operation_timeout: exec timed out".into())
-        });
-        assert!(saw_argv);
-        assert!(!ok);
-
-        assert!(prepare_pkg_cache_with(
-            "orbit-instances",
-            "instance-1",
-            |_| Ok(String::new())
-        ));
-    }
-
-    #[test]
-    fn pkg_cache_prepare_script_initializes_once_prunes_only_composer_archives_and_honors_flock() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("orbit-cache");
-        std::fs::create_dir_all(&cache).unwrap();
-
-        let wait_unlocked = || {
-            let lock = cache.join(".prune.lock");
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if let Ok(file) = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&lock)
-                {
-                    use std::os::unix::io::AsRawFd;
-                    // SAFETY: flock on a valid file descriptor is safe.
-                    let rc =
-                        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                    if rc == 0 {
-                        // SAFETY: release our test lock immediately.
-                        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-                        return;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            panic!("timed out waiting for detached prune lock");
-        };
-
-        let run = |interval_mins: &str| {
-            let out = std::process::Command::new("sh")
-                .args([
-                    "-eu",
-                    "-c",
-                    PKG_CACHE_PREPARE_SCRIPT,
-                    "sh",
-                    cache.to_str().unwrap(),
-                    "30",
-                    interval_mins,
-                ])
-                .args(PKG_CACHE_SUBDIRS)
-                .output()
-                .expect("run pkg cache prepare script");
-            assert!(
-                out.status.success(),
-                "stderr: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        // Stamp must be written before any `find ... -delete` runs.
-        let stamp_pos = PKG_CACHE_PREPARE_SCRIPT
-            .find(": > \"$stamp\"")
-            .expect("writes stamp");
-        let delete_pos = PKG_CACHE_PREPARE_SCRIPT
-            .find("-delete")
-            .expect("runs prune");
-        assert!(stamp_pos < delete_pos, "stamp must precede cleanup");
-
-        // First run creates all 4 subdirs, `.initialized-v1`, and detached `.last-prune`.
-        run("1440");
-        for sub in PKG_CACHE_SUBDIRS {
-            assert!(cache.join(sub).is_dir(), "missing {sub}");
-        }
-        assert!(cache.join(".initialized-v1").is_file());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !cache.join(".last-prune").is_file() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        wait_unlocked();
-        assert!(cache.join(".last-prune").is_file());
-
-        // Populate stale (>30d) files across Composer files, Composer repo, npm, bun, pnpm,
-        // plus a fresh Composer archive.
-        let old_archive_dir = cache.join("composer/files/old-vendor/pkg");
-        let fresh_archive_dir = cache.join("composer/files/new-vendor/pkg");
-        let composer_repo_dir = cache.join("composer/repo/https---repo.packagist.org");
-        let bun_tree = cache.join("bun/@scope/pkg@1.0.0");
-        let pnpm_tree = cache.join("pnpm/v3/files/ab");
-        let npm_tree = cache.join("npm/_cacache/content-v2/sha512");
-        for d in [
-            &old_archive_dir,
-            &fresh_archive_dir,
-            &composer_repo_dir,
-            &bun_tree,
-            &pnpm_tree,
-            &npm_tree,
-        ] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        let old_zip = old_archive_dir.join("stale.zip");
-        let old_targz = old_archive_dir.join("stale.tar.gz");
-        let fresh_zip = fresh_archive_dir.join("fresh.zip");
-        let old_repo_json = composer_repo_dir.join("packages.json");
-        let old_bun_file = bun_tree.join("index.js");
-        let old_pnpm_file = pnpm_tree.join("object");
-        let old_npm_file = npm_tree.join("blob");
-        for f in [
-            &old_zip,
-            &old_targz,
-            &fresh_zip,
-            &old_repo_json,
-            &old_bun_file,
-            &old_pnpm_file,
-            &old_npm_file,
-        ] {
-            std::fs::write(f, b"data").unwrap();
-        }
-        for old in [
-            &old_zip,
-            &old_targz,
-            &old_repo_json,
-            &old_bun_file,
-            &old_pnpm_file,
-            &old_npm_file,
-        ] {
-            let status = std::process::Command::new("touch")
-                .args(["-d", "40 days ago", old.to_str().unwrap()])
-                .status()
-                .expect("touch old file");
-            assert!(status.success());
-        }
-
-        // Within the throttle window, stale archives are not pruned yet.
-        run("1440");
-        wait_unlocked();
-        assert!(old_zip.is_file());
-
-        // Backdate `.last-prune`, hold `.prune.lock` exclusively, and verify non-blocking skip.
-        let backdate = || {
-            let status = std::process::Command::new("touch")
-                .args([
-                    "-d",
-                    "2 days ago",
-                    cache.join(".last-prune").to_str().unwrap(),
-                ])
-                .status()
-                .expect("backdate stamp");
-            assert!(status.success());
-        };
-        backdate();
-        let old_stamp_mtime = std::fs::metadata(cache.join(".last-prune"))
-            .unwrap()
-            .modified()
-            .unwrap();
-        {
-            use std::os::unix::io::AsRawFd;
-            let lock_file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(cache.join(".prune.lock"))
-                .unwrap();
-            // SAFETY: exclusive non-blocking flock held across the test run.
-            assert_eq!(
-                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-                0
-            );
-            run("1440");
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(old_zip.is_file(), "held lock must skip pruning");
-            assert_eq!(
-                std::fs::metadata(cache.join(".last-prune"))
-                    .unwrap()
-                    .modified()
-                    .unwrap(),
-                old_stamp_mtime,
-                "held lock must not advance stamp"
-            );
-            // SAFETY: release lock.
-            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
-        }
-
-        // With the lock free and stamp stale, ONLY stale Composer archives under `composer/files`
-        // (and empty dirs under `composer/files`) are pruned; Bun/pnpm/npm/repo trees stay intact.
-        run("1440");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while old_zip.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        wait_unlocked();
-        assert!(!old_zip.exists(), "stale composer .zip should be pruned");
-        assert!(
-            !old_targz.exists(),
-            "stale composer .tar.gz should be pruned"
-        );
-        assert!(
-            !old_archive_dir.exists(),
-            "empty composer/files subdir should be pruned"
-        );
-        assert!(fresh_zip.is_file(), "fresh composer archive must stay");
-        assert!(
-            old_repo_json.is_file(),
-            "composer repo metadata outside files/ must stay"
-        );
-        assert!(
-            old_bun_file.is_file(),
-            "live bun tree must never be mutated by mtime find"
-        );
-        assert!(
-            old_pnpm_file.is_file(),
-            "live pnpm store must never be mutated by mtime find"
-        );
-        assert!(
-            old_npm_file.is_file(),
-            "live npm cache must never be mutated by mtime find"
-        );
-        for sub in PKG_CACHE_SUBDIRS {
-            assert!(cache.join(sub).is_dir(), "top-level {sub} must stay");
-        }
-
-        // Missing mount directory is a clean no-op and never creates the directory.
-        let missing = dir.path().join("unmounted");
-        let out = std::process::Command::new("sh")
-            .args([
-                "-eu",
-                "-c",
-                PKG_CACHE_PREPARE_SCRIPT,
-                "sh",
-                missing.to_str().unwrap(),
-                "30",
-                "1440",
-            ])
-            .args(PKG_CACHE_SUBDIRS)
-            .output()
-            .expect("run unmounted");
-        assert!(out.status.success());
-        assert!(!missing.exists());
     }
 }

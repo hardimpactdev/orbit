@@ -180,6 +180,10 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         executor::processes::egress::run(mode)?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
+    if args.get(1).and_then(|arg| arg.to_str()) == Some(executor::roles::instances::pkg_cache::MODE)
+    {
+        return Ok(executor::roles::instances::pkg_cache::run());
+    }
     // Short host commands that systemd units run: WireGuard and the host zram swap.
     let host_command = args.get(1).and_then(|mode| mode.to_str()).filter(|mode| {
         matches!(
