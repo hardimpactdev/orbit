@@ -284,9 +284,22 @@ fn valid_https(url: &str) -> bool {
         && !url.contains(|c: char| c.is_whitespace() || c == '?' || c == '#')
 }
 
+/// An agent pin may also name the Gateway's own agent-asset download, with its `platform` query.
+fn valid_agent_url(url: &str) -> bool {
+    valid_https(url)
+        || (url.len() <= 2048
+            && !url.contains(char::is_whitespace)
+            && orbit_gateway_core::release_assets::is_pin_url(url))
+}
+
 fn check_release(release: &Release, core: bool) -> ApiResult<()> {
     let bad = |what: &str| Err(invalid("tool.release_invalid", format!("release: {what}")));
-    if !valid_https(&release.url) {
+    if core && !valid_agent_url(&release.url) {
+        return bad(
+            "url must be https, without a login, query or fragment, or a Gateway agent-asset download",
+        );
+    }
+    if !core && !valid_https(&release.url) {
         return bad("url must be https, without a login, query or fragment");
     }
     if release.sha256.len() != 64
