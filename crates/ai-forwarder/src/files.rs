@@ -21,7 +21,7 @@ pub const CODEX_USER_CONFIG: &str = "/home/agent/.codex/config.toml";
 /// (`/v1/models?client_version=`) only when the provider authenticates with `auth.command`; with `env_key` it shows its
 /// built-in list. The command prints `ROUTER_TOKEN`, which Codex inherits from the Conn Server, so the token never
 /// enters the file.
-fn codex_config(gateway: Ipv4Addr) -> String {
+pub fn codex_config(gateway: Ipv4Addr) -> String {
     format!(
         concat!(
             "# Managed by Orbit.\n",
