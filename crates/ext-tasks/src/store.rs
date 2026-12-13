@@ -764,6 +764,21 @@ pub(crate) async fn give_back_slot(task: i64) -> Result<bool> {
         > 0)
 }
 
+/// Releases the slot a task Instance held on `node` once core destroyed it: the Instance named `name` in `project`, as the
+/// task reserved it. A failed rollback destroy left the slot held; a later destroy that succeeds frees it. Returns
+/// whether a slot was released.
+pub(crate) async fn release_destroyed_slot(project: i64, name: &str, node: &str) -> Result<bool> {
+    Ok(sql("UPDATE task_instances SET slot_taken_at = NULL
+         WHERE name = ?2 AND host = ?3 AND slot_taken_at IS NOT NULL
+            AND task_id IN (SELECT id FROM tasks WHERE project_id = ?1)")?
+    .bind(project)
+    .bind(name)
+    .bind(node)
+    .update()
+    .await?
+        > 0)
+}
+
 /// A queued start's 1-based place in its host's queue, or none when it does not queue.
 pub(crate) async fn position(task: i64) -> Result<Option<i64>> {
     let Some(row) = sql("SELECT host, queued_at FROM task_instances
