@@ -1,0 +1,65 @@
+{
+  "source": "hardimpactdev/orbit-php@47c0ccc0be4969cc8be485233dc0933660fa0cec",
+  "published": [
+    {
+      "from": "apps/gateway/tests/Feature/Domain/Engine/EngineBusTest.php: publishes the committed revocation envelope",
+      "environment_id": "lab",
+      "generation": 2,
+      "subject": "orbit.conn.target.a51146d38077ff992eba84cf1d5e9b249073503eb74868699016153b031a38f7.2.revoked",
+      "payload": "{\"environment_id\":\"lab\",\"generation\":2,\"revision\":7,\"edge_ids\":[11,12]}"
+    },
+    {
+      "from": "apps/gateway/tests/Feature/Extensions/Conn/ConnManagedRevocationTest.php: sends the same revocation to Reverb even when JetStream fails",
+      "environment_id": "6f1c2e9a-3b4d-4c5e-8f60-718293a4b5c6",
+      "generation": 1,
+      "subject": "orbit.conn.target.b08d4262ec3f3e6939132aca9358a00b3ba385d0a4f208ecac71afe05f955c02.1.revoked",
+      "payload": "{\"environment_id\":\"6f1c2e9a-3b4d-4c5e-8f60-718293a4b5c6\",\"generation\":1,\"revision\":3,\"edge_ids\":[14]}"
+    }
+  ],
+  "subjects": [
+    {
+      "from": "apps/agent/crates/orbit-nats/src/subjects.rs: record_and_notice_subjects_match_their_stream_filters",
+      "environment_id": "a",
+      "generation": 2,
+      "subject": "orbit.conn.target.ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb.2.revoked"
+    },
+    {
+      "from": "apps/agent/crates/orbit-nats/src/subjects.rs: record_and_notice_subjects_match_their_stream_filters",
+      "environment_id": "a.1",
+      "generation": 2,
+      "subject": "orbit.conn.target.4a5f06ec672e3c2321239ec81dd50afa8a8059e0a55fb93607ac1e43a2bae990.2.revoked"
+    },
+    {
+      "from": "apps/agent/crates/orbit-nats/src/subjects.rs: record_and_notice_subjects_match_their_stream_filters",
+      "environment_id": "A_*>é",
+      "generation": 2,
+      "subject": "orbit.conn.target.9c635a0f48a81735a8322d58e27796c0c7aa128aa545b2b729d01ba272e97b10.2.revoked"
+    }
+  ],
+  "grant": {
+    "from": "apps/gateway/tests/Feature/Extensions/Conn/ConnManagedRevocationTest.php: binds realtime bus access to the serving peer, credential and generation; apps/gateway/app/Domain/Engine/NodeBusAccess.php",
+    "environment_id": "6f1c2e9a-3b4d-4c5e-8f60-718293a4b5c6",
+    "generation": 1,
+    "user": "conn-target:6f1c2e9a-3b4d-4c5e-8f60-718293a4b5c6:1",
+    "server_id": "NSERVER",
+    "client_id": 37,
+    "name": "conn-t-NSERVER-37",
+    "subscribe_allow": ["_INBOX.conn-t-NSERVER-37.>"],
+    "publish_allow": [
+      "nats.open.TARGET_NOTICES.conn-t-NSERVER-37.orbit.conn.target.b08d4262ec3f3e6939132aca9358a00b3ba385d0a4f208ecac71afe05f955c02.1.revoked",
+      "nats.INFO.TARGET_NOTICES.conn-t-NSERVER-37",
+      "nats.MSG.NEXT.TARGET_NOTICES.conn-t-NSERVER-37",
+      "relay.open.TARGET_NOTICES.conn-t-NSERVER-37.orbit.conn.target.b08d4262ec3f3e6939132aca9358a00b3ba385d0a4f208ecac71afe05f955c02.1.revoked",
+      "relay.INFO.TARGET_NOTICES.conn-t-NSERVER-37",
+      "relay.MSG.NEXT.TARGET_NOTICES.conn-t-NSERVER-37"
+    ],
+    "open_reply": "{\"name\":\"conn-t-NSERVER-37\"}",
+    "scope_pattern": "^orbit\\.conn\\.target\\.[0-9a-f]{64}\\.[1-9][0-9]*\\.revoked$"
+  },
+  "client": {
+    "from": "apps/agent/crates/orbit-nats/src/client.rs: Subscription::request, Subscription::pull",
+    "open_payload": "",
+    "pull_payload": "{\"batch\":1,\"expires\":2000000000}",
+    "request_timeout_secs": 5
+  }
+}

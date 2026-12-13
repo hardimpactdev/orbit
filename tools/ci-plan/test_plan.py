@@ -2,7 +2,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from plan import PROOF, Workspace, changed_paths, plan, run
+import surfaces
+from plan import PROOF, Workspace, changed_paths, inline_test_spans, orbit_jobs, outputs, plan, run
 
 NAMES = {
     "orbit-gateway": "crates/gateway",
@@ -54,6 +55,35 @@ class PlannerTests(unittest.TestCase):
         )
         return Workspace(root, {"packages": packages, "workspace_members": list(NAMES),
                                 "resolve": {"nodes": nodes}})
+
+    def test_the_core_yaml_nightly_updater_selects_only_its_check(self):
+        """The updater's sources and the files they include select its feature-enabled clippy and tests
+        only: no package, release, NATS or macOS job. Library changes stay conservative and select it too."""
+        from unittest.mock import patch
+        with patch.dict(NAMES, {"orbit-core-yaml": "crates/core-yaml"}), \
+                patch.dict(EDGES, {"orbit-agent": EDGES["orbit-agent"] + [("orbit-core-yaml", None)]}):
+            workspace = self.make_workspace(self.root / "nightly")
+        nightly = workspace.root / "crates/core-yaml/src/bin/nightly"
+        nightly.mkdir(parents=True)
+        (nightly / "main.rs").write_text('const RECIPE: &str = include_str!("recipe.json");\n')
+        for changed in ({"crates/core-yaml/src/bin/nightly/main.rs"}, {"crates/core-yaml/src/bin/nightly/recipe.json"},
+                        {"crates/core-yaml/src/bin/nightly/new_module.rs"}):
+            with self.subTest(changed=changed):
+                result = plan(workspace, None, changed)
+                self.assertEqual((result.packages, result.releases, result.nightly), ([], [], True))
+                self.assertEqual(orbit_jobs(result), {"rust"})
+                self.assertFalse(result.outputs()["rust"])
+        library = plan(workspace, None, {"crates/core-yaml/src/lib.rs"})
+        self.assertTrue(library.nightly)
+        self.assertTrue({"orbit-core-yaml", "orbit-agent"} <= set(library.packages))
+        self.assertIn("orbit-agent", library.releases)
+        self.assertEqual(orbit_jobs(library), {"rust", "nats", "macos-agent"})
+        mixed = plan(workspace, None, {"crates/core-yaml/src/bin/nightly/main.rs", "crates/macros/src/lib.rs"})
+        self.assertTrue(mixed.nightly)
+        self.assertNotIn("orbit-core-yaml", mixed.packages)
+        self.assertFalse(plan(workspace, None, {"crates/macros/src/lib.rs"}).nightly)
+        self.assertTrue(plan(workspace, None, set(), full=True).nightly)
+        self.assertTrue(plan(workspace, None, {"Cargo.lock"}).nightly)
 
     def test_normal_and_build_edges_propagate_transitively(self):
         result = plan(self.workspace, None, {"crates/macros/src/lib.rs"})
@@ -117,6 +147,55 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result.releases, [])
         result = plan(self.workspace, None, {"docs/openapi.json"})
         self.assertTrue(result.swamp)
+
+    def test_full_runs_every_orbit_check_without_releasing(self):
+        result = plan(self.workspace, None, set(), full=True)
+        self.assertEqual(set(result.packages), NAMES.keys() - {PROOF})
+        self.assertTrue(result.docs and result.swamp)
+        self.assertEqual(result.releases, [])
+
+    def test_contract_checkers_and_crates_release_nothing(self):
+        for path in ("contracts/check-gateway-api.sh", "contracts/check_boundaries.py",
+                     "contracts/target-notices/src/lib.rs", "contracts/gateway/v1.json"):
+            with self.subTest(path):
+                result = plan(self.workspace, None, {path})
+                self.assertEqual(result.packages, [])
+                self.assertEqual(result.releases, [])
+                self.assertTrue(result.swamp)
+
+    def test_fixtures_in_inline_test_modules_run_tests_without_a_release(self):
+        source = self.workspace.root / "crates/gateway/lib.rs"
+        source.write_text(source.read_text() + (
+            'const SERVED: &str = include_str!("../../contracts/served.json");\n'
+            "#[cfg(test)]\n#[allow(dead_code)]\nmod tests {\n"
+            '    const BRACE: &str = "}";\n'
+            "    // a stray } in a comment\n"
+            '    fn f() { let _ = include_str!("../../contracts/conn-me.json"); }\n'
+            "}\n"
+            'const AFTER: &str = include_str!("../../contracts/after.json");\n'))
+        result = plan(self.workspace, None, {"contracts/conn-me.json"})
+        self.assertIn("orbit-gateway", result.packages)
+        self.assertEqual(result.releases, [])
+        for path in ("contracts/served.json", "contracts/after.json"):
+            with self.subTest(path):
+                self.assertEqual(plan(self.workspace, None, {path}).releases, ["orbit-gateway"])
+
+    def test_inline_test_spans_skip_braces_in_literals_and_refuse_unbalanced_modules(self):
+        text = '#[cfg(test)]\nmod tests {\n    const S: &str = r#"}{"#;\n    const C: char = \'}\';\n}\nfn after() {}\n'
+        (span,) = inline_test_spans(text)
+        self.assertEqual(text[span[1]:span[1] + 2], "}\n")
+        self.assertLess(span[1], text.index("fn after"))
+        self.assertEqual(inline_test_spans("#[cfg(test)]\nmod tests {\n    fn f() {\n"), [])
+
+    def test_outputs_name_only_known_jobs_and_digest_the_plan(self):
+        orbit = plan(self.workspace, None, {"docs/start.mdx"})
+        conn = surfaces.Selection(conn_docs=True)
+        first = outputs(orbit, conn)
+        self.assertEqual(first["selected"], '["conn-checks","docs"]')
+        self.assertRegex(first["plan_digest"], r"^[0-9a-f]{16}$")
+        self.assertEqual(first["plan_digest"], outputs(orbit, conn)["plan_digest"])
+        conn.overlay = True
+        self.assertNotEqual(first["plan_digest"], outputs(orbit, conn)["plan_digest"])
 
     def test_diff_reports_both_rename_paths_and_deletions(self):
         repo = self.root / "repo"

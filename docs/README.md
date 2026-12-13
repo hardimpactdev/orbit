@@ -1,6 +1,6 @@
 # Orbit Docs
 
-Mintlify documentation site for Orbit.
+This site covers Orbit. For Conn or a cross-product change, start at the [repository documentation index](../README.md#documentation).
 
 ## Pages
 
@@ -15,7 +15,7 @@ Mintlify documentation site for Orbit.
 
 ## Local preview
 
-Run from `docs/`:
+Run in `docs/` in a Linux feature Instance.
 
 ```bash
 npx mint dev --port 5203

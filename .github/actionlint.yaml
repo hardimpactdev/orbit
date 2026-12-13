@@ -1,0 +1,8 @@
+# actionlint's runner list predates GitHub's ubuntu-26.04 image, which static-php.yml uses, and
+# GitHub's xcode-27 image (the GA macOS 27 arm64 runner), which every hosted Apple job uses. Both
+# are GitHub-hosted; this list only teaches actionlint the names. The hosted-only rules are
+# tools/ci-plan/test_workflows.py and conn/apps/server/tools/release (HOSTED_LABEL).
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - xcode-27

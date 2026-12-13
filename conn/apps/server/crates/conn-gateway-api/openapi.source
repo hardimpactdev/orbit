@@ -1,0 +1,5 @@
+# The Gateway document this crate is generated from: Orbit's docs/openapi.json in this monorepo,
+# the bytes the Gateway embeds and serves at GET /api/v1/openapi.json. The path is relative to
+# this crate. `--check` fails when the document's sha256 is not the pin.
+document = "../../../../../docs/openapi.json"
+sha256 = "017415a1b97bd192b17d654f1aa478bd55c39d48a660f2585688364b7ffe0951"

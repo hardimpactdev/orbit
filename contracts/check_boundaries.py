@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Checks the Cargo dependency boundary between the monorepo's Rust workspaces.
+
+It reads `cargo metadata --locked` for each workspace, so a stale lockfile fails too, and refuses:
+
+1. a package from a retired source (the orbit-php `orbit-nats` pin);
+2. a contract crate (under `contracts/`) with a path dependency outside `contracts/` or a git
+   dependency: a contract depends on no product implementation;
+3. a path dependency from one project (Orbit or Conn) into the other's tree: they meet only in
+   `contracts/`.
+
+Usage: python3 contracts/check_boundaries.py [--offline] [--root DIR]
+Exit status 0 when the boundary holds, 1 with one line per violation otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+# Each workspace manifest, relative to the repository root. `project_of` names its project.
+WORKSPACES = (
+    "Cargo.toml",
+    "contracts/Cargo.toml",
+    "conn/Cargo.toml",
+    "conn/apps/server/Cargo.toml",
+    "conn/apps/gpui/Cargo.toml",
+)
+CONTRACTS = Path("contracts")
+# Sources no workspace may resolve any longer, with the reason.
+RETIRED_SOURCES = {
+    "git+https://github.com/hardimpactdev/orbit-php": "the orbit-nats pin is retired; use contracts/",
+}
+
+
+def project_of(root: Path, manifest: Path) -> str:
+    """The project a manifest belongs to: contracts, conn or orbit."""
+    rel = manifest.resolve().relative_to(root)
+    if rel.parts[:1] == CONTRACTS.parts:
+        return "contracts"
+    if rel.parts[:1] == ("conn",):
+        return "conn"
+    return "orbit"
+
+
+def metadata(root: Path, manifest: str, offline: bool) -> dict:
+    command = ["cargo", "metadata", "--locked", "--format-version", "1", "--manifest-path", str(root / manifest)]
+    if offline:
+        command.append("--offline")
+    # Each workspace builds with its own pinned toolchain: run from its folder.
+    done = subprocess.run(command, cwd=(root / manifest).parent, capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RuntimeError(f"{manifest}: cargo metadata --locked failed:\n{done.stderr.strip()}")
+    return json.loads(done.stdout)
+
+
+def violations(root: Path, manifest: str, data: dict) -> list[str]:
+    """Every boundary violation in one workspace's metadata."""
+    found: list[str] = []
+    for package in data["packages"]:
+        source = package.get("source") or ""
+        for retired, reason in RETIRED_SOURCES.items():
+            if source.startswith(retired):
+                found.append(f"{manifest}: {package['name']} {package['version']} comes from {retired}: {reason}")
+        # Only the crates this checkout owns (members and path packages) declare boundary edges.
+        if source:
+            continue
+        own = project_of(root, Path(package["manifest_path"]))
+        for dependency in package["dependencies"]:
+            where = f"{manifest}: {package['name']} -> {dependency['name']}"
+            if own == "contracts" and (dependency.get("source") or "").startswith("git+"):
+                found.append(f"{where}: a contract crate may not use a git dependency")
+            path = dependency.get("path")
+            if not path:
+                continue
+            target = project_of(root, Path(path) / "Cargo.toml")
+            if own == "contracts" and target != "contracts":
+                found.append(f"{where}: a contract crate may depend on no product crate ({path})")
+            elif own != "contracts" and target not in (own, "contracts"):
+                found.append(f"{where}: {own} reaches into {target} ({path}); share it through contracts/")
+    return found
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--offline", action="store_true", help="pass --offline to cargo metadata")
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    args = parser.parse_args(argv)
+    root = args.root.resolve()
+    found: list[str] = []
+    for manifest in WORKSPACES:
+        try:
+            found += violations(root, manifest, metadata(root, manifest, args.offline))
+        except RuntimeError as error:
+            found.append(str(error))
+    for line in found:
+        print(line, file=sys.stderr)
+    if not found:
+        print(f"dependency boundary holds across {len(WORKSPACES)} workspaces")
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

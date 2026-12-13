@@ -1,10 +1,10 @@
 name: macOS IPC
 
+# OrbitCore's socket IPC tests and the onboarding state (apps/macos/scripts/test-ipc.sh). ci.yml calls
+# this workflow when its plan (tools/ci-plan) selects macos-ipc, so Required checks covers it for pull
+# requests, merge groups and main pushes.
 on:
-  pull_request:
-    paths:
-      - 'apps/macos/**'
-      - '.github/workflows/macos-ipc.yml'
+  workflow_call:
 
 permissions:
   contents: read
@@ -12,34 +12,18 @@ permissions:
 jobs:
   swift:
     name: Swift IPC and onboarding state
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 10
     steps:
+      - name: macOS 27 with its SDK
+        # Before checkout: the repository root exists, a job's default folder does not yet.
+        working-directory: .
+        run: |
+          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Test OrbitCore and compile the onboarding state
-        working-directory: apps/macos
-        run: |
-          set -eu
-          # The full app links a private DesignKit checkout. These targets use only the macOS SDK.
-          package="$RUNNER_TEMP/OrbitIPCTests"
-          mkdir -p "$package/Sources/OrbitApp"
-          cp -R Sources/OrbitCore "$package/Sources"
-          cp Sources/OrbitApp/{OrbitMark,OrbitState}.swift "$package/Sources/OrbitApp"
-          cp -R Tests "$package"
-          cat > "$package/Package.swift" <<'SWIFT'
-          // swift-tools-version: 6.2
-          import PackageDescription
-          let package = Package(
-              name: "OrbitIPCTests",
-              platforms: [.macOS(.v26)],
-              targets: [
-                  .target(name: "OrbitCore"),
-                  .target(name: "OrbitApp", dependencies: ["OrbitCore"]),
-                  .testTarget(name: "OrbitCoreTests", dependencies: ["OrbitCore"]),
-                  .testTarget(name: "OrbitAppTests", dependencies: ["OrbitApp"]),
-              ]
-          )
-          SWIFT
-          swift test --package-path "$package"
+        run: apps/macos/scripts/test-ipc.sh

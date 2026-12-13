@@ -1,0 +1,271 @@
+.m-list {
+  position: absolute;
+  inset: 0;
+  background: var(--color-screen);
+}
+.ios-filter-options + .ios-filter-options {
+  border-top: 1px solid var(--color-border);
+}
+.ios-filter-heading {
+  padding: 10px 14px 2px;
+  font-size: var(--m-text-xs);
+  color: var(--color-foreground-muted);
+}
+
+/* Rows match the Tasks rows: inset 8, padding 12/8/12/4; favicon + title on line 1, the details
+   under the title (favicon 20 + gap 12). */
+.m-row {
+  margin: 0 8px 4px;
+  padding: 12px 8px 12px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-radius: 12px;
+}
+.m-row-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  min-height: 23px;
+}
+.m-row-head > :first-child {
+  align-self: flex-start;
+  margin-top: 1.5px;
+}
+.m-row-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 16px;
+  line-height: 23px;
+  font-weight: 500;
+  color: var(--color-foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.m-row-meta {
+  padding-left: 32px;
+  font-size: var(--m-text-xs);
+  line-height: 17px;
+  color: var(--color-foreground-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.m-row-agent {
+  display: inline-flex;
+  vertical-align: -2px;
+}
+/* PR state colours and diff colours as on desktop's sidebar. */
+.m-row-pr {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: -1px;
+  gap: 3px;
+  color: var(--color-adaptive-emerald-700-300);
+}
+.m-row-pr[data-state="merged"] {
+  color: var(--color-adaptive-violet-600-400);
+}
+.m-row-pr[data-state="draft"] {
+  color: var(--color-foreground-muted);
+}
+.m-row-diff [data-kind="add"] {
+  color: var(--color-adaptive-emerald-700-300);
+}
+.m-row-diff [data-kind="del"] {
+  color: var(--color-adaptive-rose-600-400, #e5484d);
+}
+.m-row[data-recede="true"] .m-row-title {
+  font-weight: 400;
+  color: var(--color-foreground-muted);
+}
+.m-row[data-recede="true"] .m-favicon,
+.m-row[data-recede="true"] .m-row-meta {
+  opacity: 0.6;
+}
+
+.m-section {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  /* Label starts on the favicons' 12pt edge. */
+  margin: 16px 12px 6px;
+  color: var(--color-foreground-tertiary);
+}
+.m-section-label {
+  font-size: 14px;
+  line-height: 19px;
+  font-weight: 500;
+}
+.m-section-rule {
+  flex: 1;
+  height: 1px;
+  background: var(--color-border);
+}
+
+/* Subagents under their thread (lab-gpui decision, 2026-12-03). Each is its own 44pt row, as tall
+   as a thread row, 2pt apart. The title column starts 36pt in (4 inset + 20 favicon + 12 gap). */
+.m-thread-group {
+  margin-bottom: 4px;
+}
+.m-thread-group > .m-row {
+  margin-bottom: 0;
+}
+.m-subagent {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: calc(100% - 16px);
+  height: 44px;
+  margin: 2px 8px 0;
+  padding: 0 8px 0 36px;
+  border: 0;
+  border-radius: 12px;
+  background: none;
+  color: var(--color-foreground-muted);
+  font: inherit;
+  font-size: 16px;
+  line-height: 20px;
+  text-align: left;
+  cursor: pointer;
+}
+.m-subagent:active {
+  background: var(--m-hl6);
+}
+.m-subagent-mark {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+}
+.m-subagent-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Branches under the favicon (its centre is 14pt from the row edge), 8pt rounded elbows. Each
+   overlaps the one above past its corner so the trunk stays unbroken; the first starts 9pt below
+   the favicon. */
+.m-subagent::after {
+  content: "";
+  position: absolute;
+  left: 13.5px;
+  top: -32px;
+  width: 12px;
+  height: 54px;
+  box-sizing: border-box;
+  border-left: 1px solid color-mix(in srgb, var(--color-foreground-muted) 35%, var(--color-screen));
+  border-bottom: 1px solid color-mix(in srgb, var(--color-foreground-muted) 35%, var(--color-screen));
+  border-bottom-left-radius: 8px;
+  pointer-events: none;
+}
+.m-row + .m-subagent::after {
+  top: -9px;
+  height: 31px;
+}
+
+/* Thread rows are one line, as on desktop: project mark and title, no details line. 44pt, the
+   same height as a subagent row, and the title at the subagent title's size. */
+.m-thread-list .m-row {
+  height: 44px;
+  padding: 0 8px 0 4px;
+  justify-content: center;
+}
+.m-thread-list .m-row-head {
+  align-items: center;
+}
+.m-thread-list .m-row-head > :first-child {
+  align-self: center;
+  margin-top: 0;
+}
+.m-thread-list .m-row-title {
+  flex: 0 1 auto;
+  font-size: 16px;
+  line-height: 20px;
+}
+.m-thread-list .m-row:active {
+  background: var(--m-hl6);
+}
+/* Option B: the 12pt pin at the row's trailing edge, muted. */
+.m-row-pin {
+  flex: none;
+  margin-left: auto;
+  width: 12px;
+  height: 12px;
+  color: color-mix(in srgb, var(--color-foreground-muted) 65%, transparent);
+}
+.m-row-pin svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+/* Pinned divider: a light 1px line, 16pt above and below, inset to the rows' text edge. */
+.m-pinned-divider {
+  height: 1px;
+  margin: 12px 16px 16px;
+  background: color-mix(in srgb, var(--color-border) 45%, transparent);
+}
+/* Option A: "PINNED" in small caps, then a hairline to the edge, above the pinned threads. The
+   divider below them is the same hairline. */
+.m-pinned-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* Label starts on the project icons' left edge (8 inset + 4 padding); the count ends on the
+     rows' text edge (8 inset + 8 padding). */
+  margin: 12px 16px 12px 12px;
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-foreground-muted);
+}
+.m-thread-group + .m-pinned-heading {
+  margin-top: 24px;
+}
+.m-pinned-heading-count {
+  font-variant-numeric: tabular-nums;
+}
+.m-pinned-heading-rule {
+  flex: 1;
+  height: 1px;
+  background: color-mix(in srgb, var(--color-border) 45%, transparent);
+}
+
+/* A subagent's own working subagents: one row a level deeper (title column 68pt in), its branch
+   from the subagent's icon (centre 46pt in), the agent glyph and "N subagents". */
+.m-subagent-nested {
+  padding-left: 68px;
+}
+/* Same gaps as the main branch: the trunk starts 5pt below the subagent's icon and the elbow
+   stops 10.5pt before the agent icon. */
+.m-subagent-nested::after {
+  left: 45.5px;
+  /* The provider glyph is 18pt in a 20pt box: start 5pt below the glyph itself. */
+  top: -10px;
+  height: 32px;
+}
+/* The parent trunk runs on past a nested row to the next subagent. */
+.m-subagent-nested + .m-subagent:not(.m-subagent-nested)::after {
+  top: -78px;
+  height: 100px;
+}
+/* 18pt, the size of the provider icons, so the gap to the elbow reads the same. */
+.m-nested-agent-icon {
+  display: flex;
+  width: 18px;
+  height: 18px;
+  color: var(--color-foreground-muted);
+}
+.m-nested-agent-icon svg {
+  width: 100%;
+  height: 100%;
+}

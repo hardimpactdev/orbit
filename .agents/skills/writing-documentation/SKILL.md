@@ -16,9 +16,9 @@ Check `docs/docs.json` for navigation and `docs/openapi.json` for the HTTP API c
 
 ## Write as Orbit's own docs
 
-These pages are Orbit's documentation, and Orbit is the only product they describe. Write as if this repository is Orbit.
+These pages are Orbit's documentation, and Orbit is the only product they describe. Use the repository root as the working directory for Orbit. Conn docs and Conn diagrams have their own guides under `conn/`.
 
-- Use no product or project name other than Orbit. Never mention a rebuild, a port, a migration, slices, move steps, legacy behavior, or an old or new Orbit. Never compare the current behavior with an earlier Orbit in page text.
+- Use Orbit terminology for Orbit features. Name Conn when linking to the client or its own documentation. Never mention a rebuild, a port, a migration, slices, move steps, legacy behavior, or an old or new Orbit. Never compare the current behavior with an earlier Orbit in page text.
 - Use plain Orbit names: `orbit-agent`, `orbit-gateway`, `orbit.>` subjects, `.orbit` domains, `/opt/orbit-runtime`. Name prefixes that config adds for shared nodes never appear in docs.
 - A flow chart copied from an earlier Orbit chart may carry an `<Accordion title="Changes from Orbit">` under it that lists what changed. That note is the only place for such a comparison, and it uses only Orbit names.
 - Describe a planned endpoint with `<Note>This endpoint is being built.</Note>`, not by naming the project or plan that builds it.
@@ -31,7 +31,7 @@ Lead with what the reader wants to do, not how Orbit is built internally.
 - Open with a clear, concrete summary of what the feature does and when to use it.
 - Show the common path and a working example early, then cover options, configuration, limits, and error cases.
 - Explain shared rules once on their owning page and link to them.
-- Keep change history in Git and contributor workflow in `AGENTS.md` or `dev/`.
+- Keep change history in Git and contributor workflow in `AGENTS.orbit.md` or `dev/`.
 
 ## Writing style
 
@@ -72,7 +72,7 @@ Before finishing a draft or rewrite, make a tightening pass to strip AI-sounding
 
 ## Flow charts
 
-Each operation has one Mermaid chart, `docs/flows/<family>/<command>.mmd`. It is the contract its implementation and its Swamp proof follow (`AGENTS.md`, "Feature workflow"), so it is right before the code is written, and it changes before the code does.
+Each operation has one Mermaid chart, `docs/flows/<family>/<command>.mmd`. It is the contract its implementation and its Swamp proof follow (`AGENTS.orbit.md`, "Feature workflow"), so it is right before the code is written, and it changes before the code does.
 
 - Place a chart on a page with `<div className="flow-at" data-chart="<family>/<command>"></div>`.
 - `docs/flow.js` draws a subset of Mermaid's `sequenceDiagram`: `participant`, `Note over`, `alt`/`else`, `opt`, `loop`, `par`/`and`, `autonumber`, and the arrows `->>`, `-->>`, `-x`, `--x`, `-)` and `--)`. It drops any other line without an error, so the check below is what catches one.

@@ -1,0 +1,40 @@
+{
+  "id": 101,
+  "name": "conn-server tags: no update or deletion",
+  "target": "tag",
+  "source_type": "Repository",
+  "source": "hardimpactdev/orbit",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": {
+      "exclude": [],
+      "include": [
+        "refs/tags/conn-server-v*"
+      ]
+    }
+  },
+  "rules": [
+    {
+      "type": "update",
+      "parameters": {
+        "update_allows_fetch_and_merge": false
+      }
+    },
+    {
+      "type": "deletion"
+    }
+  ],
+  "node_id": "RRS_lACqUmVwb3NpdG9yec4AAAB1zgAAAGU",
+  "_links": {
+    "self": {
+      "href": "https://api.github.com/repos/hardimpactdev/orbit/rulesets/101"
+    },
+    "html": {
+      "href": "https://github.com/hardimpactdev/orbit/rules/101"
+    }
+  },
+  "created_at": "2026-12-10T09:00:00.000Z",
+  "updated_at": "2026-12-10T09:00:00.000Z",
+  "bypass_actors": [],
+  "current_user_can_bypass": "never"
+}

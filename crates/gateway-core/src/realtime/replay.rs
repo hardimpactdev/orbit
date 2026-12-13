@@ -71,11 +71,7 @@ pub async fn provision(
 ) -> ApiResult<Replay> {
     fn unavailable(error: impl std::fmt::Display) -> ApiError {
         tracing::warn!(%error, "provision event replay");
-        ApiError::new(
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "realtime.replay_unavailable",
-            "The realtime events stream is unavailable.",
-        )
+        replay_unavailable()
     }
 
     let prefix = &state.subject_prefix;
@@ -87,10 +83,7 @@ pub async fn provision(
     let retained = &events.cached_info().state;
     let after = after.unwrap_or(retained.last_sequence);
     if after > retained.last_sequence || after.saturating_add(1) < retained.first_sequence {
-        return Err(ApiError::conflict(
-            "realtime.cursor_unavailable",
-            "The replay cursor is outside the retained stream. Refresh current state and request a new cursor.",
-        ));
+        return Err(cursor_unavailable());
     }
     events
         .create_consumer(pull::Config {
@@ -113,12 +106,32 @@ pub async fn provision(
         })
         .await
         .map_err(unavailable)?;
-    Ok(Replay {
-        stream: stream_name,
+    Ok(grant(prefix, id, after))
+}
+
+/// The replay half of a grant for consumer `id`, delivering from `after + 1`.
+fn grant(prefix: &str, id: Uuid, after: u64) -> Replay {
+    Replay {
+        stream: stream::events(prefix),
         subject: pull_subject(prefix, id),
         inbox_prefix: subject::inbox(&consumer_name(id)),
         after,
-    })
+    }
+}
+
+fn cursor_unavailable() -> ApiError {
+    ApiError::conflict(
+        "realtime.cursor_unavailable",
+        "The replay cursor is outside the retained stream. Refresh current state and request a new cursor.",
+    )
+}
+
+fn replay_unavailable() -> ApiError {
+    ApiError::new(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "realtime.replay_unavailable",
+        "The realtime events stream is unavailable.",
+    )
 }
 
 #[derive(Deserialize)]
@@ -159,6 +172,38 @@ pub async fn serve(state: AppState, mut requests: async_nats::Subscriber) {
             .await
         {
             tracing::warn!(%error, "forward event pull");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// `contracts/realtime-auth.json` holds the replay grant and refusals Conn's clients decode. They are exactly what
+    /// `provision` answers for the default subject prefix.
+    #[test]
+    fn replay_answers_match_the_shared_contract_fixture() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../../contracts/realtime-auth.json")).unwrap();
+        let id: Uuid = "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81".parse().unwrap();
+        assert_eq!(
+            json!(grant(orbit_proto::DEFAULT_SUBJECT_PREFIX, id, 41)),
+            fixture["replay_grant"]["answer"]["data"]["replay"],
+            "replay grant"
+        );
+        for (name, error) in [
+            ("cursor_unavailable", cursor_unavailable()),
+            ("replay_unavailable", replay_unavailable()),
+        ] {
+            assert_eq!(
+                u64::from(error.status().as_u16()),
+                fixture[name]["status"].as_u64().unwrap(),
+                "{name}"
+            );
+            assert_eq!(error.body(), fixture[name]["answer"], "{name}");
         }
     }
 }

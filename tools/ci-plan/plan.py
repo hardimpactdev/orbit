@@ -3,14 +3,19 @@
 import argparse
 from collections import defaultdict, deque
 from dataclasses import dataclass
+import hashlib
 import json
 import posixpath
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
+
+import publishing
+import surfaces
 
 TARGET = "x86_64-unknown-linux-gnu"
 PROOF = "orbit-slice6-proof"
@@ -20,6 +25,11 @@ NATS_PACKAGES = {
     "orbit-gateway-schedules", "orbit-gateway-websockets",
 }
 CONFIG = {".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"}
+# The Core YAML nightly updater: a binary of orbit-core-yaml behind its `nightly` feature, which no
+# other package, binary or release links. Its own sources (and files they include) select only its
+# feature-enabled clippy and tests; every orbit-core-yaml change selects them too.
+CORE_YAML = "orbit-core-yaml"
+NIGHTLY_SOURCES = "crates/core-yaml/src/bin/nightly/"
 TEST_CONFIG = {"clippy.toml", ".clippy.toml", ".config/nextest.toml", ".github/workflows/ci.yml"}
 INCLUDE = re.compile(
     r'\binclude_(?:str|bytes)!\s*\(\s*'
@@ -79,6 +89,31 @@ def test_path(path):
     )
 
 
+TEST_MODULE = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+LEXEME = re.compile(r'//[^\n]*|/\*.*?\*/|r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"|'
+                    r"b?'(?:\\.|[^'\\])'|[{}]", re.S)
+
+
+def inline_test_spans(text):
+    """`(start, end)` offsets of each inline `#[cfg(test)] mod name { ... }` body.
+
+    Braces inside comments, strings and char literals do not count. A module whose braces do
+    not balance yields no span, so its includes stay release inputs (conservative)."""
+    spans = []
+    for module in TEST_MODULE.finditer(text):
+        depth = 1
+        for lexeme in LEXEME.finditer(text, module.end()):
+            token = lexeme[0]
+            if token == "{":
+                depth += 1
+            elif token == "}":
+                depth -= 1
+                if depth == 0:
+                    spans.append((module.end(), lexeme.start()))
+                    break
+    return spans
+
+
 class Workspace:
     def __init__(self, root, data):
         self.root = root
@@ -132,22 +167,30 @@ class Workspace:
         ]
 
     def includes(self, changed):
-        tests, release = set(), set()
+        tests, release, nightly = set(), set(), False
         for name, path in self.paths.items():
             for source in (self.root / path).rglob("*.rs"):
                 relative = source.relative_to(self.root).as_posix()
-                for match in INCLUDE.finditer(source.read_text()):
+                text = source.read_text()
+                spans = None
+                for match in INCLUDE.finditer(text):
                     folder = path if match[1] else posixpath.dirname(relative)
                     file = match[2].lstrip("/") if match[1] else match[2]
                     included = posixpath.normpath(posixpath.join(folder, file))
-                    if included in changed:
+                    if included in changed and relative.startswith(NIGHTLY_SOURCES):
+                        nightly = True  # read only by the nightly updater
+                    elif included in changed:
                         tests.add(name)
                         # Test fixtures are also included inside inline test modules.
                         # README and the node-add docs are read by access.rs's tests.
-                        if not (test_path(relative) or test_path(included)
-                                or included in {"README.md", "docs/api/node/add.mdx"}):
+                        if test_path(relative) or test_path(included) \
+                                or included in {"README.md", "docs/api/node/add.mdx"}:
+                            continue
+                        if spans is None:
+                            spans = inline_test_spans(text)
+                        if not any(start <= match.start() < end for start, end in spans):
                             release.add(name)
-        return tests, release
+        return tests, release, nightly
 
 
 def closure(seeds, graph):
@@ -169,6 +212,7 @@ class Plan:
     docs: bool
     proof: bool
     swamp: bool = False
+    nightly: bool = False  # the Core YAML nightly updater's feature-enabled clippy and tests
 
     def outputs(self):
         return {
@@ -183,17 +227,24 @@ class Plan:
             "docs": self.docs,
             "proof": self.proof,
             "swamp": self.swamp,
+            "core_yaml_nightly": self.nightly,
         }
 
 
-def plan(current, base, changed):
-    sources, release = current.includes(changed)
+def plan(current, base, changed, full=False):
+    """Orbit's root workspace. `full` runs every Orbit check without forcing a release."""
+    sources, release, nightly = current.includes(changed)
+    # The updater's own sources: its check only, never orbit-core-yaml's dependents or releases.
+    nightly |= any(p.startswith(NIGHTLY_SOURCES) for p in changed)
+    changed = {p for p in changed if not p.startswith(NIGHTLY_SOURCES)}
     if "docs/openapi.json" in changed:
-        # Gateway build.rs also reads OpenAPI to generate the inputs checked by mcp_tests.rs.
+        # The Gateway embeds and serves docs/openapi.json, and build.rs reads it to generate the
+        # inputs checked by mcp_tests.rs. The fixtures in contracts/ reach Orbit only through
+        # test includes (above); the checker scripts and the contracts workspace not at all.
         sources.add("orbit-gateway")
         release.add("orbit-gateway")
     all_tests = bool(changed & (CONFIG | TEST_CONFIG | {"Cargo.toml", "Cargo.lock"}))
-    all_tests |= any(p.startswith("tools/ci-plan/") for p in changed)
+    all_tests |= full or any(p.startswith("tools/ci-plan/") for p in changed)
     if all_tests:
         sources.update(current.paths)
     if changed & CONFIG:
@@ -231,17 +282,18 @@ def plan(current, base, changed):
     else:
         tests.discard(PROOF)
     release = closure(release, current.normal)
-    swamp = all_tests or "docs/openapi.json" in changed or any(p.startswith("swamp/") for p in changed)
+    swamp = all_tests or "docs/openapi.json" in changed or any(
+        p.startswith(("swamp/", "contracts/")) for p in changed)
     return Plan(sorted(tests), sorted(tests & current.doctests),
                 [p for p in BINARIES if p in release],
-                any(p.startswith("docs/") for p in changed) or ".github/workflows/ci.yml" in changed,
-                proof, swamp)
+                full or any(p.startswith("docs/") for p in changed) or ".github/workflows/ci.yml" in changed,
+                proof, swamp, nightly or CORE_YAML in tests)
 
 
-def with_base(root, base, changed):
+def with_base(root, base, changed, full=False):
     current = metadata(root)
     if not any(path == "Cargo.lock" or path.endswith("Cargo.toml") for path in changed):
-        return plan(current, None, changed)
+        return plan(current, None, changed, full)
     with tempfile.TemporaryDirectory() as folder:
         # Keep the checkout and its index intact while resolving the old lockfile.
         with tempfile.TemporaryFile() as archive:
@@ -249,7 +301,7 @@ def with_base(root, base, changed):
             archive.seek(0)
             with tarfile.open(fileobj=archive) as tar:
                 tar.extractall(folder, filter="data")
-        return plan(current, metadata(Path(folder).resolve()), changed)
+        return plan(current, metadata(Path(folder).resolve()), changed, full)
 
 
 def changed_paths(root, base):
@@ -258,17 +310,76 @@ def changed_paths(root, base):
     return set(names.decode().split("\0")) - {""}
 
 
+def orbit_jobs(result):
+    outputs = result.outputs()
+    return {job for job, run in (
+        ("rust", outputs["rust"] or outputs["core_yaml_nightly"]), ("nats", bool(outputs["nats_packages"])),
+        ("macos-agent", outputs["macos_agent"]), ("docs", outputs["docs"]), ("swamp", outputs["swamp"]),
+    ) if run}
+
+
+def outputs(orbit, selection):
+    """Everything the CI workflow reads. `selected` is the only list of check jobs that run."""
+    selected = sorted(orbit_jobs(orbit) | selection.jobs())
+    assert set(selected) <= set(surfaces.CHECK_JOBS), selected
+    result = {
+        **orbit.outputs(),
+        **selection.conn_jobs(),
+        "selected": json.dumps(selected, separators=(",", ":")),
+        # `releases` says what a main push would build; this reviewed switch says whether it may.
+        "publish": publishing.enabled("builds-main"),
+        "full": bool(selection.full),
+        "clean": selection.clean,
+    }
+    # A tree proof names this digest: a push reuses only a proof of the same selection.
+    canonical = json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
+    result["plan_digest"] = hashlib.sha256(canonical).hexdigest()[:16]
+    return result
+
+
+def plan_all(root):
+    """A push without a base: every check, cold, every release."""
+    current = metadata(root)
+    orbit = Plan(sorted(current.paths), sorted(current.doctests), list(BINARIES), True, True, True, True)
+    return orbit, surfaces.everything(root, "no base to compare with", clean=True)
+
+
+def plan_paths(root, changed, base=None):
+    selection = surfaces.select(changed, root)
+    orbit_paths = selection.orbit_paths
+    full = bool(selection.full)
+    if base is None:
+        orbit = plan(metadata(root), None, orbit_paths, full)
+    else:
+        orbit = with_base(root, base, orbit_paths, full)
+    return orbit, selection
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("base", help="commit to diff against HEAD, or 'all' for a push without a base")
+    parser.add_argument("base", nargs="?",
+                        help="commit to diff against HEAD, or 'all' for a push without a base")
+    parser.add_argument("--paths", nargs="+", help="plan these paths instead of a diff (local use)")
+    parser.add_argument("--explain", action="store_true", help="also print why to stderr")
     args = parser.parse_args()
     root = Path(run("git", "rev-parse", "--show-toplevel").decode().strip()).resolve()
-    if args.base == "all":
-        current = metadata(root)
-        result = Plan(sorted(current.paths), sorted(current.doctests), list(BINARIES), True, True, True)
+    if args.paths:
+        orbit, selection = plan_paths(root, set(args.paths))
+    elif args.base == "all":
+        orbit, selection = plan_all(root)
+    elif args.base:
+        orbit, selection = plan_paths(root, changed_paths(root, args.base), args.base)
     else:
-        result = with_base(root, args.base, changed_paths(root, args.base))
-    for name, value in result.outputs().items():
+        parser.error("give a base commit, 'all', or --paths")
+    if args.explain:
+        for line in selection.full:
+            print(f"full: {line}", file=sys.stderr)
+        for path in selection.unknown:
+            print(f"conservative: {path}", file=sys.stderr)
+        if selection.ios:
+            print("conn-ios: bindings and DesignKit-free Swift only; the full app needs the "
+                  "maintainer's Mac with DesignKit", file=sys.stderr)
+    for name, value in outputs(orbit, selection).items():
         print(f"{name}={json.dumps(value) if isinstance(value, bool) else value}")
 
 

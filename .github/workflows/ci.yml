@@ -1,10 +1,21 @@
 name: CI
 
+# One workflow for both products. The plan job (tools/ci-plan) decides from the full diff which
+# check jobs run; `selected` is the only list of them, every check job's condition reads it, and
+# Checks verdict (tools/ci-plan/gate.py --checks) requires exactly those jobs to succeed and every
+# other check job to be skipped. The release jobs build only after that verdict passes; Required
+# checks then judges the checks and the release jobs together. Conn's checks are callable
+# workflows beside this file. Every job runs on a GitHub-hosted runner without secrets; only a
+# main push that changed an Orbit binary publishes, and only Orbit binaries, and only while the
+# reviewed switch tools/ci-plan/publishing.json turns `builds-main` on (on: Orbit's existing main builds).
+
 on:
   pull_request:
   merge_group:
   push:
     branches: [main]
+  # A manual run checks everything and publishes nothing.
+  workflow_dispatch:
 
 # Each main push has its own group. GitHub keeps only one pending run per group.
 concurrency:
@@ -26,17 +37,36 @@ jobs:
       contents: read
       actions: read
     outputs:
+      selected: ${{ steps.plan.outputs.selected }}
+      clean: ${{ steps.plan.outputs.clean }}
+      plan_digest: ${{ steps.plan.outputs.plan_digest }}
+      conn_core: ${{ steps.plan.outputs.conn_core }}
+      conn_core_packages: ${{ steps.plan.outputs.conn_core_packages }}
+      conn_gpui_macos: ${{ steps.plan.outputs.conn_gpui_macos }}
+      conn_gateway_api: ${{ steps.plan.outputs.conn_gateway_api }}
+      conn_contracts: ${{ steps.plan.outputs.conn_contracts }}
+      conn_decode_check: ${{ steps.plan.outputs.conn_decode_check }}
+      conn_panels: ${{ steps.plan.outputs.conn_panels }}
+      conn_bundle: ${{ steps.plan.outputs.conn_bundle }}
+      conn_panel_starter: ${{ steps.plan.outputs.conn_panel_starter }}
+      conn_overlay: ${{ steps.plan.outputs.conn_overlay }}
+      conn_docs: ${{ steps.plan.outputs.conn_docs }}
+      conn_ios: ${{ steps.plan.outputs.conn_ios }}
+      static_php: ${{ steps.plan.outputs.static_php }}
+      conn_release_tools: ${{ steps.plan.outputs.conn_release_tools }}
       rust: ${{ steps.plan.outputs.rust }}
       packages: ${{ steps.plan.outputs.packages }}
       macos_agent: ${{ steps.plan.outputs.macos_agent }}
       nats_packages: ${{ steps.plan.outputs.nats_packages }}
       doctests: ${{ steps.plan.outputs.doctests }}
+      core_yaml_nightly: ${{ steps.plan.outputs.core_yaml_nightly }}
       docs: ${{ steps.plan.outputs.docs }}
       proof: ${{ steps.plan.outputs.proof }}
       swamp: ${{ steps.plan.outputs.swamp }}
       releases: ${{ steps.plan.outputs.releases }}
       gateway_changed: ${{ steps.plan.outputs.gateway_changed }}
       agent_changed: ${{ steps.plan.outputs.agent_changed }}
+      publish: ${{ steps.plan.outputs.publish }}
       proved: ${{ steps.plan.outputs.proved }}
       tree: ${{ steps.plan.outputs.tree }}
       base_tree: ${{ steps.plan.outputs.base_tree }}
@@ -53,8 +83,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PUSH_BEFORE: ${{ github.event.before }}
           GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+          # Conn's Cargo graphs are read with each workspace's own pinned toolchain.
+          RUSTUP_AUTO_INSTALL: "1"
         run: |
           set -euo pipefail
+          base=
           case "$GITHUB_EVENT_NAME" in
             pull_request) base=$(git rev-parse HEAD^1) ;;
             merge_group) base=$GROUP_BASE ;;
@@ -64,7 +97,7 @@ jobs:
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
           if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
             echo "proved=false" >> "$GITHUB_OUTPUT"
-            python3 tools/ci-plan/plan.py all >> "$GITHUB_OUTPUT"
+            python3 tools/ci-plan/plan.py --explain all | tee -a "$GITHUB_OUTPUT"
             exit
           fi
           if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
@@ -75,18 +108,25 @@ jobs:
           fi
           base_tree=$(git rev-parse "$base^{tree}")
           echo "base_tree=$base_tree" >> "$GITHUB_OUTPUT"
-          python3 tools/ci-plan/plan.py "$base" >> "$GITHUB_OUTPUT"
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            python3 tools/ci-plan/github.py proof "$tree" "$base_tree" >> "$GITHUB_OUTPUT"
+          python3 tools/ci-plan/plan.py --explain "$base" > "$RUNNER_TEMP/plan"
+          tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/plan"
+          clean=$(sed -n 's/^clean=//p' "$RUNNER_TEMP/plan")
+          digest=$(sed -n 's/^plan_digest=//p' "$RUNNER_TEMP/plan")
+          # A change to the CI definitions, the selector or the import record verifies clean:
+          # no earlier proof is reused, whatever it claims.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$clean" != true ]]; then
+            python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" >> "$GITHUB_OUTPUT"
+          else
+            echo "proved=false" >> "$GITHUB_OUTPUT"
           fi
 
   rust:
     name: Rust clippy and tests
     needs: plan
-    if: needs.plan.outputs.rust == 'true' && needs.plan.outputs.proved != 'true'
-    # A configured Larger Runner takes precedence. The standard public runner
-    # supplies 4 vCPU, which this public repository can use on GitHub Free.
-    runs-on: ${{ vars.ORBIT_CI_RUST_RUNNER || (github.event.repository.private && 'ubuntu-24.04-8core' || 'ubuntu-24.04') }}
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'rust') && needs.plan.outputs.proved != 'true'
+    # GitHub-hosted only: a private repository uses the 8-core Larger Runner, a public one the
+    # standard runner (4 vCPU on GitHub Free). No variable can route pull request code elsewhere.
+    runs-on: ${{ github.event.repository.private && 'ubuntu-24.04-8core' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -94,6 +134,7 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        if: needs.plan.outputs.clean != 'true'
         with:
           shared-key: ci-dev
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -110,6 +151,8 @@ jobs:
           fi
           cargo audit "${options[@]}"
       - name: Clippy, nextest, and doctests
+        # A plan with only the nightly updater lists no package (an empty list would mean all of them).
+        if: needs.plan.outputs.packages != ''
         env:
           PACKAGES: ${{ needs.plan.outputs.packages }}
           DOCTEST_PACKAGES: ${{ needs.plan.outputs.doctests }}
@@ -127,11 +170,19 @@ jobs:
             for package in "${packages[@]}"; do affected+=(-p "$package"); done
             cargo test --locked "${affected[@]}" --doc
           fi
+      # The Core YAML nightly updater builds only with its `nightly` feature, so the step above never
+      # compiles it. Lint and test it here; nothing runs the updater itself.
+      - name: Core YAML nightly updater clippy and tests
+        if: needs.plan.outputs.core_yaml_nightly == 'true'
+        run: |
+          set -euo pipefail
+          cargo clippy --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly --tests -- -D warnings
+          cargo test --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly
 
   nats:
     name: NATS integration
     needs: plan
-    if: needs.plan.outputs.nats_packages != '' && needs.plan.outputs.proved != 'true'
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'nats') && needs.plan.outputs.proved != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -139,6 +190,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        if: needs.plan.outputs.clean != 'true'
         with:
           shared-key: ci-nats
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -163,25 +215,41 @@ jobs:
   macos-agent:
     name: macOS agent
     needs: plan
-    if: needs.plan.outputs.macos_agent == 'true' && needs.plan.outputs.proved != 'true'
-    runs-on: macos-15
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'macos-agent') && needs.plan.outputs.proved != 'true'
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
+      - name: macOS 27 with its SDK
+        # Before checkout: the repository root exists, a job's default folder does not yet.
+        working-directory: .
+        run: |
+          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        if: needs.plan.outputs.clean != 'true'
         with:
+          # macOS 27 targets only: no cache from an older macOS or its SDK.
+          prefix-key: v0-rust-macos27
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --locked --package orbit-agent
       # The macOS daemon lives in the binary, not the library, so `--lib` would filter every test out.
       - name: macOS security unit tests
         run: "cargo test --locked --package orbit-agent --bin orbit-agent macos::"
 
+  macos-ipc:
+    name: macOS IPC
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'macos-ipc') && needs.plan.outputs.proved != 'true'
+    uses: ./.github/workflows/macos-ipc.yml
+
   docs:
     name: Docs
     needs: plan
-    if: needs.plan.outputs.docs == 'true' && needs.plan.outputs.proved != 'true'
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'docs') && needs.plan.outputs.proved != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -205,7 +273,7 @@ jobs:
   swamp:
     name: Swamp proofs validation
     needs: plan
-    if: needs.plan.outputs.swamp == 'true' && needs.plan.outputs.proved != 'true'
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'swamp') && needs.plan.outputs.proved != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -225,18 +293,138 @@ jobs:
       - name: Check each proof spec names an existing flow chart
         run: python3 docs/flows/check.py
 
+  tooling:
+    name: CI and monorepo tooling
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'tooling') && needs.plan.outputs.proved != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUSTUP_AUTO_INSTALL: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # verify-import compares the history's root commits with the import snapshot's Orbit base.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install actionlint
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=actionlint_1.7.12_linux_amd64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 -o "$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/$archive"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum --check
+          tar -xzf "$archive" actionlint
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Lint every workflow
+        run: actionlint -color
+      - name: Monorepo checks
+        run: |
+          python3 -m unittest monorepo/test_check.py monorepo/test_task_check.py
+          python3 monorepo/check.py verify-import
+      # The static PHP definition, its pins and the build and proof scripts' tests (static-php.yml builds,
+      # proves and publishes on main). No release lookup: that is the publisher's.
+      - name: Static PHP definition, pins and script tests
+        if: needs.plan.outputs.static_php == 'true'
+        run: |
+          python3 tools/static-php/build.py verify-pins
+          python3 -m unittest discover -s tools/static-php -p 'test_*.py'
+      # Conn Server's release tools changed without the server checks (whose tools/check.sh runs the
+      # same suite): their Node tests, on conn-server-checks.yml's Node, and nothing else of the server.
+      - name: Setup Node for the Conn Server release tools
+        if: needs.plan.outputs.conn_release_tools == 'true'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "26.13.1"
+      - name: Conn Server release tools
+        if: needs.plan.outputs.conn_release_tools == 'true'
+        working-directory: conn/apps/server
+        run: node --test tools/release/*.test.mjs
+
+  conn-gpui:
+    name: Conn core and GPUI
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'conn-gpui') && needs.plan.outputs.proved != 'true'
+    uses: ./.github/workflows/conn-gpui-checks.yml
+    with:
+      core: ${{ needs.plan.outputs.conn_core == 'true' }}
+      core_packages: ${{ needs.plan.outputs.conn_core_packages }}
+      macos: ${{ needs.plan.outputs.conn_gpui_macos == 'true' }}
+      cold: ${{ needs.plan.outputs.clean == 'true' }}
+
+  conn-server-checks:
+    name: Conn Server checks
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'conn-server-checks') && needs.plan.outputs.proved != 'true'
+    uses: ./.github/workflows/conn-server-checks.yml
+    with:
+      cold: ${{ needs.plan.outputs.clean == 'true' }}
+
+  conn-server-ci:
+    name: Conn Server CI
+    # After the checks, so a failing change does not also hold a musl build runner.
+    needs: [plan, conn-server-checks]
+    if: >-
+      always() && needs.plan.result == 'success'
+      && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'conn-server-ci') && needs.plan.outputs.proved != 'true'
+      && (needs.conn-server-checks.result == 'success' || needs.conn-server-checks.result == 'skipped')
+    uses: ./.github/workflows/conn-server-ci.yml
+    with:
+      cold: ${{ needs.plan.outputs.clean == 'true' }}
+
+  conn-checks:
+    name: Conn panels, API, contracts and docs
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'conn-checks') && needs.plan.outputs.proved != 'true'
+    uses: ./.github/workflows/conn-checks.yml
+    with:
+      panels: ${{ needs.plan.outputs.conn_panels }}
+      bundle: ${{ needs.plan.outputs.conn_bundle == 'true' }}
+      panel_starter: ${{ needs.plan.outputs.conn_panel_starter == 'true' }}
+      overlay: ${{ needs.plan.outputs.conn_overlay == 'true' }}
+      gateway_api: ${{ needs.plan.outputs.conn_gateway_api == 'true' }}
+      contracts: ${{ needs.plan.outputs.conn_contracts == 'true' }}
+      decode_check: ${{ needs.plan.outputs.conn_decode_check == 'true' }}
+      docs: ${{ needs.plan.outputs.conn_docs == 'true' }}
+
+  conn-ios:
+    name: Conn iOS
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'conn-ios') && needs.plan.outputs.proved != 'true'
+    uses: ./.github/workflows/conn-ios-checks.yml
+    with:
+      cold: ${{ needs.plan.outputs.clean == 'true' }}
+
+  # The complete check verdict, before anything is built for release: every selected check job
+  # succeeded and every other one was skipped (a cancelled, missing or unselected-but-run job
+  # fails it). It needs no release job, so the release jobs can need it without a cycle.
+  verdict:
+    name: Checks verdict
+    if: always()
+    needs: [plan, rust, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci-plan
+      - name: Verify every check
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          SELECTED: ${{ needs.plan.outputs.selected }}
+          PROVED: ${{ needs.plan.outputs.proved }}
+          EVENT: ${{ github.event_name }}
+        run: python3 tools/ci-plan/gate.py --checks
+
   release-binaries:
     name: Build ${{ matrix.binary }}
-    needs: [plan, rust, nats, macos-agent, docs, swamp]
+    needs: [plan, verdict]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && needs.plan.result == 'success'
+      && needs.plan.result == 'success' && needs.verdict.result == 'success'
       && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true')
-      && (needs.rust.result == 'success' || needs.rust.result == 'skipped')
-      && (needs.nats.result == 'success' || needs.nats.result == 'skipped')
-      && (needs.macos-agent.result == 'success' || needs.macos-agent.result == 'skipped')
-      && (needs.docs.result == 'success' || needs.docs.result == 'skipped')
-      && (needs.swamp.result == 'success' || needs.swamp.result == 'skipped')
+      && needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -249,6 +437,7 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        if: needs.plan.outputs.clean != 'true'
         with:
           shared-key: release-${{ matrix.binary }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -284,24 +473,30 @@ jobs:
 
   release-agent-darwin:
     name: Build orbit-agent for macOS
-    needs: [plan, rust, nats, macos-agent, docs, swamp]
+    needs: [plan, verdict]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && needs.plan.result == 'success'
+      && needs.plan.result == 'success' && needs.verdict.result == 'success'
       && needs.plan.outputs.agent_changed == 'true'
-      && (needs.rust.result == 'success' || needs.rust.result == 'skipped')
-      && (needs.nats.result == 'success' || needs.nats.result == 'skipped')
-      && (needs.macos-agent.result == 'success' || needs.macos-agent.result == 'skipped')
-      && (needs.docs.result == 'success' || needs.docs.result == 'skipped')
-      && (needs.swamp.result == 'success' || needs.swamp.result == 'skipped')
-    runs-on: macos-15
+      && needs.plan.outputs.publish == 'true'
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
+      - name: macOS 27 with its SDK
+        # Before checkout: the repository root exists, a job's default folder does not yet.
+        working-directory: .
+        run: |
+          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        if: needs.plan.outputs.clean != 'true'
         with:
+          # macOS 27 targets only: no cache from an older macOS or its SDK.
+          prefix-key: v0-rust-macos27
           shared-key: release-orbit-agent-darwin
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build and verify the release asset
@@ -324,10 +519,12 @@ jobs:
 
   publish:
     name: Publish main builds
-    needs: [plan, release-binaries, release-agent-darwin]
+    needs: [plan, verdict, release-binaries, release-agent-darwin]
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-      && needs.plan.result == 'success'
+      && needs.plan.result == 'success' && needs.verdict.result == 'success'
+      && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true')
+      && needs.plan.outputs.publish == 'true'
       && needs.release-binaries.result == 'success'
       && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')
     runs-on: ubuntu-24.04
@@ -351,36 +548,27 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [plan, rust, nats, macos-agent, docs, swamp, release-binaries, release-agent-darwin, publish]
+    needs: [plan, rust, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, verdict, release-binaries, release-agent-darwin, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Verify the stages
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci-plan
+      # Every selected job succeeded and every other job was skipped: a failed, cancelled,
+      # skipped or absent selected job fails, and so does a job that ran unselected. Checks
+      # verdict must have passed, and the release jobs ran exactly when a main push needs them.
+      - name: Verify every stage
         env:
-          PLAN: ${{ needs.plan.result }}
-          RUST: ${{ needs.rust.result }}
-          NATS: ${{ needs.nats.result }}
-          MACOS: ${{ needs.macos-agent.result }}
-          DOCS: ${{ needs.docs.result }}
-          SWAMP: ${{ needs.swamp.result }}
-          RELEASE: ${{ needs.release-binaries.result }}
-          RELEASE_AGENT_DARWIN: ${{ needs.release-agent-darwin.result }}
+          NEEDS: ${{ toJSON(needs) }}
+          SELECTED: ${{ needs.plan.outputs.selected }}
+          PROVED: ${{ needs.plan.outputs.proved }}
+          EVENT: ${{ github.event_name }}
+          GATEWAY_CHANGED: ${{ needs.plan.outputs.gateway_changed }}
           AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
-          PUBLISH: ${{ needs.publish.result }}
-          PUBLISH_EXPECTED: ${{ github.event_name == 'push' && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true') }}
-        run: |
-          set -euo pipefail
-          [[ "$PLAN" == success ]]
-          for result in "$RUST" "$NATS" "$MACOS" "$DOCS" "$SWAMP" "$RELEASE" "$RELEASE_AGENT_DARWIN" "$PUBLISH"; do
-            [[ "$result" == success || "$result" == skipped ]]
-          done
-          # Pushes with binaries must publish before this check can pass.
-          if [[ "$PUBLISH_EXPECTED" == true ]]; then
-            [[ "$RELEASE" == success && "$PUBLISH" == success ]]
-            if [[ "$AGENT_CHANGED" == true ]]; then
-              [[ "$RELEASE_AGENT_DARWIN" == success ]]
-            fi
-          fi
+          PUBLISH: ${{ needs.plan.outputs.publish }}
+        run: python3 tools/ci-plan/gate.py
       - name: Record the tested trees
         if: >-
           github.event_name == 'merge_group' ||
@@ -388,14 +576,16 @@ jobs:
         env:
           TREE: ${{ needs.plan.outputs.tree }}
           BASE_TREE: ${{ needs.plan.outputs.base_tree }}
-        run: printf '%s\n%s\n' "$TREE" "$BASE_TREE" > ci-tree
+          PLAN_DIGEST: ${{ needs.plan.outputs.plan_digest }}
+        run: printf '%s\n%s\n%s\n' "$TREE" "$BASE_TREE" "$PLAN_DIGEST" > ci-tree
+      # The name binds the proof to the tree, its base and the exact plan (github.py proof_name).
       - name: Publish the tree proof
         if: >-
           github.event_name == 'merge_group' ||
           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ci-tree-${{ needs.plan.outputs.tree }}-${{ needs.plan.outputs.base_tree }}
+          name: ci-tree-v2-${{ needs.plan.outputs.tree }}-${{ needs.plan.outputs.base_tree }}-${{ needs.plan.outputs.plan_digest }}
           path: ci-tree
           if-no-files-found: error
           overwrite: true

@@ -204,6 +204,19 @@ async fn live_nats_realtime_jetstream_replays_commits_and_only_the_granted_profi
     let initial = grant(&app, peer, first, None).await;
     assert_eq!(initial["replay"]["stream"], "ORBIT_EVENTS");
     assert_eq!(initial["replay"]["after"], 0);
+    let documented: Value =
+        serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
+    let documented = &documented["paths"]["/api/v1/realtime/auth"]["post"]["responses"]["200"]["content"]
+        ["application/json"]["schema"]["properties"]["data"]["properties"]["replay"];
+    let mut served: Vec<&String> = initial["replay"].as_object().unwrap().keys().collect();
+    let mut declared: Vec<&String> = documented["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    served.sort_unstable();
+    declared.sort_unstable();
+    assert_eq!(served, declared, "the replay grant is the documented one");
     let initial_client = connect(&live, &initial).await;
 
     let response = app

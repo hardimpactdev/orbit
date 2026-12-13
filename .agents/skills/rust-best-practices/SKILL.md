@@ -1,12 +1,8 @@
 ---
 name: rust-best-practices
 description: >-
-  Write idiomatic, robust, maintainable Rust. Use this skill whenever you write, review,
-  refactor, debug, or explain Rust code: new crates, modules, functions, structs, traits,
-  error types, async code, unsafe or FFI code, Cargo.toml, tests, or rustdoc. Trigger on
-  any mention of Rust, cargo, crates, .rs files, the borrow checker, lifetimes, traits,
-  clippy, or rustfmt, even when the user does not ask for "best practices" or "idiomatic"
-  code. Synthesized from the Google Rust Style Guide, the Rust API Guidelines,
+  Use when writing or changing Rust in Orbit's workspaces.
+  Synthesized from the Google Rust Style Guide, the Rust API Guidelines,
   Effective Rust, Rust Design Patterns, and Microsoft's Pragmatic Rust Guidelines.
 ---
 

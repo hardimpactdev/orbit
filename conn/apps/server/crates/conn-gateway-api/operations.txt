@@ -1,0 +1,62 @@
+# The Gateway operations Conn calls or called (nckrtl/conn#227, "Scope filter"), by operationId.
+# The generator writes types and ops only for the plain ids, so a change to a route Conn does not
+# use never breaks Conn's build. One id per line; `#` starts a comment.
+#
+# `unsupported <id>  # reason` keeps an id the 46-operation list of release 2214 had, which Orbit's
+# document (docs/openapi.json) does not serve. Nothing is generated for it, the generator fails
+# once the document serves it again, and the reason says whether Conn code still calls it.
+# CONTRACT.md maps all 46 ids.
+
+# Served by docs/openapi.json, same method and path as in release 2214:
+conn-environment-register
+conn-environment-session
+conn-environment-unregister
+conn-me
+conn-me-profile
+conn-profile-create
+conn-profile-list
+conn-profile-settings-patch
+conn-profile-settings-show
+instance-wake    # /api/v1/instances/{instance}/wake
+operation-cancel # /api/v1/operations/{operation}/cancel
+project-list     # /api/v1/projects
+realtime-show    # /api/v1/realtime
+task-insights    # /api/v1/task-insights
+
+# Served by docs/openapi.json at another path or parameter than in release 2214:
+operation-show   # GET /api/v1/operations/{id} (a UUID); was {operation}, an integer
+realtime-auth    # POST /api/v1/realtime/auth; was /api/v1/broadcasting/auth
+
+# Not served by docs/openapi.json. Conn code still calls these: real gaps.
+unsupported conn-managed-ack        # GAP: conn-server managed/gateway.rs posts /conn/managed/ack
+unsupported conn-managed-authority  # GAP: conn-server managed/gateway.rs posts /conn/managed/authority
+unsupported conn-managed-introspect # GAP: conn-server managed/gateway.rs posts /conn/managed/introspect
+unsupported conn-managed-realtime   # GAP: conn-server managed/gateway.rs posts /conn/managed/realtime
+unsupported conn-pairing-create     # GAP: conn-server orbit_link.rs posts /conn/environments/{id}/pairings
+
+# Not served by docs/openapi.json. No Conn code calls these (the conn-orbit allowlist refuses them):
+unsupported conn-environment-cleanup      # no caller; Gateway-side session cleanup
+unsupported conn-environment-list         # no caller; Conn lists environments with node-list and instance-list
+unsupported conn-environment-renew        # no caller; Gateway-side session renewal
+unsupported conn-instance-create          # no caller; conn-orbit creates clones with core POST /api/v1/instances
+unsupported conn-instance-destroy         # no caller
+unsupported conn-instance-name-check      # no caller; conn-orbit only names it in doc comments
+unsupported conn-instance-work            # no caller
+unsupported conn-managed-broadcasting-auth # no caller
+unsupported conn-managed-token-create     # no caller
+unsupported conn-pairing-list             # no caller
+unsupported conn-pairing-revoke           # no caller
+unsupported conn-pairing-show             # no caller
+unsupported conn-profile-settings-update  # no caller; conn-orbit writes settings with PATCH (conn-profile-settings-patch)
+unsupported conn-project-branches         # no caller; conn-orbit only names it in doc comments
+unsupported conn-project-list             # no caller; conn-orbit lists projects with core project-list
+unsupported conn-realtime-show            # no caller; conn-orbit reads core realtime-show
+unsupported conn-reservation-create       # no caller
+unsupported conn-reservation-finalize     # no caller
+unsupported conn-reservation-release      # no caller
+unsupported conn-reservation-show         # no caller
+unsupported conn-task-list                # no caller; conn-orbit lists tasks with core GET /api/v1/tasks
+unsupported conn-task-show                # no caller; conn-orbit reads core GET /api/v1/tasks/{task}
+unsupported conn-thread-list              # no caller
+unsupported conn-thread-record            # no caller
+unsupported instance-complete             # no caller

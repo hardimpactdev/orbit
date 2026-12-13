@@ -13,9 +13,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Reviewed opt-in, read from this run's own commit (never a `ref` input): tools/ci-plan/publishing.json.
+  publishing:
+    name: Publishing switch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      enabled: ${{ steps.switch.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci-plan
+      - id: switch
+        run: python3 tools/ci-plan/publishing.py core-yaml-nightly >> "$GITHUB_OUTPUT"
+
   upgrade:
-    # Enable only after Slice 7 and installation of the isolated task runner.
-    if: github.ref == 'refs/heads/main' && vars.ORBIT_CORE_YAML_NIGHTLY == 'enabled'
+    # Enable only after Slice 7 and installation of the isolated task runner, and only once the
+    # reviewed switch turns `core-yaml-nightly` on; the repository variable alone is not enough.
+    needs: publishing
+    if: >-
+      github.ref == 'refs/heads/main' && vars.ORBIT_CORE_YAML_NIGHTLY == 'enabled'
+      && needs.publishing.outputs.enabled == 'true'
     runs-on: [self-hosted, "${{ vars.ORBIT_CORE_YAML_RUNNER_LABEL }}"]
     timeout-minutes: 90
     steps:

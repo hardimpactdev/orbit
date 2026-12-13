@@ -1,0 +1,40 @@
+{
+  "replay_request": {"profile": 1, "replay": {"after": 41}},
+  "grant": {
+    "status": 200,
+    "answer": {"data": {"token": "fixture-token", "expires_at": 1765530000}}
+  },
+  "replay_grant": {
+    "status": 200,
+    "answer": {
+      "data": {
+        "token": "fixture-token",
+        "expires_at": 1765530000,
+        "replay": {
+          "stream": "ORBIT_EVENTS",
+          "subject": "orbit.replay.9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
+          "inbox_prefix": "_INBOX.realtime-9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
+          "after": 41
+        }
+      }
+    }
+  },
+  "cursor_unavailable": {
+    "status": 409,
+    "answer": {
+      "error": {
+        "code": "realtime.cursor_unavailable",
+        "message": "The replay cursor is outside the retained stream. Refresh current state and request a new cursor."
+      }
+    }
+  },
+  "replay_unavailable": {
+    "status": 503,
+    "answer": {
+      "error": {
+        "code": "realtime.replay_unavailable",
+        "message": "The realtime events stream is unavailable."
+      }
+    }
+  }
+}

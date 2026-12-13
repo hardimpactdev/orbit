@@ -1,0 +1,93 @@
+"""check_project.py and designkit_free.py on small fixture trees.
+
+    python3 -I -m unittest discover -s apps/ios/scripts -p 'test_*.py'   # from conn/
+"""
+
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_project  # noqa: E402
+import designkit_free  # noqa: E402
+
+
+def write(root: Path, files: dict[str, str]):
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+
+
+class CheckProject(unittest.TestCase):
+    def tree(self, spec_path, pbx_path):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        repo = Path(folder.name) / "workspace"
+        ios = repo / "conn/apps/ios"
+        write(ios, {
+            "project.yml": f'options:\n  deploymentTarget:\n    iOS: "27.0"\npackages:\n  DesignKit:\n'
+                           f"    path: {spec_path}\ntargets:\n  Conn:\n    sources:\n      - path: Conn\n"
+                           "    dependencies:\n      - framework: build/ConnCore.xcframework\n",
+            "Conn.xcodeproj/project.pbxproj": f'relativePath = "{pbx_path}";\n',
+            "Conn/App.swift": "",
+        })
+        return ios, repo
+
+    def test_the_sibling_outside_the_repository_passes(self):
+        path = "../../../../design-kit/DesignKit"
+        self.assertEqual(check_project.problems(*self.tree(path, path)), [])
+
+    def test_a_path_inside_the_repository_fails(self):
+        path = "../../../design-kit/DesignKit"
+        problems = check_project.problems(*self.tree(path, path))
+        self.assertTrue(any("inside the repository" in p for p in problems), problems)
+
+    def test_a_project_file_that_disagrees_fails(self):
+        problems = check_project.problems(*self.tree("../../../../design-kit/DesignKit",
+                                                     "../../../design-kit/DesignKit"))
+        self.assertTrue(any("regenerate" in p for p in problems), problems)
+
+    def test_the_real_project_passes(self):
+        self.assertEqual(check_project.problems(), [])
+
+
+class DesignKitFree(unittest.TestCase):
+    def select(self, files):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        write(root, {"ConnCore/Generated/conn_ffi.swift": "public struct ThreadSummary {}\n", **files})
+        return designkit_free.select(root)
+
+    def test_importers_and_their_users_are_left_out(self):
+        kept, why = self.select({
+            "Conn/Styled.swift": "import SwiftUI\nimport DesignKit\nstruct StyledRow: View {}\n",
+            "Conn/UsesStyled.swift": "struct Screen { let row: StyledRow }\n",
+            "Conn/Plain.swift": "// StyledRow in a comment does not count\nlet name = \"StyledRow\"\n"
+                                "struct Plain { let summary: ThreadSummary }\n",
+            "Conn/Helpers.swift": "extension String {\n    var trimmedTitle: String { self }\n}\n",
+            "Conn/UsesHelpers.swift": "struct T { let a = \"x\".trimmedTitle }\n",
+        })
+        self.assertEqual(kept, ["Conn/Helpers.swift", "Conn/Plain.swift", "Conn/UsesHelpers.swift"])
+        self.assertEqual(why["Conn/Styled.swift"], "imports DesignKit")
+        self.assertIn("StyledRow", why["Conn/UsesStyled.swift"])
+
+    def test_extension_members_from_a_left_out_file_are_followed(self):
+        kept, why = self.select({
+            "Conn/Styled.swift": "import DesignKit\nextension View {\n    func connCard() -> some View { self }\n}\n",
+            "Conn/Card.swift": "struct C { var body: some View { Text(\"\").connCard() } }\n",
+        })
+        self.assertEqual(kept, [])
+        self.assertIn("connCard", why["Conn/Card.swift"])
+
+    def test_the_real_app_keeps_files_and_drops_every_importer(self):
+        kept, why = designkit_free.select()
+        self.assertTrue(kept)
+        for name in kept:
+            self.assertNotIn("import DesignKit", (designkit_free.IOS / name).read_text())
+        self.assertTrue(any(reason == "imports DesignKit" for reason in why.values()))
+
+
+if __name__ == "__main__":
+    unittest.main()

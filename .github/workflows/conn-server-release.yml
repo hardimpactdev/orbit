@@ -1,0 +1,616 @@
+name: Conn Server Release
+
+# Builds, signs (outside this workflow) and publishes a Conn Server release on this repository.
+# The process, the one-time settings and the rehearsal are in
+# conn/apps/server/tools/release/README.md.
+#
+# - Publishing is off until the maintainers approve releases from this repository
+#   (PUBLISH_APPROVED in tools/release/release-lib.mjs): the gate refuses every pushed tag, and
+#   only dry runs build. Once approved, a pushed tag conn-server-v<version> at a commit on main,
+#   where <version> is the crate's, publishes. Anything else that starts this workflow is a dry run (workflow_dispatch on any
+#   branch or tag) or is refused by the gate. It has no pull_request trigger, and the gate
+#   refuses every other event.
+# - Every build runs on GitHub-hosted runners: the Linux tarball on ubuntu-24.04, the complete
+#   unsigned Conn Server.app on an arm64 xcode-27 runner (macOS 27). No job runs on a self-hosted runner,
+#   and no job holds a signing identity.
+# - Publishing waits for the release-only signer on the signing Mac (tools/release/sign-macos.sh,
+#   from a reviewed, root-owned install). It refuses to run until its prerequisites hold (no
+#   Actions runner as its user, root or an admin; no stored GitHub login; a fine-grained
+#   read-only token; an admin's signed preflight record that matches the controls it reads). It
+#   sends only GET requests and needs no draft access: it confirms with Actions read that this
+#   run's draft job succeeded after approval in the current attempt, takes the unsigned app from
+#   this run's artifact, binds its attestation to that run and attempt, checks its contents, and
+#   signs it with Developer ID under the release's designated requirement. The release
+#   maintainer uploads the signed zip to the draft. A person approves each write in the
+#   `conn-server-release` environment (one maintainer approves both jobs; a second reviewer is
+#   optional, README.md). The signed-intake job reads the actual draft by id. A hosted Mac
+#   verifies the signed app against the unsigned one. All four files are then attested together,
+#   the release is published, never as Latest, and the four public URLs are checked byte for
+#   byte against the verified files and their attestations (tools/release/verify-release.sh).
+# - Repository-wide immutable releases stay off: the rolling builds-main release in ci.yml and
+#   other publishers replace assets in place. The attestations make a later change to these four
+#   files detectable instead.
+#
+# The Conn tree lives at conn/ (provisional root). The paths that name it are CONN_SERVER below,
+# `defaults.run.working-directory`, and the sparse-checkout lists. conn-server builds
+# orbit-target-notices from the monorepo's contracts/, so the build checkouts include it.
+# Action pins follow ci.yml.
+
+on:
+  push:
+    tags:
+      - "conn-server-v*"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: conn-server-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CONN_SERVER: conn/apps/server
+  # Same as `channel` in conn/apps/server/rust-toolchain.toml; its tools/check.sh fails when they differ.
+  RUST_TOOLCHAIN: "1.99.1"
+  NODE_VERSION: "26.12.1"
+  SIGN_TEAM: "9SVJ4SYB9B"
+
+defaults:
+  run:
+    shell: bash
+    working-directory: conn/apps/server
+
+jobs:
+  gate:
+    name: Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.gate.outputs.mode }}
+      version: ${{ steps.gate.outputs.version }}
+      tag: ${{ steps.gate.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            /conn/apps/server/Cargo.toml
+            /conn/apps/server/tools/release/
+            /.github/workflows/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Decide
+        id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          on_main=false
+          if git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then on_main=true; fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            # The tag must still name this commit (it was not moved after the push).
+            now="$(git rev-parse --verify --quiet "refs/tags/$GITHUB_REF_NAME^{commit}" || true)"
+            [ "$now" = "$GITHUB_SHA" ] || { echo "::error::$GITHUB_REF_NAME now points at $now, not $GITHUB_SHA"; exit 1; }
+          fi
+          node tools/release/release.mjs gate --event "$EVENT" --ref-type "$GITHUB_REF_TYPE" \
+            --ref-name "$GITHUB_REF_NAME" --sha "$GITHUB_SHA" --cargo-toml Cargo.toml --on-main "$on_main" \
+            | tee -a "$GITHUB_OUTPUT"
+
+      - name: Checks of the release tools
+        run: node --test tools/release/*.test.mjs
+
+  linux:
+    name: Release tarball (linux-x64)
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /conn/apps/server/
+            /contracts/target-notices/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-unknown-linux-musl
+
+      # musl-gcc compiles the bundled SQLite.
+      - name: Install musl tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+
+      - name: Setup Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Version
+        run: |
+          crate="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "conn-server") | .version')"
+          [ "$crate" = "$VERSION" ] || { echo "::error::conn-server crate is $crate, the gate decided $VERSION"; exit 1; }
+
+      # Builds, checks --version and starts the SDK host (tools/release-tarball.mjs).
+      - name: Build the tarball
+        run: node tools/release-tarball.mjs --out dist
+
+      - name: Check the tarball
+        run: |
+          eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
+          node tools/release/release.mjs check-archive "dist/$n_linuxTarball" --kind linux --version "$VERSION" \
+            --sha256-file "dist/$n_linuxTarball.sha256"
+          # Same input, same bytes: pack the same binary again and compare.
+          node tools/release-tarball.mjs --binary "target/x86_64-unknown-linux-musl/release/conn-server" --out dist-again
+          cmp "dist/$n_linuxTarball" "dist-again/$n_linuxTarball"
+          rm -rf dist-again
+          {
+            printf '**%s**: %s bytes\n\n' "$n_linuxTarball" "$(stat -c %s "dist/$n_linuxTarball")"
+            printf 'sha256: %s\n' "$(cut -d ' ' -f 1 "dist/$n_linuxTarball.sha256")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conn-server-${{ needs.gate.outputs.version }}-linux-x64
+          path: ${{ env.CONN_SERVER }}/dist/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  macos:
+    name: Unsigned app (macos-arm64, GitHub-hosted)
+    needs: gate
+    runs-on: xcode-27
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+      TAG: ${{ needs.gate.outputs.tag }}
+      MODE: ${{ needs.gate.outputs.mode }}
+    steps:
+      - name: macOS 27 with its SDK
+        # Before checkout: the repository root exists, a job's default folder does not yet.
+        working-directory: .
+        run: |
+          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /conn/apps/server/
+            /contracts/target-notices/
+            /conn/apps/gpui/icons/Conn.icns
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-darwin
+
+      - name: Setup Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Runner
+        run: |
+          [ "$(uname -m)" = arm64 ] || { echo "::error::not an arm64 runner"; exit 1; }
+          sw_vers; rustc --version; node --version
+
+      # Builds, checks --version and starts the SDK host (tools/release-tarball.mjs).
+      - name: Build the release folder
+        run: node tools/release-tarball.mjs --platform macos-arm64 --out dist
+
+      - name: Assemble the unsigned app
+        run: |
+          eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
+          tools/macos-app.sh --from "dist/$n_macosFolder" --out dist/app --commit "$GITHUB_SHA" --unsigned
+
+      - name: Smoke the app
+        run: |
+          app="dist/app/Conn Server.app"
+          reported="$(env -i HOME="$RUNNER_TEMP/smoke-home" PATH=/usr/bin:/bin "$app/Contents/MacOS/conn-server" --version)"
+          [[ "$reported" == *" $VERSION"* ]] || { echo "::error::--version printed $reported"; exit 1; }
+          ready="$(printf '{"t":"shutdown"}\n' | env -i HOME="$RUNNER_TEMP/smoke-home" PATH="$(dirname "$(command -v node)"):/usr/bin:/bin" node "$app/Contents/Resources/sdk-host/index.mjs")"
+          [[ "$ready" == *'"t":"ready"'* ]] || { echo "::error::the SDK host did not start: $ready"; exit 1; }
+          echo "$reported; SDK host ready"
+
+      - name: Zip, manifest and check
+        run: |
+          eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
+          mkdir -p dist/unsigned
+          ditto -c -k --keepParent --norsrc --noextattr --noacl "dist/app/Conn Server.app" "dist/unsigned/$n_unsignedZip"
+          node tools/release/release.mjs manifest --zip "dist/unsigned/$n_unsignedZip" --version "$VERSION" --tag "$TAG" \
+            --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" --out "dist/unsigned/$n_unsignedManifest"
+          node tools/release/release.mjs check-archive "dist/unsigned/$n_unsignedZip" --kind macos-unsigned \
+            --version "$VERSION" --commit "$GITHUB_SHA"
+          node tools/release/release.mjs check-manifest --manifest "dist/unsigned/$n_unsignedManifest" \
+            --zip "dist/unsigned/$n_unsignedZip" --version "$VERSION" --tag "$TAG" --commit "$GITHUB_SHA" \
+            --repository "$GITHUB_REPOSITORY"
+
+      # The dry run rehearses the signer and the publish check on this hosted Mac with an ad-hoc
+      # signature (no identity, no network): the same scripts, the same checks.
+      - name: Rehearse signing (dry run, ad-hoc)
+        if: env.MODE == 'dry-run'
+        run: |
+          eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
+          tools/release/sign-macos.sh --rehearse --zip "dist/unsigned/$n_unsignedZip" \
+            --manifest "dist/unsigned/$n_unsignedManifest" --tag "" --commit "$GITHUB_SHA" \
+            --version "$VERSION" --out dist/rehearsal
+          tools/release/verify-signed.sh --unsigned-dir dist/unsigned --signed-dir dist/rehearsal \
+            --version "$VERSION" --tag "" --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" --adhoc
+          echo "Signing rehearsal (ad-hoc) passed: $n_macosZip $(cut -d ' ' -f 1 "dist/rehearsal/$n_macosZip.sha256")" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the unsigned app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conn-server-${{ needs.gate.outputs.version }}-macos-arm64-unsigned
+          path: ${{ env.CONN_SERVER }}/dist/unsigned/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  # Provenance of the unsigned app, for the signer's `gh attestation verify`. Its own job: the
+  # build never holds an id-token.
+  attest:
+    name: Attest the unsigned app
+    needs: [gate, macos]
+    if: needs.gate.outputs.mode == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Download the unsigned app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conn-server-${{ needs.gate.outputs.version }}-macos-arm64-unsigned
+          path: unsigned
+
+      - name: Attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            unsigned/conn-server-${{ needs.gate.outputs.version }}-macos-arm64-unsigned.zip
+            unsigned/conn-server-${{ needs.gate.outputs.version }}-macos-arm64-unsigned.json
+
+  # Approval 1: the draft release that the release maintainer adds the signed app to. Not public.
+  # The signer confirms this job succeeded after approval in the current attempt (Actions read).
+  draft:
+    name: Draft release (approval)
+    needs: [gate, linux, attest]
+    if: needs.gate.outputs.mode == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: conn-server-release
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.gate.outputs.version }}
+      TAG: ${{ needs.gate.outputs.tag }}
+    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - name: Download the tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conn-server-${{ needs.gate.outputs.version }}-linux-x64
+          path: dist
+
+      - name: Create or refresh the draft
+        id: draft
+        run: |
+          name="conn-server-$VERSION-linux-x64.tar.gz"
+          (cd dist && sha256sum --check "$name.sha256")
+          state="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo none)"
+          case "$state" in
+            false) echo "::error::$TAG is already published"; exit 1 ;;
+            true) gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "dist/$name" "dist/$name.sha256" ;;
+            none) gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --latest=false \
+                    --title "conn-server $VERSION" --notes "Draft: waiting for the signed macOS app from run $GITHUB_RUN_ID." \
+                    "dist/$name" "dist/$name.sha256" ;;
+            *) echo "::error::unexpected release state $state"; exit 1 ;;
+          esac
+          # The one draft of this tag, by id: signed intake and publish read only this release.
+          ids="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id")"
+          [ "$(printf '%s\n' "$ids" | grep -c .)" = 1 ] || { echo "::error::expected one draft of $TAG, found: $ids"; exit 1; }
+          echo "release_id=$ids" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Sign on the signing Mac"
+            echo
+            echo "Draft release id $ids, run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT. The signer checks this run with Actions read; it cannot and need not see the draft."
+            echo
+            echo '```sh'
+            echo "GH_TOKEN=<the reviewed read-only token> sign-macos.sh --tag $TAG --commit $GITHUB_SHA --run-id $GITHUB_RUN_ID --preflight <record.json> --out <new folder>"
+            echo '```'
+            echo
+            echo "Upload the signed zip and its .sha256 to the draft from the release maintainer's machine:"
+            echo
+            echo '```sh'
+            echo "gh release upload $TAG --repo $GITHUB_REPOSITORY conn-server-$VERSION-macos-arm64.zip conn-server-$VERSION-macos-arm64.zip.sha256"
+            echo '```'
+            echo
+            echo "Then approve **Signed app intake** in this run."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Approval 2: given after the maintainer has uploaded the signed zip. The hosted side, which
+  # can see drafts, checks the actual draft: this run's draft (by id), still a draft of this tag,
+  # made by the workflow, exactly the four files, GitHub's digests equal to the downloaded bytes.
+  signed-intake:
+    name: Signed app intake (approval)
+    needs: [gate, linux, draft]
+    if: needs.gate.outputs.mode == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: conn-server-release
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.gate.outputs.version }}
+      TAG: ${{ needs.gate.outputs.tag }}
+      RELEASE_ID: ${{ needs.draft.outputs.release_id }}
+    steps:
+      - name: Checkout the release tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: tools-checkout
+          sparse-checkout: |
+            /conn/apps/server/tools/release/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download the tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conn-server-${{ needs.gate.outputs.version }}-linux-x64
+          path: built
+
+      - name: Check the actual draft and take its signed app
+        run: |
+          linux="conn-server-$VERSION-linux-x64.tar.gz"
+          app="conn-server-$VERSION-macos-arm64.zip"
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || { echo "::error::no draft id from the draft job"; exit 1; }
+          ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')"
+          [ "${ref%% *}" = tag ] && ref="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/${ref#tag }" --jq '.object.type + " " + .object.sha')"
+          [ "$ref" = "commit $GITHUB_SHA" ] || { echo "::error::$TAG now points at ${ref#* }"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > draft.json
+          mkdir draft
+          # By asset id, from this release only; names are checked against the four next.
+          jq -r '.assets[] | "\(.id) \(.name)"' draft.json | while read -r id name; do
+            [[ "$id" =~ ^[0-9]+$ && "$name" =~ ^conn-server-[0-9A-Za-z.-]+$ ]] || { echo "::error::unexpected asset $id $name"; exit 1; }
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "draft/$name"
+          done
+          node tools-checkout/conn/apps/server/tools/release/release.mjs check-draft --release draft.json \
+            --release-id "$RELEASE_ID" --tag "$TAG" --version "$VERSION" --dir draft | tee -a "$GITHUB_STEP_SUMMARY"
+          cmp "built/$linux" "draft/$linux"
+          cmp "built/$linux.sha256" "draft/$linux.sha256"
+          (cd draft && sha256sum --check "$app.sha256")
+          mkdir signed
+          mv "draft/$app" "draft/$app.sha256" signed/
+
+      - name: Upload the signed app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conn-server-${{ needs.gate.outputs.version }}-macos-arm64-signed
+          path: signed/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  verify-signed:
+    name: Verify the signed app (macos-arm64, GitHub-hosted)
+    needs: [gate, macos, signed-intake]
+    if: needs.gate.outputs.mode == 'publish'
+    runs-on: xcode-27
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+      TAG: ${{ needs.gate.outputs.tag }}
+    steps:
+      - name: macOS 27 with its SDK
+        # Before checkout: the repository root exists, a job's default folder does not yet.
+        working-directory: .
+        run: |
+          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
+      - name: Checkout the release tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /conn/apps/server/tools/release/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download the unsigned app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conn-server-${{ needs.gate.outputs.version }}-macos-arm64-unsigned
+          path: ${{ runner.temp }}/unsigned
+
+      - name: Download the signed app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conn-server-${{ needs.gate.outputs.version }}-macos-arm64-signed
+          path: ${{ runner.temp }}/signed
+
+      - name: Verify
+        run: |
+          tools/release/verify-signed.sh --unsigned-dir "$RUNNER_TEMP/unsigned" --signed-dir "$RUNNER_TEMP/signed" \
+            --version "$VERSION" --tag "$TAG" --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" --team "$SIGN_TEAM"
+
+  # One signed attestation of all four release files, kept apart from the release: a file that
+  # is replaced later no longer matches it (`gh attestation verify`, verify-release.sh). Its own
+  # job: nothing else here holds an id-token.
+  attest-release:
+    name: Attest the four release files
+    needs: [gate, linux, signed-intake, verify-signed]
+    if: needs.gate.outputs.mode == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        working-directory: .
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+    steps:
+      - name: Download the tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conn-server-${{ needs.gate.outputs.version }}-linux-x64
+          path: verified
+
+      - name: Download the verified signed app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conn-server-${{ needs.gate.outputs.version }}-macos-arm64-signed
+          path: verified
+
+      - name: Exactly the four files
+        run: |
+          linux="conn-server-$VERSION-linux-x64.tar.gz"
+          app="conn-server-$VERSION-macos-arm64.zip"
+          want="$(printf '%s\n' "$linux" "$linux.sha256" "$app" "$app.sha256" | sort)"
+          [ "$(find verified -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" = "$want" ] || { echo "::error::unexpected files"; exit 1; }
+          if find verified -mindepth 1 \! -type f | grep -q .; then echo "::error::not regular files"; exit 1; fi
+          (cd verified && sha256sum --check "$linux.sha256" "$app.sha256")
+
+      - name: Attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            verified/conn-server-${{ needs.gate.outputs.version }}-linux-x64.tar.gz
+            verified/conn-server-${{ needs.gate.outputs.version }}-linux-x64.tar.gz.sha256
+            verified/conn-server-${{ needs.gate.outputs.version }}-macos-arm64.zip
+            verified/conn-server-${{ needs.gate.outputs.version }}-macos-arm64.zip.sha256
+
+  publish:
+    name: Publish (latest=false)
+    needs: [gate, linux, draft, signed-intake, verify-signed, attest-release]
+    if: needs.gate.outputs.mode == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      attestations: read
+    defaults:
+      run:
+        working-directory: .
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.gate.outputs.version }}
+      TAG: ${{ needs.gate.outputs.tag }}
+      RELEASE_ID: ${{ needs.draft.outputs.release_id }}
+    steps:
+      - name: Checkout the release tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: tools-checkout
+          sparse-checkout: |
+            /conn/apps/server/tools/release/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download the tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conn-server-${{ needs.gate.outputs.version }}-linux-x64
+          path: verified
+
+      - name: Download the verified signed app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conn-server-${{ needs.gate.outputs.version }}-macos-arm64-signed
+          path: verified
+
+      - name: Publish the draft
+        run: |
+          linux="conn-server-$VERSION-linux-x64.tar.gz"
+          app="conn-server-$VERSION-macos-arm64.zip"
+          ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.type + " " + .object.sha')"
+          [ "${ref%% *}" = tag ] && ref="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/${ref#tag }" --jq '.object.type + " " + .object.sha')"
+          [ "$ref" = "commit $GITHUB_SHA" ] || { echo "::error::$TAG now points at ${ref#* }"; exit 1; }
+          # The draft (this run's, by id) must still hold exactly the verified bytes.
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > draft.json
+          mkdir draft
+          jq -r '.assets[] | "\(.id) \(.name)"' draft.json | while read -r id name; do
+            [[ "$id" =~ ^[0-9]+$ && "$name" =~ ^conn-server-[0-9A-Za-z.-]+$ ]] || { echo "::error::unexpected asset $id $name"; exit 1; }
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "draft/$name"
+          done
+          node tools-checkout/conn/apps/server/tools/release/release.mjs check-draft --release draft.json \
+            --release-id "$RELEASE_ID" --tag "$TAG" --version "$VERSION" --dir draft
+          for file in verified/*; do cmp "$file" "draft/$(basename "$file")"; done
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          {
+            echo "- \`$linux\`: the Conn Server $VERSION for Orbit's agent folder, the x86_64-unknown-linux-musl binary and the SDK host. sha256 $(cut -d ' ' -f 1 "verified/$linux.sha256")."
+            echo "- \`$app\`: \`Conn Server.app\` for Apple silicon Macs, signed with Developer ID (team $SIGN_TEAM), the hardened runtime and a secure timestamp, not notarized. sha256 $(cut -d ' ' -f 1 "verified/$app.sha256")."
+            echo
+            echo "Built from $GITHUB_SHA by [run $GITHUB_RUN_ID]($run_url) on GitHub-hosted runners. Each of the four files has a build provenance attestation from this workflow; check a download with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/conn-server-release.yml --source-ref refs/tags/$TAG --source-digest $GITHUB_SHA --deny-self-hosted-runners\`, or all four with \`conn/apps/server/tools/release/verify-release.sh --tag $TAG --commit $GITHUB_SHA --out <new folder>\`."
+          } > notes.md
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest=false \
+            -f name="conn-server $VERSION" -F body=@notes.md > /dev/null
+
+      # The four public URLs serve exactly the verified bytes, each attested by this workflow.
+      - name: Check the published release
+        run: |
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          [ "$latest" != "$TAG" ] || { echo "::error::$TAG became the Latest release"; exit 1; }
+          tools-checkout/conn/apps/server/tools/release/verify-release.sh --tag "$TAG" --commit "$GITHUB_SHA" \
+            --expect-dir verified --out public
+          echo "Published $TAG; the four public files equal the verified ones and are attested." >> "$GITHUB_STEP_SUMMARY"

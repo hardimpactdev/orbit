@@ -1,0 +1,567 @@
+// Tests of the release checks: node --test tools/release/release.test.mjs
+// Archives are written here byte by byte, so each unsafe shape (traversal, links, modes) is
+// exact; the GNU tar case proves the reader on the real tool's output.
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { test } from "node:test";
+import * as NodeZlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+import * as R from "./release-lib.mjs";
+
+const here = NodePath.dirname(fileURLToPath(import.meta.url));
+const CLI = NodePath.join(here, "release.mjs");
+const V = "0.7.5";
+const SHA = "a".repeat(40);
+const REPO = "hardimpactdev/orbit";
+const N = R.names(V);
+
+// ---- writers --------------------------------------------------------------------------------
+
+/** A zip of `[{ path, type, mode, data, link }]`, stored, made by Unix. */
+function zip(members) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const m of members) {
+    const name = Buffer.from(m.type === "dir" ? `${m.path}/` : m.path);
+    const data = m.type === "file" ? Buffer.from(m.data ?? "") : m.type === "symlink" ? Buffer.from(m.link) : Buffer.alloc(0);
+    const kind = { file: 0o100000, dir: 0o040000, symlink: 0o120000 }[m.type];
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(10, 4);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(m.madeBy ?? 0x031e, 4);
+    central.writeUInt16LE(10, 6);
+    central.writeUInt16LE(m.flags ?? 0, 8);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE(((kind | (m.mode ?? (m.type === "dir" ? 0o755 : 0o644))) << 16) >>> 0, 38);
+    central.writeUInt32LE(offset, 42);
+    locals.push(local, name, data);
+    centrals.push(central, name);
+    offset += local.length + name.length + data.length;
+  }
+  const directory = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(members.length, 8);
+  end.writeUInt16LE(members.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
+
+/** A ustar tar.gz of `[{ path, type, mode, data, link }]`. */
+function tarGz(members) {
+  const blocks = [];
+  for (const m of members) {
+    const data = Buffer.from(m.data ?? "");
+    const header = Buffer.alloc(512);
+    header.write(m.path, 0, 100);
+    header.write(`${(m.mode ?? 0o644).toString(8).padStart(7, "0")}\0`, 100);
+    header.write("0000000\0", 108);
+    header.write("0000000\0", 116);
+    header.write(`${(m.type === "file" ? data.length : 0).toString(8).padStart(11, "0")}\0`, 124);
+    header.write("00000000000\0", 136);
+    header.write({ file: "0", dir: "5", symlink: "2", hardlink: "1", fifo: "6" }[m.type], 156);
+    if (m.link) header.write(m.link, 157, 100);
+    header.write("ustar\0" + "00", 257);
+    header.fill(32, 148, 156);
+    let sum = 0;
+    for (const byte of header) sum += byte;
+    header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148);
+    blocks.push(header);
+    if (m.type === "file") blocks.push(data, Buffer.alloc((512 - (data.length % 512)) % 512));
+  }
+  blocks.push(Buffer.alloc(1024));
+  return NodeZlib.gzipSync(Buffer.concat(blocks));
+}
+
+// ---- fixtures -------------------------------------------------------------------------------
+
+const MACHO = Buffer.concat([Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]), Buffer.alloc(56)]);
+
+function infoPlist({ version = V, commit = SHA, id = R.BUNDLE_ID, build = "0.7.5" } = {}) {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>conn-server</string>
+  <key>CFBundleIdentifier</key><string>${id}</string>
+  <key>CFBundleName</key><string>Conn Server</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${version}</string>
+  <key>CFBundleVersion</key><string>${build}</string>
+  <key>ConnServerCommit</key><string>${commit}</string>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>
+`;
+}
+
+function app({ plist = {}, exe = MACHO, extra = [], signed = false } = {}) {
+  const a = R.BUNDLE_NAME;
+  return [
+    { path: a, type: "dir" },
+    { path: `${a}/Contents`, type: "dir" },
+    { path: `${a}/Contents/Info.plist`, type: "file", data: infoPlist(plist) },
+    { path: `${a}/Contents/MacOS`, type: "dir" },
+    { path: `${a}/Contents/MacOS/conn-server`, type: "file", mode: 0o755, data: exe },
+    { path: `${a}/Contents/Resources`, type: "dir" },
+    { path: `${a}/Contents/Resources/AppIcon.icns`, type: "file", data: "icns" },
+    { path: `${a}/Contents/Resources/sdk-host`, type: "dir" },
+    { path: `${a}/Contents/Resources/sdk-host/index.mjs`, type: "file", data: "// host" },
+    { path: `${a}/Contents/Resources/sdk-host/package.json`, type: "file", data: "{}" },
+    ...(signed ? [{ path: `${a}/Contents/_CodeSignature`, type: "dir" }, { path: `${a}/Contents/_CodeSignature/CodeResources`, type: "file", data: "<plist/>" }] : []),
+    ...extra,
+  ];
+}
+
+function linux(extra = [], { exeMode = 0o755 } = {}) {
+  const t = N.linuxFolder;
+  return [
+    { path: t, type: "dir", mode: 0o755 },
+    { path: `${t}/chrome.json`, type: "file", data: "{}" },
+    { path: `${t}/conn-server`, type: "file", mode: exeMode, data: "\x7fELF" },
+    { path: `${t}/sdk-host`, type: "dir", mode: 0o755 },
+    { path: `${t}/sdk-host/index.mjs`, type: "file", data: "// host" },
+    { path: `${t}/sdk-host/package.json`, type: "file", data: "{}" },
+    { path: `${t}/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json`, type: "file", data: "{}" },
+    ...extra,
+  ];
+}
+
+const problems = (members, kind) => R.archiveProblems(members, R.layout(kind, V));
+
+function tmp() {
+  return NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-release-test-"));
+}
+
+function cli(args) {
+  return NodeChildProcess.spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
+}
+
+// ---- the gate -------------------------------------------------------------------------------
+
+const base = { sha: SHA, crateVersion: V, onMain: true };
+
+test("gate: a pushed release tag on main publishes once publishing is approved", () => {
+  NodeAssert.deepEqual(
+    R.gate({ ...base, event: "push", refType: "tag", refName: `conn-server-v${V}`, publishApproved: true }),
+    { mode: "publish", version: V, tag: `conn-server-v${V}`, reason: `release conn-server-v${V} at ${SHA}` },
+  );
+});
+
+test("gate: publishing stays off until approved, and dry runs still build", () => {
+  NodeAssert.equal(R.PUBLISH_APPROVED, false);
+  for (const publishApproved of [undefined, false, "true", 1]) {
+    NodeAssert.throws(
+      () => R.gate({ ...base, event: "push", refType: "tag", refName: `conn-server-v${V}`, publishApproved }),
+      /not approved yet/,
+    );
+  }
+  NodeAssert.equal(R.gate({ ...base, event: "workflow_dispatch", refType: "branch", refName: "main" }).mode, "dry-run");
+});
+
+test("gate: workflow_dispatch is a dry run on branches and tags", () => {
+  for (const [refType, refName] of [["branch", "main"], ["branch", "feature/x"], ["tag", `conn-server-v${V}`]]) {
+    const d = R.gate({ ...base, event: "workflow_dispatch", refType, refName, onMain: false });
+    NodeAssert.equal(d.mode, "dry-run");
+    NodeAssert.equal(d.tag, null);
+  }
+});
+
+test("gate: pull requests and other events are refused", () => {
+  for (const event of ["pull_request", "pull_request_target", "pull_request_review", "schedule", "workflow_run", "issue_comment"]) {
+    NodeAssert.throws(() => R.gate({ ...base, event, refType: "tag", refName: `conn-server-v${V}` }), R.ReleaseError);
+  }
+});
+
+test("gate: branch pushes, foreign tags, version mismatches and tags off main are refused", () => {
+  const cases = [
+    [{ refType: "branch", refName: "main" }, /does not release/],
+    [{ refType: "branch", refName: `conn-server-v${V}` }, /does not release/],
+    [{ refType: "tag", refName: `v${V}` }, /not conn-server-v/],
+    [{ refType: "tag", refName: "conn-server-v0.7" }, /not conn-server-v/],
+    [{ refType: "tag", refName: "conn-server-v0.7.5;rm" }, /not conn-server-v/],
+    [{ refType: "tag", refName: "conn-server-v0.7.6" }, /does not match the crate version/],
+    [{ refType: "tag", refName: `conn-server-v${V}`, onMain: false }, /not on main/],
+  ];
+  for (const [input, message] of cases) {
+    NodeAssert.throws(() => R.gate({ ...base, event: "push", publishApproved: true, ...input }), message);
+  }
+  NodeAssert.throws(() => R.gate({ ...base, sha: "abc", event: "push", refType: "tag", refName: `conn-server-v${V}` }), /not a commit/);
+});
+
+test("gate CLI: prints outputs, exits 1 on refusal, reads the workspace version", () => {
+  const dir = tmp();
+  const toml = NodePath.join(dir, "Cargo.toml");
+  NodeFS.writeFileSync(toml, `[workspace]\nmembers = []\n\n[workspace.package]\nversion = "${V}"\nedition = "2024"\n`);
+  // While publishing is not approved, the reviewed tag a release would use is refused.
+  const tag = cli(["gate", "--event", "push", "--ref-type", "tag", "--ref-name", `conn-server-v${V}`, "--sha", SHA, "--cargo-toml", toml, "--on-main", "true"]);
+  NodeAssert.equal(tag.status, 1);
+  NodeAssert.equal(tag.stdout, "");
+  NodeAssert.match(tag.stderr, /not approved yet/);
+  const ok = cli(["gate", "--event", "workflow_dispatch", "--ref-type", "branch", "--ref-name", "main", "--sha", SHA, "--cargo-toml", toml, "--on-main", "true"]);
+  NodeAssert.equal(ok.status, 0, ok.stderr);
+  NodeAssert.equal(ok.stdout, `mode=dry-run\nversion=${V}\ntag=\n`);
+  const pr = cli(["gate", "--event", "pull_request", "--ref-type", "branch", "--ref-name", "1/merge", "--sha", SHA, "--cargo-toml", toml, "--on-main", "false"]);
+  NodeAssert.equal(pr.status, 1);
+  NodeAssert.equal(pr.stdout, "");
+  NodeAssert.match(pr.stderr, /never runs for pull_request/);
+});
+
+// ---- archives -------------------------------------------------------------------------------
+
+test("linux tarball: the expected layout passes, read from GNU tar's own output", () => {
+  const dir = tmp();
+  const stage = NodePath.join(dir, "stage");
+  for (const m of linux()) {
+    const path = NodePath.join(stage, m.path);
+    if (m.type === "dir") NodeFS.mkdirSync(path, { recursive: true });
+    else { NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true }); NodeFS.writeFileSync(path, m.data); NodeFS.chmodSync(path, m.mode ?? 0o644); }
+  }
+  // Long names take GNU's 'L' records; the same flags as tools/release-tarball.mjs.
+  const deep = NodePath.join(stage, N.linuxFolder, "sdk-host/node_modules/@anthropic-ai/claude-agent-sdk", "x".repeat(120));
+  NodeFS.writeFileSync(deep, "long");
+  const out = NodePath.join(dir, N.linuxTarball);
+  const tar = NodeChildProcess.spawnSync("sh", ["-c", `tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u+rwX,go+rX,go-w -C "$1" -cf - "$2" | gzip -n -9 > "$3"`, "sh", stage, N.linuxFolder, out]);
+  NodeAssert.equal(tar.status, 0, String(tar.stderr));
+  const members = R.archiveMembers(out);
+  NodeAssert.ok(members.some((m) => m.path.endsWith("x".repeat(120))));
+  NodeAssert.deepEqual(problems(members, "linux"), []);
+  NodeFS.writeFileSync(`${out}.sha256`, `${R.sha256(NodeFS.readFileSync(out))}  ${N.linuxTarball}\n`);
+  const ok = cli(["check-archive", out, "--kind", "linux", "--version", V, "--sha256-file", `${out}.sha256`]);
+  NodeAssert.equal(ok.status, 0, ok.stderr);
+});
+
+test("linux tarball: wrong sha256 and wrong names in the checksum file fail", () => {
+  const dir = tmp();
+  const out = NodePath.join(dir, N.linuxTarball);
+  NodeFS.writeFileSync(out, tarGz(linux()));
+  NodeFS.writeFileSync(`${out}.sha256`, `${"0".repeat(64)}  ${N.linuxTarball}\n`);
+  const wrong = cli(["check-archive", out, "--kind", "linux", "--version", V, "--sha256-file", `${out}.sha256`]);
+  NodeAssert.equal(wrong.status, 1);
+  NodeAssert.match(wrong.stderr, /sha256 does not match/);
+  NodeFS.writeFileSync(`${out}.sha256`, `${R.sha256(NodeFS.readFileSync(out))}  other.tar.gz\n`);
+  NodeAssert.match(cli(["check-archive", out, "--kind", "linux", "--version", V, "--sha256-file", `${out}.sha256`]).stderr, /names other.tar.gz/);
+});
+
+test("archives: unsafe paths, links, devices and modes fail", () => {
+  const t = N.linuxFolder;
+  const cases = [
+    [{ path: `${t}/../escape`, type: "file", data: "x" }, /unsafe path/],
+    [{ path: `/etc/passwd`, type: "file", data: "x" }, /unsafe path/],
+    [{ path: `${t}//double`, type: "file", data: "x" }, /unsafe path/],
+    [{ path: `${t}/./dot`, type: "file", data: "x" }, /unsafe path/],
+    [{ path: `${t}/a\\b`, type: "file", data: "x" }, /unsafe path/],
+    [{ path: `other/file`, type: "file", data: "x" }, /outside/],
+    [{ path: `${t}/link`, type: "symlink", link: "/etc" }, /symlink members are not accepted/],
+    [{ path: `${t}/rel`, type: "symlink", link: "conn-server" }, /symlink members are not accepted/],
+    [{ path: `${t}/hard`, type: "hardlink", link: `${t}/conn-server` }, /hardlink members/],
+    [{ path: `${t}/fifo`, type: "fifo" }, /other members/],
+    [{ path: `${t}/suid`, type: "file", mode: 0o4755, data: "x" }, /setuid/],
+    [{ path: `${t}/ww`, type: "file", mode: 0o666, data: "x" }, /writable/],
+    [{ path: `${t}/chrome.json`, type: "file", data: "dup" }, /listed twice/],
+  ];
+  for (const [bad, message] of cases) {
+    const found = problems(R.tarMembers(tarGz(linux([bad]))), "linux");
+    NodeAssert.ok(found.some((p) => message.test(p)), `${bad.path}: ${JSON.stringify(found)}`);
+  }
+  NodeAssert.ok(problems(R.tarMembers(tarGz(linux([], { exeMode: 0o644 }))), "linux").some((p) => /mode 644, expected 755/.test(p)));
+  NodeAssert.ok(problems(R.tarMembers(tarGz(linux().filter((m) => !m.path.endsWith("chrome.json")))), "linux").some((p) => /chrome.json: missing/.test(p)));
+});
+
+test("archives: a corrupt tar header fails", () => {
+  const raw = NodeZlib.gunzipSync(tarGz(linux()));
+  raw[0] ^= 1;
+  NodeAssert.throws(() => R.tarMembers(NodeZlib.gzipSync(raw)), /checksum/);
+});
+
+test("zip: the unsigned app passes; symlinks, AppleDouble, signatures and non-Unix members fail", () => {
+  const good = R.zipMembers(zip(app()));
+  NodeAssert.deepEqual(problems(good, "macos-unsigned"), []);
+  NodeAssert.deepEqual(R.bundleProblems(good, { version: V, commit: SHA }), []);
+  const a = R.BUNDLE_NAME;
+  const cases = [
+    [app({ extra: [{ path: `${a}/Contents/Resources/sdk-host/evil`, type: "symlink", link: "../../../../etc" }] }), /symlink members/],
+    [app({ extra: [{ path: `__MACOSX/${a}/._Info.plist`, type: "file", data: "x" }] }), /outside|AppleDouble/],
+    [app({ extra: [{ path: `${a}/Contents/._Info.plist`, type: "file", data: "x" }] }), /AppleDouble/],
+    [app({ extra: [{ path: `${a}/../x`, type: "file", data: "x" }] }), /unsafe path/],
+    [app({ signed: true }), /must not be in this archive/],
+  ];
+  for (const [members, message] of cases) {
+    const found = problems(R.zipMembers(zip(members)), "macos-unsigned");
+    NodeAssert.ok(found.some((p) => message.test(p)), JSON.stringify(found));
+  }
+  NodeAssert.throws(() => R.zipMembers(zip(app().map((m) => ({ ...m, madeBy: 0x0014 })))), /no Unix mode/);
+  NodeAssert.throws(() => R.zipMembers(zip(app().map((m) => ({ ...m, flags: 1 })))), /encrypted/);
+  NodeAssert.throws(() => R.zipMembers(Buffer.from("not a zip at all, just some bytes here")), /not a zip/);
+});
+
+test("bundle metadata: wrong id, version, commit, build number and non-arm64 binaries fail", () => {
+  const cases = [
+    [{ plist: { id: "com.example.other" } }, /CFBundleIdentifier/],
+    [{ plist: { version: "0.7.4" } }, /CFBundleShortVersionString/],
+    [{ plist: { commit: "b".repeat(40) } }, /ConnServerCommit/],
+    [{ plist: { build: "0.7.5-abc" } }, /CFBundleVersion/],
+    [{ exe: Buffer.from("\x7fELF\x02\x01\x01\x00") }, /not an arm64 Mach-O/],
+    [{ exe: Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x07, 0x00, 0x00, 0x01]) }, /not an arm64 Mach-O/],
+  ];
+  for (const [input, message] of cases) {
+    const found = R.bundleProblems(R.zipMembers(zip(app(input))), { version: V, commit: SHA });
+    NodeAssert.ok(found.some((p) => message.test(p)), JSON.stringify(found));
+  }
+  NodeAssert.throws(() => R.plist(`<plist version="1.0"><dict><key>A</key><array/></dict></plist>`), /other than strings/);
+  NodeAssert.throws(() => R.plist(`<plist version="1.0"><dict><key>A</key><string>1</string><key>A</key><string>2</string></dict></plist>`), /twice/);
+});
+
+// ---- manifests and the signed comparison ----------------------------------------------------
+
+function manifestFor(bytes, overrides = {}) {
+  return R.unsignedManifest({ zipName: N.unsignedZip, zipBytes: bytes, version: V, tag: N.tag, commit: SHA, repository: REPO, runId: 42, runAttempt: 1, ...overrides });
+}
+
+test("manifest: binds the zip's bytes, version, tag, commit and repository", () => {
+  const bytes = zip(app());
+  const manifest = manifestFor(bytes);
+  const expect = { version: V, tag: N.tag, commit: SHA, repository: REPO, zipBytes: bytes };
+  NodeAssert.deepEqual(R.manifestProblems(manifest, expect), []);
+  NodeAssert.equal(manifest.bundle.identifier, R.BUNDLE_ID);
+  NodeAssert.match(R.manifestProblems(manifest, { ...expect, zipBytes: zip(app({ plist: { build: "1" } })) })[0], /sha256/);
+  NodeAssert.match(R.manifestProblems(manifest, { ...expect, commit: "b".repeat(40) })[0], /commit/);
+  NodeAssert.match(R.manifestProblems(manifest, { ...expect, tag: "conn-server-v9.9.9" })[0], /tag/);
+  NodeAssert.match(R.manifestProblems(manifest, { ...expect, repository: "nckrtl/conn" })[0], /repository/);
+  NodeAssert.match(R.manifestProblems({ ...manifest, kind: "other" }, expect)[0], /not an unsigned/);
+  // A manifest edited to match a swapped zip's sha still fails on its entries.
+  const swapped = zip(app({ extra: [{ path: `${R.BUNDLE_NAME}/Contents/Resources/x`, type: "file", data: "x" }] }));
+  NodeAssert.match(R.manifestProblems({ ...manifest, zip: { ...manifest.zip, sha256: R.sha256(swapped) } }, { ...expect, zipBytes: swapped })[0], /members/);
+});
+
+test("check-tree: an extracted folder must equal the manifest, symlinks included", () => {
+  const dir = tmp();
+  const bytes = zip(app());
+  const manifestFile = NodePath.join(dir, "m.json");
+  NodeFS.writeFileSync(manifestFile, JSON.stringify(manifestFor(bytes)));
+  const root = NodePath.join(dir, "x");
+  for (const m of app()) {
+    const path = NodePath.join(root, m.path);
+    if (m.type === "dir") { NodeFS.mkdirSync(path, { recursive: true }); NodeFS.chmodSync(path, 0o755); }
+    else { NodeFS.writeFileSync(path, m.data); NodeFS.chmodSync(path, m.mode ?? 0o644); }
+  }
+  const appDir = NodePath.join(root, R.BUNDLE_NAME);
+  NodeAssert.equal(cli(["check-tree", appDir, "--manifest", manifestFile]).status, 0);
+  NodeFS.symlinkSync("/etc", NodePath.join(appDir, "Contents/Resources/planted"));
+  const bad = cli(["check-tree", appDir, "--manifest", manifestFile]);
+  NodeAssert.equal(bad.status, 1);
+  NodeAssert.match(bad.stderr, /planted: not in the manifest/);
+});
+
+test("signed comparison: only _CodeSignature and the executable's signature may differ", () => {
+  const unsigned = R.entries(R.zipMembers(zip(app())));
+  const signedExe = Buffer.concat([MACHO, Buffer.from("signature")]);
+  const signed = R.entries(R.zipMembers(zip(app({ signed: true, exe: signedExe }))));
+  const same = { unsigned: "c".repeat(64), signed: "c".repeat(64) };
+  NodeAssert.deepEqual(R.signedProblems(unsigned, signed, { strippedDigests: same }), []);
+  NodeAssert.match(R.signedProblems(unsigned, signed, { strippedDigests: { unsigned: "c".repeat(64), signed: "d".repeat(64) } })[0], /differs beyond its signature/);
+  NodeAssert.match(R.signedProblems(unsigned, signed, {})[0], /no stripped-signature digests/);
+  const changed = R.entries(R.zipMembers(zip(app({ signed: true, exe: signedExe, plist: { build: "1" } }))));
+  NodeAssert.match(R.signedProblems(unsigned, changed, { strippedDigests: same })[0], /Info.plist: contents changed/);
+  const added = R.entries(R.zipMembers(zip(app({ signed: true, extra: [{ path: `${R.BUNDLE_NAME}/Contents/Resources/new`, type: "file", data: "x" }] }))));
+  NodeAssert.ok(R.signedProblems(unsigned, added, { strippedDigests: same }).some((p) => /added by signing/.test(p)));
+  const chmod = R.entries(R.zipMembers(zip(app({ signed: true }).map((m) => (m.path.endsWith("index.mjs") ? { ...m, mode: 0o755 } : m)))));
+  NodeAssert.ok(R.signedProblems(unsigned, chmod, { strippedDigests: same }).some((p) => /mode 644 became 755/.test(p)));
+  NodeAssert.ok(problems(R.zipMembers(zip(app({ signed: true }))), "macos-signed").length === 0);
+  NodeAssert.ok(problems(R.zipMembers(zip(app())), "macos-signed").some((p) => /CodeResources: missing/.test(p)));
+});
+
+test("signature details: Developer ID, team, runtime and timestamp are required", () => {
+  const good = `Executable=/x/Conn Server.app/Contents/MacOS/conn-server
+Identifier=com.nckrtl.conn-server
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+7 location=embedded
+Signature size=9000
+Authority=Developer ID Application: Example (9SVJ4SYB9B)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+Timestamp=12 Dec 2026 at 10:00:00
+TeamIdentifier=9SVJ4SYB9B
+`;
+  const want = { identifier: R.BUNDLE_ID, team: "9SVJ4SYB9B" };
+  NodeAssert.deepEqual(R.signatureProblems(good, want), []);
+  NodeAssert.ok(R.signatureProblems(good.replace("Timestamp=", "Signed Time="), want).some((p) => /timestamp/.test(p)));
+  NodeAssert.ok(R.signatureProblems(good.replace("(runtime)", "(none)"), want).some((p) => /runtime/.test(p)));
+  NodeAssert.ok(R.signatureProblems(good, { ...want, team: "OTHER" }).some((p) => /TeamIdentifier/.test(p)));
+  NodeAssert.ok(R.signatureProblems(good.replaceAll("Developer ID Application", "Apple Development"), want).some((p) => /Developer ID/.test(p)));
+  // The whole chain: a leaf of this team under Apple's Developer ID intermediate and root.
+  NodeAssert.ok(R.signatureProblems(good.replace("Authority=Developer ID Certification Authority\n", ""), want).some((p) => /chain/.test(p)));
+  NodeAssert.ok(R.signatureProblems(good.replace("Apple Root CA", "Example Root CA"), want).some((p) => /chain/.test(p)));
+  NodeAssert.ok(R.signatureProblems(good.replace("(9SVJ4SYB9B)\nAuthority=Developer", "(OTHERTEAM1)\nAuthority=Developer"), want).some((p) => /chain/.test(p)));
+  NodeAssert.ok(R.signatureProblems(good.replace("Authority=Apple Root CA\n", "Authority=Apple Root CA\nAuthority=Extra\n"), want).some((p) => /chain/.test(p)));
+  const adhoc = `Identifier=com.nckrtl.conn-server\nCodeDirectory v=20500 size=1 flags=0x10002(adhoc,runtime) hashes=1\nSignature=adhoc\nTeamIdentifier=not set\n`;
+  NodeAssert.deepEqual(R.signatureProblems(adhoc, { identifier: R.BUNDLE_ID, adhoc: true }), []);
+  // An ad-hoc signature never passes as a release signature.
+  NodeAssert.ok(R.signatureProblems(adhoc, want).length >= 2);
+});
+
+test("designated requirement: Apple anchor, Developer ID intermediate and leaf OIDs, team and identifier", () => {
+  NodeAssert.equal(
+    R.designatedRequirement(),
+    'anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B"',
+  );
+  NodeAssert.equal(cli(["requirement"]).stdout.trim(), R.designatedRequirement());
+  // As `codesign -d -r-` prints it: `exists` as a comment.
+  const printed = `Executable=/x/Conn Server.app/Contents/MacOS/conn-server
+designated => anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B"
+`;
+  NodeAssert.deepEqual(R.requirementProblems(printed), []);
+  // codesign's default Developer ID requirement also accepts a Mac App Store leaf: not ours.
+  const appleDefault = 'designated => anchor apple generic and identifier "com.nckrtl.conn-server" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B")';
+  NodeAssert.equal(R.requirementProblems(appleDefault).length, 1);
+  NodeAssert.equal(R.requirementProblems(printed.replace("9SVJ4SYB9B", "OTHERTEAM1")).length, 1);
+  NodeAssert.equal(R.requirementProblems(printed.replace("com.nckrtl.conn-server", "com.example.other")).length, 1);
+  NodeAssert.equal(R.requirementProblems(printed.replace("anchor apple generic", "anchor trusted")).length, 1);
+  NodeAssert.equal(R.requirementProblems(printed.replace("6.2.6", "6.2.1")).length, 1);
+  NodeAssert.equal(R.requirementProblems('designated => cdhash H"0123"').length, 1);
+  NodeAssert.match(R.requirementProblems("Executable=/x\n")[0], /found 0/);
+  NodeAssert.match(R.requirementProblems(`${printed}${printed}`)[0], /found 2/);
+});
+
+test("entitlements: none at all; any key fails", () => {
+  NodeAssert.deepEqual(R.entitlementProblems(""), []);
+  NodeAssert.deepEqual(R.entitlementProblems('<?xml version="1.0"?><plist version="1.0"><dict/></plist>'), []);
+  NodeAssert.deepEqual(R.entitlementProblems('<?xml version="1.0"?>\n<plist version="1.0">\n<dict>\n</dict>\n</plist>\n'), []);
+  const one = '<?xml version="1.0"?><plist version="1.0"><dict><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>';
+  NodeAssert.deepEqual(R.entitlementProblems(one), ["unexpected entitlement com.apple.security.cs.disable-library-validation"]);
+  NodeAssert.deepEqual(R.entitlementProblems("garbage"), ["entitlements are not an empty property list"]);
+  const dir = tmp();
+  NodeFS.writeFileSync(NodePath.join(dir, "e"), one);
+  const bad = cli(["check-entitlements", "--file", NodePath.join(dir, "e")]);
+  NodeAssert.equal(bad.status, 1);
+  NodeAssert.match(bad.stderr, /disable-library-validation/);
+});
+
+/** A published release as repos/{repo}/releases/tags/{tag} returns it. */
+function publishedRelease(version = V, { tag = `conn-server-v${version}`, repo = REPO } = {}) {
+  return {
+    tag_name: tag,
+    draft: false,
+    prerelease: false,
+    assets: R.names(version).releaseAssets.map((name, i) => ({ name, state: "uploaded", size: 10 + i, browser_download_url: `https://github.com/${repo}/releases/download/${tag}/${name}` })),
+  };
+}
+
+test("published release: exactly the four files at their old download paths", () => {
+  const want = { repository: REPO, tag: `conn-server-v${V}`, version: V, server: "https://github.com" };
+  const good = R.publishedProblems(publishedRelease(), want);
+  NodeAssert.deepEqual(good.problems, []);
+  NodeAssert.deepEqual(good.assets.map((a) => a.url), [
+    `https://github.com/${REPO}/releases/download/conn-server-v${V}/conn-server-${V}-linux-x64.tar.gz`,
+    `https://github.com/${REPO}/releases/download/conn-server-v${V}/conn-server-${V}-linux-x64.tar.gz.sha256`,
+    `https://github.com/${REPO}/releases/download/conn-server-v${V}/conn-server-${V}-macos-arm64.zip`,
+    `https://github.com/${REPO}/releases/download/conn-server-v${V}/conn-server-${V}-macos-arm64.zip.sha256`,
+  ]);
+  const broken = (change) => { const r = publishedRelease(); change(r); return R.publishedProblems(r, want).problems; };
+  NodeAssert.ok(broken((r) => { r.draft = true; }).some((p) => /not published/.test(p)));
+  NodeAssert.ok(broken((r) => { r.assets.push({ name: "extra.txt", state: "uploaded", browser_download_url: `https://github.com/${REPO}/releases/download/conn-server-v${V}/extra.txt` }); }).some((p) => /expected exactly/.test(p)));
+  NodeAssert.ok(broken((r) => { r.assets.pop(); }).some((p) => /expected exactly/.test(p)));
+  NodeAssert.ok(broken((r) => { r.assets[0].state = "starter"; }).some((p) => /state starter/.test(p)));
+  NodeAssert.ok(broken((r) => { r.assets[2].browser_download_url = "https://example.com/x.zip"; }).some((p) => /served from/.test(p)));
+  NodeAssert.ok(broken((r) => { r.tag_name = "conn-server-v0.7.4"; }).some((p) => /release tag/.test(p)));
+});
+
+test("names: one place for the release file names", () => {
+  NodeAssert.equal(N.linuxTarball, "conn-server-0.7.5-linux-x64.tar.gz");
+  NodeAssert.equal(N.macosZip, "conn-server-0.7.5-macos-arm64.zip");
+  NodeAssert.equal(N.unsignedArtifact, "conn-server-0.7.5-macos-arm64-unsigned");
+  NodeAssert.throws(() => R.names("0.7"), R.ReleaseError);
+  NodeAssert.throws(() => R.names("0.7.5 x"), R.ReleaseError);
+  NodeAssert.equal(R.tagVersion("conn-server-v1.2.3-rc.1"), "1.2.3-rc.1");
+  NodeAssert.equal(R.tagVersion("conn-server-v01.2.3"), null);
+});
+
+// ---- verify-release.sh with stand-in gh and curl ---------------------------------------------
+
+/** The four public files of a good release, and a folder of the verified copies. */
+function publicFiles(dir) {
+  NodeFS.mkdirSync(dir, { recursive: true });
+  const tarball = tarGz(linux());
+  const appZip = zip(app({ signed: true }));
+  NodeFS.writeFileSync(NodePath.join(dir, N.linuxTarball), tarball);
+  NodeFS.writeFileSync(NodePath.join(dir, `${N.linuxTarball}.sha256`), `${R.sha256(tarball)}  ${N.linuxTarball}\n`);
+  NodeFS.writeFileSync(NodePath.join(dir, N.macosZip), appZip);
+  NodeFS.writeFileSync(NodePath.join(dir, `${N.macosZip}.sha256`), `${R.sha256(appZip)}  ${N.macosZip}\n`);
+  return dir;
+}
+
+function verifyRelease({ env = {}, change, extra = [] } = {}) {
+  const root = tmp();
+  const verified = publicFiles(NodePath.join(root, "verified"));
+  const served = NodePath.join(root, "served");
+  NodeFS.cpSync(verified, served, { recursive: true });
+  change?.(served);
+  const tag = `conn-server-v${V}`;
+  const json = publishedRelease();
+  for (const a of json.assets) a.size = NodeFS.statSync(NodePath.join(served, a.name)).size;
+  json.assets.push(...extra);
+  const bin = NodePath.join(root, "bin");
+  NodeFS.mkdirSync(bin);
+  const write = (name, body) => { NodeFS.writeFileSync(NodePath.join(bin, name), `#!/bin/bash\n${body}\n`); NodeFS.chmodSync(NodePath.join(bin, name), 0o755); };
+  NodeFS.writeFileSync(NodePath.join(root, "release.json"), JSON.stringify(json));
+  write("gh", `
+echo "gh $*" >> "$FAKE_LOG"
+case "$*" in
+  "api repos/${REPO}/git/ref/tags/"*) echo "commit $FAKE_TAG_COMMIT" ;;
+  "api repos/${REPO}/releases/tags/${tag}") cat "$FAKE_RELEASE" ;;
+  "attestation verify "*) case " $FAKE_UNATTESTED " in *" $(basename "$3") "*) exit 1 ;; esac ;;
+  *) echo "unexpected gh $*" >&2; exit 98 ;;
+esac`);
+  write("curl", `
+echo "curl $*" >> "$FAKE_LOG"
+out=""; url=""
+while (($#)); do case "$1" in -o) out="$2"; shift 2 ;; https://*) url="$1"; shift ;; *) shift ;; esac; done
+cp "$FAKE_SERVED/$(basename "$url")" "$out"`);
+  const log = NodePath.join(root, "log");
+  NodeFS.writeFileSync(log, "");
+  const result = NodeChildProcess.spawnSync("bash", [NodePath.join(here, "verify-release.sh"), "--tag", tag, "--commit", SHA, "--out", NodePath.join(root, "out"), "--expect-dir", verified], {
+    encoding: "utf8",
+    env: { PATH: `${bin}:${NodePath.dirname(process.execPath)}:/usr/bin:/bin`, HOME: root, FAKE_LOG: log, FAKE_TAG_COMMIT: SHA, FAKE_RELEASE: NodePath.join(root, "release.json"), FAKE_SERVED: served, FAKE_UNATTESTED: "", ...env },
+  });
+  return { ...result, log: NodeFS.readFileSync(log, "utf8") };
+}
+
+test("verify-release: the four public files equal the verified ones and are each attested", () => {
+  const good = verifyRelease();
+  NodeAssert.equal(good.status, 0, good.stderr);
+  NodeAssert.match(good.stdout, /ok conn-server-v0\.7\.5: the four public files are attested/);
+  for (const name of N.releaseAssets) {
+    NodeAssert.ok(good.log.includes(`curl --fail --silent --show-error --location --proto =https --max-time 300 -o `), good.log);
+    NodeAssert.ok(good.log.includes(`https://github.com/${REPO}/releases/download/conn-server-v${V}/${name}\n`), name);
+    NodeAssert.match(good.log, new RegExp(`gh attestation verify \\S+/${name.replaceAll(".", "\\.")} --repo ${REPO} --signer-workflow ${REPO}/\\.github/workflows/conn-server-release\\.yml --source-ref refs/tags/conn-server-v0\\.7\\.5 --source-digest a{40} --deny-self-hosted-runners`));
+  }
+});
+
+test("verify-release: a replaced, unattested, extra or moved file fails", () => {
+  // A file replaced after publication (same name, other bytes).
+  const replaced = verifyRelease({ change: (dir) => NodeFS.appendFileSync(NodePath.join(dir, `${N.macosZip}.sha256`), " ") });
+  NodeAssert.notEqual(replaced.status, 0);
+  // Its attestation no longer matches, even with no verified copy to compare.
+  for (const name of N.releaseAssets) {
+    const r = verifyRelease({ env: { FAKE_UNATTESTED: name } });
+    NodeAssert.notEqual(r.status, 0, name);
+    NodeAssert.match(r.stderr, /no valid attestation/);
+  }
+  const extra = verifyRelease({ extra: [{ name: "notes.txt", state: "uploaded", size: 1, browser_download_url: `https://github.com/${REPO}/releases/download/conn-server-v${V}/notes.txt` }] });
+  NodeAssert.match(extra.stderr, /expected exactly/);
+  NodeAssert.match(verifyRelease({ env: { FAKE_TAG_COMMIT: "b".repeat(40) } }).stderr, /points at b{40}/);
+  const truncated = verifyRelease({ change: (dir) => NodeFS.writeFileSync(NodePath.join(dir, N.linuxTarball), "x") });
+  NodeAssert.notEqual(truncated.status, 0);
+});

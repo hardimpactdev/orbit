@@ -1,0 +1,35 @@
+[package]
+name = "conn-preview"
+description = "Bounded headless Chrome transport for agent previews."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+conn-support = { workspace = true, features = ["tls"] }
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process", "fs"] }
+nix.workspace = true
+command-fds.workspace = true
+
+sha2.workspace = true
+# zip does not select a flate2 backend; standalone builds need the pure-Rust one.
+flate2.workspace = true
+zip.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustix = { workspace = true, features = ["process", "net"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

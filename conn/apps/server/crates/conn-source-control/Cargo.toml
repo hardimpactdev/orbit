@@ -1,0 +1,42 @@
+[package]
+name = "conn-source-control"
+description = "GitHub source control: discovery, repositories, pull requests."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+conn-contract.workspace = true
+conn-vcs.workspace = true
+# The registry, the remote text and a watch's wake: the part the engine needs too.
+conn-source-control-core.workspace = true
+conn-support = { workspace = true, features = ["tls"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "sync", "time", "rt", "macros", "net"] }
+# HTTPS to a host's API, as the T3 server's drivers call it. hyper and hyper-util are already
+# linked through axum; the client side adds about 100 KB (README, "Dependencies").
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+# The one TLS stack: rustls on ring, TLS 1.2 and 1.3, with Mozilla's roots (webpki-roots), the
+# same set Node bundles and the T3 server trusts. No C TLS library (deny.toml bans openssl-sys).
+rustls.workspace = true
+tokio-rustls.workspace = true
+# The WHATWG URL parser, as `new URL` reads a host's URLs (detect.rs, hosts/, and the
+# registry in conn-source-control-core). README, "Dependencies", has its measured cost.
+url.workspace = true
+# Already in the binary (conn-server, conn-mcp): check logs and jobs are read four at a time.
+futures-util = { workspace = true, features = ["alloc"] }
+# Already in the binary (conn-support, conn-files): the host close-command patterns.
+regex-automata.workspace = true
+
+[dev-dependencies]
+conn-support = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["rt", "macros", "test-util", "net"] }
+
+[lints]
+workspace = true

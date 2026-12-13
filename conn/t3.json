@@ -1,0 +1,15 @@
+{
+  "iconPath": "apps/gpui/crates/conn-assets/assets/icons/brand/conn-mark.svg",
+  "scripts": [
+    {
+      "name": "Test shared core",
+      "command": "cargo test --locked --workspace",
+      "icon": "test"
+    },
+    {
+      "name": "Check Conn Server",
+      "command": "apps/server/tools/check.sh",
+      "icon": "build"
+    }
+  ]
+}

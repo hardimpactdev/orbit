@@ -1,0 +1,13 @@
+# BeautifulRust clippy configuration (matches ../server/clippy.toml).
+
+# Prefer two-variant enums or explicit methods over bare bool parameters.
+max-fn-params-bools = 0
+
+# Allow unwrap, expect, and printing in tests, where a panic is the assertion.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+
+disallowed-methods = [
+    { path = "gpui::WindowTextSystem::shape_line", reason = "use conn-ui's single-line shaping helpers to sanitize text and preserve run lengths" },
+]

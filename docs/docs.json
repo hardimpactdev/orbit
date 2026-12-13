@@ -542,7 +542,13 @@
     "primary": {
       "type": "github",
       "href": "https://github.com/hardimpactdev/orbit"
-    }
+    },
+    "links": [
+      {
+        "label": "Conn docs",
+        "href": "https://github.com/nckrtl/conn/blob/main/docs/index.mdx"
+      }
+    ]
   },
   "footer": {
     "socials": {

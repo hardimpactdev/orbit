@@ -1,0 +1,198 @@
+"""Publication is a reviewed opt-in (publishing.json), enforced in the workflows themselves.
+
+The workflow jobs that write releases are simulated here: their real `if:` expressions are read
+from the YAML and evaluated against a push to main, with the switch off and then on. Planning the
+whole import as a main push runs in monorepo/test_check.py (it needs git history and cargo)."""
+
+from pathlib import Path
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import yaml
+
+import gate
+import publishing
+from surfaces import CHECK_JOBS
+
+HERE = Path(__file__).resolve().parent
+WORKFLOWS = HERE.parents[1] / ".github/workflows"
+TOKEN = re.compile(r"\b(?:needs\.[\w-]+\.(?:outputs\.[\w-]+|result)|github\.[\w.]+|vars\.\w+|inputs\.\w+)")
+
+
+def evaluate(expression, context):
+    """A GitHub `if:` over the context values it names (missing ones are empty, as on GitHub)."""
+    text = expression.strip()
+    text = re.sub(r"^\$\{\{|\}\}$", "", text).strip()
+    text = TOKEN.sub(lambda m: repr(context.get(m[0], "")), text)
+    text = text.replace("always()", "True").replace("&&", " and ").replace("||", " or ")
+    text = re.sub(r"!(?!=)", " not ", text)
+    return bool(eval(text, {"__builtins__": {}}, {}))  # noqa: S307 - the workflows' own conditions
+
+
+def jobs(name):
+    return yaml.safe_load((WORKFLOWS / name).read_text())["jobs"]
+
+
+def simulate_ci(outputs, *, event="push", ref="refs/heads/main"):
+    """ci.yml on GitHub for a plan's outputs: every selected check passes, the rest skip, then
+    each release job runs exactly when its own `if:` holds. Returns the Required checks needs."""
+    selected = json.loads(outputs["selected"])
+    needs = {"plan": {"result": "success"}}
+    needs |= {job: {"result": "success" if job in selected else "skipped"} for job in CHECK_JOBS}
+    needs["verdict"] = {"result": "success" if not gate.verdict(needs, selected, proved=False, event=event,
+                                                                checks_only=True) else "failure"}
+    context = {"github.event_name": event, "github.ref": ref,
+               **{f"needs.plan.outputs.{k}": (json.dumps(v) if isinstance(v, bool) else str(v))
+                  for k, v in outputs.items()}}
+    workflow = jobs("ci.yml")
+    for job in gate.RELEASE_JOBS:
+        for dependency, entry in needs.items():
+            context[f"needs.{dependency}.result"] = entry["result"]
+        runs = evaluate(workflow[job]["if"], context)
+        needs[job] = {"result": "success" if runs else "skipped"}
+    return needs
+
+
+def required(needs, outputs, *, event="push"):
+    return gate.verdict(needs, json.loads(outputs["selected"]), proved=False, event=event,
+                        gateway_changed=outputs["gateway_changed"], agent_changed=outputs["agent_changed"],
+                        publish=outputs["publish"])
+
+
+class PublishingSwitchTests(unittest.TestCase):
+    def test_the_checked_in_switches(self):
+        # builds-main keeps Orbit's existing main builds (the Gateway and Agent release pipeline); static-php
+        # and core-yaml-nightly stay off until their own reviewed opt-in.
+        self.assertEqual(publishing.load(), {"builds-main": True, "static-php": False, "core-yaml-nightly": False})
+
+    def test_the_switch_file_is_strict(self):
+        for text in ("", "[]", '{"builds-main": false}', '{"builds-main": "true", "static-php": false, '
+                     '"core-yaml-nightly": false}', '{"builds-main": false, "static-php": false, '
+                     '"core-yaml-nightly": false, "extra": true}'):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "publishing.json"
+                path.write_text(text)
+                with self.assertRaises(publishing.PublishingError):
+                    publishing.load(path)
+        with self.assertRaises(publishing.PublishingError):
+            publishing.enabled("conn-server-release")
+
+    def test_the_command_prints_outputs_and_require_fails_closed(self):
+        run = lambda *args: subprocess.run([sys.executable, str(HERE / "publishing.py"), *args],
+                                           capture_output=True, text=True)
+        for name in publishing.PUBLISHERS:
+            on = publishing.load()[name]
+            self.assertEqual(run(name).stdout, f"enabled={str(on).lower()}\n")
+            self.assertEqual(run("--require", name).returncode, 0 if on else 1)
+        self.assertEqual(run().returncode, 2)
+
+
+class WorkflowPublicationTests(unittest.TestCase):
+    def outputs(self, publish):
+        # The plan of the whole import as a main push (monorepo/test_check.py plans it for real).
+        return {"selected": json.dumps(sorted(CHECK_JOBS)), "releases": '["orbit-gateway","orbit-agent"]',
+                "gateway_changed": True, "agent_changed": True, "publish": publish}
+
+    def test_ci_main_push_publishes_nothing_while_off_and_everything_after_opt_in(self):
+        off = self.outputs(False)
+        needs = simulate_ci(off)
+        self.assertEqual({job: needs[job]["result"] for job in gate.RELEASE_JOBS},
+                         {job: "skipped" for job in gate.RELEASE_JOBS})
+        self.assertEqual(required(needs, off), [])
+        on = self.outputs(True)
+        needs = simulate_ci(on)
+        self.assertEqual({job: needs[job]["result"] for job in gate.RELEASE_JOBS},
+                         {job: "success" for job in gate.RELEASE_JOBS})
+        self.assertEqual(required(needs, on), [])
+        # Pull requests and dispatches never publish, switch on or off.
+        for event, ref in (("pull_request", "refs/pull/1/merge"), ("workflow_dispatch", "refs/heads/main")):
+            needs = simulate_ci(on, event=event, ref=ref)
+            self.assertTrue(all(needs[job]["result"] == "skipped" for job in gate.RELEASE_JOBS), event)
+
+    def test_with_the_checked_in_switch_only_a_main_push_that_changed_a_binary_builds(self):
+        """Upstream Orbit's conditions: a main push that changed the Gateway or the Agent builds that
+        binary (the macOS agent only for an Agent change) and publishes it. A change to neither (Conn or
+        docs only), a pull request, a merge group, a dispatch or another branch builds nothing."""
+        publish = publishing.enabled("builds-main")
+        self.assertIs(publish, True)
+
+        def outputs(gateway, agent):
+            releases = [n for n, on in (("orbit-gateway", gateway), ("orbit-agent", agent)) if on]
+            return {"selected": json.dumps(sorted(CHECK_JOBS)), "releases": json.dumps(releases),
+                    "gateway_changed": gateway, "agent_changed": agent, "publish": publish}
+
+        for gateway, agent, expected in ((True, False, ("release-binaries", "publish")),
+                                         (False, True, gate.RELEASE_JOBS), (True, True, gate.RELEASE_JOBS),
+                                         (False, False, ())):
+            with self.subTest(gateway=gateway, agent=agent):
+                out = outputs(gateway, agent)
+                needs = simulate_ci(out)
+                self.assertEqual({job for job in gate.RELEASE_JOBS if needs[job]["result"] == "success"}, set(expected))
+                self.assertEqual(required(needs, out), [])
+        out = outputs(True, True)
+        for event, ref in (("pull_request", "refs/pull/1/merge"), ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1"),
+                           ("workflow_dispatch", "refs/heads/main"), ("push", "refs/heads/feature")):
+            with self.subTest(event=event, ref=ref):
+                needs = simulate_ci(out, event=event, ref=ref)
+                self.assertTrue(all(needs[job]["result"] == "skipped" for job in gate.RELEASE_JOBS))
+                if event != "push":
+                    self.assertEqual(required(needs, out, event=event), [])
+                    # Negative control: a release job that ran anyway fails Required checks.
+                    ran = dict(needs, publish={"result": "success"})
+                    self.assertTrue(required(ran, out, event=event))
+        # Negative control: on an eligible main push, a release job that was skipped fails Required checks.
+        needs = simulate_ci(out)
+        self.assertTrue(required(dict(needs, **{"release-binaries": {"result": "skipped"}}), out))
+
+    def test_every_ci_release_job_reads_the_switch(self):
+        workflow = jobs("ci.yml")
+        for job in gate.RELEASE_JOBS:
+            self.assertIn("needs.plan.outputs.publish == 'true'", workflow[job]["if"], job)
+        self.assertEqual(workflow["plan"]["outputs"]["publish"], "${{ steps.plan.outputs.publish }}")
+        env = next(step for step in workflow["required"]["steps"] if step.get("name") == "Verify every stage")["env"]
+        self.assertEqual(env["PUBLISH"], "${{ needs.plan.outputs.publish }}")
+
+    def switch_job(self, workflow, name):
+        job = jobs(workflow)["publishing"]
+        self.assertEqual(job["runs-on"], "ubuntu-24.04")
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        checkout = job["steps"][0]
+        self.assertNotIn("ref", checkout["with"])  # the run's own commit, never an input ref
+        self.assertEqual(checkout["with"]["sparse-checkout"], "tools/ci-plan")
+        self.assertIn(f"publishing.py {name} ", job["steps"][1]["run"] + " ")
+
+    def test_static_php_publishes_only_after_opt_in(self):
+        self.switch_job("static-php.yml", "static-php")
+        publish = jobs("static-php.yml")["publish"]
+        self.assertIn("publishing", publish["needs"])
+        self.assertIn("python3 tools/ci-plan/publishing.py --require static-php",
+                      [step.get("run") for step in publish["steps"]])
+        base = {"github.event_name": "push", "github.ref": "refs/heads/main", "github.repository": "hardimpactdev/orbit"}
+        for enabled, runs in (("false", False), ("true", True)):
+            self.assertEqual(evaluate(publish["if"], base | {"needs.publishing.outputs.enabled": enabled}), runs)
+        self.assertFalse(evaluate(publish["if"], base | {"needs.publishing.outputs.enabled": ""}))
+        self.assertFalse(evaluate(publish["if"], base | {"github.repository": "fork/orbit",
+                                                         "needs.publishing.outputs.enabled": "true"}))
+
+    def test_core_yaml_nightly_needs_the_switch_and_its_variable(self):
+        self.switch_job("core-yaml-nightly.yml", "core-yaml-nightly")
+        upgrade = jobs("core-yaml-nightly.yml")["upgrade"]
+        self.assertEqual(upgrade["needs"], "publishing")
+        base = {"github.ref": "refs/heads/main"}
+        for variable, enabled, runs in (("enabled", "false", False), ("", "true", False), ("enabled", "true", True)):
+            context = base | {"vars.ORBIT_CORE_YAML_NIGHTLY": variable, "needs.publishing.outputs.enabled": enabled}
+            self.assertEqual(evaluate(upgrade["if"], context), runs, context)
+
+    def test_the_evaluator_reads_github_expressions(self):
+        context = {"needs.a-b.result": "success", "github.ref": "refs/heads/main"}
+        self.assertTrue(evaluate("always() && needs.a-b.result == 'success'", context))
+        self.assertFalse(evaluate("${{ needs.a-b.result != 'success' || github.ref == 'x' }}", context))
+        self.assertTrue(evaluate("!(needs.missing.result == 'success')", context))
+
+
+if __name__ == "__main__":
+    unittest.main()

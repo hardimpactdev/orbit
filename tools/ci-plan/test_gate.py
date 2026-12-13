@@ -1,0 +1,213 @@
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+import gate
+from gate import RELEASE_JOBS, VERDICT_JOB, verdict
+from surfaces import CHECK_JOBS
+
+HERE = Path(__file__).resolve().parent
+
+
+def needs(selected, *, releases=(), **overrides):
+    """Results as GitHub reports them when the workflow follows the plan."""
+    out = {"plan": {"result": "success", "outputs": {}}}
+    for job in CHECK_JOBS:
+        out[job] = {"result": "success" if job in selected else "skipped", "outputs": {}}
+    out[VERDICT_JOB] = {"result": "success", "outputs": {}}
+    for job in RELEASE_JOBS:
+        out[job] = {"result": "success" if job in releases else "skipped", "outputs": {}}
+    for job, result in overrides.items():
+        job = job.replace("_", "-")
+        if result is None:
+            del out[job]
+        else:
+            out[job] = {"result": result, "outputs": {}}
+    return out
+
+
+def check(results, selected, *, proved=False, event="pull_request", gateway=False, agent=False, publish=True):
+    """The release mechanics after a reviewed opt-in, unless `publish` says otherwise."""
+    return verdict(results, selected, proved=proved, event=event,
+                   gateway_changed=gateway, agent_changed=agent, publish=publish)
+
+
+def checks_only(results, selected, *, proved=False, event="pull_request"):
+    """What Checks verdict sees: no release job and no verdict job in its needs."""
+    results = {job: entry for job, entry in results.items()
+               if job not in RELEASE_JOBS and job != VERDICT_JOB}
+    return verdict(results, selected, proved=proved, event=event, checks_only=True)
+
+
+CONN = ["conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios"]
+
+
+class GateTests(unittest.TestCase):
+    def test_every_selected_job_passing_passes(self):
+        selected = ["rust", "docs", *CONN]
+        self.assertEqual(check(needs(selected), selected), [])
+
+    def test_a_selected_conn_job_that_fails_cancels_skips_or_is_missing_fails(self):
+        selected = ["rust", *CONN]
+        for job in CONN:
+            for result in ("failure", "cancelled", "skipped", None):
+                with self.subTest(job=job, result=result):
+                    problems = check(needs(selected, **{job: result}), selected)
+                    self.assertEqual(len(problems), 1, problems)
+                    self.assertIn(job, problems[0])
+
+    def test_an_unselected_job_that_ran_fails(self):
+        for result in ("success", "failure", "cancelled"):
+            with self.subTest(result=result):
+                problems = check(needs(["rust"], conn_server_checks=result), ["rust"])
+                self.assertEqual(problems, [f"conn-server-checks: not selected but {result}"])
+
+    def test_a_failed_or_missing_plan_fails(self):
+        for result in ("failure", "cancelled", None):
+            with self.subTest(result=result):
+                self.assertTrue(check(needs([], plan=result), []))
+
+    def test_malformed_or_unknown_selection_fails(self):
+        self.assertTrue(check(needs([]), None))
+        self.assertTrue(check(needs([]), "rust"))
+        self.assertTrue(check(needs(["rust"]), ["rust", "conn-watch"]))
+
+    def test_orbit_only_merge_publishes_only_its_binaries(self):
+        selected = ["rust", "nats"]
+        results = needs(selected, releases=("release-binaries", "publish"))
+        self.assertEqual(check(results, selected, event="push", gateway=True), [])
+        # The agent changed: the macOS agent build is required as well.
+        self.assertTrue(check(results, selected, event="push", agent=True))
+        results = needs(selected, releases=RELEASE_JOBS)
+        self.assertEqual(check(results, selected, event="push", agent=True), [])
+        # A publish that did not run fails the push.
+        results = needs(selected, releases=("release-binaries",))
+        self.assertTrue(check(results, selected, event="push", gateway=True))
+
+    def test_docs_and_conn_only_changes_never_release(self):
+        for selected in (["docs"], ["conn-checks"], CONN):
+            with self.subTest(selected=selected):
+                self.assertEqual(check(needs(selected), selected, event="push"), [])
+                results = needs(selected, releases=("release-binaries", "publish"))
+                self.assertTrue(check(results, selected, event="push"))
+
+    def test_pull_requests_and_merge_groups_never_release(self):
+        for event in ("pull_request", "merge_group", "workflow_dispatch"):
+            with self.subTest(event=event):
+                results = needs(["rust"], releases=("release-binaries", "publish"))
+                self.assertTrue(check(results, ["rust"], event=event, gateway=True))
+
+    def test_a_proved_push_expects_the_checks_skipped_and_still_publishes(self):
+        selected = ["rust", *CONN]
+        results = needs([], releases=("release-binaries", "publish"))
+        self.assertEqual(check(results, selected, proved=True, event="push", gateway=True), [])
+        # Checks that ran anyway mean the proof and the workflow disagree.
+        self.assertTrue(check(needs(selected, releases=("release-binaries", "publish")),
+                              selected, proved=True, event="push", gateway=True))
+        # Only a push reuses a proof.
+        self.assertTrue(check(needs([]), selected, proved=True, event="pull_request"))
+
+    def test_publishing_off_expects_every_release_job_skipped_on_a_main_push(self):
+        selected = ["rust", *CONN]
+        # The import as a main push: both binaries changed, publishing off (publishing.json).
+        quiet = needs(selected)
+        self.assertEqual(check(quiet, selected, event="push", gateway=True, agent=True, publish=False), [])
+        for job in RELEASE_JOBS:
+            with self.subTest(job=job):
+                ran = needs(selected, releases=(job,))
+                problems = check(ran, selected, event="push", gateway=True, agent=True, publish=False)
+                self.assertEqual(problems, [f"{job}: runs only for a main push that changed it while "
+                                            "publishing is on, but it is success"])
+        # A selected check that did not pass still fails: no false green from skipped releases.
+        self.assertTrue(check(needs(selected, rust="skipped"), selected, event="push", gateway=True,
+                              publish=False))
+        # After the reviewed opt-in the same push must run and pass every release job.
+        self.assertTrue(check(quiet, selected, event="push", gateway=True, agent=True, publish=True))
+        full = needs(selected, releases=RELEASE_JOBS)
+        self.assertEqual(check(full, selected, event="push", gateway=True, agent=True, publish=True), [])
+
+    def test_an_unreadable_publish_switch_fails(self):
+        for publish in (None, "true", "false", 1):
+            with self.subTest(publish=publish):
+                self.assertIn(f"the plan's publish switch is not true or false: {publish!r}",
+                              check(needs(["rust"]), ["rust"], publish=publish))
+
+    def test_optional_dispatch_checks_everything_and_publishes_nothing(self):
+        selected = list(CHECK_JOBS)
+        self.assertEqual(check(needs(selected), selected, event="workflow_dispatch", gateway=True, agent=True), [])
+
+    def test_conn_ios_is_a_check_job_that_must_pass_when_selected(self):
+        self.assertIn("conn-ios", CHECK_JOBS)
+        selected = ["conn-ios"]
+        self.assertEqual(check(needs(selected), selected), [])
+        self.assertEqual(checks_only(needs(selected), selected), [])
+        for result in ("failure", "cancelled", "skipped", None):
+            with self.subTest(result=result):
+                self.assertTrue(checks_only(needs(selected, conn_ios=result), selected))
+                self.assertTrue(check(needs(selected, conn_ios=result), selected))
+        # An iOS-only plan that selected nothing would pass an empty gate; the selector refuses
+        # it (test_surfaces), and the gate fails conn-ios running unselected.
+        self.assertEqual(checks_only(needs([], conn_ios="success"), []),
+                         ["conn-ios: not selected but success"])
+
+    def test_checks_verdict_ignores_release_jobs_and_required_checks_needs_it(self):
+        selected = ["rust"]
+        self.assertEqual(checks_only(needs(selected), selected, event="push"), [])
+        self.assertTrue(checks_only(needs(selected, rust="cancelled"), selected))
+        # A selected job that was skipped (the old release condition let it through) fails it.
+        self.assertTrue(checks_only(needs(selected, rust="skipped"), selected))
+        for result in ("failure", "cancelled", "skipped", None):
+            with self.subTest(result=result):
+                problems = check(needs(selected, verdict=result), selected)
+                self.assertEqual(problems, [f"verdict: {result or 'absent'}"])
+
+    def test_the_release_jobs_need_the_verdict_and_the_verdict_needs_no_release_job(self):
+        import yaml
+        jobs = yaml.safe_load((HERE.parents[1] / ".github/workflows/ci.yml").read_text())["jobs"]
+        self.assertEqual(set(jobs[VERDICT_JOB]["needs"]), {"plan", *CHECK_JOBS})
+        self.assertIn("gate.py --checks", jobs[VERDICT_JOB]["steps"][-1]["run"])
+        for job in RELEASE_JOBS:
+            with self.subTest(job):
+                self.assertIn(VERDICT_JOB, jobs[job]["needs"])
+                self.assertIn("needs.verdict.result == 'success'", jobs[job]["if"])
+                self.assertIn("github.event_name == 'push'", jobs[job]["if"])
+                self.assertIn("refs/heads/main", jobs[job]["if"])
+                self.assertIn("_changed == 'true'", jobs[job]["if"])
+                # Release jobs read no check job's result themselves: the verdict decides.
+                self.assertFalse(set(jobs[job]["needs"]) & set(CHECK_JOBS))
+
+    def test_the_command_reads_github_json(self):
+        selected = ["rust", "conn-checks"]
+        env = {**os.environ, "NEEDS": json.dumps(needs(selected, conn_checks="cancelled")),
+               "SELECTED": json.dumps(selected), "EVENT": "pull_request", "PUBLISH": "false"}
+        run = subprocess.run([sys.executable, str(HERE / "gate.py")], env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("::error::conn-checks: selected but cancelled", run.stdout)
+        env["NEEDS"] = json.dumps(needs(selected))
+        self.assertEqual(subprocess.run([sys.executable, str(HERE / "gate.py")], env=env,
+                                        capture_output=True).returncode, 0)
+        # Required checks refuses a run whose plan gave no publish switch.
+        missing = {key: value for key, value in env.items() if key != "PUBLISH"}
+        run = subprocess.run([sys.executable, str(HERE / "gate.py")], env=missing, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("publish switch is not true or false", run.stdout)
+        # --checks reads the same input without release jobs.
+        checks = {job: entry for job, entry in needs(selected, conn_checks="cancelled").items()
+                  if job not in RELEASE_JOBS and job != VERDICT_JOB}
+        env["NEEDS"] = json.dumps(checks)
+        run = subprocess.run([sys.executable, str(HERE / "gate.py"), "--checks"], env=env,
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("::error::conn-checks: selected but cancelled", run.stdout)
+        self.assertEqual(subprocess.run([sys.executable, str(HERE / "gate.py"), "--bogus"], env=env,
+                                        capture_output=True).returncode, 2)
+        env["NEEDS"] = "not json"
+        self.assertEqual(subprocess.run([sys.executable, str(HERE / "gate.py")], env=env,
+                                        capture_output=True).returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

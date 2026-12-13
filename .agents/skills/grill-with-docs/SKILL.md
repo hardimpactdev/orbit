@@ -5,7 +5,7 @@ description: Use when shaping an Orbit feature idea through discussion, design d
 
 # Grill With Docs
 
-Turn a feature idea into agreed behavior and its flow chart. This is stages 1 and 2 of the feature workflow in `AGENTS.md`: Discuss, then get the Mermaid flowchart right. Implementation and the Swamp proof follow and are not part of this skill.
+Turn a feature idea into agreed behavior and its flow chart. This is stages 1 and 2 of the feature workflow in `AGENTS.orbit.md`: Discuss, then get the Mermaid flowchart right. Implementation and the Swamp proof follow and are not part of this skill.
 
 Read the request, affected documentation, code, and tests. Establish repository facts yourself.
 

@@ -1,0 +1,85 @@
+# Contracts between Orbit and Conn
+
+Fixtures and pins that both sides test against. Each file has one owner side, but tests on both
+sides read it, so a change that breaks either side fails in this repository.
+
+| File | What it pins | Asserted by |
+| --- | --- | --- |
+| `../docs/openapi.json` | Orbit's Gateway document. The Gateway embeds and serves these bytes at `GET /api/v1/openapi.json`. Conn's `conn-gateway-api` generates from it and pins its sha256 in `conn/apps/server/crates/conn-gateway-api/openapi.source`. | Orbit: `crates/gateway/src/api/gateway.rs` (`served_openapi_is_the_checked_in_document`). Conn: `conn-gateway-api` `--check` and `tests/pin.rs`. Both, end to end: `check-gateway-api.sh`. |
+| `conn-me.json` | The unbound and bound answers of `GET /api/v1/conn/me` (the bound one is also the answer of `PUT /api/v1/conn/me/profile`). | Orbit: `crates/gateway/src/api/conn_profiles_tests.rs` (`conn_me_answers_match_the_shared_contract_fixture`). Conn: `conn-gateway-api` `tests/pin.rs` (`ConnMe` for GET bound and unbound, `ConnMeProfile` for PUT) and `conn/crates/conn-orbit/src/profile.rs` (`OrbitProfileClient::me`, `bind_profile`). |
+| `conn-profiles.json` | Requests and answers of `POST`/`GET /api/v1/conn/profiles` and `GET`/`PATCH /api/v1/conn/profiles/{profile}/settings`, with the 409 `conn.settings_version_conflict`. | Orbit: `conn_profile_answers_match_the_shared_contract_fixture` (same file). Conn: `tests/pin.rs` (`profile_operations_decode_the_shared_contract`) and `OrbitProfileClient` (`profile_client_decodes_the_shared_profiles_contract`). |
+| `realtime-auth.json` | The replay request of `POST /api/v1/realtime/auth`, a plain and a replay grant, and the 409 `realtime.cursor_unavailable` and 503 `realtime.replay_unavailable` answers. | Orbit: `crates/gateway-core/src/realtime/replay.rs` (the replay half and both refusals as `provision` builds them) and `crates/gateway/src/api/realtime.rs` (the request is accepted; a live grant has the fixture's fields). Conn: `tests/pin.rs` (`RealtimeAuth`) and `conn/crates/conn-orbit/src/realtime.rs` (the follower's `get_grant`). |
+
+The fixtures hold no secrets and no real user data: node `phone`, profile `home`, token
+`fixture-token`. Only `updated_at` changes per run; Orbit's tests check it keeps the fixture's
+RFC 3339 form. A grant's `token` and `expires_at` are minted per call, so Orbit checks the live
+grant's fields and types, not those values; the replay half is checked byte for byte.
+
+## `check-gateway-api.sh`
+
+Run it after changing `docs/openapi.json`, a fixture here, `conn-gateway-api` or a Conn client
+that decodes these routes. Nothing is fetched from a Gateway.
+
+```sh
+contracts/check-gateway-api.sh                 # Beast/Shark: dev/cargo.sh -j2, with the negative proofs
+CI=true contracts/check-gateway-api.sh --no-negative   # hosted CI: plain cargo, steps 1-4
+```
+
+Each crate builds from its own directory, so its `rust-toolchain.toml` and `Cargo.lock` apply:
+Orbit's toolchain for the Gateway, 1.99.1 for `conn-orbit` and `conn-gateway-api`. Every build
+is `--locked`. With `CI=true` the script calls `cargo` directly (no build slots, no disk floor);
+`CARGO_NET_OFFLINE=true` keeps cargo from downloading. `CHECK_GATEWAY_API_CARGO` overrides the
+cargo command.
+
+1. Serves `GET /api/v1/openapi.json` from the candidate Gateway (an Orbit test with
+   `ORBIT_OPENAPI_EXPORT`) and keeps the body and its `X-Orbit-OpenAPI-SHA256` header.
+2. Checks the served bytes equal `docs/openapi.json`, and the header, the file's sha256 and
+   `conn-gateway-api`'s pin are one digest.
+3. Orbit's handlers and replay provisioning answer the fixtures (each named test must run and pass).
+4. `conn-gateway-api` generated from the served copy is the checked-in `src/`; its tests decode
+   every fixture with the generated types; `conn-orbit`'s hand-written clients decode them too.
+   Prints the 30 unsupported ids' count and the 5 Conn still calls (GAP).
+5. Negative, in temp copies: retyping GET `/conn/me`'s profile (`settings_version` a string,
+   `updated_at` an integer) fails the drift gate; pinned and regenerated, it fails exactly
+   `conn_me_get_decodes_the_bound_contract` with ``invalid type: integer `1`, expected a string``,
+   and a compile error or any other failing test fails the step; a document without `conn-me`
+   fails the generator.
+
+## In CI
+
+`.github/workflows/conn-checks.yml` runs both halves on GitHub-hosted runners when the planner
+(`tools/ci-plan/surfaces.py`) selects them:
+
+- **Gateway API contract** for `../docs/openapi.json`, a fixture here or `check-gateway-api.sh`:
+  `CI=true contracts/check-gateway-api.sh --no-negative` from the repository root, with Orbit's
+  and Conn's pinned toolchains installed, then `python3 monorepo/check.py api-drift`. The negative
+  proofs (step 5) run in the full local script only.
+- **Contracts workspace and Cargo boundaries** for this workspace, its crates, the boundary
+  check, or any `Cargo.toml`/`Cargo.lock`: the checks below, from this folder.
+
+None of these files is a release input. The Gateway includes the fixtures only from inline test
+modules, so a fixture change runs Orbit's tests but publishes nothing.
+
+## Wire crates
+
+Wire contracts that more than one project in this monorepo builds against. Each crate holds names, subjects, payloads and types, with no transport and no product code. Each lists its source and license in `PROVENANCE.md`.
+
+| Crate | Wire | Used by |
+| --- | --- | --- |
+| `target-notices` (`orbit-target-notices`) | A managed Conn target's `TARGET_NOTICES` over Orbit NATS | `conn/apps/server` (conn-server) |
+
+`contracts/` is its own Cargo workspace with its own lockfile and toolchain pin. Consumers use a crate as a path dependency and lock it in their own `Cargo.lock`.
+
+### Checks
+
+```sh
+cd contracts
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -j2 -- -D warnings
+cargo test --locked -j2
+cd ..
+python3 -m unittest contracts/test_check_boundaries.py
+python3 contracts/check_boundaries.py   # --offline once the dependencies are fetched
+```
+
+`check_boundaries.py` runs `cargo metadata --locked` for the Orbit, contracts, Conn, Conn desktop and Conn Server workspaces. It fails when a lockfile is stale, when a package still comes from the retired orbit-php pin, when a contract crate depends on a product crate or a git source, or when Orbit and Conn reach into each other's tree by path.

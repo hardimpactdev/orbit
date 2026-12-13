@@ -16605,7 +16605,7 @@
         "tags": [
           "Realtime"
         ],
-        "description": "Requires a WireGuard caller with Gateway access. Mint a 15-minute grant before each WSS connection or reconnection. Send it as the NATS CONNECT token. A bodyless request grants read access to fleet events. Conn can request its bound profile to also receive that profile's events. NATS checks the peer and profile binding at connect time.",
+        "description": "Requires a WireGuard caller with Gateway access. Mint a 15-minute grant before each WSS connection or reconnection. Send it as the NATS CONNECT token. A bodyless request grants read access to fleet events. Conn can request its bound profile to also receive that profile's events. With `replay`, the Gateway also creates an ordered JetStream pull consumer over the fleet events and that profile's events, starting after `replay.after` (default: the last retained event), and binds it to the grant. NATS checks the peer, profile binding and replay consumer at connect time.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -16620,6 +16620,24 @@
                     ],
                     "minimum": 1,
                     "description": "The caller's bound Conn profile ID. Omit for fleet events only."
+                  },
+                  "replay": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": false,
+                    "description": "Request a replay consumer for this grant. Requires `profile`.",
+                    "properties": {
+                      "after": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ],
+                        "minimum": 0,
+                        "description": "The last ORBIT_EVENTS stream sequence the client applied. Omit to start after the last retained event."
+                      }
+                    }
                   }
                 }
               }
@@ -16658,6 +16676,36 @@
                         "expires_at": {
                           "type": "integer",
                           "description": "Grant expiry in Unix seconds."
+                        },
+                        "replay": {
+                          "type": "object",
+                          "description": "Present only when the request asked for `replay`.",
+                          "additionalProperties": false,
+                          "required": [
+                            "stream",
+                            "subject",
+                            "inbox_prefix",
+                            "after"
+                          ],
+                          "properties": {
+                            "stream": {
+                              "type": "string",
+                              "description": "The JetStream stream the consumer reads."
+                            },
+                            "subject": {
+                              "type": "string",
+                              "description": "Publish `{\"batch\": 1..64}` here with a reply inbox to pull events."
+                            },
+                            "inbox_prefix": {
+                              "type": "string",
+                              "description": "The inbox prefix the client must use; pulls answered elsewhere are dropped."
+                            },
+                            "after": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "description": "The resolved cursor. Delivery starts at `after + 1`."
+                            }
+                          }
                         }
                       }
                     }
@@ -16676,8 +16724,28 @@
               }
             }
           },
+          "409": {
+            "description": "The replay cursor is outside the retained stream (`realtime.cursor_unavailable`). Refresh current state and request a grant without `after`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "The realtime events stream is unavailable (`realtime.replay_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -20316,6 +20384,10 @@
                   "properties": {
                     "data": {
                       "type": "object",
+                      "required": [
+                        "name",
+                        "profile"
+                      ],
                       "properties": {
                         "name": {
                           "type": "string",
@@ -20325,6 +20397,12 @@
                           "oneOf": [
                             {
                               "type": "object",
+                              "required": [
+                                "id",
+                                "name",
+                                "settings_version",
+                                "updated_at"
+                              ],
                               "properties": {
                                 "id": {
                                   "type": "integer"
@@ -20412,6 +20490,10 @@
                   "properties": {
                     "data": {
                       "type": "object",
+                      "required": [
+                        "name",
+                        "profile"
+                      ],
                       "properties": {
                         "name": {
                           "type": "string",
@@ -20421,6 +20503,12 @@
                           "oneOf": [
                             {
                               "type": "object",
+                              "required": [
+                                "id",
+                                "name",
+                                "settings_version",
+                                "updated_at"
+                              ],
                               "properties": {
                                 "id": {
                                   "type": "integer"
@@ -20491,6 +20579,12 @@
                       "type": "array",
                       "items": {
                         "type": "object",
+                        "required": [
+                          "id",
+                          "name",
+                          "settings_version",
+                          "updated_at"
+                        ],
                         "properties": {
                           "id": {
                             "type": "integer"
@@ -20567,6 +20661,12 @@
                   "properties": {
                     "data": {
                       "type": "object",
+                      "required": [
+                        "id",
+                        "name",
+                        "settings_version",
+                        "updated_at"
+                      ],
                       "properties": {
                         "id": {
                           "type": "integer"

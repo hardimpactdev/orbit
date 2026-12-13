@@ -2,14 +2,11 @@ name: Static PHP build
 
 # Builds the static PHP CLI and FrankenPHP of the runtime folder from tools/static-php/definition.json, proves both with fresh
 # Laravel 11 and 12 apps, and on main, from a push or a manual run, publishes a build that has no release yet.
-# A pull request only validates the pins: compilation is over the five-minute CI budget. A manual run from main with a `ref`
-# builds, proves and publishes that ref's definition.
+# Pull requests and merge groups validate the pins and these scripts in ci.yml (its plan selects them for this folder and
+# this file): compilation is over the five-minute CI budget. A manual run from main with a `ref` builds, proves and
+# publishes that ref's definition.
 # Ported from hardimpactdev/orbit's .github/workflows/static-php.yml (66bd35c); see docs/tech-stack.mdx (Static PHP build).
 on:
-  pull_request:
-    paths:
-      - tools/static-php/**
-      - .github/workflows/static-php.yml
   push:
     branches: [main]
     paths:
@@ -237,10 +234,29 @@ jobs:
             ${{ runner.temp }}/static-php/${{ matrix.build.asset }}
             ${{ runner.temp }}/static-php/SHA256SUMS
 
+  # Reviewed opt-in, read from this run's own commit (never a `ref` input): tools/ci-plan/publishing.json.
+  publishing:
+    name: Publishing switch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      enabled: ${{ steps.switch.outputs.enabled }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci-plan
+      - id: switch
+        run: python3 tools/ci-plan/publishing.py static-php >> "$GITHUB_OUTPUT"
+
   publish:
     name: Publish PHP ${{ matrix.build.php_version }}
-    needs: [definition, prove]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'hardimpactdev/orbit'
+    needs: [publishing, definition, prove]
+    if: >-
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'hardimpactdev/orbit'
+      && needs.publishing.outputs.enabled == 'true'
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -248,6 +264,13 @@ jobs:
       matrix:
         build: ${{ fromJSON(needs.definition.outputs.missing) }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/ci-plan
+      - name: Require the reviewed publishing switch
+        run: python3 tools/ci-plan/publishing.py --require static-php
+
       - name: Download the proven build
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

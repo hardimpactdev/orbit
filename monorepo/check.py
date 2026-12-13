@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""Practical check entry points for the Orbit + Conn monorepo.
+
+    python3 monorepo/check.py plan  [--diff A..B | --paths P... | --worktree]   # which checks a change needs
+    python3 monorepo/check.py run   [--diff A..B | --paths P... | --worktree] [--report out.json]
+    python3 monorepo/check.py workspaces      # `cargo metadata --locked` in every Cargo workspace, lockfiles unchanged
+    python3 monorepo/check.py verify-import   # the Conn snapshot, its Orbit parent and the history's roots, offline
+    python3 monorepo/check.py api-drift       # conn-gateway-api's operations and pin against Orbit's docs/openapi.json
+
+With no selector, `plan` and `run` use the commits since `main` plus uncommitted changes.
+
+Each product keeps its own workspaces, toolchains and commands. The selection comes from
+tools/ci-plan, the planner CI uses, so a local plan and CI's plan never disagree; this file turns
+it into local steps and runs them.
+Steps that need macOS are listed as skipped on Linux and never claimed. Cargo steps run one at a time,
+with the host's CARGO_BUILD_JOBS; on Linux, Orbit's go through dev/cargo.sh as AGENTS.orbit.md requires, and on a Mac
+they use the native cargo.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+IMPORT = json.loads((ROOT / "monorepo/import.json").read_text())
+IS_MAC = platform.system() == "Darwin"
+IS_LINUX = platform.system() == "Linux"
+# Orbit's compiling cargo: dev/cargo.sh on Linux build hosts (AGENTS.orbit.md: Beast and Shark, flock build slots),
+# native cargo elsewhere (a Mac runs Orbit's checks natively), with the root rust-toolchain.toml either way.
+def orbit_cargo() -> tuple[str, ...]:
+    return ("dev/cargo.sh",) if IS_LINUX else ("cargo",)
+
+
+sys.path.insert(0, str(ROOT / "tools/ci-plan"))
+import plan as ci_plan  # noqa: E402
+import surfaces  # noqa: E402
+
+# Every Cargo workspace with its own lockfile: Conn's five (surfaces.CONN_WORKSPACES) and Orbit's root.
+WORKSPACE_DIRS = [ws.dir for ws in surfaces.CONN_WORKSPACES] + ["."]
+# Lockfiles that must not change during a check run (the fixture lockfile included).
+LOCKFILES = [f"{d}/Cargo.lock".removeprefix("./") for d in WORKSPACE_DIRS] + [
+    "crates/proto/tests/fixtures/dependencies/Cargo.lock",
+]
+
+
+@dataclass
+class Step:
+    group: str
+    label: str
+    cwd: str
+    argv: list[str]
+    env: dict[str, str] = field(default_factory=dict)
+    needs: str = ""  # "macos" when the step cannot run here
+    # Why `needs` can hold: "platform" (another OS or machine) and "live" (a running service) make a
+    # step inapplicable here; anything else is a missing tool, which `run --strict` fails.
+    kind: str = "tool"
+    # What `run --strict` runs instead, when hosted CI runs a stricter form than the interactive one.
+    strict_argv: list[str] = field(default_factory=list)
+
+
+def git(*args: str) -> str:
+    return subprocess.run(["git", "-C", str(ROOT), *args], check=True, capture_output=True, text=True).stdout
+
+
+# ---------------------------------------------------------------- changed paths
+
+
+def changed_paths(args: argparse.Namespace) -> list[str]:
+    if args.paths:
+        return sorted(set(args.paths))
+    paths: set[str] = set()
+    if args.diff:
+        base, _, head = args.diff.partition("..")
+        head = head or "HEAD"
+        paths.update(git("diff", "--name-only", "--no-renames", base, head).split())
+        return sorted(paths)
+    base = git("merge-base", "HEAD", "main").strip() if not args.worktree else "HEAD"
+    paths.update(git("diff", "--name-only", "--no-renames", base).split())
+    paths.update(git("ls-files", "--others", "--exclude-standard").split())
+    return sorted(paths)
+
+
+# ---------------------------------------------------------------- selection
+#
+# Which checks a change needs is decided in one place, tools/ci-plan (surfaces.py for both
+# products, plan.py for Orbit's packages), the same code CI's plan job runs. This file only turns
+# that selection into local steps and runs them.
+
+def panel_dirs() -> list[str]:
+    return surfaces.panel_folders(ROOT)
+
+
+def pinned_bun(panel: str) -> str:
+    m = re.search(r'"packageManager":\s*"bun@([^"]+)"', (ROOT / "conn" / panel / "package.json").read_text())
+    return m.group(1) if m else ""
+
+
+def panel_steps(panels: list[str], bundle: bool) -> list[Step]:
+    bun = os.environ.get("CONN_BUN", "bun")
+    # Package scripts call `bun` by name (`"test": "bun test"`), so the pinned binary leads PATH too.
+    env = {}
+    if os.sep in bun:
+        env["PATH"] = f"{Path(bun).parent}{os.pathsep}{os.environ.get('PATH', '')}"
+    steps = []
+    for panel in panels:
+        cwd = f"conn/{panel}"
+        scripts = json.loads((ROOT / cwd / "package.json").read_text()).get("scripts", {})
+        pin = pinned_bun(panel)
+        # The starter is a template and pins no Bun; every bundled panel does.
+        if pin:
+            steps.append(Step("conn-panels", f"{panel}: bun {pin}", cwd, [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "bun-version", pin], env))
+        steps.append(Step("conn-panels", f"{panel}: install", cwd, [bun, "install", "--frozen-lockfile"], env))
+        for script in ("typecheck", "test", "build"):
+            if script in scripts:
+                steps.append(Step("conn-panels", f"{panel}: {script}", cwd, [bun, "run", script], env))
+    if bundle:
+        steps.append(Step("conn-panels", "stage bundled panels", "conn/apps/gpui",
+                          ["scripts/stage-panels.sh", "target/monorepo-check/bundled-panels"], env))
+    return steps
+
+
+def selection(paths: list[str]):
+    sel = surfaces.select(set(paths), ROOT)
+    orbit = ci_plan.plan(ci_plan.metadata(ROOT), None, sel.orbit_paths, bool(sel.full))
+    return orbit, sel
+
+
+def cargo_group(group: str, cwd: str, packages: list[str] | None, linux: bool, cargo=("cargo",), lint=("--all-targets",)) -> list[Step]:
+    """fmt, clippy and test for a workspace; packages None means the whole workspace."""
+    env = {"CARGO_INCREMENTAL": "0"}
+    needs = "" if linux or IS_MAC else "macos"
+    sel = ["--workspace"] if packages is None else [a for n in packages for a in ("-p", n)]
+    return [
+        Step(group, "fmt", cwd, ["cargo", "fmt", "--all", "--", "--check"], env),
+        Step(group, "clippy", cwd, [*cargo, "clippy", "--locked", *sel, *lint, "--", "-D", "warnings"], env, needs, "platform"),
+        Step(group, "test", cwd, [*cargo, "test", "--locked", *sel], env, needs, "platform"),
+    ]
+
+
+def plan(paths: list[str]) -> tuple[list[Step], dict]:
+    orbit, sel = selection(paths)
+    steps: list[Step] = []
+    if orbit.packages:
+        steps += cargo_group("orbit", ".", orbit.packages, True, orbit_cargo(), ("--tests",))
+        nats = orbit.outputs()["nats_packages"].split()
+        if nats:
+            steps.append(Step("orbit", "live NATS tests", ".",
+                              [*orbit_cargo(), "test", "--locked", *[a for n in nats for a in ("-p", n)], "live_nats_", "--", "--ignored", "--test-threads=1"],
+                              needs="" if os.environ.get("ORBIT_TEST_NATS_SERVER") else "nats-server (ORBIT_TEST_NATS_SERVER)",
+                              kind="live"))
+        if "orbit-agent" in orbit.packages:
+            steps.append(Step("orbit", "macOS agent tests", ".", ["cargo", "test", "--locked", "--package", "orbit-agent", "--bin", "orbit-agent", "macos::"], needs="" if IS_MAC else "macos", kind="platform"))
+    if orbit.nightly:
+        # CI's rust job step: the Core YAML nightly updater with its feature; nothing runs it.
+        nightly = ["-p", "orbit-core-yaml", "--features", "nightly", "--bin", "core-yaml-nightly"]
+        steps += [
+            Step("orbit-core-yaml-nightly", "clippy", ".", [*orbit_cargo(), "clippy", "--locked", *nightly, "--tests", "--", "-D", "warnings"], {"CARGO_INCREMENTAL": "0"}),
+            Step("orbit-core-yaml-nightly", "test", ".", [*orbit_cargo(), "test", "--locked", *nightly], {"CARGO_INCREMENTAL": "0"}),
+        ]
+    if sel.macos_ipc:
+        # CI's macos-ipc.yml: the same script, on a Mac with Swift.
+        swift = "" if IS_MAC and shutil.which("swift") else "macos and Swift"
+        steps.append(Step("orbit-macos", "OrbitCore IPC tests and onboarding state", ".", ["apps/macos/scripts/test-ipc.sh"],
+                          needs=swift, kind="platform"))
+    if sel.static_php:
+        # CI's tooling step; static-php.yml builds, proves and publishes on main.
+        steps += [
+            Step("static-php", "pins name their definition", ".", [sys.executable, "-I", "tools/static-php/build.py", "verify-pins"]),
+            Step("static-php", "build and proof script tests", ".", [sys.executable, "-m", "unittest", "discover", "-s", "tools/static-php", "-p", "test_*.py"]),
+        ]
+    if orbit.docs:
+        steps += [
+            Step("orbit-docs", "flows build", ".", ["python3", "docs/flows/build.py"]),
+            Step("orbit-docs", "flows check", ".", ["python3", "docs/flows/check.py"]),
+            Step("orbit-docs", "flows unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "docs/flows"]),
+            Step("orbit-docs", "flow renderer test", ".", ["node", "--test", "docs/flows/render_test.mjs"]),
+        ]
+    if orbit.swamp:
+        steps += [
+            Step("orbit-swamp", "runner unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "swamp/proof/runner/tests"]),
+            Step("orbit-swamp", "proof coverage", ".", ["python3", "swamp/proof/runner/runner.py", "validate"]),
+        ]
+    if sel.core:
+        steps += cargo_group("conn-core", "conn", None if "" in sel.core else sorted(sel.core), True)
+    if sel.gpui:
+        steps += cargo_group("conn-desktop", "conn/apps/gpui", None, False)
+    if sel.server:
+        # The groups CI runs (conn-server-checks.yml): fmt, clippy, tests, decode-check,
+        # gateway-api --check, cargo-deny, the sealed runner; then the release-build flows.
+        steps += [Step("conn-server", f"tools/check.sh --group {g}", "conn/apps/server", ["tools/check.sh", "--group", g], {"CARGO_INCREMENTAL": "0"}) for g in ("rust", "flows")]
+    if sel.release_tools and not sel.server:
+        # Conn Server's release tools without the server checks (whose check.sh --group rust runs this
+        # suite): CI's tooling step, the same files.
+        tests = sorted(p.name for p in (ROOT / "conn/apps/server/tools/release").glob("*.test.mjs"))
+        steps.append(Step("conn-server-release-tools", "release tools", "conn/apps/server",
+                          ["node", "--test", *(f"tools/release/{t}" for t in tests)],
+                          needs="" if tests else "release-tool tests in conn/apps/server/tools/release"))
+    if sel.server_release:
+        # The production x86_64 Linux binary: Linux only by design; on Linux it needs musl-gcc.
+        if IS_LINUX:
+            steps.append(Step("conn-server", "musl release build", "conn/apps/server", ["cargo", "build-musl-release"],
+                              {"CC_x86_64_unknown_linux_musl": "musl-gcc"}, "" if shutil.which("musl-gcc") else "musl-gcc"))
+        else:
+            steps.append(Step("conn-server", "musl release build", "conn/apps/server", ["cargo", "build-musl-release"],
+                              needs="linux (x86_64 musl production build)", kind="platform"))
+    if sel.gateway_api:
+        # The full local check, negative proofs included; hosted CI runs it with --no-negative.
+        steps += [
+            Step("api-contract", "operations against docs/openapi.json", ".", [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "api-drift"]),
+            # Linux only, as CI runs it (conn-checks.yml `api` on ubuntu): dev/cargo.sh, GNU sed -i, sha256sum.
+            Step("api-contract", "contracts/check-gateway-api.sh (served document to generated client, negatives)", ".",
+                 ["contracts/check-gateway-api.sh"], {"CARGO_INCREMENTAL": "0"},
+                 "" if IS_LINUX else "linux (contracts/check-gateway-api.sh, as CI's api job)", "platform"),
+        ]
+    if sel.contracts:
+        steps += cargo_group("contracts", "contracts", None, True)
+        steps += [
+            Step("contracts", "boundary check unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_check_boundaries.py"]),
+            Step("contracts", "Cargo dependency boundaries", ".", [sys.executable, "-I", "contracts/check_boundaries.py"]),
+        ]
+    if sel.decode_check:
+        steps.append(Step("conn-decode-check", "decode-check", "conn/apps/server",
+                          ["cargo", "test", "--locked", "--manifest-path", "fixtures/decode-check/Cargo.toml"], {"CARGO_INCREMENTAL": "0"}))
+    if sel.panels or sel.bundle:
+        steps += panel_steps(sorted(sel.panels), bundle=sel.bundle)
+    if sel.panel_starter:
+        steps += panel_steps(["tools/panel-starter"], bundle=False)
+    if sel.overlay:
+        # Interactively the suite skips without a browser. `run --strict`, like CI, runs it through the
+        # required runner, which fails on no browser or WebSocket, zero cases or any skipped case.
+        steps += [
+            Step("conn-desktop-node", "overlay runner regression tests", "conn/apps/gpui",
+                 ["node", "--test", "crates/conn-panel-browser/src/overlay_browser_runner.test.mjs"]),
+            Step("conn-desktop-node", "annotation overlay browser test", "conn/apps/gpui",
+                 ["node", "--test", "crates/conn-panel-browser/src/browser_annotation_overlay.test.mjs"],
+                 strict_argv=["crates/conn-panel-browser/run-overlay-browser-tests.sh", overlay_browser()]),
+        ]
+    if sel.conn_docs:
+        steps += [
+            Step("conn-docs", "flows build", "conn", ["python3", "docs/flows/build.py"]),
+            Step("conn-docs", "flows data current", ".", ["git", "diff", "--exit-code", "--stat", "--", "conn/docs"]),
+        ]
+    if sel.ios:
+        # The same steps as .github/workflows/conn-ios-checks.yml; the full app build and tests
+        # need DesignKit and stay on the maintainer's Mac (conn/apps/ios/README.md).
+        mac = "" if IS_MAC and shutil.which("xcodebuild") else "macos and Xcode"
+        steps += [
+            Step("conn-ios", "iOS script tests", "conn", [sys.executable, "-I", "-m", "unittest", "discover", "-s", "apps/ios/scripts", "-p", "test_*.py"]),
+            Step("conn-ios", "project references", "conn", [sys.executable, "-I", "apps/ios/scripts/check_project.py"]),
+            Step("conn-ios", "DesignKit-free Swift files", "conn", [sys.executable, "-I", "apps/ios/scripts/designkit_free.py"]),
+            Step("conn-ios", "UniFFI bindings current", "conn", ["apps/ios/scripts/ios-bindings.sh", "--check"], {"CARGO_INCREMENTAL": "0"}),
+            Step("conn-ios", "ConnCore.xcframework", "conn", ["apps/ios/scripts/build-core.sh"], needs=mac, kind="platform"),
+            Step("conn-ios", "full app build and tests with DesignKit", "conn/apps/ios", ["true"],
+                 needs="the maintainer's Mac with DesignKit (never claimed here)", kind="platform"),
+        ]
+    if sel.tooling:
+        steps += [
+            Step("tooling", "ci-plan unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "tools/ci-plan"]),
+            Step("tooling", "check.py unit tests", ".", ["python3", "-m", "unittest", "monorepo/test_check.py", "monorepo/test_task_check.py"]),
+            Step("tooling", "import snapshot and history roots", ".", [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "verify-import"]),
+            Step("tooling", "actionlint", ".", ["actionlint"], needs="" if shutil.which("actionlint") else "actionlint"),
+        ]
+    info = {
+        "paths": len(paths),
+        "jobs": sorted(ci_plan.orbit_jobs(orbit) | sel.jobs()),
+        "orbit_packages": orbit.packages,
+        "orbit_releases": orbit.releases,
+        "conn_core": sorted(n or "<workspace>" for n in sel.core),
+        "panels": sorted(sel.panels),
+        "full": sel.full,
+        "conservative": sel.unknown,
+    }
+    return steps, info
+
+
+# ---------------------------------------------------------------- running
+
+
+def overlay_browser() -> str:
+    """The browser for the required overlay run: CONN_OVERLAY_TEST_CHROME, else Chrome or Chromium on PATH,
+    else "" (the runner then fails with no browser)."""
+    if named := os.environ.get("CONN_OVERLAY_TEST_CHROME"):
+        return named
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        if found := shutil.which(name):
+            return found
+    app = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    return app if IS_MAC and os.access(app, os.X_OK) else ""
+
+
+def missing_tool(s: Step, argv: list[str] | None = None) -> str:
+    """The step's program when it cannot be found: on PATH, or relative to the step's folder."""
+    program = (argv or s.argv)[0]
+    if os.sep in program:
+        path = Path(program) if os.path.isabs(program) else ROOT / s.cwd / program
+        return "" if path.is_file() and os.access(path, os.X_OK) else program
+    return "" if shutil.which(program, path={**os.environ, **s.env}.get("PATH")) else program
+
+
+def run_steps(steps: list[Step], report: str | None, strict: bool = False) -> int:
+    """`strict` (task checks): a missing tool fails its step, a platform or live step is reported as
+    inapplicable (never as passed), and a run with no step or no executed step fails."""
+    results = []
+    if strict and not steps:
+        print("FAIL  the selection has no check step")
+        return 1
+    lock_before = {p: digest(p) for p in LOCKFILES}
+    for s in steps:
+        name = f"[{s.group}] {s.label}"
+        if s.needs:
+            if not strict:
+                print(f"SKIP  {name}: needs {s.needs}", flush=True)
+                results.append({"group": s.group, "step": s.label, "result": "skipped", "needs": s.needs})
+            elif s.kind in ("platform", "live"):
+                print(f"INAPPLICABLE ({s.kind})  {name}: needs {s.needs}", flush=True)
+                results.append({"group": s.group, "step": s.label, "result": "inapplicable", "kind": s.kind,
+                                "needs": s.needs})
+            else:
+                print(f"FAIL  {name}: missing {s.needs}", flush=True)
+                results.append({"group": s.group, "step": s.label, "result": "failed", "missing": s.needs})
+            continue
+        argv = s.strict_argv if strict and s.strict_argv else s.argv
+        if strict and (program := missing_tool(s, argv)):
+            print(f"FAIL  {name}: missing {program}", flush=True)
+            results.append({"group": s.group, "step": s.label, "result": "failed", "missing": program})
+            continue
+        print(f"RUN   {name}: (cd {s.cwd} && {' '.join(argv)})", flush=True)
+        start = time.monotonic()
+        rc = subprocess.run(argv, cwd=ROOT / s.cwd, env={**os.environ, **s.env}).returncode
+        secs = round(time.monotonic() - start, 1)
+        print(f"{'PASS' if rc == 0 else 'FAIL'}  {name} in {secs}s", flush=True)
+        results.append({"group": s.group, "step": s.label, "result": "passed" if rc == 0 else "failed", "seconds": secs})
+    changed = [p for p in LOCKFILES if digest(p) != lock_before[p]]
+    if changed:
+        print(f"FAIL  lockfiles changed during the run: {', '.join(changed)}")
+        results.append({"group": "lockfiles", "step": "unchanged", "result": "failed", "files": changed})
+    failed = [r for r in results if r["result"] == "failed"]
+    if strict:
+        passed = sum(r["result"] == "passed" for r in results)
+        inapplicable = sum(r["result"] == "inapplicable" for r in results)
+        if not passed and not failed:
+            print("FAIL  no check step ran: every selected step is inapplicable here")
+            results.append({"group": "task-check", "step": "executed", "result": "failed"})
+            failed = [results[-1]]
+        print(f"\n{passed} passed, {inapplicable} inapplicable (platform or live), {len(failed)} failed")
+    else:
+        print(f"\n{len(results) - len(failed)} of {len(results)} steps passed or skipped; {len(failed)} failed")
+    if report:
+        Path(report).write_text(json.dumps({"head": git("rev-parse", "HEAD").strip(), "steps": results}, indent=2) + "\n")
+    return 1 if failed else 0
+
+
+def digest(rel: str) -> str:
+    p = ROOT / rel
+    return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else ""
+
+
+def print_plan(steps: list[Step], info: dict) -> None:
+    print(json.dumps(info, indent=2))
+    for s in steps:
+        tag = f"SKIP (needs {s.needs})" if s.needs else "    "
+        print(f"{tag:>18}  [{s.group}] {s.label}: (cd {s.cwd} && {' '.join(s.argv)})")
+
+
+# ---------------------------------------------------------------- standalone commands
+
+
+def cmd_workspaces() -> int:
+    failed = 0
+    before = {p: digest(p) for p in LOCKFILES}
+    for folder in WORKSPACE_DIRS:
+        start = time.monotonic()
+        r = subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1"], cwd=ROOT / folder, capture_output=True, text=True)
+        secs = time.monotonic() - start
+        toolchain = subprocess.run(["rustc", "--version"], cwd=ROOT / folder, capture_output=True, text=True).stdout.split()[1:2]
+        if r.returncode == 0:
+            data = json.loads(r.stdout)
+            print(f"PASS  {folder:45} {secs:5.1f}s  rustc {toolchain[0] if toolchain else '?'}  "
+                  f"{len(data['workspace_members']):3} members  {len(data['packages']):4} packages")
+        else:
+            failed += 1
+            print(f"FAIL  {folder:45} {secs:5.1f}s\n{r.stderr.strip()[-2000:]}")
+    for p, d in before.items():
+        if digest(p) != d:
+            failed += 1
+            print(f"FAIL  {p} changed")
+    return 1 if failed else 0
+
+
+def verify_import(repo: Path, record: dict) -> dict[str, bool]:
+    """The import snapshot's checks. They read only commits and trees in `repo`, so they run offline
+    and need neither Conn's history nor its tags: the snapshot commit adds Conn's pinned tree as
+    conn/ to the Orbit base, its only parent, and the history has no root the Orbit base lacks."""
+
+    def out(*args: str) -> str:
+        done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+        return done.stdout.strip() if done.returncode == 0 else ""
+
+    def ancestor(a: str, b: str) -> bool:
+        return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", a, b],
+                              capture_output=True).returncode == 0
+
+    snapshot, base = record["snapshot"]["commit"], record["snapshot"]["parent"]
+    conn = f"040000 tree {record['conn']['tree']}\tconn"
+    rest = [line for line in out("ls-tree", snapshot).splitlines() if line != conn]
+    roots = sorted(out("rev-list", "--max-parents=0", base).split())
+    return {
+        # A shallow history's cut-off commits would look like roots.
+        "the history is complete (not shallow)": out("rev-parse", "--is-shallow-repository") == "false",
+        "the snapshot is in HEAD's history": ancestor(snapshot, "HEAD"),
+        "the snapshot's only parent is the Orbit base": out("rev-parse", f"{snapshot}^@") == base,
+        "the Orbit source pin is in the base's history": ancestor(record["orbit"]["commit"], base),
+        "conn/ in the snapshot is Conn's pinned tree": out("rev-parse", f"{snapshot}:conn") == record["conn"]["tree"],
+        "the rest of the snapshot is the base's tree": bool(rest) and rest == out("ls-tree", base).splitlines(),
+        # Merging a branch that still carries Conn's history would add Conn's root commits.
+        "HEAD's history has only the Orbit base's roots": bool(roots) and sorted(out("rev-list", "--max-parents=0", "HEAD").split()) == roots,
+    }
+
+
+def cmd_verify_import() -> int:
+    checks = verify_import(ROOT, IMPORT)
+    snapshot = IMPORT["snapshot"]["commit"]
+    if checks["the snapshot is in HEAD's history"]:
+        later = git("log", "--format=%h %s", f"{snapshot}..HEAD", "--", "conn").splitlines()
+        print(f"commits changing conn/ after the snapshot: {len(later)}")
+    for name, ok in checks.items():
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    return 0 if all(checks.values()) else 1
+
+
+def operation_ids(doc: dict) -> dict[str, tuple[str, str]]:
+    out = {}
+    for path, item in doc.get("paths", {}).items():
+        for method, op in item.items():
+            if isinstance(op, dict) and "operationId" in op:
+                out[op["operationId"]] = (method.upper(), path)
+    return out
+
+
+def cmd_api_drift() -> int:
+    """conn-gateway-api's operation list and pin against the document Orbit's Gateway serves.
+
+    Generated ids must be served, `unsupported` ids must not be, and the pin must be the sha256 of
+    docs/openapi.json. contracts/check-gateway-api.sh proves the same from the served bytes."""
+    api = ROOT / "conn/apps/server/crates/conn-gateway-api"
+    source = (api / "openapi.source").read_text()
+    document_rel = re.search(r'^document = "([^"]+)"', source, re.M)
+    document = (api / document_rel.group(1)).resolve() if document_rel else ROOT / "docs/openapi.json"
+    pinned = re.search(r'^sha256 = "([0-9a-f]{64})"', source, re.M)
+    raw = document.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    orbit = operation_ids(json.loads(raw))
+    generated, unsupported, gaps = [], [], []
+    for line in (api / "operations.txt").read_text().splitlines():
+        body, _, comment = line.partition("#")
+        words = body.split()
+        if not words:
+            continue
+        if words[0] == "unsupported":
+            unsupported.append(words[1])
+            if comment.strip().startswith("GAP:"):
+                gaps.append((words[1], comment.strip().removeprefix("GAP:").strip()))
+        else:
+            generated.append(words[0])
+    print(f"document: {document.relative_to(ROOT)} sha256 {digest}; conn-gateway-api pin {pinned.group(1) if pinned else 'none'}")
+    print(f"generated: {len(generated)}; unsupported: {len(unsupported)}, of them still called by Conn (GAP): {len(gaps)}")
+    for op, why in gaps:
+        print(f"   GAP {op}: {why}")
+    problems = [f"generated but not served: {o}" for o in generated if o not in orbit]
+    problems += [f"unsupported but served: {o} {orbit[o]}" for o in unsupported if o in orbit]
+    if not pinned or pinned.group(1) != digest:
+        problems.append("conn-gateway-api's pin is not the sha256 of the document")
+    for problem in problems:
+        print(f"   FAIL {problem}")
+    return 1 if problems else 0
+
+
+def cmd_bun_version(pin: str) -> int:
+    bun = os.environ.get("CONN_BUN", "bun")
+    found = subprocess.run([bun, "--version"], capture_output=True, text=True).stdout.strip() if shutil.which(bun) else ""
+    if found != pin:
+        print(f"needs bun {pin}, found {found or 'none'}; set CONN_BUN to a bun {pin} binary")
+        return 1
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("plan", "run"):
+        p = sub.add_parser(name)
+        g = p.add_mutually_exclusive_group()
+        g.add_argument("--diff", help="A..B commit range")
+        g.add_argument("--paths", nargs="+")
+        g.add_argument("--worktree", action="store_true", help="uncommitted changes only")
+        if name == "run":
+            p.add_argument("--report", help="write step results as JSON")
+            p.add_argument("--group", action="append", help="run only these groups")
+            p.add_argument("--strict", action="store_true",
+                           help="task checks: fail a missing tool, an empty selection or no executed step")
+    sub.add_parser("workspaces")
+    sub.add_parser("verify-import")
+    sub.add_parser("api-drift")
+    bv = sub.add_parser("bun-version")
+    bv.add_argument("pin")
+    pn = sub.add_parser("panels", help="run the steps for these panel folders (relative to conn/); CI's panel job")
+    pn.add_argument("--bundle", action="store_true", help="also stage every bundled panel")
+    pn.add_argument("folders", nargs="*")
+    args = ap.parse_args()
+    if args.cmd == "workspaces":
+        return cmd_workspaces()
+    if args.cmd == "verify-import":
+        return cmd_verify_import()
+    if args.cmd == "api-drift":
+        return cmd_api_drift()
+    if args.cmd == "bun-version":
+        return cmd_bun_version(args.pin)
+    if args.cmd == "panels":
+        unknown = [f for f in args.folders if not (ROOT / "conn" / f / "package.json").is_file()]
+        if unknown:
+            print(f"not a panel package: {', '.join(unknown)}")
+            return 2
+        return run_steps(panel_steps(args.folders, args.bundle), None)
+    try:
+        paths = changed_paths(args)
+    except subprocess.CalledProcessError as error:
+        print(f"cannot read the changed paths: {(error.stderr or '').strip() or error}")
+        return 1
+    if getattr(args, "strict", False) and not paths:
+        print("FAIL  the range changes no path: nothing to check")
+        return 1
+    try:
+        steps, info = plan(paths)
+    except FileNotFoundError as error:
+        print(f"FAIL  cannot plan the checks: missing {error.filename}")
+        return 1
+    except subprocess.CalledProcessError as error:
+        print(f"FAIL  cannot plan the checks: {' '.join(map(str, error.cmd))} exited {error.returncode}")
+        return 1
+    if args.cmd == "plan":
+        print_plan(steps, info)
+        return 0
+    if args.group:
+        steps = [s for s in steps if s.group in args.group]
+    return run_steps(steps, args.report, args.strict)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

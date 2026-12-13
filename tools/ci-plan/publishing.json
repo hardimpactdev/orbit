@@ -1,0 +1,5 @@
+{
+  "builds-main": true,
+  "static-php": false,
+  "core-yaml-nightly": false
+}

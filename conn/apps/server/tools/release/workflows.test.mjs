@@ -1,0 +1,206 @@
+// Pull request jobs run on GitHub-hosted runners only: node --test tools/release/workflows.test.mjs
+// Reads every workflow of the repository that holds this folder (Orbit's .github and the Conn
+// tree's own .github, or Conn's alone in nckrtl/conn). The signer's prerequisites (README.md)
+// depend on it: no self-hosted runner runs pull request code, same-repository ones included.
+import * as NodeAssert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import * as R from "./release-lib.mjs";
+
+const here = NodePath.dirname(fileURLToPath(import.meta.url));
+
+/** Every `.github/workflows` folder from here up to the file system root. */
+function workflowFolders() {
+  const found = [];
+  for (let dir = here; ; dir = NodePath.dirname(dir)) {
+    const folder = NodePath.join(dir, ".github", "workflows");
+    if (NodeFS.existsSync(folder)) found.push(folder);
+    if (NodePath.dirname(dir) === dir) return found;
+  }
+}
+
+test("workflows: every pull request job runs on a GitHub-hosted runner", () => {
+  const folders = workflowFolders();
+  NodeAssert.ok(folders.length > 0, "no .github/workflows found above tools/release");
+  let files = 0;
+  const problems = [];
+  for (const folder of folders) {
+    for (const file of NodeFS.readdirSync(folder).filter((f) => /\.ya?ml$/.test(f))) {
+      files++;
+      problems.push(...R.pullRequestRunnerProblems(NodePath.join(folder, file), NodeFS.readFileSync(NodePath.join(folder, file), "utf8")));
+    }
+  }
+  NodeAssert.ok(files > 0);
+  NodeAssert.deepEqual(problems, []);
+});
+
+test("workflows: every tracked workflow is on disk, so the runner rules read the whole inventory", (t) => {
+  // A sparse checkout (conn-server-checks.yml) that dropped a workflow would let the rules above pass
+  // without reading it. Git's index lists every tracked file, checked out or not.
+  // Git runs without the user's configuration, as in the archive test below: no global or system
+  // file and a throwaway HOME, so it reads no ~/.gitconfig (check.sh's canary watches the decoys).
+  const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-workflow-inventory-"));
+  t.after(() => NodeFS.rmSync(home, { recursive: true, force: true }));
+  const env = { PATH: "/usr/bin:/bin", HOME: home, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_NO_LAZY_FETCH: "1" };
+  const top = spawnSync("git", ["-C", here, "rev-parse", "--show-toplevel"], { encoding: "utf8", env });
+  // Only a folder outside any repository skips; any other Git failure (a checkout Git distrusts) fails.
+  if (top.status !== 0 && /not a git repository/i.test(top.stderr)) return t.skip("not a Git checkout: no tracked list to compare");
+  NodeAssert.equal(top.status, 0, `git rev-parse failed: ${top.stderr}`);
+  const root = top.stdout.trim();
+  const tracked = execFileSync("git", ["-C", root, "ls-files", "-z", "--", ":(glob)**/.github/workflows/*.yml", ":(glob)**/.github/workflows/*.yaml"], { encoding: "utf8", env })
+    .split("\0").filter(Boolean);
+  NodeAssert.ok(tracked.length > 0, "Git tracks no workflow");
+  const missing = tracked.filter((file) => !NodeFS.existsSync(NodePath.join(root, file)));
+  NodeAssert.deepEqual(missing, [], "tracked workflows missing from this checkout");
+});
+
+test("workflows: the rule refuses a self-hosted pull request job, same-repository ones too", () => {
+  const workflow = (job) => `name: x\non:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n${job}`;
+  // The legacy GPUI job: same-repository pull requests on the signing Mac.
+  const legacy = workflow(`  macos:
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [conn-mac-release]
+    steps: []
+`);
+  NodeAssert.match(R.pullRequestRunnerProblems("legacy", legacy)[0], /job macos runs pull request code on \[conn-mac-release\]/);
+  NodeAssert.equal(R.pullRequestRunnerProblems("t", workflow("  a:\n    runs-on: [self-hosted, macOS]\n")).length, 1);
+  NodeAssert.equal(R.pullRequestRunnerProblems("t", workflow("  a:\n    runs-on: ${{ vars.RUNNER }}\n")).length, 1);
+  // A reusable workflow of another repository is refused; one of this repository's own is
+  // checked through its file, where workflow_call counts as a pull request trigger.
+  NodeAssert.equal(R.pullRequestRunnerProblems("t", workflow("  a:\n    uses: org/repo/.github/workflows/other.yml@v1\n")).length, 1);
+  NodeAssert.equal(R.pullRequestRunnerProblems("t", workflow("  a:\n    uses: ./.github/workflows/../../x.yml\n")).length, 1);
+  NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", workflow("  a:\n    uses: ./.github/workflows/other.yml\n")), []);
+  NodeAssert.equal(R.pullRequestRunnerProblems("t", `on:\n  workflow_call:\njobs:\n  a:\n    runs-on: [conn-mac-release]\n`).length, 1);
+  NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", `on:\n  workflow_call:\njobs:\n  a:\n    runs-on: macos-15\n`), []);
+  // ci.yml's rust job: hosted either way, with no repository variable in the expression.
+  NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", workflow("  a:\n    runs-on: ${{ github.event.repository.private && 'ubuntu-24.04-8core' || 'ubuntu-24.04' }}\n")), []);
+  NodeAssert.equal(R.pullRequestRunnerProblems("t", workflow("  a:\n    if: github.event.pull_request.head.repo.full_name == github.repository\n    runs-on: mini\n")).length, 1);
+  NodeAssert.equal(R.pullRequestRunnerProblems("t", `on:\n  pull_request_target:\njobs:\n  a:\n    runs-on: mini\n`).length, 1);
+  NodeAssert.equal(R.pullRequestRunnerProblems("t", `on: [push, pull_request]\njobs:\n  a:\n    runs-on: mini\n`).length, 1);
+  // GitHub's macOS 27 image is named after its Xcode: exactly xcode-27, no other xcode-* label.
+  NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", workflow("  a:\n    runs-on: xcode-27\n")), []);
+  for (const label of ["xcode-26", "xcode-27-large", "xcode-latest", "xcode"]) {
+    NodeAssert.equal(R.pullRequestRunnerProblems("t", workflow(`  a:\n    runs-on: ${label}\n`)).length, 1, label);
+  }
+  // Allowed: hosted labels, the main-only self-hosted job, and workflows without pull requests.
+  NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", workflow("  a:\n    runs-on: macos-15\n  b:\n    runs-on: [ubuntu-24.04]\n  c:\n    if: github.event_name != 'pull_request'\n    runs-on: [conn-mac-release]\n")), []);
+  NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", `on:\n  push:\n    tags: [x]\njobs:\n  a:\n    runs-on: [conn-mac-release]\n`), []);
+});
+
+/** Every workflow file above this folder, by its path from the repository that holds it. */
+function workflowFiles() {
+  return workflowFolders().flatMap((folder) => NodeFS.readdirSync(folder).filter((f) => /\.ya?ml$/.test(f)).map((f) => NodePath.join(folder, f)));
+}
+const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../.."), file);
+
+/**
+ * The only job allowed on a runner that is not GitHub-hosted: Orbit's nightly Core YAML job
+ * (schedule and manual runs on main, an isolated task runner that is not the signing Mac,
+ * contents: read only). The legacy nckrtl/conn publisher is not part of this tree (README.md,
+ * "The legacy repository"), so no workflow here names the signing Mac's runner, and the GPUI
+ * checks have no self-hosted job for any event.
+ */
+const SELF_HOSTED_ALLOWED = new Set(["core-yaml-nightly.yml upgrade"]);
+
+test("workflows: no self-hosted job outside the reviewed list; GPUI CI is hosted for every event", () => {
+  const found = [];
+  for (const file of workflowFiles()) {
+    const text = NodeFS.readFileSync(file, "utf8");
+    for (const job of R.selfHostedJobs(text)) found.push(`${NodePath.basename(file)} ${job}`);
+    if (NodePath.basename(file) === "conn-gpui-checks.yml") NodeAssert.deepEqual(R.selfHostedJobs(text), [], rel(file));
+    NodeAssert.ok(!/conn-mac-release/.test(text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")), `${rel(file)} names the signing Mac's runner`);
+  }
+  for (const job of found) NodeAssert.ok(SELF_HOSTED_ALLOWED.has(job), `self-hosted job not in the reviewed list: ${job}`);
+});
+
+test("workflows: the release workflow's job names, environments and write separation", () => {
+  const file = workflowFiles().find((f) => rel(f) === ".github/workflows/conn-server-release.yml");
+  if (file === undefined) return; // nckrtl/conn alone has no Orbit release workflow.
+  const text = NodeFS.readFileSync(file, "utf8");
+  const jobs = new Map(R.workflowJobs(text).map((j) => [j.job, j]));
+  for (const [key, name] of Object.entries({ macos: R.JOBS.macos, attest: R.JOBS.attest, draft: R.JOBS.draft, "signed-intake": R.JOBS.intake })) {
+    NodeAssert.equal(jobs.get(key)?.name, name, `job ${key}`);
+  }
+  NodeAssert.deepEqual(R.selfHostedJobs(text), []);
+  // Each job's block: an environment only on the two approval jobs, and no job holds both
+  // contents: write and an id-token.
+  const blocks = text.split(/\n(?= {2}[a-z-]+:\n)/);
+  for (const block of blocks.slice(1)) {
+    const job = /^ {2}([a-z-]+):/.exec(block)?.[1];
+    NodeAssert.equal(/^ {4}environment: conn-server-release$/m.test(block), job === "draft" || job === "signed-intake", `environment on ${job}`);
+    NodeAssert.ok(!(/^ {6}contents: write$/m.test(block) && /^ {6}id-token: write$/m.test(block)), `${job} holds contents: write and id-token: write`);
+  }
+});
+
+test("workflows: the release scripts the workflows and the README run are executable", () => {
+  for (const script of ["sign-macos.sh", "verify-signed.sh", "verify-release.sh", "preflight.sh"]) {
+    NodeAssert.ok(NodeFS.statSync(NodePath.join(here, script)).mode & 0o111, `${script} is not executable`);
+  }
+});
+
+test("the documented git archive installs the signer and its dependencies at the install root", (t) => {
+  const root = NodePath.resolve(here, "../../../../..");
+  if (!NodeFS.existsSync(NodePath.join(root, ".github/workflows/conn-server-release.yml"))) return t.skip("Orbit release only");
+  const readme = NodeFS.readFileSync(NodePath.join(here, "README.md"), "utf8");
+  const archive = /git -C <trusted clone> archive <commit> (\S+) \\\n\s*\| sudo tar -x --strip-components (\d+) -C \/usr\/local\/libexec\/conn-server-signer/.exec(readme);
+  NodeAssert.ok(archive, "expected the signer install command");
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-archive-"));
+  t.after(() => NodeFS.rmSync(dir, { recursive: true, force: true }));
+  const env = { PATH: "/usr/bin:/bin", HOME: dir, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_NO_LAZY_FETCH: "1",
+    GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
+  const git = (...args) => execFileSync("git", args, { env }).toString().trim();
+  // The documented command runs on a full trusted clone. Hosted CI has a blob-less sparse checkout, where
+  // archiving HEAD reads blobs outside the path (the in-tree attributes) that it never fetched. So a scratch
+  // repository borrows this checkout's objects and commits HEAD's tree for the documented path at the same
+  // place, then runs the documented archive on it: no fetch, no unrelated blob, and a missing object fails.
+  const path = archive[1];
+  const repo = NodePath.join(dir, "repo");
+  git("init", "-q", "--bare", repo);
+  const objects = NodePath.join(git("-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"), "objects");
+  NodeFS.writeFileSync(NodePath.join(repo, "objects/info/alternates"), objects + "\n");
+  let tree = git("-C", root, "rev-parse", `HEAD:${path}`);
+  for (const name of path.split("/").reverse()) {
+    tree = execFileSync("git", ["-C", repo, "mktree"], { env, input: `040000 tree ${tree}\t${name}\n` }).toString().trim();
+  }
+  const commit = git("-C", repo, "commit-tree", tree, "-m", "the documented signer path");
+  const install = NodePath.join(dir, "install");
+  NodeFS.mkdirSync(install);
+  const input = execFileSync("git", ["-C", repo, "archive", commit, path], { env });
+  execFileSync("tar", ["-x", "--strip-components", archive[2], "-C", install], { input, env });
+  for (const file of ["sign-macos.sh", "verify-signed.sh", "release.mjs", "release-lib.mjs", "preflight_allowed_signers"]) {
+    const stat = NodeFS.statSync(NodePath.join(install, file));
+    NodeAssert.ok(stat.isFile(), file);
+    if (file.endsWith(".sh")) NodeAssert.ok(stat.mode & 0o111, file);
+    NodeAssert.ok(NodeFS.readFileSync(NodePath.join(install, file)).equals(execFileSync("git", ["-C", root, "cat-file", "blob", `HEAD:${path}/${file}`], { env })), `${file} is not the committed file`);
+  }
+});
+
+test("signed intake stages the app only when both Linux files match the build", (t) => {
+  const file = workflowFiles().find((f) => rel(f) === ".github/workflows/conn-server-release.yml");
+  if (!file) return t.skip("Orbit release only");
+  // Run the rest of the real intake step after the draft download and metadata checks.
+  const workflow = NodeFS.readFileSync(file, "utf8");
+  const tail = /--dir draft \| tee -a "\$GITHUB_STEP_SUMMARY"\n([\s\S]*?)\n\n/.exec(workflow);
+  NodeAssert.ok(tail, "expected the signed intake step");
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-intake-"));
+  t.after(() => NodeFS.rmSync(dir, { recursive: true, force: true }));
+  const linux = "linux.tar.gz", app = "app.zip";
+  for (const sub of ["built", "draft"]) NodeFS.mkdirSync(NodePath.join(dir, sub));
+  NodeFS.writeFileSync(NodePath.join(dir, "draft", app), "app");
+  NodeFS.writeFileSync(NodePath.join(dir, "draft", app + ".sha256"), R.sha256(Buffer.from("app")) + "  " + app + "\n");
+  for (const mismatch of [linux, linux + ".sha256", null]) {
+    for (const name of [linux, linux + ".sha256"]) {
+      NodeFS.writeFileSync(NodePath.join(dir, "built", name), "built");
+      NodeFS.writeFileSync(NodePath.join(dir, "draft", name), mismatch === name ? "changed" : "built");
+    }
+    const result = spawnSync("bash", ["-e", "-o", "pipefail", "-c", tail[1]], { cwd: dir, env: { PATH: "/usr/bin:/bin", linux, app }, encoding: "utf8" });
+    NodeAssert.equal(result.status, mismatch ? 1 : 0, result.stderr);
+    for (const name of [app, app + ".sha256"]) NodeAssert.equal(NodeFS.existsSync(NodePath.join(dir, "signed", name)), !mismatch);
+  }
+});
