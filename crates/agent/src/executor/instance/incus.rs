@@ -326,9 +326,22 @@ pub(super) fn push_file_changed_with(
     mode: &str,
     content: &[u8],
 ) -> Result<bool, String> {
-    let file = FilePath::new(project, name, path).map_err(incus_error)?;
     let owner = file_owner(uid, gid, mode)?;
-    let deadline = after(300);
+    ensure_guest_file(client, project, name, path, owner, content, after(300))
+}
+
+/// Publishes `content` as the guest file `path` of `project/name` with `owner` through `client`, making missing parent folders (root,
+/// `0755`) first, and reads it back. A file that already holds all three changes nothing. Answers whether it changed.
+pub(crate) fn ensure_guest_file(
+    client: &Local,
+    project: &str,
+    name: &str,
+    path: &str,
+    owner: FileOwner,
+    content: &[u8],
+    deadline: Instant,
+) -> Result<bool, String> {
+    let file = FilePath::new(project, name, path).map_err(incus_error)?;
     ensure_parents(client, project, name, path, deadline)?;
     ensure_file(client, file, owner, content, deadline)
 }
@@ -463,7 +476,8 @@ pub fn ensure_wait_online_masked(project: &str, name: &str) -> Result<bool, Stri
     ensure_mask(&Local::default(), project, name, after(30))
 }
 
-fn ensure_mask(
+/// As [`ensure_wait_online_masked`], through `client` within `deadline`.
+pub(crate) fn ensure_mask(
     client: &Local,
     project: &str,
     name: &str,

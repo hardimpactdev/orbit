@@ -44,9 +44,7 @@ mod tests {
         };
         // The release image carries no runtime.
         assert!(
-            !build
-                .render_prepare("http://10.253.0.1:3128", false)
-                .contains("tar -C /")
+            !instances::recipe_text(&build.recipe("http://10.253.0.1:3128", false)).contains("tar")
         );
         // No step names a mutable production runtime folder.
         assert!(!format!("{steps:?}").contains("production-runtime"));
@@ -84,7 +82,7 @@ mod tests {
             prep_prof.devices[instances::PKG_CACHE_DEVICE]["source"],
             "orbit-pkg-cache"
         );
-        let prep_script = build.render_prepare("http://10.253.0.1:3128", false);
+        let prep_script = instances::recipe_text(&build.recipe("http://10.253.0.1:3128", false));
         assert!(!prep_script.contains(instances::PKG_CACHE_MOUNT));
     }
 }
