@@ -400,6 +400,21 @@ class SelectorTests(unittest.TestCase):
                 result = self.select(*paths)
                 self.assertTrue(result.full and result.clean)
 
+    def test_the_prose_patterns_catch_only_the_named_files(self):
+        for path in ("conn/apps/ios/README.md", "conn/apps/ios/CHANGES.md", "conn/apps/ios/docs/features.md",
+                     "conn/apps/ios/scripts/thread-qa/README.md", "monorepo/README.md"):
+            self.assertTrue(surfaces.is_prose(path), path)
+        for path in ("conn/apps/ios/docs/sub/x.md", "conn/apps/ios/docs/features.md/x",
+                     "conn/apps/ios/README.md/x", "conn/apps/ios/Conn/README.md", "conn/apps/ios/ConnTests/a.md",
+                     "conn/apps/ios/scripts/README.md", "conn/apps/ios/scripts/thread-qa/NOTES.md",
+                     "conn/apps/ios/scripts/thread-qa/sub/README.md", "conn/apps/ios/README.mdx",
+                     "conn/apps/ios/README.MD", "conn/apps/ios/docs/features.mdx", "conn/apps/server/README.md",
+                     "conn/apps/iosx/README.md", "monorepo/docs/README.md", "monorepo/README.md.orig",
+                     "README.md", "x/monorepo/README.md"):
+            self.assertFalse(surfaces.is_prose(path), path)
+        result = self.select("conn/apps/ios/README.md", "monorepo/README.md", "conn/apps/ios/project.yml")
+        self.assertEqual(result.prose, {"conn/apps/ios/README.md", "monorepo/README.md"})
+
     def test_conn_ffi_inputs_select_ios_and_dev_only_users_do_not(self):
         self.assertIn("conn-ios", self.select("conn/crates/conn-ffi/src/lib.rs").jobs())
         self.assertIn("conn-ios", self.select("conn/Cargo.lock").jobs())

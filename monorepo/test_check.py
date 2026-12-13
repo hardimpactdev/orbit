@@ -194,6 +194,89 @@ class StrictRun(unittest.TestCase):
                 self.assertIn(message, run.stdout)
 
 
+class ProseOnlyChanges(unittest.TestCase):
+    """The exempt prose selects no CI job; a change of only that prose runs its own offline link
+    check, so `run --strict` (the task check) passes it, and nothing else gains a step from it."""
+
+    PROSE = ["monorepo/README.md", "conn/apps/ios/README.md", "conn/apps/ios/docs/features.md",
+             "conn/apps/ios/scripts/thread-qa/README.md"]
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, "-I", str(ROOT / "monorepo/check.py"), *args],
+                              cwd=ROOT, capture_output=True, text=True)
+
+    def test_strict_runs_pass_for_each_prose_file_and_together(self):
+        for paths in ([p] for p in self.PROSE):
+            with self.subTest(paths=paths):
+                run = self.cli("run", "--strict", "--paths", *paths)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("PASS  [prose] links in the changed prose", run.stdout)
+                self.assertIn("1 passed, 0 inapplicable (platform or live), 0 failed", run.stdout)
+        run = self.cli("run", "--strict", "--paths", *self.PROSE)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_other_changes_gain_no_prose_step(self):
+        for paths in (["AGENTS.md"], ["conn/README.md"], ["monorepo/README.md", "AGENTS.md"],
+                      ["conn/apps/ios/README.md", "conn/apps/server/README.md"],
+                      ["conn/apps/ios/README.md", "apps/macos/Sources/x.swift"],
+                      ["conn/apps/ios/README.md", "conn/apps/ios/project.yml"],
+                      ["conn/apps/ios/docs/sub/x.md"], ["conn/apps/ios/Conn/README.md"]):
+            with self.subTest(paths=paths):
+                steps, _ = check.plan(paths)
+                self.assertNotIn("prose", {s.group for s in steps})
+        # Empty, and prose beside another inert file, still fail strict runs.
+        for paths in (["AGENTS.md"], ["monorepo/README.md", "AGENTS.md"]):
+            with self.subTest(paths=paths):
+                run = self.cli("run", "--strict", "--paths", *paths)
+                self.assertEqual(run.returncode, 1, run.stdout)
+                self.assertIn("FAIL  the selection has no check step", run.stdout)
+        # Beside a step that cannot run here, prose does not make a strict run pass.
+        if not check.IS_MAC:
+            run = self.cli("run", "--strict", "--paths", "conn/apps/ios/README.md", "apps/macos/Sources/x.swift")
+            self.assertEqual(run.returncode, 1, run.stdout)
+            self.assertIn("no check step ran", run.stdout)
+
+    def test_trusted_and_ios_inputs_keep_their_checks(self):
+        steps, info = check.plan(["monorepo/README.md", "monorepo/check.py"])
+        self.assertTrue(info["full"])
+        self.assertNotIn("prose", {s.group for s in steps})
+        steps, _ = check.plan(["conn/apps/ios/README.md", "conn/apps/ios/project.yml"])
+        self.assertEqual({s.group for s in steps}, {"conn-ios"})
+
+    def test_the_prose_command_refuses_other_paths(self):
+        for paths in ([], ["README.md"], ["conn/apps/ios/docs/sub/x.md"], ["monorepo/README.md", "monorepo/check.py"]):
+            with self.subTest(paths=paths):
+                run = self.cli("prose", *paths)
+                self.assertEqual(run.returncode, 2, run.stdout)
+                self.assertIn("not exempt prose", run.stdout)
+
+    def test_broken_links_conflicts_and_links_to_a_deleted_file_fail(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            ios = root / "conn/apps/ios"
+            (ios / "docs").mkdir(parents=True)
+            (ios / "README.md").write_text("[ok](docs/features.md) [web](https://x.invalid) [a](#b)\n"
+                                           "```\n[code](missing.md)\n```\n")
+            (ios / "docs/features.md").write_text("[up](../README.md#x)\n")
+            (root / "monorepo").mkdir()
+            (root / "monorepo/README.md").write_text("[gone](../conn/apps/ios/scripts/thread-qa/README.md)\n")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            with patch.object(check, "ROOT", root):
+                self.assertEqual(check.cmd_prose(["conn/apps/ios/README.md", "conn/apps/ios/docs/features.md"]), 0)
+                # Deleted, and still linked from tracked Markdown.
+                self.assertEqual(check.cmd_prose(["conn/apps/ios/scripts/thread-qa/README.md"]), 1)
+                self.assertEqual(check.cmd_prose(["monorepo/README.md"]), 1)  # its link is broken
+                (ios / "docs/features.md").write_text("[missing](nope.md)\n")
+                self.assertEqual(check.cmd_prose(["conn/apps/ios/docs/features.md"]), 1)
+                (ios / "docs/features.md").write_text("[out](../../../../../outside.md)\n")
+                self.assertEqual(check.cmd_prose(["conn/apps/ios/docs/features.md"]), 1)
+                (ios / "docs/features.md").write_text("<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n")
+                self.assertEqual(check.cmd_prose(["conn/apps/ios/docs/features.md"]), 1)
+
+
 class SelectorOnRealGraphs(unittest.TestCase):
     def test_the_products_share_no_path_dependency(self):
         # Conn reaches outside conn/ only into the neutral contracts/ workspace.

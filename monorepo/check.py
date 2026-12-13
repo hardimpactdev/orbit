@@ -6,6 +6,7 @@
     python3 monorepo/check.py workspaces      # `cargo metadata --locked` in every Cargo workspace, lockfiles unchanged
     python3 monorepo/check.py verify-import   # the Conn snapshot, its Orbit parent and the history's roots, offline
     python3 monorepo/check.py api-drift       # conn-gateway-api's operations and pin against Orbit's docs/openapi.json
+    python3 monorepo/check.py prose P...      # links in exempt standalone prose (what a prose-only change runs)
 
 With no selector, `plan` and `run` use the commits since `main` plus uncommitted changes.
 
@@ -271,6 +272,11 @@ def plan(paths: list[str]) -> tuple[list[Step], dict]:
             Step("tooling", "import snapshot and history roots", ".", [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "verify-import"]),
             Step("tooling", "actionlint", ".", ["actionlint"], needs="" if shutil.which("actionlint") else "actionlint"),
         ]
+    if paths and not steps and all(surfaces.is_prose(p) for p in paths):
+        # Only exempt prose changed (no CI job reads it): its links, offline. A mixed change gets
+        # nothing from this, so an otherwise empty or inapplicable selection still fails strict runs.
+        steps.append(Step("prose", "links in the changed prose", ".",
+                          [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "prose", *sorted(set(paths))]))
     info = {
         "paths": len(paths),
         "jobs": sorted(ci_plan.orbit_jobs(orbit) | sel.jobs()),
@@ -486,6 +492,53 @@ def cmd_api_drift() -> int:
     return 1 if problems else 0
 
 
+MD_LINK = re.compile(r"\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)|^\s*\[[^\]]+\]:\s*<?(\S+?)>?(?:\s|$)", re.M)
+FENCE = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.M | re.S)
+
+
+def relative_links(file: str, text: str) -> list[tuple[str, str]]:
+    """(link, repository path it names) for each relative link outside fenced code."""
+    out = []
+    for m in MD_LINK.finditer(FENCE.sub("", text)):
+        link = m[1] or m[2]
+        target = link.split("#", 1)[0].split("?", 1)[0]
+        if not target or re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I) or target.startswith("/"):
+            continue  # an anchor, a URL or a site route
+        out.append((link, os.path.normpath(os.path.join(os.path.dirname(file), target)).replace(os.sep, "/")))
+    return out
+
+
+def cmd_prose(paths: list[str]) -> int:
+    """The exempt prose's own check: a present file's relative links resolve and it has no conflict
+    markers; a deleted file is linked from no tracked Markdown. Refuses any other path."""
+    other = [p for p in paths if not surfaces.is_prose(p)]
+    if other or not paths:
+        print(f"FAIL  not exempt prose: {', '.join(other) or '(no path)'}")
+        return 2
+    problems = []
+    markdown = None
+    for path in sorted(set(paths)):
+        file = ROOT / path
+        if file.is_file():
+            text = file.read_text()
+            if re.search(r"^(<{7}|>{7})( |$)|^={7}$", text, re.M):
+                problems.append(f"{path}: conflict marker")
+            for link, target in relative_links(path, text):
+                if target.startswith("../") or not (ROOT / target).exists():
+                    problems.append(f"{path}: broken link {link}")
+            continue
+        if markdown is None:
+            markdown = [p for p in git("ls-files", "-z", "*.md", "*.mdx").split("\0") if p and (ROOT / p).is_file()]
+        for source in markdown:
+            for link, target in relative_links(source, (ROOT / source).read_text(errors="replace")):
+                if target == path:
+                    problems.append(f"{source}: links to deleted {path} ({link})")
+    for problem in problems:
+        print(f"   FAIL {problem}")
+    print(f"{len(set(paths))} prose path(s), {len(problems)} problem(s)")
+    return 1 if problems else 0
+
+
 def cmd_bun_version(pin: str) -> int:
     bun = os.environ.get("CONN_BUN", "bun")
     found = subprocess.run([bun, "--version"], capture_output=True, text=True).stdout.strip() if shutil.which(bun) else ""
@@ -512,6 +565,8 @@ def main() -> int:
     sub.add_parser("workspaces")
     sub.add_parser("verify-import")
     sub.add_parser("api-drift")
+    pr = sub.add_parser("prose", help="links in exempt standalone prose (a prose-only change's check)")
+    pr.add_argument("paths", nargs="*")
     bv = sub.add_parser("bun-version")
     bv.add_argument("pin")
     pn = sub.add_parser("panels", help="run the steps for these panel folders (relative to conn/); CI's panel job")
@@ -526,6 +581,8 @@ def main() -> int:
         return cmd_api_drift()
     if args.cmd == "bun-version":
         return cmd_bun_version(args.pin)
+    if args.cmd == "prose":
+        return cmd_prose(args.paths)
     if args.cmd == "panels":
         unknown = [f for f in args.folders if not (ROOT / "conn" / f / "package.json").is_file()]
         if unknown:

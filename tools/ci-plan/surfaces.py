@@ -145,6 +145,11 @@ ORBIT_KNOWN = (
 )
 
 # Root CI jobs that check (not release). plan.py emits a subset; gate.py requires exactly it.
+def is_prose(path: str) -> bool:
+    """The exempt standalone prose: TRUSTED_PROSE and IOS_DOCS, which no CI job reads."""
+    return path in TRUSTED_PROSE or any(match(path, pattern) for pattern in IOS_DOCS)
+
+
 CHECK_JOBS = ("rust", "nats", "macos-agent", "macos-ipc", "docs", "swamp", "tooling",
               "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios")
 
@@ -312,6 +317,8 @@ class Selection:
     full: list[str] = field(default_factory=list)  # why every check runs
     clean: bool = False  # run without restored caches
     unknown: list[str] = field(default_factory=list)
+    # Exempt prose among the paths. Not a CI output: check.py gives a prose-only change its local link check.
+    prose: set[str] = field(default_factory=set)
 
     def conn_jobs(self) -> dict:
         core = "--workspace" if "" in self.core else " ".join(sorted(self.core))
@@ -393,6 +400,8 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
     surfaced: list[str] = []  # paths that matched a rule which must select a check
 
     for path in sorted(paths):
+        if is_prose(path):
+            result.prose.add(path)
         if path not in TRUSTED_PROSE and any(
                 path == p or (p.endswith("/") and path.startswith(p)) for p in TRUSTED_PREFIXES):
             result.full.append(f"CI definition or selector changed: {path}")
@@ -503,7 +512,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             hit = True
         if path.startswith("conn/apps/gpui/crates/conn-panel-browser/"):
             result.overlay = True
-        if path.startswith("conn/apps/ios/") and not any(match(path, p) for p in IOS_DOCS):
+        if path.startswith("conn/apps/ios/") and not is_prose(path):
             result.ios = True
             surfaced.append(path)
             hit = True
