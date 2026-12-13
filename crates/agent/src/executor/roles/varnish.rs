@@ -223,7 +223,6 @@ mod tests {
                 unit: "varnish.service".into()
             }
         );
-        assert!(!steps.iter().any(|step| matches!(step, Step::Script { .. })));
         let digest = crate::executor::roles::check::plan_digest(&steps);
         assert_eq!(
             digest,
@@ -256,7 +255,7 @@ mod tests {
         assert!(
             !steps
                 .iter()
-                .any(|step| matches!(step, Step::DisableStockUnit { .. } | Step::Script { .. }))
+                .any(|step| matches!(step, Step::DisableStockUnit { .. }))
         );
         // Removal never touches the stock unit, under either prefix.
         for prefix in ["orbit", "orbit-alt"] {

@@ -422,14 +422,6 @@ pub enum Step {
     InstanceHostFree(Box<instances::Removal>),
     /// Removes a container host's project, pool, guard ACL and bridge ([`instances::host_remove`]).
     InstanceHostRemove(Box<instances::Removal>),
-    /// An embedded script from `node/scripts/`, run with `sh -c`. Its last output line is
-    /// `changed` or `unchanged`. With `user`, it runs as that user.
-    Script {
-        name: &'static str,
-        body: &'static str,
-        args: Vec<String>,
-        user: Option<String>,
-    },
     /// Stops and disables a distribution unit no role manages, such as the `varnish.service` the package starts, at
     /// best effort: a failure is logged and does not fail the run, and a failed disable or read still lets the stop run.
     /// Its unit files stay in place.
@@ -891,11 +883,6 @@ pub(crate) mod tests {
             Step::DropIn { owned, .. } => vec![owned.path.clone()],
             Step::Sysctl { owned, .. } => vec![sysctl_name(&owned.path)],
             Step::DatabaseServersRunning { prefix, .. } => vec![format!("{prefix}-db-*")],
-            Step::Script { args, .. } => args
-                .iter()
-                .filter(|a| a.starts_with('/') && !a.starts_with("/var/cache/"))
-                .cloned()
-                .collect(),
             // A service step starts a unit another step wrote (or a system unit such as docker).
             Step::Service { .. } => vec![],
             // The distribution's unit: the step creates and removes nothing.

@@ -123,16 +123,29 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
             php.artifact.url,
         ]
     );
-    let scripts: Vec<&str> = steps
+    // Every download is installed by a typed step, in plan order: the shared tools, the agent CLIs, then each served
+    // release.
+    let installers: Vec<String> = steps
         .iter()
-        .filter_map(|st| match st {
-            Step::Script { name, .. } => Some(*name),
-            _ => None,
+        .filter(|st| {
+            matches!(
+                st,
+                Step::RuntimeTool(_) | Step::RuntimeAgentCli { .. } | Step::RuntimeRelease { .. }
+            )
         })
+        .map(super::super::runner::describe)
         .collect();
-    assert!(
-        scripts.is_empty(),
-        "no runtime step runs a script: {scripts:?}"
+    assert_eq!(
+        installers,
+        [
+            format!("runtime composer {}", pins::COMPOSER_VERSION),
+            format!("runtime node {}", pins::NODE_VERSION),
+            format!("runtime vp {}", pins::VITE_PLUS_VERSION),
+            format!("runtime vite-plus home {}", vite_plus_home_id()),
+            format!("runtime claude {}", pins::CLAUDE_CODE_VERSION),
+            format!("runtime codex {}", pins::CODEX_VERSION),
+            format!("runtime php {}", php.version),
+        ]
     );
     let releases: Vec<(Language, &str)> = steps
         .iter()

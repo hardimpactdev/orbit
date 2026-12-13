@@ -445,23 +445,30 @@ mod tests {
             .to_str()
             .unwrap()
             .into();
-        let ok = [Step::Script {
-            name: "noop",
-            body: "echo unchanged",
-            args: vec![],
-            user: None,
-        }];
+        let id = |flag: &str| {
+            let out = std::process::Command::new("id")
+                .arg(flag)
+                .output()
+                .expect("id runs");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let (user, group) = (id("-un"), id("-gn"));
+        let scratch = tempfile::tempdir().unwrap();
+        let path = format!("{}/site.conf", scratch.path().display());
+        // A file whose check passes is written; one whose check fails is not, and fails the step.
+        let file = |content: &str, check: &str| Step::File {
+            owned: roles::Owned::new(path.clone(), &user, &group, 0o644),
+            content: content.into(),
+            check: Some(vec![check.into()]),
+        };
+        let ok = [file("ok\n", "true")];
         apply(&s, "websocket", &ok, &mut roles::Run::default()).unwrap();
         assert_eq!(applied(&s, "websocket"), Some(check::plan_digest(&ok)));
 
-        let failing = [Step::Script {
-            name: "boom",
-            body: "exit 1",
-            args: vec![],
-            user: None,
-        }];
+        let failing = [file("bad\n", "false")];
         assert!(apply(&s, "websocket", &failing, &mut roles::Run::default()).is_err());
         assert_eq!(applied(&s, "websocket"), None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ok\n");
         assert_eq!(installed_roles(&s.role_marks()), ["websocket"]);
         fs::remove_dir_all(&s.state).unwrap();
     }

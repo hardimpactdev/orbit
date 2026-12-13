@@ -55,7 +55,6 @@ pub(super) fn describe(step: &Step) -> String {
         Step::IncusInstall { .. } => "incus install".into(),
         Step::InstanceHostFree(r) => format!("instance host {} free", r.project),
         Step::InstanceHostRemove(r) => format!("remove instance host {}", r.project),
-        Step::Script { name, .. } => format!("script {name}"),
         Step::Service { unit, .. } => format!("service {unit}"),
         Step::DisableStockUnit { unit } => format!("disable stock unit {unit}"),
         Step::InstanceHost(h) => format!("instance host {}", h.project),
@@ -302,16 +301,6 @@ impl Run {
                     return Ok(false);
                 }
                 super::instances::host_remove(&orbit_incus::Local::default(), r)
-            }
-            Step::Script {
-                body, args, user, ..
-            } => {
-                let changed = script(body, args, user.as_deref())?;
-                // A script that changed something wrote the paths it names, such as Caddy's binary.
-                for path in args.iter().filter(|a| a.starts_with('/')) {
-                    self.mark(path, changed);
-                }
-                Ok(changed)
             }
             Step::Service {
                 unit,
@@ -1000,28 +989,6 @@ fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<bool, String> {
     result
 }
 
-fn script(body: &str, args: &[String], user: Option<&str>) -> Result<bool, String> {
-    let mut argv: Vec<&str> = Vec::new();
-    if let Some(user) = user {
-        argv.extend(["runuser", "-u", user, "--"]);
-    }
-    argv.extend(["sh", "-c", body, "sh"]);
-    argv.extend(args.iter().map(String::as_str));
-    let out = command(&argv)?;
-    match out
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .map(str::trim)
-    {
-        Some("changed") => Ok(true),
-        Some("unchanged") => Ok(false),
-        other => Err(format!(
-            "script printed {other:?}, not changed or unchanged"
-        )),
-    }
-}
-
 fn wait_http(url: &str, secs: u32) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(secs.into());
     loop {
@@ -1538,18 +1505,6 @@ mod tests {
     }
 
     #[test]
-    fn script_reports_its_last_line() {
-        assert_eq!(script("echo hi; echo changed", &[], None), Ok(true));
-        assert_eq!(
-            script("echo \"$1\"", &["unchanged".into()], None),
-            Ok(false)
-        );
-        assert!(script("echo maybe", &[], None).is_err());
-        let err = script("echo oops >&2; exit 3", &[], None).unwrap_err();
-        assert!(err.contains("oops"), "{err}");
-    }
-
-    #[test]
     fn failed_command_redacts_pem_block_and_colored_token_before_tail() {
         let body = r#"
 printf '%s\n' \
@@ -1564,7 +1519,8 @@ printf '%s\n' \
 printf '\033[31mghp_0123456789abcdefghijABCDEFGHIJ\033[0m denied\n' >&2
 exit 1
 "#;
-        let err = script(body, &[], None).unwrap_err();
+        let err = command(&["sh", "-c", body]).unwrap_err();
+        assert!(err.starts_with("sh exited with "), "{err}");
         assert!(!err.contains("KEY_LINE_"), "{err}");
         assert!(!err.contains("ghp_"), "{err}");
         assert!(err.contains("[REDACTED]"), "{err}");
@@ -1823,30 +1779,27 @@ exit 1
 
     #[test]
     fn a_path_one_role_changes_restarts_a_later_role_in_the_same_run() {
-        let current = "/opt/orbit-runtime/current";
+        let (user, group) = me();
+        let dir = tempfile::tempdir().unwrap();
+        let current = format!("{}/current", dir.path().display());
         let reverb = [
             "/etc/systemd/system/orbit-websocket.service".to_string(),
-            current.to_string(),
+            current.clone(),
         ];
-        // One role's step changed `current` (a script that names it, standing in for app-dev's link flip).
-        let flip = |out: &str| Step::Script {
-            name: "flip",
-            body: if out == "changed" {
-                "echo changed"
-            } else {
-                "echo unchanged"
-            },
-            args: vec![current.into()],
-            user: None,
+        // One role's step changes the file at `current` (standing in for app-dev's link flip).
+        let flip = Step::File {
+            owned: Owned::new(current.clone(), &user, &group, 0o644),
+            content: "v1\n".into(),
+            check: None,
         };
         let mut run = Run::default();
-        run.steps(&[flip("changed")]).unwrap();
+        assert_eq!(run.step(&flip), Ok(true));
         // The later role's own step finds it in place, yet its service still restarts in the same run.
-        run.steps(&[flip("unchanged")]).unwrap();
+        assert_eq!(run.step(&flip), Ok(false));
         assert_eq!(run.action(&reverb, &[], || false), Some("restart"));
         // A run of its own (a separate role action) would not know.
         let mut alone = Run::default();
-        alone.steps(&[flip("unchanged")]).unwrap();
+        assert_eq!(alone.step(&flip), Ok(false));
         assert_eq!(alone.action(&reverb, &[], || false), None);
     }
 
