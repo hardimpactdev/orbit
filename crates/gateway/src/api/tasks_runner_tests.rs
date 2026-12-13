@@ -16,13 +16,20 @@ use crate::db::{self, conn as cdb};
 
 pub(super) const MAC: &str = "nick";
 
+/// What a macOS host answers for a VM it made and checked out: its clone, NAT address, checkout and Conn environment.
+pub(super) fn vm_made(params: &Value) -> Value {
+    json!({
+        "container": format!("vm-{}", params["instance_id"]),
+        "address": "192.168.64.5",
+        "branch": params["branch"],
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "conn": {"environment_id": format!("env-{}", params["instance_id"])},
+    })
+}
+
 fn answering(state: &mut crate::AppState) {
     let agent = Agent::new(|kind, params| match kind {
-        action::INSTANCE_CREATE => Ok(json!({
-            "container": format!("vm-{}", params["instance_id"]),
-            "address": "192.168.64.5",
-            "conn": {"environment_id": format!("env-{}", params["instance_id"])},
-        })),
+        action::INSTANCE_CREATE => Ok(vm_made(params)),
         _ => Ok(json!({})),
     });
     state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
@@ -56,6 +63,15 @@ pub(super) async fn node(s: &TestState, name: &str, platform: &str, online: bool
             .await
             .unwrap();
     }
+}
+
+/// Gives the test Project the default branch a macOS VM's checkout branches from.
+pub(super) async fn branch_from_main() {
+    db::sql("UPDATE projects SET default_branch = 'main' WHERE slug = 'shop'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
 }
 
 pub(super) async fn set_project_runner(s: &TestState, runner: Value) -> (StatusCode, Value) {
@@ -201,6 +217,7 @@ async fn tasks_runner_configuration_is_checked_when_it_is_set(app: Application) 
 #[laravel::test(app = mac_app)]
 async fn tasks_runner_start_refuses_an_unavailable_node_without_reserving(app: Application) {
     let (s, project) = ready(&app).await;
+    branch_from_main().await;
     node(&s, MAC, "macos", true).await;
     let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -244,6 +261,7 @@ async fn tasks_runner_core_refusal_fails_provisioning_and_releases_the_reservati
     app: Application,
 ) {
     let (s, project) = ready(&app).await;
+    branch_from_main().await;
     node(&s, MAC, "macos", true).await;
     let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -297,6 +315,7 @@ async fn tasks_runner_core_refusal_fails_provisioning_and_releases_the_reservati
 #[laravel::test(app = mac_app)]
 async fn tasks_runner_provisioning_sends_the_typed_template_to_the_macos_node(app: Application) {
     let (s, project) = ready(&app).await;
+    branch_from_main().await;
     // The macOS node has no role, and the Project has no Linux default, node or seed.
     node(&s, MAC, "macos", true).await;
     assert_eq!(count("SELECT COUNT(*) FROM instances").await, 0);
@@ -325,6 +344,12 @@ async fn tasks_runner_provisioning_sends_the_typed_template_to_the_macos_node(ap
         assert_eq!(order.node, MAC);
         assert_eq!(order.params["vm_template"], json!({"name": template}));
         assert!(order.params.get("source").is_none(), "{}", order.params);
+        assert_eq!(
+            order.params["repository_url"],
+            "https://github.com/acme/shop.git"
+        );
+        assert_eq!(order.params["base_branch"], "main");
+        assert_eq!(order.params["branch"], name.as_str());
         assert!(
             order.params["agent_home_files"]
                 .as_array()
@@ -346,4 +371,23 @@ async fn tasks_runner_provisioning_sends_the_typed_template_to_the_macos_node(ap
             Some(template)
         );
     }
+}
+
+/// A macOS VM checks its branch out from the Project's default branch, so a start without one is refused before
+/// anything is reserved.
+#[laravel::test(app = mac_app)]
+async fn tasks_runner_start_refuses_a_project_without_a_default_branch(app: Application) {
+    let (s, project) = ready(&app).await;
+    node(&s, MAC, "macos", true).await;
+    let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task = todo(&s, project, json!({})).await;
+
+    let (status, body) = start(&s, &task).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(code(&body), "validation.failed");
+    assert_eq!(body["error"]["details"]["project"], project);
+    assert_eq!(reserved(&task["id"]).await, None);
+    assert_eq!(provisions().await, 0);
+    assert!(creates(&s).is_empty());
 }

@@ -518,12 +518,14 @@ fn assert_retry(existing: &Instance, p: &Project, node: &str, c: &Create) -> Api
     Ok(())
 }
 
-/// Admits a macOS runner: its template name is valid, no Linux-only create field comes with it (`422 validation.failed`),
-/// and its node is a macOS node that is online (`409 instance.host_unavailable`). A macOS node needs no `app-dev` role.
+/// Admits a macOS runner: its template name is valid, no Linux-only create field comes with it, its Project names the
+/// `default_branch` the VM's checkout branches from (`422 validation.failed`), and its node is a macOS node that is
+/// online (`409 instance.host_unavailable`). A macOS node needs no `app-dev` role.
 fn check_runner(
     state: &AppState,
     c: &Create,
     runner: &orbit_extension::MacRunner,
+    p: &Project,
     node: &db::Node,
 ) -> ApiResult<()> {
     if !orbit_extension::MacRunner::valid_template(&runner.vm_template.name) {
@@ -544,6 +546,12 @@ fn check_runner(
                 "a macOS Instance clones a VM template and takes no stage, seed archive, databases or domain",
             ));
         }
+    }
+    if p.default_branch.as_deref().is_none_or(str::is_empty) {
+        return Err(ApiError::validation(
+            "project",
+            "a macOS Instance branches from the Project's default_branch, and the Project has none",
+        ));
     }
     if node.platform != "macos" || !state.presence.is_online(&node.name) {
         return Err(ApiError::conflict(
@@ -887,7 +895,7 @@ async fn create_instance(
             .await?
             .ok_or_else(|| ApiError::validation("node", format!("node {} not found", c.node)))?;
         if let Some(runner) = &c.runner {
-            check_runner(state, &c, runner, &node)?;
+            check_runner(state, &c, runner, &p, &node)?;
         } else if !node
             .roles
             .iter()

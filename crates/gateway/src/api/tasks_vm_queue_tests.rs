@@ -6,10 +6,16 @@ use std::sync::Arc;
 
 use axum::http::{Method, StatusCode};
 use laravel::Application;
-use orbit_proto::{ActionError, action, instance::INSTANCE_VM_LIMIT_REACHED};
+use orbit_proto::{
+    ActionError, action,
+    instance::{INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED},
+};
 use serde_json::{Value, json};
 
-use super::runner::{MAC, count, created, creates, node, runner, set_project_runner, start, todo};
+use super::runner::{
+    MAC, branch_from_main, count, created, creates, node, runner, set_project_runner, start, todo,
+    vm_made,
+};
 use super::{T, lifecycle_done, ready, reserved, show};
 use crate::api::tests::{TestState, call};
 use crate::bus::{Bus, fake::Agent};
@@ -25,11 +31,7 @@ fn answering(state: &mut crate::AppState) {
                 INSTANCE_VM_LIMIT_REACHED,
                 "the host is at its virtual machine limit",
             )),
-            _ => Ok(json!({
-                "container": format!("vm-{}", params["instance_id"]),
-                "address": "192.168.64.5",
-                "conn": {"environment_id": format!("env-{}", params["instance_id"])},
-            })),
+            _ => Ok(vm_made(params)),
         },
         _ => Ok(json!({})),
     });
@@ -40,9 +42,29 @@ fn mac_app() -> Application {
     crate::app::testing_with(answering)
 }
 
+/// A macOS node whose guest checkout fails after the VM started, and whose rollback destroy fails too: the VM may
+/// still run.
+fn stuck_app() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new(|kind, _| match kind {
+            action::INSTANCE_CREATE => Err(ActionError::from_parts(
+                "checkout failed".into(),
+                None,
+                Some("checkout".into()),
+            )),
+            action::INSTANCE_DESTROY => {
+                Err(ActionError::from_parts("VM still there".into(), None, None))
+            }
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
 /// A Gateway with the macOS node `nick` and a Project whose runner is `mac-base` on it.
 async fn fixture(app: &Application) -> (TestState, i64) {
     let (s, project) = ready(app).await;
+    branch_from_main().await;
     node(&s, MAC, "macos", true).await;
     let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -327,4 +349,46 @@ async fn tasks_a_changed_cap_keeps_running_clones_and_a_raise_wakes_the_queue(ap
     assert_eq!(creates(&s).len(), 1);
     queued_at(&s, &t3, 1).await;
     assert_eq!(slots().await, 1);
+}
+
+/// A clone whose rollback could not destroy its VM keeps the slot held and wakes no one: the VM may still run, so the
+/// queued start waits for a destroy that succeeds.
+#[laravel::test(app = stuck_app)]
+async fn tasks_a_failed_rollback_destroy_keeps_the_slot_held(app: Application) {
+    let (s, project) = fixture(&app).await;
+    let (status, body) = set_cap(&s, json!(1)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stuck = todo(&s, project, json!({})).await;
+    let waiting = todo(&s, project, json!({})).await;
+
+    let (status, body) = start(&s, &stuck).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = lifecycle_done(&app, &body["data"], "tasks.provision").await;
+    assert_eq!(done.status, orbit_extension::OperationStatus::Failed);
+    let record = db::get_operation(done.id).await.unwrap().unwrap();
+    assert_eq!(
+        record.error_code.as_deref(),
+        Some(INSTANCE_ROLLBACK_DESTROY_FAILED),
+        "{record:?}"
+    );
+    let runs = s.bus.agent().unwrap().runs();
+    assert!(
+        runs.iter().any(|run| run.kind == action::INSTANCE_DESTROY),
+        "the rollback tried to destroy the VM: {runs:?}"
+    );
+
+    // The slot stays held, so the next start queues instead of cloning beside a VM that may still run.
+    assert_eq!(slots().await, 1);
+    let record = begin(&app, &s, &waiting).await;
+    assert_eq!(record.status, db::Status::Succeeded, "{record:?}");
+    assert_eq!(
+        record.result.as_ref().unwrap()["waiting"]["code"],
+        INSTANCE_VM_LIMIT_REACHED
+    );
+    crate::extensions::settle_background().await;
+    assert_eq!(slots().await, 1);
+    assert_eq!(creates(&s).len(), 1);
+    let failed = show(&s, &stuck["id"]).await;
+    assert_eq!(failed["status"], "todo");
+    assert_eq!(failed["start_waiting"], Value::Null);
 }
