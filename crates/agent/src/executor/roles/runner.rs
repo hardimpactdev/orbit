@@ -45,6 +45,7 @@ pub(super) fn describe(step: &Step) -> String {
         Step::RuntimeRelease {
             language, version, ..
         } => format!("runtime {} {version}", language.folder()),
+        Step::RuntimeTool(tool) => tool.describe(),
         Step::RuntimeAgentCli { cli, version, .. } => {
             format!("runtime {} {version}", cli.folder())
         }
@@ -225,6 +226,14 @@ impl Run {
                 // As the script step did: a change marks the paths it names.
                 self.mark(root, changed);
                 self.mark(archive, changed);
+                Ok(changed)
+            }
+            Step::RuntimeTool(tool) => {
+                let changed = super::runtime::install_tool(tool)?;
+                // As the script step did: a change marks the paths it names.
+                for path in tool.paths() {
+                    self.mark(path, changed);
+                }
                 Ok(changed)
             }
             Step::RuntimeAgentCli {

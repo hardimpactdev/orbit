@@ -378,6 +378,9 @@ pub enum Step {
         version: String,
         archive: String,
     },
+    /// Composer, Node.js, `vp` or the Vite+ home built from its pinned download in the runtime folder and checked
+    /// before it is published ([`runtime::install_tool`]).
+    RuntimeTool(runtime::Tool),
     /// Claude Code or the Codex CLI unpacked from its pinned archive at `<root>/<cli>/<version>`, checked by its version
     /// before it is published ([`runtime::install_agent_cli`]).
     RuntimeAgentCli {
@@ -875,6 +878,7 @@ pub(crate) mod tests {
             Step::RuntimeAgentCli { root, .. } | Step::RuntimeRelease { root, .. } => {
                 vec![root.clone()]
             }
+            Step::RuntimeTool(tool) => vec![tool.paths()[0].to_owned()],
             Step::CaddyPrune {
                 versions_dir,
                 cache_dir,

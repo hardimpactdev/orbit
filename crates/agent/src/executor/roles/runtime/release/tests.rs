@@ -140,6 +140,7 @@ fn php_archive(dir: &Path, name: &str, drop: Option<&str>) -> PathBuf {
 
 #[test]
 fn php_is_checked_in_its_staging_folder_published_once_and_checked_again() {
+    let _serial = super::super::stub_runs();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let root = dir.join("opt/orbit-runtime");
@@ -181,6 +182,7 @@ fn php_is_checked_in_its_staging_folder_published_once_and_checked_again() {
 
 #[test]
 fn php_refusals_leave_the_live_release_and_no_staging_folder() {
+    let _serial = super::super::stub_runs();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let root = dir.join("opt/orbit-runtime");
@@ -403,6 +405,7 @@ fn run_bun(root: &Path, version: &str, archive: &Path) -> Result<bool, String> {
 
 #[test]
 fn bun_takes_only_its_binary_links_bunx_and_proves_the_version() {
+    let _serial = super::super::stub_runs();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let root = dir.join("opt/orbit-runtime");

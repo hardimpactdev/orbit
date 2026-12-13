@@ -36,18 +36,19 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use super::{Owned, Settings, Step, fetch, pins, script};
+use super::{Owned, Settings, Step, fetch, pins};
 
 mod agent_cli;
 mod release;
 mod stage;
+mod tools;
 
 pub use agent_cli::AgentCli;
 pub(super) use agent_cli::install as install_agent_cli;
 pub use release::Language;
 pub(super) use release::install as install_release;
-
-const TOOLS: &str = include_str!("../../../../../node/scripts/runtime-build.sh");
+pub use tools::Tool;
+pub(super) use tools::install as install_tool;
 
 /// The Phpactor release, installed as a PHAR and run with the Instance's PHP.
 pub(in crate::executor) const PHPACTOR_VERSION: &str = "2026.11.22.0";
@@ -218,30 +219,34 @@ pub fn install(s: &Settings) -> Vec<Step> {
     let claude = cached(s, pins::CLAUDE_CODE.sha256);
     let codex = cached(s, pins::CODEX.sha256);
     let mut steps = vec![
-        Step::Packages(vec![
-            "ca-certificates".into(),
-            "curl".into(),
-            "xz-utils".into(),
-        ]),
+        Step::Packages(vec!["ca-certificates".into(), "curl".into()]),
         Step::Dir(Owned::root(root.clone(), 0o755)),
         fetch(&pins::COMPOSER, composer.clone()),
         fetch(&pins::NODE, node.clone()),
         fetch(&pins::VP_CLI, vp_cli.clone()),
         Step::Dir(Owned::root(cache_dir.clone(), 0o755)),
-        script(
-            "runtime-build",
-            TOOLS,
-            vec![
-                root.clone(),
-                pins::COMPOSER_VERSION.into(),
-                composer,
-                pins::NODE_VERSION.into(),
-                node,
-                pins::VITE_PLUS_VERSION.into(),
-                vp_cli,
-                vite_plus_home_id(),
-            ],
-        ),
+        Step::RuntimeTool(Tool::Composer {
+            root: root.clone(),
+            version: pins::COMPOSER_VERSION.into(),
+            phar: composer,
+        }),
+        Step::RuntimeTool(Tool::Node {
+            root: root.clone(),
+            version: pins::NODE_VERSION.into(),
+            archive: node.clone(),
+        }),
+        Step::RuntimeTool(Tool::Vp {
+            root: root.clone(),
+            version: pins::VITE_PLUS_VERSION.into(),
+            archive: vp_cli,
+        }),
+        Step::RuntimeTool(Tool::ViteHome {
+            root: root.clone(),
+            id: vite_plus_home_id(),
+            node_version: pins::NODE_VERSION.into(),
+            node_archive: node,
+            vp_version: pins::VITE_PLUS_VERSION.into(),
+        }),
         fetch(
             &PHPACTOR,
             format!("{root}/phpactor/{PHPACTOR_VERSION}/phpactor.phar"),
@@ -916,6 +921,64 @@ fn prune_cache_dir(cache_dir: &Path, keep_files: &BTreeSet<String>) -> bool {
     changed
 }
 
+/// Where the node's running processes and Incus containers are read from.
+#[derive(Debug, Clone)]
+pub(super) struct Inspect {
+    pub(super) proc_root: std::path::PathBuf,
+    pub(super) incus_socket: std::path::PathBuf,
+    pub(super) incus_dir: std::path::PathBuf,
+}
+
+impl Inspect {
+    /// The node itself: `/proc` and the default Incus socket.
+    pub(super) fn system() -> Self {
+        Self {
+            proc_root: "/proc".into(),
+            incus_socket: orbit_incus::DEFAULT_SOCKET.into(),
+            incus_dir: "/var/lib/incus".into(),
+        }
+    }
+}
+
+/// What still needs the Vite+ home `<root>/vite-plus/<id>`, by the rules [`prune`] keeps a home by: the root's
+/// `vite-plus-home` link, a view folder's `vite-plus-home` link, or a path a running process or Incus container
+/// names. `None` when nothing does. A folder, process or Incus that cannot be read counts as a use, so a home is never
+/// taken for unused on an inspection error.
+pub(super) fn vp_home_use(root: &Path, id: &str, inspect: &Inspect) -> Option<String> {
+    let names = |link: &Path| linked_vp_home_id(link).is_some_and(|linked| linked == id);
+    if names(&root.join("vite-plus-home")) {
+        return Some("the vite-plus-home link names it".into());
+    }
+    match fs::read_dir(root) {
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    return Some(format!("cannot read {}", root.display()));
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if super::is_lower_hex_12(&name)
+                    && fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.is_dir())
+                    && names(&entry.path().join("vite-plus-home"))
+                {
+                    return Some(format!("the view {name} names it"));
+                }
+            }
+        }
+        Err(error) => return Some(format!("cannot read {}: {error}", root.display())),
+    }
+    let mut refs = match super::proc_paths(&inspect.proc_root, root) {
+        Ok(paths) => refs_from_processes(root, &paths),
+        Err(error) => return Some(format!("cannot read running processes: {error}")),
+    };
+    match refs_from_incus_at(&inspect.incus_socket, &inspect.incus_dir, root) {
+        Ok(incus) => refs.extend(incus),
+        Err(error) => return Some(format!("cannot inspect Incus containers: {error}")),
+    }
+    refs.vp_home_ids
+        .contains(id)
+        .then(|| "a running process or container names it".into())
+}
+
 /// Best-effort pruning of what the runtime folder no longer serves: minor links and patches of minors the node no
 /// longer serves, superseded patches and tool versions, the earlier layout's whole versions, unreferenced Vite+ homes
 /// and stale cached downloads. Whatever a running process's executable (`/proc/<pid>/exe`) or any Incus container's
@@ -967,6 +1030,17 @@ fn prune_with(
     let tree_changed = prune_runtime_tree(root, keep, &refs);
     let cache_changed = prune_cache_dir(cache_dir, &keep.cache_files);
     Ok(tree_changed || cache_changed)
+}
+
+/// Serializes the tests that write stub executables and run them. A stub a test is still writing is open for writing in
+/// every child another test forks meanwhile, and running it then fails with `ETXTBSY`.
+#[cfg(test)]
+pub(super) fn stub_runs() -> std::sync::MutexGuard<'static, ()> {
+    static STUBS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A test that panicked while holding the lock leaves nothing for the next one to repair.
+    STUBS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

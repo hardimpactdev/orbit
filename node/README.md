@@ -8,7 +8,6 @@ The agent embeds these files and installs them when applying a role. It fills in
 | `systemd/caddy-websocket.conf` | websocket | the drop-in `<unit>.d/<prefix>-websocket.conf` of `<prefix>-caddy.service`: `Wants=` and `After=incus.service`, so the socket-activated Incus joins the boot and Caddy starts behind the Instance bridge; and `Restart=on-failure` every 2 s with `StartLimitIntervalSec=0`, so Caddy keeps restarting until a late bridge address exists |
 | `systemd/mailpit.service` | app-dev | `<prefix>-mailpit.service`; SMTP binds the bridge's address, so it wants and starts after `incus.service`, and restarts every 2 s with no start limit until a late address exists |
 | `scripts/caddy-binary.sh` | Caddy | `/opt/<prefix>/caddy/<version>/caddy`, from Caddy's pinned `.deb` |
-| `scripts/runtime-build.sh` | app-dev, app-prod | the shared tools of `/opt/<prefix>-runtime` (Composer, Node.js, `vp`, the Vite+ home); the Vite+ home is `vp`'s own setup from the pinned `vp` archive (no npm, no lock file of ours) |
 | `instances/image-prepare.sh` | app-dev, app-prod | the prepare template for the Instance image `<prefix>-instance` in the Instance project. The agent renders it and runs it in a build container through the Incus API; no build script is embedded. The build container reads the package index through `ORBIT_INSTANCE_PROXY`, and its `/etc/machine-id` is emptied once it has stopped. No image carries the runtime folder |
 | `instances/frankenphp.Caddyfile` | `instance.start` | `/etc/<prefix>/frankenphp.Caddyfile` in each Instance container |
 
@@ -56,7 +55,7 @@ Each Instance is the container `instance-<id>`. When it attaches a server, it ge
 | `crates/docker` | Managed database and process containers, images, and volumes through the Docker Engine API |
 | `crates/firewall` | Host firewall policy and operator rules through kernel netlink |
 
-Packages, users, the container host's removal, the downloads and the builds of the shared runtime tools stay scripts.
+Packages, users, the container host's removal, the downloads and Caddy's binary stay scripts.
 
 ## Agent settings
 

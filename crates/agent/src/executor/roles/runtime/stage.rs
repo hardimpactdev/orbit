@@ -110,6 +110,16 @@ fn remove(path: &Path) -> io::Result<()> {
 /// Makes every entry under `root` readable by all and writable by its owner alone (`chmod -R go-w,a+rX`), owned by
 /// root when the agent runs as root. Links are never followed and keep their own mode.
 pub(super) fn seal(root: &Path) -> io::Result<()> {
+    seal_with(root, 0)
+}
+
+/// As [`seal`], and writable by its owner too (`chmod -R u+rwX,go+rX,go-w`), for a tree its owner rewrites, such as
+/// the Vite+ home.
+pub(super) fn seal_writable(root: &Path) -> io::Result<()> {
+    seal_with(root, 0o600)
+}
+
+fn seal_with(root: &Path, owner: u32) -> io::Result<()> {
     // SAFETY: `geteuid` returns this process's effective user id and cannot fail.
     let as_root = unsafe { libc::geteuid() } == 0;
     let mut pending = vec![root.to_path_buf()];
@@ -127,7 +137,7 @@ pub(super) fn seal(root: &Path) -> io::Result<()> {
         } else {
             0
         };
-        let sealed = (mode & !0o022) | 0o444 | search;
+        let sealed = (mode & !0o022) | 0o444 | owner | search;
         if sealed != mode {
             fs::set_permissions(&path, fs::Permissions::from_mode(sealed))?;
         }
