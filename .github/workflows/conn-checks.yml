@@ -1,0 +1,218 @@
+name: Conn checks
+
+# The Conn checks outside the Cargo workspaces' own jobs, each run only when ci.yml's plan
+# (tools/ci-plan) selects it: the desktop web panels with their pinned Bun and the bundle
+# staging, the panel starter, the annotation overlay browser tests, the Gateway API contract
+# (contracts/check-gateway-api.sh: the candidate Gateway's served document through the generated
+# conn-gateway-api and the hand-written conn-orbit clients, against the shared fixtures), the
+# contracts/ workspace with the Cargo dependency boundary check, the decode-check fixture, and the
+# Conn docs. Panel steps come from monorepo/check.py, the same runner agents use.
+
+on:
+  workflow_call:
+    inputs:
+      panels:
+        description: Panel folders under conn/, as a JSON list
+        type: string
+        default: "[]"
+      bundle:
+        type: boolean
+        default: false
+      panel_starter:
+        type: boolean
+        default: false
+      overlay:
+        type: boolean
+        default: false
+      gateway_api:
+        type: boolean
+        default: false
+      contracts:
+        type: boolean
+        default: false
+      decode_check:
+        type: boolean
+        default: false
+      docs:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Same as `channel` in conn/apps/server/rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.99.1"
+
+jobs:
+  panels:
+    name: Panels
+    if: inputs.panels != '[]' || inputs.bundle || inputs.panel_starter || inputs.overlay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          # Every bundled panel and the starter pin the same Bun; check.py refuses another.
+          bun-version-file: conn/apps/gpui/panels/tasks/package.json
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+      - name: Panels and the bundle
+        if: inputs.panels != '[]' || inputs.bundle
+        env:
+          PANELS: ${{ inputs.panels }}
+          BUNDLE: ${{ inputs.bundle }}
+        run: |
+          set -euo pipefail
+          mapfile -t panels < <(python3 -c 'import json, os; print("\n".join(json.loads(os.environ["PANELS"])))')
+          args=()
+          [[ "$BUNDLE" == true ]] && args+=(--bundle)
+          CONN_BUN="$(command -v bun)" python3 monorepo/check.py panels "${args[@]}" -- "${panels[@]}"
+      - name: Panel starter
+        if: inputs.panel_starter
+        run: CONN_BUN="$(command -v bun)" python3 monorepo/check.py panels -- tools/panel-starter
+      # Required here, never skipped: the runner passes the image's Chrome by path
+      # (CONN_OVERLAY_TEST_CHROME) in the suite's required mode and fails on a missing browser or
+      # WebSocket, zero cases, or any skipped case. Its own regression tests run first.
+      - name: Annotation overlay browser tests
+        if: inputs.overlay
+        working-directory: conn/apps/gpui
+        run: |
+          set -euo pipefail
+          node --test crates/conn-panel-browser/src/overlay_browser_runner.test.mjs
+          crates/conn-panel-browser/run-overlay-browser-tests.sh "$(command -v google-chrome)"
+
+  api:
+    name: Gateway API contract and decode-check
+    if: inputs.gateway_api || inputs.decode_check
+    runs-on: ubuntu-24.04
+    # A cold Orbit Gateway test build plus conn-gateway-api and conn-orbit.
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: conn/apps/server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The server's sealed test runner (conn/apps/server/.cargo/config.toml) runs on Node.
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+      # Each crate builds from its own folder with its own pin: Orbit's root for the Gateway,
+      # conn/ for conn-orbit and conn/apps/server for conn-gateway-api and decode-check.
+      - name: Install the pinned toolchains
+        working-directory: .
+        run: |
+          set -euo pipefail
+          for dir in . conn conn/apps/server; do
+            channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$dir/rust-toolchain.toml")
+            rustup toolchain install "$channel" --profile minimal --no-self-update
+            (cd "$dir" && rustup show active-toolchain)
+          done
+      # The hosted half of the check: steps 1-4. The negative proofs (step 5) stay in the full
+      # local run (contracts/check-gateway-api.sh without --no-negative).
+      - name: Gateway API contract, served document to generated client
+        if: inputs.gateway_api
+        working-directory: .
+        env:
+          CI: "true"
+        run: |
+          set -o pipefail
+          contracts/check-gateway-api.sh --no-negative | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Operations against docs/openapi.json (report)
+        if: inputs.gateway_api
+        working-directory: .
+        run: |
+          set -o pipefail
+          python3 -I monorepo/check.py api-drift | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: decode-check
+        if: inputs.decode_check
+        run: cargo test --locked --manifest-path fixtures/decode-check/Cargo.toml
+
+  contracts:
+    name: Contracts workspace and Cargo boundaries
+    if: inputs.contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # check_boundaries.py reads cargo metadata from each workspace's own folder, so each pin applies.
+      - name: Install the pinned toolchains
+        run: |
+          set -euo pipefail
+          for dir in . contracts conn conn/apps/gpui conn/apps/server; do
+            channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$dir/rust-toolchain.toml")
+            rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy --no-self-update
+          done
+      - name: fmt
+        working-directory: contracts
+        run: cargo fmt --all -- --check
+      - name: clippy
+        working-directory: contracts
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: test
+        working-directory: contracts
+        run: cargo test --locked
+      - name: Boundary check unit tests
+        run: python3 -m unittest contracts/test_check_boundaries.py
+      - name: Cargo dependency boundaries
+        run: python3 -I contracts/check_boundaries.py
+
+  docs:
+    name: Conn docs
+    if: inputs.docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+      - name: Flow data is current
+        working-directory: conn
+        run: |
+          python3 docs/flows/build.py
+          git diff --exit-code --stat -- docs
+      - run: npm install --global mint@4.3.153
+      - name: Mintlify
+        working-directory: conn/docs
+        run: |
+          mint validate
+          mint broken-links
+
+  # The caller sees one result for this workflow. Each requested job must have run and passed.
+  checks:
+    name: Conn checks
+    if: always()
+    needs: [panels, api, contracts, docs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every requested check
+        env:
+          PANELS: ${{ needs.panels.result }}
+          API: ${{ needs.api.result }}
+          CONTRACTS: ${{ needs.contracts.result }}
+          DOCS: ${{ needs.docs.result }}
+          WANT_PANELS: ${{ inputs.panels != '[]' || inputs.bundle || inputs.panel_starter || inputs.overlay }}
+          WANT_API: ${{ inputs.gateway_api || inputs.decode_check }}
+          WANT_CONTRACTS: ${{ inputs.contracts }}
+          WANT_DOCS: ${{ inputs.docs }}
+        run: |
+          set -eu
+          require() { if [ "$2" = true ]; then test "$1" = success; else test "$1" = skipped; fi; }
+          require "$PANELS" "$WANT_PANELS"
+          require "$API" "$WANT_API"
+          require "$CONTRACTS" "$WANT_CONTRACTS"
+          require "$DOCS" "$WANT_DOCS"

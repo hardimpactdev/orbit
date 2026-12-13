@@ -68,7 +68,7 @@ TypeScript:
 tools/check.sh                        # or --group rust, --group flows
 ```
 
-CI runs the same two groups (`.github/workflows/conn-server-checks.yml`); see
+CI runs the same two groups (the monorepo root's `.github/workflows/conn-server-checks.yml`); see
 [`docs/upkeep.md`](docs/upkeep.md#when-the-checks-run).
 
 | Check               | Command                                                                                                                         | Proves                                                                                               |
@@ -156,10 +156,15 @@ audit through `tools/upkeep/followed-files.txt`.
 The Conn Server no longer follows Conn's TypeScript tree in CI. The audit kit compares it with
 the T3 server and lists upstream commits per part. See [`docs/upkeep.md`](docs/upkeep.md).
 
-Releases: push a tag `conn-server-v<version>` (the `conn-server` crate's version) to
-`nckrtl/conn`. `.github/workflows/conn-server-release.yml` builds
-`conn-server-<version>-linux-x64.tar.gz` and its `.sha256` and attaches them to a GitHub
-Release, which Orbit downloads.
+Orbit consumes the versioned Linux tarball and its checksum. The release its tool catalog
+installs, `conn-server-v0.7.3`, and every release up to the move stay on
+[nckrtl/conn](https://github.com/nckrtl/conn/releases). New releases: push a reviewed tag
+`conn-server-v<version>` (the `conn-server` crate's version) at a commit on `main` of
+`hardimpactdev/orbit`. Its `.github/workflows/conn-server-release.yml` builds the Linux tarball
+and the unsigned macOS app on GitHub-hosted runners; a separate signer signs the app, and the
+run publishes both with their `.sha256` files, never as Latest. See
+[`tools/release/README.md`](tools/release/README.md) and the
+[release handoff](../../../monorepo/README.md#builds-and-releases).
 
 ## Crates
 

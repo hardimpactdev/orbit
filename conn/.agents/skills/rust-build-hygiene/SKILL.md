@@ -1,15 +1,15 @@
 ---
 name: rust-build-hygiene
-description: Keep Conn's Rust builds small, safe and fast on every build machine. Use before any `cargo` build, test, check or clippy run in nckrtl/conn, before starting parallel Rust agents or worktrees, when disk space runs low, when you clean build output, and when you change Cargo profiles, features or `.cargo/config.toml`.
+description: Keep Conn's Rust builds small, safe and fast on every build machine. Use before any `cargo` build, test, check or clippy run in a Conn workspace, before starting parallel Rust agents or worktrees, when disk space runs low, when you clean build output, and when you change Cargo profiles, features or `.cargo/config.toml`.
 ---
 
 # Rust build hygiene for Conn
 
-Cargo compiles every dependency from source. Conn has three workspaces (the repo root, `apps/gpui` and `apps/server`), and many agents build them at once. Unmanaged parallel builds have filled build hosts more than once. These rules apply on every machine that builds Conn. They merge Laravel Rust's [Cargo disk-space guide](https://laravel.com/rust/docs/development#managing-cargo-build-artifacts-and-disk-space) with Conn's own rules. Where the two differ, the Conn rule wins.
+Cargo compiles every dependency from source. The three main Conn workspaces are `conn/`, `conn/apps/gpui/` and `conn/apps/server/`, and many agents build them at once. Unmanaged parallel builds have filled build hosts more than once. These rules apply on every machine that builds Conn. They merge Laravel Rust's [Cargo disk-space guide](https://laravel.com/rust/docs/development#managing-cargo-build-artifacts-and-disk-space) with Conn's own rules. Where the two differ, the Conn rule wins.
 
 Host-specific limits stay out of this repository. Each host's free-disk floor, Rust builder concurrency cap, shared target paths and disk guard live in that host's configuration and in Recall. Look them up before you build.
 
-Every agent in `nckrtl/conn` follows this skill. When you find a new Conn build or disk-use pitfall, a config rule or a fix, update this file in a pull request.
+Every agent building Conn follows this skill. When you find a new Conn build or disk-use pitfall, a config rule or a fix, update this file in a pull request.
 
 ## Before you build
 
@@ -21,7 +21,7 @@ Every agent in `nckrtl/conn` follows this skill. When you find a new Conn build 
 
 | Situation | Target folder | Notes |
 | --- | --- | --- |
-| Default in your own worktree | `<worktree>/target` (git-ignored) | Remove it when your branch merges or you go idle. |
+| Default in your own worktree | `<cargo-workspace>/target` (git-ignored) | Remove it when your branch merges or you go idle. |
 | Quick iteration on a host with a shared target | The shared target the host's live-build owner maintains | Reuses compiled dependencies. Another checkout's newer crate can be linked instead of yours: `touch` your changed source files (existing files only, never raw `git diff --name-only` output) in the same command as `cargo`, and check that the test count includes your new tests. |
 | Full checks that must be clean | A private folder, such as `<shared-target>/agent-<worktree>` | Set `CARGO_INCREMENTAL=0`. Incremental caches grew one private folder to 24 GiB; without them it stays near 6 GiB. Remove it when your branch merges or you go idle. |
 | Verify worktrees | One shared verify target | Never one target per verify worktree. |
@@ -44,7 +44,7 @@ Cargo profiles and `.cargo/config.toml` change only in a dedicated PR after meas
 
 - All three workspaces build dependencies with `debug = "line-tables-only"`. Backtraces and debugger file:line still work.
 - `apps/server`: `[profile.dev] debug = "line-tables-only"` for its own crates too.
-- `apps/gpui` and the root: workspace crates keep full debuginfo.
+- `apps/gpui` and the Conn core: workspace crates keep full debuginfo.
 
 Laravel Rust goes further: `[profile.dev] debug = "line-tables-only"` and `[profile.dev.package."*"] debug = false`. Before any GPUI profile change, read `apps/gpui/docs/dev-loop.md`:
 

@@ -40,7 +40,6 @@ conn-orbit = { workspace = true, features = ["testkit"] }
 conn-state-testkit.workspace = true
 conn-ws.workspace = true
 futures.workspace = true
-orbit-nats.workspace = true
 tokio-tungstenite.workspace = true
 
 [lints]

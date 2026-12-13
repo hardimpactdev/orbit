@@ -67,3 +67,63 @@ cases:
           expect: {status: 403, code: node_access.required, request: none, json: [{path: data.token, absent: true}]}
     expect:
       - unchanged: {since: act, what: [operations]}
+
+  - id: replay-grant-is-scoped-to-the-bound-profile-and-refuses-a-stale-cursor
+    batch: fresh-fleet
+    exclusive: true
+    covers: [main, replay, profile-scope, cursor]
+    summary: >-
+      A replay grant needs the caller's bound profile, names its JetStream consumer, and a cursor
+      outside the retained stream is refused with 409 realtime.cursor_unavailable.
+    setup:
+      - api: {method: POST, path: extensions/conn/enable, expect: {status: 200}}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: conn/profiles
+              body: {name: proof-realtime-bound}
+              save: {data.id: bound_profile}
+              expect: {status: 201, request: none}
+          - api:
+              method: POST
+              path: conn/profiles
+              body: {name: proof-realtime-other}
+              save: {data.id: other_profile}
+              expect: {status: 201, request: none}
+          - api:
+              method: PUT
+              path: conn/me/profile
+              body: {profile_id: "${bound_profile}"}
+              expect: {status: 200, request: none}
+        expect:
+          - api:
+              method: POST
+              path: realtime/auth
+              body: {replay: {after: 0}}
+              expect: {status: 422, code: validation.failed, request: none, json: [{path: data.token, absent: true}]}
+          - api:
+              method: POST
+              path: realtime/auth
+              body: {profile: "${other_profile}", replay: {}}
+              expect: {status: 403, code: realtime.profile_forbidden, request: none, json: [{path: data.token, absent: true}]}
+          - api:
+              method: POST
+              path: realtime/auth
+              body: {profile: "${bound_profile}", replay: {}}
+              expect:
+                status: 200
+                request: none
+                headers: {cache-control: no-store}
+                json:
+                  - {path: data.token, type: string, min_len: 1}
+                  - {path: data.replay.stream, matches: '_EVENTS$'}
+                  - {path: data.replay.subject, matches: '\.replay\.[0-9a-f-]{36}$'}
+                  - {path: data.replay.inbox_prefix, type: string, min_len: 1}
+                  - {path: data.replay.after, type: number}
+          - api:
+              method: POST
+              path: realtime/auth
+              body: {profile: "${bound_profile}", replay: {after: 9007199254740991}}
+              expect: {status: 409, code: realtime.cursor_unavailable, request: none, json: [{path: data.token, absent: true}]}
+          - unchanged: {since: act, what: [operations]}

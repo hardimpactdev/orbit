@@ -9,7 +9,7 @@ Conn Server has its own release history. Use upstream changes to find scenarios 
 
 ## Establish the review window
 
-Fetch `origin` and inspect the server and its checkpoint in `apps/server/docs/upkeep.md` at `origin/main`. Use a separate Conn worktree for fixes and runtime proof.
+Use the revision under review and its checkpoint in `conn/apps/server/docs/upkeep.md`. Conn paths below start in `conn/` unless they identify an upstream checkout. Use a separate Conn worktree for fixes and runtime proof.
 
 Read the full upstream and Conn SHAs from the checkpoint. From the server directory, prepare upstream's current main in its own temporary checkout:
 
@@ -26,7 +26,7 @@ For runtime proof, run the affected comparator from `tools/audit.sh`. Install th
 
 Core full-scope audit coverage is Codex, Claude, Grok, and Antigravity, plus `conn-engine`, `conn-contract`, `conn-mcp`, and `conn-provider-support`, unless the request or current Conn capability list gives a different scope.
 
-From the Conn repository root, review open PRs and changes since the last checkpoint. Run `git log --oneline <conn-checkpoint>..origin/main -- apps/server/ apps/conn-server/` to include the Rust server before and after the directory move. Older commits under `apps/server/` may refer to the former TypeScript server.
+From the repository root, use `git log --oneline <conn-checkpoint>..HEAD -- conn/apps/server/ apps/server/ apps/conn-server/` to include both the current path and historical Conn paths. Consult the public Conn repository for its open PRs. Older commits under `apps/server/` may refer to the former TypeScript server.
 
 For large upstream windows, use `apps/server/tools/upkeep/followed-files.txt` as the primary pathspec filter (`git log --oneline BASE..TIP -- <pathspecs>`), since it maps each Conn Server crate to the upstream paths it tracks (filter per `[part]`, or omit `:(exclude)` lines if combining parts into one command so one section’s exclusion does not hide another’s files). Because upstream adds new files that are not yet in `followed-files.txt`, always pair that filter with a newly-added-file check (`git diff --diff-filter=A --name-only BASE TIP -- apps/server packages`) and scan commit subjects for cross-cutting changes. Provider changes can land in orchestration, MCP, permissions, session recovery, shared contracts, usage reporting, SDK dependencies, or replay fixtures. Inspect the upstream patch and regression test together. Extract the triggering input, event order, expected result, and any CLI or SDK version boundary.
 

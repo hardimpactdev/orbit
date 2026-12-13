@@ -1,10 +1,10 @@
 # conn-gpui
 
-Conn’s macOS app uses GPUI, the shared client core in `crates/`, and Conn Server’s Rust wire and contract crates. Read [scope](docs/scope.md), [architecture](docs/architecture.md) and [design](docs/design-spec.md) before changing a native surface.
+Conn’s macOS app uses GPUI, the shared client core in `conn/crates/`, and Conn Server’s Rust wire and contract crates. Read [scope](docs/scope.md), [architecture](docs/architecture.md) and [design](docs/design-spec.md) before changing a native surface.
 
 ## Inputs and references (read-only)
 
-`conn-gpui` lives in the `nckrtl/conn` monorepo at `apps/gpui`. Paths below are relative to the monorepo root unless they start with `crates/`, `docs/` or `scripts/`. Third-party references sit under `apps/gpui/.refs/` (gitignored; synced by `scripts/sync-refs.sh` from `references.pin`); never edit anything inside `.refs/`:
+`conn-gpui` lives at `conn/apps/gpui/`. Run app commands in that directory. Its local paths include `docs/`, `scripts/` and desktop crates. Paths beginning with `apps/` or `tools/` start in `conn/`. Third-party references sit under `apps/gpui/.refs/` (gitignored; synced by `scripts/sync-refs.sh` from `references.pin`); never edit anything inside `.refs/`:
 
 1. **Conn**: use the desktop design lab (`tools/design-labs/lab-gpui`), this app’s design spec and shared `conn-theme` tokens. Keep features within the ownership boundaries in `docs/scope.md`. Import `conn-ws` and `conn-contract` from the server workspace for wire calls.
 2. **`.refs/threadbear`** (`mikecann/threadbear`, gitignored; run `scripts/sync-refs.sh` if missing): Primary GPUI engineering reference. Prefer its proven patterns over inventing from scratch:
@@ -15,9 +15,9 @@ Conn’s macOS app uses GPUI, the shared client core in `crates/`, and Conn Serv
 
 ## Build and run safety
 
-Since 2026-11-26, build, test and sign the desktop app directly on Nick's Mac, not in `nick-vm`. Follow the build rules in the root `AGENTS.md`.
+Build and test in the disposable Apple guest specified in the [Conn build instructions](../../AGENTS.md#build-and-verification).
 
-1. **Own checkout / worktree.** Work in your own worktree of `nckrtl/conn` when multiple agents run concurrently. Run `apps/gpui/scripts/sync-refs.sh` (or symlink `.refs` from another checkout) in any fresh worktree before you need Threadbear or Rune.
+1. **Own checkout / worktree.** Work in your own worktree of the candidate revision when multiple agents run concurrently. Run `apps/gpui/scripts/sync-refs.sh` (or symlink `.refs` from another checkout) in any fresh worktree before you need Threadbear or Rune.
 2. **Build folder.** [rust-build-hygiene](../../.agents/skills/rust-build-hygiene/SKILL.md) says which target to use. In a shared target, touch your changed sources before each build and check that the test count includes your new tests. A private target (your checkout's `target/` or a `CARGO_TARGET_DIR` of your own) builds with `CARGO_INCREMENTAL=0`, and you remove it when your branch merges or you go idle. Keep `CACHEDIR.TAG` when you seed a target by copying. Never clear shared caches or another checkout's build folder.
 3. **Build and disk hygiene.** Follow `rust-build-hygiene` before any `cargo` run: check free disk against the host's floor, stay within the host's concurrency cap, and run `--release` only through release scripts, then `cargo clean --release` only on a private target you own, never on a shared `CARGO_TARGET_DIR`. Change `dev`/`dev-daily` profiles only centrally, and keep `conn-app`'s `__eh_frame` under 16 MiB ([dev loop](docs/dev-loop.md)). Update the skill in a PR when you find a new build or disk pitfall.
 4. **Own processes.** Track PIDs of every `conn-server` or `conn-gpui` process you launch and stop only those PIDs. Never run `killall` or `pkill`.
@@ -28,7 +28,7 @@ Web-panel hosts can outlive closed tabs. Revoke their Nodes sessions on explicit
 
 ## Workspace boundaries (multi-agent safe)
 
-Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-free shared core (`conn-client`, `conn-orbit`, `conn-state`, `conn-theme`, `conn-ffi`) lives in the repo-root `crates/` workspace, which the iPhone app (`apps/ios`) also builds on; this workspace keeps the desktop-only crates (`apps/gpui/crates/`). Paths below are repo-relative.
+Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-free shared core (`conn-client`, `conn-orbit`, `conn-state`, `conn-theme`, `conn-ffi`) lives in the `conn/crates/` shared workspace, which the iPhone app (`apps/ios`) also builds on; this workspace keeps the desktop-only crates (`apps/gpui/crates/`). Paths in the table start in `conn/`.
 
 | Crate | Owns | Must NOT depend on |
 | --- | --- | --- |
@@ -49,7 +49,7 @@ Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-fre
 
 - `conn-client`, `conn-orbit`, `conn-state`, `conn-theme`, `conn-assets`, `conn-markdown`, `conn-settings-ui`, and `conn-annotations` stay `#![forbid(unsafe_code)]`.
 - `unsafe` is permitted only in `conn-app` (macOS AppKit/Metal window shims), `conn-panel-browser` (macOS AppKit screen-anchor geometry in `screen_anchor.rs`), `conn-panel-device` (macOS VideoToolbox H.264 FFI), `conn-web` (CEF FFI), and generated UniFFI scaffolding inside `conn-ffi` (hand-written code in `conn-ffi` must remain free of `unsafe`); every hand-written `unsafe` block must carry a `// SAFETY:` comment (`undocumented_unsafe_blocks = "deny"`).
-- Keep `conn-client`, `conn-orbit`, `conn-state`, and `conn-theme` 100% GPUI-free so `cargo test --workspace` at the repo root runs them in seconds with no window server and so the same Rust core can be exposed to the pure SwiftUI iOS client via UniFFI.
+- Keep `conn-client`, `conn-orbit`, `conn-state`, and `conn-theme` 100% GPUI-free so `cargo test --workspace` in `conn/` runs them in seconds with no window server and so the same Rust core can be exposed to the pure SwiftUI iOS client via UniFFI.
 
 ## Visual parity rules (pixel-for-pixel Conn)
 
@@ -58,10 +58,10 @@ Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-fre
 3. **Theme-driven tokens, never hardcoded hex in views:** Views read semantic tokens from `conn-theme` derived from the active theme's color roles (default dark verification theme: Dark Ocean; also verify Light).
 4. **Icons:** Every icon (chrome and thread timeline) is superheroicons 16/solid, copied from `~/apps/superheroicons/consumers/conn/final/` into `crates/conn-assets/assets/icons/superhero/` (Nick, 2026-11-21; Conn decision `conn-icon-set-solid-v4`). `crates/conn-assets/src/superhero.rs` maps gpui-kit Lucide names to concepts through the library manifest. Never redraw or patch glyphs here; fixes go to the superheroicons library, then re-copy.
 5. **Typography:** `13px` (`text-ui`, `20px` line height) for panel chrome, settings, tree items, status lines, and controls. Sans everywhere except code and terminal output; `tabular-nums` for aligned numbers; no uppercase section labels.
-6. **Prove visual parity with live side-by-side screenshots in `nick-vm`:** Every UI milestone or visual bug fix must be verified with the 3-layer harness:
+6. **Prove visual parity with live side-by-side screenshots in the disposable VMPal clone:** Every UI milestone or visual bug fix must be verified with the 3-layer harness:
    - **Layer 1 (`scripts/check.sh`):** Headless `#[gpui_kit::test]` GPUI render + pointer/keyboard interaction tests run in `cargo test` with debug assertions on.
    - **Layer 2 (`scripts/e2e.py`):** Expanded live E2E suite against the seeded disposable `:3891` `conn-server` asserting zero panics/crash logs.
-   - **Layer 3:** Compare the design lab and the native app at the same bounds and theme in `nick-vm`. Use `scripts/vm-parity.sh` for the seeded server and GPUI capture.
+   - **Layer 3:** Compare the design lab and the native app at the same bounds and theme in the disposable VMPal clone. Use `scripts/vm-parity.sh` for the seeded server and GPUI capture.
 7. Match the lab’s supported states, interactions and shortcuts. Older parity audits under `docs/parity/` record the original implementation.
 
 ## Rust & GPUI rules
@@ -78,5 +78,5 @@ Keep crate boundaries strict so parallel sub-agents do not collide. The GPUI-fre
 
 - Run `scripts/check.sh` before declaring a milestone complete (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`).
 - Commit locally in small, coherent steps with conventional commit titles (`feat(theme): ...`, `feat(client): ...`, `feat(app): ...`).
-- Never push or open a PR unless Nick explicitly asks. The monorepo's root `AGENTS.md` also applies; this file wins for `apps/gpui`.
+- Never push or open a PR unless Nick explicitly asks. Follow the [Conn instructions](../../AGENTS.md) and this app's more specific rules.
 - Update `docs/status.md` whenever a milestone lands or a blocker is discovered.

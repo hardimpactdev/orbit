@@ -1,6 +1,6 @@
 # Fast iteration
 
-GPUI has no hot reload by default; these are the fast paths, quickest first.
+Run these app-development commands in `conn/apps/gpui/` inside the [disposable Apple guest](../../../AGENTS.md#build-and-verification). GPUI has no hot reload by default; these are the fast paths, quickest first.
 
 1. **Theme colors, live:** `CONN_GPUI_THEME_FILE=/path/theme.json scripts/run-app.sh`, or set it
    in the environment of a running `dev-watch.sh`. Edit and save the JSON (Conn's custom theme
@@ -43,8 +43,8 @@ The bundle holds `conn-app`, `conn-browser-panel` and `conn-database-helper`, so
 Database panels work when the app starts from the Dock, and it declares the `conn-dev://` URL
 scheme. Set `CONN_URL_SCHEMES="conn conn-dev"` to declare other schemes as well; the install then
 makes the app their default handler, so `conn://` links no longer open an older app such as Conn
-Legacy (`CONN_CLAIM_URL_SCHEMES=0` only declares them). The two helpers are members of the repo-root workspace only, so they build there with the
-`dev-daily` profile in the root `Cargo.toml`. The script replaces what is at the destination only when its `Info.plist` states the
+Legacy (`CONN_CLAIM_URL_SCHEMES=0` only declares them). The two helpers are members of the Conn shared workspace only, so they build there with the
+`dev-daily` profile in the `conn/Cargo.toml`. The script replaces what is at the destination only when its `Info.plist` states the
 bundle id `com.nckrtl.conn.dev`. A relative `CARGO_TARGET_DIR` is read against `apps/gpui`.
 
 The bundle is built, signed and verified beside the destination and exchanged with it in one

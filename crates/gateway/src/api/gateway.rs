@@ -170,6 +170,39 @@ mod tests {
         assert!(description.contains(&format!("The source defaults to `{repository}`")));
     }
 
+    /// The served document is the checked-in `docs/openapi.json`, byte for byte, so a build that embeds a stale copy
+    /// fails here. Clients generate from that file (Conn's `conn-gateway-api` pins its sha256). With
+    /// `ORBIT_OPENAPI_EXPORT=<file>`, the test writes the served body and its digest header there, for
+    /// `contracts/check-gateway-api.sh` to compare with the clients' pins.
+    #[laravel::test(app = crate::app::testing)]
+    async fn served_openapi_is_the_checked_in_document(app: Application) {
+        record_peer().await;
+        let response = app.get(OPENAPI_PATH).with_ip(PEER).await;
+        let served = response.text();
+        let header = response
+            .headers()
+            .get("x-orbit-openapi-sha256")
+            .and_then(|value| value.to_str().ok())
+            .unwrap()
+            .to_owned();
+        let on_disk = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/openapi.json"
+        ))
+        .unwrap();
+        assert!(
+            served.as_bytes() == on_disk.as_slice(),
+            "the Gateway serves docs/openapi.json as checked in; rebuild after changing it"
+        );
+        assert_eq!(header, format!("{:x}", Sha256::digest(&on_disk)));
+        if let Some(export) = std::env::var_os("ORBIT_OPENAPI_EXPORT") {
+            std::fs::write(&export, served.as_bytes()).unwrap();
+            let mut digest = export;
+            digest.push(".sha256");
+            std::fs::write(digest, format!("{header}\n")).unwrap();
+        }
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn served_openapi_matches_the_digest_and_registered_routes(app: Application) {
         record_peer().await;

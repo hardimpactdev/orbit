@@ -1,6 +1,22 @@
-# Orbit
+# Orbit and Conn
 
-Orbit manages nodes, Projects, Instances, processes, and routes. Its Rust Gateway and node agents communicate over NATS. [GitHub](https://github.com/hardimpactdev/orbit)
+Orbit manages a fleet through its Gateway HTTP API and MCP tools. You can install and operate Orbit independently. Conn runs coding-agent threads on Conn Server, with native Desktop and iPhone clients. Connect Conn to Orbit when a thread needs a Project or Instance managed by the Gateway.
+
+## Documentation
+
+| I want to… | Orbit | Conn |
+| --- | --- | --- |
+| Get started | [Use Orbit](docs/index.mdx) · [Create a Project and Instance](docs/guides/first-project-and-instance.mdx) | [Use Conn](conn/docs/index.mdx) · [Connect a client](conn/apps/server/README.md#pair-a-client) |
+| Understand the architecture | [Gateway, agents and Nodes](docs/architecture.mdx) | [Server, shared core and clients](conn/docs/architecture.mdx) |
+| Integrate a client | [Gateway HTTP API](docs/api/overview.mdx) · [MCP tools](docs/api/mcp/tools.mdx) · [Live events](docs/concepts/live-events.mdx) | [Server wire protocol](conn/docs/reference/wire-protocol.mdx) · [MCP tools](conn/docs/reference/mcp-tools.mdx) |
+| Follow work across products | [Follow an Operation](docs/guides/follow-an-operation.mdx) · [Get an Instance session](docs/api/conn/environment-session.mdx) | [Start a thread on an Orbit Project](conn/docs/flows/orbit-project-thread.mdx) |
+| Deploy or recover | [Fleet releases](docs/concepts/fleet-releases.mdx) · [Roll back an Instance](docs/api/instance/rollback.mdx) | [Server releases](conn/apps/server/README.md#upkeep) · [Recover thread state](conn/docs/concepts/threads-and-engine.mdx) |
+
+Repository links above open the documentation at the revision you are reading. The sites have separate navigation and URL roots. For an existing Orbit source link, use the same path here. For a path from the public Conn repository, add `conn/` (for example, `docs/reference/wire-protocol.mdx` becomes `conn/docs/reference/wire-protocol.mdx`). Existing site bookmarks still use the corresponding site's page path.
+
+For contributor checks and release ownership, see [verifying a cross-product change](monorepo/README.md). Public sources and release assets are available from [Orbit](https://github.com/hardimpactdev/orbit) and [Conn](https://github.com/nckrtl/conn).
+
+## Orbit
 
 ```
 crates/gateway   HTTP API, MCP, SQLite (WAL), auth; runs on the gateway node's host
@@ -17,7 +33,7 @@ dev/             sync, build and restart scripts
 
 ## How a feature is built
 
-Every feature and every behavior change goes through four stages, in this order:
+Every Orbit feature and behavior change goes through four stages, in this order:
 
 1. **Discuss.** Agree the behavior first: terms, ownership, and what happens in normal use, failure, recovery, and removal.
 2. **Get the Mermaid flowchart right.** Draw or correct the operation's chart in `docs/flows/<family>/<command>.mmd`. The chart is the contract for the next two stages.
@@ -31,11 +47,11 @@ swamp workflow run proof-verify --repo-dir swamp \
   --input host=beast --input clone=<clone> --input command=<family>:<command>     # stage 4
 ```
 
-Run the proof from the repository root with the Swamp release listed in `swamp/.swamp.yaml`. `AGENTS.md` holds the rules for each stage, and [swamp/proof/README.md](swamp/proof/README.md) the proof commands.
+Run the proof from the repository root with the Swamp release listed in `swamp/.swamp.yaml`. [AGENTS.orbit.md](AGENTS.orbit.md) holds the rules for each stage, and [swamp/proof/README.md](swamp/proof/README.md) the proof commands.
 
 ## Run it locally
 
-Put a `nats-server` binary (any recent release) in the git-ignored `.local/` folder. NATS admits no anonymous client: the Gateway connects with a key derived from `ORBIT_NATS_SEED`, and every agent with the nkey node add issued it. Set `ORBIT_WIREGUARD_CIDR` to your WireGuard network and use a non-loopback WireGuard address assigned to this host for `ORBIT_SERVING_ADDRESS`. Replace the example network and address with your own before starting the Gateway.
+Use an isolated Orbit development environment for this example. Put a `nats-server` binary (any recent release) in the git-ignored `.local/` folder. NATS admits no anonymous client: the Gateway connects with a key derived from `ORBIT_NATS_SEED`, and every agent with the nkey node add issued it. Set `ORBIT_WIREGUARD_CIDR` to your WireGuard network and use a non-loopback WireGuard address assigned to this host for `ORBIT_SERVING_ADDRESS`. Replace the example network and address with your own before starting the Gateway.
 
 ```sh
 cargo build

@@ -7,7 +7,9 @@
 // Each page loads the real `browser_overlay_bridge.js` and `inject.js` in the order
 // `BrowserPanel::ensure_overlay_injected` uses; the test answers the bridge's RPC as Conn does.
 // Needs Node 22 or later and Chrome or Chromium. `CONN_OVERLAY_TEST_CHROME` names the binary.
-// Without a browser the tests are skipped.
+// Without a browser the tests are skipped. With `CONN_OVERLAY_TEST_REQUIRE=1` (CI, through
+// `run-overlay-browser-tests.sh`) nothing is skipped: the browser must be the executable
+// `CONN_OVERLAY_TEST_CHROME` names, Node must have `WebSocket`, and the file fails otherwise.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -16,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
 import { inflateSync } from "node:zlib";
+import { forwardSignals, signalGroup, stopGroup } from "./browser_process.mjs";
 
 const PREFIX = "__CONN_OVERLAY_RPC__:";
 const bridgeSource = readFileSync(new URL("./browser_overlay_bridge.js", import.meta.url), "utf8");
@@ -42,6 +45,13 @@ const skip =
   !chromePath || typeof WebSocket !== "function"
     ? "needs Chrome or Chromium (set CONN_OVERLAY_TEST_CHROME) and Node 22 or later"
     : false;
+if (process.env.CONN_OVERLAY_TEST_REQUIRE === "1") {
+  const named = process.env.CONN_OVERLAY_TEST_CHROME;
+  if (!named || !existsSync(named) || chromePath !== named) {
+    throw new Error(`CONN_OVERLAY_TEST_REQUIRE=1: CONN_OVERLAY_TEST_CHROME must name a browser (got ${JSON.stringify(named ?? null)})`);
+  }
+  if (typeof WebSocket !== "function") throw new Error("CONN_OVERLAY_TEST_REQUIRE=1: this Node has no WebSocket");
+}
 
 // The page under annotation. Every modal has a white panel, so a screenshot shows what paints on it.
 const FIXTURE = `<!doctype html>
@@ -423,11 +433,11 @@ function releaseHeld() {
   }
 }
 let profile;
+let unforward = () => {};
 
-const chromeRuns = () => !!chrome && chrome.exitCode === null && chrome.signalCode === null;
 // A run that is interrupted or crashes must not leave Chrome behind.
 process.on("exit", () => {
-  if (chromeRuns()) chrome.kill("SIGKILL");
+  if (chrome?.pid) signalGroup(chrome, "SIGKILL");
 });
 
 before(async () => {
@@ -459,8 +469,11 @@ before(async () => {
       `--window-size=${VIEW.width},${VIEW.height}`,
       "about:blank",
     ],
-    { stdio: ["ignore", "ignore", "pipe"] },
+    // Its own process group, so teardown stops its helpers too (browser_process.mjs).
+    { stdio: ["ignore", "ignore", "pipe"], detached: true },
   );
+  // Ctrl-C or SIGTERM to this run stops the browser group too.
+  unforward = forwardSignals(chrome);
   const endpoint = await new Promise((resolve, reject) => {
     let log = "";
     const timer = setTimeout(() => reject(new Error(`Chrome did not start: ${log}`)), 20_000);
@@ -486,13 +499,9 @@ before(async () => {
 
 after(async () => {
   cdp?.socket.close();
-  if (chromeRuns()) {
-    const exited = new Promise((resolve) => chrome.once("exit", resolve));
-    chrome.kill();
-    const force = setTimeout(() => chromeRuns() && chrome.kill("SIGKILL"), 3_000);
-    await exited;
-    clearTimeout(force);
-  }
+  // Every Chrome process, helpers included, is gone before its profile is removed.
+  await stopGroup(chrome);
+  unforward();
   releaseHeld();
   await new Promise((resolve) => (server ? server.close(resolve) : resolve()));
   if (profile) rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs every check that needs no model and no TypeScript, in order, and prints a summary. CI
-# runs the same checks (.github/workflows/conn-server-checks.yml): `--group rust` and
+# runs the same checks (the root .github/workflows/conn-server-checks.yml): `--group rust` and
 # `--group flows` in two jobs.
 # Usage: tools/check.sh [--group rust|flows]
 # The comparisons against the T3 server are the audit kit (tools/audit.sh), not checks.
@@ -18,11 +18,13 @@ fi
 . "$(dirname "${BASH_SOURCE[0]}")/check-lib.sh"
 
 # CI and the release build install the toolchain by name; it must be the one
-# rust-toolchain.toml pins. The workflows live in the monorepo's .github.
+# rust-toolchain.toml pins. The check and release workflows live in the repository root's
+# .github (GitHub reads workflows only there).
 toolchain_pin() {
-  local pinned ci workflow
+  local pinned ci workflow root
+  root="$(cd "$monorepo/.." && pwd)"
   pinned="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
-  for workflow in "$monorepo"/.github/workflows/conn-server-{ci,checks,release}.yml; do
+  for workflow in "$root"/.github/workflows/conn-server-{ci,checks,release}.yml; do
     ci="$(sed -n 's/^  RUST_TOOLCHAIN: "\(.*\)"$/\1/p' "$workflow")"
     if [ -z "$pinned" ] || [ "$pinned" != "$ci" ]; then
       printf 'rust-toolchain.toml pins %s; %s installs %s\n' "$pinned" "$workflow" "$ci"
@@ -59,6 +61,9 @@ fi
 # Hand runs are sealed: plain `cargo test` with a decoy outer environment, the way out, and
 # the runner order (tools/sealed-run-check.mjs).
 run rust 180 "sealed-run" node tools/sealed-run-check.mjs
+# The release tools: gate, archive and bundle checks, the signer and its handoff, and the runner
+# rules over the workflows above (tools/release/README.md, "Isolated rehearsal" step 1).
+run rust 180 "release tools" node --test tools/release/*.test.mjs
 
 # Every example compiles, so the audit kit's examples cannot rot unseen.
 run flows 1200 "release build" cargo build --locked --release --workspace --bins --examples --features fake-provider

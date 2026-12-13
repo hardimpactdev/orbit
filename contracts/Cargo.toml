@@ -1,0 +1,7 @@
+# Shared wire contracts. A workspace of its own, so Orbit (`/Cargo.toml`), Conn (`conn/Cargo.toml`),
+# the Conn desktop (`conn/apps/gpui`) and the Conn Server (`conn/apps/server`) stay independent
+# workspaces. They use these crates as path dependencies. A contract crate depends on no product
+# crate; `contracts/check_boundaries.py` checks that rule and the rest of the dependency boundary.
+[workspace]
+resolver = "3"
+members = ["target-notices"]

@@ -37,7 +37,7 @@ if [[ -z "$DEPLOYMENT_TARGET" ]]; then
 fi
 export IPHONEOS_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
 
-# conn-ffi is a member of the repo-root crates/ workspace, which pins the toolchain.
+# conn-ffi is a member of Conn's shared workspace (conn/), which pins the toolchain.
 cd "$REPO_ROOT"
 TOOLCHAIN_BIN="$(dirname "$(rustup which cargo)")"
 export PATH="$TOOLCHAIN_BIN:$PATH"

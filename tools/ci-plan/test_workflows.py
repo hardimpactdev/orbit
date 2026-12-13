@@ -1,0 +1,372 @@
+"""The workflows agree with the planner and the gate: every check job reads `selected`, Required
+checks needs every job, the Conn workflows are callable with the inputs ci.yml passes, nothing
+runs on a self-hosted runner or reads a secret, and the moved Conn workflows read their files
+from conn/."""
+
+from pathlib import Path
+import re
+import unittest
+
+import yaml
+
+import gate
+import github
+import surfaces
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github/workflows"
+
+
+def load(name):
+    document = yaml.safe_load((WORKFLOWS / name).read_text())
+    # YAML 1.1 reads the `on:` key as True.
+    document["on"] = document.pop(True, document.get("on"))
+    return document
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.ci = load("ci.yml")
+        self.jobs = self.ci["jobs"]
+
+    def test_triggers(self):
+        self.assertEqual(set(self.ci["on"]), {"pull_request", "merge_group", "push", "workflow_dispatch"})
+        self.assertEqual(self.ci["on"]["push"], {"branches": ["main"]})
+        self.assertNotIn("paths", str(self.ci["on"]))
+
+    def test_every_check_job_runs_exactly_when_selected(self):
+        self.assertEqual(set(self.jobs) - {"plan", "required", gate.VERDICT_JOB},
+                         set(surfaces.CHECK_JOBS) | set(gate.RELEASE_JOBS))
+        for job in surfaces.CHECK_JOBS:
+            with self.subTest(job):
+                condition = self.jobs[job]["if"]
+                self.assertIn(f"contains(fromJSON(needs.plan.outputs.selected || '[]'), '{job}')", condition)
+                self.assertIn("needs.plan.outputs.proved != 'true'", condition)
+
+    def test_required_checks_needs_every_job_and_runs_the_gate(self):
+        required = self.jobs["required"]
+        self.assertEqual(required["name"], github.CHECK)
+        self.assertEqual(required["if"], "always()")
+        self.assertEqual(set(required["needs"]), set(self.jobs) - {"required"})
+        steps = {step.get("name"): step for step in required["steps"]}
+        verify = steps["Verify every stage"]
+        self.assertEqual(verify["run"], "python3 tools/ci-plan/gate.py")
+        self.assertEqual(verify["env"]["NEEDS"], "${{ toJSON(needs) }}")
+        self.assertIn(f"ci-tree-{github.PROOF_VERSION}-", steps["Publish the tree proof"]["with"]["name"])
+        self.assertIn("plan_digest", steps["Publish the tree proof"]["with"]["name"])
+        # Exactly one job is named Required checks across every workflow.
+        names = [job.get("name") for path in WORKFLOWS.glob("*.yml")
+                 for job in (load(path.name).get("jobs") or {}).values()]
+        self.assertEqual(names.count(github.CHECK), 1)
+
+    def test_plan_outputs_cover_what_jobs_read(self):
+        outputs = set(self.jobs["plan"]["outputs"])
+        text = (WORKFLOWS / "ci.yml").read_text()
+        self.assertEqual(set(re.findall(r"needs\.plan\.outputs\.(\w+)", text)) - outputs, set())
+
+    def test_swift_ipc_static_php_and_nightly_run_through_ci_only(self):
+        from test_publishing import evaluate
+        # Swift IPC: a called workflow, required through ci.yml's plan and verdicts; no own trigger.
+        self.assertEqual(set(load("macos-ipc.yml")["on"]), {"workflow_call"})
+        job = self.jobs["macos-ipc"]
+        self.assertEqual(job["uses"], "./.github/workflows/macos-ipc.yml")
+        self.assertEqual(job["if"], "contains(fromJSON(needs.plan.outputs.selected || '[]'), 'macos-ipc') "
+                                    "&& needs.plan.outputs.proved != 'true'")
+        for gate_job in ("verdict", "required"):
+            self.assertIn("macos-ipc", self.jobs[gate_job]["needs"])
+        swift = load("macos-ipc.yml")["jobs"]["swift"]["steps"]
+        self.assertEqual(swift[-1]["run"], "apps/macos/scripts/test-ipc.sh")
+        # Static PHP: validated in tooling for pull requests and merge groups; the publisher keeps main.
+        static = load("static-php.yml")["on"]
+        self.assertEqual(set(static), {"push", "workflow_dispatch"})
+        self.assertEqual(static["push"]["branches"], ["main"])
+        steps = {s.get("name"): s for s in self.jobs["tooling"]["steps"]}
+        step = steps["Static PHP definition, pins and script tests"]
+        self.assertEqual(step["run"].split("\n")[:2], ["python3 tools/static-php/build.py verify-pins",
+                                                       "python3 -m unittest discover -s tools/static-php -p 'test_*.py'"])
+        self.assertNotIn("gh ", step["run"])
+        self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["static_php"], "${{ steps.plan.outputs.static_php }}")
+        # Core YAML nightly: its feature-enabled check in the rust job; the package step needs packages.
+        rust = {s.get("name"): s for s in self.jobs["rust"]["steps"]}
+        nightly = rust["Core YAML nightly updater clippy and tests"]
+        self.assertIn("cargo clippy --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly --tests -- -D warnings", nightly["run"])
+        self.assertIn("cargo test --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly", nightly["run"])
+        self.assertNotIn("cargo run", nightly["run"])
+        packages = rust["Clippy, nextest, and doctests"]
+        for value, runs in (("true", True), ("false", False), ("", False)):
+            self.assertEqual(evaluate(nightly["if"], {"needs.plan.outputs.core_yaml_nightly": value}), runs)
+        for value, runs in (("orbit-agent", True), ("", False)):
+            self.assertEqual(evaluate(packages["if"], {"needs.plan.outputs.packages": value}), runs)
+        self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["core_yaml_nightly"], "${{ steps.plan.outputs.core_yaml_nightly }}")
+        # A selected macos-ipc or tooling job that is missing, skipped, cancelled or failed fails both
+        # verdicts, for pull requests and merge groups alike; only success passes.
+        for selected in (["macos-ipc"], ["tooling"], ["rust"]):
+            job = selected[0]
+            base = {"plan": {"result": "success"}} | {j: {"result": "skipped"} for j in surfaces.CHECK_JOBS}
+            for event in ("pull_request", "merge_group"):
+                self.assertEqual(gate.verdict(base | {job: {"result": "success"}}, selected, proved=False, event=event,
+                                              checks_only=True), [])
+                for state in ("skipped", "failure", "cancelled"):
+                    self.assertTrue(gate.verdict(base | {job: {"result": state}}, selected, proved=False, event=event,
+                                                 checks_only=True), (job, state))
+                absent = {k: v for k, v in base.items() if k != job}
+                self.assertTrue(gate.verdict(absent, selected, proved=False, event=event, checks_only=True))
+
+    def test_tooling_runs_the_release_tool_suite_when_planned(self):
+        from test_publishing import evaluate
+        tooling = self.jobs["tooling"]
+        checkout = tooling["steps"][0]["with"]
+        self.assertEqual(checkout.get("fetch-depth"), 0)  # every file the suite reads, workflows included
+        self.assertNotIn("sparse-checkout", checkout)
+        steps = {s.get("name"): s for s in tooling["steps"]}
+        node, suite = steps["Setup Node for the Conn Server release tools"], steps["Conn Server release tools"]
+        self.assertEqual(node["with"]["node-version"], load("conn-server-checks.yml")["env"]["NODE_VERSION"])
+        self.assertEqual(node["uses"], next(s["uses"] for s in load("conn-server-checks.yml")["jobs"]["check"]["steps"]
+                                            if s.get("name") == "Setup Node"))
+        self.assertEqual((suite["working-directory"], suite["run"]), ("conn/apps/server", "node --test tools/release/*.test.mjs"))
+        # The same suite as tools/check.sh's, which the server checks run.
+        self.assertIn('"release tools" node --test tools/release/*.test.mjs', (ROOT / "conn/apps/server/tools/check.sh").read_text())
+        for step in (node, suite):
+            for value, runs in (("true", True), ("false", False), ("", False)):
+                self.assertEqual(evaluate(step["if"], {"needs.plan.outputs.conn_release_tools": value}), runs)
+
+    def test_conn_jobs_call_their_workflows_with_declared_inputs(self):
+        for job, workflow in [("conn-gpui", "conn-gpui-checks.yml"), ("conn-server-checks", "conn-server-checks.yml"),
+                              ("conn-server-ci", "conn-server-ci.yml"), ("conn-checks", "conn-checks.yml"),
+                              ("conn-ios", "conn-ios-checks.yml")]:
+            with self.subTest(job):
+                self.assertEqual(self.jobs[job]["uses"], f"./.github/workflows/{workflow}")
+                self.assertNotIn("secrets", self.jobs[job])
+                declared = load(workflow)["on"]["workflow_call"].get("inputs") or {}
+                self.assertEqual(set(self.jobs[job].get("with", {})) - set(declared), set())
+                self.assertIn(f".github/workflows/{workflow}", github.TRUSTED)
+                self.assertTrue(any(f".github/workflows/{workflow}" == p for p in surfaces.TRUSTED_PREFIXES))
+
+    def test_hosted_runners_only_and_no_secrets(self):
+        # GitHub-hosted labels; Apple jobs use exactly xcode-27 (the GA macOS 27 arm64 image).
+        hosted = re.compile(r"((ubuntu|macos)-\d+(\.\d+)?|xcode-27)$")
+        for path in WORKFLOWS.glob("*.yml"):
+            if path.name not in {"ci.yml", "conn-gpui-checks.yml", "conn-server-checks.yml",
+                                 "conn-server-ci.yml", "conn-checks.yml", "conn-ios-checks.yml", "macos-ipc.yml"}:
+                continue
+            text = path.read_text()
+            with self.subTest(path.name):
+                self.assertIsNone(re.search(r"\$\{\{[^}]*secrets\.", text))
+                for name, job in load(path.name)["jobs"].items():
+                    runner = job.get("runs-on")
+                    if runner is None:
+                        self.assertIn("uses", job)
+                    elif path.name == "ci.yml" and name == "rust":
+                        # Two GitHub-hosted labels, chosen by repository visibility. No variable
+                        # can route pull request or merge group code to another runner.
+                        self.assertEqual(runner, "${{ github.event.repository.private && "
+                                                 "'ubuntu-24.04-8core' || 'ubuntu-24.04' }}")
+                    else:
+                        self.assertRegex(runner, hosted)
+                    self.assertNotIn("vars.", str(runner))
+                    self.assertNotIn("self-hosted", str(runner))
+
+    def test_apple_jobs_run_on_macos_27_and_target_27(self):
+        """Only the latest Apple releases: every GitHub-hosted Apple job runs on xcode-27 (GitHub's GA
+        macOS 27 arm64 image), checks that it got macOS 27 with the macOS 27 SDK, and keeps compiled
+        caches to 27. The apps' minimums are 27.0."""
+        hosted = re.compile(r"((ubuntu|macos)-\d+(\.\d+)?|xcode-27)$")
+        for label in ("xcode-26", "xcode-27-large", "xcode-latest", "xcode-27 "):
+            self.assertIsNone(hosted.fullmatch(label), label)
+        apple = []
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for name, job in (load(path.name).get("jobs") or {}).items():
+                runner = str(job.get("runs-on", ""))
+                with self.subTest(f"{path.name} {name}"):
+                    self.assertFalse(runner.startswith("macos-"), "Apple jobs run on xcode-27")
+                    if runner != "xcode-27":
+                        continue
+                    apple.append(f"{path.name} {name}")
+                    first = job["steps"][0]
+                    self.assertEqual(first["name"], "macOS 27 with its SDK")
+                    # It runs before checkout: never in a job's default folder, which does not exist yet.
+                    self.assertEqual(first.get("working-directory"), ".")
+                    self.assertIn('[[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]]', first["run"])
+                    self.assertIn("xcrun --sdk macosx --show-sdk-version", first["run"])
+                    for step in job["steps"]:
+                        uses = step.get("uses", "")
+                        if uses.startswith("Swatinem/rust-cache@"):
+                            self.assertEqual(step["with"]["prefix-key"], "v0-rust-macos27")
+                        if uses.startswith("actions/cache/restore@") and "Cargo" in step.get("name", ""):
+                            key, prefix = step["with"]["key"], step["with"]["restore-keys"]
+                            self.assertRegex(key, r"-(macos|ios)27-")
+                            self.assertTrue(key.startswith(prefix), (key, prefix))
+        self.assertEqual(apple, ["ci.yml macos-agent", "ci.yml release-agent-darwin", "conn-gpui-checks.yml macos",
+                                 "conn-ios-checks.yml apple", "conn-server-release.yml macos",
+                                 "conn-server-release.yml verify-signed", "macos-ipc.yml swift"])
+        self.assertEqual(yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"],
+                         ["ubuntu-26.04", "xcode-27"])
+        ios = ROOT / "conn/apps/ios"
+        self.assertEqual(yaml.safe_load((ios / "project.yml").read_text())["options"]["deploymentTarget"]["iOS"], "27.0")
+        self.assertEqual(re.findall(r"IPHONEOS_DEPLOYMENT_TARGET = ([\d.]+);", (ios / "Conn.xcodeproj/project.pbxproj").read_text()),
+                         ["27.0", "27.0"])
+        for plist in ("conn/apps/gpui/scripts/bundle-app.sh", "conn/apps/gpui/scripts/dev-daily.sh",
+                      "conn/apps/gpui/crates/conn-web/src/archive.rs", "conn/apps/server/tools/macos-app.sh"):
+            self.assertEqual(re.findall(r"<key>LSMinimumSystemVersion</key><string>([\d.]+)</string>", (ROOT / plist).read_text()),
+                             ["27.0"], plist)
+        self.assertIn('minimum_system_version = "27.0"', (ROOT / "conn/apps/gpui/Dioxus.toml").read_text())
+        for source in ("apps/macos/Package.swift", "apps/macos/scripts/test-ipc.sh"):
+            self.assertEqual(re.findall(r"platforms: \[(.*)\]", (ROOT / source).read_text()), ['.macOS("27.0")'], source)
+
+    def test_every_cache_restore_honours_cold(self):
+        """A clean plan (CI definitions, the selector, an import, no base) restores no cache."""
+        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml", "conn-ios-checks.yml"):
+            for job_name, job in load(name)["jobs"].items():
+                for step in job.get("steps", []):
+                    uses = step.get("uses", "")
+                    # The pinned CEF runtime is a download keyed by its pin, not build state.
+                    if "CEF" in step.get("name", ""):
+                        continue
+                    if uses.startswith("actions/cache/restore@"):
+                        with self.subTest(workflow=name, job=job_name):
+                            self.assertIn("inputs.cold", step["if"])
+                    if uses.startswith("actions/cache/save@"):
+                        with self.subTest(workflow=name, job=job_name, save=True):
+                            self.assertIn("!inputs.cold", step["if"])
+        for job_name, job in self.jobs.items():
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("Swatinem/rust-cache@"):
+                    with self.subTest(job=job_name):
+                        self.assertEqual(step.get("if"), "needs.plan.outputs.clean != 'true'")
+            if "uses" in job and "cold" in ((load(job["uses"].rsplit("/", 1)[1])["on"]["workflow_call"] or {}).get("inputs") or {}):
+                with self.subTest(job=job_name):
+                    self.assertEqual(job["with"]["cold"], "${{ needs.plan.outputs.clean == 'true' }}")
+
+    def test_conn_ios_reports_its_limit_and_reads_no_design_kit(self):
+        workflow = load("conn-ios-checks.yml")
+        text = (WORKFLOWS / "conn-ios-checks.yml").read_text()
+        self.assertEqual(set(workflow["jobs"]), {"bindings", "apple", "checks"})
+        self.assertEqual(set(workflow["jobs"]["checks"]["needs"]), {"bindings", "apple"})
+        self.assertIn("GITHUB_STEP_SUMMARY", text)
+        self.assertIn("Not proved here", text)
+        self.assertIn("ios-bindings.sh --check", text)
+        self.assertIn("designkit_free.py", text)
+        # Nothing fetches or names a DesignKit checkout; only check_project.py does the path arithmetic.
+        for job in workflow["jobs"].values():
+            for step in job.get("steps", []):
+                self.assertNotIn("design-kit", str(step.get("with", "")))
+                self.assertNotIn("design-kit", step.get("run", "").replace("check_project.py", ""))
+        self.assertEqual(text.count("actions/checkout@"), 2)
+
+    def test_conn_workflows_read_conn_paths(self):
+        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml", "conn-checks.yml",
+                     "conn-ios-checks.yml"):
+            text = (WORKFLOWS / name).read_text()
+            with self.subTest(name):
+                for folder in re.findall(r"(?:working-directory|manifest-path):\s*(\S+)", text):
+                    if "${{" in folder or folder == ".":
+                        continue
+                    self.assertTrue(folder.startswith(("conn", "contracts", "crates/", "fixtures/")), folder)
+                for line in re.findall(r"hashFiles\('([^']+)'\)", text):
+                    self.assertTrue(line.startswith("conn/"), line)
+                    self.assertTrue((ROOT / line).exists(), line)
+        sparse = load("conn-server-checks.yml")["jobs"]["check"]["steps"][0]["with"]["sparse-checkout"]
+        for entry in sparse.split():
+            self.assertTrue((ROOT / entry.strip("/")).exists(), entry)
+        # The release tools' runner rules read every workflow (workflows.test.mjs fails on a missing one).
+        self.assertIn("/.github/workflows/", sparse.split())
+        self.assertEqual([e for e in sparse.split() if e.startswith("/.github/")], ["/.github/workflows/"])
+
+    def test_conn_cargo_runs_inside_its_workspace(self):
+        # Cargo reads .cargo/config.toml and rustup reads rust-toolchain.toml from the current
+        # directory upward, not from --manifest-path. A Conn cargo call at the repository root
+        # loses conn/.cargo/config.toml (LIBSQLITE3_FLAGS=-DSQLITE_WITHOUT_ZONEMALLOC, which
+        # sqlite_across_cef needs) and builds with Orbit's toolchain.
+        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml", "conn-checks.yml",
+                     "conn-ios-checks.yml"):
+            document = load(name)
+            top = document.get("defaults", {}).get("run", {}).get("working-directory")
+            for job_name, job in document["jobs"].items():
+                default = job.get("defaults", {}).get("run", {}).get("working-directory", top)
+                for step in job.get("steps", []):
+                    run = step.get("run", "")
+                    if not re.search(r"(^|[\s;&|(])cargo\s", run):
+                        continue
+                    folder = step.get("working-directory", default) or "."
+                    with self.subTest(name, job=job_name, step=step.get("name")):
+                        self.assertTrue(folder.startswith(("conn", "contracts")) or re.match(r"\s*cd\s+\S*conn", run),
+                                        f"cargo runs at {folder}")
+                        self.assertNotRegex(run, r"--manifest-path\s+\S*conn/")
+
+    def test_gateway_api_contract_and_contracts_jobs(self):
+        document = load("conn-checks.yml")
+        jobs = document["jobs"]
+        self.assertIn("contracts", document["on"]["workflow_call"]["inputs"])
+        api = {step.get("name"): step for step in jobs["api"]["steps"]}
+        checker = api["Gateway API contract, served document to generated client"]
+        # The hosted half: plain cargo (CI=true), no negative proofs, from the repository root.
+        self.assertEqual((checker.get("working-directory"), checker["env"]), (".", {"CI": "true"}))
+        self.assertIn("contracts/check-gateway-api.sh --no-negative", checker["run"])
+        self.assertIn("pipefail", checker["run"])
+        self.assertIn("for dir in . conn conn/apps/server; do", api["Install the pinned toolchains"]["run"])
+        self.assertIn("monorepo/check.py api-drift", api["Operations against docs/openapi.json (report)"]["run"])
+        self.assertNotIn("--manifest-path crates/conn-gateway-api", (WORKFLOWS / "conn-checks.yml").read_text())
+        steps = {step.get("name"): step for step in jobs["contracts"]["steps"]}
+        self.assertEqual(jobs["contracts"]["if"], "inputs.contracts")
+        self.assertIn("for dir in . contracts conn conn/apps/gpui conn/apps/server; do",
+                      steps["Install the pinned toolchains"]["run"])
+        for name in ("fmt", "clippy", "test"):
+            self.assertEqual(steps[name]["working-directory"], "contracts", name)
+        self.assertIn("contracts/check_boundaries.py", steps["Cargo dependency boundaries"]["run"])
+        self.assertIn("contracts/test_check_boundaries.py", steps["Boundary check unit tests"]["run"])
+        self.assertIn("contracts", jobs["checks"]["needs"])
+        self.assertIn('require "$CONTRACTS" "$WANT_CONTRACTS"', jobs["checks"]["steps"][0]["run"])
+        # Every pin a step installs exists, and every folder a step names is real.
+        for folder in (".", "conn", "conn/apps/server", "contracts", "conn/apps/gpui"):
+            self.assertTrue((ROOT / folder / "rust-toolchain.toml").exists(), folder)
+        for script in ("contracts/check-gateway-api.sh", "contracts/check_boundaries.py",
+                       "contracts/test_check_boundaries.py"):
+            self.assertTrue((ROOT / script).exists(), script)
+        self.assertEqual(self.jobs["conn-checks"]["with"]["contracts"],
+                         "${{ needs.plan.outputs.conn_contracts == 'true' }}")
+
+    def test_overlay_browser_tests_are_required_on_ubuntu_only(self):
+        steps = {s.get("name"): s for s in load("conn-checks.yml")["jobs"]["panels"]["steps"]}
+        step = steps["Annotation overlay browser tests"]
+        self.assertEqual(step["working-directory"], "conn/apps/gpui")
+        run = step["run"]
+        self.assertIn("set -euo pipefail", run)
+        self.assertIn("node --test crates/conn-panel-browser/src/overlay_browser_runner.test.mjs", run)
+        self.assertIn('crates/conn-panel-browser/run-overlay-browser-tests.sh "$(command -v google-chrome)"', run)
+        self.assertNotIn("browser_annotation_overlay.test.mjs", run)  # never the skipping form
+        for script in ("run-overlay-browser-tests.sh", "src/overlay_browser_runner.test.mjs"):
+            self.assertTrue((ROOT / "conn/apps/gpui/crates/conn-panel-browser" / script).exists(), script)
+        # The hosted Mac runs check.sh --gpui-only, which leaves the browser tests to Ubuntu.
+        self.assertIn("check.sh --gpui-only", (WORKFLOWS / "conn-gpui-checks.yml").read_text())
+        check = (ROOT / "conn/apps/gpui/scripts/check.sh").read_text()
+        self.assertIn('if [ "$GPUI_ONLY" -eq 1 ]; then\n  echo "skipped: required on Ubuntu', check)
+
+    def test_conn_ios_swift_steps_use_the_projects_language_mode(self):
+        # The default mode refuses Swift 6 syntax such as bare-slash regex literals
+        # (Conn/MarkdownView.swift), so every swiftc call names the project's version.
+        version = yaml.safe_load((ROOT / "conn/apps/ios/project.yml").read_text())["settings"]["base"]["SWIFT_VERSION"]
+        major = str(version).split(".")[0]
+        self.assertEqual(major, "6")
+        steps = {s.get("name"): s for job in load("conn-ios-checks.yml")["jobs"].values() for s in job.get("steps", [])}
+        self.assertIn(f"xcrun swiftc -parse -swift-version {major}", steps["Parse every Swift file"]["run"])
+        swiftc = [s["run"] for s in steps.values() if "swiftc" in s.get("run", "")]
+        self.assertGreaterEqual(len(swiftc), 2)
+        for run in swiftc:
+            self.assertIn(f"-swift-version {major}", run)
+
+    def test_toolchain_pins_match_check_sh(self):
+        pin = re.search(r'channel = "([^"]+)"', (ROOT / "conn/apps/server/rust-toolchain.toml").read_text())[1]
+        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml", "conn-checks.yml",
+                     "conn-ios-checks.yml"):
+            with self.subTest(name):
+                self.assertEqual(load(name)["env"]["RUST_TOOLCHAIN"], pin)
+        core = re.search(r'channel = "([^"]+)"', (ROOT / "conn/rust-toolchain.toml").read_text())[1]
+        self.assertEqual(load("conn-ios-checks.yml")["env"]["RUST_TOOLCHAIN"], core)
+        self.assertEqual(load("conn-server-release.yml")["env"]["RUST_TOOLCHAIN"], pin)
+        check = (ROOT / "conn/apps/server/tools/check.sh").read_text()
+        self.assertIn('"$root"/.github/workflows/conn-server-{ci,checks,release}.yml', check)
+        self.assertFalse((ROOT / "conn/.github/workflows").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

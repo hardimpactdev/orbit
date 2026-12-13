@@ -1,0 +1,14 @@
+{
+  "scripts": [
+    {
+      "name": "Test shared core",
+      "command": "cd conn && cargo test --locked --workspace",
+      "icon": "test"
+    },
+    {
+      "name": "Check Conn Server",
+      "command": "cd conn && apps/server/tools/check.sh",
+      "icon": "build"
+    }
+  ]
+}

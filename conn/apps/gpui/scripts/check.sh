@@ -25,8 +25,11 @@ echo "==> cargo test --locked --workspace"
 cargo test --locked --workspace
 
 # Drives the annotation overlay in headless Chrome; the tests skip themselves when Chrome is missing.
+# CI's macOS job (--gpui-only) leaves them to the required Ubuntu run in conn-checks.yml.
 echo "==> annotation overlay browser tests"
-if command -v node >/dev/null 2>&1; then
+if [ "$GPUI_ONLY" -eq 1 ]; then
+  echo "skipped: required on Ubuntu (conn-checks.yml, run-overlay-browser-tests.sh)"
+elif command -v node >/dev/null 2>&1; then
   node --test crates/conn-panel-browser/src/browser_annotation_overlay.test.mjs
 else
   echo "skipped: node is not installed"

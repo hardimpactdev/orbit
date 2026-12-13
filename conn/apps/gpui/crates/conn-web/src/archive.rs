@@ -744,7 +744,7 @@ fn helper_plist(name: &str, bundle_id: &str) -> String {
   <key>CFBundleVersion</key><string>1</string>
   <key>LSEnvironment</key><dict><key>MallocNanoZone</key><string>0</string></dict>
   <key>LSFileQuarantineEnabled</key><true/>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSMinimumSystemVersion</key><string>27.0</string>
   <key>LSUIElement</key><string>1</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 </dict>

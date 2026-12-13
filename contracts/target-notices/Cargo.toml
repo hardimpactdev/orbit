@@ -1,0 +1,28 @@
+[package]
+name = "orbit-target-notices"
+description = "The Orbit Gateway's Conn managed target notice wire (TARGET_NOTICES over NATS), as served by hardimpactdev/orbit-php at 47c0ccc0."
+version = "0.1.0"
+edition = "2024"
+# The source crate's minimum (orbit-nats 0.1.0); edition 2024 needs 1.85.
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+# Wire types and names only: no transport, no async runtime and no product crate. The NATS client
+# that pulls these notices belongs to its consumer (conn-server).
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The same digest crate and features as the source (orbit-nats), for the subject's SHA-256.
+sha2 = { version = "0.10", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

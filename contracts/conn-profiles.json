@@ -1,0 +1,68 @@
+{
+  "create": {
+    "request": {"name": "home"},
+    "status": 201,
+    "answer": {
+      "data": {"id": 1, "name": "home", "settings_version": 1, "updated_at": "2026-12-01T09:30:00+00:00"}
+    }
+  },
+  "list": {
+    "status": 200,
+    "answer": {
+      "data": [
+        {"id": 1, "name": "home", "settings_version": 1, "updated_at": "2026-12-01T09:30:00+00:00"}
+      ]
+    }
+  },
+  "settings_show": {
+    "status": 200,
+    "answer": {
+      "data": {
+        "profile_id": 1,
+        "version": 1,
+        "settings": {"workspaces": []},
+        "sections": {},
+        "updated_at": "2026-12-01T09:30:00+00:00"
+      }
+    }
+  },
+  "settings_patch": {
+    "request": {
+      "sections": {
+        "workspaces": {
+          "version": 0,
+          "value": [
+            {"id": "w1", "name": "Work", "color": "#336699", "icon": null, "image": null, "projectRefs": [], "projectKeys": ["orbit"]}
+          ]
+        }
+      }
+    },
+    "status": 200,
+    "answer": {
+      "data": {
+        "profile_id": 1,
+        "version": 2,
+        "settings": {
+          "workspaces": [
+            {"id": "w1", "name": "Work", "color": "#336699", "icon": null, "image": null, "projectRefs": [], "projectKeys": ["orbit"]}
+          ]
+        },
+        "sections": {
+          "workspaces": {"version": 1, "updated_at": "2026-12-01T09:30:00+00:00", "updated_by": "phone"}
+        },
+        "updated_at": "2026-12-01T09:30:00+00:00"
+      }
+    }
+  },
+  "settings_conflict": {
+    "request": {"sections": {"workspaces": {"version": 0, "value": []}}},
+    "status": 409,
+    "answer": {
+      "error": {
+        "code": "conn.settings_version_conflict",
+        "message": "These sections changed since the versions you sent: workspaces. Read them again and retry.",
+        "details": {"current_version": 2, "sections": {"workspaces": 1}}
+      }
+    }
+  }
+}

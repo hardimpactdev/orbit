@@ -558,3 +558,162 @@ async fn a_restricted_device_uses_only_its_own_profile_and_sees_only_threads_it_
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+/// The bound and unbound `GET /conn/me` answers in `contracts/conn-me.json`, which Conn's `OrbitProfileClient` tests
+/// decode too. Only the profile's `updated_at` differs per run; it must keep the fixture's RFC 3339 form.
+#[laravel::test(app = crate::app::testing)]
+async fn conn_me_answers_match_the_shared_contract_fixture(app: Application) {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../contracts/conn-me.json")).unwrap();
+    let s = state(&app).await;
+    peer("phone", "10.44.0.12", SERVING_NODE).await;
+    enable(&s).await;
+
+    let (status, unbound) = as_phone(&app, Method::GET, "/api/v1/conn/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{unbound}");
+    assert_eq!(unbound, fixture["unbound"], "unbound /conn/me");
+
+    let (status, created) =
+        as_phone(&app, Method::POST, PROFILES, Some(json!({"name": "home"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let profile = &created["data"]["id"];
+    let (status, mut bound) = as_phone(
+        &app,
+        Method::PUT,
+        "/api/v1/conn/me/profile",
+        Some(json!({"profile_id": profile})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    let (status, mut me) = as_phone(&app, Method::GET, "/api/v1/conn/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(
+        me, bound,
+        "PUT /conn/me/profile answers what GET /conn/me reads"
+    );
+
+    let expected = fixture["bound"]["data"]["profile"]["updated_at"]
+        .as_str()
+        .unwrap();
+    for answer in [&mut bound, &mut me] {
+        let updated_at = answer["data"]["profile"]["updated_at"].take();
+        let updated_at = updated_at.as_str().expect("updated_at is a string");
+        chrono::DateTime::parse_from_rfc3339(updated_at).expect("updated_at is RFC 3339");
+        assert_eq!(
+            updated_at.len(),
+            expected.len(),
+            "{updated_at} has the fixture's precision"
+        );
+        assert!(
+            updated_at.ends_with("+00:00"),
+            "{updated_at} is UTC with an offset"
+        );
+        answer["data"]["profile"]["updated_at"] = json!(expected);
+    }
+    assert_eq!(me, fixture["bound"], "bound /conn/me");
+}
+
+/// `docs/openapi.json` requires exactly the fields the `contracts/conn-me.json` answers carry, so a client generated
+/// from the document decodes them without optional fields.
+#[test]
+fn conn_me_document_requires_the_contract_fields() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../contracts/conn-me.json")).unwrap();
+    let openapi: Value =
+        serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
+    let sorted = |value: &Value| {
+        let mut names: Vec<String> = match value {
+            Value::Object(fields) => fields.keys().cloned().collect(),
+            Value::Array(names) => names
+                .iter()
+                .map(|name| name.as_str().unwrap().to_owned())
+                .collect(),
+            other => panic!("{other} names no fields"),
+        };
+        names.sort_unstable();
+        names
+    };
+    for (path, method) in [
+        ("/api/v1/conn/me", "get"),
+        ("/api/v1/conn/me/profile", "put"),
+    ] {
+        let data = &openapi["paths"][path][method]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["properties"]["data"];
+        assert_eq!(
+            sorted(&data["required"]),
+            sorted(&fixture["bound"]["data"]),
+            "{method} {path}"
+        );
+        assert_eq!(
+            sorted(&data["properties"]["profile"]["oneOf"][0]["required"]),
+            sorted(&fixture["bound"]["data"]["profile"]),
+            "{method} {path} profile"
+        );
+        assert_eq!(
+            data["properties"]["profile"]["oneOf"][1],
+            json!({"type": "null"}),
+            "{method} {path}: an unbound node has a null profile"
+        );
+    }
+}
+
+/// Replaces each `updated_at` in `answer` with the fixture's, after checking it has the fixture's RFC 3339 UTC form.
+fn pin_updated_at(answer: &mut Value, expected: &str) {
+    match answer {
+        Value::Object(fields) => {
+            for (name, value) in fields.iter_mut() {
+                if name == "updated_at" {
+                    let actual = value.as_str().expect("updated_at is a string");
+                    chrono::DateTime::parse_from_rfc3339(actual).expect("updated_at is RFC 3339");
+                    assert_eq!(
+                        actual.len(),
+                        expected.len(),
+                        "{actual} has the fixture's precision"
+                    );
+                    assert!(actual.ends_with("+00:00"), "{actual} is UTC with an offset");
+                    *value = json!(expected);
+                } else {
+                    pin_updated_at(value, expected);
+                }
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| pin_updated_at(item, expected)),
+        _ => {}
+    }
+}
+
+/// `contracts/conn-profiles.json` holds the profile and settings answers Conn's clients decode. Orbit's handlers
+/// answer exactly these to the fixture's requests.
+#[laravel::test(app = crate::app::testing)]
+async fn conn_profile_answers_match_the_shared_contract_fixture(app: Application) {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../contracts/conn-profiles.json")).unwrap();
+    let expected = fixture["create"]["answer"]["data"]["updated_at"]
+        .as_str()
+        .unwrap();
+    let s = state(&app).await;
+    peer("phone", "10.44.0.12", SERVING_NODE).await;
+    enable(&s).await;
+
+    let settings = format!("{PROFILES}/1/settings");
+    for (name, method, path) in [
+        ("create", Method::POST, PROFILES),
+        ("list", Method::GET, PROFILES),
+        ("settings_show", Method::GET, settings.as_str()),
+        ("settings_patch", Method::PATCH, settings.as_str()),
+        ("settings_conflict", Method::PATCH, settings.as_str()),
+    ] {
+        let case = &fixture[name];
+        let body = case.get("request").cloned();
+        let (status, mut answer) = as_phone(&app, method, path, body).await;
+        assert_eq!(
+            u64::from(status.as_u16()),
+            case["status"].as_u64().unwrap(),
+            "{name}: {answer}"
+        );
+        pin_updated_at(&mut answer, expected);
+        assert_eq!(answer, case["answer"], "{name}");
+    }
+}

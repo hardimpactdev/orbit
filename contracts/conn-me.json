@@ -1,0 +1,19 @@
+{
+  "unbound": {
+    "data": {
+      "name": "phone",
+      "profile": null
+    }
+  },
+  "bound": {
+    "data": {
+      "name": "phone",
+      "profile": {
+        "id": 1,
+        "name": "home",
+        "settings_version": 1,
+        "updated_at": "2026-12-01T09:30:00+00:00"
+      }
+    }
+  }
+}

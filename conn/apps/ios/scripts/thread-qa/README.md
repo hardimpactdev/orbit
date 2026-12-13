@@ -4,13 +4,13 @@ Compare the completed delegated report in **Conn iOS WireGuard Launch Experience
 
 ## Reproduce
 
-Use two checkouts on the test Mac. Run the harness from the QA commit under review. Serve the lab from commit `30d117b3651cd8122ca89bfdeec0c30826cf952b`. That merge includes the 16 px / 24 px typography change from `6b26242f547b67fb8e73dc11d572803c87bfef61` and the attachment composer from #368. Integration PR [#371](https://github.com/nckrtl/conn/pull/371) carries the combined lab to `main`. This check uses the immutable merge even after the target branch moves.
+Use two checkouts inside the disposable Apple build guest. Run the harness from the QA commit under review. Serve the lab from commit `30d117b3651cd8122ca89bfdeec0c30826cf952b`. That merge includes the 16 px / 24 px typography change from `6b26242f547b67fb8e73dc11d572803c87bfef61` and the attachment composer from #368. Integration PR [#371](https://github.com/nckrtl/conn/pull/371) carries the combined lab to `main`. This check uses the immutable merge even after the target branch moves.
 
 From the root of the clean QA checkout, start the pinned lab in one terminal (Node 24 and Corepack):
 
 ```sh
 LAB_SHA=30d117b3651cd8122ca89bfdeec0c30826cf952b
-git fetch origin "$LAB_SHA"
+git fetch https://github.com/nckrtl/conn.git "$LAB_SHA"
 git worktree add --detach ../conn-thread-qa-lab "$LAB_SHA"
 cd ../conn-thread-qa-lab
 corepack pnpm --filter @t3tools/lab-ios... --filter @t3tools/web... install --frozen-lockfile --ignore-scripts
@@ -18,7 +18,7 @@ cd apps/lab-ios
 PORT=19873 node ../../node_modules/vite-plus/bin/vp dev
 ```
 
-In a second terminal, from the QA checkout, use Chrome and Python 3.12. Choose an evidence directory outside build products. The tracked [report.json](report.json) contains the exact title, full Markdown body and assistant reply. The harness loads that file by default. Supply the same strings to the native seed. The report must arrive via the server-created delegated completion on the parent thread, followed by the assistant reply.
+In a second terminal, from the QA checkout’s `conn/` directory, use Chrome and Python 3.12. Choose an evidence directory outside build products. The tracked [report.json](report.json) contains the exact title, full Markdown body and assistant reply. The harness loads that file by default. Supply the same strings to the native seed. The report must arrive via the server-created delegated completion on the parent thread, followed by the assistant reply.
 
 ```sh
 cd apps/ios/scripts/thread-qa

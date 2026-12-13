@@ -1,0 +1,52 @@
+[
+  {
+    "verificationResult": {
+      "mediaType": "application/vnd.dev.sigstore.verificationresult+json;version=0.1",
+      "signature": {
+        "certificate": {
+          "certificateIssuer": "CN=sigstore-intermediate,O=sigstore.dev",
+          "subjectAlternativeName": "https://github.com/hardimpactdev/orbit/.github/workflows/conn-server-release.yml@refs/tags/conn-server-v0.7.5",
+          "issuer": "https://token.actions.githubusercontent.com",
+          "githubWorkflowTrigger": "push",
+          "githubWorkflowSHA": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "githubWorkflowName": "Conn Server Release",
+          "githubWorkflowRepository": "hardimpactdev/orbit",
+          "githubWorkflowRef": "refs/tags/conn-server-v0.7.5",
+          "buildSignerURI": "https://github.com/hardimpactdev/orbit/.github/workflows/conn-server-release.yml@refs/tags/conn-server-v0.7.5",
+          "buildSignerDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "runnerEnvironment": "github-hosted",
+          "sourceRepositoryURI": "https://github.com/hardimpactdev/orbit",
+          "sourceRepositoryDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sourceRepositoryRef": "refs/tags/conn-server-v0.7.5",
+          "sourceRepositoryIdentifier": "3001",
+          "sourceRepositoryOwnerURI": "https://github.com/hardimpactdev",
+          "buildConfigURI": "https://github.com/hardimpactdev/orbit/.github/workflows/conn-server-release.yml@refs/tags/conn-server-v0.7.5",
+          "buildConfigDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "buildTrigger": "push",
+          "runInvocationURI": "https://github.com/hardimpactdev/orbit/actions/runs/9001/attempts/1",
+          "sourceRepositoryVisibilityAtSigning": "public"
+        }
+      },
+      "verifiedTimestamps": [
+        {
+          "type": "Tlog",
+          "uri": "https://rekor.sigstore.dev",
+          "timestamp": "2026-12-12T10:30:50Z"
+        }
+      ],
+      "verifiedIdentity": {
+        "subjectAlternativeName": {
+          "subjectAlternativeName": "https://github.com/hardimpactdev/orbit/.github/workflows/conn-server-release.yml@refs/tags/conn-server-v0.7.5"
+        },
+        "issuer": {
+          "issuer": "https://token.actions.githubusercontent.com"
+        }
+      },
+      "statement": {
+        "_type": "https://in-toto.io/Statement/v1",
+        "predicateType": "https://slsa.dev/provenance/v1",
+        "subject": []
+      }
+    }
+  }
+]

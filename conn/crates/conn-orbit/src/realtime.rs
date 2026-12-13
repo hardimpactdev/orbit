@@ -3,7 +3,6 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt as _;
-use orbit_nats::events::{EventEnvelope, RecordEventType, RecordId};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
@@ -85,20 +84,30 @@ pub fn orbit_task_notice(event: &str, data: &Value) -> Option<TasksInvalidation>
 
 /// The invalidation a NATS record event asks for, if any, read from the envelope's `data`.
 /// A task group's own record ID stands in when its `data` has none.
-pub fn nats_task_notice(event: &EventEnvelope) -> Option<TasksInvalidation> {
-    let name = event.event_type.as_str();
-    orbit_task_notice(name, &event.data).or_else(|| match (event.event_type, &event.id) {
-        (
-            RecordEventType::TaskGroupCreated | RecordEventType::TaskGroupUpdated,
-            RecordId::Integer(id),
-        ) => orbit_task_notice(name, &json!({ "id": id })),
+///
+/// `event` is any record envelope that serializes as Orbit's `RecordBroadcast` payload
+/// (`type`, `id`, `data`), such as the `EventEnvelope` this helper took before the
+/// `orbit-nats` pin was retired.
+pub fn nats_task_notice<T: serde::Serialize + ?Sized>(event: &T) -> Option<TasksInvalidation> {
+    let envelope = serde_json::to_value(event).ok()?;
+    let name = envelope.get("type")?.as_str()?;
+    let data = envelope.get("data").unwrap_or(&Value::Null);
+    orbit_task_notice(name, data).or_else(|| match name {
+        "task_group.created" | "task_group.updated" => {
+            let id = envelope.get("id")?.as_i64()?;
+            orbit_task_notice(name, &json!({ "id": id }))
+        }
         _ => None,
     })
 }
 
 /// The app-wide notice a NATS record event asks for, if any.
-pub fn nats_realtime_event(event: &EventEnvelope) -> Option<OrbitRealtimeEvent> {
-    orbit_realtime_event(event.event_type.as_str())
+///
+/// `event` is any record envelope that serializes with a `type` name, as
+/// [`nats_task_notice`] reads it.
+pub fn nats_realtime_event<T: serde::Serialize + ?Sized>(event: &T) -> Option<OrbitRealtimeEvent> {
+    let envelope = serde_json::to_value(event).ok()?;
+    orbit_realtime_event(envelope.get("type")?.as_str()?)
 }
 
 pub fn nats_endpoint(config: &Map<String, Value>) -> Result<Option<Url>, NatsUrlError> {
@@ -693,5 +702,178 @@ mod tests {
             let config = Map::from_iter([("url".to_owned(), json!(bad))]);
             assert_eq!(nats_endpoint(&config), Err(NatsUrlError), "{bad}");
         }
+    }
+
+    /// The `RecordBroadcast` envelope as `orbit-nats` 47c0ccc0 serialized it: `type`, an
+    /// untagged integer or string `id`, `at` and `data`.
+    #[derive(serde::Serialize)]
+    struct LegacyEnvelope {
+        #[serde(rename = "type")]
+        event_type: &'static str,
+        id: Value,
+        at: &'static str,
+        data: Value,
+    }
+
+    fn legacy(event_type: &'static str, id: Value, data: Value) -> LegacyEnvelope {
+        LegacyEnvelope {
+            event_type,
+            id,
+            at: "2026-12-12T00:00:00+00:00",
+            data,
+        }
+    }
+
+    #[test]
+    fn nats_task_notice_reads_data_first() {
+        let event = legacy("task.updated", json!(99), json!({"task_id": 7}));
+        assert_eq!(nats_task_notice(&event), Some(TasksInvalidation::Task(7)));
+        let event = legacy("task_group.updated", json!(99), json!({"id": 5}));
+        assert_eq!(nats_task_notice(&event), Some(TasksInvalidation::Task(5)));
+        let event = legacy("tasks.updated", json!("x"), Value::Null);
+        assert_eq!(nats_task_notice(&event), Some(TasksInvalidation::List));
+    }
+
+    #[test]
+    fn nats_task_notice_falls_back_to_a_task_group_record_id_only() {
+        for name in ["task_group.created", "task_group.updated"] {
+            assert_eq!(
+                nats_task_notice(&legacy(name, json!(12), json!({}))),
+                Some(TasksInvalidation::Task(12)),
+                "{name}"
+            );
+            for id in [json!(0), json!(-3), json!("12"), Value::Null] {
+                assert_eq!(
+                    nats_task_notice(&legacy(name, id.clone(), json!({}))),
+                    None,
+                    "{name} {id}"
+                );
+            }
+        }
+        for name in ["task.updated", "agent_thread.updated", "node.updated"] {
+            assert_eq!(
+                nats_task_notice(&legacy(name, json!(12), json!({}))),
+                None,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn nats_helpers_take_borrowed_unsized_values() {
+        let event = json!({"type": "task_group.created", "id": 4, "data": "{}"});
+        let borrowed: &Value = &event;
+        assert_eq!(nats_task_notice(borrowed), Some(TasksInvalidation::Task(4)));
+        let map: &Map<String, Value> = event.as_object().unwrap();
+        assert_eq!(nats_task_notice(map), Some(TasksInvalidation::Task(4)));
+        let raw: &str = "not an envelope";
+        assert_eq!(nats_task_notice(raw), None);
+        assert_eq!(nats_realtime_event(raw), None);
+        assert_eq!(nats_task_notice(&json!({"id": 4})), None);
+    }
+
+    #[test]
+    fn nats_realtime_event_uses_the_existing_classifier() {
+        for (name, expected) in [
+            ("node.updated", Some(OrbitRealtimeEvent::FleetChanged)),
+            (
+                "deployment.finished",
+                Some(OrbitRealtimeEvent::FleetChanged),
+            ),
+            (
+                "conn.profile.updated",
+                Some(OrbitRealtimeEvent::ProfileChanged),
+            ),
+            ("task.updated", None),
+        ] {
+            let event = legacy(name, json!(1), json!({}));
+            assert_eq!(nats_realtime_event(&event), expected, "{name}");
+            assert_eq!(
+                nats_realtime_event(&event),
+                orbit_realtime_event(name),
+                "{name}"
+            );
+        }
+    }
+
+    /// Answers each realtime-auth request with the next `(status, body)` and records the request bodies.
+    struct GrantGateway(Mutex<Vec<(u16, Value)>>, Mutex<Vec<Value>>);
+
+    impl GatewayTransport for GrantGateway {
+        fn send(
+            &self,
+            request: GatewayRequest,
+        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+            assert!(request.root);
+            assert_eq!(
+                (request.method, request.path.as_str()),
+                (GatewayMethod::Post, "/realtime/auth")
+            );
+            self.1
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(request.body.as_deref().unwrap()).unwrap());
+            let (status, body) = self.0.lock().unwrap().remove(0);
+            Box::pin(async move {
+                Ok(GatewayResponse {
+                    status,
+                    body: body.to_string(),
+                })
+            })
+        }
+    }
+
+    /// The grants and refusals in the monorepo's `contracts/realtime-auth.json`, which Orbit's tests assert
+    /// against its replay provisioning, decode through the follower's own grant request.
+    #[tokio::test]
+    async fn grant_requests_decode_the_shared_realtime_auth_contract() {
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../../contracts/realtime-auth.json")).unwrap();
+        let answers = [
+            "replay_grant",
+            "grant",
+            "cursor_unavailable",
+            "replay_unavailable",
+        ]
+        .map(|case| {
+            (
+                u16::try_from(contract[case]["status"].as_u64().unwrap()).unwrap(),
+                contract[case]["answer"].clone(),
+            )
+        });
+        let transport = GrantGateway(Mutex::new(answers.to_vec()), Mutex::new(Vec::new()));
+
+        let Ok(grant) = get_grant(&transport, Some(1), Some(41)).await else {
+            panic!("the replay grant decodes");
+        };
+        let replay = grant.replay.expect("replay");
+        let expected = &contract["replay_grant"]["answer"]["data"];
+        assert_eq!(grant.token, expected["token"].as_str().unwrap());
+        assert_eq!(grant.expires_at, expected["expires_at"].as_u64().unwrap());
+        assert_eq!(
+            json!({"stream": replay.stream, "subject": replay.subject,
+                "inbox_prefix": replay.inbox_prefix, "after": replay.after}),
+            expected["replay"]
+        );
+
+        let Ok(fleet) = get_grant(&transport, None, None).await else {
+            panic!("the plain grant decodes");
+        };
+        assert!(fleet.replay.is_none() && fleet.token == "fixture-token");
+        assert!(matches!(
+            get_grant(&transport, Some(1), Some(41)).await,
+            Err(GrantError::CursorUnavailable)
+        ));
+        assert!(matches!(
+            get_grant(&transport, Some(1), Some(41)).await,
+            Err(GrantError::Unavailable)
+        ));
+
+        let sent = transport.1.lock().unwrap();
+        assert_eq!(
+            sent[0], contract["replay_request"],
+            "the request Orbit accepts"
+        );
+        assert_eq!(sent[1], json!({}));
     }
 }

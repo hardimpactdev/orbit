@@ -1,3 +1,3 @@
-# Dev loop
+# Orbit development
 
-`dev/push <node>` syncs the workspace with rsync, builds on the host with a warm `target/` and restarts the units. No Git push or CI in the loop.
+Use a Linux feature Instance for Orbit code and docs. The [Orbit instructions](../AGENTS.orbit.md) cover targeted Cargo checks and the [fan-out guide](fanout/README.md) covers disposable proof environments. For work that also changes Conn, see the [cross-product verification guide](../monorepo/README.md#checks).

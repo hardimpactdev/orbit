@@ -24,9 +24,11 @@ See [upkeep.md](upkeep.md) for the commands and CI inputs.
 
 ## Release
 
-A `conn-server-v<version>` tag for the `conn-server` crate runs `conn-server-release.yml`.
-Orbit downloads `conn-server-<version>-linux-x64.tar.gz` and its SHA-256 checksum from
-the corresponding GitHub release on `nckrtl/conn`. The workflow publishes it with
+A `conn-server-v<version>` tag for the `conn-server` crate runs `conn-server-release.yml` on
+`hardimpactdev/orbit` (`tools/release/README.md`); until the maintainers approve publishing
+there, its gate refuses the tag and only dry runs build. Orbit downloads
+`conn-server-<version>-linux-x64.tar.gz` and its SHA-256 checksum from that GitHub release;
+releases made before the move stay on `nckrtl/conn`. The workflow publishes with
 `--latest=false`. The repository tracks the SDK helper's build inputs in `apps/server/helpers/sdk-host/build/`.
 
 ## Provider CLIs

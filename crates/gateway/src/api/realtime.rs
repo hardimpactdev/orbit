@@ -402,6 +402,170 @@ mod tests {
         }
     }
 
+    /// The request and grant fields `docs/openapi.json` documents for `realtime-auth`.
+    fn documented_auth() -> Value {
+        let openapi: Value =
+            serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
+        openapi["paths"]["/api/v1/realtime/auth"]["post"].clone()
+    }
+
+    fn keys(value: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// The replay request Conn sends (`contracts/realtime-auth.json`) is one the Gateway accepts.
+    #[test]
+    fn the_shared_replay_request_is_accepted() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../../contracts/realtime-auth.json")).unwrap();
+        let input: super::GrantInput =
+            serde_json::from_value(fixture["replay_request"].clone()).unwrap();
+        assert_eq!(input.profile, Some(1));
+        assert_eq!(input.replay.and_then(|replay| replay.after), Some(41));
+    }
+
+    #[test]
+    fn realtime_auth_documents_the_replay_cursor_and_grant() {
+        let operation = documented_auth();
+        let request = &operation["requestBody"]["content"]["application/json"]["schema"];
+        assert_eq!(request["additionalProperties"], false);
+        assert_eq!(keys(&request["properties"]), ["profile", "replay"]);
+        let replay = &request["properties"]["replay"];
+        assert_eq!(replay["additionalProperties"], false);
+        assert_eq!(keys(&replay["properties"]), ["after"]);
+
+        let grant = &operation["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+            ["data"];
+        assert_eq!(grant["required"], json!(["token", "expires_at"]));
+        let replay = &grant["properties"]["replay"];
+        assert_eq!(
+            replay["required"],
+            json!(["stream", "subject", "inbox_prefix", "after"])
+        );
+        // The documented grant is exactly what `replay::Replay` serializes.
+        assert_eq!(
+            keys(&replay["properties"]),
+            ["after", "inbox_prefix", "stream", "subject"]
+        );
+
+        assert_eq!(
+            keys(&operation["responses"]),
+            ["200", "403", "409", "422", "503"]
+        );
+        for (status, code) in [
+            ("403", "realtime.profile_forbidden"),
+            ("409", "realtime.cursor_unavailable"),
+            ("503", "realtime.replay_unavailable"),
+        ] {
+            let description = operation["responses"][status]["description"]
+                .as_str()
+                .unwrap();
+            assert!(description.contains(code), "{status} names {code}");
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn realtime_replay_grants_are_scoped_to_the_bound_profile(app: Application) {
+        let s = state(&app).await;
+        let auth = "/api/v1/realtime/auth";
+        s.app
+            .post("/api/v1/extensions/conn/enable")
+            .with_ip(crate::api::tests::SERVING_IP)
+            .await
+            .assert_ok();
+        let mut profiles = Vec::new();
+        for name in ["bound", "other"] {
+            let (status, created) = call(
+                &s,
+                Method::POST,
+                "/api/v1/conn/profiles",
+                Some(json!({"name": name})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            profiles.push(created["data"]["id"].as_i64().unwrap());
+        }
+        let (bound, other) = (profiles[0], profiles[1]);
+        s.app
+            .put("/api/v1/conn/me/profile")
+            .with_ip(crate::api::tests::SERVING_IP)
+            .json(json!({"profile_id": bound}))
+            .await
+            .assert_ok();
+
+        // Each refusal answers before the Gateway touches JetStream, so none of them needs NATS.
+        for (body, status, code) in [
+            (
+                json!({"replay": {"after": 0}}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation.failed",
+            ),
+            (
+                json!({"profile": other, "replay": {"after": 0}}),
+                StatusCode::FORBIDDEN,
+                "realtime.profile_forbidden",
+            ),
+            (
+                json!({"profile": other, "replay": {}}),
+                StatusCode::FORBIDDEN,
+                "realtime.profile_forbidden",
+            ),
+            (
+                json!({"profile": bound, "replay": {"before": 3}}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation.failed",
+            ),
+            (
+                json!({"profile": bound, "replay": {"after": -1}}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation.failed",
+            ),
+            (
+                json!({"profile": bound, "cursor": 3}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation.failed",
+            ),
+        ] {
+            let (actual, reply) = call(&s, Method::POST, auth, Some(body.clone())).await;
+            assert_eq!(actual, status, "{body}: {reply}");
+            assert_eq!(reply["error"]["code"], code, "{body}");
+            assert!(reply["data"].is_null(), "{body} mints no grant");
+        }
+
+        // A profile grant without replay carries no replay consumer: the fields of the shared fixture's grant.
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../../contracts/realtime-auth.json")).unwrap();
+        let (status, reply) = call(&s, Method::POST, auth, Some(json!({"profile": bound}))).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(keys(&reply["data"]), ["expires_at", "token"]);
+        assert_eq!(
+            keys(&reply["data"]),
+            keys(&fixture["grant"]["answer"]["data"]),
+            "contracts/realtime-auth.json grant"
+        );
+        assert!(reply["data"]["expires_at"].is_i64() && reply["data"]["token"].is_string());
+        let (status, reply) = call(
+            &s,
+            Method::POST,
+            auth,
+            Some(json!({"profile": bound, "replay": null})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a null replay is no replay: {reply}"
+        );
+        assert!(reply["data"]["replay"].is_null());
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn realtime_auth_refuses_cross_origin_posts_from_known_peers(app: Application) {
         let s = state(&app).await;

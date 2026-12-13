@@ -16,6 +16,10 @@ instructions stay with the main thread. Provider-native children can still inher
 
 Managed targets receive revocation notices only over Orbit NATS. When discovery omits
 `nats_url`, managed access stays closed and discovery retries after one second.
+The notice wire comes from the in-tree `orbit-target-notices` contract (`contracts/` at the
+monorepo root). The fail-closed pull client is `managed/revocations.rs`. The orbit-php
+`orbit-nats` git pin is retired. The legacy Gateway's exchange stays proven by the contract's
+fixtures and by the `managed::notices` stand-in tests.
 
 Scheduled shutdown cancels provider outcome waits and wakes an idle timer through a retained
 watch signal. Completion writes already under way drain before the application pool closes.
@@ -569,6 +573,23 @@ of a thread.
   thread_push` (rows and rules) and `cargo test -p conn-server thread_push` (sender, backoff,
   restart, registration, the saved address, and a stand-in Gateway on loopback for the curl
   call); no live Gateway yet.
+
+## Typed Gateway client from Orbit's document (2026-12-12, monorepo rehearsal)
+
+`crates/conn-gateway-api` now generates from Orbit's `docs/openapi.json` in the monorepo, pinned
+by sha256 in `openapi.source`; its own copy and `--fetch` are gone. **Proven:** the Gateway serves
+those exact bytes, the generation from the served copy matches `src/`, and an incompatible schema
+edit fails both the drift gate and the shared `contracts/conn-me.json` decode
+(`contracts/check-gateway-api.sh`). Of the 46 operations of release 2214, 16 are generated and 30
+are `unsupported` (`CONTRACT.md`). **Not yet:** still no client uses the crate. Orbit's document
+does not serve the routes `managed/gateway.rs` and `orbit_link.rs` (pairings) call, so those two
+cannot move to it; that is the gap to close first. `tools/check.sh`'s `--check` step needs the
+monorepo's `docs/openapi.json`.
+
+Hosted CI runs `CI=true contracts/check-gateway-api.sh --no-negative` (`conn-checks.yml`); the
+negative proofs stay in the full local run. The installed releases predate this: 0.7.3 still
+calls `GET /conn/environments` (405), and 0.7.5 lists Nodes and Instances but its pairing `POST`
+still answers 404 (`CONTRACT.md`).
 
 ## Typed Gateway client (2026-11-22)
 

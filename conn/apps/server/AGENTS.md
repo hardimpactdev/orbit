@@ -1,6 +1,6 @@
 # conn-server
 
-Read `docs/status.md` first: it says what is proven, what is not, and what is left, in order.
+Paths and commands here start in `conn/apps/server/`. Read `docs/status.md` first: it says what is proven, what is not, and what is left, in order.
 Update it with every merged step.
 
 The **Conn Server**: a Rust server for Conn clients. It serves the same client contract as the
@@ -43,8 +43,7 @@ Engine, method table), the wire, and the checks. Each crate has its own `README.
    after a push. To run them on a Linux host that has the pinned Rust version as its own
    toolchain, set `RUSTUP_TOOLCHAIN=stable RUSTUP_AUTO_INSTALL=0`, or `rustup` installs a
    second copy.
-9. **Commit locally.** The Conn Server lives in the Conn monorepo (`nckrtl/conn`, public),
-   in `apps/server`. Push or open a pull request only when Nick asks. Its history up to
+9. **Commit locally.** The Conn Server lives in `conn/apps/server/`. Its public repository is `nckrtl/conn`. Push or open a pull request only when Nick asks. Its history up to
    2026-11-15 came from `hardimpactdev/conn-server`, which it replaces.
 
 ## Providers
@@ -148,9 +147,10 @@ Keep provider instructions and composer context in sync.
 - Run native checks in `apps/server`. The optional provider audit reads a separate,
   pinned checkout of upstream T3 through `CONN_T3_CHECKOUT`. Its checkpoint and commands
   are in `docs/upkeep.md`.
-- Generated files: `crates/conn-gateway-api/src/{types,ops}.rs`, from its pinned
-  `openapi.json`; never edit them by hand. The contract, the `/mcp` catalog and texts, the
-  upstream tables and the instruction texts are hand-owned (README.md, "Frozen files").
+- Generated files: `crates/conn-gateway-api/src/{types,ops}.rs`, from Orbit's
+  `docs/openapi.json` (pinned in the crate's `openapi.source`); never edit them by hand. The
+  contract, the `/mcp` catalog and texts, the upstream tables and the instruction texts are
+  hand-owned (README.md, "Frozen files").
 - `docs/upkeep.md` says how the Conn Server follows upstream and what to do when a check is red.
   `docs/scope.md` says what the server serves and what it skips by decision.
 

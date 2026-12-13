@@ -6,17 +6,21 @@ the `audit-t3-providers` skill runs. No step calls a model.
 
 ## When the checks run
 
-- `conn-server-checks.yml` (`tools/check.sh`): every pull request starts it; its `changes`
-  job runs the checks only when the diff touches what they read
-  (`.github/scripts/conn-server-checks-paths.cjs`: `apps/server/**`, the root
-  `rustfmt.toml`, the three Conn Server workflows and the selector). Pushes to main always
-  run it. Two jobs: `--group rust` (format, clippy, tests, decode check, gateway-api, cargo
-  deny, sealed run) and `--group flows` (release build with every example, capabilities,
-  orbit-flow, instances-flow). Both end with the canary. The final `Conn Server checks` gate
-  fails if either fails.
-- `conn-server-ci.yml` (production musl build): every main push, and every pull request whose
-  full diff the same selector (`.github/scripts/conn-server-checks-paths.cjs`) picks.
-- `conn-server-release.yml`: a `conn-server-v*` tag.
+- The monorepo's root `.github/workflows/ci.yml` decides from the full diff which checks run
+  (`tools/ci-plan/surfaces.py`, shared with `monorepo/check.py`). It selects the Conn Server
+  when a change touches `conn/apps/server/**`, `conn/rustfmt.toml`, `conn/.cargo/`, a crate
+  the server uses through a path dependency, Orbit's NATS wire (`crates/proto/`,
+  `crates/gateway-websockets/`), the release workflow's toolchain pin, or the CI definitions.
+  A main push runs what its diff selects, unless a pull request already proved the same tree.
+- `conn-server-checks.yml` (`tools/check.sh`), called by `ci.yml`: two jobs, `--group rust`
+  (format, clippy, tests, decode check, gateway-api, cargo deny, sealed run) and
+  `--group flows` (release build with every example, capabilities, orbit-flow,
+  instances-flow). Both end with the canary. Its `Conn Server checks` job fails unless both
+  passed, and `ci.yml`'s single `Required checks` job fails unless that call passed.
+- `conn-server-ci.yml` (production musl build), called by `ci.yml` after the checks pass.
+- `.github/workflows/conn-server-release.yml`: a `conn-server-v*` tag builds a release; publishing
+  stays off until approved (`tools/release/README.md`). `--group rust` also runs the release
+  tools' tests.
 
 Only main pushes save Rust caches. Each check has a timeout that stops its process group;
 each CI job also has a time limit.

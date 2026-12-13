@@ -3,7 +3,7 @@ title: "Development & Checks"
 description: "Build, test, lint, and verification commands across Conn's three Cargo workspaces, SwiftUI iPhone app, and Mintlify documentation site."
 ---
 
-Because Conn keeps **three independent Cargo workspaces**, an **XcodeGen SwiftUI project**, and this **Mintlify documentation site** in one repository, always run checks from the right workspace root and follow the repository's build hygiene rules (`AGENTS.md` and `.agents/skills/rust-build-hygiene/SKILL.md`).
+Start each example in `conn/` at the revision under test. Run Linux and documentation checks in a feature Instance. For Apple builds and tests, use VMPal guest execution in a disposable clone of the stopped `nick-vm` template. Keep the template stopped. Use a dedicated simulator in the clone and remove it after testing. Client release artifacts go to `nick` for signing and Conn Server artifacts to `mini`.
 
 ## Build & disk hygiene rules
 
@@ -13,9 +13,11 @@ Because Conn keeps **three independent Cargo workspaces**, an **XcodeGen SwiftUI
 - **Never run `--release`** outside `tools/check.sh` or dedicated release scripts (and run `cargo clean --release` only on a private target you own).
 - **Track your own PIDs** and stop only processes you started — never run `killall` or `pkill`.
 
-## 1. Shared Rust Core (repo root `crates/`)
+<a id="1-shared-rust-core-repo-root-crates"></a>
 
-Runs in seconds with no window server or macOS UI dependencies (`rust-version = "1.95"`):
+## 1. Shared Rust Core (`conn/crates/`)
+
+Run the shared workspace checks from `conn/`.
 
 ```bash
 CARGO_INCREMENTAL=0 cargo fmt --all -- --check
@@ -51,7 +53,7 @@ crates/conn-provider-claude/tools/conformance/run.sh
 
 ## 3. Conn Desktop (`apps/gpui/`)
 
-Since 2026-11-26, `apps/gpui` builds, tests, and signs directly on Nick's Mac (not in `nick-vm`):
+Run the Desktop checks in the disposable Apple guest.
 
 ```bash
 cd apps/gpui
@@ -60,10 +62,7 @@ cd apps/gpui
 scripts/check.sh
 
 # Build & stage bundled Bun web panels into Contents/Resources/panels/
-scripts/stage-panels.sh
-
-# Build Nick's daily /Applications/Conn.app (opt-level = 1, __eh_frame < 16 MiB)
-scripts/dev-daily.sh
+scripts/stage-panels.sh target/debug/bundled-panels
 
 # Layer 2: live E2E suite against a seeded disposable :3891 conn-server
 scripts/e2e.py
@@ -71,7 +70,7 @@ scripts/e2e.py
 
 ## 4. Conn iPhone (`apps/ios/`)
 
-Runs directly on Nick's Mac; always create a dedicated iOS simulator for your task, pass its UDID, and delete it afterwards:
+Use the task simulator’s UDID in the Apple guest. The release branch must verify the private DesignKit sibling path before this build.
 
 ```bash
 # 1. Regenerate UniFFI Swift bindings, C header, and modulemap

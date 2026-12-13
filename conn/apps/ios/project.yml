@@ -3,7 +3,7 @@ name: Conn
 options:
   bundleIdPrefix: com.nckrtl
   deploymentTarget:
-    iOS: "26.0"
+    iOS: "27.0"
   createIntermediateGroups: true
 settings:
   base:
@@ -17,7 +17,7 @@ settings:
     EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
 packages:
   DesignKit:
-    path: ../../../design-kit/DesignKit
+    path: ../../../../design-kit/DesignKit
 targets:
   Conn:
     type: application

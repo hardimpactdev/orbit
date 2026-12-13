@@ -1,0 +1,210 @@
+name: Conn iOS checks
+
+# What pull request CI can prove about the iPhone app (conn/apps/ios) without its private
+# DesignKit package, on GitHub-hosted runners, without secrets, signing or the self-hosted Mac:
+#
+# - bindings (Linux): the project's file references, and the UniFFI Swift bindings regenerated
+#   from conn-ffi and compared with ConnCore/Generated (unformatted, so no swift-format differs);
+# - apple (hosted macOS): every Swift file parses, conn-ffi builds for the iOS device and
+#   simulator into ConnCore.xcframework, and the generated bindings typecheck against the iOS SDK
+#   together with every app file that does not need DesignKit (scripts/designkit_free.py).
+#
+# It never builds, links or tests the whole app: that needs DesignKit, which only the
+# maintainer's Mac has. The job summary says so on every run.
+#
+# ci.yml calls this workflow when its plan (tools/ci-plan) selects conn-ios.
+
+on:
+  workflow_call:
+    inputs:
+      cold:
+        description: Skip cache restore
+        type: boolean
+        default: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same as `channel` in conn/rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  bindings:
+    name: iOS bindings and project (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: conn
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Ensure PyYAML is available
+        run: |
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+
+      - name: iOS script tests
+        run: python3 -I -m unittest discover -s apps/ios/scripts -p 'test_*.py'
+
+      - name: Project references (DesignKit beside the checkout, never fetched)
+        run: python3 -I apps/ios/scripts/check_project.py
+
+      - name: Swift files that compile without DesignKit
+        run: python3 -I apps/ios/scripts/designkit_free.py --explain
+
+      - name: Restore Cargo
+        if: ${{ !inputs.cold }}
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            conn/target
+          key: conn-ios-bindings-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('conn/Cargo.lock') }}
+          restore-keys: conn-ios-bindings-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Regenerate the UniFFI bindings and compare
+        run: apps/ios/scripts/ios-bindings.sh --check
+
+      - name: Save Cargo on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.cold && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            conn/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  apple:
+    name: iOS core and Swift (macos-arm64)
+    # GitHub-hosted, ephemeral and unsigned: no keychain, no secrets, no DesignKit.
+    runs-on: xcode-27
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: conn/apps/ios
+    steps:
+      - name: macOS 27 with its SDK
+        # Before checkout: the repository root exists, a job's default folder does not yet.
+        working-directory: .
+        run: |
+          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+
+      - name: The iOS SDK covers the deployment target
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          target=$(sed -n 's/^ *iOS: "\([0-9.]*\)"$/\1/p' project.yml | head -1)
+          sdk=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          echo "deployment target $target, iphonesimulator SDK $sdk"
+          test -n "$target"
+          # sort -V puts the smaller version first: the SDK must not be older than the target.
+          test "$(printf '%s\n%s\n' "$target" "$sdk" | sort -V | head -1)" = "$target"
+          echo "DEPLOYMENT_TARGET=$target" >> "$GITHUB_ENV"
+
+      # In the project's language mode (SWIFT_VERSION 6.0 in project.yml): Swift 6 parses bare-slash
+      # regex literals (Conn/MarkdownView.swift), which the default mode refuses.
+      - name: Parse every Swift file
+        run: find Conn ConnTests ConnUITests ConnCore -name '*.swift' -print0 | xargs -0 xcrun swiftc -parse -swift-version 6
+
+      - name: Restore Cargo
+        if: ${{ !inputs.cold }}
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            conn/target
+          # iOS 27 SDK builds only: no target from an older SDK.
+          key: conn-ios-core-ios27-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('conn/Cargo.lock') }}
+          restore-keys: conn-ios-core-ios27-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Build conn-ffi for iOS and package ConnCore.xcframework
+        run: scripts/build-core.sh
+
+      - name: Typecheck the bindings and the DesignKit-free app files
+        run: |
+          set -euo pipefail
+          files=()
+          while IFS= read -r file; do files+=("$file"); done < <(python3 -I scripts/designkit_free.py --explain)
+          test "${#files[@]}" -gt 0
+          printf 'typechecking %s\n' ConnCore/Generated/conn_ffi.swift "${files[@]}"
+          xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 6 -module-name Conn \
+            -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+            -target "arm64-apple-ios$DEPLOYMENT_TARGET-simulator" \
+            -Xcc -fmodule-map-file=ConnCore/Generated/conn_ffiFFI.modulemap -I ConnCore/Generated \
+            ConnCore/Generated/conn_ffi.swift "${files[@]}"
+
+      - name: Save Cargo on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.cold && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            conn/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # The caller sees one result for this workflow. Both jobs must have run and passed.
+  checks:
+    name: Conn iOS checks
+    if: always()
+    needs: [bindings, apple]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Report what this run proves, and what it does not
+        env:
+          BINDINGS: ${{ needs.bindings.result }}
+          APPLE: ${{ needs.apple.result }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Conn iOS
+
+          | Check | Result |
+          | --- | --- |
+          | Linux: project references, regenerated UniFFI bindings equal ConnCore/Generated | $BINDINGS |
+          | Hosted macOS: Swift parse, conn-ffi iOS builds and ConnCore.xcframework, iOS SDK typecheck of the bindings and the DesignKit-free app files | $APPLE |
+
+          **Not proved here.** DesignKit is private and never reaches pull request CI, so this run
+          does not build, link or sign the Conn app, typecheck the files that import DesignKit, or
+          run ConnTests and ConnUITests. Before an iPhone release, build and test the Conn scheme
+          on the maintainer's Mac with DesignKit checked out, and keep that result with the release.
+          EOF
+          test "$BINDINGS" = success
+          test "$APPLE" = success

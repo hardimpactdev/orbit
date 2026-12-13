@@ -1,7 +1,9 @@
-//! Typed Orbit Gateway operations, generated from the Gateway's OpenAPI document
-//! (`openapi.json`, pinned with its source in `openapi.source`). Plan: nckrtl/conn#227.
+//! Typed Orbit Gateway operations, generated from the Gateway's OpenAPI document: Orbit's
+//! `docs/openapi.json` in this monorepo, pinned by sha256 in `openapi.source`. Plan: nckrtl/conn#227.
 //!
 //! - [`types`]: serde types for every schema the operations in `operations.txt` use.
+//! - [`ops::UNSUPPORTED_OPERATION_IDS`]: the operations Conn used that the document no longer
+//!   serves, each with its reason (see `CONTRACT.md`).
 //! - [`ops`]: one struct per operation that implements [`GatewayOperation`]: method, path
 //!   template, path, query and header parameters, request body, success and error types, auth.
 //! - No HTTP client. A caller sends an operation through its own transport, so TLS, timeouts
@@ -16,6 +18,10 @@ use serde::{Serialize, de::DeserializeOwned};
 #[rustfmt::skip]
 pub mod ops;
 #[rustfmt::skip]
+#[expect(
+    clippy::derivable_impls,
+    reason = "typify writes `impl Default` for enums whose schema has a `default`"
+)]
 pub mod types;
 
 pub use ops::OPENAPI_SHA256;
@@ -179,22 +185,5 @@ mod tests {
             "name=x%26y&n=1",
             "pairs join with &"
         );
-    }
-
-    #[test]
-    fn decodes_conn_realtime_show_nats_url_string_and_null() {
-        let with_url =
-            br#"{"data":{"nats_url":"wss://10.44.0.1:4223"},"meta":{"request_id":"req-1"}}"#;
-        let decoded =
-            ops::ConnRealtimeShow::decode_success(200, with_url).expect("decode string nats_url");
-        assert_eq!(
-            decoded.data.nats_url.as_deref(),
-            Some("wss://10.44.0.1:4223")
-        );
-
-        let with_null = br#"{"data":{"nats_url":null},"meta":{"request_id":"req-2"}}"#;
-        let decoded =
-            ops::ConnRealtimeShow::decode_success(200, with_null).expect("decode null nats_url");
-        assert_eq!(decoded.data.nats_url, None);
     }
 }

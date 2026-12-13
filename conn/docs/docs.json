@@ -116,5 +116,13 @@
         ]
       }
     ]
+  },
+  "navbar": {
+    "links": [
+      {
+        "label": "Orbit docs",
+        "href": "https://github.com/hardimpactdev/orbit/blob/main/docs/index.mdx"
+      }
+    ]
   }
 }

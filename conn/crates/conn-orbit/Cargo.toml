@@ -27,8 +27,7 @@ serde_path_to_error = "0.1"
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
-# Orbit NATS: `EVENTS` and `PROFILE_NOTICES` over NATS WSS with the platform TLS config (`realtime.rs`).
-orbit-nats.workspace = true
+# Orbit NATS: record events over NATS WSS with the platform TLS config (`realtime.rs`).
 async-nats.workspace = true
 
 [dev-dependencies]

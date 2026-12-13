@@ -11,7 +11,7 @@ let designKitPath = FileManager.default.fileExists(atPath: relativeKit) ? relati
 
 let package = Package(
     name: "OrbitMac",
-    platforms: [.macOS(.v26)],
+    platforms: [.macOS("27.0")],
     products: [
         .library(name: "OrbitCore", targets: ["OrbitCore"]),
         .executable(name: "OrbitApp", targets: ["OrbitApp"]),

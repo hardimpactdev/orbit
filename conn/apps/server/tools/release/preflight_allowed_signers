@@ -1,0 +1,6 @@
+# ssh-keygen allowed signers for the Conn Server release preflight (README.md "Preflight").
+# One line per repository admin who may sign a preflight record:
+#   <github-login> namespaces="conn-server-release-preflight" <key type> <public key>
+# The key lives on that admin's own machine, never on the signing account (the signer refuses
+# when the account's ~/.ssh or SSH agent holds it). Empty here: until a reviewed commit on main
+# adds an admin's key, no preflight verifies and the signer refuses to sign.

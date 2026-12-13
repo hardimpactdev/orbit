@@ -6,7 +6,7 @@ Conn thread and exposes one MCP tool, `add_note`, that agents can call through C
 
 ## Create a panel
 
-From a Conn checkout, one command makes a new, independent project:
+From `conn/` in a Conn checkout (`cd conn` at the monorepo root), one command makes a new, independent project:
 
 ```sh
 bun tools/panel-starter/scripts/create.ts ~/code/my-panel --name "My Panel"

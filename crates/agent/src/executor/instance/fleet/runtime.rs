@@ -15,8 +15,8 @@
 //!    after the proof) whose binaries are still in `target/release`: the publish runs again, with no build or download.
 //! 4. **Unchanged:** for an eligible checkout ([`eligible`]: a clean work tree at the commit, x86_64), the record names
 //!    the identity, its commit lies on `main`'s first-parent chain, and CI's release planner *as that main commit holds
-//!    it* (`git show <commit>:tools/ci-plan/plan.py`, never the checked-out branch's) finds neither binary's release
-//!    inputs changed since. It stays, with its build identity: a docs-only merge neither builds, publishes, restarts nor
+//!    it* (its `tools/ci-plan` from its Git objects, [`planner_command`], never the checked-out branch's) finds
+//!    neither binary's release inputs changed since. It stays, with its build identity: a docs-only merge neither builds, publishes, restarts nor
 //!    converges, and neither does a branch that changes no release input.
 //! 5. **Per binary**, for an eligible checkout:
 //!    - the recorded binary, still in `target/release`, when the planner finds its inputs unchanged since the record;
@@ -521,18 +521,33 @@ fn commit_id(c: &str) -> Result<&str, String> {
     }
 }
 
+/// The modules of `tools/ci-plan` the release planner may import besides `plan.py`, as main's CI runs it. A base that
+/// lacks one (an older planner) runs without it; a planner that imports anything else fails, so nothing is reused.
+pub(super) const PLANNER_MODULES: [&str; 3] = ["surfaces.py", "publishing.py", "publishing.json"];
+
+/// The shell command that runs `base`'s own release planner against the checked-out tree. `plan.py` and the
+/// [`PLANNER_MODULES`] are copied from `base`'s Git objects (`git show <commit>:<path>`, raw blobs) into a private
+/// `mktemp -d` folder. Python runs isolated (`-I`: no environment, user site, working directory or script folder on the
+/// path; `-B`: no bytecode) with only that folder added, so nothing of the checked-out branch is imported. `base` is a
+/// checked commit id.
+pub(super) fn planner_command(base: &str) -> String {
+    let modules = PLANNER_MODULES.join(" ");
+    format!(
+        "d=$(mktemp -d) && git show {base}:tools/ci-plan/plan.py > \"$d/plan.py\" && ok=1 \
+         && for f in {modules}; do if git cat-file -e {base}:tools/ci-plan/$f 2>/dev/null; then \
+         git show {base}:tools/ci-plan/$f > \"$d/$f\" || ok=0; fi; done \
+         && test \"$ok\" = 1 && python3 -I -B -c 'import runpy, sys; p = sys.argv[1]; sys.path.insert(0, p); \
+         sys.argv = [p + \"/plan.py\"] + sys.argv[2:]; runpy.run_path(sys.argv[0], run_name=\"__main__\")' \"$d\" {base}; \
+         rc=$?; rm -rf \"$d\"; exit $rc"
+    )
+}
+
 /// The binaries whose release inputs changed from the trusted `base` to the checked-out tree, as main's CI decides what
-/// it publishes (`plan.py`'s `releases`). The planner is `base`'s own copy, run isolated from a private folder, so a
-/// branch that changes the planner cannot change the answer.
+/// it publishes (`plan.py`'s `releases`). The planner is `base`'s own copy ([`planner_command`]), run isolated from a
+/// private folder, so a branch that changes the planner cannot change the answer.
 pub(super) fn plan(sh: &mut impl Inside, base: &str) -> Result<Vec<String>, String> {
     let base = commit_id(base)?;
-    let out = as_agent(
-        sh,
-        180,
-        &format!(
-            "d=$(mktemp -d) && git show {base}:tools/ci-plan/plan.py > \"$d/plan.py\" && python3 -I \"$d/plan.py\" {base}; rc=$?; rm -rf \"$d\"; exit $rc"
-        ),
-    )?;
+    let out = as_agent(sh, 180, &planner_command(base))?;
     let line = out
         .lines()
         .find_map(|l| l.strip_prefix("releases="))

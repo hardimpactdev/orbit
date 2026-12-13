@@ -5,26 +5,56 @@ sequenceDiagram
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
+  %% lane B icon=workflow pill=bus tone=green
   participant C as HTTP<br/>WebSocket client
   participant G as Gateway<br/>orbit-gateway
+  participant B as NATS JetStream<br/>ORBIT_EVENTS
   C->>G: realtime:auth<br/>POST /api/v1/realtime/auth
   %%> Request:
-  %%> - `POST /api/v1/realtime/auth` with no body
+  %%> - `POST /api/v1/realtime/auth` with no body for fleet events
+  %%> - optional `profile`: the caller's bound Conn profile ID, to also receive that profile's events
+  %%> - optional `replay` with optional `after`: a replay cursor, the last stream sequence the client applied; needs `profile`
   Note over G: Check WireGuard peer, origin & Gateway access<br/>403 on refusal
   %%> Checks:
   %%> - requires active WireGuard peer identity (`403 peer.identity_unknown`)
   %%> - refuses cross-origin browser requests (`403 peer.origin_forbidden`)
   %%> - requires Gateway access (`403 node_access.required`)
-  alt allowed
-    Note over G: Sign 15-minute peer-bound NATS grant<br/>HMAC-SHA256 · node · peer IP · prefix
+  Note over G: Check body, profile binding & replay cursor<br/>422 · 403 on refusal
+  %%> Checks:
+  %%> - the body is empty or an object with only `profile` and `replay` (`422 validation.failed`)
+  %%> - `profile` is positive (`422 validation.failed`)
+  %%> - the caller has an active binding to `profile` (`403 realtime.profile_forbidden`)
+  %%> - `replay` names a `profile` (`422 validation.failed`)
+  alt replay requested
+    G->>B: Read ORBIT_EVENTS retained range
     %%> What it does:
-    %%> - mints a signed token bound to the caller's node, canonical WireGuard IP, and subject prefix for 900 seconds
-    %%> - records `realtime:auth` in Activity with `input: null` and never logs the token
-    G-->>C: 200 Grant (Cache-Control: no-store)<br/>token · expires_at
+    %%> - reads the first and last retained stream sequence; `after` defaults to the last one
+    alt cursor outside the retained stream
+      B-->>G: after > last or after + 1 < first
+      G--xC: 409 realtime.cursor_unavailable
+      %%> Result:
+      %%> - the client refreshes current state and requests a new grant without a stale `after`
+    else stream unavailable
+      B--xG: stream or consumer error
+      G--xC: 503 realtime.replay_unavailable
+    else cursor retained
+      G->>B: Create ordered pull consumer realtime-{uuid}<br/>fleet events · this profile's events
+      %%> What it does:
+      %%> - filters `<prefix>.events.>` and `<prefix>.profiles.{profile}.>` only, from sequence `after + 1`
+      %%> - memory storage, no acks, one waiting pull, idle for 16 minutes before JetStream removes it
+      B-->>G: Consumer ready
+    end
+  end
+  Note over G: Sign 15-minute peer-bound NATS grant<br/>HMAC-SHA256 · node · peer IP · prefix · profile · replay
+  %%> What it does:
+  %%> - mints a signed token bound to the caller's node, canonical WireGuard IP, subject prefix, requested profile and replay consumer for 900 seconds
+  %%> - records `realtime:auth` in Activity with `input: null` and never logs the token
+  G-->>C: 200 Grant (Cache-Control: no-store)<br/>token · expires_at · replay
+  %%> Result:
+  %%> - client passes `token` to NATS WebSocket `CONNECT`; callout grants subscribe-only access to `<prefix>.events.>`, and to `<prefix>.profiles.{profile}.>` when a profile was granted, until `expires_at`
+  %%> - with `replay`: `stream`, the pull `subject`, the `inbox_prefix` the client must use for its inboxes, and the resolved `after`
+  opt refused
+    G--xC: Error reply<br/>403 peer.identity_unknown · peer.origin_forbidden · node_access.required · realtime.profile_forbidden<br/>422 validation.failed
     %%> Result:
-    %%> - client passes `token` to NATS WebSocket `CONNECT`; callout grants subscribe-only access to `<prefix>.events.>` until `expires_at`
-  else refused
-    G--xC: Error reply<br/>403 peer.identity_unknown · peer.origin_forbidden · node_access.required
-    %%> Result:
-    %%> - the standard error envelope (`peer.identity_unknown`, `peer.origin_forbidden`, or `node_access.required`)
+    %%> - the standard error envelope; no grant and no consumer
   end

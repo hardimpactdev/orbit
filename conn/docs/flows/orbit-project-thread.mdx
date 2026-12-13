@@ -18,6 +18,8 @@ Starting a thread directly on an **Orbit Project** lets Desktop and iPhone users
 | **Session handoff** | `GET /api/v1/conn/environments/{id}/session` | Returns a scoped `ConnHeldSession` over WireGuard HTTPS (no pairing card, bearer never written to logs). |
 | **Workspace root** | Fixed `/srv/workspace` (`ORBIT_CLONE_WORKSPACE`) | Once `/ws?orchestrationProtocol=2` connects, the thread runs identically to any local host thread. |
 
+Orbit owns the [Gateway session endpoint](https://github.com/hardimpactdev/orbit/blob/main/docs/api/conn/environment-session.mdx) and [Operation status](https://github.com/hardimpactdev/orbit/blob/main/docs/guides/follow-an-operation.mdx). The diagram above describes the Conn client’s expectations.
+
 ## Related documentation
 
 <CardGroup cols={2}>

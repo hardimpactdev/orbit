@@ -1,6 +1,6 @@
 # Conn Docs
 
-Mintlify documentation site for the Conn monorepo (Conn Server, Conn Desktop GPUI, Conn iPhone, and shared Rust core).
+This site covers Conn Server, Desktop, iPhone and the shared Rust core. For Orbit or a cross-product change, start at the [repository documentation index](../../README.md#documentation).
 
 ## Structure
 
@@ -11,20 +11,20 @@ Mintlify documentation site for the Conn monorepo (Conn Server, Conn Desktop GPU
 
 ## Local preview & validation
 
-After editing any `.mmd` flow chart or chart placement, regenerate `flows-data.js`:
+In a Linux feature Instance, start in `conn/` and regenerate the Conn chart data after editing a chart or placement.
 
 ```bash
 python3 docs/flows/build.py
 ```
 
-Preview locally from `docs/`:
+Preview the Conn site from `conn/`.
 
 ```bash
 cd docs
 npx mint dev --port 5204
 ```
 
-Validate content and internal links:
+From `conn/`, validate content and links for this site.
 
 ```bash
 cd docs

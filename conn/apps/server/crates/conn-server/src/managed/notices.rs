@@ -13,15 +13,11 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_core::future::BoxFuture;
-use orbit_nats::{
-    client::{NatsClient, RevocationSubscription},
-    events::AuthorityRevokedNotice,
-    ids::EnvironmentId,
-};
+use orbit_target_notices::{AuthorityRevokedNotice, EnvironmentId, target_user};
 use serde_json::Value;
 use tokio::sync::watch;
 
-use super::{Shared, authority::Notice, gateway::Gateway};
+use super::{Shared, authority::Notice, gateway::Gateway, revocations::RevocationSubscription};
 
 /// Wait before reconnecting after the link drops.
 const RECONNECT_AFTER: Duration = Duration::from_secs(1);
@@ -128,7 +124,7 @@ pub fn nats_connect_options(
 /// The NATS user of this target: the Gateway binds it to the serving peer, the credential
 /// and the generation.
 pub fn nats_user(environment: &EnvironmentId, generation: u64) -> String {
-    format!("conn-target:{environment}:{generation}")
+    target_user(environment, generation)
 }
 
 /// Maps a NATS revocation to the target's authority notice.
@@ -161,12 +157,7 @@ pub trait NoticeSource: Send {
 
 impl NoticeSource for RevocationSubscription {
     fn next_notice(&mut self) -> BoxFuture<'_, Result<Option<AuthorityRevokedNotice>, String>> {
-        Box::pin(async move {
-            self.next()
-                .await
-                .map(|next| next.map(|(notice, _)| notice))
-                .map_err(|e| e.to_string())
-        })
+        Box::pin(async move { self.next().await.map(Some).map_err(|e| e.to_string()) })
     }
 }
 
@@ -193,8 +184,7 @@ async fn nats_link(
             .connect(url.as_str())
             .await
             .map_err(|e| format!("NATS connect: {e}"))?;
-        NatsClient::new(client)
-            .revocations(&environment, generation)
+        RevocationSubscription::open(client, &environment, generation)
             .await
             .map_err(|e| format!("NATS subscribe: {e}"))
     })
@@ -526,7 +516,7 @@ mod tests {
         tokio_rustls::TlsAcceptor::from(Arc::new(config))
     }
 
-    /// A NATS server stand-in on loopback for the NATS protocol `orbit_nats` speaks: it
+    /// A NATS server stand-in on loopback for the protocol `RevocationSubscription` speaks: it
     /// answers `nats.open.*` with the consumer name, and pulls as `script` says. It counts
     /// the connections it accepted.
     async fn nats_stand_in(script: NatsScript) -> StandIn {
@@ -723,8 +713,8 @@ mod tests {
 
     /// Blocking #1 of the Slice 2b review: the production `run` loop over real `wss://`, an open
     /// authority with an admitted handler, then the revocation consumer is lost (`404`, `409`,
-    /// or `503` no responders). `orbit_nats` ends the subscription instead of quietly making
-    /// a new consumer, so the link goes down, the handler closes, and managed access stays
+    /// or `503` no responders). `RevocationSubscription` ends the subscription instead of quietly
+    /// making a new consumer, so the link goes down, the handler closes, and managed access stays
     /// closed even after the link is back, until a fresh snapshot.
     #[tokio::test]
     async fn losing_the_revocation_consumer_fails_closed_until_a_fresh_snapshot() {
@@ -874,8 +864,7 @@ mod tests {
         .connect(format!("wss://127.0.0.1:{port}"))
         .await
         .unwrap();
-        let subscription = NatsClient::new(client.clone())
-            .revocations(&environment, 1)
+        let subscription = RevocationSubscription::open(client.clone(), &environment, 1)
             .await
             .unwrap();
         (subscription, lost, client)
@@ -884,7 +873,7 @@ mod tests {
     /// The real NATS stack end to end: a matching notice from `TARGET_NOTICES` fences its
     /// edge.
     #[tokio::test]
-    async fn a_nats_notice_through_orbit_nats_fences_its_edge() {
+    async fn a_nats_notice_through_the_revocation_client_fences_its_edge() {
         let notice =
             json!({"environment_id": ENV, "generation": 1, "revision": 1, "edge_ids": [11]});
         let (port, _, _close) = fake_nats(Some(notice)).await;
@@ -904,7 +893,7 @@ mod tests {
     /// open authority is not touched by the notice (no `WrongIdentity`, no fence) and is
     /// closed only by the link going down.
     #[tokio::test]
-    async fn orbit_nats_refuses_a_foreign_notice_before_the_authority() {
+    async fn the_revocation_client_refuses_a_foreign_notice_before_the_authority() {
         use super::super::authority::Loss;
         let foreign =
             json!({"environment_id": "another", "generation": 1, "revision": 1, "edge_ids": [11]});

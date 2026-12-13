@@ -882,7 +882,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "laravel-rust",
- "orbit-nats",
+ "orbit-target-notices",
  "rusqlite",
  "rustix",
  "rustls",
@@ -3208,17 +3208,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
-name = "orbit-nats"
+name = "orbit-target-notices"
 version = "0.1.0"
-source = "git+https://github.com/hardimpactdev/orbit-php?rev=47c0ccc0be4969cc8be485233dc0933660fa0cec#47c0ccc0be4969cc8be485233dc0933660fa0cec"
 dependencies = [
- "async-nats",
- "futures-util",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror",
- "tokio",
 ]
 
 [[package]]

@@ -1,10 +1,10 @@
 # Orchestrating the slices
 
-Rules for the main orchestrator, every slice/review/docs orchestrator, and every worker agent. `AGENTS.md` and `docs/design/architecture-charter.md` apply first.
+These rules apply to Orbit implementation, review and documentation. `AGENTS.orbit.md` and `docs/design/architecture-charter.md` apply first.
 
 ## Feature workflow
 
-Every feature and every behavior change goes through the four stages in `AGENTS.md` ("Feature workflow"), in this order: **Discuss → Get the Mermaid flowchart right → Implement → Prove via a reproducible Swamp workflow.** The orchestrator owns the order; nothing below changes it.
+Every feature and every behavior change goes through the four stages in `AGENTS.orbit.md` ("Feature workflow"), in this order: **Discuss → Get the Mermaid flowchart right → Implement → Prove via a reproducible Swamp workflow.** The orchestrator owns the order; nothing below changes it.
 
 | Stage | Who | Output | Done when |
 | --- | --- | --- | --- |
@@ -41,19 +41,15 @@ The biggest waste in multi-agent Rust work is making every worker run `--workspa
 - **Commit locally and hand back — no rebase loops, no direct push:** Workers commit cleanly on a local task branch (e.g. `s4/<card>`) and hand back immediately. Do not loop rebasing onto `main` or push directly to `origin/main`.
 - **Focused regression tests:** Add concise tests for the changed behavior. Do not duplicate existing test matrices or add external-daemon/timing tests without gating them behind `ORBIT_TEST_*` or `#[ignore]`.
 
-### Orchestrator merge gate (batched on idle Shark or Mac)
+### Orchestrator merge gate (batched in a feature Instance)
 - Pull 1–3 completed worker branches onto `origin/main`, resolve any conflict once, run **one** workspace check (`cargo fmt --all -- --check`, `dev/cargo.sh clippy --workspace --all-targets -- -D warnings`, `dev/cargo.sh test --workspace`), and push the batch to `origin/main`.
 - Only send a branch back to a worker if the merge gate uncovers a real failure in that branch's code. Fix small 1–5 line test-fixture conflicts directly in the merge gate rather than spinning up a fresh 30-minute worker turn.
 
 ## Machine routing and concurrency
 
-Route work to the fastest machine that can build it — **stop routing Gateway-only tasks to Beast**:
+Run docs, reviews, Gateway, proto and Linux crate checks in feature Instances. Use the [disposable Apple build guest](../monorepo/README.md#builds-and-releases) for macOS-specific checks.
 
-- **Nick's Mac (16 cores, Apple Silicon):** Default host for **all** `crates/gateway`, `crates/proto`, `docs/`, and read-only review tasks. `orbit-gateway` and `orbit-proto` compile and test natively on macOS (`cargo test -p orbit-gateway`) with zero Linux slot contention. Give each Mac worker its own clean clone under `/tmp/orbit-<task>` (delete when done). Keep load under 16.
-- **Beast (14 cores, 122 GiB RAM) and Shark (12 cores, 61 GiB RAM):** Use **only** for Linux crates (`crates/agent`, `crates/incus`, `crates/firewall`, `crates/host`, `crates/power`, `crates/proxy`, `crates/docker`, `crates/git`) and container proofs.
-  - Every compiling `cargo` call goes through `dev/cargo.sh` (which enforces **3 shared cargo slots** on >=12-core hosts via `dev/fanout/fanout-slots.sh`, uses warm `sccache`, `CARGO_PROFILE_{DEV,TEST}_DEBUG=line-tables-only`, and prunes stale targets). Do **not** add an extra manual Beast load gate below 14 when `dev/cargo.sh` is managing slots.
-  - **HTTPS remotes on Beast clones:** Always create Beast clones with `protocol: "https"` (`https://github.com/hardimpactdev/orbit.git`) under `/fast/apps/orbit-<task>` so workers running with an isolated temp `HOME` can `git fetch origin` cleanly without SSH key failures. Reuse finished clones.
-  - Never put `CARGO_TARGET_DIR` in `/tmp` on Linux (RAM-backed tmpfs). Never use `sudo` on Beast.
+- **Beast and Shark feature Instances:** Run compiling Orbit Cargo commands through `dev/cargo.sh`. The wrapper manages shared build slots and warm caches. Use an on-disk target for Linux builds.
 - **Sabre:** Strictly for fan-out proof clones — never compiles Rust.
 - **Concurrency & models:** Keep **4–6 total implementation workers** active across Mac + Beast + Shark (no artificial per-slice freeze while slots are idle). Locked model composition (apply to all new spawns; let running agents finish):
   - **Main orchestrator:** Antigravity `gemini-4-neon` (`thought_level: xhigh`)
@@ -66,7 +62,7 @@ Route work to the fastest machine that can build it — **stop routing Gateway-o
 
 Reviews catch real bugs on Round 1; multi-round chases destroy velocity. Enforce a strict ceiling:
 
-- **1 fresh read-only static reviewer per family** on Nick's Mac: Claude `claude-opus-5-5` (`effort: high`), with automatic fallback to Antigravity `gemini-4-neon` (`thought_level: high`) if Claude usage runs out — never two parallel heavy reviewers per round. Never run `cargo build` or `cargo test` in review threads.
+- **1 fresh read-only static reviewer per family** in a feature Instance: Claude `claude-opus-5-5` (`effort: high`), with automatic fallback to Antigravity `gemini-4-neon` (`thought_level: high`) if Claude usage runs out — never two parallel heavy reviewers per round. Never run `cargo build` or `cargo test` in review threads.
 - **Merge-blocking bar only:** Report **only** defects that must block shipping:
   - Security vulnerabilities or secret leaks
   - Data loss or state corruption
@@ -80,7 +76,7 @@ Reviews catch real bugs on Round 1; multi-round chases destroy velocity. Enforce
 
 - **Proofs (stage 4, async lane):** A feature's proof is its Swamp proof cases (`swamp/proof/<family>/<command>.cases.yaml`), run with the reproducible `proof-verify` Swamp workflow from the repository root: `swamp workflow run proof-verify --repo-dir swamp --input host=<host> --input clone=<clone> --input command=<family>:<command>`. The workflow checks the host, prints the plan, and runs the cases on the fan-out clone through `dev/fanout/fanout-proof.sh`. A targeted `cargo test` on a clone (`dev/fanout/fanout-proof.sh --host <host> <clone> <label> -- cargo test --locked -p <crate> <filter>`) helps debugging, but it is not the proof. File a targeted fix card on the affected slice for a product bug. Fix outdated proof cases in the proof lane while feature work continues.
 - **Flow charts (stage 2, before implementation):** The chart in `docs/flows/` is drawn and agreed before a worker implements it. After any chart or placement edit, run `python3 docs/flows/build.py` and `python3 docs/flows/check.py`.
-- **Docs (batched):** Prose pages belong to the docs orchestrator (or a single slice-end docs pass on Nick's Mac). Implementation workers report user-facing API/MCP/behavior changes in their hand-back; do not duplicate doc edits and Mintlify runs inside every code worker.
+- **Docs (batched):** Prose pages belong to the docs orchestrator (or a single slice-end docs pass in a Linux feature Instance). Implementation workers report user-facing API/MCP/behavior changes in their hand-back; do not duplicate doc edits and Mintlify runs inside every code worker.
 
 ## Stop points
 

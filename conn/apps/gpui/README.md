@@ -7,7 +7,7 @@ Conn’s native macOS client uses GPUI and connects directly to Conn Server over
 ## Architecture at a glance
 
 ```text
-shared core (repo-root crates/, also used by apps/ios)
+shared core (conn/crates/, also used by apps/ios)
   ├── crates/conn-client  ──► WebSocket /ws (Effect RPC via apps/server/crates/{conn-ws,conn-contract})
   ├── crates/conn-state   ──► Pure Rust reducers, workspace/thread/panel state (zero GPUI deps)
   ├── crates/conn-theme   ──► Conn theme palettes + color-mix shell tokens
@@ -28,7 +28,7 @@ The desktop design lab lives in [tools/design-labs](../../tools/design-labs/lab-
 
 ## Prerequisites & commands
 
-Run these commands from `apps/gpui` in your own checkout on Nick's Mac.
+Run these commands from `conn/apps/gpui/` inside the [disposable Apple build guest](../../AGENTS.md#build-and-verification).
 
 ```sh
 # 1. Populate read-only references (.refs/threadbear, .refs/rune)

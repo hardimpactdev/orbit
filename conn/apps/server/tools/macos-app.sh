@@ -13,9 +13,11 @@
 # The server finds sdk-host/ in Contents/Resources (conn-provider-support, installed_helper).
 # The launchd job that runs the bundle sets AssociatedBundleIdentifiers to the bundle id.
 #
-# Usage: tools/macos-app.sh --from <release folder> --out <dir> [--build <n[.n[.n]]>] [--commit <sha>]
+# Usage: tools/macos-app.sh --from <release folder> --out <dir> [--build <n[.n[.n]]>] [--commit <sha>] [--unsigned]
 #   --build   CFBundleVersion: one to three dot-separated integers (default: the server version)
 #   --commit  the git commit the binary was built from, kept in ConnServerCommit
+#   --unsigned  assemble the complete bundle without signing it. The release workflow builds this
+#             on a GitHub-hosted Mac; the separate signer (tools/release/sign-macos.sh) signs it.
 #   CONN_SIGN_IDENTITY  codesign identity (default: the Developer ID Application identity)
 # Prints the bundle path. Install it at ONE fixed path and replace it in place on updates.
 set -euo pipefail
@@ -28,13 +30,14 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 icon_icns="$here/../gpui/icons/Conn.icns"
 
 fail() { echo "macos-app: $*" >&2; exit 1; }
-from="" out="" build="" commit=""
+from="" out="" build="" commit="" unsigned=0
 while (($#)); do
   case "$1" in
     --from) from="${2:?}"; shift 2 ;;
     --out) out="${2:?}"; shift 2 ;;
     --build) build="${2:?}"; shift 2 ;;
     --commit) commit="${2:?}"; shift 2 ;;
+    --unsigned) unsigned=1; shift ;;
     *) fail "unknown argument $1" ;;
   esac
 done
@@ -75,7 +78,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$build</string>
   <key>ConnServerCommit</key><string>$commit</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSMinimumSystemVersion</key><string>27.0</string>
   <key>LSUIElement</key><true/>
 </dict>
 </plist>
@@ -106,6 +109,13 @@ PY
   || fail "Core Foundation cannot parse CFBundleVersion $build (CFBundleGetVersionNumber returned ${packed:-nothing})"
 
 # Signing the bundle signs its main executable with the bundle id and seals Resources.
+if ((unsigned)); then
+  mkdir -p "$out"
+  rm -rf "${out:?}/$NAME.app"
+  ditto --norsrc --noextattr --noacl "$app" "$out/$NAME.app"
+  echo "$out/$NAME.app"
+  exit 0
+fi
 codesign --force --sign "$IDENTITY" --options runtime --timestamp "$app"
 codesign --verify --deep --strict "$app"
 id="$(codesign -dv "$app" 2>&1 | sed -n 's/^Identifier=//p')"

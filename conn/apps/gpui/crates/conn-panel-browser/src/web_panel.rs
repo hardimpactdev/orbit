@@ -1100,6 +1100,15 @@ pub struct WebPanelHost {
     _toolbar_subs: Vec<Subscription>,
     #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
     _toolbar_task: Option<gpui_kit::Task<()>>,
+    /// The host's own sender on the toolbar's API response channel. The bridge's sender drops on
+    /// the bridge runtime's thread when the bridge shuts down, and a Tokio receiver is woken only
+    /// when its last sender drops: while the host lives, that runtime drop wakes no waiting toolbar
+    /// task (GPUI's test scheduler rejects a UI wake from another thread). When the host goes, the
+    /// toolbar task above is cancelled first, so whichever sender drops last finds no waiting
+    /// receiver to wake.
+    #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+    _api_response_tx:
+        Option<tokio::sync::mpsc::Sender<(String, String, conn_api_client::ApiResponse)>>,
 }
 
 impl EventEmitter<WebPanelEvent> for WebPanelHost {}
@@ -1161,11 +1170,14 @@ impl WebPanelHost {
         let mut host_action_rx = None;
         #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         let mut api_response_rx = None;
+        #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+        let mut api_response_tx = None;
         let bridge = if config.needs_bridge() {
             let mut bridge_config = config.bridge_config();
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             if bridge_config.requests_store.is_some() {
                 let (tx, rx) = tokio::sync::mpsc::channel(32);
+                api_response_tx = Some(tx.clone());
                 bridge_config.api_response_tx = Some(tx);
                 api_response_rx = Some(rx);
             }
@@ -1432,6 +1444,8 @@ impl WebPanelHost {
             _toolbar_subs,
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             _toolbar_task,
+            #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+            _api_response_tx: api_response_tx,
         }
     }
 
@@ -3040,6 +3054,122 @@ mc.registerTool({{
                 .as_deref(),
             Some("http://127.0.0.1:40000")
         );
+    }
+
+    /// Hosted run 49083316964: the API panel's bridge shuts down on its runtime thread
+    /// (`conn-client`), and the last API response sender dropped there woke the waiting toolbar
+    /// task, which GPUI's test scheduler reports as nondeterminism. Here the toolbar task is parked
+    /// in `recv` first, then the bridge goes while the host stays, and the test waits until the
+    /// runtime has really dropped the bridge's sender: that drop must wake no waiting receiver.
+    #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
+    #[gpui_kit::test]
+    fn an_api_bridge_shutting_down_never_wakes_the_toolbar_from_its_runtime(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{AppContext as _, WindowOptions};
+
+        struct DummyCdp;
+        impl Cdp for DummyCdp {
+            fn send(&self, _: &str, _: Value) -> conn_preview_driver::CdpFuture {
+                Box::pin(async { Ok(json!({})) })
+            }
+            fn on_event(
+                &self,
+                _: conn_preview_driver::EventListener,
+            ) -> conn_preview_driver::Subscription {
+                conn_preview_driver::Subscription::new(|| {})
+            }
+        }
+
+        let store = tempfile::tempdir().expect("temp dir");
+        let requests = store.path().join("api-requests.json");
+        let (_window, host) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(TestPanelPages {
+                make_page: |_| Arc::new(DummyCdp),
+                loaded: false,
+            });
+            let theme = conn_theme::theme_by_id("dark-ocean").expect("theme");
+            let tokens = conn_theme::Tokens::derive(&theme);
+            let (window, host) =
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let config = WebPanelConfig {
+                        id: "api".to_owned(),
+                        label: "API".to_owned(),
+                        external_url: Some("http://127.0.0.1:5199".to_owned()),
+                        static_root: None,
+                        capabilities: vec![CAPABILITY_API_SEND.to_owned()],
+                        requests_store: Some(requests),
+                    };
+                    let ctx = WebPanelContext {
+                        requests_scope: None,
+                        owner_key: "env:thread".to_owned(),
+                        thread_id: Some("thread".to_owned()),
+                        project_id: None,
+                        workspace_root: None,
+                        settings: None,
+                    };
+                    cx.new(|cx| {
+                        WebPanelHost::new(
+                            config,
+                            tokens,
+                            ctx,
+                            conn_ui::chrome::CardClip::default(),
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("window");
+            (window, host)
+        });
+
+        let (sender, listening) = host.read_with(cx, |host, _| {
+            (
+                host._api_response_tx
+                    .as_ref()
+                    .map(tokio::sync::mpsc::Sender::downgrade),
+                host.bridge.is_some() && host._toolbar_task.is_some(),
+            )
+        });
+        let sender = sender.expect("the API panel keeps its own response sender");
+        assert!(
+            listening,
+            "the API panel runs its bridge and its toolbar task"
+        );
+        // `cx.update` only queues spawned tasks: drain the foreground scheduler so the toolbar task
+        // runs and parks in `recv`, its waker registered, before the bridge shuts down.
+        cx.run_until_parked();
+        let waiting = |cx: &mut gpui_kit::TestAppContext| {
+            host.read_with(cx, |host, _| {
+                host._toolbar_task
+                    .as_ref()
+                    .is_some_and(|task| !task.is_ready())
+            })
+        };
+        assert!(waiting(cx), "the toolbar task waits for responses");
+        assert_eq!(
+            sender.strong_count(),
+            2,
+            "the host's sender and the bridge's"
+        );
+
+        // The bridge shuts down; wait until its runtime has dropped the bridge's sender.
+        host.update(cx, |host, _| drop(host.bridge.take()));
+        conn_ui::RT.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while sender.strong_count() > 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the bridge's runtime released its sender");
+        });
+        assert_eq!(sender.strong_count(), 1, "only the host's sender is left");
+        // The runtime's drop woke no waiting receiver: the scheduler saw no activity from another
+        // thread, and the toolbar task still waits until the host goes.
+        cx.run_until_parked();
+        assert!(waiting(cx), "the toolbar task still waits");
     }
 
     #[gpui_kit::test]

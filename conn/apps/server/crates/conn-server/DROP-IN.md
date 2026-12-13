@@ -67,12 +67,12 @@ conn-server-<version>-linux-x64/
     └── node_modules/    @anthropic-ai/claude-agent-sdk only (npm ci --omit=dev --ignore-scripts)
 ```
 
-**Release.** `.github/workflows/conn-server-release.yml` in the Conn monorepo
-(`nckrtl/conn`, public) builds it on `ubuntu-24.04` when a tag `conn-server-v*` is pushed.
-The tag must be `conn-server-v` plus the `conn-server` crate version. The run makes a GitHub
-Release on `nckrtl/conn` with the tarball and its `.sha256`, not marked Latest.
-`workflow_dispatch` on a branch only keeps the tarball as a workflow artifact. No tag has been
-pushed and no release made yet.
+**Release.** `.github/workflows/conn-server-release.yml` on `hardimpactdev/orbit` builds it on
+`ubuntu-24.04` when a reviewed tag `conn-server-v*` at a commit on `main` is pushed. The tag
+must be `conn-server-v` plus the `conn-server` crate version. The run makes a GitHub Release
+with the tarball and its `.sha256`, not marked Latest. `workflow_dispatch` is a dry run that
+keeps its files as workflow artifacts only. Releases up to the move are on `nckrtl/conn`.
+The process is in `tools/release/README.md`.
 
 **How the server finds the SDK host.** Orbit links `bin/conn-server` to
 `../conn-server/conn-server-<version>-linux-x64/conn-server`. The server follows that link
@@ -145,11 +145,13 @@ as a bare executable. `tools/macos-app.sh --from <folder with conn-server and sd
 
 **Where it comes from.** Each `conn-server-v*` release ships it as
 `conn-server-<version>-macos-arm64.zip` (with a `.sha256`), beside the Linux tarball. The
-`macos` job of `.github/workflows/conn-server-release.yml` builds it on the self-hosted runner on
-mini (label `conn-mac-release`, whose login keychain holds the identity):
-`tools/release-tarball.mjs --platform macos-arm64` makes the folder, `macos-app.sh` signs it,
-and the job checks the team id before it zips the bundle with `ditto`. To build one by hand on
-an arm64 Mac, run the same two commands.
+release workflow builds the complete bundle unsigned on a GitHub-hosted arm64 Mac
+(`tools/release-tarball.mjs --platform macos-arm64`, then `macos-app.sh --unsigned`). The
+release-only signer on the signing Mac (`tools/release/sign-macos.sh`) checks its provenance and
+contents, signs it with Developer ID, and a hosted Mac verifies the result before the release is
+published (`tools/release/README.md`). No workflow job runs on a self-hosted runner. To build
+and sign one by hand on an arm64 Mac, run `release-tarball.mjs` and `macos-app.sh` without
+`--unsigned`.
 
 **Why.** For a bare executable TCC keys a grant by its path (`client_type` 1 in `TCC.db`), so
 each new install path asked again and listed one more nameless entry without an icon. Screen

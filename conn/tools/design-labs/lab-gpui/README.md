@@ -1,6 +1,6 @@
 # Conn desktop design lab
 
-Run `npm ci` in `tools/design-labs`, then `npm run lab:gpui` and open http://127.0.0.1:5800/.
+From `conn/` (`cd conn` at the monorepo root), run `npm ci` in `tools/design-labs`, then `npm run lab:gpui` and open http://127.0.0.1:5800/.
 `npm run lab:ios` serves the iPhone lab on port 5801. Both use local fixtures and share helpers in `lab-shared/`.
 The mock in `src/mock` renders the GPUI shell with local thread and task fixtures.
 Its dark palette and 16px icons come from the native client. Composer messages

@@ -1150,10 +1150,11 @@ mod tests {
                         }
                     } else if command.contains("git rev-list") {
                         Ok(self.chain.join("\n") + "\n")
-                    } else if let Some(rest) = command.split("python3 -I \"$d/plan.py\" ").nth(1) {
+                    } else if let Some(rest) = command.split("\"$d\" ").nth(1) {
                         let base = &rest[..40];
-                        assert!(
-                            command.contains(&format!("git show {base}:tools/ci-plan/plan.py")),
+                        assert_eq!(
+                            *command,
+                            format!("cd /srv/workspace && {}", runtime::planner_command(base)),
                             "the planner is the base's own: {command}"
                         );
                         self.planned.push(base.to_owned());
@@ -1742,6 +1743,168 @@ mod tests {
         let record = proved(&sh);
         assert_eq!(record.gateway, runtime::Built::Build { commit: C2.into() });
         assert!(sh.pending.is_empty());
+    }
+
+    /// The planner is the base's own: `plan.py` and the listed modules come from the base's Git objects (raw blobs),
+    /// and Python runs isolated with only that private folder on its path. Nothing is read from the checked-out tree,
+    /// the environment or a writable place on the host, and no other sibling is copied.
+    #[test]
+    fn the_planner_command_reads_only_the_bases_listed_modules_and_runs_isolated() {
+        let command = runtime::planner_command(C1);
+        for part in [
+            format!("git show {C1}:tools/ci-plan/plan.py > \"$d/plan.py\""),
+            "for f in surfaces.py publishing.py publishing.json; do".to_owned(),
+            format!("git cat-file -e {C1}:tools/ci-plan/$f"),
+            format!("git show {C1}:tools/ci-plan/$f > \"$d/$f\""),
+            "python3 -I -B -c".to_owned(),
+            "sys.path.insert(0, p)".to_owned(),
+            format!("\"$d\" {C1};"),
+            "rm -rf \"$d\"".to_owned(),
+        ] {
+            assert!(command.contains(&part), "{part} in {command}");
+        }
+        for part in [
+            "git archive",
+            "ls-tree",
+            "git checkout",
+            "PYTHONPATH",
+            "cd ",
+            "*.py",
+        ] {
+            assert!(!command.contains(part), "{part} in {command}");
+        }
+    }
+
+    /// A real run of the planner command in a scratch repository: `python3 -I` puts neither the script's folder nor
+    /// `PYTHONPATH` on the path, so the base's own listed modules are imported only through the private folder. A
+    /// hostile `surfaces.py` in the working directory, an uncommitted edit to `tools/ci-plan` and `PYTHONPATH` change
+    /// nothing; an older planner without siblings still runs; a planner importing an unlisted sibling fails.
+    #[test]
+    fn a_real_planner_run_imports_only_its_commits_listed_modules() {
+        use std::process::Command;
+        if Command::new("python3").arg("-V").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let run = |program: &str, args: &[&str]| {
+            let out = Command::new(program)
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .env("PYTHONPATH", repo)
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let write = |path: &str, text: &str| {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let commit = |message: &str| {
+            assert!(run("git", &["add", "-A", "tools"]).0);
+            assert!(run("git", &["commit", "-qm", message]).0);
+            run("git", &["rev-parse", "HEAD"]).1.trim().to_owned()
+        };
+        assert!(run("git", &["init", "-q"]).0);
+        write(
+            "tools/ci-plan/plan.py",
+            "import json, publishing, surfaces\nprint('releases=' + json.dumps(surfaces.RELEASES if publishing.ON else []))\n",
+        );
+        write("tools/ci-plan/surfaces.py", "RELEASES = ['orbit-agent']\n");
+        write("tools/ci-plan/publishing.py", "ON = True\n");
+        write("tools/ci-plan/publishing.json", "{}\n");
+        let current = commit("a planner with its listed siblings");
+        assert!(
+            run(
+                "git",
+                &[
+                    "rm",
+                    "-q",
+                    "tools/ci-plan/surfaces.py",
+                    "tools/ci-plan/publishing.py"
+                ]
+            )
+            .0
+        );
+        write("tools/ci-plan/plan.py", "print('releases=[]')\n");
+        let older = commit("an older planner without siblings");
+        write(
+            "tools/ci-plan/plan.py",
+            "import extra\nprint('releases=[]')\n",
+        );
+        write("tools/ci-plan/extra.py", "\n");
+        let unlisted = commit("a planner importing an unlisted sibling");
+        // The checked-out tree and the environment try to answer instead.
+        write("surfaces.py", "RELEASES = ['orbit-gateway']\n");
+        write("publishing.py", "ON = False\n");
+        write("extra.py", "\n");
+        write(
+            "tools/ci-plan/surfaces.py",
+            "RELEASES = ['orbit-gateway']\n",
+        );
+
+        let (ok, out, err) = run("bash", &["-c", &runtime::planner_command(&current)]);
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), r#"releases=["orbit-agent"]"#);
+        let (ok, out, err) = run("bash", &["-c", &runtime::planner_command(&older)]);
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), "releases=[]");
+        let (ok, _, err) = run("bash", &["-c", &runtime::planner_command(&unlisted)]);
+        assert!(!ok && err.contains("No module named 'extra'"), "{err}");
+    }
+
+    /// Opt-in (`ORBIT_TEST_REAL_PLANNER=1`, run from a clean checkout): the exact planner command against this
+    /// repository's own commits. `ORBIT_TEST_PLANNER_BASES` lists `<commit>=<releases JSON>` pairs (default: HEAD with
+    /// no releases); each base's own planner must run from its objects and name exactly those releases.
+    #[test]
+    fn the_real_planner_runs_each_bases_own_modules() {
+        if std::env::var_os("ORBIT_TEST_REAL_PLANNER").is_none() {
+            return;
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let cases = std::env::var("ORBIT_TEST_PLANNER_BASES")
+            .unwrap_or_else(|_| format!("{}=[]", git(&["rev-parse", "HEAD"])));
+        for case in cases.split_whitespace() {
+            let (base, expected) = case.split_once('=').unwrap();
+            let base = git(&["rev-parse", "--verify", &format!("{base}^{{commit}}")]);
+            let out = std::process::Command::new("bash")
+                .args(["-c", &runtime::planner_command(&base)])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{base}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let releases = stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("releases="))
+                .unwrap_or_else(|| panic!("{base}: no releases in {stdout}"));
+            let got: Vec<String> = serde_json::from_str(releases).unwrap();
+            let want: Vec<String> = serde_json::from_str(expected).unwrap();
+            assert_eq!(got, want, "{base}");
+        }
     }
 
     /// A feature branch's commit: main's planner (from the recorded main commit, never the branch's own) finds nothing

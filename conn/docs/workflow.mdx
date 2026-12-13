@@ -5,7 +5,7 @@ description: "How to use sequence diagrams and architecture docs to design and f
 
 Conn spans a Rust server, a macOS GPUI client, a SwiftUI iPhone client, multiple coding-agent providers, and Orbit. When a multi-step flow feels flaky or inconsistent — such as thread creation, remote sub-agent wake-ups, profile sync conflicts, or Files panel navigation — jumping straight into code across three workspaces invites drift.
 
-This documentation site is designed to be edited **first**, just like Orbit's docs.
+Conn’s client and Server diagrams live under `conn/docs/flows/`. Paths below start in `conn/`.
 
 ## The loop: diagram first, then code
 
@@ -17,7 +17,7 @@ This documentation site is designed to be edited **first**, just like Orbit's do
     Edit the source `.mmd` file under `docs/flows/`. Update participant lanes, arrows, `alt`/`opt`/`loop`/`par` frames, and the `%%>` explanation lines until the intended contract is unambiguous — including failure, timeout, restart, and cancellation branches.
   </Step>
   <Step title="Rebuild the interactive chart data">
-    Run `python3 docs/flows/build.py` from the repo root. This compiles every placed `.mmd` chart into `docs/flows-data.js` while keeping raw Mermaid syntax valid in git diffs.
+    Run `python3 docs/flows/build.py` from `conn/`. This compiles every placed `.mmd` chart into `docs/flows-data.js` while keeping raw Mermaid syntax valid in git diffs.
   </Step>
   <Step title="Update the concept page and hand the diff to an agent">
     Update the matching page under `docs/concepts/` or `docs/apps/` so prose and diagram agree. An implementing agent can then read the exact `.mmd` contract and target the right crates without guessing protocol behavior.

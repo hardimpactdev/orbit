@@ -2044,4 +2044,234 @@ mod tests {
             .expect("missing panel returns Ok(None)");
         assert!(missing.is_none());
     }
+
+    /// The bound and unbound `GET /api/v1/conn/me` answers in the monorepo's `contracts/conn-me.json`, which
+    /// Orbit's HTTP tests assert against its own handler.
+    const CONN_ME_CONTRACT: &str = include_str!("../../../../contracts/conn-me.json");
+
+    /// Records each request with the Gateway URL it would go to, and answers from a queue.
+    struct ContractGateway {
+        sent: Mutex<Vec<(GatewayMethod, String, Option<String>)>>,
+        answers: Mutex<Vec<GatewayResponse>>,
+    }
+
+    impl GatewayTransport for ContractGateway {
+        fn send(
+            &self,
+            request: GatewayRequest,
+        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+            let base = url::Url::parse("https://gateway.orbit").unwrap();
+            assert!(
+                crate::gateway::is_allowed_conn_method(&request),
+                "{request:?}"
+            );
+            let url = crate::gateway::resolve_conn_url_with_base(&base, &request.path)
+                .expect("a Conn path");
+            self.sent
+                .lock()
+                .unwrap()
+                .push((request.method, url.to_string(), request.body));
+            let answer = self.answers.lock().unwrap().remove(0);
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    fn contract_gateway(answers: &[&serde_json::Value]) -> Arc<ContractGateway> {
+        let answers: Vec<(u16, &serde_json::Value)> =
+            answers.iter().map(|body| (200, *body)).collect();
+        contract_gateway_with(&answers)
+    }
+
+    fn contract_gateway_with(answers: &[(u16, &serde_json::Value)]) -> Arc<ContractGateway> {
+        Arc::new(ContractGateway {
+            sent: Mutex::new(Vec::new()),
+            answers: Mutex::new(
+                answers
+                    .iter()
+                    .map(|(status, body)| GatewayResponse {
+                        status: *status,
+                        body: body.to_string(),
+                    })
+                    .collect(),
+            ),
+        })
+    }
+
+    #[tokio::test]
+    async fn me_and_bind_decode_the_shared_conn_me_contract() {
+        let contract: serde_json::Value = serde_json::from_str(CONN_ME_CONTRACT).unwrap();
+        let gateway =
+            contract_gateway(&[&contract["unbound"], &contract["bound"], &contract["bound"]]);
+        let client = OrbitProfileClient::new(Arc::clone(&gateway) as Arc<dyn GatewayTransport>);
+
+        let unbound = client.me().await.expect("unbound /conn/me decodes");
+        assert_eq!(unbound.name, "phone");
+        assert!(unbound.profile.is_none(), "a null profile is no binding");
+        // Orbit's `/conn/me` names the node and its profile only.
+        assert_eq!((unbound.id, unbound.wireguard_ip.as_str()), (0, ""));
+        assert!(unbound.profile_channel.is_none());
+
+        let bound = client
+            .bind_profile(1)
+            .await
+            .expect("bound /conn/me/profile decodes");
+        let expected = OrbitProfile {
+            id: 1,
+            name: "home".to_owned(),
+            settings_version: 1,
+            updated_at: "2026-12-01T09:30:00+00:00".to_owned(),
+        };
+        assert_eq!(bound.profile.as_ref(), Some(&expected));
+        let again = client.me().await.expect("bound /conn/me decodes");
+        assert_eq!(
+            again, bound,
+            "PUT /conn/me/profile and GET /conn/me answer one node"
+        );
+
+        let sent = gateway.sent.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            [
+                (
+                    GatewayMethod::Get,
+                    "https://gateway.orbit/api/v1/conn/me".to_owned(),
+                    None
+                ),
+                (
+                    GatewayMethod::Put,
+                    "https://gateway.orbit/api/v1/conn/me/profile".to_owned(),
+                    Some(r#"{"profile_id":1}"#.to_owned()),
+                ),
+                (
+                    GatewayMethod::Get,
+                    "https://gateway.orbit/api/v1/conn/me".to_owned(),
+                    None
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn me_refuses_a_contract_answer_without_the_node_name() {
+        let mut contract: serde_json::Value = serde_json::from_str(CONN_ME_CONTRACT).unwrap();
+        contract["bound"]["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("name");
+        let mut wrong_profile: serde_json::Value = serde_json::from_str(CONN_ME_CONTRACT).unwrap();
+        wrong_profile["bound"]["data"]["profile"]["settings_version"] = json!("1");
+        for answer in [&contract["bound"], &wrong_profile["bound"]] {
+            let client = OrbitProfileClient::new(contract_gateway(&[answer]));
+            assert!(
+                matches!(client.me().await, Err(ProfileError::InvalidResponse { ref path }) if path == "/me"),
+                "{answer}"
+            );
+        }
+    }
+
+    /// The profile and settings answers in the monorepo's `contracts/conn-profiles.json`, which Orbit's HTTP tests
+    /// assert against its own handlers.
+    const CONN_PROFILES_CONTRACT: &str = include_str!("../../../../contracts/conn-profiles.json");
+
+    #[tokio::test]
+    async fn profile_client_decodes_the_shared_profiles_contract() {
+        let contract: serde_json::Value = serde_json::from_str(CONN_PROFILES_CONTRACT).unwrap();
+        let answer = |case: &str| {
+            (
+                u16::try_from(contract[case]["status"].as_u64().unwrap()).unwrap(),
+                &contract[case]["answer"],
+            )
+        };
+        let gateway = contract_gateway_with(&[
+            answer("create"),
+            answer("list"),
+            answer("settings_show"),
+            answer("settings_patch"),
+            answer("settings_conflict"),
+        ]);
+        let client = OrbitProfileClient::new(Arc::clone(&gateway) as Arc<dyn GatewayTransport>);
+        let home = OrbitProfile {
+            id: 1,
+            name: "home".to_owned(),
+            settings_version: 1,
+            updated_at: "2026-12-01T09:30:00+00:00".to_owned(),
+        };
+
+        assert_eq!(
+            client.create_profile("home").await.expect("create decodes"),
+            home
+        );
+        assert_eq!(client.profiles().await.expect("list decodes"), [home]);
+
+        let shown = client.settings(1).await.expect("settings decode");
+        assert_eq!((shown.profile_id, shown.version), (1, 1));
+        assert!(shown.workspaces.is_empty());
+        assert_eq!(shown.sections, Some(BTreeMap::new()));
+
+        let work = OrbitWorkspace {
+            project_keys: vec!["orbit".to_owned()],
+            ..ws("w1", "Work", "#336699")
+        };
+        let patched = client
+            .replace_workspaces(1, 0, std::slice::from_ref(&work))
+            .await
+            .expect("patch decodes");
+        assert_eq!((patched.profile_id, patched.version), (1, 2));
+        assert_eq!(patched.workspaces, [work]);
+        assert_eq!(
+            patched.sections.as_ref().and_then(|s| s.get("workspaces")),
+            Some(&SectionMeta {
+                version: 1,
+                updated_at: Some("2026-12-01T09:30:00+00:00".to_owned()),
+                updated_by: Some("phone".to_owned()),
+            })
+        );
+
+        assert!(matches!(
+            client.replace_workspaces(1, 0, &[]).await,
+            Err(ProfileError::VersionConflict)
+        ));
+
+        let sent = gateway.sent.lock().unwrap().clone();
+        let body = |index: usize| -> Option<serde_json::Value> {
+            sent[index]
+                .2
+                .as_deref()
+                .map(|body| serde_json::from_str(body).unwrap())
+        };
+        let base = "https://gateway.orbit/api/v1/conn";
+        let calls: Vec<(GatewayMethod, &str)> = sent
+            .iter()
+            .map(|(method, url, _)| (*method, url.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (GatewayMethod::Post, format!("{base}/profiles").as_str()),
+                (GatewayMethod::Get, format!("{base}/profiles").as_str()),
+                (
+                    GatewayMethod::Get,
+                    format!("{base}/profiles/1/settings").as_str()
+                ),
+                (
+                    GatewayMethod::Patch,
+                    format!("{base}/profiles/1/settings").as_str()
+                ),
+                (
+                    GatewayMethod::Patch,
+                    format!("{base}/profiles/1/settings").as_str()
+                ),
+            ]
+        );
+        assert_eq!(body(0).as_ref(), Some(&contract["create"]["request"]));
+        assert_eq!(body(1), None);
+        assert_eq!(
+            body(3).as_ref(),
+            Some(&contract["settings_patch"]["request"])
+        );
+        assert_eq!(
+            body(4).as_ref(),
+            Some(&contract["settings_conflict"]["request"])
+        );
+    }
 }

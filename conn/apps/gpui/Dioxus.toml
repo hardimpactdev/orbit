@@ -3,4 +3,4 @@ name = "ConnApp"
 
 [macos]
 identifier = "com.nckrtl.conn.dev"
-minimum_system_version = "13.0"
+minimum_system_version = "27.0"

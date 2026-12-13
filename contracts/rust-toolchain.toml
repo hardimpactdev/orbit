@@ -1,0 +1,6 @@
+# The toolchain of the contract crates' consumers (Conn: conn/rust-toolchain.toml and
+# conn/apps/server/rust-toolchain.toml). Orbit pins a newer one; the crates also build there.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

@@ -1,0 +1,229 @@
+name: Conn GPUI checks
+
+# The shared Rust core (conn/) on GitHub-hosted Linux, and the macOS GPUI desktop workspace
+# (conn/apps/gpui) with its `early_malloc_zone` and `sqlite_across_cef` integration tests on a
+# GitHub-hosted macOS runner. Nothing here signs, uses secrets or runs on the self-hosted
+# `conn-mac-release` runner, so pull requests from forks run it too.
+#
+# ci.yml calls this workflow when its plan (tools/ci-plan) selects the core or the desktop.
+
+on:
+  workflow_call:
+    inputs:
+      core:
+        description: Check the shared core workspace on Linux
+        type: boolean
+        default: true
+      core_packages:
+        description: Core packages to check, space-separated, or --workspace
+        type: string
+        default: --workspace
+      macos:
+        description: Check the GPUI desktop workspace on macOS
+        type: boolean
+        default: true
+      cold:
+        description: Skip cache restore
+        type: boolean
+        default: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same as `channel` in conn/rust-toolchain.toml and conn/apps/gpui/rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  core:
+    name: Shared Rust core
+    # A dispatch has no inputs and checks everything.
+    if: github.event_name == 'workflow_dispatch' || inputs.core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: conn
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - name: Configure Cargo for CI
+        run: |
+          cat > "$RUNNER_TEMP/ci-cargo.toml" <<'TOML'
+          [profile.dev.package."*"]
+          opt-level = 0
+          debug = false
+          TOML
+
+      - name: Restore Cargo
+        if: ${{ !inputs.cold }}
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            conn/target
+          key: conn-native-v3-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('conn/Cargo.lock') }}
+          restore-keys: conn-native-v3-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy and tests
+        env:
+          PACKAGES: ${{ inputs.core_packages || '--workspace' }}
+        run: |
+          set -euo pipefail
+          selection=()
+          if [[ "$PACKAGES" == --workspace ]]; then
+            selection=(--workspace)
+          else
+            read -ra packages <<< "$PACKAGES"
+            for package in "${packages[@]}"; do selection+=(-p "$package"); done
+          fi
+          cargo --config "$RUNNER_TEMP/ci-cargo.toml" clippy --locked "${selection[@]}" --all-targets -- -D warnings
+          cargo --config "$RUNNER_TEMP/ci-cargo.toml" test --locked "${selection[@]}" --no-run
+          cargo --config "$RUNNER_TEMP/ci-cargo.toml" test --locked "${selection[@]}"
+
+      - name: Save Cargo on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.cold && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            conn/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  macos:
+    name: GPUI desktop (macos-arm64)
+    if: github.event_name == 'workflow_dispatch' || inputs.macos
+    # GitHub-hosted, ephemeral and unsigned: no keychain, no secrets.
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "true"
+      CONN_REQUIRE_CEF_STRESS: "1"
+    steps:
+      - name: macOS 27 with its SDK
+        # Before checkout: the repository root exists, a job's default folder does not yet.
+        working-directory: .
+        run: |
+          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - name: Syntax-check early_malloc_zone.c
+        run: clang -fsyntax-only -Wall -Wextra -Werror conn/apps/gpui/crates/conn-web/native/early_malloc_zone.c
+
+      - name: Disk before the build
+        run: df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+
+      # The pinned CEF runtime (CEF_VERSION in crates/conn-web/src/archive.rs), cached by that file.
+      - name: Restore CEF
+        id: cef-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/conn-gpui-cef
+          key: conn-gpui-cef-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('conn/apps/gpui/crates/conn-web/src/archive.rs') }}
+
+      - name: Restore Cargo
+        if: ${{ !inputs.cold }}
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            conn/apps/gpui/target
+          # macOS 27 builds only: no target from an older macOS or its SDK.
+          key: conn-gpui-macos27-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('conn/apps/gpui/Cargo.lock') }}
+          restore-keys: conn-gpui-macos27-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+
+      # Cargo runs from the GPUI workspace so conn/.cargo/config.toml (LIBSQLITE3_FLAGS without
+      # Apple zone malloc) and conn/apps/gpui/rust-toolchain.toml apply. From the repository root,
+      # --manifest-path would read neither and build with Orbit's toolchain.
+      - name: Provision pinned CEF runtime
+        working-directory: conn/apps/gpui
+        env:
+          CONN_GPUI_CEF_DIR: ${{ runner.temp }}/conn-gpui-cef
+        run: cargo run --locked -p conn-web --example ensure_cef
+
+      - name: Run GPUI checks
+        env:
+          CONN_GPUI_CEF_DIR: ${{ runner.temp }}/conn-gpui-cef
+        run: conn/apps/gpui/scripts/check.sh --gpui-only
+
+      - name: Run early_malloc_zone and sqlite_across_cef integration tests
+        working-directory: conn/apps/gpui
+        env:
+          CONN_GPUI_CEF_DIR: ${{ runner.temp }}/conn-gpui-cef
+        run: cargo test --locked -p conn-web --test early_malloc_zone --test sqlite_across_cef
+
+      - name: Disk after the build
+        if: always()
+        run: df -h "$GITHUB_WORKSPACE"
+
+      - name: Save CEF
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cef-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/conn-gpui-cef
+          key: ${{ steps.cef-cache.outputs.cache-primary-key }}
+
+      - name: Save Cargo on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.cold && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            conn/apps/gpui/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # The caller sees one result for this workflow. Each requested job must have run and passed.
+  checks:
+    name: Conn GPUI checks
+    if: always()
+    needs: [core, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every requested check
+        env:
+          CORE: ${{ needs.core.result }}
+          MACOS: ${{ needs.macos.result }}
+          WANT_CORE: ${{ github.event_name == 'workflow_dispatch' || inputs.core }}
+          WANT_MACOS: ${{ github.event_name == 'workflow_dispatch' || inputs.macos }}
+        run: |
+          set -eu
+          if [ "$WANT_CORE" = true ]; then test "$CORE" = success; else test "$CORE" = skipped; fi
+          if [ "$WANT_MACOS" = true ]; then test "$MACOS" = success; else test "$MACOS" = skipped; fi

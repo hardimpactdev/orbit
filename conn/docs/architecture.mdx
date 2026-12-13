@@ -3,10 +3,10 @@ title: "Architecture"
 description: "How the Conn monorepo separates shared Rust core, macOS GPUI desktop, SwiftUI iPhone, and Linux-independent Rust server."
 ---
 
-Conn is organized as a **single monorepo** containing **three independent Cargo workspaces** plus one **SwiftUI Xcode project**. Keeping separate workspaces is deliberate: Linux and musl releases of `conn-server` never compile or resolve macOS GPUI, AppKit, or CEF dependencies, while both Desktop and iOS share one GPUI-free Rust core.
+The `conn/` directory contains the shared Rust core, separate Desktop and Server workspaces, and the SwiftUI Xcode project. Keeping separate workspaces is deliberate: Linux and musl releases of `conn-server` never compile or resolve macOS GPUI, AppKit, or CEF dependencies, while both Desktop and iOS share one GPUI-free Rust core.
 
 ```text
-conn (monorepo root)
+conn/ (Conn product root)
 ├── crates/                     # Workspace 1: Shared GPUI-free Rust core (Desktop + iOS)
 │   ├── conn-client             # Dedicated Tokio WebSocket RPC client (/ws?orchestrationProtocol=2)
 │   ├── conn-state              # Pure Rust reducers for workspaces, threads, turns, and panels
@@ -50,7 +50,7 @@ Every client action — whether started from Conn Desktop, Conn iPhone, or an MC
 
 ### 1. Wire contract ownership (`conn-ws` & `conn-contract`)
 
-The server workspace owns the canonical protocol types (`apps/server/crates/conn-contract`) and Effect 4 RPC wire framing (`apps/server/crates/conn-ws`). Both the root shared core (`crates/`) and Desktop (`apps/gpui/`) import them by relative path. Any protocol change starts in `conn-contract` or `conn-ws` and must preserve compatibility with installed clients and saved SQLite state.
+The server workspace owns the canonical protocol types (`apps/server/crates/conn-contract`) and Effect 4 RPC wire framing (`apps/server/crates/conn-ws`). Both the Conn shared core (`crates/`) and Desktop (`apps/gpui/`) import them by relative path. Any protocol change starts in `conn-contract` or `conn-ws` and must preserve compatibility with installed clients and saved SQLite state.
 
 ### 2. Non-blocking UI threads on both clients
 
@@ -68,3 +68,5 @@ Heavy native runtimes are isolated and loaded only when needed so idle memory st
 ### 4. Orbit integration without credentials on disk
 
 When a Mac, iPhone, or Linux server is an **Orbit** node, it reaches `https://gateway.orbit` over WireGuard with plain HTTPS and **no bearer token** (Orbit identifies nodes by WireGuard peer IP). Both HTTPS (`OrbitGateway`) and Orbit NATS WebSockets verify TLS natively through `rustls-platform-verifier`, trusting the Orbit Root CA installed in the macOS Keychain, iOS trust store, or Linux OS store. Held sessions for linked Conn servers live in memory and never touch disk or logs.
+
+Orbit owns the [Gateway architecture](https://github.com/hardimpactdev/orbit/blob/main/docs/architecture.mdx) and [Gateway API](https://github.com/hardimpactdev/orbit/blob/main/docs/api/overview.mdx). Conn owns the [Server wire protocol](/reference/wire-protocol).

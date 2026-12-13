@@ -1,0 +1,117 @@
+{
+  "url": "https://api.github.com/repos/hardimpactdev/orbit/releases/7700",
+  "html_url": "https://github.com/hardimpactdev/orbit/releases/tag/untagged-0f1e2d3c",
+  "assets_url": "https://api.github.com/repos/hardimpactdev/orbit/releases/7700/assets",
+  "upload_url": "https://uploads.github.com/repos/hardimpactdev/orbit/releases/7700/assets{?name,label}",
+  "tarball_url": null,
+  "zipball_url": null,
+  "id": 7700,
+  "node_id": "RE_kwDO7700",
+  "tag_name": "conn-server-v0.7.5",
+  "target_commitish": "main",
+  "name": "conn-server 0.7.5",
+  "body": "Draft: waiting for the signed macOS app from run 9001.",
+  "draft": true,
+  "prerelease": false,
+  "immutable": false,
+  "created_at": "2026-12-12T10:38:30Z",
+  "published_at": null,
+  "updated_at": "2026-12-12T10:50:00Z",
+  "author": {
+    "login": "github-actions[bot]",
+    "id": 41898282,
+    "node_id": "MDM6Qm90NDE4OTgyODI=",
+    "type": "Bot",
+    "site_admin": false
+  },
+  "assets": [
+    {
+      "url": "https://api.github.com/repos/hardimpactdev/orbit/releases/assets/8000",
+      "id": 8000,
+      "node_id": "RA_kwDO8000",
+      "name": "conn-server-0.7.5-linux-x64.tar.gz",
+      "label": "",
+      "uploader": {
+        "login": "github-actions[bot]",
+        "id": 41898282,
+        "node_id": "MDM6Qm90NDE4OTgyODI=",
+        "type": "Bot",
+        "site_admin": false
+      },
+      "content_type": "application/octet-stream",
+      "state": "uploaded",
+      "size": 44,
+      "digest": "sha256:2723a0bb5c21a72f769e394402e8e672c658da8f455c5ad1dd44c4a95e9516bb",
+      "download_count": 0,
+      "created_at": "2026-12-12T10:39:00Z",
+      "updated_at": "2026-12-12T10:39:00Z",
+      "browser_download_url": "https://github.com/hardimpactdev/orbit/releases/download/untagged-0f1e2d3c/conn-server-0.7.5-linux-x64.tar.gz"
+    },
+    {
+      "url": "https://api.github.com/repos/hardimpactdev/orbit/releases/assets/8001",
+      "id": 8001,
+      "node_id": "RA_kwDO8001",
+      "name": "conn-server-0.7.5-linux-x64.tar.gz.sha256",
+      "label": "",
+      "uploader": {
+        "login": "github-actions[bot]",
+        "id": 41898282,
+        "node_id": "MDM6Qm90NDE4OTgyODI=",
+        "type": "Bot",
+        "site_admin": false
+      },
+      "content_type": "application/octet-stream",
+      "state": "uploaded",
+      "size": 51,
+      "digest": "sha256:e8ac1c7c54c67e8e53e3c1f9b2fe610c8f315b882f9fa71968a75afdb22918a4",
+      "download_count": 0,
+      "created_at": "2026-12-12T10:39:00Z",
+      "updated_at": "2026-12-12T10:39:00Z",
+      "browser_download_url": "https://github.com/hardimpactdev/orbit/releases/download/untagged-0f1e2d3c/conn-server-0.7.5-linux-x64.tar.gz.sha256"
+    },
+    {
+      "url": "https://api.github.com/repos/hardimpactdev/orbit/releases/assets/8002",
+      "id": 8002,
+      "node_id": "RA_kwDO8002",
+      "name": "conn-server-0.7.5-macos-arm64.zip",
+      "label": "",
+      "uploader": {
+        "login": "release-maintainer",
+        "id": 1001,
+        "node_id": "U_kgDO1001",
+        "type": "User",
+        "site_admin": false
+      },
+      "content_type": "application/octet-stream",
+      "state": "uploaded",
+      "size": 43,
+      "digest": "sha256:d6d6d847df6871fd3e0aea589c7bc10f6b4c13a0da51e9c99829257c08e88b73",
+      "download_count": 0,
+      "created_at": "2026-12-12T10:39:00Z",
+      "updated_at": "2026-12-12T10:39:00Z",
+      "browser_download_url": "https://github.com/hardimpactdev/orbit/releases/download/untagged-0f1e2d3c/conn-server-0.7.5-macos-arm64.zip"
+    },
+    {
+      "url": "https://api.github.com/repos/hardimpactdev/orbit/releases/assets/8003",
+      "id": 8003,
+      "node_id": "RA_kwDO8003",
+      "name": "conn-server-0.7.5-macos-arm64.zip.sha256",
+      "label": "",
+      "uploader": {
+        "login": "release-maintainer",
+        "id": 1001,
+        "node_id": "U_kgDO1001",
+        "type": "User",
+        "site_admin": false
+      },
+      "content_type": "application/octet-stream",
+      "state": "uploaded",
+      "size": 50,
+      "digest": "sha256:a5eb550950cc977d720bce4494cedf562db7e4b089285e6815b3654eea8f04d7",
+      "download_count": 0,
+      "created_at": "2026-12-12T10:39:00Z",
+      "updated_at": "2026-12-12T10:39:00Z",
+      "browser_download_url": "https://github.com/hardimpactdev/orbit/releases/download/untagged-0f1e2d3c/conn-server-0.7.5-macos-arm64.zip.sha256"
+    }
+  ]
+}
