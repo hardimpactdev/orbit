@@ -30,6 +30,11 @@ CONFIG = {".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolcha
 # feature-enabled clippy and tests; every orbit-core-yaml change selects them too.
 CORE_YAML = "orbit-core-yaml"
 NIGHTLY_SOURCES = "crates/core-yaml/src/bin/nightly/"
+# Files the agent provisions a node with live in crates/agent/assets; node/ keeps only its map. Anything else
+# added under node/ runs the agent's tests, whose provisioning shell guard reads every file there, and releases
+# nothing.
+AGENT = "orbit-agent"
+NODE_FILES = "node/"
 TEST_CONFIG = {"clippy.toml", ".clippy.toml", ".config/nextest.toml", ".github/workflows/ci.yml"}
 INCLUDE = re.compile(
     r'\binclude_(?:str|bytes)!\s*\(\s*'
@@ -245,6 +250,8 @@ def plan(current, base, changed, full=False):
         release.add("orbit-gateway")
     all_tests = bool(changed & (CONFIG | TEST_CONFIG | {"Cargo.toml", "Cargo.lock"}))
     all_tests |= full or any(p.startswith("tools/ci-plan/") for p in changed)
+    if any(p.startswith(NODE_FILES) and not p.endswith(".md") for p in changed):
+        sources.add(AGENT)
     if all_tests:
         sources.update(current.paths)
     if changed & CONFIG:
