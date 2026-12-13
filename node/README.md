@@ -1,6 +1,6 @@
 # Node files
 
-The agent embeds these files and installs them when applying a role. Its configuration templates live with the agent in [`crates/agent/assets/`](../crates/agent/assets); this folder keeps only this map. The agent runs no shell scripts to provision a node. It fills in `{{name}}` placeholders in templates. Role-managed paths and services use `ORBIT_NAME_PREFIX`, which defaults to `orbit`.
+The agent embeds these files. Its configuration templates live with the agent in [`crates/agent/assets/`](../crates/agent/assets); this folder keeps only this map. The role templates are installed when a role is applied, with their `{{name}}` placeholders filled in. The FrankenPHP template is not a role file: `instance.start` writes it into each Instance container, filling in its `__ORBIT_PROXY__`, `__ORBIT_PORT__`, `__ORBIT_SITE__` and `__ORBIT_METRICS_PORT__` placeholders. Role-managed paths and services use `ORBIT_NAME_PREFIX`, which defaults to `orbit`.
 
 | File | Used by | Becomes |
 | --- | --- | --- |
@@ -55,7 +55,11 @@ Each Instance is the container `instance-<id>`. When it attaches a server, it ge
 | `crates/docker` | Managed database and process containers, images, and volumes through the Docker Engine API |
 | `crates/firewall` | Host firewall policy and operator rules through kernel netlink |
 
-Packages and users go through `apt-get`, `useradd` and the like with fixed arguments; downloads, the runtime and Caddy installs, the container host's removal, the Instance image recipe, the shared package cache and `zram` swap are Rust in the agent. No role step runs a shell; `crates/agent/tests/provisioning_shell.rs` fails on a new one.
+Packages and users go through `apt-get`, `useradd` and the like with fixed arguments; downloads, the runtime and Caddy installs, the container host's removal, the Instance image recipe, the shared package cache and `zram` swap are Rust in the agent. No role step runs a shell; `crates/agent/tests/provisioning_shell.rs` fails on a new one in the code that provisions a node.
+
+### The Schedule run reporter (a Schedules runtime payload)
+
+When the container host converges, it also installs the Schedule run reporter in each running development container that has a Schedule, and starts it with `systemctl daemon-reload` and `systemctl enable --now` as separate commands. The reporter belongs to Schedules, not to the role: the shell script `/etc/<prefix>/schedule-reports.sh`, run by the oneshot `<prefix>-schedule-reports.service` (`ExecStart=/bin/sh /etc/<prefix>/schedule-reports.sh …`), which the path unit `<prefix>-schedule-reports.path` starts when a Schedule run ends or the agent makes its socket anew. The script hands each run's record to the agent. It is Schedules' runtime code, so the provisioning shell guard names it as Schedules' payload and does not scan it; the role code that installs and starts it is scanned.
 
 ### `zram` swap (app-prod)
 
