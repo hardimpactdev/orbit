@@ -10,6 +10,7 @@ nckrtl/conn#227. The generator checks the pinned document. For a Gateway change,
 | `CONTRACT.md` | How the 46 operations of release 2214 map onto Orbit's document, and what Conn code really calls. |
 | `src/types.rs` | Generated serde types (typify) for every schema those operations use. |
 | `src/ops.rs` | Generated: one struct per operation, implementing `GatewayOperation`, and `UNSUPPORTED_OPERATION_IDS`. |
+| `src/held_session.rs` | Hand-written: the transport-free held-session read (`conn-environment-session`, then its `conn.session_hold` Operation) that `conn-orbit` and `conn-server` drive. |
 | `src/bin/gen.rs` | The generator, behind the `gen` feature. |
 
 No HTTP client. A caller builds an operation value and sends it through its own transport:

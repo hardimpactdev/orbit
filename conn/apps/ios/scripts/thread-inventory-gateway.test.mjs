@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  ASLEEP_CODE, CURRENT, INTERRUPTED_CODE, INTERRUPTED_ERROR, LEGACY_PAIRING_V0, createGateway,
-  toResponse,
+  ASLEEP_CODE, CANCELLED_CODE, CANCELLED_ERROR, CURRENT, INTERRUPTED_CODE, INTERRUPTED_ERROR,
+  LEGACY_PAIRING_V0, NODE, createGateway, toResponse,
 } from "./thread-inventory-gateway.mjs";
 
 const TOKEN = (id) => "synthetic-held-" + id + "-0f0f";
@@ -179,6 +179,82 @@ test("a Gateway restart interrupts a running hold", async () => {
   assert.equal(ended.error_code, INTERRUPTED_CODE);
   assert.equal(ended.error, INTERRUPTED_ERROR);
   assert.equal((await session(g, "linked")).status, 202, "repeat the session GET to hold again");
+});
+
+// The producer's identity fields: Uuid::new_v4 ids, the Instance's node, the public input without
+// consumer_identity, held_id from the held row (not the Operation sequence) and its result.
+test("hold Operations carry the producer's identity fields", async () => {
+  const { g } = gateway({ servers: { ...SERVERS,
+    other: { kind: "instance", instanceId: 23, label: "Other", url: "http://127.0.0.1:41004/", node: "second-node" } } });
+  g.setFleetState("stopped");
+  const wake = (await g.handle("POST", "/api/v1/instances/19/wake")).body.data;
+  await show(g, wake.id);
+  const first = (await session(g, "linked")).body.data;
+  const second = (await session(g, "other")).body.data;
+  for (const op of [wake, first, second]) {
+    assert.match(op.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/, "a v4 UUID");
+    assert.ok(!Number.isNaN(Date.parse(op.created_at)));
+    assert.match(op.created_at, /\+00:00$/, "chrono's RFC 3339 offset");
+  }
+  assert.equal(new Set([wake.id, first.id, second.id]).size, 3);
+  assert.deepEqual([wake.node, first.node, second.node], [NODE, NODE, "second-node"]);
+  assert.deepEqual(first.input, { held_id: 1, instance_id: 19, consumer: "phone" },
+    "a wake Operation does not advance held_id");
+  assert.deepEqual(second.input, { held_id: 2, instance_id: 23, consumer: "phone" });
+  for (const op of [first, second]) assert.equal(op.input.consumer_identity, undefined);
+  const instances = (await g.handle("GET", "/api/v1/instances")).body.data;
+  assert.deepEqual(instances.map((i) => i.node), [NODE, "second-node"], "rows and Operations agree");
+
+  const done = (await show(g, first.id)).body.data;
+  assert.equal(done.status, "succeeded");
+  assert.deepEqual(Object.keys(done.result).sort(), ["consumer", "instance_id", "session_id"]);
+  assert.equal(done.result.instance_id, done.input.instance_id);
+  assert.equal(done.result.consumer, done.input.consumer);
+  assert.match(done.result.session_id, UUID);
+  assert.deepEqual(g.operations().map((op) => op.id), [wake.id, first.id, second.id]);
+});
+
+test("a cancelled hold reads cancelled, cannot be cancelled again, and a new read starts again", async () => {
+  const t = gateway({ polls: 3 });
+  const { g } = t;
+  const op = (await session(g, "linked")).body.data;
+  const cancel = (id) => g.handle("POST", `/api/v1/operations/${id}/cancel`);
+  const accepted = await cancel(op.id);
+  assert.equal(accepted.status, 202);
+  assert.equal(accepted.body.data.status, "running", "the run stops at its next step");
+  const ended = (await show(g, op.id)).body.data;
+  assert.equal(ended.status, "cancelled");
+  assert.equal(ended.error_code, CANCELLED_CODE);
+  assert.equal(ended.error, CANCELLED_ERROR);
+  assert.equal(ended.result, null);
+  assert.equal(ended.poll_after_seconds, null);
+  assert.deepEqual(ended.progress.map((p) => p.state), ["cancelled"]);
+  const again = await cancel(op.id);
+  assert.deepEqual([again.status, again.body.error.code], [409, "operation.already_finished"]);
+  const unknown = await cancel("00000000-0000-4000-8000-000000000099");
+  assert.deepEqual([unknown.status, unknown.body.error.code], [404, "not_found"]);
+  const next = (await session(g, "linked")).body.data;
+  assert.notEqual(next.id, op.id, "a cancelled hold is not replayed");
+  assert.equal(next.input.held_id, 2);
+  assert.equal(g.state.sleepingConnectionAttempts, 0);
+  assertNoSecrets(t);
+});
+
+test("a refused environment answers every read until allowed, and starts no Operation", async () => {
+  const t = gateway();
+  const { g } = t;
+  const details = { consumer_node: { name: "phone" }, serving_node: { name: NODE } };
+  g.refuse("linked", 403, "node_access.required", "Node access is required.", details);
+  for (let i = 0; i < 3; i++) {
+    const answer = await session(g, "linked");
+    assert.equal(answer.status, 403);
+    assert.deepEqual(answer.body.error, { code: "node_access.required", message: "Node access is required.", details });
+  }
+  assert.deepEqual(g.operations(), [], "a refusal starts no hold");
+  assert.equal((await session(g, "primary")).status, 200, "only that environment is refused");
+  g.allow("linked");
+  assert.equal((await session(g, "linked")).status, 202);
+  assertNoSecrets(t);
 });
 
 // The session route's refusals the iPhone app must handle; the first four are in conn-session.json.

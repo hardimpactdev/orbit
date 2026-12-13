@@ -65,6 +65,16 @@ cargo command.
 - **Contracts workspace and Cargo boundaries** for this workspace, its crates, the boundary
   check, or any `Cargo.toml`/`Cargo.lock`: the checks below, from this folder.
 
+`conn-gateway-api` stays a standalone workspace with its own lockfile. The shared core's
+`conn-orbit` and the Server's `conn-server` use its library by path, with `gen` off, so only
+`serde` and `serde_json` come with it, and each consuming workspace (core, Desktop, Server) locks
+it in its own `Cargo.lock`. Its library sources and manifest select the API job and, through
+those graphs, the core, Desktop, iPhone and Server checks. So does every other file in the
+crate: the generator (`src/bin/gen.rs`) writes the library's checked-in `src/types.rs` and
+`src/ops.rs` from `operations.txt`, `openapi.source` and the `docs/openapi.json` it names, and
+Cargo counts its tests, prose and lockfile in the same path package. `docs/openapi.json` selects
+those users too. Unrelated prose stays narrow, alone or beside such a change.
+
 None of these files is a release input. The Gateway includes the fixtures only from inline test
 modules, so a fixture change runs Orbit's tests but publishes nothing.
 

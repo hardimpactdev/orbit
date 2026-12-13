@@ -2536,6 +2536,48 @@ impl ConnApp {
         self.pair_waits().get(environment_id).copied()
     }
 
+    /// Test helper: whether a held-session read for `environment_id` is in flight.
+    #[cfg(test)]
+    pub(crate) fn pairing_for_test(&self, environment_id: &str) -> bool {
+        self.linked.pairing.contains(environment_id)
+    }
+
+    /// Test helper: how many pairings of `environment_id` failed in a row, if any.
+    #[cfg(test)]
+    pub(crate) fn pair_failures_for_test(&self, environment_id: &str) -> Option<u32> {
+        self.linked
+            .pair_failures
+            .get(environment_id)
+            .map(|failure| failure.attempts)
+    }
+
+    /// Test helper: pairs `environment_id` through `pair_linked` when the planner plans that
+    /// pairing now, as `sync_linked_environments` does with Orbit sync on (it is off in tests).
+    /// Returns whether it started.
+    #[cfg(test)]
+    pub(crate) fn pair_planned_for_test(
+        &mut self,
+        environment_id: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if !self
+            .planned_pairings_for_test()
+            .iter()
+            .any(|id| id == environment_id)
+        {
+            return false;
+        }
+        let Some(target) = self
+            .linked_targets()
+            .into_iter()
+            .find(|target| target.server_id == environment_id)
+        else {
+            return false;
+        };
+        self.pair_linked(target.server_id, target.label, cx);
+        true
+    }
+
     #[cfg(feature = "automation")]
     pub(crate) fn automation_connect_saved(
         &mut self,

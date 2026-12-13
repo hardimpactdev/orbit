@@ -680,6 +680,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "conn-gateway-api"
+version = "0.7.2"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "conn-mcp"
 version = "0.7.5"
 dependencies = [
@@ -859,6 +867,7 @@ dependencies = [
  "conn-devices",
  "conn-engine",
  "conn-files",
+ "conn-gateway-api",
  "conn-mcp",
  "conn-preview",
  "conn-provider",

@@ -43,6 +43,8 @@ pub(crate) struct OrbitSyncState {
     pub(crate) sessions: OrbitSessionStore,
     pub(crate) active_server_id: Option<String>,
     pub(crate) connecting_server_id: Option<String>,
+    /// Counts the held-session reads `connect_orbit_target` starts; only the latest may connect.
+    pub(crate) target_read_generation: u64,
     pub(crate) waking_instance_id: Option<i64>,
     pub(crate) notice: Option<String>,
     pub(crate) workspaces: Vec<OrbitWorkspace>,
@@ -90,6 +92,7 @@ impl Default for OrbitSyncState {
             sessions,
             active_server_id: None,
             connecting_server_id: None,
+            target_read_generation: 0,
             waking_instance_id: None,
             notice: None,
             workspaces,
@@ -883,9 +886,54 @@ pub(crate) async fn force_push_profile_sections(
 pub(crate) async fn orbit_held_session(
     server_id: String,
 ) -> Result<conn_desktop::orbit::OrbitHeldSession, ProfileError> {
+    #[cfg(test)]
+    if let Some(transport) = held_session_gateway::scripted(&server_id) {
+        return OrbitFleetClient::new(transport)
+            .held_session(&server_id)
+            .await;
+    }
     let client =
         OrbitFleetClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
     client.held_session(&server_id).await
+}
+
+/// Test seam: a scripted Gateway for one environment's held-session read. The app's entry points
+/// still go through [`orbit_held_session`] and the shared [`OrbitFleetClient::held_session`];
+/// only the transport under them is replaced. Keyed by environment, so parallel tests that use
+/// distinct ids never share a script.
+#[cfg(test)]
+pub(crate) mod held_session_gateway {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use conn_desktop::orbit::GatewayTransport;
+
+    type Scripts = Mutex<HashMap<String, Arc<dyn GatewayTransport>>>;
+
+    static SCRIPTS: std::sync::LazyLock<Scripts> = std::sync::LazyLock::new(Scripts::default);
+
+    /// Routes `environment_id`'s held-session reads to `transport` until [`clear`].
+    pub(crate) fn install(environment_id: &str, transport: Arc<dyn GatewayTransport>) {
+        SCRIPTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(environment_id.to_owned(), transport);
+    }
+
+    pub(crate) fn clear(environment_id: &str) {
+        SCRIPTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(environment_id);
+    }
+
+    pub(super) fn scripted(environment_id: &str) -> Option<Arc<dyn GatewayTransport>> {
+        SCRIPTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(environment_id)
+            .cloned()
+    }
 }
 
 /// Refreshes only the Orbit Nodes & Instances fleet from `gateway.orbit` (called on Orbit NATS

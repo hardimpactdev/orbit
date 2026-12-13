@@ -14,8 +14,11 @@
 #    examples are conn-session.json's answers, and its replay provisioning answers
 #    realtime-auth.json.
 # 4. Conn's side: conn-gateway-api generated from the served copy (`--document`) is exactly the
-#    checked-in src/, and its tests decode every fixture with the generated types. conn-orbit's
-#    hand-written clients (OrbitProfileClient, the realtime grant request) decode the same fixtures.
+#    checked-in src/, and its tests decode every fixture with the generated types; its shared
+#    held-session machine (tests/held_session.rs) reads conn-session.json's held, pending,
+#    succeeded, failed, cancelled and refusal answers. conn-orbit's hand-written clients
+#    (OrbitProfileClient, the realtime grant request) and its held-session read over that machine
+#    decode the same fixtures.
 #    The iPhone app's Gateway mock (conn/apps/ios/scripts/thread-inventory-gateway.mjs) answers
 #    conn-session.json: its one comparison test runs on the node on PATH.
 # 5. Negative (in temp copies, never in the checkout):
@@ -155,7 +158,12 @@ expect_ran "$work/gateway-api.log" \
   profile_operations_decode_the_shared_contract \
   realtime_auth_asks_for_replay_and_decodes_the_grant \
   conn_environment_session_decodes_the_held_and_operation_contract \
-  conn_environment_session_decodes_every_documented_failure
+  conn_environment_session_decodes_every_documented_failure \
+  held_200_returns_the_validated_session \
+  pending_202_follows_the_operation_then_reads_again \
+  session_pending_409_retries_within_one_deadline \
+  failed_and_cancelled_operations_end_the_read \
+  refusals_are_terminal_and_kept_apart
 echo "   unsupported (not generated, mapped in CONTRACT.md):" \
   "$(grep -c '^unsupported ' "$crate/operations.txt") ids, of them still called by Conn code:"
 sed -n 's/^unsupported \([^ ]*\) *# GAP: \(.*\)$/     GAP \1: \2/p' "$crate/operations.txt"
@@ -165,6 +173,10 @@ conn_orbit_tests=(
   profile::tests::me_refuses_a_contract_answer_without_the_node_name
   profile::tests::profile_client_decodes_the_shared_profiles_contract
   realtime::tests::grant_requests_decode_the_shared_realtime_auth_contract
+  held_session::tests::pending_accepted_completed_then_ready
+  held_session::tests::repeated_session_pending_retries_every_2_s
+  held_session::tests::failed_and_cancelled_operations_are_distinct_ends
+  held_session::tests::refusals_keep_their_status_and_code_and_are_not_retried
 )
 CARGO_TARGET_DIR="$conn_target" run_in "$repo/conn" test --locked "${jobs[@]}" -p conn-orbit --lib -- \
   --exact "${conn_orbit_tests[@]}" >"$work/conn-orbit.log" 2>&1 ||

@@ -16,6 +16,9 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
+use conn_gateway_api::held_session::{
+    self, HeldSessionFlow, HoldError, HoldTarget, Mismatch, Stage, Step,
+};
 use conn_source_control::Secret;
 use laravel::http::client::Client;
 use serde_json::{Value, json};
@@ -95,6 +98,29 @@ pub(crate) struct HeldSession {
     pub(crate) expires_at_ms: u64,
 }
 
+/// Why a held-session read ended without a session: the shared policy's typed end, or this
+/// transport's own. It holds statuses, validated codes and Operation UUIDs, never a body, a
+/// message from outside or a bearer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HeldReadError {
+    /// The environment id cannot name an environment (empty, too long, or with whitespace).
+    Target,
+    /// A request did not reach the Gateway, or its answer was too large.
+    Unreachable,
+    /// The policy ended the read: a refusal, a failed or cancelled Operation, an identity or
+    /// shape check, or the deadline.
+    Hold(HoldError),
+    /// The session's end has timestamp characters but is not a time this version reads.
+    ExpiresAt,
+}
+
+impl HeldReadError {
+    /// The read ran out of time: a caller with time left may read again.
+    pub(crate) fn timed_out(&self) -> bool {
+        matches!(self, Self::Hold(HoldError::TimedOut { .. }))
+    }
+}
+
 /// A Gateway transport: `(method, absolute API path)` to `(status, body)`, or `Err` when
 /// the Gateway could not be reached.
 pub type Transport = Arc<
@@ -134,7 +160,10 @@ pub(crate) fn protected_gateway_url(url: &str) -> bool {
 /// The transport for held sessions: `gateway_url` must be protected, requests never go
 /// through `HTTP_PROXY`/`ALL_PROXY` (an answer holds a bearer), and `client`, when given, is
 /// a managed target's lab-CA client (which bypasses proxies too).
-fn held_transport(gateway_url: &str, client: Option<Client>) -> Result<Transport, String> {
+pub(crate) fn held_transport(
+    gateway_url: &str,
+    client: Option<Client>,
+) -> Result<Transport, String> {
     if !protected_gateway_url(gateway_url) {
         return Err(format!(
             "the Orbit Gateway address {gateway_url} is neither https nor this machine"
@@ -285,53 +314,52 @@ impl Gateway {
         Ok(environments)
     }
 
-    /// This Node's held session on `environment_id`. Without one the Gateway opens it in an
-    /// Operation (202): that is followed, then the session read again.
+    /// This Node's held session on `environment_id`, read by the shared held-session policy
+    /// (`conn_gateway_api::held_session`). This is only its transport: each request is bounded
+    /// by the time the policy gives it, each wait sleeps on the tokio clock, and the status goes
+    /// to the policy as the Gateway sent it. The whole read ends within `limit`, at most
+    /// [`held_session::MAX_DEADLINE`]. Dropping the future cancels the request or wait in
+    /// flight. It never wakes an Instance and never pairs.
     pub(crate) async fn held_session(
         &self,
         environment_id: &str,
-    ) -> Result<HeldSession, GatewayError> {
-        let path = format!(
-            "/api/v1/conn/environments/{}/session",
-            conn_support::ids::encode_component(environment_id)
-        );
-        let mut data = self.call("GET", path.clone()).await?;
-        // At most two Operations: a session that ended between the two reads opens once more.
-        for _ in 0..2 {
-            if data["access_token"].is_string() {
-                break;
-            }
-            self.settle(data).await?;
-            data = self.call("GET", path.clone()).await?;
-        }
-        let token_type_ok = data["token_type"]
-            .as_str()
-            .is_none_or(|t| t.eq_ignore_ascii_case("bearer"));
-        // `null` is a session without an end; an end this version cannot read is refused.
-        let expires_at_ms = match data.get("expires_at") {
-            Some(Value::Null) => Some(NO_EXPIRY_MS),
-            Some(Value::String(at)) => conn_support::time::millis_from_iso(at)
-                .and_then(|ms| u64::try_from(ms).ok())
-                .map(|ms| ms.min(NO_EXPIRY_MS)),
-            _ => None,
+        limit: Option<Duration>,
+    ) -> Result<HeldSession, HeldReadError> {
+        let now = || tokio::time::Instant::now().into_std();
+        let target = HoldTarget::new(environment_id).ok_or(HeldReadError::Target)?;
+        let mut flow = HeldSessionFlow::new(target, now(), limit);
+        let mut step = flow.start(now());
+        let held = loop {
+            step = match step {
+                Step::Send(request) => {
+                    let sent = (self.transport)(request.method.as_str(), request.path_and_query);
+                    match tokio::time::timeout(request.timeout, sent).await {
+                        Ok(Ok((status, body))) => flow.on_response(now(), status, body.as_bytes()),
+                        // The transport's text is not kept: it can name the address only.
+                        Ok(Err(_)) => return Err(HeldReadError::Unreachable),
+                        Err(_) => flow.on_timed_out(now()),
+                    }
+                }
+                Step::Wait(wait) => {
+                    tokio::time::sleep(wait).await;
+                    flow.on_waited(now())
+                }
+                Step::Done(done) => break done.map_err(HeldReadError::Hold)?,
+            };
         };
-        match (
-            data["environment_id"].as_str(),
-            data["url"].as_str(),
-            data["access_token"].as_str().and_then(Secret::non_empty),
+        // `None` is a session without an end; an end this version cannot read is refused.
+        let expires_at_ms = match &held.expires_at {
+            None => NO_EXPIRY_MS,
+            Some(at) => conn_support::time::millis_from_iso(at)
+                .and_then(|ms| u64::try_from(ms).ok())
+                .map(|ms| ms.min(NO_EXPIRY_MS))
+                .ok_or(HeldReadError::ExpiresAt)?,
+        };
+        Ok(HeldSession {
+            url: held.url,
+            token: Secret::new(held.access_token.into_inner()),
             expires_at_ms,
-        ) {
-            (Some(id), Some(url), Some(token), Some(expires_at_ms))
-                if id == environment_id && token_type_ok =>
-            {
-                Ok(HeldSession {
-                    url: url.to_owned(),
-                    token,
-                    expires_at_ms,
-                })
-            }
-            _ => Err(gateway_error("gateway.response_invalid")),
-        }
+        })
     }
 
     /// Mints a one-time pairing link, following the Gateway's Operation. Returns the link and
@@ -510,10 +538,124 @@ fn gateway_failure(error: &GatewayError, environment_id: &str) -> OrbitLinkError
 }
 
 /// A failed held-session read in words an agent can act on: only codes and our own text, never
-/// the Gateway's body or a bearer.
-pub(crate) fn session_failure(error: &GatewayError, environment_id: &str) -> PeerLinkError {
+/// the Gateway's body, its message or a bearer. Every end is terminal for this read; nothing
+/// here wakes an Instance or falls back to pairing.
+pub(crate) fn session_failure(error: &HeldReadError, environment_id: &str) -> PeerLinkError {
     let fail = |reason, message: String| PeerLinkError::new(reason, message);
-    match error.code.as_str() {
+    let could_not = || {
+        fail(
+            "orbit",
+            format!(
+                "Orbit could not open a session for {environment_id}. Check that the server runs and is registered with Orbit, then try again."
+            ),
+        )
+    };
+    let unusable = || {
+        fail(
+            "orbit",
+            format!(
+                "Orbit answered with a session on {environment_id} this version cannot use. Update Conn or the Orbit Gateway, then try again."
+            ),
+        )
+    };
+    let not_known = || {
+        fail(
+            "unknown_link",
+            format!(
+                "Neither a link here nor Orbit knows {environment_id}. Use conn_environment_links to list the environments this machine reaches."
+            ),
+        )
+    };
+    let hold = match error {
+        HeldReadError::Target => return not_known(),
+        HeldReadError::Unreachable => {
+            return fail(
+                "orbit",
+                "The Orbit Gateway did not answer. Check this machine's WireGuard link to Orbit."
+                    .to_owned(),
+            );
+        }
+        HeldReadError::ExpiresAt => return unusable(),
+        HeldReadError::Hold(hold) => hold,
+    };
+    let known = |code: &held_session::ErrorCode| coded_failure(code.as_str(), environment_id);
+    match hold {
+        // 403 at either stage: this Node may not have the session, or lost access meanwhile.
+        HoldError::Denied { code, .. } => known(code).unwrap_or_else(|| {
+            fail(
+                "node_access",
+                format!(
+                    "Orbit refused this machine's Node a session on {environment_id}. Check its node access in Orbit, then try again."
+                ),
+            )
+        }),
+        HoldError::NotFound {
+            stage: Stage::Session,
+            ..
+        } => not_known(),
+        HoldError::NotFound {
+            stage: Stage::Operation,
+            ..
+        } => fail(
+            "orbit",
+            format!(
+                "Orbit lost the Operation that opened a session on {environment_id}. Try again."
+            ),
+        ),
+        HoldError::Conflict { code }
+        | HoldError::UpstreamFailed { code }
+        | HoldError::Refused { code, .. } => known(code).unwrap_or_else(could_not),
+        HoldError::OperationFailed { operation_id, code } => code
+            .as_ref()
+            .and_then(known)
+            .unwrap_or_else(|| {
+                fail(
+                    "orbit",
+                    format!(
+                        "Orbit's Operation {operation_id} could not open a session on {environment_id}. Check that the server runs and is registered with Orbit, then try again."
+                    ),
+                )
+            }),
+        HoldError::OperationCancelled { operation_id } => fail(
+            "orbit",
+            format!(
+                "Orbit's Operation {operation_id}, which opened a session on {environment_id}, was cancelled. Try again."
+            ),
+        ),
+        HoldError::TimedOut {
+            operation_id: Some(operation_id),
+        } => fail(
+            "orbit",
+            format!(
+                "Orbit is still opening a session on {environment_id} (Operation {operation_id}). Try again in a minute."
+            ),
+        ),
+        HoldError::TimedOut { operation_id: None } => fail(
+            "orbit",
+            format!(
+                "Orbit did not hand out a session on {environment_id} in time. Try again in a minute."
+            ),
+        ),
+        HoldError::Mismatch {
+            field: Mismatch::EnvironmentId,
+        } => fail(
+            "orbit",
+            format!(
+                "Orbit answered with a session for another environment than {environment_id}. It was not used."
+            ),
+        ),
+        HoldError::Mismatch { .. }
+        | HoldError::Malformed { .. }
+        | HoldError::UnexpectedStatus { .. }
+        | HoldError::OutOfOrder => unusable(),
+    }
+}
+
+/// Our words for a Gateway code we know. An unknown code is text from outside: it is never
+/// shown, so this gives `None` for it.
+fn coded_failure(code: &str, environment_id: &str) -> Option<PeerLinkError> {
+    let fail = |reason, message: String| Some(PeerLinkError::new(reason, message));
+    match code {
         "peer.identity_unknown" | "node_access.required" => fail(
             "node_access",
             format!(
@@ -526,10 +668,16 @@ pub(crate) fn session_failure(error: &GatewayError, environment_id: &str) -> Pee
                 "The Orbit Instance that serves {environment_id} is asleep, and this Node holds no session there. Wake the Instance, then try again."
             ),
         ),
-        "conn.session_expired" => fail(
+        "conn.session_expired" | "conn.admin_session_expired" => fail(
             "orbit",
             format!(
                 "Orbit's admin session on {environment_id} expired. That server renews it when it registers with Orbit again (on its next start); try again after that."
+            ),
+        ),
+        "conn.environment_unavailable" => fail(
+            "orbit",
+            format!(
+                "The Orbit Instance that serves {environment_id} is not available now (it may be starting, stopping or being removed). Try again later."
             ),
         ),
         "conn.environment_not_instance" => fail(
@@ -542,31 +690,13 @@ pub(crate) fn session_failure(error: &GatewayError, environment_id: &str) -> Pee
             "orbit",
             format!("Orbit is removing the Instance that serves {environment_id}."),
         ),
-        "operation.timeout" => fail(
-            "orbit",
-            format!(
-                "Orbit is still opening a session on {environment_id} (Operation {}). Try again in a minute.",
-                operation_id(error)
-            ),
-        ),
-        "gateway.unreachable" => fail(
-            "orbit",
-            "The Orbit Gateway did not answer. Check this machine's WireGuard link to Orbit."
-                .to_owned(),
-        ),
         code if code == "resource.not_found" || code.ends_with(".not_found") => fail(
             "unknown_link",
             format!(
                 "Neither a link here nor Orbit knows {environment_id}. Use conn_environment_links to list the environments this machine reaches."
             ),
         ),
-        // The Gateway's own code is not shown: an unknown one is text from outside.
-        _ => fail(
-            "orbit",
-            format!(
-                "Orbit could not open a session for {environment_id}. Check that the server runs and is registered with Orbit, then try again."
-            ),
-        ),
+        _ => None,
     }
 }
 
@@ -909,18 +1039,20 @@ mod tests {
         const PAIRINGS: &str = "https://gateway.orbit/api/v1/conn/environments/env-1/pairings";
         const SESSION: &str = "https://gateway.orbit/api/v1/conn/environments/env-1/session";
         const OPERATION: &str = "https://gateway.orbit/api/v1/operations/7";
+        const HOLD: &str =
+            "https://gateway.orbit/api/v1/operations/0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
         let app = laravel::Application::configure()
             .replace_env(laravel::config::Env::default())
             .create();
         app.scope(async || {
-            let accepted = || {
-                response()
-                    .status(202)
-                    .json(json!({"data": {"id": 7, "status": "queued"}}))
-            };
             let expires_at = "2026-12-10T00:00:00Z";
             let http = fake()
-                .with(PAIRINGS, accepted())
+                .with(
+                    PAIRINGS,
+                    response()
+                        .status(202)
+                        .json(json!({"data": {"id": 7, "status": "queued"}})),
+                )
                 .with(
                     &format!("{PAIRINGS}/9"),
                     json!({"data": {
@@ -930,10 +1062,16 @@ mod tests {
                 )
                 .with(
                     SESSION,
-                    sequence().push(accepted()).push(json!({"data": {
-                        "environment_id": "env-1", "url": "https://box.orbit",
-                        "access_token": "test", "expires_at": expires_at
-                    }})),
+                    sequence()
+                        .push(response().status(202).json(hold_operation(
+                            HOLD_ID,
+                            HOLD_KIND,
+                            "running",
+                            Value::Null,
+                            Value::Null,
+                            1,
+                        )))
+                        .push(held_answer("env-1", "test", json!(expires_at))),
                 )
                 .with(
                     OPERATION,
@@ -941,6 +1079,7 @@ mod tests {
                         "id": 7, "status": "succeeded", "result": {"pairing_id": 9}
                     }}),
                 )
+                .with(HOLD, succeeded(HOLD_ID))
                 .prevent_stray_requests();
 
             Gateway::new(http_transport(BASE))
@@ -948,7 +1087,7 @@ mod tests {
                 .await
                 .unwrap();
             Gateway::new(held_transport(BASE, None).unwrap())
-                .held_session("env-1")
+                .held_session("env-1", None)
                 .await
                 .unwrap();
             let requests = http.sent();
@@ -963,7 +1102,7 @@ mod tests {
                     ("GET", OPERATION),
                     ("GET", &format!("{PAIRINGS}/9")),
                     ("GET", SESSION),
-                    ("GET", OPERATION),
+                    ("GET", HOLD),
                     ("GET", SESSION),
                 ]
             );
@@ -1024,7 +1163,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_held_session_may_have_no_end() {
         let (gateway, _) = canned(|_| (200, session(Value::Null)));
-        let held = gateway.held_session("env-1").await.unwrap();
+        let held = gateway.held_session("env-1", None).await.unwrap();
         assert_eq!(held.expires_at_ms, NO_EXPIRY_MS);
         assert_eq!(held.url, "http://10.44.0.7:3800");
         assert_eq!(
@@ -1033,16 +1172,38 @@ mod tests {
         );
 
         let (gateway, _) = canned(|_| (200, session(json!("2099-01-01T00:00:00.000Z"))));
-        let held = gateway.held_session("env-1").await.unwrap();
+        let held = gateway.held_session("env-1", None).await.unwrap();
         assert_eq!(
             conn_support::time::iso_from_ms(held.expires_at_ms),
             "2099-01-01T00:00:00.000Z"
         );
 
-        for odd in [json!("soon"), json!(5)] {
+        // Not timestamp-shaped (the policy), shaped but no time (here), not a string (decode).
+        for (odd, expected) in [
+            (json!("soon"), "ExpiresAt"),
+            (json!("9999-99-99T99:99:99Z"), "adapter"),
+            (json!(5), "Json"),
+        ] {
             let (gateway, _) = canned(move |_| (200, session(odd.clone())));
-            let error = gateway.held_session("env-1").await.unwrap_err();
-            assert_eq!(error.code, "gateway.response_invalid");
+            let error = gateway.held_session("env-1", None).await.unwrap_err();
+            match (expected, &error) {
+                ("adapter", HeldReadError::ExpiresAt) => {}
+                (
+                    "ExpiresAt",
+                    HeldReadError::Hold(HoldError::Malformed {
+                        reason: Malformed::ExpiresAt,
+                        ..
+                    }),
+                )
+                | (
+                    "Json",
+                    HeldReadError::Hold(HoldError::Malformed {
+                        reason: Malformed::Json { .. },
+                        ..
+                    }),
+                ) => {}
+                _ => panic!("{expected}: {error:?}"),
+            }
         }
     }
 
@@ -1142,56 +1303,702 @@ mod tests {
         assert_eq!(error.code, "gateway.response_invalid");
     }
 
-    /// Orbit Operations carry UUID ids now; older Gateways used whole numbers.
-    #[tokio::test(flavor = "current_thread")]
-    async fn operations_with_uuid_ids_are_followed() {
-        const ID: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (gateway, asked) = canned(move |path| {
-            if path == format!("/api/v1/operations/{ID}") {
-                return (200, json!({"data": {"id": ID, "status": "succeeded"}}));
-            }
-            assert_eq!(path, "/api/v1/conn/environments/env-1/session");
-            if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                return (
-                    202,
-                    json!({"data": {"id": ID, "status": "running", "poll_after_seconds": 0}}),
-                );
-            }
-            (200, session(Value::Null))
-        });
-        gateway.held_session("env-1").await.unwrap();
-        assert_eq!(
-            *asked.lock().unwrap(),
-            [
-                "/api/v1/conn/environments/env-1/session".to_owned(),
-                format!("/api/v1/operations/{ID}"),
-                "/api/v1/conn/environments/env-1/session".to_owned(),
-            ]
-        );
+    // ---- The held-session read on the shared policy, on a paused clock ----
 
+    use conn_gateway_api::held_session::{Malformed, OperationId};
+
+    const HOLD_ID: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
+    const OTHER_ID: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6b";
+    const THIRD_ID: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6c";
+    const HOLD_KIND: &str = held_session::HOLD_KIND;
+    const SESSION_PATH: &str = "/api/v1/conn/environments/env-1/session";
+    /// A synthetic secret. It must never reach an error, `Debug` or a message.
+    const CANARY: &str = "canary-SECRET-5e1d07";
+
+    fn op_path(id: &str) -> String {
+        format!("/api/v1/operations/{id}")
+    }
+
+    /// A `conn.session_hold` Operation as the deployed Gateway sends it: every field of
+    /// `Operation`, a UUID id, `error_code`, and `input` naming the Instance and consumer.
+    fn hold_operation(
+        id: &str,
+        kind: &str,
+        status: &str,
+        result: Value,
+        error_code: Value,
+        poll_after_seconds: i64,
+    ) -> Value {
+        let finished = !matches!(status, "queued" | "running");
+        json!({"data": {
+            "id": id, "node": "dev", "kind": kind,
+            "input": {"held_id": 1, "instance_id": 11, "consumer": "node:agent"},
+            "status": status, "result": result,
+            "error": if error_code.is_null() { Value::Null } else { json!(format!("{CANARY} failed")) },
+            "error_code": error_code,
+            "created_at": "2026-12-01T00:00:00+00:00",
+            "finished_at": if finished { json!("2026-12-01T00:00:01+00:00") } else { Value::Null },
+            "poll_after_seconds": if finished { Value::Null } else { json!(poll_after_seconds) },
+            "progress": []
+        }})
+    }
+
+    fn succeeded(id: &str) -> Value {
+        hold_operation(
+            id,
+            HOLD_KIND,
+            "succeeded",
+            json!({"instance_id": 11, "consumer": "node:agent", "session_id": OTHER_ID}),
+            Value::Null,
+            0,
+        )
+    }
+
+    fn held_answer(environment: &str, token: &str, expires_at: Value) -> Value {
+        json!({"data": {"environment_id": environment, "url": "http://10.44.0.7:3800",
+            "token_type": "Bearer", "access_token": token, "expires_at": expires_at}})
+    }
+
+    fn refusal(code: &str) -> Value {
+        json!({"error": {"code": code, "message": format!("{CANARY} in the message")}})
+    }
+
+    /// One scripted Gateway answer: a status and body, a transport failure, or no answer.
+    #[derive(Clone)]
+    enum Reply {
+        Answer(u16, String),
+        Unreachable,
+        Hang,
+    }
+
+    fn reply(status: u16, body: Value) -> Reply {
+        Reply::Answer(status, body.to_string())
+    }
+
+    /// When (since the start, on the tokio clock) each path was asked.
+    type Seen = Arc<std::sync::Mutex<Vec<(String, Duration)>>>;
+
+    /// A Gateway that answers from `script` in order, each answer for the path it names. A
+    /// request the script does not expect fails the test.
+    fn scripted(script: Vec<(String, Reply)>) -> (Gateway, Seen) {
+        let script = Arc::new(std::sync::Mutex::new(
+            script
+                .into_iter()
+                .collect::<std::collections::VecDeque<_>>(),
+        ));
+        dynamic(move |path, _| {
+            let (expected, reply) = script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!("unexpected request {path}"));
+            assert_eq!(path, expected, "request order");
+            reply
+        })
+    }
+
+    /// A Gateway that answers each request with `answer(path, n)`, `n` counting requests.
+    fn dynamic(answer: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> (Gateway, Seen) {
+        let seen: Seen = Arc::default();
+        let start = tokio::time::Instant::now();
+        let answer = Arc::new(answer);
+        let recorded = seen.clone();
+        let transport: Transport = Arc::new(move |method, path| {
+            assert_eq!(method, "GET", "only reads: no pairing, no wake");
+            let n = {
+                let mut seen = recorded.lock().unwrap();
+                seen.push((path.clone(), start.elapsed()));
+                seen.len() - 1
+            };
+            let reply = answer(&path, n);
+            Box::pin(async move {
+                match reply {
+                    Reply::Answer(status, body) => Ok((status, body)),
+                    Reply::Unreachable => Err(format!("connect failed {CANARY}")),
+                    Reply::Hang => std::future::pending().await,
+                }
+            })
+        });
+        (Gateway::new(transport), seen)
+    }
+
+    fn paths(seen: &Seen) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
+    fn times(seen: &Seen) -> Vec<u64> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|(_, t)| t.as_secs())
+            .collect()
+    }
+
+    fn hold_error(error: HeldReadError) -> HoldError {
+        match error {
+            HeldReadError::Hold(hold) => hold,
+            other => panic!("not a policy end: {other:?}"),
+        }
+    }
+
+    fn uuid(id: &str) -> OperationId {
+        OperationId::parse(id).unwrap()
+    }
+
+    /// An error never carries the canary, in `Debug`, `Display` or the agent's message.
+    fn assert_clean(error: &HeldReadError) {
+        let message = session_failure(error, "env-1").message;
+        for shown in [format!("{error:?}"), message] {
+            assert!(!shown.contains(CANARY), "{shown}");
+            assert!(!shown.contains("canary"), "{shown}");
+        }
+        if let HeldReadError::Hold(hold) = error {
+            assert!(!hold.to_string().contains(CANARY), "{hold}");
+        }
+    }
+
+    /// A held session at once: one read, the deployed shape, no wait.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_immediate_session_is_one_read() {
+        let (gateway, seen) = scripted(vec![(
+            SESSION_PATH.into(),
+            reply(200, held_answer("env-1", "held-1", Value::Null)),
+        )]);
+        let held = gateway.held_session("env-1", None).await.unwrap();
+        assert_eq!(held.url, "http://10.44.0.7:3800");
+        assert_eq!(held.token, Secret::new("held-1"));
+        assert_eq!(held.expires_at_ms, NO_EXPIRY_MS);
+        assert_eq!(times(&seen), [0]);
+    }
+
+    /// `202` starts a hold Operation: it is followed by its UUID at its `poll_after_seconds`,
+    /// and on success the session is read again at once.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_pending_session_follows_its_operation_then_reads_again() {
+        let (gateway, seen) = scripted(vec![
+            (
+                SESSION_PATH.into(),
+                reply(
+                    202,
+                    hold_operation(HOLD_ID, HOLD_KIND, "running", Value::Null, Value::Null, 3),
+                ),
+            ),
+            (
+                op_path(HOLD_ID),
+                reply(
+                    200,
+                    hold_operation(HOLD_ID, HOLD_KIND, "running", Value::Null, Value::Null, 1),
+                ),
+            ),
+            (op_path(HOLD_ID), reply(200, succeeded(HOLD_ID))),
+            (
+                SESSION_PATH.into(),
+                reply(
+                    200,
+                    held_answer("env-1", "held-1", json!("2099-01-01T00:00:00Z")),
+                ),
+            ),
+        ]);
+        let held = gateway.held_session("env-1", None).await.unwrap();
+        assert_eq!(held.token, Secret::new("held-1"));
+        assert_eq!(times(&seen), [0, 3, 4, 4]);
+    }
+
+    /// Only `409 conn.session_pending` is retried, every 2 seconds, and one 60-second deadline
+    /// covers every read and wait: nothing resets it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn session_pending_retries_until_one_overall_deadline() {
+        let started = tokio::time::Instant::now();
+        let (gateway, seen) = dynamic(|_, _| reply(409, refusal(held_session::SESSION_PENDING)));
+        let error = gateway.held_session("env-1", None).await.unwrap_err();
+        assert_eq!(
+            hold_error(error.clone()),
+            HoldError::TimedOut { operation_id: None }
+        );
+        assert!(error.timed_out());
+        let at = times(&seen);
+        assert_eq!(at, (0..30).map(|n| n * 2).collect::<Vec<_>>(), "every 2 s");
+        assert!(started.elapsed() <= held_session::MAX_DEADLINE);
+        assert_clean(&error);
+    }
+
+    /// A caller's shorter limit bounds the whole read.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_shorter_limit_bounds_the_whole_read() {
+        let started = tokio::time::Instant::now();
+        let (gateway, seen) = dynamic(|_, _| reply(409, refusal(held_session::SESSION_PENDING)));
+        let error = gateway
+            .held_session("env-1", Some(Duration::from_secs(5)))
+            .await
+            .unwrap_err();
+        assert!(error.timed_out());
+        assert_eq!(times(&seen), [0, 2, 4]);
+        assert!(started.elapsed() <= Duration::from_secs(5));
+
+        // A longer limit than the policy's is cut to 60 s.
+        let started = tokio::time::Instant::now();
+        let (gateway, _) = dynamic(|_, _| Reply::Hang);
+        let error = gateway
+            .held_session("env-1", Some(Duration::from_secs(600)))
+            .await
+            .unwrap_err();
+        assert!(error.timed_out());
+        assert_eq!(started.elapsed(), held_session::MAX_DEADLINE);
+    }
+
+    /// A request that never answers is cut at the deadline, and the error names the Operation
+    /// being followed.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_hanging_request_ends_at_the_deadline() {
+        let started = tokio::time::Instant::now();
+        let (gateway, _) = scripted(vec![
+            (
+                SESSION_PATH.into(),
+                reply(
+                    202,
+                    hold_operation(HOLD_ID, HOLD_KIND, "running", Value::Null, Value::Null, 2),
+                ),
+            ),
+            (op_path(HOLD_ID), Reply::Hang),
+        ]);
+        let error = gateway.held_session("env-1", None).await.unwrap_err();
+        assert_eq!(
+            hold_error(error.clone()),
+            HoldError::TimedOut {
+                operation_id: Some(uuid(HOLD_ID))
+            }
+        );
+        assert_eq!(started.elapsed(), held_session::MAX_DEADLINE);
+        let failure = session_failure(&error, "env-1");
+        assert!(failure.message.contains(HOLD_ID), "{}", failure.message);
+    }
+
+    /// No count of Operations caps the read: a third Operation is followed too, a later
+    /// success paced by 2 s, all inside the one deadline.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn operations_are_not_capped_at_two() {
+        let started_op = |id| {
+            reply(
+                202,
+                hold_operation(id, HOLD_KIND, "running", Value::Null, Value::Null, 1),
+            )
+        };
+        let (gateway, seen) = scripted(vec![
+            (SESSION_PATH.into(), started_op(HOLD_ID)),
+            (op_path(HOLD_ID), reply(200, succeeded(HOLD_ID))),
+            (SESSION_PATH.into(), started_op(OTHER_ID)),
+            (op_path(OTHER_ID), reply(200, succeeded(OTHER_ID))),
+            (SESSION_PATH.into(), started_op(THIRD_ID)),
+            (op_path(THIRD_ID), reply(200, succeeded(THIRD_ID))),
+            (
+                SESSION_PATH.into(),
+                reply(200, held_answer("env-1", "held-3", Value::Null)),
+            ),
+        ]);
+        let held = gateway.held_session("env-1", None).await.unwrap();
+        assert_eq!(held.token, Secret::new("held-3"));
+        assert_eq!(times(&seen), [0, 1, 1, 2, 4, 5, 7]);
+    }
+
+    /// The Operation a `202` names is checked: its id, its kind and its destination.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_followed_operation_must_be_the_one_started() {
+        let running =
+            |id: &str, kind: &str| hold_operation(id, kind, "running", Value::Null, Value::Null, 1);
+        let mut other_instance = running(HOLD_ID, HOLD_KIND);
+        other_instance["data"]["input"]["instance_id"] = json!(12);
+        let mut other_consumer = succeeded(HOLD_ID);
+        other_consumer["data"]["result"]["consumer"] = json!("node:else");
+        let mut not_uuid = running(HOLD_ID, HOLD_KIND);
+        not_uuid["data"]["id"] = json!("7");
+        let cases = [
+            (
+                "wrong kind on 202",
+                vec![(
+                    SESSION_PATH.to_owned(),
+                    reply(202, running(HOLD_ID, "instance.wake")),
+                )],
+                HoldError::Mismatch {
+                    field: Mismatch::OperationKind,
+                },
+            ),
+            (
+                "another id shown",
+                vec![
+                    (
+                        SESSION_PATH.to_owned(),
+                        reply(202, running(HOLD_ID, HOLD_KIND)),
+                    ),
+                    (op_path(HOLD_ID), reply(200, running(OTHER_ID, HOLD_KIND))),
+                ],
+                HoldError::Mismatch {
+                    field: Mismatch::OperationId,
+                },
+            ),
+            (
+                "another kind shown",
+                vec![
+                    (
+                        SESSION_PATH.to_owned(),
+                        reply(202, running(HOLD_ID, HOLD_KIND)),
+                    ),
+                    (
+                        op_path(HOLD_ID),
+                        reply(200, running(HOLD_ID, "conn.pairing_revoke")),
+                    ),
+                ],
+                HoldError::Mismatch {
+                    field: Mismatch::OperationKind,
+                },
+            ),
+            (
+                "another Instance shown",
+                vec![
+                    (
+                        SESSION_PATH.to_owned(),
+                        reply(202, running(HOLD_ID, HOLD_KIND)),
+                    ),
+                    (op_path(HOLD_ID), reply(200, other_instance)),
+                ],
+                HoldError::Mismatch {
+                    field: Mismatch::InstanceId,
+                },
+            ),
+            (
+                "another consumer in the result",
+                vec![
+                    (
+                        SESSION_PATH.to_owned(),
+                        reply(202, running(HOLD_ID, HOLD_KIND)),
+                    ),
+                    (op_path(HOLD_ID), reply(200, other_consumer)),
+                ],
+                HoldError::Mismatch {
+                    field: Mismatch::Consumer,
+                },
+            ),
+            (
+                "an id that is no UUID",
+                vec![(SESSION_PATH.to_owned(), reply(202, not_uuid))],
+                HoldError::Malformed {
+                    stage: Stage::Operation,
+                    status: 202,
+                    reason: Malformed::OperationId,
+                },
+            ),
+            (
+                "a session for another environment",
+                vec![(
+                    SESSION_PATH.to_owned(),
+                    reply(200, held_answer("env-2", "held-1", Value::Null)),
+                )],
+                HoldError::Mismatch {
+                    field: Mismatch::EnvironmentId,
+                },
+            ),
+        ];
+        for (name, script, expected) in cases {
+            let (gateway, _) = scripted(script);
+            let error = gateway.held_session("env-1", None).await.unwrap_err();
+            assert_eq!(hold_error(error.clone()), expected, "{name}");
+            assert_eq!(session_failure(&error, "env-1").reason, "orbit", "{name}");
+            assert_clean(&error);
+        }
+    }
+
+    /// A failed or cancelled Operation, a refusal, and every 409 but `conn.session_pending`
+    /// end the read at once, typed, with no second request.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn terminal_answers_end_the_read_typed() {
+        let started = || {
+            (
+                SESSION_PATH.to_owned(),
+                reply(
+                    202,
+                    hold_operation(HOLD_ID, HOLD_KIND, "running", Value::Null, Value::Null, 1),
+                ),
+            )
+        };
+        let ended = |status: &str, code: Value| {
+            (
+                op_path(HOLD_ID),
+                reply(
+                    200,
+                    hold_operation(HOLD_ID, HOLD_KIND, status, Value::Null, code, 0),
+                ),
+            )
+        };
+        let code = |c: &str| held_session::ErrorCode::parse(c).unwrap();
+        let cases = [
+            (
+                vec![started(), ended("failed", json!("conn.environment_asleep"))],
+                HoldError::OperationFailed {
+                    operation_id: uuid(HOLD_ID),
+                    code: Some(code("conn.environment_asleep")),
+                },
+                "orbit",
+                "asleep",
+            ),
+            (
+                vec![started(), ended("failed", json!("Not A Code!"))],
+                HoldError::OperationFailed {
+                    operation_id: uuid(HOLD_ID),
+                    code: None,
+                },
+                "orbit",
+                HOLD_ID,
+            ),
+            (
+                vec![started(), ended("cancelled", Value::Null)],
+                HoldError::OperationCancelled {
+                    operation_id: uuid(HOLD_ID),
+                },
+                "orbit",
+                "cancelled",
+            ),
+            (
+                vec![(
+                    SESSION_PATH.to_owned(),
+                    reply(403, refusal("node_access.required")),
+                )],
+                HoldError::Denied {
+                    stage: Stage::Session,
+                    code: code("node_access.required"),
+                },
+                "node_access",
+                "node access",
+            ),
+            // Access revoked while the Operation runs.
+            (
+                vec![
+                    started(),
+                    (
+                        op_path(HOLD_ID),
+                        reply(403, refusal("node_access.required")),
+                    ),
+                ],
+                HoldError::Denied {
+                    stage: Stage::Operation,
+                    code: code("node_access.required"),
+                },
+                "node_access",
+                "node access",
+            ),
+            (
+                vec![(
+                    SESSION_PATH.to_owned(),
+                    reply(409, refusal("conn.environment_unavailable")),
+                )],
+                HoldError::Conflict {
+                    code: code("conn.environment_unavailable"),
+                },
+                "orbit",
+                "not available",
+            ),
+            (
+                vec![(
+                    SESSION_PATH.to_owned(),
+                    reply(409, refusal("conn.admin_session_expired")),
+                )],
+                HoldError::Conflict {
+                    code: code("conn.admin_session_expired"),
+                },
+                "orbit",
+                "admin session",
+            ),
+            (
+                vec![(
+                    SESSION_PATH.to_owned(),
+                    reply(502, refusal("conn.session_failed")),
+                )],
+                HoldError::UpstreamFailed {
+                    code: code("conn.session_failed"),
+                },
+                "orbit",
+                "could not open",
+            ),
+            (
+                vec![(
+                    SESSION_PATH.to_owned(),
+                    reply(404, refusal("resource.not_found")),
+                )],
+                HoldError::NotFound {
+                    stage: Stage::Session,
+                    code: code("resource.not_found"),
+                },
+                "unknown_link",
+                "Neither a link here",
+            ),
+            // An unknown 409 code is ended, and never shown.
+            (
+                vec![(
+                    SESSION_PATH.to_owned(),
+                    reply(409, refusal("weird.leaked-code")),
+                )],
+                HoldError::Conflict {
+                    code: code("weird.leaked-code"),
+                },
+                "orbit",
+                "could not open",
+            ),
+        ];
+        for (script, expected, reason, words) in cases {
+            let expected_requests = script.len();
+            let (gateway, seen) = scripted(script);
+            let error = gateway.held_session("env-1", None).await.unwrap_err();
+            assert_eq!(hold_error(error.clone()), expected);
+            assert_eq!(paths(&seen).len(), expected_requests, "{expected:?}");
+            let failure = session_failure(&error, "env-1");
+            assert_eq!(failure.reason, reason, "{expected:?}");
+            assert!(failure.message.contains(words), "{}", failure.message);
+            assert!(!failure.message.contains("weird"), "{}", failure.message);
+            assert_clean(&error);
+        }
+    }
+
+    /// The status is the Gateway's own: a held session's body under another status is never
+    /// taken as a session, and a refusal's body under 200 is not a refusal.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_status_decides_before_the_body() {
+        for status in [201, 204, 401, 500, 503] {
+            let (gateway, _) = scripted(vec![(
+                SESSION_PATH.into(),
+                reply(status, held_answer("env-1", CANARY, Value::Null)),
+            )]);
+            let error = gateway.held_session("env-1", None).await.unwrap_err();
+            assert!(
+                matches!(
+                    hold_error(error.clone()),
+                    HoldError::UnexpectedStatus {
+                        stage: Stage::Session,
+                        status: s,
+                    } if s == status
+                ),
+                "{status}: {error:?}"
+            );
+            assert_clean(&error);
+        }
+        let (gateway, _) = scripted(vec![(
+            SESSION_PATH.into(),
+            reply(200, refusal(held_session::SESSION_PENDING)),
+        )]);
+        let error = gateway.held_session("env-1", None).await.unwrap_err();
+        assert!(
+            matches!(
+                hold_error(error.clone()),
+                HoldError::Malformed {
+                    status: 200,
+                    reason: Malformed::Json { .. },
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// Malformed answers that carry a synthetic secret end the read without it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn malformed_answers_never_show_what_they_carry() {
+        let mut spaced = held_answer("env-1", &format!("{CANARY} x"), Value::Null);
+        spaced["data"]["token_type"] = json!("Bearer");
+        let mut basic = held_answer("env-1", CANARY, Value::Null);
+        basic["data"]["token_type"] = json!("Basic");
+        let replies = [
+            reply(200, spaced),
+            reply(200, basic),
+            Reply::Answer(200, format!("{{\"data\": {{\"access_token\": \"{CANARY}")),
+            Reply::Answer(403, format!("<html>{CANARY}</html>")),
+            reply(409, json!({"error": {"code": CANARY, "message": CANARY}})),
+            reply(200, held_answer("env-1", "", Value::Null)),
+        ];
+        for answer in replies {
+            let (gateway, _) = scripted(vec![(SESSION_PATH.into(), answer)]);
+            let error = gateway.held_session("env-1", None).await.unwrap_err();
+            assert!(
+                matches!(error, HeldReadError::Hold(HoldError::Malformed { .. })),
+                "{error:?}"
+            );
+            assert_clean(&error);
+            assert_eq!(session_failure(&error, "env-1").reason, "orbit");
+        }
+        // A transport failure keeps none of its text either.
+        let (gateway, _) = scripted(vec![(SESSION_PATH.into(), Reply::Unreachable)]);
+        let error = gateway.held_session("env-1", None).await.unwrap_err();
+        assert_eq!(error, HeldReadError::Unreachable);
+        assert_clean(&error);
+        // A session's bearer never shows in `Debug`.
+        let (gateway, _) = scripted(vec![(
+            SESSION_PATH.into(),
+            reply(200, held_answer("env-1", CANARY, Value::Null)),
+        )]);
+        let held = gateway.held_session("env-1", None).await.unwrap();
+        assert!(!format!("{held:?}").contains(CANARY));
+    }
+
+    /// An environment id that cannot name one never reaches the Gateway.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_unusable_environment_id_is_not_sent() {
+        let (gateway, seen) = scripted(vec![]);
+        for id in ["", "a b", "a\nb"] {
+            assert_eq!(
+                gateway.held_session(id, None).await.unwrap_err(),
+                HeldReadError::Target
+            );
+        }
+        assert!(paths(&seen).is_empty());
+        // A slash is percent-encoded into one path segment.
+        let (gateway, seen) = scripted(vec![(
+            "/api/v1/conn/environments/a%2Fb/session".into(),
+            reply(404, refusal("resource.not_found")),
+        )]);
+        gateway.held_session("a/b", None).await.unwrap_err();
+        assert_eq!(paths(&seen).len(), 1);
+    }
+
+    /// Dropping the read cancels it: nothing more is asked of the Gateway.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_dropped_read_asks_nothing_more() {
+        let (gateway, seen) = dynamic(|_, _| reply(409, refusal(held_session::SESSION_PENDING)));
+        let cut =
+            tokio::time::timeout(Duration::from_secs(3), gateway.held_session("env-1", None)).await;
+        assert!(cut.is_err(), "the read outlived its caller");
+        let asked = paths(&seen).len();
+        assert_eq!(asked, 2);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(paths(&seen).len(), asked, "a dropped read kept polling");
+    }
+
+    /// Manual pairing keeps its own Operation follower, unchanged: a UUID or whole-number id,
+    /// nothing else in a path, and the id in the pending message.
+    #[tokio::test(flavor = "current_thread")]
+    async fn pairing_operations_keep_their_checks() {
         let (gateway, _) = canned(|_| (200, json!({"data": {"id": "a/b", "status": "running"}})));
         let error = gateway
             .settle(json!({"id": "a/b", "status": "running"}))
             .await
             .unwrap_err();
         assert_eq!(error.code, "gateway.response_invalid");
-
-        let failed = session_failure(
-            &GatewayError {
-                code: "operation.timeout".into(),
-                details: json!({"operation_id": ID}),
-            },
-            "env-1",
-        );
-        assert!(failed.message.contains(ID), "{}", failed.message);
-        let numeric = gateway_failure(
-            &GatewayError {
-                code: "operation.timeout".into(),
-                details: json!({"operation_id": 7}),
-            },
-            "env-1",
-        );
-        assert!(numeric.message.contains("Operation 7"));
+        for id in [json!(HOLD_ID), json!(7)] {
+            let pending = gateway_failure(
+                &GatewayError {
+                    code: "operation.timeout".into(),
+                    details: json!({"operation_id": id}),
+                },
+                "env-1",
+            );
+            assert_eq!(pending.code, "pairing_pending");
+            assert!(
+                pending.message.contains(&format!(
+                    "Operation {}",
+                    id.as_str().map_or(id.to_string(), str::to_owned)
+                )),
+                "{}",
+                pending.message
+            );
+        }
     }
 }

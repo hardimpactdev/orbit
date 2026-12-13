@@ -91,6 +91,13 @@ GATEWAY_API_INPUTS = ("contracts/*.json", "contracts/check-gateway-api.sh")
 # with the dependency boundary check between all the workspaces.
 CONTRACTS = CargoWorkspace("contracts", "contracts")
 CONTRACTS_INERT = ("contracts/README.md",)
+# conn-gateway-api is standalone, and conn-orbit and conn-server use its library by path (no
+# `gen`). Every file in it, the generator and its inputs included, is in that path package, so the
+# Cargo graphs carry it to the core, Desktop, iPhone and Server checks. The generator writes the
+# library's checked-in src/types.rs and src/ops.rs, so no file of the crate is narrowed. Its third
+# input is the Gateway document that `openapi.source` names: that also seeds the crate.
+GATEWAY_API = "conn/apps/server/crates/conn-gateway-api"
+GATEWAY_API_DOCUMENT = "docs/openapi.json"
 
 BUNDLED_PANELS = "conn/apps/gpui/panels/bundled-panels.txt"
 # Conn Desktop's project actions, read at the opened root: Conn's own and the combined repository's.
@@ -429,6 +436,10 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             if any(path == s or (s.endswith("/") and path.startswith(s)) for s in SCHEMAS) \
                     or any(match(path, pattern) for pattern in GATEWAY_API_INPUTS):
                 result.gateway_api = True
+                if path == GATEWAY_API_DOCUMENT:
+                    # The generator's input: what conn-gateway-api's users build from.
+                    seeds.add(GATEWAY_API)
+                    surfaced.append(path)
             elif under(path, CONTRACTS.dir) and path not in CONTRACTS_INERT:
                 # The contracts workspace, its crates and the boundary check. A contract crate
                 # is a path package in the workspaces that use it, so its dependents follow.
@@ -475,7 +486,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if path.startswith("conn/apps/server/fixtures/sessions/"):
             result.decode_check = True
             hit = True
-        if path.startswith("conn/apps/server/crates/conn-gateway-api/"):
+        if path.startswith(GATEWAY_API + "/"):
             result.gateway_api = True
         if path in SERVER_RELEASE_WORKFLOWS:
             hit = True

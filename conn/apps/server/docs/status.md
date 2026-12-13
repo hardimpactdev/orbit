@@ -574,6 +574,18 @@ of a thread.
   restart, registration, the saved address, and a stand-in Gateway on loopback for the curl
   call); no live Gateway yet.
 
+## Shared held-session read (2026-12-13)
+
+`conn-gateway-api` has a hand-written, transport-free machine, `held_session`, over the
+generated `conn-environment-session` and `operation-show`. `orbit_link.rs` here and `conn-orbit`
+(Desktop, iPhone) both drive it, with the library's `gen` off. One deadline covers the whole
+read: 60 s, or the caller's shorter limit. Only `409 conn.session_pending` is retried. A `202`
+Operation is followed by its UUID, and its kind, Instance and consumer must match. Nothing wakes
+an Instance or falls back to pairing. Errors keep statuses and validated codes, never a body, a
+`message` or an Operation's `error` text. Callers that share one Gateway read keep their own
+deadlines. **Proven** against scripted Gateways and `contracts/conn-session.json` in each
+workspace's tests. **Not yet:** a lab fleet, and the Desktop and iPhone runs on a Mac.
+
 ## Typed Gateway client from Orbit's document (2026-12-12, monorepo rehearsal)
 
 `crates/conn-gateway-api` now generates from Orbit's `docs/openapi.json` in the monorepo, pinned

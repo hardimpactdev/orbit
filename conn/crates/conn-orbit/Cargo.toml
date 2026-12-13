@@ -12,6 +12,8 @@ rust-version.workspace = true
 testkit = []
 
 [dependencies]
+# The Gateway's typed operations and models (`gen` stays off: no generator crates).
+conn-gateway-api.workspace = true
 futures.workspace = true
 indexmap = { version = "2", features = ["serde"] }
 reqwest.workspace = true

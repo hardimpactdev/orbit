@@ -1615,6 +1615,115 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertEqual(witness.count, 1)
     }
 
+    /// Opens a linked Orbit Instance thread through the shared Rust client's held session
+    /// (`bun apps/ios/scripts/thread-inventory-fixture.mjs <UDID> session-open`). The Gateway first
+    /// refuses the session (403 node_access.required), then an operator cancels its hold, then it
+    /// answers 409 conn.session_pending once, 202 with a running hold, and 200 with the held bearer.
+    /// The linked server accepts only that bearer, so the proof comes from what it served, not from
+    /// cached history.
+    func testHeldSessionOpensLinkedThread() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let fixture = env["CONN_INVENTORY_FIXTURE"].flatMap(URL.init(string:)),
+              let pairing = env["CONN_PAIRING_URL"] else {
+            throw XCTSkip("Run thread-inventory-fixture.mjs with the simulator UDID and session-open")
+        }
+        struct Proof: Decodable {
+            struct Hold: Decodable {
+                struct Input: Decodable, Equatable { let held_id: Int; let instance_id: Int; let consumer: String }
+                struct Result: Decodable { let instance_id: Int; let consumer: String; let session_id: String }
+                let status: String
+                let error_code: String?
+                let node: String
+                let input: Input
+                let result: Result?
+            }
+            struct Linked: Decodable { let heldRequests: Int; let refusedRequests: Int; let heldSockets: Int; let threads: [String] }
+            let sessionReads: [Int]
+            let holds: [Hold]
+            let operationShows: Int
+            let wakeCalls: Int
+            let retiredCalls: Int
+            let sleepingConnectionAttempts: Int
+            let fleetState: String
+            let linked: Linked
+        }
+        @discardableResult
+        func step(_ name: String) async throws -> Proof? {
+            var request = URLRequest(url: fixture.appending(path: name))
+            request.timeoutInterval = 90
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode
+            XCTAssertEqual(status, 200, "\(name): \(String(decoding: data, as: UTF8.self))")
+            return try? JSONDecoder().decode(Proof.self, from: data)
+        }
+        func proof(_ name: String) async throws -> Proof {
+            let answer = try await step(name)
+            return try XCTUnwrap(answer, "\(name) answers the fixture's proof")
+        }
+        func assertQuiet(_ proof: Proof, _ when: String) {
+            XCTAssertEqual(proof.wakeCalls, 0, "\(when): opening a session must not wake an Instance")
+            XCTAssertEqual(proof.sleepingConnectionAttempts, 0, "\(when): no silent wake or sleeping connection")
+            XCTAssertEqual(proof.retiredCalls, 0, "\(when): no retired discovery or pairing route")
+            XCTAssertEqual(proof.fleetState, "running", when)
+            XCTAssertEqual(proof.linked.refusedRequests, 0, "\(when): the linked server only ever saw the held bearer")
+        }
+        let link = try XCTUnwrap(URL(string: "conn://thread/linked/old-linked"))
+        let app = XCUIApplication()
+        app.launchArguments = ["--reset-session", "--manual-pairing"]
+        app.launchEnvironment["CONN_TEST_TASK_GATEWAY"] = fixture.absoluteString
+        app.launch()
+        let field = app.textFields["pairing.urlField"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        field.tap()
+        field.typeText(pairing)
+        app.buttons["pairing.connectButton"].tap()
+        XCTAssertTrue(app.buttons["inbox.thread.old-primary"].waitForExistence(timeout: 15))
+
+        // Denied: the read is refused, no hold starts and the linked server is never reached.
+        XCUIDevice.shared.system.open(link)
+        let denied = try await proof("session-denied")
+        XCTAssertTrue(denied.holds.isEmpty, "a refused session starts no hold")
+        XCTAssertEqual(denied.linked.heldSockets, 0)
+        XCTAssertEqual(denied.linked.heldRequests, 0)
+        assertQuiet(denied, "denied")
+
+        // Cancelled: the hold ends cancelled while the app polls it, and nothing connects.
+        try await step("session-cancel")
+        XCUIDevice.shared.system.open(link)
+        let cancelled = try await proof("session-cancelled")
+        XCTAssertTrue(cancelled.holds.contains { $0.status == "cancelled" && $0.error_code == "operation.cancelled" })
+        XCTAssertFalse(cancelled.holds.contains { $0.status == "succeeded" }, "no hold succeeds while cancelled")
+        XCTAssertEqual(cancelled.linked.heldSockets, 0, "a cancelled hold must not connect")
+        assertQuiet(cancelled, "cancelled")
+
+        // Allowed: pending, a running hold, then the held bearer opens the intended thread.
+        try await step("session-allow")
+        XCUIDevice.shared.system.open(link)
+        let opened = try await proof("session-opened")
+        let reads = opened.sessionReads
+        let firstPending = try XCTUnwrap(reads.firstIndex(of: 409), "the pending refusal was read")
+        XCTAssertEqual(reads.last, 200, "the last session read is the held answer")
+        XCTAssertTrue(reads[firstPending...].contains(202), "a hold started after the pending read")
+        let held = try XCTUnwrap(opened.holds.last)
+        XCTAssertEqual(held.status, "succeeded")
+        XCTAssertEqual(held.node, "fixture-node")
+        XCTAssertEqual(held.input.instance_id, 19)
+        XCTAssertEqual(held.input.consumer, "phone")
+        XCTAssertEqual(held.result?.instance_id, 19)
+        XCTAssertEqual(held.result?.consumer, "phone")
+        XCTAssertEqual(Set(opened.holds.map(\.input.held_id)).count, opened.holds.count, "each hold is a new held row")
+        XCTAssertGreaterThanOrEqual(opened.operationShows, cancelled.operationShows + 2,
+                                    "the app polled the running hold until it succeeded")
+        XCTAssertGreaterThan(opened.linked.heldSockets, 0, "the held bearer opened the linked socket")
+        XCTAssertEqual(Set(opened.linked.threads), ["old-linked"], "the intended thread, and only it, was subscribed")
+        assertQuiet(opened, "opened")
+
+        // The held bearer serves the intended thread live (a reset session has no cached rows).
+        let message = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Saved linked message")).firstMatch
+        XCTAssertTrue(message.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.navigationBars["old-linked"].exists)
+    }
+
     func testChildArtifactFollowUpProject() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let fixture = env["CONN_INVENTORY_FIXTURE"].flatMap(URL.init(string:)),

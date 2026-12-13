@@ -356,6 +356,94 @@ class SelectorOnRealGraphs(unittest.TestCase):
         orbit, _ = check.selection(["docs/openapi.json"])
         self.assertIn("orbit-gateway", orbit.releases)
 
+    def test_gateway_api_generator_inputs_and_sources_reach_every_user(self):
+        """conn-orbit and conn-server use conn-gateway-api by path, and its generator writes the
+        library's checked-in src/. No file of the crate, nor the document the generator reads, may
+        narrow to the API job; unrelated docs stay narrow; Orbit's releases stay their own."""
+        import re
+        api = surfaces.GATEWAY_API
+        users = {"conn-checks", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-ios"}
+        # The core, Desktop and Server graphs each resolve it as a path package used by both clients.
+        (api_folder,) = GRAPHS.members["conn-gateway-api"]
+        self.assertEqual(api_folder, api)
+        for ws in surfaces.PRIMARY:
+            self.assertIn(api, GRAPHS.packages[ws], ws)
+        self.assertTrue({"conn/crates/conn-orbit", "conn/apps/server/crates/conn-server"} <= GRAPHS.normal[api])
+        # The generator's actual inputs: the files gen.rs opens, and the document openapi.source names.
+        generator = (ROOT / api / "src/bin/gen.rs").read_text()
+        inputs = set(re.findall(r'read_text\(&root\.join\("([^"]+)"\)\)', generator))
+        self.assertEqual(inputs, {"openapi.source", "operations.txt"})
+        # What it writes is the library its users build.
+        outputs = set(re.findall(r'root\.join\("([^"]+)"\)', generator)) - inputs
+        self.assertEqual(outputs, {"src/ops.rs", "src/types.rs"})
+        named = re.search(r'^document = "([^"]+)"', (ROOT / api / "openapi.source").read_text(), re.M)[1]
+        self.assertEqual(os.path.normpath(f"{api}/{named}"), surfaces.GATEWAY_API_DOCUMENT)
+        # Every file on disk in the crate (new, untracked sources included), the generator and its inputs.
+        files = {str(path.relative_to(ROOT)) for path in (ROOT / api).rglob("*")
+                 if path.is_file() and "target" not in path.relative_to(ROOT / api).parts}
+        self.assertTrue({f"{api}/src/bin/gen.rs", f"{api}/src/held_session.rs", f"{api}/tests/held_session.rs",
+                         *(f"{api}/{name}" for name in inputs)} <= files)
+        for path in sorted(files):
+            with self.subTest(path):
+                result = select(path)
+                self.assertEqual(result.jobs(), users)
+                self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core)
+                self.assertTrue(result.gateway_api and result.server and result.gpui and result.ios)
+                self.assertFalse(result.full or result.unknown)
+                self.assertEqual(result.orbit_paths, set())
+        # So Orbit plans nothing and releases nothing for them (one planner run for all).
+        orbit, _ = check.selection(sorted(files))
+        self.assertEqual((orbit.packages, orbit.releases), ([], []))
+        result = select(surfaces.GATEWAY_API_DOCUMENT)
+        self.assertEqual(result.jobs(), users)
+        self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core)
+        # Orbit's API document releases the Gateway alone, as before: the agent deploys independently.
+        orbit, _ = check.selection([surfaces.GATEWAY_API_DOCUMENT])
+        self.assertEqual(orbit.releases, ["orbit-gateway"])
+        # Unrelated docs keep their own narrow selection, alone and beside the generator.
+        docs = ("docs/concepts/fleet-releases.mdx", "conn/docs/README.md", "contracts/README.md",
+                "monorepo/README.md", "conn/apps/ios/README.md", "conn/apps/server/README.md")
+        for doc in docs:
+            with self.subTest(doc):
+                self.assertTrue((ROOT / doc).exists(), doc)
+                narrow = select(doc)
+                self.assertFalse(narrow.core or narrow.gpui or narrow.server or narrow.ios
+                                 or narrow.gateway_api or narrow.full, doc)
+                self.assertEqual(check.selection([doc])[0].releases, [])
+                mixed = select(f"{api}/src/bin/gen.rs", doc)
+                self.assertEqual(mixed.jobs(), users | narrow.jobs())
+                self.assertEqual(mixed.core, select(f"{api}/src/bin/gen.rs").core)
+                self.assertFalse(mixed.full)
+                self.assertEqual(check.selection([f"{api}/src/bin/gen.rs", doc])[0].releases, [])
+
+    def test_gateway_api_users_check_it_out(self):
+        """Every job its users select builds the crate, so each checkout holds all of it."""
+        import yaml
+
+        def checkouts(name):
+            workflow = yaml.safe_load((ROOT / ".github/workflows" / name).read_text())
+            for job in workflow["jobs"].values():
+                for step in job.get("steps", []):
+                    if str(step.get("uses", "")).startswith("actions/checkout@"):
+                        yield (step.get("with") or {}).get("sparse-checkout")
+
+        api = surfaces.GATEWAY_API
+        files = [f"{api}/Cargo.toml", f"{api}/src/lib.rs", f"{api}/src/held_session.rs", f"{api}/src/ops.rs",
+                 f"{api}/src/types.rs", f"{api}/src/bin/gen.rs", f"{api}/operations.txt", f"{api}/openapi.source",
+                 surfaces.GATEWAY_API_DOCUMENT]
+        for name in ("conn-server-checks.yml", "conn-server-ci.yml"):
+            for sparse in checkouts(name):
+                entries = [e.strip("/") + ("/" if e.endswith("/") else "") for e in sparse.split()]
+                needed = files if name == "conn-server-checks.yml" else files[:-1]  # check.sh runs gen --check
+                for path in needed:
+                    with self.subTest(name, path=path):
+                        self.assertTrue(any(path == e or (e.endswith("/") and path.startswith(e))
+                                            for e in entries), path)
+        # The clients' and the contract's jobs check out the whole tree.
+        for name in ("conn-gpui-checks.yml", "conn-ios-checks.yml", "conn-checks.yml"):
+            with self.subTest(name):
+                self.assertEqual(set(checkouts(name)), {None})
+
     def test_cross_workspace_users(self):
         result = select("conn/apps/server/crates/conn-ws/src/lib.rs")
         self.assertTrue({"conn-client", "conn-ffi"} <= result.core)
@@ -703,11 +791,14 @@ class LocalSteps(unittest.TestCase):
         self.assertEqual(set(groups), {"conn-core", "conn-desktop"})
         self.assertEqual(groups["conn-desktop"].needs, "" if check.IS_MAC else "macos")
 
-    def test_standalone_workspaces_win_over_the_server(self):
+    def test_a_generator_input_runs_the_contract_and_the_libraries_users(self):
+        # conn-gateway-api is its own workspace, but the generator writes the library that
+        # conn-orbit and conn-server build: an input change runs the contract and their checks.
         steps, info = selected("conn/apps/server/crates/conn-gateway-api/operations.txt")
         self.assertIn(("api-contract", "contracts/check-gateway-api.sh (served document to generated client, negatives)"), steps)
         self.assertIn(("api-contract", "operations against docs/openapi.json"), steps)
-        self.assertNotIn("conn-server-checks", info["jobs"])
+        self.assertTrue({"conn-checks", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-ios"}
+                        <= set(info["jobs"]), info["jobs"])
         step = next(s for s in check.plan(["conn/apps/server/crates/conn-gateway-api/operations.txt"])[0]
                     if s.label.startswith("contracts/check-gateway-api.sh"))
         # The local run keeps the negative proofs; hosted CI passes --no-negative.

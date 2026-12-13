@@ -8,6 +8,7 @@
 //   GET  /api/v1/realtime                                 url null: no live events
 //   GET  /api/v1/conn/environments/{environment}/session  200 held (no-store) or 202 hold Operation
 //   GET  /api/v1/operations/{uuid}                        operation:show
+//   POST /api/v1/operations/{uuid}/cancel                 202, then the Operation ends cancelled
 //   POST /api/v1/instances/{instance}/wake                202 instance.wake Operation
 // Handlers: crates/gateway/src/api/conn.rs, crates/gateway-core/src/api/operations.rs,
 // crates/gateway-instances/src/api/instances{,/power}.rs, crates/gateway-nodes/src/api/nodes.rs and
@@ -17,6 +18,11 @@
 //
 // LEGACY_PAIRING_V0 is the pre-cutover Gateway this fixture used to serve (an environment list and
 // single-use pairing links). It is kept, labelled, only to replay old client builds.
+//
+// Operations take the producer's public shape (crates/gateway/src/api/conn.rs, gateway-core's
+// operations/conn.rs and api/operations.rs): a random v4 UUID, the Instance's node, the input
+// {held_id, instance_id, consumer} with consumer_identity removed, and the result
+// {instance_id, consumer, session_id}. held_id is the held row's own id, not an Operation counter.
 //
 // Every value is synthetic. Held bearers come from `token`, never reach `log`, and never appear in
 // the request record.
@@ -35,9 +41,15 @@ export const ASLEEP_CODE = "conn.environment_asleep";
 export const INTERRUPTED_CODE = "operation.interrupted";
 export const INTERRUPTED_ERROR =
   "operation.interrupted: the Gateway restarted while this Operation ran; run it again";
+export const CANCELLED_CODE = "operation.cancelled";
+export const CANCELLED_ERROR = "The Operation was cancelled.";
+export const NODE = "fixture-node";
+
+import { randomUUID } from "node:crypto";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const STAMP = "2026-11-25T10:00:00Z";
+const STAMP = "2026-11-25T10:00:00+00:00";
+const FINISHED = "2026-11-25T10:00:01+00:00";
 const PROJECT = { id: 1, name: "Fixture workspace", slug: "fixture" };
 
 const json = (status, body, headers = {}) => ({ status, body, headers });
@@ -47,7 +59,7 @@ const page = (data) => json(200, { data, meta: { next_cursor: null } });
 const trim = (url) => String(url).replace(/\/+$/, "");
 
 /**
- * servers: { [environmentId]: { url, kind: "node" | "instance", instanceId?, label? } }
+ * servers: { [environmentId]: { url, kind: "node" | "instance", instanceId?, label?, node? } }
  *   Nodes are listed while `listed(id, fleetState)` holds; the default lists every node, the
  *   instance only before removal, and "witness-alias" only after it (the old registrations).
  * token(environmentId): the held bearer for that server.
@@ -70,7 +82,8 @@ export function createGateway({
   const operations = new Map();
   const holds = new Map(); // environment -> { opId, held }
   const injected = new Map(); // "METHOD path" -> [response, ...]
-  let sequence = 0;
+  const refusals = new Map(); // environment -> session answer, until cleared
+  let heldRows = 0;
 
   const awake = () => state.fleetState === "running";
   const ids = () => Object.keys(servers).filter((id) => listed(id, state.fleetState, servers[id]));
@@ -78,32 +91,31 @@ export function createGateway({
     Object.entries(servers).find(([id, s]) => s.kind === "instance" && s.instanceId === n
       && ids().includes(id));
 
-  function record(kind, input, finish) {
-    sequence++;
-    const id = `00000000-0000-4000-8000-${String(sequence).padStart(12, "0")}`;
+  function record(kind, node, input, finish) {
+    const id = randomUUID();
     const op = {
-      id, node: "fixture-node", kind, input, status: "running", result: null, error: null,
-      error_code: null, created_at: STAMP, finished_at: null, reads: 0, finish,
+      id, node, kind, input, status: "running", result: null, error: null,
+      error_code: null, created_at: STAMP, finished_at: null, reads: 0, finish, cancelling: false,
     };
     operations.set(id, op);
     return op;
   }
   function view(op, show) {
-    const { reads, finish, ...rest } = op;
+    const { reads, finish, cancelling, ...rest } = op;
     const done = op.status !== "running";
     return {
       ...rest,
       poll_after_seconds: done ? null : 2,
-      ...(show ? { progress: done ? [{ phase: op.kind, state: op.status === "succeeded" ? "done" : "failed", seconds: 1 }] : [] } : {}),
+      ...(show ? { progress: done ? [{ phase: op.kind, state: { succeeded: "done", cancelled: "cancelled" }[op.status] ?? "failed", seconds: 1 }] : [] } : {}),
     };
   }
   function end(op, outcome) {
-    op.finished_at = "2026-11-25T10:00:01Z";
+    op.finished_at = FINISHED;
     if (outcome.ok) {
       op.status = "succeeded";
       op.result = outcome.result;
     } else {
-      op.status = "failed";
+      op.status = outcome.code === CANCELLED_CODE ? "cancelled" : "failed";
       op.error = outcome.error;
       op.error_code = outcome.code;
     }
@@ -122,6 +134,8 @@ export function createGateway({
     if (!server || !ids().includes(environment)) {
       return error(404, "not_found", `Conn environment ${environment} not found`);
     }
+    const refusal = refusals.get(environment);
+    if (refusal) return refusal;
     if (server.kind === "node") return held(environment);
     const hold = holds.get(environment);
     if (hold?.held) return held(environment);
@@ -131,11 +145,11 @@ export function createGateway({
       holds.delete(environment); // A failed hold is revoked; the next read starts a new one.
     }
     if (!awake()) state.sleepingConnectionAttempts++;
-    const op = record("conn.session_hold", {
-      held_id: sequence + 1, instance_id: server.instanceId, consumer: "phone",
+    const op = record("conn.session_hold", server.node ?? NODE, {
+      held_id: ++heldRows, instance_id: server.instanceId, consumer: "phone",
     }, () => awake()
       ? { ok: true, result: { instance_id: server.instanceId, consumer: "phone",
-        session_id: "00000000-0000-4000-9000-000000000001" } }
+        session_id: `00000000-0000-4000-9000-${String(heldRows).padStart(12, "0")}` } }
       : { ok: false, code: ASLEEP_CODE,
         error: `${ASLEEP_CODE}: instance ${server.instanceId} is asleep; wake it first` });
     holds.set(environment, { opId: op.id, held: false });
@@ -145,8 +159,8 @@ export function createGateway({
   function showOperation(id) {
     const op = UUID.test(id) && operations.get(id.toLowerCase());
     if (!op) return error(404, "not_found", `operation ${id} not found`);
-    if (op.status === "running" && ++op.reads >= polls) {
-      end(op, op.finish());
+    if (op.status === "running" && (op.cancelling || ++op.reads >= polls)) {
+      end(op, op.cancelling ? { ok: false, code: CANCELLED_CODE, error: CANCELLED_ERROR } : op.finish());
       if (op.kind === "conn.session_hold") {
         const entry = [...holds.entries()].find(([, h]) => h.opId === op.id);
         if (entry && op.status === "succeeded") entry[1].held = true;
@@ -156,11 +170,23 @@ export function createGateway({
     return json(200, { data: view(op, true) });
   }
 
+  // operation:cancel: the run stops at its next step, so the Operation reads cancelled afterwards.
+  function cancel(id) {
+    const op = UUID.test(id) && operations.get(id.toLowerCase());
+    if (!op) return error(404, "not_found", `operation ${id} not found`);
+    if (op.status !== "running") {
+      return error(409, "operation.already_finished", "The Operation already finished.");
+    }
+    op.cancelling = true;
+    return json(202, { data: view(op, false) });
+  }
+
   function wake(raw) {
     const n = /^[1-9][0-9]*$/.test(raw) ? Number(raw) : NaN;
     if (!instanceById(n)) return error(404, "not_found", `instance ${raw} not found`);
     if (!awake()) state.sleepingConnectionAttempts++;
-    const op = record("instance.wake", { instance_id: n }, () => ({ ok: true, result: null }));
+    const op = record("instance.wake", servers[instanceById(n)[0]].node ?? NODE, { instance_id: n },
+      () => ({ ok: true, result: null }));
     return json(202, { data: view(op, false) });
   }
 
@@ -175,7 +201,7 @@ export function createGateway({
   function instanceRow(id) {
     const s = servers[id];
     return {
-      id: s.instanceId, project: PROJECT.slug, project_id: PROJECT.id, node: "fixture-node",
+      id: s.instanceId, project: PROJECT.slug, project_id: PROJECT.id, node: s.node ?? NODE,
       name: s.label ?? id, default: false, status: "active", branch: "fixture", url: null,
       kind: "development", power: awake() ? "awake" : "asleep",
       conn: { environment_id: id, url: trim(s.url) }, created_at: STAMP, updated_at: STAMP,
@@ -210,6 +236,9 @@ export function createGateway({
     }
     if (method === "GET" && (m = path.match(/^\/api\/v1\/operations\/([^/]+)$/))) {
       return showOperation(m[1]);
+    }
+    if (method === "POST" && (m = path.match(/^\/api\/v1\/operations\/([^/]+)\/cancel$/))) {
+      return cancel(m[1]);
     }
     if (method === "POST" && (m = path.match(/^\/api\/v1\/instances\/([^/]+)\/wake$/))) {
       return wake(m[1]);
@@ -262,6 +291,16 @@ export function createGateway({
       const key = method + " " + path;
       injected.set(key, [...(injected.get(key) ?? []), error(status, code, message, details)]);
     },
+    /**
+     * Every session read of `environment` answers `status` with `code` until `allow(environment)`,
+     * as the Gateway does while a grant is missing (403 node_access.required).
+     */
+    refuse(environment, status, code, message = code, details) {
+      refusals.set(environment, error(status, code, message, details));
+    },
+    allow(environment) { refusals.delete(environment); },
+    /** Every Operation so far, as operation:show answers it, oldest first. */
+    operations() { return [...operations.values()].map((op) => view(op, true)); },
     /** A Gateway restart: every running Operation fails as interrupted. */
     restart() {
       for (const op of operations.values()) {

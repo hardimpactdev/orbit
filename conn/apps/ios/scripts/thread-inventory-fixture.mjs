@@ -1,5 +1,8 @@
 // bun apps/ios/scripts/thread-inventory-fixture.mjs <task simulator UDID> [scenario]   (from conn/)
-// Scenarios: inventory (default), child-project, archived-child-project, sleeping.
+// Scenarios: inventory (default), child-project, archived-child-project, sleeping, session-open.
+// session-open (testHeldSessionOpensLinkedThread) opens a linked Instance thread through the shared
+// client's held session: the Gateway refuses it, then cancels its hold, then holds it after a
+// pending read; the linked server accepts only that held bearer and reports what it served.
 // The Orbit Gateway it serves is thread-inventory-gateway.mjs. CONN_FIXTURE_GATEWAY selects its
 // version: orbit-held-session-v1 (default, the current contract) or legacy-pairing-v0 (the
 // retired environment list and pairing links, only to replay old builds).
@@ -8,7 +11,7 @@ import { randomBytes } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { CURRENT, createGateway, toResponse } from "./thread-inventory-gateway.mjs";
+import { CURRENT, NODE, createGateway, toResponse } from "./thread-inventory-gateway.mjs";
 
 const root = fileURLToPath(new URL("../../..", import.meta.url));
 const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
@@ -19,6 +22,11 @@ const scenario = process.argv[3] ?? "inventory";
 const archivedChild = scenario === "archived-child-project";
 const childProjectTest = scenario === "child-project" || archivedChild;
 const sleepingTest = scenario === "sleeping";
+const sessionTest = scenario === "session-open";
+// What the linked server saw in session-open. Bearers are compared, never stored or printed.
+const linkedSeen = { heldRequests: 0, refusedRequests: 0, heldSockets: 0, threads: [] };
+let linkedMode = "deny"; // session-open: deny, then cancel, then allow
+const heldSockets = new Set();
 const releaseDiscovery = Promise.withResolvers();
 let sleepingServerAttempts = 0;
 let wakeCount = 0;
@@ -110,7 +118,16 @@ function environment(name) {
       if (sleepingTest && name === "witness" && fleetState === "removed" && path === "/.well-known/t3/environment") {
         return new Response(null, { status: 503 });
       }
-      if (path === "/ws" && server.upgrade(req, { data: { id: ++socketId } })) return;
+      if (sessionTest && name === "linked" && path !== "/.well-known/t3/environment") {
+        // The held bearer is the only credential this server accepts, so a connection proves the
+        // shared client used the Gateway's held session and nothing else. The descriptor is public.
+        if (req.headers.get("authorization") !== "Bearer " + heldToken("linked")) {
+          linkedSeen.refusedRequests++;
+          return new Response(null, { status: 401 });
+        }
+        linkedSeen.heldRequests++;
+      }
+      if (path === "/ws" && server.upgrade(req, { data: { id: ++socketId, held: sessionTest && name === "linked" } })) return;
       if (path.endsWith("/outline")) return Response.json({ snapshotSequence: seq, markers: [] });
       if (path === "/api/auth/session") return Response.json({ authenticated: true });
       if (path === "/oauth/token") return Response.json({ access_token: "fixture" });
@@ -120,6 +137,9 @@ function environment(name) {
     websocket: {
       close(ws) {
         if (name === "linked" && ws.data.id === sleepingDriver) driverClosed.resolve();
+      },
+      open(ws) {
+        if (ws.data.held) { heldSockets.add(ws.data.id); linkedSeen.heldSockets++; }
       },
       message(ws, text) {
         for (const frame of [JSON.parse(text)].flat()) {
@@ -145,7 +165,8 @@ function environment(name) {
           }
           if (frame.tag === "orchestration.subscribeThread") {
             threads.set(frame.payload.threadId, { ws, id: frame.id });
-            if (sleepingTest && name === "linked" && frame.payload.threadId === "old-linked") {
+            if (ws.data.held && heldSockets.has(ws.data.id)) linkedSeen.threads.push(frame.payload.threadId);
+            if ((sleepingTest || sessionTest) && name === "linked" && frame.payload.threadId === "old-linked") {
               const snap = read("../../../crates/conn-state/tests/fixtures/thread_turn_stream.json")[0];
               const data = JSON.stringify(snap).replaceAll(snap.projection.thread.id, "old-linked")
                 .replaceAll(snap.projection.messages[0].text, "Saved linked message");
@@ -208,6 +229,9 @@ const primary = environment("primary"), linked = environment("linked");
 const witness = sleepingTest ? environment("witness") : null;
 // Synthetic held bearers, new each run. They are never printed.
 const heldSecret = randomBytes(16).toString("hex");
+const heldToken = (id) => "synthetic-held-" + id + "-" + heldSecret;
+const DENIED = ["node_access.required", "Node access is required.",
+  { consumer_node: { name: "phone" }, serving_node: { name: NODE } }];
 const gateway = createGateway({
   version: process.env.CONN_FIXTURE_GATEWAY || CURRENT,
   servers: {
@@ -216,10 +240,42 @@ const gateway = createGateway({
       "witness-alias": { kind: "node", url: witness.url } } : {}),
     linked: { kind: "instance", instanceId: 19, label: "Linked instance", url: linked.url },
   },
-  token: (id) => "synthetic-held-" + id + "-" + heldSecret,
+  token: heldToken,
+  // Two operation:show reads per hold, so the app polls a running hold before it ends.
+  polls: sessionTest ? 2 : 1,
   beforeList: async () => { if (gateway.state.fleetState === "stopped") await releaseDiscovery.promise; },
   log: (line) => console.log(line),
 });
+if (sessionTest) gateway.refuse("linked", 403, ...DENIED);
+const SESSION_PATH = "/api/v1/conn/environments/linked/session";
+const holds = () => gateway.operations().filter((op) => op.kind === "conn.session_hold");
+
+// session-open: whether the steps so far hold, as redacted counts and states.
+function sessionProof() {
+  const reads = gateway.state.requests.filter((r) => r.path === SESSION_PATH).map((r) => r.status);
+  const shows = new Set(holds().map((op) => "/api/v1/operations/" + op.id));
+  return {
+    mode: linkedMode,
+    sessionReads: reads,
+    holds: holds().map((op) => ({ status: op.status, error_code: op.error_code, node: op.node,
+      input: op.input, result: op.result })),
+    operationShows: gateway.state.requests.filter((r) => r.method === "GET" && shows.has(r.path)).length,
+    wakeCalls: gateway.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/wake")).length,
+    retiredCalls: gateway.state.retiredCalls.length,
+    sleepingConnectionAttempts: sleepingServerAttempts + gateway.state.sleepingConnectionAttempts,
+    fleetState: gateway.state.fleetState,
+    linked: { ...linkedSeen, threads: [...linkedSeen.threads] },
+  };
+}
+// Waits until `ready(proof)` holds, then answers the proof; a timeout answers 504 with it.
+async function awaitProof(ready, seconds = 30) {
+  const deadline = Date.now() + seconds * 1000;
+  while (!ready(sessionProof())) {
+    if (Date.now() >= deadline) return Response.json(sessionProof(), { status: 504 });
+    await Bun.sleep(50);
+  }
+  return Response.json(sessionProof());
+}
 let held;
 function simulatorSupportDirectory() {
   const dir = execFileSync("xcrun", ["simctl", "get_app_container", device, "com.nckrtl.conn.ios", "data"], { encoding: "utf8" }).trim();
@@ -255,7 +311,12 @@ const control = Bun.serve({
   async fetch(req) {
     const url = new URL(req.url);
     if (url.pathname.startsWith("/api/v1/")) {
-      return toResponse(await gateway.handle(req.method, url.pathname + url.search));
+      const answer = await gateway.handle(req.method, url.pathname + url.search);
+      // In the cancel step an operator cancels each new hold as soon as it starts.
+      if (sessionTest && linkedMode === "cancel" && url.pathname === SESSION_PATH && answer.status === 202) {
+        await gateway.handle("POST", `/api/v1/operations/${answer.body.data.id}/cancel`);
+      }
+      return toResponse(answer);
     }
     const step = url.pathname.slice(1);
     switch (step) {
@@ -280,6 +341,23 @@ const control = Bun.serve({
       case "sleeping-connection-attempts":
         return new Response(String(sleepingServerAttempts + gateway.state.sleepingConnectionAttempts));
       case "retired-gateway-calls": return new Response(String(gateway.state.retiredCalls.length));
+      case "session-proof": return Response.json(sessionProof());
+      case "session-denied":
+        return awaitProof((p) => p.sessionReads.includes(403));
+      case "session-cancel":
+        linkedMode = "cancel";
+        gateway.allow("linked");
+        break;
+      case "session-cancelled":
+        return awaitProof((p) => p.holds.some((h) => h.status === "cancelled")
+          && p.operationShows >= 1);
+      case "session-allow":
+        // One pending refusal first, which the shared client reads again after a pause.
+        linkedMode = "allow";
+        gateway.inject("GET", SESSION_PATH, 409, "conn.session_pending", "Node access is changing. Read again.");
+        break;
+      case "session-opened":
+        return awaitProof((p) => p.linked.threads.includes("old-linked"), 50);
       case "follow-up-project": return new Response(await followUp.promise);
       case "hold": held = Promise.all([primary.hold(), linked.hold()]); break;
       case "staged": await held; break;
@@ -320,7 +398,8 @@ const control = Bun.serve({
 const device = process.argv[2];
 if (!device) throw new Error("Pass the task simulator UDID");
 const test = { inventory: "testAtomicThreadInventory", "child-project": "testChildArtifactFollowUpProject",
-  "archived-child-project": "testChildArtifactFollowUpProject", sleeping: "testSavedSleepingMachineInventory" }[scenario];
+  "archived-child-project": "testChildArtifactFollowUpProject", sleeping: "testSavedSleepingMachineInventory",
+  "session-open": "testHeldSessionOpensLinkedThread" }[scenario];
 if (!test) throw new Error("Unknown inventory scenario " + scenario);
 const child = spawn("xcodebuild", ["test", "-project", "apps/ios/Conn.xcodeproj", "-scheme", "Conn",
   "-destination", "id=" + device, "-derivedDataPath", "apps/ios/build/DerivedData",

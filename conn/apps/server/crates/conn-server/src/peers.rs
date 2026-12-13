@@ -37,9 +37,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::task::JoinSet;
 
+use conn_gateway_api::held_session::{self, HoldError};
+
 use crate::{
     environment::Environment,
-    orbit_link::{OrbitAccess, OrbitEnvironment},
+    orbit_link::{HeldReadError, OrbitAccess, OrbitEnvironment},
     services::http_client::{self, HttpError, HttpRequest, HttpResponse, Method},
 };
 
@@ -228,7 +230,7 @@ pub struct PeerLinks {
     held: Mutex<HashMap<String, Held>>,
     /// The Gateway read in flight per environment: every caller that comes while it runs gets
     /// its result, a failure included. The slot goes when the read ends or its caller goes.
-    fetching: Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<Fetched>>>>,
+    fetching: Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<ReadEnd>>>>,
     /// Moves on every `link` and `unlink`: a Gateway read that started before keeps its result
     /// out of memory, so it cannot bring back a session the change dropped.
     held_generation: std::sync::atomic::AtomicU64,
@@ -237,12 +239,21 @@ pub struct PeerLinks {
 /// One Gateway read's end, shared with every caller that waited on it.
 type Fetched = Result<Held, PeerLinkError>;
 
+/// What a shared Gateway read hands its waiters.
+#[derive(Clone, Debug)]
+struct ReadEnd {
+    fetched: Fetched,
+    /// The read ran out of its caller's time. A waiter with time of its own left reads again
+    /// rather than take a deadline that was not its own.
+    timed_out: bool,
+}
+
 /// Clears an environment's in-flight slot when its Gateway read ends or is dropped, so callers
 /// waiting on a read whose caller went away start one of their own.
 struct FetchSlot<'a> {
     links: &'a PeerLinks,
     environment_id: &'a str,
-    read: tokio::sync::watch::Receiver<Option<Fetched>>,
+    read: tokio::sync::watch::Receiver<Option<ReadEnd>>,
 }
 
 impl Drop for FetchSlot<'_> {
@@ -1336,19 +1347,45 @@ impl PeerLinks {
         None
     }
 
-    /// This Node's held session on `environment_id`, from Orbit. Callers for one environment
-    /// share one Gateway read and its result, a failure included. `stale` is a token the
-    /// environment refused: a session in memory that holds another one is new enough.
+    /// This Node's held session on `environment_id`, from Orbit, within the read's own
+    /// deadline ([`held_session::MAX_DEADLINE`]). See [`Self::orbit_session_within`].
     async fn orbit_session(
         self: &Arc<Self>,
         environment_id: &str,
         stale: Option<&Secret>,
+    ) -> Result<Resolved, PeerLinkError> {
+        self.orbit_session_within(environment_id, stale, None).await
+    }
+
+    /// This Node's held session on `environment_id`, from Orbit. Callers for one environment
+    /// share one Gateway read and its result, a failure included. `stale` is a token the
+    /// environment refused: a session in memory that holds another one is new enough.
+    ///
+    /// One deadline covers the caller's whole wait, reads, waits on another caller's read and
+    /// the address check included: `limit`, at most [`held_session::MAX_DEADLINE`]. A waiter
+    /// whose read ran out of the reader's shorter time reads again with its own time left. A
+    /// caller that goes away cancels its read; its waiters then read on their own.
+    async fn orbit_session_within(
+        self: &Arc<Self>,
+        environment_id: &str,
+        stale: Option<&Secret>,
+        limit: Option<Duration>,
     ) -> Result<Resolved, PeerLinkError> {
         let Some(gateway) = self.orbit_gateway().await else {
             return Err(PeerLinkError::new(
                 "unknown_link",
                 format!("This environment is not linked to {environment_id}."),
             ));
+        };
+        let budget = limit.map_or(held_session::MAX_DEADLINE, |limit| {
+            limit.min(held_session::MAX_DEADLINE)
+        });
+        let deadline = tokio::time::Instant::now() + budget;
+        let out_of_time = || {
+            crate::orbit_link::session_failure(
+                &HeldReadError::Hold(HoldError::TimedOut { operation_id: None }),
+                environment_id,
+            )
         };
         loop {
             if let Some(held) = self
@@ -1357,6 +1394,9 @@ impl PeerLinks {
                 && let Some(held) = self.recheck_held(environment_id, held).await
             {
                 return Ok(held.resolved());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(out_of_time());
             }
             let waiting = {
                 let mut fetching = crate::lock(&self.fetching);
@@ -1377,56 +1417,91 @@ impl PeerLinks {
                         environment_id,
                         read,
                     };
-                    let fetched = self.fetch_held(gateway, environment_id).await;
+                    let end = self.fetch_held(gateway, environment_id, deadline).await;
                     drop(_slot);
-                    sender.send_replace(Some(fetched.clone()));
+                    let fetched = end.fetched.clone();
+                    sender.send_replace(Some(end));
                     return fetched.map(|held| held.resolved());
                 }
-                Err(mut read) => match read.wait_for(Option::is_some).await {
-                    Ok(fetched) => {
-                        let fetched = fetched.clone().unwrap_or_else(|| {
-                            Err(PeerLinkError::new("orbit", "Orbit's answer was lost."))
-                        });
-                        let held = fetched?;
-                        // A waiter may wake late: a session that ended meanwhile is not used.
-                        if held.expires_at_ms <= now_ms() {
-                            self.forget_held(environment_id, &held.token);
-                            return Err(ended_before_use(environment_id));
-                        }
-                        return Ok(held.resolved());
+                Err(mut read) => {
+                    let end =
+                        match tokio::time::timeout_at(deadline, read.wait_for(Option::is_some))
+                            .await
+                        {
+                            Err(_) => return Err(out_of_time()),
+                            Ok(Ok(end)) => end.clone(),
+                            // The caller reading it went away: read again.
+                            Ok(Err(_)) => continue,
+                        };
+                    let Some(end) = end else {
+                        return Err(PeerLinkError::new("orbit", "Orbit's answer was lost."));
+                    };
+                    // The reader's time ran out before ours: read again with ours.
+                    if end.timed_out && tokio::time::Instant::now() < deadline {
+                        continue;
                     }
-                    // The caller reading it went away: read again.
-                    Err(_) => continue,
-                },
+                    let held = end.fetched?;
+                    // A waiter may wake late: a session that ended meanwhile is not used.
+                    if held.expires_at_ms <= now_ms() {
+                        self.forget_held(environment_id, &held.token);
+                        return Err(ended_before_use(environment_id));
+                    }
+                    return Ok(held.resolved());
+                }
             }
         }
     }
 
     /// One Gateway read of the held session on `environment_id`, checked against the address's
-    /// descriptor and kept in memory.
+    /// descriptor and kept in memory, all by `deadline`.
     async fn fetch_held(
         &self,
         gateway: &crate::orbit_link::Gateway,
         environment_id: &str,
-    ) -> Fetched {
+        deadline: tokio::time::Instant,
+    ) -> ReadEnd {
         let generation = self.held_generation.load(Ordering::SeqCst);
-        let session = gateway
-            .held_session(environment_id)
-            .await
-            .map_err(|error| crate::orbit_link::session_failure(&error, environment_id))?;
+        let failed = |error: HeldReadError| ReadEnd {
+            timed_out: error.timed_out(),
+            fetched: Err(crate::orbit_link::session_failure(&error, environment_id)),
+        };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let session = match gateway.held_session(environment_id, Some(left)).await {
+            Ok(session) => session,
+            Err(error) => return failed(error),
+        };
         let token = session.token.clone();
+        // The address check counts against the same deadline.
+        let checked =
+            match tokio::time::timeout_at(deadline, self.check_held(environment_id, session)).await
+            {
+                Ok(checked) => checked,
+                Err(_) => {
+                    return failed(HeldReadError::Hold(HoldError::TimedOut {
+                        operation_id: None,
+                    }));
+                }
+            };
         // What the address says may echo the bearer: it is struck out of every error.
-        let held = self
-            .check_held(environment_id, session)
-            .await
-            .map_err(|error| PeerLinkError {
-                message: redact(&error.message, &token),
-                ..error
-            })?;
+        let held = match checked {
+            Ok(held) => held,
+            Err(error) => {
+                return ReadEnd {
+                    fetched: Err(PeerLinkError {
+                        message: redact(&error.message, &token),
+                        ..error
+                    }),
+                    timed_out: false,
+                };
+            }
+        };
         // A `link` or `unlink` while Orbit answered: this call may use the session, but it is
         // not kept.
         self.remember_held_from(environment_id, held.clone(), generation);
-        Ok(held)
+        ReadEnd {
+            fetched: Ok(held),
+            timed_out: false,
+        }
     }
 
     /// `session` once its address answers as `environment_id`, keeps a caller's limits, and the
@@ -3431,6 +3506,32 @@ mod tests {
         )
     }
 
+    const HOLD_ID: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
+    const HOLD_PATH: &str = "/api/v1/operations/0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
+
+    /// The `conn.session_hold` Operation as the deployed Gateway sends it (every field, a UUID
+    /// id, `error_code`), `status` at `poll_after_seconds: 1` while it runs.
+    fn hold_operation_json(status: &str, error_code: Option<&str>) -> String {
+        let running = matches!(status, "queued" | "running");
+        json!({"data": {
+            "id": HOLD_ID, "node": "dev", "kind": "conn.session_hold",
+            "input": {"held_id": 1, "instance_id": 11, "consumer": "node:here"},
+            "status": status,
+            "result": if status == "succeeded" {
+                json!({"instance_id": 11, "consumer": "node:here"})
+            } else {
+                Value::Null
+            },
+            "error": error_code.map(|code| format!("{code}: details")),
+            "error_code": error_code,
+            "created_at": "2026-12-01T00:00:00+00:00",
+            "finished_at": if running { Value::Null } else { json!("2026-12-01T00:00:01+00:00") },
+            "poll_after_seconds": if running { json!(1) } else { Value::Null },
+            "progress": []
+        }})
+        .to_string()
+    }
+
     fn held_json(url: &str, token: &str) -> String {
         json!({"data": {"environment_id": PEER, "url": url, "pairing_id": 1,
             "token_type": "Bearer", "access_token": token,
@@ -3783,20 +3884,13 @@ mod tests {
             let asked: Asked = Arc::default();
             let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
-                if path == "/api/v1/operations/7" {
-                    return Ok((
-                        200,
-                        json!({"data": {"id": 7, "status": "succeeded"}}).to_string(),
-                    ));
+                if path == HOLD_PATH {
+                    return Ok((200, hold_operation_json("succeeded", None)));
                 }
                 assert_eq!(path, session_path());
                 let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if operation && n == 0 {
-                    return Ok((
-                        202,
-                        json!({"data": {"id": 7, "status": "running", "poll_after_seconds": 0}})
-                            .to_string(),
-                    ));
+                    return Ok((202, hold_operation_json("running", None)));
                 }
                 Ok((200, held_json(&url, "held-1")))
             });
@@ -3808,7 +3902,7 @@ mod tests {
             assert_eq!(peers.call(workflow_stop()).await.unwrap(), json!({}));
             assert_eq!(peers.call(workflow_stop()).await.unwrap(), json!({}));
             let expected: &[&str] = if operation {
-                &["session", "/api/v1/operations/7", "session"]
+                &["session", HOLD_PATH, "session"]
             } else {
                 &["session"]
             };
@@ -4116,29 +4210,27 @@ mod tests {
                 refused.message
             );
         }
+        // A read that ran out of time names the Operation it followed: a checked UUID.
+        const OP: &str = "0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
         let timeout = crate::orbit_link::session_failure(
-            &crate::orbit_link::GatewayError {
-                code: "operation.timeout".into(),
-                details: json!({"operation_id": 42}),
-            },
+            &HeldReadError::Hold(HoldError::TimedOut {
+                operation_id: held_session::OperationId::parse(OP),
+            }),
             PEER,
         );
         assert_eq!(timeout.reason, "orbit");
         assert!(
-            timeout.message.contains("Operation 42"),
+            timeout.message.contains(&format!("Operation {OP}")),
             "{}",
             timeout.message
         );
-        // An Operation id that is not a whole number is not shown.
-        let odd = crate::orbit_link::session_failure(
-            &crate::orbit_link::GatewayError {
-                code: "operation.timeout".into(),
-                details: json!({"operation_id": "7; leaked text"}),
-            },
-            PEER,
+        assert!(held_session::OperationId::parse("7; leaked text").is_none());
+        let unreachable = crate::orbit_link::session_failure(&HeldReadError::Unreachable, PEER);
+        assert!(
+            unreachable.message.contains("did not answer"),
+            "{}",
+            unreachable.message
         );
-        assert!(odd.message.contains("Operation unknown"), "{}", odd.message);
-        assert!(!odd.message.contains("leaked"), "{}", odd.message);
         // A held session never shows its bearer.
         let held = crate::orbit_link::HeldSession {
             url: "https://peer.test".into(),
@@ -4288,7 +4380,9 @@ mod tests {
         let transport = fake_gateway(asked.clone(), Duration::from_millis(300), |_| {
             Ok((
                 403,
-                json!({"error": {"code": "node_access.required"}}).to_string(),
+                json!({"error": {"code": "node_access.required",
+                    "message": "This Node has no node access."}})
+                .to_string(),
             ))
         });
         let peers = links_with_orbit(
@@ -4507,7 +4601,10 @@ mod tests {
         // A recheck drops it.
         assert!(peers.recheck_held(PEER, ended.clone()).await.is_none());
         // A waiter that gets it from a read that already ended refuses it.
-        let (sender, receiver) = tokio::sync::watch::channel(Some(Ok(ended)));
+        let (sender, receiver) = tokio::sync::watch::channel(Some(ReadEnd {
+            fetched: Ok(ended),
+            timed_out: false,
+        }));
         crate::lock(&peers.fetching).insert(PEER.to_owned(), receiver);
         let refused = peers.orbit_session(PEER, None).await.err().unwrap();
         assert!(
