@@ -1,4 +1,4 @@
-//! Connects the app-dev model forwarder to Gateway-owned guards and the CLIProxyAPI relay.
+//! Connects the app-dev and macOS runner model forwarders to Gateway-owned guards and the CLIProxyAPI relay.
 
 use std::net::SocketAddr;
 
@@ -38,18 +38,27 @@ async fn authorize(state: &AppState, request: &Request) -> HostResult<()> {
         .await
         .map_err(|_| refused())?
         .ok_or_else(refused)?;
-    let node = db::get_node(&caller.node)
-        .await
-        .map_err(|_| refused())?
-        .ok_or_else(refused)?;
-    let key = node.nats_key.ok_or_else(refused)?;
     let proof = request
         .headers()
         .get(NODE_PROOF)
         .and_then(|value| value.to_str().ok())
         .ok_or_else(refused)?;
-    if !orbit_ai_forwarder::verify_node_proof(&key, &state.subject_prefix, &caller.node, proof)
-        || !db::access::has_active_role(&caller.node, "app-dev")
+    admit(&state.subject_prefix, &caller.node, proof).await
+}
+
+/// Admits a node whose registered key signed the forwarding proof: a Linux node with the active `app-dev` role,
+/// or a macOS task runner, which cannot hold the Linux-only `app-dev` role, so its platform admits it.
+async fn admit(prefix: &str, name: &str, proof: &str) -> HostResult<()> {
+    let node = db::get_node(name)
+        .await
+        .map_err(|_| refused())?
+        .ok_or_else(refused)?;
+    let key = node.nats_key.as_deref().ok_or_else(refused)?;
+    if !orbit_ai_forwarder::verify_node_proof(key, prefix, name, proof) {
+        return Err(refused());
+    }
+    if node.platform != "macos"
+        && !db::access::has_active_role(name, "app-dev")
             .await
             .map_err(|_| refused())?
     {
@@ -62,7 +71,7 @@ fn refused() -> Refusal {
     Refusal::new(
         403,
         "ai_router.node_refused",
-        "An authenticated app-dev model forwarder is required.",
+        "An authenticated app-dev or macOS model forwarder is required.",
     )
 }
 
