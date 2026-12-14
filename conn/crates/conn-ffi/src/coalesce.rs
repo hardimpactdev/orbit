@@ -123,7 +123,10 @@ pub(crate) mod tests {
         FfiThreadSnapshot {
             has_earlier: false,
             loading_earlier: false,
-            earlier_failed: false,
+            has_newer: false,
+            loading_newer: false,
+            history_request_id: None,
+            history_failed: false,
             thread_id: thread_id.to_owned(),
             project_id: None,
             title: None,

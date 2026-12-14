@@ -795,22 +795,19 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func launchThread(projectId: String, text: String) async throws  -> String
     
     /**
-     * The reader neared the top of an open thread: the next snapshot draws its next turns,
-     * from rows in memory, else from an older page read from the device or the server.
+     * Read one page before the current window.
      */
     func loadEarlier(threadId: String) 
+    
+    /**
+     * Read one page after the current window.
+     */
+    func loadNewer(threadId: String) 
     
     /**
      * Reads one server-owned settled cursor without blocking incoming shell changes.
      */
     func loadOlderSettled() async throws 
-    
-    /**
-     * Draws an open thread down from prompt `entry_id` (from the outline), loading older rows
-     * from the device, else the server, until it is in memory. `false` when it was not found,
-     * a page failed, or the thread closed; the next snapshot carries the rows when `true`.
-     */
-    func loadTo(threadId: String, entryId: String) async  -> Bool
     
     /**
      * Marks `thread_id` unread so it appears as unseen (`thread.mark-unread`).
@@ -830,7 +827,6 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     
     /**
      * Loads and subscribes to `thread_id`, emitting snapshots to [`CoreListener::on_thread`].
-     * It opens on the newest turns.
      */
     func openThread(threadId: String) 
     
@@ -900,12 +896,6 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func respondUserInput(threadId: String, requestId: String, answers: [FfiUserInputSubmission]) async throws 
     
     /**
-     * [`Self::open_thread`] for a thread the app returns to: it keeps the turns it drew when
-     * it was last open on this connection.
-     */
-    func resumeThread(threadId: String) 
-    
-    /**
      * Save in the thread settings sheet: switches `thread_id` to `model` on provider
      * `instance_id` (`thread.model-selection.set`) only while the thread's catalog still offers
      * it (`commitPendingModel`).
@@ -931,6 +921,11 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
      * Returns [`FfiError::Closed`] if disconnected.
      */
     func scanThreadWorkspaceModels(threadId: String) async throws  -> UInt64?
+    
+    /**
+     * Seek directly to a visible timeline item, or the live tail when absent.
+     */
+    func seekHistory(threadId: String, entryId: String?, requestId: String) 
     
     /**
      * Dispatches a user message to `thread_id` via `orchestration.dispatchCommand`.
@@ -959,6 +954,11 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
      * Returns the normalized HTTP base URL this connection targets.
      */
     func serverUrl()  -> String
+    
+    /**
+     * Pin the visible row during live updates. None follows the live tail.
+     */
+    func setHistoryAnchor(threadId: String, entryId: String?) 
     
     /**
      * Moves `thread_id` into (`settled = true`) or out of (`settled = false`) the Settled shelf
@@ -1431,12 +1431,23 @@ open func launchThread(projectId: String, text: String)async throws  -> String  
 }
     
     /**
-     * The reader neared the top of an open thread: the next snapshot draws its next turns,
-     * from rows in memory, else from an older page read from the device or the server.
+     * Read one page before the current window.
      */
 open func loadEarlier(threadId: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_conn_ffi_fn_method_conncore_load_earlier(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(threadId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Read one page after the current window.
+     */
+open func loadNewer(threadId: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_conncore_load_newer(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(threadId),uniffiCallStatus
     )
@@ -1459,28 +1470,6 @@ open func loadOlderSettled()async throws   {
             freeFunc: ffi_conn_ffi_rust_future_free_void,
             liftFunc: { $0 },
             errorHandler: FfiConverterTypeFfiError_lift
-        )
-}
-    
-    /**
-     * Draws an open thread down from prompt `entry_id` (from the outline), loading older rows
-     * from the device, else the server, until it is in memory. `false` when it was not found,
-     * a page failed, or the thread closed; the next snapshot carries the rows when `true`.
-     */
-open func loadTo(threadId: String, entryId: String)async  -> Bool  {
-    return
-        try!  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_conn_ffi_fn_method_conncore_load_to(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(threadId),FfiConverterString.lower(entryId)
-                )
-            },
-            pollFunc: ffi_conn_ffi_rust_future_poll_i8,
-            completeFunc: ffi_conn_ffi_rust_future_complete_i8,
-            freeFunc: ffi_conn_ffi_rust_future_free_i8,
-            liftFunc: FfiConverterBool.lift,
-            errorHandler: nil
-            
         )
 }
     
@@ -1531,7 +1520,6 @@ open func modelPicker(threadId: String, query: String, toggled: [String], pendin
     
     /**
      * Loads and subscribes to `thread_id`, emitting snapshots to [`CoreListener::on_thread`].
-     * It opens on the newest turns.
      */
 open func openThread(threadId: String)  {try! rustCall() {
         uniffiCallStatus in
@@ -1712,19 +1700,6 @@ open func respondUserInput(threadId: String, requestId: String, answers: [FfiUse
 }
     
     /**
-     * [`Self::open_thread`] for a thread the app returns to: it keeps the turns it drew when
-     * it was last open on this connection.
-     */
-open func resumeThread(threadId: String)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_conn_ffi_fn_method_conncore_resume_thread(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(threadId),uniffiCallStatus
-    )
-}
-}
-    
-    /**
      * Save in the thread settings sheet: switches `thread_id` to `model` on provider
      * `instance_id` (`thread.model-selection.set`) only while the thread's catalog still offers
      * it (`commitPendingModel`).
@@ -1794,6 +1769,20 @@ open func scanThreadWorkspaceModels(threadId: String)async throws  -> UInt64?  {
 }
     
     /**
+     * Seek directly to a visible timeline item, or the live tail when absent.
+     */
+open func seekHistory(threadId: String, entryId: String?, requestId: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_conncore_seek_history(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(threadId),
+        FfiConverterOptionString.lower(entryId),
+        FfiConverterString.lower(requestId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Dispatches a user message to `thread_id` via `orchestration.dispatchCommand`.
      *
      * Mirrors desktop `SendDispatch`: when the thread is idle, starts immediately; while working,
@@ -1854,6 +1843,19 @@ open func serverUrl() -> String  {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Pin the visible row during live updates. None follows the live tail.
+     */
+open func setHistoryAnchor(threadId: String, entryId: String?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_conncore_set_history_anchor(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(threadId),
+        FfiConverterOptionString.lower(entryId),uniffiCallStatus
+    )
+}
 }
     
     /**
@@ -2147,12 +2149,6 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
      * A linked environment's session at launch: its saved Orbit environment or manual server.
      */
     func restore(saved: FfiSavedSession?) 
-    
-    /**
-     * The user came back to this thread (Back from a thread opened from it): like
-     * [`Self::open_thread`], keeping the turns it drew and where the reader was.
-     */
-    func resumeThread(threadId: String) 
     
     func retry() 
     
@@ -2480,19 +2476,6 @@ open func restore(saved: FfiSavedSession?)  {try! rustCall() {
     uniffi_conn_ffi_fn_method_connsession_restore(
             self.uniffiCloneHandle(),
         FfiConverterOptionTypeFfiSavedSession.lower(saved),uniffiCallStatus
-    )
-}
-}
-    
-    /**
-     * The user came back to this thread (Back from a thread opened from it): like
-     * [`Self::open_thread`], keeping the turns it drew and where the reader was.
-     */
-open func resumeThread(threadId: String)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_conn_ffi_fn_method_connsession_resume_thread(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(threadId),uniffiCallStatus
     )
 }
 }
@@ -3722,11 +3705,6 @@ public protocol OfflineReaderProtocol: AnyObject, Sendable {
      */
     func outline(thread: String, online: Bool) async throws  -> [FfiPromptMarker]
     
-    /**
-     * The window around one prompt, from the server.
-     */
-    func promptWindow(thread: String, id: String, online: Bool) async throws  -> FfiThreadSnapshot
-    
 }
 open class OfflineReader: OfflineReaderProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -3828,25 +3806,6 @@ open func outline(thread: String, online: Bool)async throws  -> [FfiPromptMarker
             completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeFfiPromptMarker.lift,
-            errorHandler: FfiConverterTypeFfiError_lift
-        )
-}
-    
-    /**
-     * The window around one prompt, from the server.
-     */
-open func promptWindow(thread: String, id: String, online: Bool)async throws  -> FfiThreadSnapshot  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_conn_ffi_fn_method_offlinereader_prompt_window(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(thread),FfiConverterString.lower(id),FfiConverterBool.lower(online)
-                )
-            },
-            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
-            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
-            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeFfiThreadSnapshot_lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
 }
@@ -12496,10 +12455,13 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
      */
     public var hasEarlier: Bool
     public var loadingEarlier: Bool
+    public var hasNewer: Bool
+    public var loadingNewer: Bool
     /**
-     * The last older page could not be read (offline, or the server failed): nothing came in.
+     * Last completed direct navigation. Delivered atomically with the destination rows.
      */
-    public var earlierFailed: Bool
+    public var historyRequestId: String?
+    public var historyFailed: Bool
     public var threadId: String
     public var projectId: String?
     public var title: String?
@@ -12549,10 +12511,10 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
     public init(
         /**
          * Older rows exist above the first entry ([`crate::ConnCore::load_earlier`] reads them).
-         */hasEarlier: Bool, loadingEarlier: Bool, 
+         */hasEarlier: Bool, loadingEarlier: Bool, hasNewer: Bool, loadingNewer: Bool, 
         /**
-         * The last older page could not be read (offline, or the server failed): nothing came in.
-         */earlierFailed: Bool, threadId: String, projectId: String?, title: String?, branch: String?, modelLabel: String?, entries: [FfiTimelineEntry], feedDetails: [String: FfiFeedDetail], delegatedTaskIds: [String: String], workGroups: [FfiWorkGroupTiming], working: Bool, activeRunId: String?, queuedCount: UInt32, synchronized: Bool, 
+         * Last completed direct navigation. Delivered atomically with the destination rows.
+         */historyRequestId: String?, historyFailed: Bool, threadId: String, projectId: String?, title: String?, branch: String?, modelLabel: String?, entries: [FfiTimelineEntry], feedDetails: [String: FfiFeedDetail], delegatedTaskIds: [String: String], workGroups: [FfiWorkGroupTiming], working: Bool, activeRunId: String?, queuedCount: UInt32, synchronized: Bool, 
         /**
          * Approvals still waiting for an answer, in timeline order; the card above the composer
          * shows the first (Conn mobile's `activePendingApproval`).
@@ -12579,7 +12541,10 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
          */queueRows: [FfiQueueRow]) {
         self.hasEarlier = hasEarlier
         self.loadingEarlier = loadingEarlier
-        self.earlierFailed = earlierFailed
+        self.hasNewer = hasNewer
+        self.loadingNewer = loadingNewer
+        self.historyRequestId = historyRequestId
+        self.historyFailed = historyFailed
         self.threadId = threadId
         self.projectId = projectId
         self.title = title
@@ -12619,7 +12584,10 @@ public struct FfiConverterTypeFfiThreadSnapshot: FfiConverterRustBuffer {
             try FfiThreadSnapshot(
                 hasEarlier: FfiConverterBool.read(from: &buf), 
                 loadingEarlier: FfiConverterBool.read(from: &buf), 
-                earlierFailed: FfiConverterBool.read(from: &buf), 
+                hasNewer: FfiConverterBool.read(from: &buf), 
+                loadingNewer: FfiConverterBool.read(from: &buf), 
+                historyRequestId: FfiConverterOptionString.read(from: &buf), 
+                historyFailed: FfiConverterBool.read(from: &buf), 
                 threadId: FfiConverterString.read(from: &buf), 
                 projectId: FfiConverterOptionString.read(from: &buf), 
                 title: FfiConverterOptionString.read(from: &buf), 
@@ -12645,7 +12613,10 @@ public struct FfiConverterTypeFfiThreadSnapshot: FfiConverterRustBuffer {
     public static func write(_ value: FfiThreadSnapshot, into buf: inout [UInt8]) {
         FfiConverterBool.write(value.hasEarlier, into: &buf)
         FfiConverterBool.write(value.loadingEarlier, into: &buf)
-        FfiConverterBool.write(value.earlierFailed, into: &buf)
+        FfiConverterBool.write(value.hasNewer, into: &buf)
+        FfiConverterBool.write(value.loadingNewer, into: &buf)
+        FfiConverterOptionString.write(value.historyRequestId, into: &buf)
+        FfiConverterBool.write(value.historyFailed, into: &buf)
         FfiConverterString.write(value.threadId, into: &buf)
         FfiConverterOptionString.write(value.projectId, into: &buf)
         FfiConverterOptionString.write(value.title, into: &buf)
@@ -21661,13 +21632,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_launch_thread() != 45360) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_conncore_load_earlier() != 28746) {
+    if (uniffi_conn_ffi_checksum_method_conncore_load_earlier() != 3468) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_conncore_load_newer() != 45666) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_load_older_settled() != 10868) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_conn_ffi_checksum_method_conncore_load_to() != 18768) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_mark_thread_unread() != 59744) {
@@ -21676,7 +21647,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_model_picker() != 26213) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_conncore_open_thread() != 64436) {
+    if (uniffi_conn_ffi_checksum_method_conncore_open_thread() != 64642) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_pin_thread() != 33458) {
@@ -21703,9 +21674,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_respond_user_input() != 18282) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_conncore_resume_thread() != 3103) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_conn_ffi_checksum_method_conncore_save_thread_model() != 11309) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -21715,6 +21683,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_scan_thread_workspace_models() != 38954) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_conncore_seek_history() != 43387) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_conncore_send_message() != 39835) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -21722,6 +21693,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_server_url() != 43789) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_conncore_set_history_anchor() != 41410) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_settle_thread() != 64028) {
@@ -21794,9 +21768,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_offlinereader_outline() != 61849) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_conn_ffi_checksum_method_offlinereader_prompt_window() != 61321) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_bound_profile() != 29553) {
@@ -21938,9 +21909,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_restore() != 5191) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_conn_ffi_checksum_method_connsession_resume_thread() != 54225) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_retry() != 5291) {
