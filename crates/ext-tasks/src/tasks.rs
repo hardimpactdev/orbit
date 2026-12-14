@@ -7,14 +7,16 @@
 
 use chrono::{DateTime, Utc};
 use orbit_extension::{
-    Refusal,
+    Caller, ConnEnvironmentAccess, Host, Refusal,
     live::{self, Audience, LiveEvent, RecordId},
 };
+use orbit_gateway_operations::task::{HubTaskState, TaskAction, TaskPower, TaskSetup, TaskStation};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::brief::{self, SubtaskBrief};
 use crate::deliverable::{Deliverable, Errors};
+use crate::lifecycle::{self, End};
 use crate::model::{SubtaskStatus, TaskStatus};
 use crate::publish::{self, Mode};
 use crate::runner::{self, Runner};
@@ -121,16 +123,22 @@ fn subtask_view(r: &Row) -> Value {
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Reader<'a> {
+    pub host: &'a dyn Host,
+    pub caller: &'a Caller,
+}
+
 /// A task as `task:show` and every `task:list` row show it: its Project, status, attention, own deliverables, subtasks,
 /// readiness while in `backlog`, and times.
-async fn task_view(r: &Row) -> Result<Value, Refusal> {
+async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal> {
     let project = store::project(r.project_id).await?;
     let subtasks = store::subtasks(r.id).await?;
     let status = status_of(r)?;
     let binding = store::task_instance(r.id).await?;
     let instance = binding.as_ref().and_then(|i| i.instance_id);
     let queued = store::position(r.id).await?;
-    let start_waiting = binding.and_then(|i| i.waiting).map(|w| {
+    let start_waiting = binding.as_ref().and_then(|i| i.waiting.as_ref()).map(|w| {
         json!({
             "code": w.code,
             "message": w.message,
@@ -139,15 +147,16 @@ async fn task_view(r: &Row) -> Result<Value, Refusal> {
         })
     });
     let readiness = if status == TaskStatus::Backlog {
-        json!(brief::readiness(
+        Some(brief::readiness(
             &r.brief,
             r.deliverables.as_deref(),
-            &contract_subtasks(&subtasks)?
+            &contract_subtasks(&subtasks)?,
         ))
     } else {
-        Value::Null
+        None
     };
-    Ok(json!({
+    let runner = runner::effective(r).await?;
+    let mut view = json!({
         "id": r.id,
         "parent_id": null,
         "project": project_view(project.as_ref(), r.project_id),
@@ -155,10 +164,10 @@ async fn task_view(r: &Row) -> Result<Value, Refusal> {
         "start_waiting": start_waiting,
         "title": r.title,
         "brief": r.brief,
-        "status": r.status,
+        "status": status,
         "issue": r.issue,
         "pr_mode": publish::mode(r).await?,
-        "runner": runner::view(runner::effective(r).await?.as_ref()),
+        "runner": runner::view(runner.as_ref()),
         "pull_request": publish::pull_request(r.id).await?,
         "needs_attention": r.attention.is_some(),
         "attention": r.attention.as_ref().map(|a| json!({
@@ -174,13 +183,113 @@ async fn task_view(r: &Row) -> Result<Value, Refusal> {
         "ended_at": time(r.ended_at),
         "created_at": r.created_at,
         "updated_at": r.updated_at,
-    }))
+    });
+    if let Some(reader) = reader {
+        let hub = if project.is_some() && !status.ended() {
+            hub_state(
+                reader,
+                r,
+                status,
+                binding.as_ref(),
+                runner.as_ref(),
+                readiness.as_ref(),
+            )
+            .await
+        } else {
+            HubTaskState::default()
+        };
+        view["hub"] = json!(hub);
+    }
+    Ok(view)
+}
+
+/// Only task GETs reach here, after the Gateway access check shared with the lifecycle commands.
+/// Never put caller actions on a broadcast event. Missing evidence leaves the original record readable.
+async fn hub_state(
+    reader: Reader<'_>,
+    task: &Row,
+    status: TaskStatus,
+    binding: Option<&store::TaskInstance>,
+    runner: Option<&Runner>,
+    readiness: Option<&brief::Readiness>,
+) -> HubTaskState {
+    let mut hub = HubTaskState::default();
+    let Reader { host, caller } = reader;
+    if !matches!(host.gateway_access(caller).await, Ok(true)) {
+        return hub;
+    }
+    let instance = binding.and_then(|b| b.instance_id);
+    if status.active() || instance.is_some() {
+        let Some((binding, id)) = binding.zip(instance) else {
+            return hub;
+        };
+        let Ok(Some(facts)) = host.instance(id).await else {
+            return hub;
+        };
+        if facts.id != id
+            || facts.project_id != task.project_id
+            || binding
+                .host
+                .as_ref()
+                .is_some_and(|node| node != &facts.node)
+            || facts.name != binding.name
+            || !facts.restricted
+            || facts.production
+        {
+            return hub;
+        }
+        hub.power = match facts.power.as_str() {
+            "awake" => TaskPower::Awake,
+            "asleep" => TaskPower::Asleep,
+            _ => TaskPower::Unknown,
+        };
+        hub.setup = match facts.status.as_str() {
+            "active" => TaskSetup::Ready,
+            "creating" | "failed" | "destroying" => TaskSetup::NotReady,
+            _ => TaskSetup::Unknown,
+        };
+        if hub.power != TaskPower::Awake || hub.setup != TaskSetup::Ready {
+            hub.station = TaskStation::Unavailable;
+        } else if let Some(consumer) = caller.node()
+            && let Ok(Some(environment)) = host.task_environment(id).await
+            && matches!(
+                host.conn_environment_access(&environment, Some(consumer))
+                    .await,
+                Ok(ConnEnvironmentAccess::Allowed)
+            )
+            && store::agents_match(task.id, &environment)
+                .await
+                .unwrap_or(false)
+        {
+            hub.station = TaskStation::Usable;
+        }
+    }
+    // A Station is optional for lifecycle commands, including recovery before the first turn.
+    if readiness.is_some_and(|r| r.ready) {
+        hub.available_actions.push(TaskAction::MoveToTodo);
+    }
+    if lifecycle::check_start(task, instance).is_ok()
+        && (instance.is_some()
+            || match runner {
+                Some(runner) => runner::admit(host, runner, task.project_id).await.is_ok(),
+                None => true,
+            })
+    {
+        hub.available_actions.push(TaskAction::Start);
+    }
+    if End::Complete.check(task).is_ok() {
+        hub.available_actions.push(TaskAction::Complete);
+    }
+    if End::Cancel.check(task).is_ok() {
+        hub.available_actions.push(TaskAction::Cancel);
+    }
+    hub
 }
 
 /// A task, or a subtask with its Project.
 async fn view(r: &Row) -> Result<Value, Refusal> {
     if r.parent_id.is_none() {
-        return task_view(r).await;
+        return task_view(r, None).await;
     }
     let mut v = subtask_view(r);
     let project = store::project(r.project_id).await?;
@@ -206,6 +315,15 @@ pub(crate) fn task_id(value: &Value) -> Result<i64, Refusal> {
 }
 
 // ---- show ----
+
+/// The authorized GET adds Hub state only to task groups.
+pub(crate) async fn read(reader: Reader<'_>, id: i64) -> Result<Value, Refusal> {
+    let row = find(id).await?;
+    if row.parent_id.is_some() {
+        return view(&row).await;
+    }
+    task_view(&row, Some(reader)).await
+}
 
 /// `task:show`.
 pub(crate) async fn show(id: i64) -> Result<Value, Refusal> {
@@ -301,7 +419,7 @@ fn decode_cursor(cursor: &str) -> Option<i64> {
 }
 
 /// `task:list`: tasks (not subtasks), newest first, as `{"data": [...], "meta": {"next_cursor"}}`.
-pub(crate) async fn list(args: &ListArgs) -> Result<Value, Refusal> {
+pub(crate) async fn list(reader: Reader<'_>, args: &ListArgs) -> Result<Value, Refusal> {
     let mut rows = store::list(&args.filter, args.before, args.limit + 1).await?;
     let next = if rows.len() > args.limit {
         rows.truncate(args.limit);
@@ -311,7 +429,7 @@ pub(crate) async fn list(args: &ListArgs) -> Result<Value, Refusal> {
     };
     let mut data = Vec::with_capacity(rows.len());
     for r in &rows {
-        data.push(task_view(r).await?);
+        data.push(task_view(r, Some(reader)).await?);
     }
     Ok(json!({"data": data, "meta": {"next_cursor": next}}))
 }

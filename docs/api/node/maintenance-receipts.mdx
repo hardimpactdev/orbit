@@ -23,6 +23,7 @@ curl https://gateway.example/api/v1/nodes/web-1/maintenance/receipts
 | `os_status` | string | Linux OS `apt` upgrade outcome: `succeeded`, `failed`, or `skipped`. |
 | `items` | array | Per-Tool results for the run. |
 | `doctor_status` | string | Post-pass `doctor` health check outcome: `succeeded`, `failed`, or `skipped`. |
+| `kernel` | object or `null`, optional | [Kernel status](/concepts/node-maintenance#kernel-status) from this run’s post-pass report. Earlier receipts and runs without a kernel observation may omit it. |
 | `reboot_required` | boolean or `null` | Post-maintenance Linux reboot flag (`/var/run/reboot-required`), or `null` when the agent could not confirm it. |
 | `errors` | array | Phase-level failures, each with `phase` (`prepare`, `os`, `doctor`, or `interrupted`) and `code`. |
 
@@ -36,6 +37,10 @@ curl https://gateway.example/api/v1/nodes/web-1/maintenance/receipts
 | `new_version` | string or `null` | Installed version after the pass. |
 | `status` | string | `updated`, `unchanged`, `blocked_by_constraint`, `skipped_pinned`, `skipped_core`, `skipped_removing`, or `failed`. |
 | `error_code` | string or `null` | Error code when `status` is `failed`. |
+
+## Flow
+
+<div className="flow-at" data-chart="node/maintenance-receipts"></div>
 
 ## Error codes
 

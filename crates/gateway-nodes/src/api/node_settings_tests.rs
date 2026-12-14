@@ -427,6 +427,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         apt_auto_upgrades_disabled: None,
         fleet_root_ca_sha256: None,
         reboot_required: false,
+        kernel: None,
         wireguard_peer: None,
         instance_power: Default::default(),
         node: "beast".into(),
@@ -516,6 +517,7 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         apt_auto_upgrades_disabled: None,
         fleet_root_ca_sha256: None,
         reboot_required: true,
+        kernel: None,
         wireguard_peer: None,
         instance_power: Default::default(),
         node: "beast".into(),
@@ -551,7 +553,28 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
             let (status, reply) = call(&test, Method::GET, path, None).await;
             assert_eq!(status, StatusCode::OK, "{reply}");
             assert_eq!(reply["data"]["reboot_required"], flag);
+            assert_eq!(reply["data"].get("kernel"), Some(&Value::Null));
         }
+    }
+
+    // A cached Linux report cannot describe an operator or a Mac using the same node name.
+    let mut report = observed;
+    report.kernel = Some(orbit_proto::state::KernelObservation {
+        running_release: Some("6.8.0-85-generic".into()),
+        ..Default::default()
+    });
+    gateway.node_states.record(report, Utc::now());
+    for (platform, agent) in [("macos", 1), ("linux", 0)] {
+        db::sql("UPDATE nodes SET platform = ?1, agent = ?2 WHERE name = 'beast'")
+            .unwrap()
+            .bind(platform)
+            .bind(agent)
+            .statement()
+            .await
+            .unwrap();
+        let (status, reply) = call(&test, Method::GET, "/api/v1/nodes/beast", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["data"].get("kernel"), Some(&Value::Null));
     }
 }
 

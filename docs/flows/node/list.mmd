@@ -14,11 +14,11 @@ sequenceDiagram
   %%> - `GET /api/v1/nodes` with optional `limit` (1 to 200, default 50) and `cursor`
   Note over GW: Check WireGuard peer and query<br/>WireGuard peer · limit · cursor
   %%> Requirements:
-  %%> - requires a valid WireGuard peer identity
+  %%> - requires a valid WireGuard peer with Gateway authority or a node access grant
   %%> - `limit` must be 1 to 200 and `cursor` must be valid
   alt caller refused
     %% path: access-refused
-    GW--xC: Forbidden<br/>403 peer.identity_unknown · node_access.required
+    GW--xC: Forbidden<br/>403 peer.identity_unknown · peer.origin_forbidden · node_access.required
     %%> Result:
     %%> - no records change
   else invalid query
@@ -47,6 +47,8 @@ sequenceDiagram
       %%> - for agent nodes, computes `agent` (`online`, `offline`, or `not_seen`) and `health` (`offline`, `drifted`, `unverified`, or `healthy`) from the Gateway's presence view (a presence put within the last 15 seconds) and the node's latest state (`orbit_node_state` bucket, valid for 75 seconds)
       %%> - uses the same role and health projection as `node:show`
       %%> - includes the item-by-item drift report for nodes the caller can read with `node:show`
+      Note over GW: Include the reported kernel and OS reboot flag
+      %%> - Each node can carry the same kernel observation as `node:show`. A missing observation or an unknown security result stays unknown.
       opt operator node
         %% path: agentless
         Note over GW: Return operator node<br/>agent.state: agentless · health: agentless

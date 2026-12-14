@@ -14757,7 +14757,7 @@
       ],
       "get": {
         "operationId": "upcloud-firewall-show",
-        "summary": "Inspect a Node’s UpCloud firewall status",
+        "summary": "Inspect a Node\u2019s UpCloud firewall status",
         "tags": [
           "Extensions"
         ],
@@ -14826,7 +14826,7 @@
       },
       "delete": {
         "operationId": "upcloud-firewall-deselect",
-        "summary": "Stop managing a Node’s UpCloud firewall",
+        "summary": "Stop managing a Node\u2019s UpCloud firewall",
         "tags": [
           "Extensions"
         ],
@@ -23170,6 +23170,72 @@
           }
         }
       },
+      "KernelObservation": {
+        "type": "object",
+        "required": [
+          "running_release",
+          "installed_release",
+          "installed_version",
+          "security_update_available",
+          "security_update_version",
+          "observed_at",
+          "security_checked_at"
+        ],
+        "properties": {
+          "running_release": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Release of the running Linux kernel."
+          },
+          "installed_release": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Release of the newest applicable, fully installed kernel image."
+          },
+          "installed_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ubuntu package version of that installed image."
+          },
+          "security_update_available": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "True if Ubuntu offers a newer security image than the installed package, false if a check found none, or null if the evidence is insufficient."
+          },
+          "security_update_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Target image package version when a newer security update is available, otherwise null."
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC time of the local observation (RFC 3339)."
+          },
+          "security_checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC time of the security check (RFC 3339). This can differ from observed_at."
+          }
+        },
+        "description": "Linux kernel observation. Null means unknown. The OS reboot flag is independent."
+      },
       "Node": {
         "type": "object",
         "required": [
@@ -23190,12 +23256,22 @@
           "settings"
         ],
         "properties": {
+          "kernel": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KernelObservation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "reboot_required": {
             "type": [
               "boolean",
               "null"
             ],
-            "description": "Whether the latest report saw that installed updates need a reboot. Null before the first report."
+            "description": "Whether the OS reports that a reboot is required. Null without a fresh node report."
           },
           "name": {
             "type": "string",
@@ -26684,6 +26760,16 @@
               "skipped"
             ]
           },
+          "kernel": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KernelObservation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "reboot_required": {
             "type": [
               "boolean",
@@ -28806,6 +28892,60 @@
               }
             ],
             "description": "The macOS runner the task starts on: the task's own, else its Project's `task_runner`; null starts a Linux Instance as before."
+          },
+          "hub": {
+            "type": "object",
+            "required": [
+              "power",
+              "setup",
+              "station",
+              "available_actions"
+            ],
+            "properties": {
+              "power": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "awake",
+                  "asleep"
+                ],
+                "description": "Last recorded power, independent of setup and Node presence."
+              },
+              "setup": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "ready",
+                  "not_ready"
+                ],
+                "description": "Whether Instance creation finished successfully."
+              },
+              "station": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "unavailable",
+                  "usable"
+                ],
+                "description": "A current Station binding for the task's persisted agent conversations."
+              },
+              "available_actions": {
+                "type": "array",
+                "description": "Admitted transitions. An empty list grants nothing.",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "move_to_todo",
+                    "start",
+                    "complete",
+                    "cancel"
+                  ],
+                  "description": "Transitions offered by the task read."
+                }
+              }
+            },
+            "description": "Read-only snapshot for Hub. Commands recheck admission when invoked.",
+            "title": "HubTaskState"
           }
         }
       },

@@ -225,6 +225,10 @@ async fn tasks_runner_start_refuses_an_unavailable_node_without_reserving(app: A
 
     // The node went offline after it was configured.
     s.presence.forget(MAC);
+    assert_eq!(
+        show(&s, &task["id"]).await["hub"]["available_actions"],
+        json!(["cancel"])
+    );
     let (status, body) = start(&s, &task).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(code(&body), "node.unavailable");

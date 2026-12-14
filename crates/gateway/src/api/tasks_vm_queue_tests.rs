@@ -155,6 +155,10 @@ async fn cancel(app: &Application, s: &TestState, task: &Value) {
 async fn queued_at(s: &TestState, task: &Value, position: i64) {
     let shown = show(s, &task["id"]).await;
     assert_eq!(shown["status"], "todo", "{shown}");
+    assert_eq!(
+        shown["hub"]["available_actions"],
+        json!(["start", "cancel"])
+    );
     assert_eq!(shown["needs_attention"], false, "{shown}");
     assert_eq!(shown["instance_id"], Value::Null, "{shown}");
     assert_eq!(

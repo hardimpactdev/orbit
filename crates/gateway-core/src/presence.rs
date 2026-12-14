@@ -499,15 +499,7 @@ impl Follower {
                 }
             });
         }
-        let reboot_changed = self
-            .state
-            .node_states
-            .newest(&entry.key)
-            .map(|(report, _)| report.reboot_required)
-            .unwrap_or(false)
-            != observed.reboot_required;
-        self.state.node_states.record(observed, at);
-        if reboot_changed {
+        if self.state.node_states.record(observed, at) {
             node_updated(&entry.key).await;
         }
     }

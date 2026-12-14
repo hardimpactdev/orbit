@@ -27,6 +27,11 @@ cases:
               - {path: data.online, equals: true}
               - {path: data.roles, type: array, min_len: 1}
               - {path: data.platform, equals: linux}
+              - {path: data.kernel, has_keys: [running_release, installed_release, installed_version, security_update_available, security_update_version, observed_at, security_checked_at]}
+              - {path: data.kernel.running_release, type: string, min_len: 1}
+              - {path: data.kernel.observed_at, type: string, min_len: 1}
+              - {path: data.kernel.security_update_available, in: [true, false, null]}
+              - {path: data.reboot_required, type: boolean}
               - {path: data, has_keys: [name, host, roles, online, health, last_seen, version, nats_key, seal_key, drift]}
     expect:
       - unchanged: {since: act, what: [operations]}

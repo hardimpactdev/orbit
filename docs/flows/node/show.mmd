@@ -11,13 +11,12 @@ sequenceDiagram
   C->>GW: node:show<br/>GET /api/v1/nodes/{node}
   %%> Request:
   %%> - `GET /api/v1/nodes/{node}`
-  %% deviation: WireGuard peer identity check (403 peer refused) runs before node lookup, replacing WireGuard NodeAccessAuthorizer (node_access.required) — WireGuard peer identity only
-  Note over GW: Check WireGuard peer identity
+  Note over GW: Check WireGuard identity and node access
   %%> Requirements:
   %%> - requires a valid WireGuard peer identity
   alt caller refused
     %% path: refused-caller
-    GW--xC: Forbidden<br/>403 peer.identity_unknown · node_access.required
+    GW--xC: Forbidden<br/>403 peer.identity_unknown · peer.origin_forbidden · node_access.required
     %%> Result:
     %%> - no node detail is disclosed and no Operation starts
   else caller allowed
@@ -38,6 +37,10 @@ sequenceDiagram
       %%> What it does:
       %%> - compares the node's latest state (`orbit_node_state` bucket, kept in memory) with its desired roles and Tools
       %%> - for agent nodes, projects `agent` (`online`, `offline`, or `not_seen`), `health` (`offline`, `drifted`, `unverified`, or `healthy`), and `drift` (`reported_at`, `observed_at`, `items`)
+      Note over GW: Read the fresh kernel observation<br/>and the separate OS reboot flag
+      %%> - Return the running release, newest applicable installed image and any newer Ubuntu security image. The agent compares package versions against the installed image.
+      %%> - Keep the observation and security check times separate. Without a report less than 75 seconds old, return null for kernel and reboot_required.
+      %%> - This read neither installs a package nor reboots the node.
       alt operator node
         %% path: agentless
         GW-->>C: 200 Recorded node<br/>online: false · agent.state: agentless · health: agentless

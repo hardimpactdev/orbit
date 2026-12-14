@@ -809,3 +809,17 @@ pub(crate) async fn queued_hosts() -> Result<Vec<String>> {
     .map(|r| r.try_get(0).map_err(Error::from))
     .collect()
 }
+
+/// Check every persisted link without loading agent usage or returning conversations on task reads.
+pub(crate) async fn agents_match(task: i64, environment: &str) -> Result<bool> {
+    Ok(sql(
+        "SELECT MIN(CASE WHEN environment_id = ?2 AND length(trim(conversation_id)) > 0
+            THEN 1 ELSE 0 END) FROM task_agents WHERE task_id = ?1",
+    )?
+    .bind(task)
+    .bind(environment)
+    .scalar::<Option<i64>>()
+    .await?
+    .flatten()
+        == Some(1))
+}
