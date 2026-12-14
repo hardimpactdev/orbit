@@ -8,6 +8,7 @@ import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check as mc  # noqa: E402
@@ -83,6 +84,11 @@ class ManagedCliCheckTests(unittest.TestCase):
             _make_tgz(traversal, [('../outside', b'bad', 0o644)])
             with self.assertRaises(mc.ProofFailure):
                 mc.validate_tarball_members(traversal, allow_in_root_symlinks=True)
+
+            corrupt = root / 'corrupt.tar.gz'
+            corrupt.write_bytes(b'not-a-valid-gzip')
+            with self.assertRaisesRegex(mc.ProofFailure, 'cannot be safely unpacked'):
+                mc.validate_tarball_members(corrupt, allow_in_root_symlinks=True)
 
     def test_package_helper_and_symlink_validators(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -167,6 +173,191 @@ class ManagedCliCheckTests(unittest.TestCase):
             )
             self.assertTrue(stale_fails)
 
+
+    def test_node_sh_timeout_classifies_hang_and_redacts_token(self):
+        fails, stdout = mc.run_node_sh_assertions(
+            {'on': 'app-dev', 'contains': ['never-printed']},
+            f'printf "%s\n" "{mc.SYNTHETIC_TOKEN}"; (sleep 30) & wait',
+            timeout_override=1,
+        )
+        self.assertTrue(any('exit 124' in f and 'command timed out after 1s' in f for f in fails), fails)
+        self.assertNotIn(mc.SYNTHETIC_TOKEN, stdout)
+        self.assertNotIn(mc.SYNTHETIC_TOKEN, ' '.join(fails))
+
+    def test_negative_controls_establish_unmutated_baseline_and_exact_mutation_causes(self):
+        c_ver, x_ver = '9.9.1', '8.8.2'
+        claude_pin = mc.Pin('claude-code', c_ver, 'https://example.invalid/claude.tgz', '0' * 64)
+        codex_pin = mc.Pin('codex', x_ver, 'https://example.invalid/codex.tar.gz', '1' * 64)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = root / 'orbit-runtime'
+            cfg = root / 'etc-codex' / 'config.toml'
+
+            claude_bin = rt / 'claude' / c_ver / 'claude'
+            claude_bin.parent.mkdir(parents=True)
+            claude_bin.write_text(f'#!/bin/sh\necho "{c_ver} (Claude Code)"\n', encoding='utf-8')
+            os.chmod(claude_bin, 0o755)
+
+            codex_dir = rt / 'codex' / x_ver
+            (codex_dir / 'bin').mkdir(parents=True)
+            (codex_dir / 'codex-package.json').write_text(json.dumps({'version': x_ver}), encoding='utf-8')
+            helper_bin = codex_dir / 'bin' / 'codex-code-mode-host'
+            helper_bin.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+            os.chmod(helper_bin, 0o755)
+
+            codex_bin = codex_dir / 'bin' / 'codex'
+            codex_script = (
+                f'#!/usr/bin/env python3\n'
+                f'import json, os, re, sys, urllib.request\n'
+                f'if sys.argv[1:] == ["--version"]:\n'
+                f'    print("codex-cli {x_ver}")\n'
+                f'    sys.exit(0)\n'
+                f'if sys.argv[1:] == ["debug", "models"]:\n'
+                f'    cfg = open({str(cfg)!r}, encoding="utf-8").read()\n'
+                f"    m = re.search(r'base_url = \"([^\"]+)\"', cfg)\n"
+                f'    url = m.group(1) + "/models?client_version={x_ver}"\n'
+                f'    req = urllib.request.Request(url, headers={{"Authorization": "Bearer " + os.environ.get("ROUTER_TOKEN", "")}})\n'
+                f'    opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}}))\n'
+                f'    body = opener.open(req, timeout=5).read().decode("utf-8")\n'
+                f'    print(json.dumps(json.loads(body), separators=(",", ":")))\n'
+                f'    sys.exit(0)\n'
+                f'sys.exit(1)\n'
+            )
+            codex_bin.write_text(codex_script, encoding='utf-8')
+            os.chmod(codex_bin, 0o755)
+            mc.install_runtime_symlinks(rt, c_ver, x_ver)
+
+            # Build lightweight case objects with the same Swamp step layout, pointed at `rt`.
+            codex_stdin = (
+                "sh -c '\n"
+                'p=$(command -v codex) && echo "codex-resolved=$(readlink -f "$p")" || echo codex-missing\n'
+                '[ -x "$(dirname "$(readlink -f "$p")")/codex-code-mode-host" ] && echo code-mode-host=present || echo code-mode-host=missing\n'
+                'echo "codex-version=$(codex --version)"\n'
+                "'\n"
+                'printf \'%s\\n\' "$models" | grep -o \'"slug":"proof-codex-model"\' | head -n 1\n'
+            )
+            claude_stdin = (
+                "INNER='\n"
+                'check() {\n'
+                '  p=$(command -v claude) || { echo "$1-missing"; return; }\n'
+                '  echo "$1-resolved=$(readlink -f "$p")"\n'
+                '  echo "$1-version=$(claude --version)"\n'
+                '}\n'
+                'check conn\n'
+                f'(PATH={rt}/bin:/usr/bin:/bin; check bin)\n'
+                f'(PATH={rt}/current/bin:/usr/bin:/bin; check current)\n'
+                'echo local-claude=absent\n'
+                "'\n"
+            )
+            nested_cmd = (
+                "sh -c '\n"
+                'for t in claude codex; do\n'
+                '  p=$(command -v $t) && echo "$t-resolved=$(readlink -f "$p")" || echo $t-missing\n'
+                'done\n'
+                'codex=$(readlink -f "$(command -v codex)")\n'
+                f'[ "$codex" = {rt}/codex/{x_ver}/bin/codex ] || echo codex-wrong-path\n'
+                '[ -x "$(dirname "$codex")/codex-code-mode-host" ] && echo code-mode-host=present || echo code-mode-host=missing\n'
+                'echo "codex-version=$(codex --version)"\n'
+                "'\nGUEST\n"
+            )
+
+            cases = {
+                'codex_catalog': SimpleNamespace(
+                    id='fake-codex-catalog',
+                    setup=[SimpleNamespace(name='http_stub', args={
+                        'as': 'cliproxy',
+                        'routes': {
+                            f'GET /v1/models?client_version={x_ver}': {
+                                'status': 200,
+                                'body': {'models': [{'slug': 'proof-codex-model'}]},
+                            },
+                            '*': {'status': 200, 'body': {}},
+                        },
+                    })],
+                    stages=[SimpleNamespace(
+                        act=[SimpleNamespace(name='node_sh', args={
+                            'on': 'app-dev',
+                            'stdin': codex_stdin,
+                            'contains': [
+                                f'codex-resolved={rt}/codex/{x_ver}/bin/codex',
+                                'code-mode-host=present',
+                                f'codex-version=codex-cli {x_ver}',
+                                '"slug":"proof-codex-model"',
+                            ],
+                            'lacks': ['codex-missing', 'codex-models-failed', 'code-mode-host=missing'],
+                        })],
+                        expect=[
+                            SimpleNamespace(name='node_sh', args={
+                                'on': 'app-dev',
+                                'contains': ['root 644', 'model_provider = "orbit"', '[model_providers.orbit.auth]', ':8319/v1'],
+                                'lacks': ['env_key'],
+                            }),
+                            SimpleNamespace(name='node_sh', args={
+                                'on': 'gateway',
+                                'contains': [f'/v1/models?client_version={x_ver}'],
+                            }),
+                        ],
+                    )],
+                ),
+                'claude_copy': SimpleNamespace(
+                    id='fake-claude-copy',
+                    stages=[SimpleNamespace(
+                        act=[SimpleNamespace(name='node_sh', args={
+                            'on': 'app-dev',
+                            'stdin': claude_stdin,
+                            'contains': [
+                                f'conn-resolved={rt}/claude/{c_ver}/claude',
+                                f'conn-version={c_ver} (Claude Code)',
+                                f'bin-resolved={rt}/claude/{c_ver}/claude',
+                                f'bin-version={c_ver} (Claude Code)',
+                                f'current-resolved={rt}/claude/{c_ver}/claude',
+                                f'current-version={c_ver} (Claude Code)',
+                                'local-claude=absent',
+                            ],
+                            'lacks': ['-missing'],
+                        })],
+                        expect=[SimpleNamespace(name='node_sh', args={
+                            'on': 'app-dev',
+                            'cmd': f'stat -c "%U %a %n" {rt}/claude/{c_ver}/claude; readlink {rt}/claude/current {rt}/bin/claude',
+                            'contains': [f'root 755 {rt}/claude/{c_ver}/claude', c_ver, '../claude/current/claude'],
+                        })],
+                    )],
+                ),
+                'nested_guests': SimpleNamespace(
+                    id='fake-nested-guests',
+                    stages=[SimpleNamespace(
+                        act=[SimpleNamespace(name='node_sh', args={
+                            'on': 'app-dev',
+                            'cmd': nested_cmd,
+                            'contains': [
+                                f'claude-resolved={rt}/claude/{c_ver}/claude',
+                                f'codex-resolved={rt}/codex/{x_ver}/bin/codex',
+                                'code-mode-host=present',
+                                f'codex-version=codex-cli {x_ver}',
+                            ],
+                            'lacks': ['-missing', 'codex-wrong-path', 'code-mode-host=missing'],
+                        })],
+                    )],
+                ),
+            }
+
+            # 1. With working fake CLIs, unmutated baseline and all negative controls must pass.
+            neg_ok = mc.run_negative_controls(cases, claude_pin, codex_pin, rt, cfg, port=0)
+            self.assertTrue(neg_ok['unmutated_baseline']['passed'], neg_ok)
+            for name, res in neg_ok.items():
+                self.assertTrue(res['passed'], f'{name} failed: {res}')
+
+            # 2. If codex omits the proof-model slug, baseline, stale-version, and helper-removed must FAIL
+            # (proving those controls cannot pass due to an omitted proof-codex-model slug).
+            broken_codex = codex_script.replace('print(json.dumps(json.loads(body), separators=(",", ":")))', 'print("{}")')
+            codex_bin.write_text(broken_codex, encoding='utf-8')
+            os.chmod(codex_bin, 0o755)
+            neg_broken = mc.run_negative_controls(cases, claude_pin, codex_pin, rt, cfg, port=0)
+            self.assertFalse(neg_broken['unmutated_baseline']['passed'], neg_broken)
+            self.assertFalse(neg_broken['stale_case_version_expectation']['passed'], neg_broken)
+            self.assertFalse(neg_broken['helper_removed']['passed'], neg_broken)
+            self.assertFalse(neg_broken['helper_not_executable']['passed'], neg_broken)
 
 if __name__ == '__main__':
     unittest.main()

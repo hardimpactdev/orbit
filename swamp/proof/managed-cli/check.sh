@@ -26,8 +26,8 @@ Options:
 
 Exit codes:
   0  All checks and negative controls passed.
-  1  A proof assertion or negative control failed.
-  2  Setup, download, SHA-256, or isolation error.
+  1  A proof assertion, command timeout/hang, or negative control failed.
+  2  Setup, download, SHA-256, isolated-runtime timeout, or isolation error.
 USAGE
 }
 
@@ -106,15 +106,23 @@ verify_and_stage_archive() {
 
   if [[ -z $src ]]; then
     src="$stage/$cache_name"
-    /usr/bin/curl -qfsSL --retry 2 --max-time 180 "$url" -o "$src"
+    local curl_rc=0
+    /usr/bin/curl -qfsSL --retry 2 --max-time 180 "$url" -o "$src" || curl_rc=$?
+    if (( curl_rc != 0 )); then
+      echo "CHECK ERROR stage=download reason=${label}-curl-exit-${curl_rc}" >&2
+      exit 2
+    fi
   fi
 
   read -r actual_sha _ < <(/usr/bin/sha256sum -- "$src")
   if [[ $actual_sha != "$expected_sha" ]]; then
-    echo "SHA-256 mismatch for $label $version: got $actual_sha, expected $expected_sha" >&2
+    echo "CHECK ERROR stage=verify-sha256 reason=${label}-digest-mismatch" >&2
     exit 2
   fi
-  /usr/bin/install -m 600 -- "$src" "$dest"
+  /usr/bin/install -m 600 -- "$src" "$dest" || {
+    echo "CHECK ERROR stage=stage-archive reason=${label}-install-failed" >&2
+    exit 2
+  }
 }
 
 cd "$repo"
@@ -129,13 +137,18 @@ cd "$repo"
   swamp/proof/runner/steps.py \
   swamp/proof/runner/step_ops/*.py \
   swamp/proof/managed-cli/check.py \
-  "$input"
+  "$input" || { echo "CHECK ERROR stage=stage-inputs reason=copy-failed" >&2; exit 2; }
 
 inner_args=()
 if (( self_test == 1 )); then
   inner_args=(--self-test)
 else
-  pins_tsv=$(/usr/bin/python3 "$repo/swamp/proof/managed-cli/check.py" --print-pins "$repo/crates/core-yaml/core.yaml")
+  pins_rc=0
+  pins_tsv=$(/usr/bin/python3 "$repo/swamp/proof/managed-cli/check.py" --print-pins "$repo/crates/core-yaml/core.yaml") || pins_rc=$?
+  if (( pins_rc != 0 )); then
+    echo "CHECK ERROR stage=load-pins reason=print-pins-exit-${pins_rc}" >&2
+    exit 2
+  fi
   claude_ver="" claude_sha="" claude_url=""
   codex_ver="" codex_sha="" codex_url=""
   while IFS=$'\t' read -r name ver sha url; do
@@ -196,15 +209,29 @@ inside='
   exec /usr/bin/python3 /tmp/work/swamp/proof/managed-cli/check.py "$@" </dev/null
 '
 
+isolated_timeout_secs=300
 status=0
 /usr/bin/tar -C "$input" -cf - . |
-  /usr/bin/sudo -n /usr/bin/unshare --mount --propagation private --net --ipc --uts --pid --fork --kill-child \
+  /usr/bin/sudo -n /usr/bin/timeout --kill-after=10 "$isolated_timeout_secs" \
+    /usr/bin/unshare --mount --propagation private --net --ipc --uts --pid --fork --kill-child \
     /usr/bin/env -i HOME=/nonexistent PATH=/usr/bin:/bin PROOF_CANARY="$stage/canary" \
     /bin/bash --noprofile --norc -euc "$setup" setup "$inside" check "${inner_args[@]}" || status=$?
 
-[[ $(<"$stage/canary") == outside ]] || { echo "External canary changed" >&2; exit 2; }
+[[ $(<"$stage/canary") == outside ]] || { echo "CHECK ERROR stage=isolation reason=external-canary-changed" >&2; exit 2; }
 case $status in
   0) exit 0 ;;
   10) exit 1 ;;
-  *) exit 2 ;;
+  2) exit 2 ;;
+  124)
+    echo "CHECK ERROR stage=isolated-runtime reason=timeout" >&2
+    exit 2
+    ;;
+  *)
+    if (( status > 128 )); then
+      echo "CHECK ERROR stage=isolated-runtime reason=signal-$((status - 128))" >&2
+    else
+      echo "CHECK ERROR stage=isolated-runtime reason=exit-$status" >&2
+    fi
+    exit 2
+    ;;
 esac
