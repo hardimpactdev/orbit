@@ -8939,8 +8939,7 @@ public struct FfiPendingQuestion: Equatable, Hashable {
      */
     public var contextPreview: String?
     /**
-     * The provider still waits for the answer. When it does not, the panel is dimmed and says
-     * the provider process is gone.
+     * The server can deliver the answer to the provider, live or by message.
      */
     public var answerable: Bool
     /**
@@ -8965,8 +8964,7 @@ public struct FfiPendingQuestion: Equatable, Hashable {
          * The same text as plain lines, for the three-line clamp (`markdownPreviewText`).
          */contextPreview: String?, 
         /**
-         * The provider still waits for the answer. When it does not, the panel is dimmed and says
-         * the provider process is gone.
+         * The server can deliver the answer to the provider, live or by message.
          */answerable: Bool, 
         /**
          * The question can be skipped unanswered (`responseMode: "message"`).

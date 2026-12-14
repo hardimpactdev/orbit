@@ -101,7 +101,11 @@ struct ThreadView: View {
         readingWindow == nil && store.status == .connected ? snapshot?.pendingApprovals ?? [] : []
     }
     private var pendingQuestion: FfiPendingQuestion? {
-        readingWindow == nil && pendingApprovals.isEmpty && store.status == .connected ? snapshot?.pendingQuestion : nil
+        // A retained feed or a window read from disk may still show a question answered elsewhere.
+        guard readingWindow == nil, store.status == .connected,
+              let current = store.openThread, current.threadId == threadId, current.synchronized,
+              current.pendingApprovals.isEmpty else { return nil }
+        return current.pendingQuestion
     }
 
 

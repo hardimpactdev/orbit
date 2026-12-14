@@ -6,6 +6,7 @@ use conn_contract::{
     OrchestrationV2CheckpointStatus as CheckpointStatus,
     OrchestrationV2ConversationMessage as ConversationMessage,
     OrchestrationV2DomainEvent as DomainEvent, OrchestrationV2LinkRequestStatus as LinkStatus,
+    OrchestrationV2PendingRuntimeRequestSummaryKind as RuntimeRequestKind,
     OrchestrationV2PlanStepStatus as PlanStepStatus,
     OrchestrationV2ProviderThread as ProviderThread,
     OrchestrationV2ProviderThreadContextUsage as ProviderThreadContextUsage,
@@ -469,8 +470,7 @@ struct TrackedMessage {
 /// `responseCapability`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PendingRequest {
-    /// The provider session still waits for this answer (`responseCapability.type == "live"`).
-    /// A `not_resumable` request stays pending, but answering it reaches nobody.
+    /// The server can deliver the answer to a live callback or as a new user message.
     pub answerable: bool,
     /// A decline can carry the user's typed feedback (`responseCapability.supportsFeedback`).
     pub supports_feedback: bool,
@@ -488,7 +488,11 @@ impl PendingRequest {
                 answerable: true,
                 supports_feedback: live.supports_feedback == Some(true),
             },
-            _ => Self::default(),
+            ResponseCapability::Message(_) => Self {
+                answerable: request.kind == RuntimeRequestKind::UserInput,
+                supports_feedback: false,
+            },
+            ResponseCapability::NotResumable(_) => Self::default(),
         })
     }
 }

@@ -85,6 +85,39 @@ final class QueuedMessagesUITests: XCTestCase {
 
     // MARK: - Tests
 
+    func testAnswerReopenedAsyncQuestion() throws {
+        openThread("qasync")
+        let option = app.buttons["question.option.No"].firstMatch
+        XCTAssertTrue(option.waitForExistence(timeout: 10))
+        let row = app.descendants(matching: .any)["inbox.thread.qasync"]
+        app.buttons["Back"].tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+
+        XCTAssertTrue(option.waitForExistence(timeout: 10))
+        XCTAssertTrue(option.isEnabled && option.isHittable)
+        option.tap()
+        XCTAssertTrue(option.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        let send = app.buttons["question.send"].firstMatch
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        let response = try waitForCommand("runtime-request.respond")
+        XCTAssertEqual(response["threadId"] as? String, "qasync")
+        XCTAssertEqual(response["requestId"] as? String, "req-async")
+        XCTAssertEqual(response["answers"] as? [String: String], ["0": "No"])
+        XCTAssertTrue(option.waitForNonExistence(timeout: 10))
+
+        app.buttons["Back"].tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        let history = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Input requested")).firstMatch
+        XCTAssertTrue(history.waitForExistence(timeout: 10))
+        history.tap()
+        let answer = app.descendants(matching: .any).matching(NSPredicate(format: "label ENDSWITH %@", "→ No")).firstMatch
+        XCTAssertTrue(answer.waitForExistence(timeout: 5))
+        XCTAssertFalse(option.exists)
+    }
+
     /// The queue sits at the bottom in desktop's style: two rows and "Show all 4 queued", then all four.
     func test1QueuedRowsAndToggle() throws {
         openThread("qbusy")
