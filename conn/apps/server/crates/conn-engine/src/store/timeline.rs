@@ -4,20 +4,21 @@
 use rusqlite::params;
 use serde_json::{Value, json};
 
+use super::seek::{Direction, Timeline};
 use crate::transcript::RowSink;
+use crate::{HistoryAnchor, HistoryView, ThreadHistory, history};
 
 use super::read_thread::sort_messages_by_turn_items;
 use super::receipts::{ReceiptOwner, latest_sequence};
-use super::schema::COLLECTIONS;
 use super::{StoreRead, StoreResult, entities, err, parse};
 
 /// A thread's turn items in timeline order; served by `turn_items_in_order`.
 pub(crate) const TRANSCRIPT_ITEMS_SQL: &str = "SELECT body FROM entities INDEXED BY turn_items_in_order WHERE thread_id = ?1 AND kind = 'turnItems' ORDER BY ordinal, id";
-/// The runs of a thread with a Stop request; served by `turn_item_interrupts`.
-pub(crate) const TRANSCRIPT_INTERRUPTS_SQL: &str = "SELECT DISTINCT json_extract(body, '$.runId')
-     FROM entities WHERE thread_id = ?1 AND kind = 'turnItems'
-     AND json_extract(body, '$.type') = 'run_interrupt_request'
-     AND json_extract(body, '$.runId') IS NOT NULL";
+/// The visibility rule reads Stop requests from compact descriptors.
+pub(crate) const TRANSCRIPT_INTERRUPTS_SQL: &str = "SELECT DISTINCT descriptor ->> '$.runId'
+     FROM history_rows INDEXED BY history_stops WHERE thread_id = ?1 AND kind = 'turnItems'
+     AND descriptor ->> '$.type' = 'run_interrupt_request'
+     AND descriptor ->> '$.runId' IS NOT NULL";
 
 /// `inheritedRunFork`: the source thread and run of a run fork that is not a side chat.
 fn inherited_run_fork(thread: &Value) -> Option<(String, String)> {
@@ -55,42 +56,71 @@ fn fork_marker(thread: &Value, source_id: &str, run_id: &str) -> Value {
     })
 }
 
-impl StoreRead<'_> {
-    /// The control projection of a live thread (no `messages`, `turnItems` or
-    /// `visibleTurnItems`) and its timeline index: each visible row's selection fields and
-    /// size, read one body at a time (`history::IndexRows`). `None` for an unknown or deleted
-    /// thread.
-    fn timeline_index(&self, thread_id: &str) -> StoreResult<Option<(Value, Vec<Value>)>> {
-        let Some((thread, activity_at)) = self.live_thread(thread_id)? else {
-            return Ok(None);
-        };
-        let mut projection = serde_json::Map::new();
-        projection.insert("thread".into(), thread.clone());
-        // Nodes, provider turns and subagents grow with every turn; a window reads its
-        // cohort's only.
-        for kind in COLLECTIONS {
-            if !matches!(
-                kind,
-                "turnItems" | "messages" | "nodes" | "providerTurns" | "subagents"
-            ) {
-                projection.insert(
-                    kind.into(),
-                    Value::Array(entities(self.conn, thread_id, kind)?),
-                );
+/// A fork inserts a marker between a source's inherited prefix and the child's own rows.
+pub(super) enum Segment {
+    Items {
+        source: String,
+        visibility: &'static str,
+        rule: crate::visibility::Visibility,
+        inherited: Option<Inherited>,
+    },
+    Marker {
+        source: String,
+        visibility: &'static str,
+        item: Value,
+    },
+}
+
+pub(super) struct Inherited {
+    runs: std::collections::HashSet<String>,
+    imported: bool,
+}
+
+impl Segment {
+    pub(super) fn shows(&self, item: &Value) -> bool {
+        match self {
+            Self::Marker { .. } => true,
+            Self::Items {
+                rule, inherited, ..
+            } => {
+                rule.shows(item)
+                    && inherited.as_ref().is_none_or(|prefix| {
+                        item["runId"]
+                            .as_str()
+                            .map_or(prefix.imported, |run| prefix.runs.contains(run))
+                    })
             }
         }
-        projection.insert("updatedAt".into(), Value::String(activity_at));
-        let mut index = crate::history::IndexRows::default();
-        self.inherited_rows(&thread, &mut index)?;
-        let rows = |kind: &str| {
-            projection
-                .get(kind)
-                .and_then(Value::as_array)
-                .map_or(&[][..], Vec::as_slice)
+    }
+}
+
+impl StoreRead<'_> {
+    fn control_rows(&self, thread: &str, kind: &str) -> StoreResult<Vec<Value>> {
+        self.query_json(
+            "SELECT descriptor FROM history_rows WHERE thread_id=?1 AND kind=?2
+             ORDER BY first_seq",
+            params![thread, kind],
+        )
+    }
+
+    fn timeline(&self, thread: &Value) -> StoreResult<Timeline> {
+        let id = thread["id"].as_str().unwrap_or_default();
+        let mut segments = self.inherited_segments(thread)?;
+        let hidden = |kind: &str| {
+            self.query_json(
+            "SELECT descriptor FROM history_rows INDEXED BY history_hidden
+             WHERE thread_id=?1 AND kind=?2 AND descriptor ->> '$.status' IN ('queued','cancelled','rolled_back','superseded')",
+            params![id,kind])
         };
-        let rule = self.visibility(thread_id, rows("runs"), rows("attempts"))?;
-        self.transcript_rows(thread_id, "local", &mut index, |item| rule.shows(item))?;
-        Ok(Some((Value::Object(projection), index.0)))
+        let runs = hidden("runs")?;
+        let attempts = hidden("attempts")?;
+        segments.push(Segment::Items {
+            source: id.to_owned(),
+            visibility: "local",
+            rule: self.visibility(id, &runs, &attempts)?,
+            inherited: None,
+        });
+        Ok(Timeline(segments))
     }
 
     /// Index rows with their stored items in place (T3's `materializeHistoryRows`).
@@ -103,7 +133,7 @@ impl StoreRead<'_> {
             .map_err(err)?;
         rows.into_iter()
             .map(|mut row| {
-                if !crate::history::is_generated(&row["item"]) {
+                if !history::is_generated(&row["item"]) || row["item"].get("bytes").is_some() {
                     let source = row["sourceThreadId"].as_str().unwrap_or_default();
                     let id = row["sourceItemId"].as_str().unwrap_or_default();
                     let body: String = stmt
@@ -123,78 +153,85 @@ impl StoreRead<'_> {
         &self,
         thread_id: &str,
     ) -> StoreResult<Option<crate::history::Bounded>> {
-        use crate::history;
-        let Some((control, index)) = self.timeline_index(thread_id)? else {
+        let Some((thread, activity_at)) = self.live_thread(thread_id)? else {
             return Ok(None);
         };
+        let timeline = self.timeline(&thread)?;
+        let mut index = timeline.neighbors(
+            self.conn,
+            None,
+            Direction::Older,
+            HistoryView::Timeline,
+            history::PAGE_POLICY.max_turn_items,
+        )?;
+        index.reverse();
+        let mut control = json!({"thread":thread,"updatedAt":activity_at});
+        for kind in ["providerSessions", "providerThreads", "contextTransfers"] {
+            control[kind] = Value::Array(entities(self.conn, thread_id, kind)?);
+        }
+        // The current and live runs remain even when the tail contains only work.
+        control["runs"] = Value::Array(self.query_json(
+            "SELECT descriptor FROM history_rows WHERE thread_id=?1 AND kind='runs' AND id IN (
+                SELECT id FROM history_rows WHERE thread_id=?1 AND kind='runs'
+                    AND kind NOT IN ('turnItems','messages') AND descriptor ->> '$.status' IN ('queued','preparing','starting','running','waiting')
+                UNION ALL SELECT id FROM (SELECT id FROM history_rows WHERE thread_id=?1 AND kind='runs'
+                    ORDER BY ordinal DESC, first_seq DESC LIMIT 1))
+             ORDER BY first_seq",[thread_id])?);
+        control["runtimeRequests"] = Value::Array(self.query_json(
+            "SELECT descriptor FROM history_rows WHERE thread_id=?1 AND kind='runtimeRequests'
+             AND kind NOT IN ('turnItems','messages') AND descriptor ->> '$.status'='pending'",
+            [thread_id],
+        )?);
         let pending = history::pending_request_ids(&control);
-        let dependencies: Vec<Value> = self
-            .query_json(
-                "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'turnItems'
-                 AND json_extract(body, '$.type') IN
-                   ('run_interrupt_request', 'user_input_request', 'approval_request')
-                 ORDER BY ordinal, id",
-                [thread_id],
-            )?
-            .into_iter()
-            .filter(|item| history::is_retained_dependency(item, &pending))
-            .collect();
+        let candidates = history::cohort_runs(&control, &index);
+        let dependencies = self.query_json(
+            "SELECT descriptor FROM history_rows INDEXED BY history_stops WHERE thread_id=?1
+                AND kind='turnItems' AND descriptor ->> '$.type'='run_interrupt_request'
+                AND descriptor ->> '$.runId' IN (SELECT value FROM json_each(?3))
+              UNION ALL
+              SELECT descriptor FROM history_rows INDEXED BY history_questions WHERE thread_id=?1 AND kind='turnItems'
+                AND descriptor ->> '$.type' IN ('user_input_request','approval_request')
+                AND descriptor ->> '$.requestId' IN (SELECT value FROM json_each(?2))",
+            params![thread_id,json!(pending).to_string(),json!(candidates).to_string()])?;
         // The cursor identifies a version of this timeline. Activity elsewhere advances
         // the stream watermark, but does not invalidate this cached history prefix.
         let sequence = self.history_revision(&control["thread"])?;
         let window = history::select_window(&control, &index, &dependencies, sequence);
         drop(index);
-        let mut control = control;
         let cohort = history::cohort_runs(&control, &window.rows);
-        history::keep_cohort(&mut control, &cohort);
-        let attempts: Vec<Value> = control["attempts"]
-            .as_array()
-            .map(|rows| rows.iter().map(|a| a["id"].clone()).collect())
-            .unwrap_or_default();
-        let nodes = self.query_json(
-            "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'nodes' AND (
-               json_extract(body, '$.runId') IN (SELECT value FROM json_each(?2))
-               OR json_extract(body, '$.status') IN ('pending', 'starting', 'running', 'waiting'))
-             ORDER BY first_seq",
-            params![thread_id, Value::from(cohort.clone()).to_string()],
-        )?;
-        let provider_turns = self.query_json(
-            "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'providerTurns' AND (
-               json_extract(body, '$.runAttemptId') IN (SELECT value FROM json_each(?2))
-               OR json_extract(body, '$.status') IN ('starting', 'running', 'waiting'))
-             ORDER BY first_seq",
-            params![thread_id, Value::from(attempts).to_string()],
-        )?;
-        // T3's windowed subagent read: the live ones, and those of the cohort's runs and nodes.
-        let node_ids: Vec<Value> = nodes.iter().map(|node| node["id"].clone()).collect();
-        let subagents = self.query_json(
-            "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'subagents' AND (
-               json_extract(body, '$.status') IN ('pending', 'starting', 'running', 'waiting')
-               OR json_extract(body, '$.runId') IN (SELECT value FROM json_each(?2))
-               OR json_extract(body, '$.parentNodeId') IN (SELECT value FROM json_each(?3)))
-             ORDER BY first_seq",
-            params![
-                thread_id,
-                Value::from(cohort).to_string(),
-                Value::from(node_ids).to_string()
-            ],
-        )?;
-        control["nodes"] = Value::Array(nodes);
-        control["providerTurns"] = Value::Array(provider_turns);
-        if let Value::Object(map) = &mut control {
-            map.insert("subagents".into(), Value::Array(subagents));
-            self.add_subagent_provider_threads(map)?;
-        }
         let rows = self.materialize_rows(window.rows)?;
+        let dependency_ids: Vec<_> = dependencies
+            .iter()
+            .filter(|item| {
+                history::is_retained_dependency(item, &pending)
+                    && (item["type"] != "run_interrupt_request"
+                        || cohort.iter().any(|id| item["runId"] == *id))
+                    && !rows.iter().any(|row| {
+                        row["visibility"] == "local" && row["sourceItemId"] == item["id"]
+                    })
+            })
+            .map(|item| &item["id"])
+            .collect();
+        // Sort only the selected keys. A plain ORDER BY ordinal makes SQLite scan
+        // turn_items_in_order and probe every body in the thread.
+        let dependencies = self.query_json(
+            "SELECT body FROM entities WHERE thread_id=?1 AND kind='turnItems'
+             AND id IN (SELECT value FROM json_each(?2)) ORDER BY +ordinal,id",
+            params![thread_id, json!(dependency_ids).to_string()],
+        )?;
         let turn_items = history::window_turn_items(&control["thread"]["id"], &rows, dependencies);
+        self.hydrate_control(thread_id, &mut control, &cohort, &turn_items)?;
         let (message_ids, run_ids) = history::message_scope(&control, &turn_items);
         let mut messages = self.query_json(
-            "SELECT body FROM entities WHERE thread_id = ?1 AND kind = 'messages' AND (
-               id IN (SELECT value FROM json_each(?2))
-               OR json_extract(body, '$.runId') IN (SELECT value FROM json_each(?3))
-               OR json_extract(body, '$.delegatedCompletion') IS NOT NULL
-               OR json_extract(body, '$.workflowScript') = 1)
-             ORDER BY first_seq",
+            "SELECT body FROM entities WHERE thread_id=?1 AND kind='messages' AND id IN (
+                SELECT value FROM json_each(?2)
+                UNION ALL
+                SELECT id FROM history_rows INDEXED BY history_messages WHERE thread_id=?1 AND kind='messages'
+                  AND descriptor ->> '$.runId' IN (SELECT value FROM json_each(?3))
+                UNION ALL
+                SELECT id FROM history_rows INDEXED BY history_special_messages WHERE thread_id=?1 AND kind='messages'
+                  AND descriptor ->> '$.special'=1
+             ) ORDER BY first_seq",
             params![
                 thread_id,
                 Value::from(message_ids).to_string(),
@@ -217,6 +254,104 @@ impl StoreRead<'_> {
             has_more_history: window.has_more_history,
             latest_local_turn_ordinal,
         }))
+    }
+
+    /// Load the live records, the runs represented in this window and their dependencies.
+    fn hydrate_control(
+        &self,
+        thread_id: &str,
+        control: &mut Value,
+        cohort: &[String],
+        turn_items: &[Value],
+    ) -> StoreResult<()> {
+        let scope = json!(cohort).to_string();
+        let ids = |rows: &Value| {
+            let ids: Vec<_> = rows
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| &row["id"])
+                .collect();
+            json!(ids).to_string()
+        };
+        let hydrate = |kind: &str, keys: &str| {
+            self.query_json(
+                "SELECT body FROM entities WHERE thread_id=?1 AND kind=?2
+                 AND id IN (SELECT value FROM json_each(?3)) ORDER BY first_seq",
+                params![thread_id, kind, keys],
+            )
+        };
+        control["runs"] = Value::Array(hydrate("runs", &scope)?);
+        // Select keys on compact rows. Only the matching cohort and live rows reach
+        // the primary table, even when a node or checkpoint carries a large result.
+        for kind in [
+            "attempts",
+            "runtimeRequests",
+            "nodes",
+            "providerTurns",
+            "subagents",
+            "checkpoints",
+            "checkpointScopes",
+        ] {
+            let owners = if kind == "providerTurns" {
+                ids(&control["attempts"])
+            } else {
+                scope.clone()
+            };
+            let nodes = if kind == "subagents" {
+                ids(&control["nodes"])
+            } else {
+                "[]".to_owned()
+            };
+            let selected = self.query_json(
+                "SELECT body FROM entities WHERE thread_id=?1 AND kind=?2 AND id IN (
+                    SELECT id FROM history_rows INDEXED BY history_cohort
+                      WHERE thread_id=?1 AND kind=?2 AND kind NOT IN ('turnItems','messages')
+                      AND (CASE WHEN kind='providerTurns' THEN descriptor ->> '$.runAttemptId'
+                           ELSE descriptor ->> '$.runId' END) IN (SELECT value FROM json_each(?3))
+                    UNION ALL
+                    SELECT id FROM history_rows INDEXED BY history_active
+                      WHERE thread_id=?1 AND kind=?2 AND kind NOT IN ('checkpoints','checkpointScopes')
+                      AND kind NOT IN ('turnItems','messages')
+                      AND descriptor ->> '$.status' IN ('pending','starting','running','waiting')
+                      AND (kind!='providerTurns' OR descriptor ->> '$.status'!='pending')
+                    UNION ALL
+                    SELECT id FROM history_rows WHERE thread_id=?1 AND kind=?2
+                      AND kind IN ('checkpoints','checkpointScopes') AND descriptor ->> '$.runId' IS NULL
+                    UNION ALL
+                    SELECT id FROM history_rows INDEXED BY history_node WHERE thread_id=?1
+                      AND kind='subagents' AND ?2='subagents'
+                      AND descriptor ->> '$.parentNodeId' IN (SELECT value FROM json_each(?4))
+                ) ORDER BY first_seq",
+                params![thread_id, kind, owners, nodes],
+            )?;
+            control[kind] = Value::Array(selected);
+        }
+        for kind in ["plans", "contextHandoffs"] {
+            let field = if kind == "plans" {
+                "planId"
+            } else {
+                "contextHandoffId"
+            };
+            let visible: Vec<_> = turn_items
+                .iter()
+                .filter_map(|item| item[field].as_str())
+                .collect();
+            let details = self.query_json(
+                "SELECT descriptor FROM history_rows WHERE thread_id=?1 AND kind=?2 AND (
+                   id IN (SELECT value FROM json_each(?3)) OR descriptor ->> '$.status' IN ('active','pending','ready')
+                   OR (descriptor ->> '$.kind'='todo_list' AND descriptor ->> '$.runId' IN (SELECT value FROM json_each(?4)))
+                 ) ORDER BY first_seq",params![thread_id,kind,json!(visible).to_string(),scope])?;
+            control[kind] = Value::Array(details);
+        }
+        history::keep_details(control, turn_items);
+        for kind in ["plans", "contextHandoffs"] {
+            control[kind] = Value::Array(hydrate(kind, &ids(&control[kind]))?);
+        }
+        if let Value::Object(map) = control {
+            self.add_subagent_provider_threads(map)?;
+        }
+        Ok(())
     }
 
     fn history_revision(&self, thread: &Value) -> StoreResult<u64> {
@@ -247,39 +382,56 @@ impl StoreRead<'_> {
         through_entry_id: Option<&str>,
         view: crate::HistoryView,
     ) -> StoreResult<Option<Value>> {
-        use crate::history;
-        if view == crate::HistoryView::Messages && cursor.source_thread == thread_id {
-            let Some((thread, _)) = self.live_thread(thread_id)? else {
-                return Ok(None);
-            };
-            if self.unfiltered_local(thread_id, &thread)?
-                && let Some(page) =
-                    crate::outline::local_message_page(self.conn, thread_id, sequence, cursor)
-                        .map_err(err)?
-            {
-                return self.finish_page(thread_id, sequence, page).map(Some);
-            }
-        }
-        let Some((_, index)) = self.timeline_index(thread_id)? else {
+        let Some((thread, _)) = self.live_thread(thread_id)? else {
             return Ok(None);
         };
-        let mut page = history::page_rows(
-            &index,
-            sequence,
-            cursor,
-            through_entry_id,
-            view != crate::HistoryView::Timeline,
-        );
-        if view == crate::HistoryView::Messages {
-            page.rows.retain(|row| {
-                matches!(
-                    row["item"]["type"].as_str(),
-                    Some("user_message" | "assistant_message")
-                )
-            });
+        let timeline = self.timeline(&thread)?;
+        let anchor = timeline.anchor(
+            self.conn,
+            Some(&cursor.source_thread),
+            &cursor.source_item,
+            HistoryView::Timeline,
+        )?;
+        let (key, anchor) = match anchor {
+            Some((key, row)) => (Some(key), Some(row)),
+            None => (timeline.cursor_key(self.conn, cursor)?, None),
+        };
+        let limit = match view {
+            HistoryView::Messages => 100,
+            _ if through_entry_id.is_some() => history::PAGE_POLICY.max_turn_items * 2,
+            _ => history::PAGE_POLICY.max_turn_items,
+        };
+        let mut rows =
+            timeline.neighbors(self.conn, key.as_ref(), Direction::Older, view, limit)?;
+        rows.reverse();
+        let boundary_in_view = anchor.as_ref().is_some_and(|row| match view {
+            HistoryView::Messages => matches!(
+                row["item"]["type"].as_str(),
+                Some("user_message" | "assistant_message")
+            ),
+            HistoryView::Conversation => history::is_conversation_item(&row["item"]),
+            HistoryView::Timeline => true,
+        });
+        if cursor.inclusive && boundary_in_view {
+            rows.extend(anchor);
         }
-        drop(index);
-        self.finish_page(thread_id, sequence, page).map(Some)
+        let has_newer = (!cursor.inclusive && boundary_in_view)
+            || (key.is_some()
+                && !timeline
+                    .neighbors(self.conn, key.as_ref(), Direction::Newer, view, 0)?
+                    .is_empty());
+        let page = if view == HistoryView::Messages {
+            history::messages(&rows, sequence)
+        } else {
+            history::page_rows(
+                &rows,
+                sequence,
+                through_entry_id,
+                view == HistoryView::Conversation,
+            )
+        };
+        self.finish_page(thread_id, sequence, page, has_newer)
+            .map(Some)
     }
 
     pub(crate) fn thread_outline(
@@ -290,9 +442,9 @@ impl StoreRead<'_> {
             return Ok(None);
         };
         let mut stmt = self.conn.prepare_cached(
-            "SELECT DISTINCT body ->> '$.runId' FROM entities WHERE thread_id=? AND kind='checkpoints'
-             AND body ->> '$.status'='ready' AND body ->> '$.runId' IS NOT NULL
-             AND coalesce(body ->> '$.filesTotal.count', json_array_length(body,'$.files')) > 0"
+            "SELECT DISTINCT descriptor ->> '$.runId' FROM history_rows WHERE thread_id=? AND kind='checkpoints'
+             AND descriptor ->> '$.status'='ready' AND descriptor ->> '$.runId' IS NOT NULL
+             AND descriptor ->> '$.files' > 0"
         ).map_err(err)?;
         let checkpoints = stmt
             .query_map([thread_id], |row| row.get(0))
@@ -307,68 +459,75 @@ impl StoreRead<'_> {
         }))
     }
 
-    fn unfiltered_local(&self, thread_id: &str, thread: &Value) -> StoreResult<bool> {
-        if inherited_run_fork(thread).is_some() {
-            return Ok(false);
-        }
-        self.conn
-            .prepare_cached(
-                "SELECT NOT EXISTS (SELECT 1 FROM entities WHERE thread_id=?1 AND kind='runs'
-                    AND body ->> '$.status' IN ('rolled_back','queued','cancelled'))
-                 AND NOT EXISTS (SELECT 1 FROM entities WHERE thread_id=?1 AND kind='attempts'
-                    AND body ->> '$.status'='superseded')
-                 AND NOT EXISTS (SELECT 1 FROM entities WHERE thread_id=?1 AND kind='turnItems' AND ordinal IS NULL)",
-            )
-            .map_err(err)?
-            .query_row([thread_id], |r| r.get::<_, bool>(0))
-            .map_err(err)
-    }
-
     pub(crate) fn thread_window(
         &self,
         thread_id: &str,
         target: &str,
     ) -> StoreResult<Option<Value>> {
-        let Some((thread, _)) = self.live_thread(thread_id)? else {
-            return Ok(None);
-        };
-        let mut window = crate::outline::JumpWindow::new(target, 0);
-        // Forks and runs with hidden rows use the same visibility walk as the transcript.
-        // In an ordinary timeline seek by key and deserialize only the neighboring rows.
-        if self.unfiltered_local(thread_id, &thread)? {
-            let mut stmt = self
-                .conn
-                .prepare_cached(crate::outline::LOCAL_WINDOW)
-                .map_err(err)?;
-            let mut rows = stmt.query(params![thread_id, target]).map_err(err)?;
-            let Some(first) = rows.next().map_err(err)? else {
-                return Ok(None);
-            };
-            let start =
-                usize::try_from(first.get::<_, i64>(1).map_err(err)?.max(0)).unwrap_or(usize::MAX);
-            window = crate::outline::JumpWindow::new(target, start);
-            let mut row = Some(first);
-            while let Some(current) = row {
-                let item = parse(current.get(0).map_err(err)?)?;
-                if !window.push(
-                    "local",
-                    item["threadId"].clone(),
-                    item["id"].clone(),
-                    item,
-                    None,
-                )? {
-                    break;
-                }
-                row = rows.next().map_err(err)?;
-            }
-        } else {
-            self.visible_rows(&thread, &mut window)?;
+        match self.adjacent(
+            thread_id,
+            &HistoryAnchor::Around(target.to_owned()),
+            HistoryView::Timeline,
+            true,
+        )? {
+            ThreadHistory::Page(page) => Ok(Some(page)),
+            _ => Ok(None),
         }
+    }
+
+    pub(crate) fn history_window(
+        &self,
+        thread_id: &str,
+        anchor: &HistoryAnchor,
+        view: HistoryView,
+    ) -> StoreResult<ThreadHistory> {
+        self.adjacent(thread_id, anchor, view, false)
+    }
+
+    fn adjacent(
+        &self,
+        thread_id: &str,
+        anchor: &HistoryAnchor,
+        view: HistoryView,
+        jump: bool,
+    ) -> StoreResult<ThreadHistory> {
+        let Some((thread, _)) = self.live_thread(thread_id)? else {
+            return Ok(ThreadHistory::NotFound);
+        };
+        let timeline = self.timeline(&thread)?;
+        let (id, around) = match anchor {
+            HistoryAnchor::Around(id) => (id, true),
+            HistoryAnchor::After(id) => (id, false),
+        };
+        let Some((key, row)) = timeline.anchor(self.conn, None, id, view)? else {
+            return Ok(ThreadHistory::InvalidCursor);
+        };
+        if jump && row["item"]["type"] != "user_message" {
+            return Ok(ThreadHistory::InvalidCursor);
+        }
+        let before = if around {
+            timeline.neighbors(
+                self.conn,
+                Some(&key),
+                Direction::Older,
+                view,
+                if jump { 24 } else { 100 },
+            )?
+        } else {
+            vec![]
+        };
+        let after = timeline.neighbors(
+            self.conn,
+            Some(&key),
+            Direction::Newer,
+            view,
+            if jump { 75 } else { 100 },
+        )?;
         let sequence = self.high_water();
-        window
-            .finish(sequence)
-            .map(|page| self.finish_page(thread_id, sequence, page))
-            .transpose()
+        let (page, has_newer) =
+            history::adjacent(before, around.then_some(row), after, sequence, jump);
+        self.finish_page(thread_id, sequence, page, has_newer)
+            .map(ThreadHistory::Page)
     }
 
     fn finish_page(
@@ -376,6 +535,7 @@ impl StoreRead<'_> {
         thread_id: &str,
         sequence: u64,
         mut page: crate::history::Page,
+        has_newer: bool,
     ) -> StoreResult<Value> {
         page.rows = self.materialize_rows(std::mem::take(&mut page.rows))?;
         let ids: Vec<Value> = page
@@ -389,9 +549,9 @@ impl StoreRead<'_> {
              AND id IN (SELECT value FROM json_each(?2)) ORDER BY first_seq",
             params![thread_id, Value::from(ids).to_string()],
         )?;
-        Ok(crate::history::page_body(
-            thread_id, sequence, page, &subagents,
-        ))
+        let mut body = history::page_body(thread_id, sequence, page, &subagents);
+        body["hasNewer"] = json!(has_newer);
+        Ok(body)
     }
 
     /// `GET /api/orchestration/threads/:threadId/transcript`, encoded: the thread's visible
@@ -434,37 +594,54 @@ impl StoreRead<'_> {
     /// A thread's visible timeline rows, read one at a time into `out`: what a run fork
     /// inherits, then the thread's own visible rows. `false` when the sink is full.
     pub(crate) fn visible_rows(&self, thread: &Value, out: &mut impl RowSink) -> StoreResult<bool> {
-        if !self.inherited_rows(thread, out)? {
-            return Ok(false);
-        }
-        let thread_id = thread["id"].as_str().unwrap_or_default();
-        let runs = entities(self.conn, thread_id, "runs")?;
-        let attempts = entities(self.conn, thread_id, "attempts")?;
-        let rule = self.visibility(thread_id, &runs, &attempts)?;
-        self.transcript_rows(thread_id, "local", out, |item| rule.shows(item))
+        self.read_segments(self.timeline(thread)?.0, out)
     }
 
-    /// The rows a run fork that is not a side chat shows before its own, as T3's
-    /// `buildVisibleTurnItems`: the source's rows through the fork run (recursively for a fork
-    /// of a fork), then the synthetic fork marker. Nothing for any other thread. `false` when
-    /// the sink is full.
+    fn read_segments(&self, segments: Vec<Segment>, out: &mut impl RowSink) -> StoreResult<bool> {
+        for segment in segments {
+            let more = match segment {
+                Segment::Items {
+                    ref source,
+                    visibility,
+                    ..
+                } => self.transcript_rows(source, visibility, out, |item| segment.shows(item))?,
+                Segment::Marker {
+                    source,
+                    visibility,
+                    item,
+                } => out.push(visibility, json!(source), item["id"].clone(), item, None)?,
+            };
+            if !more {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn inherited_rows(
         &self,
         thread: &Value,
         out: &mut impl RowSink,
     ) -> StoreResult<bool> {
+        self.read_segments(self.inherited_segments(thread)?, out)
+    }
+
+    fn inherited_segments(&self, thread: &Value) -> StoreResult<Vec<Segment>> {
+        let mut segments = Vec::new();
         let Some((source, run)) = inherited_run_fork(thread) else {
-            return Ok(true);
+            return Ok(segments);
         };
         let thread_id = thread["id"].as_str().unwrap_or_default();
         let created_at = thread["createdAt"].as_str().unwrap_or_default();
         let mut seen = vec![thread_id.to_owned()];
-        if !self.transcript_inherited(&source, &run, created_at, &mut seen, out)? {
-            return Ok(false);
-        }
-        let marker = fork_marker(thread, &source, &run);
-        let marker_id = marker["id"].clone();
-        out.push("synthetic", json!(source), marker_id, marker, None)
+        self.transcript_inherited(&source, &run, created_at, &mut seen, &mut segments)?;
+        let item = fork_marker(thread, &source, &run);
+        segments.push(Segment::Marker {
+            source,
+            visibility: "synthetic",
+            item,
+        });
+        Ok(segments)
     }
 
     /// The visibility rule of a thread, with its Stop requests when the rule needs them.
@@ -534,26 +711,25 @@ impl StoreRead<'_> {
 
     /// `visibleTurnItemsThroughRun`: what a fork of `source` at `run_id`, made at
     /// `fork_created_at`, inherits. `seen` guards against a cycle, as T3's `seenThreadIds`.
-    /// `false` when the limit stopped it.
     fn transcript_inherited(
         &self,
         source_id: &str,
         run_id: &str,
         fork_created_at: &str,
         seen: &mut Vec<String>,
-        out: &mut impl RowSink,
-    ) -> StoreResult<bool> {
+        out: &mut Vec<Segment>,
+    ) -> StoreResult<()> {
         // A deleted source keeps its rows, and T3 still shows them in the fork.
         let Some(source) = self.stored_thread(source_id)? else {
-            return Ok(true);
+            return Ok(());
         };
-        let runs = entities(self.conn, source_id, "runs")?;
+        let runs = self.control_rows(source_id, "runs")?;
         let Some(cutoff) = runs
             .iter()
             .find(|run| run["id"] == run_id)
             .and_then(|run| run["ordinal"].as_u64())
         else {
-            return Ok(true);
+            return Ok(());
         };
         // The source's own inherited rows and its marker come first.
         if let Some((parent, parent_run)) = inherited_run_fork(&source)
@@ -561,18 +737,17 @@ impl StoreRead<'_> {
         {
             seen.push(source_id.to_owned());
             let created_at = source["createdAt"].as_str().unwrap_or_default();
-            if !self.transcript_inherited(&parent, &parent_run, created_at, seen, out)? {
-                return Ok(false);
-            }
-            let marker = fork_marker(&source, &parent, &parent_run);
-            let marker_id = marker["id"].clone();
-            if !out.push("inherited", json!(parent), marker_id, marker, None)? {
-                return Ok(false);
-            }
+            self.transcript_inherited(&parent, &parent_run, created_at, seen, out)?;
+            let item = fork_marker(&source, &parent, &parent_run);
+            out.push(Segment::Marker {
+                source: parent,
+                visibility: "inherited",
+                item,
+            });
         }
         // `createInheritedTurnItemVisibility`: a later rollback does not hide inherited
         // history; a rolled-back run with a cancelled attempt counts as cancelled.
-        let attempts = entities(self.conn, source_id, "attempts")?;
+        let attempts = self.control_rows(source_id, "attempts")?;
         let cancelled: std::collections::HashSet<&str> = attempts
             .iter()
             .filter(|attempt| attempt["status"] == "cancelled")
@@ -594,7 +769,7 @@ impl StoreRead<'_> {
             .collect();
         let rule = self.visibility(source_id, &inherited_runs, &attempts)?;
         // `forkInheritedRunOrdinals`: runs rolled back before the fork are not inherited.
-        let ordinals: std::collections::HashMap<&str, u64> = runs
+        let runs = runs
             .iter()
             .filter(|run| {
                 !(run["status"] == "rolled_back"
@@ -602,15 +777,22 @@ impl StoreRead<'_> {
                         .as_str()
                         .is_some_and(|at| at < fork_created_at))
             })
-            .filter_map(|run| Some((run["id"].as_str()?, run["ordinal"].as_u64()?)))
+            .filter(|run| {
+                run["ordinal"]
+                    .as_u64()
+                    .is_some_and(|ordinal| ordinal <= cutoff)
+            })
+            .filter_map(|run| run["id"].as_str().map(str::to_owned))
             .collect();
-        let v1_import = source["historyOrigin"] == "v1_import";
-        self.transcript_rows(source_id, "inherited", out, |item| {
-            let at_or_before = match item["runId"].as_str() {
-                None => v1_import,
-                Some(run) => ordinals.get(run).is_some_and(|ordinal| *ordinal <= cutoff),
-            };
-            at_or_before && rule.shows(item)
-        })
+        out.push(Segment::Items {
+            source: source_id.to_owned(),
+            visibility: "inherited",
+            rule,
+            inherited: Some(Inherited {
+                runs,
+                imported: source["historyOrigin"] == "v1_import",
+            }),
+        });
+        Ok(())
     }
 }

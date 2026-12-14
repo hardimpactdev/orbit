@@ -152,3 +152,31 @@ fn server_config_decodes_with_and_without_available_editors() {
         conn_contract::from_json(config).expect("decodes without availableEditors");
     assert!(without.available_editors.is_empty());
 }
+
+#[test]
+fn history_windows_preserve_legacy_queries_and_optional_newer_flag() {
+    use conn_contract::{
+        EnvironmentOrchestrationThreadHistoryQuery as Query,
+        OrchestrationV2ThreadHistoryPage as Page,
+    };
+    use serde_json::json;
+
+    for value in [
+        json!({"cursor":"before"}),
+        json!({"aroundItemId":"item","view":"messages"}),
+        json!({"afterItemId":"item"}),
+    ] {
+        let query: Query = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(query).unwrap(), value);
+    }
+    let mut value =
+        json!({"snapshotSequence":1,"items":[],"nextCursor":null,"hasMoreHistory":false});
+    for flag in [None, Some(true), Some(false)] {
+        if let Some(flag) = flag {
+            value["hasNewer"] = json!(flag);
+        }
+        let page: Page = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(page.has_newer, flag);
+        assert_eq!(serde_json::to_value(page).unwrap(), value);
+    }
+}

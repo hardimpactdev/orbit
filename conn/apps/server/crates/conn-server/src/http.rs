@@ -1175,6 +1175,52 @@ mod tests {
             )
         );
 
+        let history = "/api/orchestration/threads/t/history";
+        let db = rusqlite::Connection::open(dir.join("engine.sqlite")).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO threads (id, project_id, activity_at, thread)
+              VALUES ('t','p','now','{"id":"t"}');
+            INSERT INTO entities (thread_id,kind,id,first_seq,seq,ordinal,body)
+              VALUES ('t','turnItems','prompt:a/b',1,1,1,
+                '{"id":"prompt:a/b","threadId":"t","ordinal":1,"type":"user_message",
+                  "status":"completed","messageId":"m","text":"Hello","attachments":[],
+                  "inputIntent":"turn_start","createdBy":"user","creationSource":"web",
+                  "updatedAt":"2026-01-01T00:00:00Z"}');"#,
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(get(history, &[&bearer]).await.0, 400);
+        assert_eq!(get(history, &[header]).await.0, 401);
+        for query in [
+            "",
+            "cursor=bad",
+            "aroundItemId=missing",
+            "afterItemId=gone",
+            "cursor=x&aroundItemId=y",
+            "aroundItemId=x&afterItemId=y",
+            "afterItemId=x&throughEntryId=y",
+        ] {
+            let (status, body) = get(&format!("{history}?{query}"), &[header, &bearer]).await;
+            assert_eq!(status, 400, "{query} {body}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["reason"],
+                "invalid_history_cursor"
+            );
+        }
+        for (query, len) in [
+            ("aroundItemId=prompt%3Aa%2Fb", 1),
+            ("view=messages&aroundItemId=prompt%3Aa%2Fb", 1),
+            ("view=messages&afterItemId=prompt%3Aa%2Fb", 0),
+        ] {
+            let (status, body) = get(&format!("{history}?{query}"), &[header, &bearer]).await;
+            assert_eq!(status, 200, "{query} {body}");
+            let page: conn_contract::OrchestrationV2ThreadHistoryPage =
+                serde_json::from_str(&body).unwrap();
+            assert_eq!(page.items.len(), len);
+            assert_eq!(page.has_newer, Some(false));
+            assert!(!page.has_more_history);
+        }
+
         // `project add` on a running server: an operate-scoped bearer adds the project now.
         let root = dir.to_string_lossy().into_owned();
         let add = json!({"type": "project.create", "commandId": "add-1",

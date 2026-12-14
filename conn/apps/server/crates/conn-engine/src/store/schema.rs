@@ -127,6 +127,75 @@ CREATE INDEX IF NOT EXISTS recovery_stops_by_sequence ON receipts(sequence)
 WHERE command_type IN ('thread.stop', 'thread.settle', 'thread.auto-settle');
 ";
 
+/// SQLite probes the primary table for each expression-index row on a WITHOUT ROWID
+/// table. With large tool output those probes read overflow pages even when the query
+/// selects only the expression. Keep the compact descriptors in their own B-tree.
+/// Triggers cover imports, replacements and deletes in the same writer transaction.
+pub(super) fn history_index(conn: &Connection) -> StoreResult<()> {
+    let tx = conn.unchecked_transaction().map_err(err)?;
+    if tx
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='history_rows'")
+        .and_then(|mut stmt| stmt.exists([]))
+        .map_err(err)?
+    {
+        return Ok(());
+    }
+    let item = include_str!("../outline_row.sql");
+    let control = include_str!("control_row.sql");
+    let select = format!(
+        "SELECT thread_id,kind,id,ifnull(ordinal,-1),first_seq,
+        CASE
+          WHEN kind='turnItems' THEN {item}
+          WHEN NOT json_valid(body) THEN json_object('id',id,'invalid',1)
+          WHEN kind='messages' THEN json_object('runId',body ->> '$.runId','special',
+            body ->> '$.delegatedCompletion' IS NOT NULL OR body ->> '$.workflowScript'=1)
+          ELSE {control}
+        END"
+    );
+    let kinds = "('turnItems','messages','runs','attempts','nodes','providerTurns','subagents',
+                'checkpoints','checkpointScopes','plans','contextHandoffs','runtimeRequests')";
+    let insert = format!(
+        "INSERT OR REPLACE INTO history_rows {select}
+        FROM (SELECT NEW.thread_id AS thread_id, NEW.kind AS kind, NEW.id AS id,
+                     NEW.ordinal AS ordinal, NEW.first_seq AS first_seq, NEW.body AS body)
+        WHERE kind IN {kinds};"
+    );
+    let delete =
+        "DELETE FROM history_rows WHERE thread_id=OLD.thread_id AND kind=OLD.kind AND id=OLD.id;";
+    tx.execute_batch(&format!("
+        CREATE TABLE history_rows (
+            thread_id TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL, first_seq INTEGER NOT NULL, descriptor TEXT NOT NULL,
+            PRIMARY KEY(thread_id,kind,id)
+        ) WITHOUT ROWID;
+        INSERT INTO history_rows {select} FROM entities WHERE kind IN {kinds};
+        CREATE TRIGGER history_insert AFTER INSERT ON entities BEGIN {insert} END;
+        CREATE TRIGGER history_update AFTER UPDATE ON entities BEGIN {delete} {insert} END;
+        CREATE TRIGGER history_delete AFTER DELETE ON entities BEGIN {delete} END;
+        DROP INDEX IF EXISTS thread_outline_rows;
+        CREATE INDEX history_outline_rows ON history_rows(thread_id,ordinal,id) WHERE kind='turnItems';
+        CREATE INDEX thread_message_rows ON history_rows(thread_id,ordinal,id)
+            WHERE kind='turnItems' AND descriptor ->> '$.type' IN ('user_message','assistant_message');
+        CREATE INDEX history_questions ON history_rows(thread_id,descriptor ->> '$.requestId')
+            WHERE kind='turnItems' AND descriptor ->> '$.type' IN ('user_input_request','approval_request');
+        CREATE INDEX history_stops ON history_rows(thread_id,descriptor ->> '$.runId')
+            WHERE kind='turnItems' AND descriptor ->> '$.type'='run_interrupt_request';
+        CREATE INDEX history_messages ON history_rows(thread_id,descriptor ->> '$.runId') WHERE kind='messages';
+        CREATE INDEX history_special_messages ON history_rows(thread_id,id)
+            WHERE kind='messages' AND descriptor ->> '$.special'=1;
+        CREATE INDEX history_cohort ON history_rows(thread_id,kind,
+            CASE WHEN kind='providerTurns' THEN descriptor ->> '$.runAttemptId' ELSE descriptor ->> '$.runId' END)
+            WHERE kind NOT IN ('turnItems','messages');
+        CREATE INDEX history_active ON history_rows(thread_id,kind,descriptor ->> '$.status')
+            WHERE kind NOT IN ('turnItems','messages');
+        CREATE INDEX history_node ON history_rows(thread_id,descriptor ->> '$.parentNodeId') WHERE kind='subagents';
+        CREATE INDEX history_latest_run ON history_rows(thread_id,ordinal,first_seq) WHERE kind='runs';
+        CREATE INDEX history_hidden ON history_rows(thread_id,kind)
+            WHERE descriptor ->> '$.status' IN ('queued','cancelled','rolled_back','superseded');
+    ")).map_err(err)?;
+    tx.commit().map_err(err)
+}
+
 /// The projection collections of `OrchestrationV2ThreadProjection`, in its field order.
 pub(super) const COLLECTIONS: [&str; 15] = [
     "runs",
