@@ -67,6 +67,9 @@ cases:
                 request: none
                 json:
                   - {path: data.id, equals: "${task_id}"}
+                  - {path: data.todo_readiness.ready, equals: false}
+                  - {path: data.hub.station, equals: unknown}
+                  - {path: data.hub.available_actions, equals: [cancel]}
           - api:
               method: GET
               path: "tasks/${task_id}/agents"

@@ -33,6 +33,19 @@ sequenceDiagram
     %%> Result:
     %%> - a `backlog` task shows `todo_readiness`: whether it can move to `todo` and each issue that stops it
   end
+  opt read a task or list tasks
+    C->>G: task:show or task:list<br/>GET · same Gateway access as start, complete and cancel
+    G->>D: Read task, reservation and Instance<br/>current Conn environment and agent binding
+    alt no Instance before start
+      G-->>C: Lifecycle · attention and reason · backlog readiness<br/>only admitted actions
+    else missing, stale, asleep or setup incomplete
+      G-->>C: Report power and setup separately<br/>no usable Station or actions · never wake
+    else active and awake on an online Node
+      G-->>C: Station requires direct access, the expected environment and a stored conversation<br/>actions follow lifecycle guards · none after an end
+    end
+    C->>G: task:agent:list<br/>GET /api/v1/tasks/{task}/agents
+    G-->>C: Persisted environment and thread links<br/>history survives teardown
+  end
   opt prepare the task in backlog
     C->>G: task:update<br/>edit · backlog and todo · see task/update
     G->>D: Save the change<br/>todo only under the todo brief contract

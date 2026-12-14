@@ -62,6 +62,10 @@ fn owned_slots_have_one_author() {
     let mut doc = document();
     doc["components"]["schemas"]["Operation"]["properties"]["created_at"] =
         json!({ "type": "integer" });
+    doc["components"]["schemas"]["Task"]["properties"]
+        .as_object_mut()
+        .expect("task properties")
+        .shift_remove("hub");
     doc.pointer_mut(SESSION_PATH).expect("session")["summary"] = json!("edited");
     doc.pointer_mut(SHOW_PATH)
         .and_then(Value::as_object_mut)
@@ -76,6 +80,7 @@ fn owned_slots_have_one_author() {
             "~/components/schemas/Operation/properties/created_at/type".into(),
             "+/components/schemas/Operation/properties/created_at/format".into(),
             "+/components/schemas/Operation/properties/created_at/description".into(),
+            "+/components/schemas/Task/properties/hub".into(),
         ]
     );
     assert!(assembly.to_bytes() == DOCUMENT, "the write restores them");

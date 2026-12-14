@@ -114,7 +114,17 @@ pub async fn metrics(
 struct Target {
     node: String,
     seal: String,
+    environment_node: String,
     environment_id: String,
+}
+
+/// Check the same local records as a turn, without contacting the agent.
+pub(crate) async fn task_environment(state: &AppState, id: i64) -> HostResult<Option<String>> {
+    let target = target(u64::try_from(id).map_err(|_| unavailable())?).await?;
+    Ok((state.presence.is_online(&target.node)
+        && target.environment_node == target.node
+        && !target.environment_id.trim().is_empty())
+    .then_some(target.environment_id))
 }
 
 async fn target(instance_id: u64) -> HostResult<Target> {
@@ -134,11 +144,11 @@ async fn target(instance_id: u64) -> HostResult<Target> {
     {
         return Err(unavailable());
     }
-    let environment_id = db::conn::get(id)
+    let environment = db::conn::get(id)
         .await
         .map_err(api::ApiError::from)?
-        .and_then(|environment| environment.environment_id)
         .ok_or_else(unavailable)?;
+    let environment_id = environment.environment_id.ok_or_else(unavailable)?;
     let seal = db::node_seal_key(&instance.node)
         .await
         .map_err(api::ApiError::from)?
@@ -147,6 +157,7 @@ async fn target(instance_id: u64) -> HostResult<Target> {
     Ok(Target {
         node: instance.node,
         seal,
+        environment_node: environment.node,
         environment_id,
     })
 }

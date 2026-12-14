@@ -6,6 +6,8 @@
 //!
 //! - each [`Operation`] owns its `paths/<path>/<method>`;
 //! - each schema [`components()`] derives owns its `components/schemas/<name>`.
+//! - [`orbit_gateway_operations::task::HubTaskState`] owns `components/schemas/Task/properties/hub`
+//!   within the otherwise hand-written task schema.
 //!
 //! An owned slot has one author, the Rust definition: whatever the document held there is the
 //! previous output, and a hand edit there is drift that `--check` reports and a write replaces.
@@ -183,6 +185,15 @@ pub fn assemble(
             ))
         })?;
         *slot = schema.clone();
+    }
+
+    // The schema discovery probe replaces whole components with placeholders.
+    if let Some(properties) = schemas
+        .get_mut("Task")
+        .and_then(|task| task.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+    {
+        properties.insert("hub".into(), components::hub_task_state());
     }
 
     let fragments = operations

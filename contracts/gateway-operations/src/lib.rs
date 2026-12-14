@@ -23,6 +23,7 @@ pub mod instance_wake;
 pub mod operation_show;
 #[cfg(feature = "schema")]
 pub mod schema;
+pub mod task;
 mod wire;
 
 pub use wire::{

@@ -117,7 +117,26 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
             "tasks.command_deliverable_required"
         ]
     );
-    assert_eq!(show(&s, &task["id"]).await, *task);
+    let mut shown = show(&s, &task["id"]).await;
+    assert_eq!(
+        shown.as_object_mut().unwrap().remove("hub").unwrap(),
+        json!({
+            "power": "unknown", "setup": "unknown", "station": "unknown", "available_actions": ["cancel"]
+        })
+    );
+    assert_eq!(shown, *task);
+    update(
+        &s,
+        &task["id"],
+        json!({"brief": READY, "deliverables": command()}),
+    )
+    .await;
+    let ready = show(&s, &task["id"]).await;
+    assert_eq!(ready["todo_readiness"]["ready"], true);
+    assert_eq!(
+        ready["hub"]["available_actions"],
+        json!(["move_to_todo", "cancel"])
+    );
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -620,9 +639,10 @@ async fn the_mcp_tools_answer_the_api_json(app: Application) {
     assert!(!error, "{created}");
     let id = created["data"]["id"].clone();
     let (shown, _) = tool(&s, "task-show", json!({"task": id})).await;
-    assert_eq!(shown, created);
+    assert_eq!(shown["data"], show(&s, &id).await);
+    assert_eq!(shown["data"]["hub"]["available_actions"], json!(["cancel"]));
     let (listed, _) = tool(&s, "task-list", json!({"project_id": project})).await;
-    assert_eq!(listed["data"][0], created["data"]);
+    assert_eq!(listed["data"][0], shown["data"]);
     assert_eq!(listed["meta"]["next_cursor"], Value::Null);
     let (filtered, error) = tool(&s, "task-list", json!({"needs_attention": true})).await;
     assert!(!error, "{filtered}");
@@ -1786,6 +1806,40 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert!(!error, "{listed}");
             assert_eq!(listed, http);
 
+            if ending == "cancel" {
+                assert_eq!(show(&s, task).await["hub"]["available_actions"], json!([]));
+                db::access::add_grant(crate::api::tests::SERVING_NODE, NODE, chrono::Utc::now()).await.unwrap();
+            }
+            let (shown, error) = tool(&s, "task-show", json!({"task": task})).await;
+            assert!(!error);
+            assert_eq!(shown["data"], show(&s, task).await);
+            assert_eq!(shown["data"]["hub"], json!({
+                "power": "awake", "setup": "ready", "station": "usable", "available_actions": ["start", "cancel"]
+            }));
+            if ending == "complete" {
+                let now = chrono::Utc::now();
+                db::instances::set_power(instance, "asleep", now).await.unwrap();
+                let sleeping = show(&s, task).await;
+                assert_eq!(sleeping["hub"], json!({
+                    "power": "asleep", "setup": "ready", "station": "unavailable", "available_actions": []
+                }));
+                assert_eq!(db::instances::get(instance).await.unwrap().unwrap().power, "asleep");
+                db::instances::set_power(instance, "awake", now).await.unwrap();
+                db::instances::set_status(instance, "creating", now).await.unwrap();
+                let creating = show(&s, task).await;
+                assert_eq!(creating["hub"]["setup"], "not_ready");
+                assert_eq!(creating["hub"]["available_actions"], json!([]));
+                db::instances::set_status(instance, "active", now).await.unwrap();
+                db::conn::set_environment_id(instance, "another-environment", now).await.unwrap();
+                let stale = show(&s, task).await;
+                assert_eq!(stale["hub"]["station"], "unknown");
+                assert_eq!(stale["hub"]["available_actions"], json!([]));
+                db::conn::set_environment_id(instance, &format!("env-{instance}"), now).await.unwrap();
+                crate::presence::test_seen(NODE, "0.1.0", now - chrono::Duration::minutes(1)).await.unwrap();
+                assert_eq!(show(&s, task).await["hub"]["available_actions"], json!([]));
+                crate::presence::test_seen(NODE, "0.1.0", chrono::Utc::now()).await.unwrap();
+            }
+
             let observation = |id: &str, event| Observation {
                 instance_id: u64::try_from(instance).unwrap(),
                 event_id: format!("{instance}-{id}"),
@@ -2005,6 +2059,14 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                         .unwrap();
                 }
             }
+            let before = show(&s, task).await;
+            let (agents, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
+            assert!(!error);
+            if ending == "complete" {
+                assert_eq!(before["instance_id"], instance);
+                assert_eq!(before["hub"]["available_actions"], json!(["complete", "cancel"]));
+                assert_eq!(agents["data"].as_array().unwrap().len(), 2);
+            }
             let before_end = PULLS.load(Ordering::SeqCst);
             let mut ended_at = Value::Null;
             for _ in 0..2 {
@@ -2017,6 +2079,22 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 assert!(kv.get(&key).await.unwrap().is_none());
                 let record = show(&s, task).await;
                 assert_eq!(record["status"], final_status);
+                assert_eq!(record["hub"]["available_actions"], json!([]));
+                assert_eq!(record["hub"]["station"], "unknown");
+                for key in ["id", "project", "title", "brief", "deliverables", "pull_request", "started_at"] {
+                    assert_eq!(record[key], before[key], "{key}");
+                }
+                let (after, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
+                assert!(!error);
+                let (_, http) = call(&s, Method::GET, &format!("{T}/{task}/agents"), None).await;
+                assert_eq!(after, http);
+                let rows = after["data"].as_array().unwrap();
+                assert_eq!(rows.len(), agents["data"].as_array().unwrap().len());
+                for (i, row) in rows.iter().enumerate() {
+                    assert_eq!(row["id"], agents["data"][i]["id"]);
+                    assert_eq!(row["conn"], agents["data"][i]["conn"]);
+                    assert!(row["conn"]["thread_id"].is_string());
+                }
                 assert!(record["instance_id"].is_null());
                 assert!(record["ended_at"].is_string());
                 if !ended_at.is_null() {

@@ -28493,6 +28493,60 @@
               }
             ],
             "description": "The macOS runner the task starts on: the task's own, else its Project's `task_runner`; null starts a Linux Instance as before."
+          },
+          "hub": {
+            "type": "object",
+            "required": [
+              "power",
+              "setup",
+              "station",
+              "available_actions"
+            ],
+            "properties": {
+              "power": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "awake",
+                  "asleep"
+                ],
+                "description": "Last recorded power, independent of setup and Node presence."
+              },
+              "setup": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "ready",
+                  "not_ready"
+                ],
+                "description": "Whether Instance creation finished successfully."
+              },
+              "station": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "unavailable",
+                  "usable"
+                ],
+                "description": "A current Station binding for the task's persisted agent conversations."
+              },
+              "available_actions": {
+                "type": "array",
+                "description": "Admitted transitions. An empty list grants nothing.",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "move_to_todo",
+                    "start",
+                    "complete",
+                    "cancel"
+                  ],
+                  "description": "Transitions offered by the task read."
+                }
+              }
+            },
+            "description": "Read-only snapshot for Hub. Commands recheck admission when invoked.",
+            "title": "HubTaskState"
           }
         }
       },
