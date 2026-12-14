@@ -2027,3 +2027,217 @@ test("a pin in progress names the thread that claimed it", { skip }, () =>
     assert.equal(waiting.label, "Edit annotation 1");
   }),
 );
+
+const hitScript = readFileSync(new URL("./annotator_hit_test.js", import.meta.url), "utf8");
+
+// Use the same two CDP rounds as CEF, including its view of closed shadow hosts.
+async function surfaceHit(page, x, y) {
+  const { result } = await page.send("Runtime.evaluate", { expression: `(${hitScript})(${x},${y})` });
+  const { objectId } = result;
+  assert.ok(objectId, "a DOM node was hit");
+  try {
+    const { node } = await page.send("DOM.describeNode", { objectId, depth: 0 });
+    const reply = await page.send("Runtime.callFunctionOn", {
+      objectId, functionDeclaration: hitScript, arguments: [{ value: x }, { value: y }, { value: true }],
+      returnByValue: true,
+    });
+    return { hit: reply.result.value, roots: node.shadowRoots ?? [] };
+  } finally {
+    await page.send("Runtime.releaseObject", { objectId });
+  }
+}
+
+const webPins = page => page.evaluate(`[...document.getElementById("conn-annotation-host").shadowRoot
+  .querySelectorAll("[data-annotation-marker]")].map(el => {
+    const r = el.getBoundingClientRect();
+    return { quality: el.dataset.anchorQuality, x: r.x + r.width / 2, y: r.y + r.height / 2,
+      number: Number(el.textContent), outline: el.style.outlineStyle };
+  })`);
+
+async function showWebRecords(page, anchors) {
+  page.submitted.push(...anchors.map((webAnchor, index) => ({
+    id: String(index), number: index + 1, revision: 1, comment: "Native hit", url: origin + "/pricing",
+    pathname: "/pricing", status: "todo", webAnchor, metadata: { connAnchor: webAnchor.connAnchor },
+    boundingBox: { x: 1400, y: 1200, width: 80, height: 20 }, screenshot: PIXEL,
+  })));
+  await page.inject();
+  await page.setMode(true);
+  await page.until(async () => await page.evaluate("ConnAnnotationOverlay.getState().pageCount") === anchors.length,
+    "all records, including unanchored evidence, in the list");
+}
+
+test("surface hits verify deep paths and keep closed roots identifiable to CDP", { skip }, () =>
+  withPage(async page => {
+    await page.evaluate(`{
+      history.replaceState(null, "", "/pricing?token=PRIVATE#details");
+      const row = '<section><div><div><div><div><button> Buy   Pro </button></div></div></div></div></section>';
+      document.body.innerHTML = '<main>' + row + row + '</main><div id="closed"></div>';
+      document.querySelector("#closed").attachShadow({mode:"closed"}).innerHTML = "<button>hidden</button>";
+    }`);
+    const target = await page.rect("section:nth-child(2) button");
+    const { hit } = await surfaceHit(page, target.cx, target.cy);
+    assert.equal(hit.webAnchor.pathname, "/pricing");
+    assert.equal(hit.webAnchor.text, "Buy Pro");
+    assert.match(hit.selector, /section:nth-of-type\(2\)/);
+    assert.equal(await page.evaluate(`document.querySelectorAll(${JSON.stringify(hit.selector)}).length`), 1);
+    const closed = await page.rect("#closed");
+    const host = await surfaceHit(page, closed.x + 4, closed.cy);
+    assert.equal(host.hit.selector, "#closed");
+    assert.equal(host.roots[0].shadowRootType, "closed");
+    // Make the structural selector ambiguous to exercise the final uniqueness check.
+    await page.evaluate("document.querySelectorAll = () => [document.body, document.body]");
+    const ambiguous = await surfaceHit(page, target.cx, target.cy);
+    assert.ok(ambiguous.hit.selector);
+    assert.equal(ambiguous.hit.webAnchor, undefined);
+  }, "/pricing"));
+
+for (const tag of ["form", "img", "iframe"]) {
+  test(`surface hit and webAnchor reflow ignore <${tag} name="host">`, { skip, timeout: 20_000 }, () =>
+    withPage(async page => {
+      const named = await page.evaluate(`(() => {
+        const element = document.createElement("${tag}");
+        element.name = "host";
+        document.body.appendChild(element);
+        return document.host === element || (element.localName === "iframe" && document.host === element.contentWindow);
+      })()`);
+      assert.equal(named, true, "the document exposes the named element");
+      const { hit } = await surfaceHit(page, 80, 60);
+      assert.equal(hit.webAnchor.selector, "#page-target");
+      assert.equal(hit.webAnchor.isFixed, false);
+      await showWebRecords(page, [hit.webAnchor]);
+      const exactAt = y => page.until(async () => {
+        const [pin] = await webPins(page);
+        return pin?.quality === "exact" && Math.abs(pin.y - y) < 1;
+      }, "exact marker at " + y);
+      await exactAt(60);
+      await page.evaluate('document.querySelector("#page-target").style.transform = "translateY(40px)"');
+      await exactAt(100);
+    }, "/pricing"));
+}
+
+test("webAnchor follows a scaled frame in shadow DOM and verifies positional hosts on reflow", { skip }, () =>
+  withPage(async page => {
+    await page.evaluate(`{
+      document.body.innerHTML = '<div id="root"><x-card></x-card><x-card></x-card></div>';
+      const root = document.querySelector("x-card:last-child").attachShadow({mode:"open"});
+      root.innerHTML = '<iframe style="position:fixed;left:100px;top:80px;transform-origin:0 0;transform:scale(1.5);border:2px solid"></iframe>';
+      const doc = root.querySelector("iframe").contentDocument;
+      doc.body.innerHTML = '<div id="inner"></div><div style="height:600px"></div>';
+      doc.querySelector("#inner").attachShadow({mode:"open"}).innerHTML =
+        '<button id="buy" style="position:absolute;left:20px;top:40px;width:100px;height:40px">Buy Pro</button>';
+      window.innerDoc = doc;
+    }`);
+    const { hit } = await surfaceHit(page, 170.5, 188);
+    const a = hit.webAnchor;
+    assert.deepEqual(a.framePath, ["#root > x-card:nth-of-type(2) >>> iframe"]);
+    assert.deepEqual(a.shadowPath, ["#inner"]);
+    assert.equal(a.text, "Buy Pro");
+    assert.equal(a.isFixed, true);
+    assert.deepEqual(a.boundingBox, { x: 133, y: 143, width: 150, height: 60 });
+    assert.deepEqual([a.fx, a.fy], [0.25, 0.75]);
+    await showWebRecords(page, [a]);
+    const waitPin = (quality, y) => page.until(async () => {
+      const [pin] = await webPins(page);
+      return pin?.quality === quality && Math.abs(pin.y - y) < 1;
+    }, quality + " pin at " + y);
+    await waitPin("exact", 188);
+    await page.evaluate("innerDoc.defaultView.scrollTo(0,20)");
+    await waitPin("exact", 158);
+    await page.evaluate(`{
+      const button = innerDoc.querySelector("#inner").shadowRoot.querySelector("button");
+      button.textContent = "Buy Basic";
+      button.hidden = true;
+    }`);
+    await waitPin("approximate", 188);
+    await page.evaluate('innerDoc.querySelector("#inner").shadowRoot.querySelector("button").textContent="Buy Pro"');
+    await page.until(async () => !(await webPins(page)).length, "no marker for a hidden target");
+  }, "/pricing"));
+
+test("webAnchor replays Annotator's shared fixtures through the overlay bridge", { skip }, t =>
+  withPage(async page => {
+    const path = process.env.CONN_WEB_ANCHOR_FIXTURES || new URL("./web-anchors.json", import.meta.url);
+    const fixtures = JSON.parse(readFileSync(path, "utf8"));
+    await page.resize(1000, 600);
+    await page.evaluate(`{
+      document.body.innerHTML = '<div style="height:2000px"></div><div id="card"></div>' +
+        '<div id="plans"><my-card></my-card><my-card></my-card></div>' +
+        '<iframe id="checkout" style="position:absolute;left:500px;top:400px;border:2px solid"></iframe>' +
+        '<div class="same"></div><div class="same"></div><dialog><button id="confirm"></button></dialog>';
+      const button = (x,y,w,text="Buy") => '<button id="buy" style="position:absolute;left:'+x+
+        'px;top:'+y+'px;width:'+w+'px;height:40px">'+text+'</button>';
+      document.body.insertAdjacentHTML("beforeend", button(100,420,200));
+      const card = document.querySelector("#card");
+      card.style.position = "fixed";
+      card.style.inset = "0";
+      card.attachShadow({mode:"open"}).innerHTML = button(100,120,200);
+      document.querySelector("my-card:last-child").attachShadow({mode:"open"}).innerHTML =
+        button(200,460,100,"Buy Basic");
+      document.querySelector("#checkout").contentDocument.body.innerHTML = button(20,10,100);
+      scrollTo(0,300);
+    }`);
+    await showWebRecords(page, fixtures.map(f => f.webAnchor));
+    const pins = await page.until(async () => {
+      const pins = await webPins(page);
+      return pins.length ? pins : null;
+    }, "fixture markers");
+    for (const [index, { name, quality, webAnchor: a }] of fixtures.entries()) {
+      await t.test(name, () => {
+        const pin = pins.find(p => p.number === index + 1);
+        assert.equal(pin?.quality ?? "unanchored", quality, name);
+        if (!pin) return;
+        near(pin.x, a.x * 10, name + " x");
+        near(pin.y, a.viewportOnly ? a.y : a.y - 300, name + " y");
+        assert.equal(pin.outline === "dashed", quality === "approximate", name);
+      });
+    }
+  }, "/pricing"));
+
+test("webAnchor never falls through to a legacy pin for invalid, inaccessible or offscreen targets", { skip }, () =>
+  withPage(async page => {
+    await page.evaluate(`{
+      document.body.insertAdjacentHTML("beforeend", '<iframe id="opaque" sandbox srcdoc="no"></iframe>');
+      document.querySelector("#opaque").style = "position:fixed;left:300px;top:50px";
+    }`);
+    await page.until(() => page.evaluate("!document.querySelector('#opaque').contentDocument"), "sandboxed frame");
+    const { hit } = await surfaceHit(page, 80, 60);
+    const a = { ...hit.webAnchor, connAnchor: { v: 1, selector: "#page-target", fx: 0.5, fy: 0.5 } };
+    await showWebRecords(page, [
+      a, { ...a, version: 2 }, { ...a, viewportHeight: 0 }, { ...a, fx: -1 },
+      { ...a, selector: "#gone", y: 1200 }, { ...a, selector: "::bad((" },
+      { ...a, framePath: ["#opaque"] }, { ...a, region: { rx: 1, ry: 0, rw: 1, rh: 1 } },
+    ]);
+    await page.until(async () => (await webPins(page)).length, "the only valid marker");
+    assert.deepEqual((await webPins(page)).map(p => [p.number, p.quality]), [[1, "exact"]]);
+    await page.evaluate("document.querySelector('#page-target').style.transform='translateY(800px)'");
+    await page.until(async () => !(await webPins(page)).length, "offscreen exact target hidden");
+    await page.evaluate("document.querySelector('#page-target').style.transform='translateY(40px)'");
+    await page.until(async () => (await webPins(page))[0]?.y === 100, "pin restored after layout change");
+    await page.evaluate("document.body.appendChild(document.querySelector('#page-target').cloneNode(true))");
+    await page.until(async () => (await webPins(page))[0]?.quality === "approximate", "duplicate detected");
+    near((await webPins(page))[0].y, 60, "fallback ignores live and native boxes");
+  }, "/pricing"));
+
+test("webAnchor edits preserve native evidence and replay from Conn metadata after reload", { skip }, () =>
+  withPage(async page => {
+    const { hit } = await surfaceHit(page, 80, 60);
+    await showWebRecords(page, [hit.webAnchor]);
+    await page.until(async () => (await webPins(page))[0]?.quality === "exact", "the native pin");
+    await page.click(80, 60);
+    const composer = await page.until(async () => (await page.state()).composer, "native comment editor");
+    await page.click(composer.cx, composer.cy);
+    await page.key("End", "End", 35);
+    await page.type(" edited");
+    await page.key("Enter", "Enter", 13, "\r");
+    await page.until(() => page.submitted.length === 2, "edited native hit");
+    const [original, edit] = page.submitted;
+    assert.equal(edit.comment, "Native hit edited");
+    assert.deepEqual(edit.metadata.webAnchor, original.webAnchor);
+    assert.deepEqual(edit.boundingBox, original.boundingBox);
+    assert.equal(edit.screenshot, original.screenshot);
+    delete edit.webAnchor;
+    page.submitted.shift();
+    await page.reload();
+    await page.inject();
+    await page.setMode(true);
+    await page.until(async () => (await webPins(page))[0]?.quality === "exact", "metadata-only pin");
+  }, "/pricing"));
