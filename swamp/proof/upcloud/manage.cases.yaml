@@ -1,0 +1,74 @@
+command: upcloud:settings
+commands:
+  - upcloud:configure
+  - upcloud:firewall:show
+  - upcloud:firewall:preview
+  - upcloud:firewall:select
+  - upcloud:firewall:deselect
+chart: upcloud/settings
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: gated-settings-and-unmanaged-firewalls
+    batch: fresh-fleet
+    exclusive: true
+    summary: Check opt-in, credential validation and preview requirements without contacting UpCloud.
+    covers:
+      - "Disabled routes refuse changes and enabling leaves every Node unmanaged"
+      - "Saving a token alone keeps management off and never returns the token"
+      - "Incomplete previews and unknown selections fail before provider access"
+      - "Deselecting an unmanaged Node leaves its provider untouched"
+    setup:
+      - api: {method: POST, path: extensions/upcloud/disable, expect: {status: 200}}
+    act:
+      - api: {method: GET, path: upcloud, expect: {status: 409, code: extension.disabled, request: none}}
+      - api: {method: POST, path: extensions/upcloud/enable, expect: {status: 200}}
+      - api:
+          method: GET
+          path: upcloud
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.manage_firewalls, equals: false}
+              - {path: data.nodes, equals: []}
+      - api:
+          method: PUT
+          path: upcloud
+          body: {token: "invalid token"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PUT
+          path: upcloud
+          body: {token: "synthetic-proof-only"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.manage_firewalls, equals: false}
+              - {path: data.connection, equals: unverified}
+              - {path: data.configured, equals: true}
+              - {path: data.token, absent: true}
+      - api:
+          method: POST
+          path: upcloud/firewalls/app-dev/preview
+          body: {mode: coexist}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PUT
+          path: upcloud/firewalls/app-dev
+          body: {preview_id: "00000000-0000-4000-8000-000000000001"}
+          expect: {status: 409, code: upcloud.stale, request: none}
+      - api: {method: DELETE, path: upcloud/firewalls/app-dev, expect: {status: 200, request: none}}
+    expect:
+      - mcp:
+          tool: upcloud-firewall-show
+          arguments: {node: app-dev}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.selected, equals: false}

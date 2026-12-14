@@ -48,6 +48,29 @@ pub async fn database_credentials_changed(targets: &[DatabaseCredentialTarget]) 
     }
 }
 
+/// Run after the host change has committed. Provider failures cannot delay or fail host work.
+pub fn firewall_changed(node: String) {
+    laravel::task::spawn(async move {
+        let Ok(enabled) = crate::db::extensions::enabled().await else {
+            tracing::warn!(
+                node,
+                "could not read enabled extensions after firewall change"
+            );
+            return;
+        };
+        for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+            if let Err(error) = extension.firewall_changed(&node).await {
+                tracing::warn!(
+                    node,
+                    extension = extension.slug(),
+                    code = error.code,
+                    "firewall hook failed"
+                );
+            }
+        }
+    });
+}
+
 /// Dispatches post-converge hooks without changing the node Operation's outcome.
 pub async fn node_converged(node: &str) {
     let enabled = match crate::db::extensions::enabled().await {

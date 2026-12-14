@@ -11,6 +11,14 @@
     )
 )]
 
+// Cargo unifies features across selected packages. A stamped Gateway must never
+// ship the loopback-only provider client from a test dependency.
+#[cfg(feature = "test-fixtures")]
+const _: () = assert!(
+    option_env!("ORBIT_GATEWAY_BUILD_COMMIT").is_none(),
+    "build the Gateway release without test-fixtures"
+);
+
 pub mod api;
 pub mod app;
 pub mod extensions;
@@ -48,4 +56,5 @@ pub mod release_assets;
 pub mod secret;
 pub mod split_services;
 pub mod ssh;
+pub mod upcloud_client;
 pub mod vpn_zone;

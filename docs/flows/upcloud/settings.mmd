@@ -1,0 +1,24 @@
+sequenceDiagram
+  %% command: upcloud:settings
+  autonumber
+  participant C as HTTP / MCP
+  participant G as Gateway
+  participant D as Gateway records
+  C->>G: upcloud:settings, upcloud:configure, upcloud:firewall:show or upcloud:firewall:deselect
+  alt No Gateway authority or switch off
+    G--xC: 403 or 409 extension.disabled
+  else Invalid field or missing token for opt-in
+    G--xC: 422 validation.failed or 409 upcloud.not_configured
+  else Read settings or history
+    G->>D: Read connection, selections, last checks and change records
+    G-->>C: 200 without credentials or provider comments
+  else Save token, turn management off or disable extension
+    G->>D: Encrypt credentials, pause management and invalidate previews and selections
+    G-->>C: 200, leave provider policy intact
+  else Turn management on
+    G->>D: Set Manage UpCloud firewalls
+    G-->>C: 200, no automatic selection
+  else Deselect Node
+    G->>D: Release selection and discard preview, retain history
+    G-->>C: 200, leave provider policy intact
+  end

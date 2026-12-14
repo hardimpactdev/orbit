@@ -1,0 +1,92 @@
+---
+title: "UpCloud firewalls"
+description: "Review and manage the Public & Utility Firewall on selected UpCloud servers."
+---
+
+Use the optional UpCloud [extension](/concepts/extensions) to filter traffic before it reaches a Node. Orbit keeps the host firewall running independently. The provider filter covers public IPv4, public IPv6 and Utility traffic. Private SDN networks stay outside its scope.
+
+<Warning>Test on a disposable server with independent console access first. Keep a copy of the previous firewall switch, directional defaults and ordered rules. Verify DNS, time sync, tunnel reconnection, TLS renewal and large transfers from controlled clients before relying on the filter.</Warning>
+
+## Connect and review
+
+All calls require Gateway authority. Use the HTTP API under `/api/v1` or the corresponding MCP tools.
+
+1. [Enable](/api/extension/enable) `upcloud`. Send a scoped bearer token in the protected `token` field of `PUT /upcloud`. Limit the token to the selected servers and trusted source addresses. It needs server and firewall reads and updates. Keep the token out of command arguments and chat.
+2. Check `GET /upcloud`. The connection starts as `unverified`. A successful preview verifies read access. Writes can still fail if the token lacks permission. **Manage UpCloud firewalls** (`manage_firewalls`) defaults to false.
+3. Preview each server using the verified transport details below. Review the existing and proposed policies, including both defaults, Utility addresses, catch-all rules and every pending allow.
+4. Send `{"manage_firewalls":true}` to `PUT /upcloud`. No Node is selected automatically.
+5. Send the returned `preview_id` to `PUT /upcloud/firewalls/{node}` to select the Node. Include `"adopt":true` for an existing chain, enabled filter or outbound drop. A disabled, empty firewall with inbound drop and outbound accept still requires preview and selection. This grants Orbit full ownership of the public policy. Manual edits will be overwritten.
+
+<div className="flow-at" data-chart="upcloud/settings"></div>
+
+## Verify the transport path
+
+Send `POST /upcloud/firewalls/{node}/preview`. This example uses documentation addresses and illustrative ports. Replace every value with verified facts. Confirm the local tunnel port remains stable after restart. Identify the actual UDP peers and local reply ranges, including resolvers and time sources.
+
+```json
+{
+  "uuid": "0414e0d7-4436-4037-9dd8-6eaf47dce599",
+  "public_ip": "192.0.2.3",
+  "mode": "coexist",
+  "ssh_via_tunnel": true,
+  "wireguard": {
+    "peer": "198.51.100.5",
+    "peer_port": 51234,
+    "local_port": 31988,
+    "stable": true
+  },
+  "udp_returns": [
+    {"source": "203.0.113.53", "source_port": 53, "local_start": 40000, "local_end": 60999},
+    {"source": "203.0.113.12", "source_port": 123, "local_start": 40000, "local_end": 60999}
+  ],
+  "web": {"http": 80, "https": 443, "quic": false}
+}
+```
+
+Orbit checks the returned UUID and public IP against the server interfaces. The Node must have a matching public host address or matching private LAN address. Verify machine identity independently, especially on overlapping private networks. A name match alone is insufficient.
+
+The single-peer profile cannot protect Gateway hosts or VPN hubs. Orbit refuses these Nodes, including a serving Gateway without an agent or an assigned role. If a selected Node takes on either role, synchronization stops with `upcloud.unsupported` and the existing provider rules stay in place. Plan the additional transport paths independently before changing roles.
+
+Orbit requires both public directional defaults in the server response. If either is missing, the check returns `upcloud.provider` and Orbit makes no changes.
+
+The agent must report a fresh, healthy firewall, matching detected and applied modes, and current role settings. On a web Node in `coexist` mode, check the external firewall and supply the effective web ports and QUIC setting. A listening UDP socket alone does not establish that QUIC is allowed. In `enforce` mode, omit `web`. Orbit follows the host web role’s HTTP and HTTPS ports and UDP on the HTTPS port. Omit `web` on Nodes without web roles.
+
+This transport profile supports SSH through a stable WireGuard peer. Only the peer’s outer UDP packets can reach the specified local tunnel port through that rule. The provider firewall is stateless except for TCP replies. Orbit allows explicitly scoped UDP replies, DHCP replies and ICMP for each public family, preserves traffic to Utility addresses and allows outgoing traffic. The host still filters those packets.
+
+<div className="flow-at" data-chart="upcloud/preview"></div>
+
+## How host rules sync
+
+Use [Orbit firewall rules](/api/firewall-rule/create) as usual. In `enforce` mode, an active allow from a specific public address or public CIDR syncs automatically after the agent confirms the host input rule. A narrower exception precedes a broader deny. Protocol `any` means TCP and UDP. Orbit excludes failed rules, private and tunnel sources, bridge services, forwarding and translation-only rules.
+
+An unrestricted host allow (`any` or a zero-length prefix) can serve private traffic. In `coexist` mode, even a scoped allow left in the Orbit table cannot establish what the external firewall accepts. Orbit omits these ambiguous allows and lists their IDs in `pending_allow_ids` while other verified rules keep syncing. Verify the external firewall and public intent first. To publish a pending allow, include its existing ID in `public_allow_ids` in a fresh preview and review the resulting chain before selecting again. Include any earlier approvals you still want. Reusing an ID for a different rule does not carry approval forward. Orbit refuses conflicting management paths and plans over 1,000 rules.
+
+Previews expire after ten minutes. A newer preview replaces the previous one. The Gateway checks the host and provider again before accepting the preview. If either policy changes, preview again. `positions` lists one-based positions to keep, replace, add or remove. The complete chain ends in inbound drop and outbound accept, including when the existing filter is on.
+
+## Check status and stop management
+
+`GET /upcloud/firewalls/{node}` returns the selection, last check, pending allows and ten latest change records. Times are Unix seconds. Orbit saves an encrypted snapshot before each write attempt. Responses omit provider comments. The Gateway checks selected Nodes on startup, after host and settings changes and every three minutes.
+
+| Status | Meaning |
+| --- | --- |
+| `pending` or `applying` | Selection recorded or a write in progress. Inspect the provider after an interruption. |
+| `submitted` | UpCloud accepted a request. Propagation can take one to two minutes. |
+| `configuration_matches` | The provider API returned the intended configuration. Verify packet behavior separately. |
+| `error` | Check `last_error`, token scope, inventory and host health. A write may have partially applied. Orbit reads again before retrying. |
+
+If selection returns `selection_recorded: true` in the error details, Orbit owns the policy and will retry. A staging mismatch (`upcloud.staging`) leaves the switch unchanged. A stale preview (`upcloud.stale`) grants no ownership.
+
+Use `DELETE /upcloud/firewalls/{node}` to stop managing one Node. Turning management off, disabling the extension or replacing the token clears selections and previews. Each Node then needs a fresh review. Existing remote protection stays in place. A request already sent can still complete. To restore the saved policy, stop management first and use the independent UpCloud control plane.
+
+<div className="flow-at" data-chart="upcloud/select"></div>
+
+## API and MCP
+
+| HTTP | MCP |
+| --- | --- |
+| `GET /upcloud` | `upcloud-settings` |
+| `PUT /upcloud` | `upcloud-configure` |
+| `POST /upcloud/firewalls/{node}/preview` | `upcloud-firewall-preview` |
+| `PUT /upcloud/firewalls/{node}` | `upcloud-firewall-select` |
+| `GET /upcloud/firewalls/{node}` | `upcloud-firewall-show` |
+| `DELETE /upcloud/firewalls/{node}` | `upcloud-firewall-deselect` |

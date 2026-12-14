@@ -225,6 +225,11 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// Notifies an enabled extension after a host firewall or Node settings change.
+    fn firewall_changed<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Notifies an enabled extension after a node successfully joins or converges.
     fn node_converged<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async { Ok(()) })

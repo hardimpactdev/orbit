@@ -1,0 +1,23 @@
+[package]
+name = "orbit-ext-upcloud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+futures.workspace = true
+ipnet = "2"
+laravel-rust.workspace = true
+orbit-extension = { path = "../extension" }
+orbit-gateway-core = { path = "../gateway-core" }
+orbit-proto = { path = "../proto" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
