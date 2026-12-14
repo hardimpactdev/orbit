@@ -485,10 +485,7 @@ async fn desktop_tools_are_only_available_to_main_threads_on_a_linked_server() {
     let desktop_calls = |tab: &str| {
         browser_calls(tab).into_iter().chain([
             ("panel_open", json!({"panel":"files"})),
-            (
-                "panel_open",
-                json!({"panel":"browser","url":"http://localhost:5173"}),
-            ),
+            ("panel_open", json!({"panel":"browser"})),
             ("panel_list_tools", json!({})),
             (
                 "panel_call_tool",

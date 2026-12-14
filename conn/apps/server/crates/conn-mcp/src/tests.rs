@@ -7183,7 +7183,7 @@ fn error_text(reply: &Value) -> String {
         .to_owned()
 }
 
-fn browser_calls(tab: &str) -> [(&'static str, Value); 8] {
+fn browser_calls(tab: &str) -> [(&'static str, Value); 10] {
     [
         ("preview_status", json!({})),
         ("preview_open", json!({"url":"http://localhost:5173"})),
@@ -7196,6 +7196,11 @@ fn browser_calls(tab: &str) -> [(&'static str, Value); 8] {
         ("preview_run", json!({"goal":"Read the title"})),
         ("conn_preview_list", json!({})),
         ("conn_preview_close", json!({"tabId":tab})),
+        (
+            "panel_open",
+            json!({"panel":"browser","url":"http://localhost:5173"}),
+        ),
+        ("panel_open", json!({"panel":"browser","tabId":tab})),
     ]
 }
 
@@ -7266,16 +7271,24 @@ async fn preview_off_keeps_files_panel_and_blocks_browser_calls_before_desktop_d
     assert!(desktop.is_empty());
     assert_eq!(rig.preview.list(&rig.thread), tabs);
 
-    let (result, ()) = tokio::join!(agent.ok("panel_open", json!({"panel":"files"})), async {
-        let request = desktop.recv().await.unwrap();
-        assert_eq!(request.thread_id, rig.thread);
-        assert_eq!(request.panel.panel, conn_contract::AgentPanelKind::Files);
-        rig.broker.respond(
-            from_json(json!({"requestId":request.request_id,"ok":true,"deviceName":"Mac"}))
-                .unwrap(),
-        );
-    });
-    assert_eq!(result["shownOn"], "Mac");
+    for (panel, kind) in [
+        ("files", conn_contract::AgentPanelKind::Files),
+        ("browser", conn_contract::AgentPanelKind::Browser),
+    ] {
+        let (result, ()) = tokio::join!(agent.ok("panel_open", json!({"panel":panel})), async {
+            let request = desktop.recv().await.unwrap();
+            assert_eq!(request.thread_id, rig.thread);
+            assert_eq!(request.panel.panel, kind);
+            assert_eq!(request.panel.tab_id, None);
+            rig.broker.respond(
+                from_json(json!({"requestId":request.request_id,"ok":true,"deviceName":"Mac"}))
+                    .unwrap(),
+            );
+        });
+        assert_eq!(result, json!({"panel":panel,"shownOn":"Mac"}));
+    }
+    assert!(rig.log.lock().unwrap().is_empty());
+    assert_eq!(rig.preview.list(&rig.thread), tabs);
 
     // A different credential for the same live thread can still drive that tab.
     let mut enabled = rig.agent().await;
@@ -7692,6 +7705,7 @@ async fn panel_open_browser_with_url_or_tab_drives_the_threads_desktop_tab() {
         reply["result"]["structuredContent"]["tabId"], "desk-1",
         "{reply}"
     );
+    assert_eq!(rig.log.lock().unwrap().last().unwrap().1, "status");
     // desk-1 is current, though desk-2 registered last.
     let reply = agent
         .request(
