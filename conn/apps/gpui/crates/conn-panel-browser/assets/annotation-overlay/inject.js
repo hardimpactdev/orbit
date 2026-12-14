@@ -525,8 +525,10 @@ var connAnchorOverflow = /^(hidden|clip|scroll|auto)$/;
 function connAnchorParent(node) {
   if (node.assignedSlot) return node.assignedSlot;
   if (node.parentElement) return node.parentElement;
-  let root = node.getRootNode();
-  return root.host ?? null;
+  // A named element can supply document.host. Only cross a shadow boundary.
+  const root = node.getRootNode();
+  const host = root?.nodeType === 11 ? root.host : null;
+  return host?.nodeType === 1 ? host : null;
 }
 // True when the element is the containing block of `position: fixed` descendants.
 function connAnchorHoldsFixed(style) {
@@ -730,11 +732,11 @@ function connWebReplay(a) {
     const parts = [...(a.shadowPath ?? []), a.selector];
     const el = connWebFind(doc, parts);
     if (!el) return connWebFallback(a, doc);
-    if (!connWebVisible(el)) return connWebMissing;
     const positional = [...(a.framePath ?? []), ...parts].some(part => /:nth-(of-type|child)\(/i.test(part));
     if ((a.tag && a.tag !== el.localName) || (positional && a.text === undefined) ||
         (a.text !== undefined && a.text !== (el.textContent ?? "").trim().replace(/\s+/g, " ").slice(0, 80)))
       return connWebFallback(a, doc);
+    if (!connWebVisible(el)) return connWebMissing;
     if (a.modal !== undefined && a.modal !== [el, ...frames].some(node =>
       connWebAncestor(node, 'dialog, [popover], [aria-modal="true"], [role="dialog"], [role="alertdialog"]')))
       return connWebMissing;

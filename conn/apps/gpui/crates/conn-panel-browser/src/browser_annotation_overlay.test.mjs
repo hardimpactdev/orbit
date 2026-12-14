@@ -2091,6 +2091,30 @@ test("surface hits verify deep paths and keep closed roots identifiable to CDP",
     assert.equal(ambiguous.hit.webAnchor, undefined);
   }, "/pricing"));
 
+for (const tag of ["form", "img", "iframe"]) {
+  test(`surface hit and webAnchor reflow ignore <${tag} name="host">`, { skip, timeout: 20_000 }, () =>
+    withPage(async page => {
+      const named = await page.evaluate(`(() => {
+        const element = document.createElement("${tag}");
+        element.name = "host";
+        document.body.appendChild(element);
+        return document.host === element || (element.localName === "iframe" && document.host === element.contentWindow);
+      })()`);
+      assert.equal(named, true, "the document exposes the named element");
+      const { hit } = await surfaceHit(page, 80, 60);
+      assert.equal(hit.webAnchor.selector, "#page-target");
+      assert.equal(hit.webAnchor.isFixed, false);
+      await showWebRecords(page, [hit.webAnchor]);
+      const exactAt = y => page.until(async () => {
+        const [pin] = await webPins(page);
+        return pin?.quality === "exact" && Math.abs(pin.y - y) < 1;
+      }, "exact marker at " + y);
+      await exactAt(60);
+      await page.evaluate('document.querySelector("#page-target").style.transform = "translateY(40px)"');
+      await exactAt(100);
+    }, "/pricing"));
+}
+
 test("webAnchor follows a scaled frame in shadow DOM and verifies positional hosts on reflow", { skip }, () =>
   withPage(async page => {
     await page.evaluate(`{
@@ -2119,51 +2143,54 @@ test("webAnchor follows a scaled frame in shadow DOM and verifies positional hos
     await waitPin("exact", 188);
     await page.evaluate("innerDoc.defaultView.scrollTo(0,20)");
     await waitPin("exact", 158);
-    await page.evaluate('innerDoc.querySelector("#inner").shadowRoot.querySelector("button").textContent="Buy Basic"');
+    await page.evaluate(`{
+      const button = innerDoc.querySelector("#inner").shadowRoot.querySelector("button");
+      button.textContent = "Buy Basic";
+      button.hidden = true;
+    }`);
     await waitPin("approximate", 188);
-    await page.evaluate('innerDoc.querySelector("#inner").shadowRoot.querySelector("button").hidden=true');
+    await page.evaluate('innerDoc.querySelector("#inner").shadowRoot.querySelector("button").textContent="Buy Pro"');
     await page.until(async () => !(await webPins(page)).length, "no marker for a hidden target");
   }, "/pricing"));
 
-// An optional read-only export of Annotator's shared web-anchors.json (see PROVENANCE.md).
-const sharedFixtures = process.env.CONN_WEB_ANCHOR_FIXTURES;
-if (sharedFixtures) {
-  test("webAnchor replays Annotator's shared fixtures through the overlay bridge", { skip }, () =>
-    withPage(async page => {
-      const fixtures = JSON.parse(readFileSync(sharedFixtures, "utf8"));
-      await page.resize(1000, 600);
-      await page.evaluate(`{
-        document.body.innerHTML = '<div style="height:2000px"></div><div id="card"></div>' +
-          '<div id="plans"><my-card></my-card><my-card></my-card></div>' +
-          '<iframe id="checkout" style="position:absolute;left:500px;top:400px;border:2px solid"></iframe>' +
-          '<div class="same"></div><div class="same"></div><dialog><button id="confirm"></button></dialog>';
-        const button = (x,y,w,text="Buy") => '<button id="buy" style="position:absolute;left:'+x+
-          'px;top:'+y+'px;width:'+w+'px;height:40px">'+text+'</button>';
-        document.body.insertAdjacentHTML("beforeend", button(100,420,200));
-        const card = document.querySelector("#card");
-        card.style.position = "fixed";
-        card.style.inset = "0";
-        card.attachShadow({mode:"open"}).innerHTML = button(100,120,200);
-        document.querySelector("my-card:last-child").attachShadow({mode:"open"}).innerHTML =
-          button(200,460,100,"Buy Basic");
-        document.querySelector("#checkout").contentDocument.body.innerHTML = button(20,10,100);
-        scrollTo(0,300);
-      }`);
-      await showWebRecords(page, fixtures.map(f => f.webAnchor));
-      const pins = await page.until(async () => {
-        const pins = await webPins(page);
-        return pins.length ? pins : null;
-      }, "fixture markers");
-      for (const [index, { name, quality, webAnchor: a }] of fixtures.entries()) {
+test("webAnchor replays Annotator's shared fixtures through the overlay bridge", { skip }, t =>
+  withPage(async page => {
+    const path = process.env.CONN_WEB_ANCHOR_FIXTURES || new URL("./web-anchors.json", import.meta.url);
+    const fixtures = JSON.parse(readFileSync(path, "utf8"));
+    await page.resize(1000, 600);
+    await page.evaluate(`{
+      document.body.innerHTML = '<div style="height:2000px"></div><div id="card"></div>' +
+        '<div id="plans"><my-card></my-card><my-card></my-card></div>' +
+        '<iframe id="checkout" style="position:absolute;left:500px;top:400px;border:2px solid"></iframe>' +
+        '<div class="same"></div><div class="same"></div><dialog><button id="confirm"></button></dialog>';
+      const button = (x,y,w,text="Buy") => '<button id="buy" style="position:absolute;left:'+x+
+        'px;top:'+y+'px;width:'+w+'px;height:40px">'+text+'</button>';
+      document.body.insertAdjacentHTML("beforeend", button(100,420,200));
+      const card = document.querySelector("#card");
+      card.style.position = "fixed";
+      card.style.inset = "0";
+      card.attachShadow({mode:"open"}).innerHTML = button(100,120,200);
+      document.querySelector("my-card:last-child").attachShadow({mode:"open"}).innerHTML =
+        button(200,460,100,"Buy Basic");
+      document.querySelector("#checkout").contentDocument.body.innerHTML = button(20,10,100);
+      scrollTo(0,300);
+    }`);
+    await showWebRecords(page, fixtures.map(f => f.webAnchor));
+    const pins = await page.until(async () => {
+      const pins = await webPins(page);
+      return pins.length ? pins : null;
+    }, "fixture markers");
+    for (const [index, { name, quality, webAnchor: a }] of fixtures.entries()) {
+      await t.test(name, () => {
         const pin = pins.find(p => p.number === index + 1);
         assert.equal(pin?.quality ?? "unanchored", quality, name);
-        if (!pin) continue;
+        if (!pin) return;
         near(pin.x, a.x * 10, name + " x");
         near(pin.y, a.viewportOnly ? a.y : a.y - 300, name + " y");
         assert.equal(pin.outline === "dashed", quality === "approximate", name);
-      }
-    }, "/pricing"));
-}
+      });
+    }
+  }, "/pricing"));
 
 test("webAnchor never falls through to a legacy pin for invalid, inaccessible or offscreen targets", { skip }, () =>
   withPage(async page => {

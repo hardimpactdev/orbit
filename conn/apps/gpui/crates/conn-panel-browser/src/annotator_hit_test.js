@@ -81,6 +81,11 @@ function hitTest(localX, localY, describe) {
     }
 
     const selector = localSelector(el);
+    function shadowHost(root) {
+      // A named element can supply document.host, even in a same-origin frame.
+      const host = root?.nodeType === 11 ? root.host : null;
+      return host?.nodeType === 1 ? host : null;
+    }
     function path(node) {
       const parts = [];
       for (;;) {
@@ -89,12 +94,13 @@ function hitTest(localX, localY, describe) {
         if (!unique(root, part, node)) return;
         parts.unshift(part);
         if (root === node.ownerDocument) return parts;
-        if (root.mode !== "open" || root.host.shadowRoot !== root) return;
-        node = root.host;
+        const host = shadowHost(root);
+        if (!host || host.shadowRoot !== root) return;
+        node = host;
       }
     }
     function ancestor(node, matches) {
-      for (; node; node = node.assignedSlot || node.parentElement || node.getRootNode().host)
+      for (; node; node = node.assignedSlot || node.parentElement || shadowHost(node.getRootNode()))
         if (matches(node)) return true;
       return false;
     }
