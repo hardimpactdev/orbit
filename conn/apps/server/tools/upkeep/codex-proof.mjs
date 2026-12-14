@@ -12,14 +12,20 @@ import { McpSession } from "../../crates/conn-mcp/tools/mcp-client.mjs";
 import { sealedRunEnv } from "../sealed-env.mjs";
 
 const args = process.argv.slice(2);
+const objectOptions = args[0] === "--object-options";
+if (objectOptions) args.shift();
 if (args.length !== 7 || args.includes("--help")) {
   console.log(`Run from conn/apps/server on Linux x86_64 with Node 24+, git, tar and a real conn-server.
 Supply two different stable codex-package-x86_64-unknown-linux-musl.tar.gz files.
 Use the core.yaml version and SHA-256 for the control and the official release asset
 version and SHA-256 for the candidate. If equal, label the run as a historical pair
 and use the previous stable release as control. This proof never fetches packages.
-Each release must send gpt-6-astra at high effort, fall back to medium when the
-option is omitted, then send high again. Each turn must complete exactly once.
+By default each release must send gpt-6-astra at high effort using the option array,
+fall back to medium when the option is omitted, then send high again.
+Insert --object-options before SERVER to test the MCP object form once per release.
+Both must send high. Each turn must complete exactly once in either mode.
+Exit 0 means success. Exit 1 reports observed effort mismatches after both releases.
+Exit 2 means setup or another proof check failed and the comparison is incomplete.
 
 Start with private mounts, process tree and loopback only. Drop privileges before Node.
 sudo -n unshare --net --mount --pid --fork --mount-proc sh -ec '
@@ -38,7 +44,7 @@ const effort = "high";
 const answer = "synthetic proof complete";
 const root = fs.mkdtempSync("/tmp/conn-codex-proof-");
 process.on("exit", () => fs.rmSync(root, { recursive: true, force: true }));
-for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => process.exit(1));
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => process.exit(2));
 
 function profile(dir) {
   const temp = join(dir, "tmp");
@@ -136,10 +142,12 @@ async function launch(origin, options, state, omit) {
     assert.equal(result?.isError, false, name);
     return result.structuredContent;
   };
-  // selection_option in conn-provider-codex reads an array. Station 0.7.3
-  // stores the MCP object form too, but that form silently uses the default.
   const selection = { instanceId: "proof", model };
-  if (!omit) selection.options = [{ id: "reasoningEffort", value: effort }];
+  if (!omit) {
+    selection.options = objectOptions
+      ? { reasoningEffort: effort }
+      : [{ id: "reasoningEffort", value: effort }];
+  }
   const project = await tool("conn_project_create", { title: "Proof", workspaceRoot: options.cwd });
   const { threadId, runId } = await tool("conn_thread_launch", {
     projectId: project.id, title: "Proof", message: "Return the synthetic result.",
@@ -248,15 +256,23 @@ env_key = "PROOF_KEY"
   const observed = ["none", "minimal", "low", "medium", "high", "xhigh"].includes(request.effort)
     ? request.effort : "missing or unknown";
   const checkEffort = () => assert.equal(request.effort, effort, `reasoning effort expected ${effort}, observed ${observed}`);
+  let assertion = "passed";
   if (phase === "omitted") {
     assert.equal(request.effort, "medium", "known Astra default");
     assert.throws(checkEffort, /reasoning effort/);
+    assertion = "failed-as-expected";
   } else {
-    checkEffort();
+    try {
+      checkEffort();
+    } catch (error) {
+      if (!(error instanceof assert.AssertionError)) throw error;
+      assertion = "mismatch";
+    }
   }
   console.log(`${pkg.version} ${phase} child=${pkg.path} sha256=${pkg.digest} wrong-child=rejected`,
     `request=1 model=${request.model} expected=${effort} observed=${observed}`,
-    `assertion=${phase === "omitted" ? "failed-as-expected" : "passed"} answer=1 provider-completion=1 run-completion=1`);
+    `assertion=${assertion} answer=1 provider-completion=1 run-completion=1`);
+  return assertion;
 }
 
 async function main() {
@@ -272,15 +288,22 @@ async function main() {
   assert.notEqual(control.digest, candidate.digest, "need distinct executables");
   const stationHash = await sha256(station);
   console.log(`Station ${station} sha256=${stationHash}`);
+  const phases = objectOptions ? ["object-options"] : ["selected", "omitted", "restored"];
+  const mismatches = [];
   for (const pkg of [control, candidate]) {
-    for (const phase of ["selected", "omitted", "restored"]) {
+    for (const phase of phases) {
       const deadline = setTimeout(() => {
-        console.error(`Timeout on ${pkg.version} ${phase}`);
-        process.exit(1);
+        console.error(`Proof incomplete, timeout on ${pkg.version} ${phase}`);
+        process.exit(2);
       }, 45000);
-      await scenario(pkg, pkg === control ? candidate : control, phase, stationHash);
+      const result = await scenario(pkg, pkg === control ? candidate : control, phase, stationHash);
       clearTimeout(deadline);
+      if (result === "mismatch") mismatches.push(`${pkg.version} ${phase}`);
     }
+  }
+  if (mismatches.length) {
+    console.error(`Effort mismatches (${mismatches.length}) ${mismatches.join(", ")}`);
+    process.exitCode = 1;
   }
 }
 
@@ -290,6 +313,6 @@ try {
   // Never print CLI output, credentials, request bodies or provider errors.
   const label = error instanceof assert.AssertionError ? error.message.split("\n")[0] : error.name;
   const line = error.stack.match(/codex-proof\.mjs:(\d+)/)?.[1];
-  console.error(`Proof failed at line ${line} (${error.code ?? "error"}) ${label}`);
-  process.exit(1);
+  console.error(`Proof incomplete at line ${line} (${error.code ?? "error"}) ${label}`);
+  process.exit(2);
 }
