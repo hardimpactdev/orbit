@@ -391,7 +391,7 @@ impl ConnApp {
 
     /// Keeps threads in an engine on `db` for the primary connection, as the live app does.
     #[cfg(test)]
-    pub(super) fn use_engine_for_test(&mut self, db: &std::path::Path, cx: &mut Context<'_, Self>) {
+    pub(crate) fn use_engine_for_test(&mut self, db: &std::path::Path, cx: &mut Context<'_, Self>) {
         self.threads.db = Some(db.to_owned());
         if let (Some(env), Some(connection)) = (self.server_url.clone(), self.connection.clone()) {
             self.start_engine(&env, connection, cx);

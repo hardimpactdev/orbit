@@ -33,6 +33,16 @@ pub(crate) fn snapshot(cursor: Option<&str>, include_task: bool) -> serde_json::
 
 #[gpui_kit::test]
 async fn reopened_thread_opens_older_task_from_details(cx: &mut TestAppContext) {
+    open_older_task(cx, None).await;
+}
+
+#[gpui_kit::test]
+async fn reopened_thread_opens_older_task_from_details_after_disk_restore(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("database folder");
+    open_older_task(cx, Some(&dir.path().join("threads.sqlite3"))).await;
+}
+
+async fn open_older_task(cx: &mut TestAppContext, db: Option<&std::path::Path>) {
     cx.executor().allow_parking();
     let older = receipt();
     let addr = RT.block_on(async {
@@ -86,14 +96,49 @@ async fn reopened_thread_opens_older_task_from_details(cx: &mut TestAppContext) 
     };
     cx.update(|cx| {
         app.update(cx, |app, cx| {
+            if let Some(db) = db {
+                app.use_engine_for_test(db, cx);
+            }
             app.set_shell(kitchen_sink_shell(), cx);
             app.select_thread(THREAD, cx);
             app.apply_event_for_test(event(snapshot.clone()), cx);
-            app.select_thread("thread-failed", cx);
-            app.select_thread(THREAD, cx);
-            app.apply_event_for_test(event(snapshot), cx);
         })
     });
+    if db.is_some() {
+        // Let the first open finish before closing it. The next device read runs
+        // after the snapshot write, even if the snapshot arrived during restore.
+        cx.condition(&app, |app, _| {
+            app.selected_timeline()
+                .is_some_and(|t| !t.entries.is_empty())
+        })
+        .await;
+        cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-failed", cx)));
+        cx.condition(&app, |app, _| app.thread("thread-failed").is_some())
+            .await;
+    }
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            if let Some(db) = db {
+                // A fresh engine has no warm copy and receives no second snapshot.
+                app.use_engine_for_test(db, cx);
+                assert!(app.thread(THREAD).is_none(), "discarded the in-memory copy");
+                app.select_thread(THREAD, cx);
+            } else {
+                app.select_thread("thread-failed", cx);
+                app.select_thread(THREAD, cx);
+                app.apply_event_for_test(event(snapshot), cx);
+            }
+        })
+    });
+    // Details can open from the shell while the engine is still buffering stream items.
+    click_row(cx, window, "Toggle thread details panel", MouseButton::Left);
+    cx.condition(&app, |app, _| {
+        app.thread_connected_for_test(THREAD)
+            && app.selected_timeline().is_some_and(|t| {
+                t.thread_id == THREAD && t.sequence.is_some() && !t.entries.is_empty()
+            })
+    })
+    .await;
     let recent = cx.read(|cx| {
         app.read(cx)
             .selected_timeline()
@@ -106,9 +151,6 @@ async fn reopened_thread_opens_older_task_from_details(cx: &mut TestAppContext) 
             .iter()
             .any(|e| matches!(e, TimelineEntry::OrbitTask { .. }))
     );
-    cx.condition(&app, |app, _| app.thread_connected_for_test(THREAD))
-        .await;
-    click_row(cx, window, "Toggle thread details panel", MouseButton::Left);
     let next = |app: &ConnApp| {
         app.selected_timeline().and_then(|state| {
             state
@@ -140,7 +182,10 @@ async fn reopened_thread_opens_older_task_from_details(cx: &mut TestAppContext) 
     click_row(cx, window, LINK, MouseButton::Left);
     cx.read(|cx| {
         let app = app.read(cx);
-        assert_eq!(app.selected_timeline().expect("thread").entries, recent);
+        let thread = app.selected_timeline().expect("thread");
+        assert_eq!(thread.entries, recent);
+        assert_eq!(thread.history_cursor.as_deref(), Some("recent"));
+        assert!(thread.task_links.next_page().is_none());
         assert!(app.layout().right_panel_open);
         assert_eq!(
             app.layout().right_panel_tab,

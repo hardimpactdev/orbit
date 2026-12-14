@@ -23,12 +23,24 @@ pub(super) struct History {
     retry: Option<Read>,
     /// A plain connection gets its latest page from the next bounded snapshot.
     awaiting_snapshot: bool,
+    /// Capture requests before dispatch when a test supplies the replies itself.
+    #[cfg(test)]
+    plain_requests: Option<Vec<PlainRequest>>,
 }
 
 struct Flight {
     ticket: u64,
     engine: Option<u64>,
     read: Read,
+}
+
+#[derive(Clone)]
+struct PlainRequest {
+    key: Key,
+    ticket: u64,
+    generation: u64,
+    boundary: String,
+    before_item: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +63,19 @@ impl Read {
 
     fn edge(&self) -> bool {
         matches!(self, Self::Older | Self::Newer)
+    }
+
+    fn plain_boundary<'a>(
+        &'a self,
+        thread: &'a conn_state::ThreadState,
+        before_item: bool,
+    ) -> Option<&'a str> {
+        match self {
+            Self::Older if before_item => thread.entries.first().map(conn_state::TimelineEntry::id),
+            Self::Older => thread.history_cursor.as_deref(),
+            Self::Newer => thread.newer_item_id(),
+            _ => self.target(),
+        }
     }
 
     fn finish(&self, engine: &mut Engine, id: &str, window: Option<Window>) -> bool {
@@ -411,29 +436,23 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         let id = &key.1;
-        let Some(connection) = self
-            .connection_for_thread(id)
-            .filter(|_| self.thread_connected(id))
-        else {
+        if !self.thread_connected(id) {
             self.history_failed(read, cx);
             return;
-        };
+        }
         if matches!(read, Read::Latest) {
-            self.refresh_plain_tail(id, &connection);
+            if let Some(connection) = self.connection_for_thread(id) {
+                self.refresh_plain_tail(id, &connection);
+            } else {
+                self.history_failed(read, cx);
+            }
             return;
         }
         let Some(thread) = self.threads.local.get_mut(id) else {
             return;
         };
         let before_item = thread.history_cursor.is_none();
-        let boundary = match &read {
-            Read::Older if before_item => thread.entries.first().map(conn_state::TimelineEntry::id),
-            Read::Older => thread.history_cursor.as_deref(),
-            Read::Newer => thread.newer_item_id(),
-            _ => read.target(),
-        }
-        .map(str::to_owned);
-        let Some(boundary) = boundary else {
+        let Some(boundary) = read.plain_boundary(thread, before_item).map(str::to_owned) else {
             self.history_failed(read, cx);
             return;
         };
@@ -444,70 +463,64 @@ impl ConnApp {
             engine: None,
             read: read.clone(),
         });
-        let generation = self.connection_gen;
+        let request = PlainRequest {
+            key,
+            ticket,
+            generation: self.connection_gen,
+            boundary,
+            before_item,
+        };
+        #[cfg(test)]
+        if let Some(requests) = &mut self.threads.history.plain_requests {
+            requests.push(request);
+            return;
+        }
+        let Some(connection) = self.connection_for_thread(&request.key.1) else {
+            self.cancel_history();
+            self.history_failed(read, cx);
+            return;
+        };
         cx.spawn(async move |this, cx| {
+            let id = &request.key.1;
+            let boundary = &request.boundary;
             let result = match read {
-                Read::Older if before_item => {
-                    connection
-                        .fetch_thread_history_before(&key.1, &boundary)
-                        .await
+                Read::Older if request.before_item => {
+                    connection.fetch_thread_history_before(id, boundary).await
                 }
-                Read::Older => {
-                    connection
-                        .fetch_thread_history_page(&key.1, &boundary)
-                        .await
-                }
-                Read::Newer => {
-                    connection
-                        .fetch_thread_history_after(&key.1, &boundary)
-                        .await
-                }
-                _ => {
-                    connection
-                        .fetch_thread_history_around(&key.1, &boundary)
-                        .await
-                }
+                Read::Older => connection.fetch_thread_history_page(id, boundary).await,
+                Read::Newer => connection.fetch_thread_history_after(id, boundary).await,
+                _ => connection.fetch_thread_history_around(id, boundary).await,
             };
-            let _ = this.update(cx, |app, cx| {
-                if app.take_history(&key, ticket).is_none()
-                    || generation != app.connection_gen
-                    || app.threads.engines.contains_key(&key.0)
-                {
-                    return;
-                }
-                // Live trimming can move an edge while the HTTP request is in transit.
-                if let Some(state) = app.threads.local.get_mut(&key.1) {
-                    let edge = match read {
-                        Read::Older if before_item => {
-                            state.entries.first().map(conn_state::TimelineEntry::id)
-                        }
-                        Read::Older => state.history_cursor.as_deref(),
-                        Read::Newer => state.newer_item_id(),
-                        _ => Some(boundary.as_str()),
-                    };
-                    if edge != Some(boundary.as_str()) {
-                        state.loading_earlier = false;
-                        state.loading_newer = false;
-                        app.sync_chat(cx);
-                        return;
-                    }
-                }
-                app.finish_plain_history(&key.1, read, result, cx);
-            });
+            let _ = this.update(cx, |app, cx| app.finish_plain_history(request, result, cx));
         })
         .detach();
     }
 
     fn finish_plain_history(
         &mut self,
-        id: &str,
-        read: Read,
+        request: PlainRequest,
         result: Result<OrchestrationV2ThreadHistoryPage, ClientError>,
         cx: &mut Context<'_, Self>,
     ) {
+        let Some(Flight { read, .. }) = self.take_history(&request.key, request.ticket) else {
+            return;
+        };
+        if request.generation != self.connection_gen
+            || self.threads.engines.contains_key(&request.key.0)
+        {
+            return;
+        }
+        let id = &request.key.1;
         let Some(thread) = self.threads.local.get_mut(id) else {
             return;
         };
+        // Live trimming can move an edge while the HTTP request is in transit.
+        if read.plain_boundary(thread, request.before_item) != Some(request.boundary.as_str()) {
+            thread.loading_earlier = false;
+            thread.loading_newer = false;
+            self.sync_chat(cx);
+            return;
+        }
         if !thread.loading_earlier && !thread.loading_newer {
             // A snapshot replaced the window while the read was outstanding.
             self.sync_chat(cx);
@@ -572,21 +585,27 @@ mod tests {
                     conn_contract::from_json(snapshot(Some("older"), false)).expect("snapshot"),
                 );
                 let expected = state.entries.clone();
-                let config = conn_client::ServerConfig {
-                    http_base_url: url::Url::parse("http://127.0.0.1:9").expect("test server"),
-                    credential: conn_client::Credential::Bearer("test".into()),
-                };
-                app.server_url = Some(config.http_base_url.to_string());
+                app.server_url = Some("server-a".into());
                 app.status = Some(conn_client::ConnectionStatus::Connected);
-                app.connection =
-                    Some(conn_client::Connection::start(config, crate::live::RT.handle()).0);
+                app.threads.history.plain_requests = Some(Vec::new());
                 app.set_thread_for_test(THREAD.into(), state, cx);
+                let request = |app: &mut ConnApp| {
+                    let requests = app
+                        .threads
+                        .history
+                        .plain_requests
+                        .as_mut()
+                        .expect("capturing");
+                    assert_eq!(requests.len(), 1, "one request per gesture");
+                    let request = requests.pop().expect("history request");
+                    assert_eq!(request.boundary, "older");
+                    assert!(!request.before_item, "use the server cursor");
+                    request
+                };
                 app.navigate_history(THREAD, &HistoryAction::Older, cx);
-                let key = app.threads.history.shown.clone().expect("selected");
-                let first = app.threads.history.flight.take().expect("older request");
+                let first = request(app);
                 app.finish_plain_history(
-                    THREAD,
-                    first.read,
+                    first.clone(),
                     Err(ClientError::Connection("timeout".into())),
                     cx,
                 );
@@ -607,30 +626,45 @@ mod tests {
                 );
 
                 app.navigate_history(THREAD, &HistoryAction::Retry, cx);
-                let retry = app.threads.history.flight.as_ref().expect("retry").ticket;
+                let retry = request(app);
+                assert_ne!(retry.ticket, first.ticket);
+                assert_eq!(retry.key, first.key);
+                let page: OrchestrationV2ThreadHistoryPage =
+                    conn_contract::from_json(serde_json::json!({
+                        "items":[crate::ui_tests::details_tasks::receipt()],
+                        "hasMoreHistory":false,"snapshotSequence":42
+                    }))
+                    .expect("older page");
+                let mut other = retry.clone();
+                other.key.0 = "other-server".into();
+                for stale in [first, other] {
+                    app.finish_plain_history(stale, Ok(page.clone()), cx);
+                    let thread = app.selected_timeline().expect("retry still visible");
+                    assert_eq!(thread.entries, expected);
+                    assert_eq!(thread.history_cursor.as_deref(), Some("older"));
+                    assert!(thread.has_more_history && thread.loading_earlier);
+                    assert_eq!(
+                        app.threads.history.flight.as_ref().map(|f| f.ticket),
+                        Some(retry.ticket),
+                        "only the retry can complete"
+                    );
+                }
+                app.finish_plain_history(retry, Ok(page), cx);
+                let thread = app.selected_timeline().expect("thread");
                 assert!(
-                    app.take_history(&key, first.ticket).is_none(),
-                    "first request timed out"
-                );
-                let other = ("other-server".to_owned(), key.1.clone());
-                assert!(
-                    app.take_history(&other, retry).is_none(),
-                    "different environment"
-                );
-                assert!(
-                    app.take_history(&key, retry).is_some(),
-                    "only the retry can complete"
-                );
-                let page = conn_contract::from_json(serde_json::json!({
-                    "items":[crate::ui_tests::details_tasks::receipt()],
-                    "hasMoreHistory":false,"snapshotSequence":42
-                }))
-                .expect("older page");
-                app.finish_plain_history(THREAD, Read::Older, Ok(page), cx);
-                assert!(
-                    !app.selected_timeline().expect("thread").has_more_history,
+                    !thread.has_more_history && !thread.loading_earlier,
                     "retry reached the beginning"
                 );
+                assert!(thread.history_cursor.is_none(), "consumed the last cursor");
+                assert!(
+                    matches!(
+                        thread.entries.first(),
+                        Some(conn_state::TimelineEntry::OrbitTask { .. })
+                    ),
+                    "retry prepended the task receipt"
+                );
+                assert_eq!(&thread.entries[1..], expected.as_slice());
+                assert!(app.threads.history.flight.is_none(), "retry finished");
                 assert!(app.threads.history.retry.is_none(), "error cleared");
                 // The engine resolved a deleted anchor to the live page.
                 app.history_finished(
