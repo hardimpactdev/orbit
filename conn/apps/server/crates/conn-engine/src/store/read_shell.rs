@@ -11,6 +11,17 @@ const SHELL_RESUME_MAX_GAP: u64 = 1_000;
 /// `SHELL_REPLAY_PAYLOAD_BUDGET_BYTES`: raw event bytes a shell resume may replay.
 const SHELL_REPLAY_BUDGET_BYTES: i64 = 8 * 1024 * 1024;
 
+// Start with the partial index. Archiving leaves runs live, deleting a thread hides them.
+pub(super) const RUN_COUNTS_SQL: &str = "
+    SELECT count(DISTINCT r.thread_id),
+           count(*) FILTER (WHERE json_extract(r.body, '$.status') = 'running'),
+           count(*) FILTER (WHERE json_extract(r.body, '$.status') = 'queued')
+    FROM entities AS r INDEXED BY entities_live_runs
+    CROSS JOIN threads AS t ON t.id = r.thread_id
+    WHERE r.kind = 'runs' AND json_valid(r.body)
+      AND json_extract(r.body, '$.status') IN ('preparing','queued','starting','running','waiting')
+      AND t.deleted = 0";
+
 /// The shell fields worktree cleanup reads; the rest is dropped as each row is read.
 fn cleanup_fields(mut shell: Value) -> Value {
     const KEPT: [&str; 25] = [
@@ -169,6 +180,15 @@ impl StoreRead<'_> {
         .map_err(err)?
         .map(|row| row.map_err(err))
         .collect()
+    }
+
+    /// The shell can show a queued run in front of a running one and skips held runs.
+    pub(crate) fn run_counts(&self) -> StoreResult<(i64, i64, i64)> {
+        self.conn
+            .prepare_cached(RUN_COUNTS_SQL)
+            .map_err(err)?
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(err)
     }
 
     /// Live and archived threads with an active run: archiving does not stop a run.

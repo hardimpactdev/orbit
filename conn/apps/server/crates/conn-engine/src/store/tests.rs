@@ -85,6 +85,51 @@ fn the_changes_read_uses_its_indexes() {
 }
 
 #[test]
+fn station_activity_reads_only_live_runs_after_indexing_existing_history() {
+    let dir = std::env::temp_dir().join(format!("station-plan-{}", conn_support::uuid_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let db = dir.join("engine.sqlite");
+    // Reopen a store created before the partial index. Most threads are archived.
+    Store::open(&db)
+        .unwrap()
+        .raw()
+        .execute_batch(
+            r#"
+        DROP INDEX entities_live_runs;
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 200)
+        INSERT INTO threads (id, project_id, deleted, activity_at, thread, shell)
+        SELECT i, 'p', i = 3, '', '{}',
+               CASE WHEN i = 1 THEN '{}' ELSE '{"archivedAt":"2026-01-01T00:00:00Z"}' END FROM n;
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 100)
+        INSERT INTO entities (thread_id, kind, id, first_seq, seq, body)
+        SELECT t.id, 'runs', i, i, i, '{"status":"completed"}' FROM threads t, n;
+        INSERT INTO entities (thread_id, kind, id, first_seq, seq, body) VALUES
+            ('1', 'runs', 'a', 101, 101, '{"status":"running"}'),
+            ('1', 'runs', 'b', 102, 102, '{"status":"queued","queueHeld":true}'),
+            ('2', 'runs', 'c', 103, 103, '{"status":"waiting"}'),
+            ('3', 'runs', 'd', 104, 104, '{"status":"running"}');
+    "#,
+        )
+        .unwrap();
+    let store = Store::open(&db).unwrap();
+    let plan = store
+        .query_plan(super::read_shell::RUN_COUNTS_SQL, [])
+        .join("\n");
+    assert!(
+        plan.contains("entities_live_runs") && plan.contains("SEARCH t "),
+        "{plan}"
+    );
+    assert_eq!(store.reader().run_counts().unwrap(), (2, 1, 1));
+    store.raw().execute(
+        "UPDATE entities SET body = '{\"status\":\"completed\"}' WHERE thread_id = '1' AND kind = 'runs'",
+        [],
+    ).unwrap();
+    assert_eq!(store.reader().run_counts().unwrap(), (1, 0, 0));
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn replay_stats_read_at_most_129_events() {
     let dir = std::env::temp_dir().join(format!("conn-engine-{}-replay-stats", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -11,6 +11,10 @@ use super::gateway::{GatewayRequest, GatewayTransport, OrbitGateway, contract_re
 use super::held_session::{HeldSessionError, HeldSessionRequest, read_held_session};
 use super::profile::{ProfileError, ProfileResult};
 use super::projects::list_rows;
+use super::station::{
+    StationActivity, StationInsightResult, StationProviders, StationStatus, read_station_activity,
+    read_station_providers, read_station_status,
+};
 use super::tasks::PowerState;
 use super::thread_start::{decode_operation, poll_operation, response_data};
 
@@ -826,6 +830,63 @@ impl OrbitFleetClient {
                 .map_err(|_| invalid("/api/orbit/work"));
         }
         Err(invalid("/api/orbit/work"))
+    }
+
+    /// Reads authenticated Station status (`GET /api/v1/status`) for the selected environment via
+    /// the Gateway's held session, verifying that the returned `environmentId` matches.
+    pub async fn station_status(
+        &self,
+        environment_id: &str,
+    ) -> StationInsightResult<StationStatus> {
+        self.station_status_for(&HeldSessionRequest::new(environment_id))
+            .await
+    }
+
+    /// [`Self::station_status`] for a typed held-session target (optionally carrying a known
+    /// `instance_id` check or shorter deadline).
+    pub async fn station_status_for(
+        &self,
+        request: &HeldSessionRequest,
+    ) -> StationInsightResult<StationStatus> {
+        read_station_status(&*self.transport, request).await
+    }
+
+    /// Reads authenticated Station activity counts (`GET /api/v1/activity`) for the selected
+    /// environment via the Gateway's held session.
+    pub async fn station_activity(
+        &self,
+        environment_id: &str,
+    ) -> StationInsightResult<StationActivity> {
+        self.station_activity_for(&HeldSessionRequest::new(environment_id))
+            .await
+    }
+
+    /// [`Self::station_activity`] for a typed held-session target (optionally carrying a known
+    /// `instance_id` check or shorter deadline).
+    pub async fn station_activity_for(
+        &self,
+        request: &HeldSessionRequest,
+    ) -> StationInsightResult<StationActivity> {
+        read_station_activity(&*self.transport, request).await
+    }
+
+    /// Reads authenticated Station provider inventory (`GET /api/v1/providers`) for the selected
+    /// environment via the Gateway's held session.
+    pub async fn station_providers(
+        &self,
+        environment_id: &str,
+    ) -> StationInsightResult<StationProviders> {
+        self.station_providers_for(&HeldSessionRequest::new(environment_id))
+            .await
+    }
+
+    /// [`Self::station_providers`] for a typed held-session target (optionally carrying a known
+    /// `instance_id` check or shorter deadline).
+    pub async fn station_providers_for(
+        &self,
+        request: &HeldSessionRequest,
+    ) -> StationInsightResult<StationProviders> {
+        read_station_providers(&*self.transport, request).await
     }
 }
 

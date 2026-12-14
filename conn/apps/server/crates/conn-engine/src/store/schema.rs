@@ -64,6 +64,11 @@ ON entities(thread_id, first_seq)
 WHERE kind = 'turnItems'
   AND json_extract(body, '$.type') IN ('command_execution', 'dynamic_tool', 'subagent')
   AND json_extract(body, '$.status') IN ('pending', 'running', 'waiting');
+-- Station activity, including held queues that the shell hides.
+CREATE INDEX IF NOT EXISTS entities_live_runs
+ON entities(thread_id, json_extract(body, '$.status'))
+WHERE kind = 'runs' AND json_valid(body)
+  AND json_extract(body, '$.status') IN ('preparing','queued','starting','running','waiting');
 -- Rolled-back runs (`shell::background_items`).
 CREATE INDEX IF NOT EXISTS entities_rolled_back_runs
 ON entities(thread_id, id)

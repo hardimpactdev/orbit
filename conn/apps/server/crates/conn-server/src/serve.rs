@@ -4,8 +4,8 @@
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 
 use conn_engine::{Engine, EngineConfig, ProjectConfig, SqliteEngine};
@@ -22,6 +22,12 @@ use crate::{
     methods::{Deps, vcs::VcsShared},
     router,
 };
+
+/// Capture both clocks at process entry, before bootstrap, provider discovery and recovery.
+pub fn process_start() -> &'static (Instant, String) {
+    static START: OnceLock<(Instant, String)> = OnceLock::new();
+    START.get_or_init(|| (Instant::now(), conn_support::time::now_iso()))
+}
 
 /// Grok's `providerInstances.grok` settings as the settings store reads `<state_dir>/settings.json`
 /// (legacy provider map and history included), so a Grok task due at start does not meet a
@@ -67,6 +73,7 @@ impl ServeOptions {
     /// Reads the `serve` command line, including a desktop bootstrap envelope. Exits on any
     /// other command, after running it.
     pub fn from_args() -> Self {
+        process_start();
         Self::from_args_with(|| {})
     }
 

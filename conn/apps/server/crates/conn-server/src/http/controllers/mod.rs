@@ -7,6 +7,8 @@ pub mod orchestration;
 pub mod projects;
 pub mod pull_requests;
 pub mod settings;
+pub mod station;
+pub mod station_providers;
 pub mod system;
 
 use axum::{
@@ -53,6 +55,9 @@ pub(crate) fn is_registered_path(path: &str) -> bool {
         "/"
         | "/health"
         | "/.well-known/t3/environment"
+        | "/api/v1/status"
+        | "/api/v1/activity"
+        | "/api/v1/providers"
         | "/api/auth/session"
         | "/oauth/token"
         | "/api/auth/websocket-ticket"
@@ -105,6 +110,16 @@ pub fn register_routes(routing: &mut laravel::routing::Routing) {
             route.get("/", system::root);
             route.get("/health", system::health);
             route.get("/.well-known/t3/environment", system::descriptor);
+
+            route
+                .get("/api/v1/status", station::status)
+                .middleware(require_scope("orchestration:read"));
+            route
+                .get("/api/v1/activity", station::activity)
+                .middleware(require_scope("orchestration:read"));
+            route
+                .get("/api/v1/providers", station_providers::index)
+                .middleware(require_scope("orchestration:read"));
 
             // AuthController
             route.get("/api/auth/session", auth::session_state);

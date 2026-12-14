@@ -529,7 +529,7 @@ fn is_task_insights_query(query: &BTreeMap<String, String>) -> bool {
     })
 }
 
-fn is_key(value: &str) -> bool {
+pub(crate) fn is_key(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
             .bytes()

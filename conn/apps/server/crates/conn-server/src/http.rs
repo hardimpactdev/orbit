@@ -416,6 +416,8 @@ impl<T: IntoResponse> WithStatus for T {
 
 #[cfg(test)]
 mod tests {
+    mod station;
+
     use crate::auth::ClientInfo;
     use conn_support::time::iso_from_ms;
 
@@ -4141,8 +4143,8 @@ done
             .collect();
         assert_eq!(
             controller_routes.len(),
-            29,
-            "expected all 29 migrated REST routes"
+            32,
+            "expected all registered REST controllers"
         );
         for route in controller_routes {
             assert!(

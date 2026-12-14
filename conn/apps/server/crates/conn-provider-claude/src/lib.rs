@@ -183,6 +183,16 @@ impl Provider for ClaudeProvider {
         Some(probed.unwrap_or_else(|| pending_entry(self.instance_id.as_str(), checked_at)))
     }
 
+    fn with_cached_status(&self, visit: &mut dyn FnMut(conn_provider::CachedStatus<'_>)) {
+        let cached = lock(&self.status);
+        visit(
+            cached
+                .as_ref()
+                .map(conn_provider::CachedStatus::from_entry)
+                .unwrap_or_default(),
+        );
+    }
+
     fn refresh_workspace(&self, cwd: String) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let discovered = skills::list(self.config.clone(), Some(cwd.clone())).await;
@@ -537,6 +547,25 @@ pub fn server_provider_entry(instance_id: &str, checked_at: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_borrows_the_cached_version_even_with_full_workspace_snapshots() {
+        let provider = ClaudeProvider::new("claudeAgent".into(), ClaudeConfig::default());
+        let entry = json!({
+            "version": "1.2.3",
+            "auth": {"status": "authenticated"},
+            "workspaceSnapshots": vec![json!({"skills": ["x".repeat(8192)]}); 64],
+        });
+        let version = entry["version"].as_str().unwrap().as_ptr();
+        *lock(&provider.status) = Some(entry);
+        let mut visited = false;
+        provider.with_cached_status(&mut |status| {
+            assert_eq!(status.version.unwrap().as_ptr(), version);
+            assert_eq!(status.auth_status, Some("authenticated"));
+            visited = true;
+        });
+        assert!(visited);
+    }
 
     #[test]
     fn registers_as_a_dyn_provider() {

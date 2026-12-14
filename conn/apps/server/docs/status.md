@@ -6,6 +6,9 @@ it with every merged step.
 
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
+The [Station snapshots](../README.md#station-snapshots) expose process status, engine activity
+counts and cached provider inventory through three authenticated, read-only HTTP routes.
+
 `panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
 
 Only main threads can call Desktop-facing MCP tools. Local and linked delegates keep

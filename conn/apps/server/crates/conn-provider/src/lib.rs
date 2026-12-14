@@ -60,6 +60,34 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type GoalStopCheck = std::sync::Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
 pub type ProviderResult<T> = Result<T, ProviderError>;
 
+/// The small part of a provider report needed for inventory. Borrowed only while
+/// reading the cache, so model catalogs and workspace snapshots stay in place.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CachedStatus<'a> {
+    pub enabled: Option<bool>,
+    pub installed: Option<bool>,
+    pub status: Option<&'a str>,
+    pub availability: Option<&'a str>,
+    pub version: Option<&'a str>,
+    pub auth_status: Option<&'a str>,
+}
+
+impl<'a> CachedStatus<'a> {
+    pub fn from_entry(entry: &'a serde_json::Value) -> Self {
+        Self {
+            enabled: entry.get("enabled").and_then(|v| v.as_bool()),
+            installed: entry.get("installed").and_then(|v| v.as_bool()),
+            status: entry.get("status").and_then(|v| v.as_str()),
+            availability: entry.get("availability").and_then(|v| v.as_str()),
+            version: entry
+                .get("installedVersion")
+                .or_else(|| entry.get("version"))
+                .and_then(|v| v.as_str()),
+            auth_status: entry.pointer("/auth/status").and_then(|v| v.as_str()),
+        }
+    }
+}
+
 /// A configured provider instance, such as the user's Claude install.
 pub trait Provider: Send + Sync {
     fn instance_id(&self) -> &ProviderInstanceId;
@@ -101,6 +129,11 @@ pub trait Provider: Send + Sync {
     /// `checked_at` is ISO-8601.
     fn server_provider_entry(&self, _checked_at: &str) -> Option<serde_json::Value> {
         None
+    }
+
+    /// Visit once without probing. The callback runs under the provider's cache lock.
+    fn with_cached_status(&self, visit: &mut dyn FnMut(CachedStatus<'_>)) {
+        visit(CachedStatus::default());
     }
 
     /// `ProviderTextGeneration` through this provider's own CLI or SDK, outside any session:

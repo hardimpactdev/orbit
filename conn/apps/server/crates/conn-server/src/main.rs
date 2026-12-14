@@ -5,6 +5,7 @@ use conn_provider_claude::{ClaudeConfig, ClaudeProvider, HelperCommand};
 use conn_server::serve::{ServeOptions, serve_with_instances};
 
 fn main() -> ExitCode {
+    conn_server::serve::process_start();
     // T3's binMain dispatches the bridge before loading the server CLI.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("acp-mcp-bridge")) {
         std::process::exit(conn_server::acp_mcp_bridge::main());

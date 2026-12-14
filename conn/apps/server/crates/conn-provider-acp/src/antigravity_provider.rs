@@ -754,6 +754,24 @@ impl Provider for AntigravityProvider {
         })
     }
 
+    fn with_cached_status(&self, visit: &mut dyn FnMut(conn_provider::CachedStatus<'_>)) {
+        let observed = lock(&self.observed);
+        visit(conn_provider::CachedStatus {
+            enabled: Some(self.settings.enabled),
+            installed: Some(observed.installed),
+            status: observed.status,
+            version: observed.version.as_deref(),
+            auth_status: if observed.authenticated {
+                Some("authenticated")
+            } else if observed.signed_out {
+                Some("unauthenticated")
+            } else {
+                None
+            },
+            availability: None,
+        });
+    }
+
     fn server_provider_entry(&self, checked_at: &str) -> Option<Value> {
         let observed = lock(&self.observed).clone();
         Some(antigravity::entry(

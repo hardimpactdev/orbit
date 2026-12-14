@@ -379,6 +379,15 @@ pub struct WorktreeRequest {
     pub missing_base: conn_vcs::setup::MissingBase,
 }
 
+/// Station-wide counts. No thread, run or provider details leave the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Activity {
+    pub active_threads: i64,
+    pub running_turns: i64,
+    pub queued_work: i64,
+    pub active_sessions: usize,
+}
+
 /// A thread with an active run ([`Engine::working_threads`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkingThread {
@@ -706,6 +715,11 @@ pub trait Engine: Send + Sync {
         _root: &'a str,
     ) -> BoxFuture<'a, Option<conn_vcs::locks::WorkspaceLock<'a>>> {
         Box::pin(std::future::ready(None))
+    }
+
+    /// Current runs and open provider sessions. An unsupported read is distinct from idle.
+    fn activity(&self) -> BoxFuture<'_, Result<Activity, String>> {
+        Box::pin(std::future::ready(Err("activity unavailable".into())))
     }
 
     /// `GET /api/orchestration/shell`: `OrchestrationV2ShellSnapshot`.

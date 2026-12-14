@@ -272,6 +272,12 @@ impl Provider for CodexProvider {
         Some(crate::lock(&self.status).clone())
     }
 
+    fn with_cached_status(&self, visit: &mut dyn FnMut(conn_provider::CachedStatus<'_>)) {
+        visit(conn_provider::CachedStatus::from_entry(&crate::lock(
+            &self.status,
+        )));
+    }
+
     /// `checkCodexProviderStatus`: starts the instance's `app-server` for the probe and stops
     /// it after. A disabled instance spawns nothing; with the probe off the entry stays
     /// pending. The instance is rebuilt on a settings change, so its own settings apply.

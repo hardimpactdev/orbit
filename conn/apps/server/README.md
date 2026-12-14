@@ -429,6 +429,28 @@ client send `omit*` shell flags and call methods we would then need.
   ignored: full bodies, plain ids, no `idTable`.
 - **Also emit `thread.updated` on the shell** as a turn runs, so the sidebar status moves.
 
+### Station snapshots
+
+On a Node or Instance, send `GET` with `Authorization: Bearer <token>` and the
+`orchestration:read` permission. A missing or invalid bearer returns 401. A bearer without
+the permission returns 403. Successful responses are JSON with `Cache-Control: no-store`.
+
+- `/api/v1/status` returns `status` (`ok` when serving), the running binary's `version`,
+  `environmentId`, UTC `startedAt` and monotonic `uptimeSeconds` in whole seconds.
+  The public `/health` probe stays separate.
+- `/api/v1/activity` counts distinct non-deleted threads with live runs in `activeThreads`.
+  Live runs are preparing, starting, running, waiting or queued. Archiving can leave work
+  running. `runningTurns` counts runs in the running state. `queuedWork` counts queued
+  runs, including held ones. `activeSessions` counts open provider sessions, including
+  idle sessions and sessions detached for background work. This count says nothing about
+  how many users are signed in. The server samples sessions just after reading run counts.
+  A missing engine or failed read returns 503.
+- `/api/v1/providers` returns a `providers` array from cached provider reports. Each entry
+  has `driver`, `instanceId` (the driver name or a SHA-256 digest of a custom ID),
+  `availability` (`available`, `unavailable`, `unknown`), `installedVersion` (null if
+  missing or unrecognized) and `authStatus` (`authenticated`, `unauthenticated`, `unknown`).
+  Reading this route starts no probes.
+
 ### HTTP orchestration routes
 
 `GET /api/orchestration/shell` and `GET /api/orchestration/threads/:id` are served. Both need

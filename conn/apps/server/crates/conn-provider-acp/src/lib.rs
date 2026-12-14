@@ -459,6 +459,12 @@ impl Provider for AcpProvider {
         Some(lock(&self.status).entry.clone())
     }
 
+    fn with_cached_status(&self, visit: &mut dyn FnMut(conn_provider::CachedStatus<'_>)) {
+        visit(conn_provider::CachedStatus::from_entry(
+            &lock(&self.status).entry,
+        ));
+    }
+
     fn refresh_status(&self, instance: Option<serde_json::Value>) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let settings = GrokSettings::from_instance(instance.as_ref());

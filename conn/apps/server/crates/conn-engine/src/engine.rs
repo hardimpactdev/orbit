@@ -3086,6 +3086,22 @@ impl Engine for SqliteEngine {
         ))
     }
 
+    fn activity(&self) -> BoxFuture<'_, Result<crate::Activity, String>> {
+        Box::pin(async move {
+            let (active_threads, running_turns, queued_work) =
+                self.inner.read(|store| store.run_counts()).await?;
+            // Idle sessions stay open until reaped. Detached sessions still own background work.
+            let active_sessions =
+                crate::lock(&self.inner.live).len() + crate::lock(&self.inner.detached).len();
+            Ok(crate::Activity {
+                active_threads,
+                running_turns,
+                queued_work,
+                active_sessions,
+            })
+        })
+    }
+
     fn shell_snapshot(&self) -> BoxFuture<'_, Result<Value, EngineError<GetShellSnapshotError>>> {
         Box::pin(async move {
             self.inner

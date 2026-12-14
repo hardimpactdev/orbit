@@ -7271,6 +7271,10 @@ async fn stop_holds_the_queue_until_resume() {
     let p = projection(&engine, "t1").await;
     assert_eq!(p["runs"][1]["status"], "queued");
     assert_eq!(p["runs"][1]["queueHeld"], true);
+    let held = engine.activity().await.unwrap();
+    assert_eq!(held.active_threads, 1);
+    assert_eq!(held.running_turns, 0);
+    assert_eq!(held.queued_work, 2);
 
     dispatch(
         &engine,
@@ -13812,6 +13816,7 @@ async fn a_detached_session_keeps_its_folder_in_use_until_it_exits() {
     // The replacement session closes; the one moved aside still runs its background work.
     engine.inner().close_session("t1").await;
     assert_eq!(engine.open_session_cwds().await.unwrap(), [ROOT]);
+    assert_eq!(engine.activity().await.unwrap().active_sessions, 1);
     let before = host.released.load(std::sync::atomic::Ordering::SeqCst);
     exit.notify_waiters();
     timeout(Duration::from_secs(5), async {
@@ -13822,6 +13827,7 @@ async fn a_detached_session_keeps_its_folder_in_use_until_it_exits() {
     .await
     .expect("cleanup hears that the detached session ended");
     assert!(engine.open_session_cwds().await.unwrap().is_empty());
+    assert_eq!(engine.activity().await.unwrap().active_sessions, 0);
 }
 
 /// #327's review: archiving deletes the thread's session rows and closes only its current
