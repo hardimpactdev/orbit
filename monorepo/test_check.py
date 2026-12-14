@@ -429,7 +429,7 @@ class ApiDrift(unittest.TestCase):
         self.assertIn("CONTRACT instance-wake: POST /api/v1/instances/{instance}/wake", out.getvalue())
         self.assertIn("CONTRACT conn-me: GET /api/v1/conn/me", out.getvalue())
         self.assertNotIn("contract but not", out.getvalue())
-        self.assertIn("inventory: 285 documented operations over 205 paths", out.getvalue())
+        self.assertIn("inventory: 291 documented operations over 208 paths", out.getvalue())
         self.assertIn("historical (release 2214, not coverage): 46 ids, 30 unsupported, 7 GAP", out.getvalue())
 
 
