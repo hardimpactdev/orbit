@@ -133,7 +133,6 @@ async fn seed(s: &TestState) {
 
 fn profile() -> Value {
     json!({"uuid":UUID,"public_ip":"192.0.2.3","mode":"coexist","ssh_via_tunnel":true,
-        "wireguard":{"peer":"198.51.100.5","peer_port":51234,"local_port":31988,"stable":true},
         "udp_returns":[{"source":"203.0.113.53","source_port":53,"local_start":40000,"local_end":60999}],
         "web":{"http":80,"https":443,"quic":false}})
 }
@@ -260,6 +259,160 @@ async fn adoption_staging_drift_recovery_and_opt_out(app: Application) {
     }
 }
 
+async fn report_peer(s: &TestState) {
+    let input = orbit_gateway_nodes::vpn::bootstrap_peer_input("edge")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut observed = s.node_states.fresh("edge", Utc::now()).unwrap();
+    observed.wireguard_peer = Some(orbit_proto::state::WireGuardPeerState {
+        input_digest: orbit_proto::state::wireguard_peer_input_digest(&input).unwrap(),
+        public_key: db::get_node("edge")
+            .await
+            .unwrap()
+            .unwrap()
+            .wireguard_public_key
+            .unwrap(),
+    });
+    s.node_states.record(observed, Utc::now());
+}
+
+async fn seed_vpn(s: &TestState) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let now = Utc::now();
+    assert_eq!(
+        code(&call(s, Method::POST, PREVIEW, Some(profile())).await.1),
+        "upcloud.vpn"
+    );
+    db::insert_node("hub", "198.51.100.5", &[], now)
+        .await
+        .unwrap();
+    db::set_role("hub", "vpn", "active", now).await.unwrap();
+    for (node, ip, byte) in [("hub", "10.44.0.1", 1), ("edge", "10.44.0.3", 2)] {
+        db::vpn::set_wireguard_ip(node, Some(ip.parse().unwrap()))
+            .await
+            .unwrap();
+        db::node_settings::set_wireguard_key(node, &STANDARD.encode([byte; 32]))
+            .await
+            .unwrap();
+    }
+    let mut vpn = db::vpn::Settings {
+        address: "10.44.0.1/24".into(),
+        listen_port: 51820,
+        endpoint: None,
+        domain: "orbit".into(),
+        hub_node: Some("hub".into()),
+        imported_domains: vec![],
+        zone_digest: None,
+        applied_input: None,
+        peer_policy: None,
+        converged_at: None,
+    };
+    db::vpn::set_settings(&vpn, now).await.unwrap();
+    db::vpn::set_converged(&"a".repeat(64), "input", now)
+        .await
+        .unwrap();
+    report_peer(s).await;
+    // The unset endpoint follows the numeric hub host and the configured port.
+    assert_transport(&preview(s).await);
+    for value in [
+        "vpn.example.test:51820",
+        "198.51.100.5:51999",
+        "10.0.0.4:51820",
+        "198.51.100.6:51820",
+    ] {
+        vpn.endpoint = Some(value.into());
+        db::vpn::set_settings(&vpn, now).await.unwrap();
+        assert_eq!(
+            code(&call(s, Method::POST, PREVIEW, Some(profile())).await.1),
+            "upcloud.vpn"
+        );
+    }
+    vpn.endpoint = Some("198.51.100.5:51820".into());
+    vpn.hub_node = Some("wrong".into());
+    db::vpn::set_settings(&vpn, now).await.unwrap();
+    assert_eq!(
+        code(&call(s, Method::POST, PREVIEW, Some(profile())).await.1),
+        "upcloud.vpn"
+    );
+    vpn.hub_node = Some("hub".into());
+    db::vpn::set_settings(&vpn, now).await.unwrap();
+}
+
+async fn transition(s: &TestState, remote: &Shared) {
+    operator(s, "deny", "udp", "31988:42000", "any").await;
+    tick().await;
+    let endpoint = "[2001:db8::5]:51821";
+    let patch = json!({"endpoint":endpoint,"listen_port":51821});
+    let (_, response) = call(s, Method::PATCH, "/api/v1/vpn", Some(patch)).await;
+    assert_eq!(code(&response), "upcloud.transition", "{response}");
+    let mut vpn = db::vpn::settings().await.unwrap().unwrap();
+    assert_eq!(vpn.listen_port, 51820);
+    let writes = {
+        let mut r = remote.lock().unwrap();
+        let deny = r
+            .rules
+            .iter()
+            .position(|v| v["action"] == "drop" && v["destination_port_start"] == "31988")
+            .unwrap();
+        for (ip, port) in [("198.51.100.5", "51820"), ("2001:db8::5", "51821")] {
+            for local in [31988, 41112] {
+                assert!(
+                    r.rules[..deny]
+                        .iter()
+                        .any(|v| v["source_address_start"] == ip
+                            && v["source_address_end"] == ip
+                            && v["source_port_start"] == port
+                            && v["protocol"] == "udp"
+                            && v["action"] == "accept"
+                            && (v["destination_port_start"].is_null()
+                                || v["destination_port_start"] == local.to_string()))
+                );
+            }
+        }
+        // Equivalent representation of the current directional defaults.
+        let count = r.rules.len();
+        r.rules.truncate(count - 2);
+        for rule in &mut r.rules {
+            if rule["source_address_start"] == "2001:db8::5" {
+                rule["source_address_start"] = json!("2001:0DB8:0000:0000:0000:0000:0000:0005");
+            }
+        }
+        r.writes.len()
+    };
+    db::sql("UPDATE upcloud_firewalls SET staged_at=unixepoch()-130,submitted_at=unixepoch()-125")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    extensions::registry()
+        .find("upcloud")
+        .unwrap()
+        .prepare_vpn_endpoint(Some(endpoint), 51821)
+        .await
+        .unwrap();
+    assert_eq!(remote.lock().unwrap().writes.len(), writes);
+    vpn.listen_port = 51821;
+    vpn.endpoint = Some(endpoint.into());
+    db::vpn::set_settings(&vpn, Utc::now()).await.unwrap();
+    tick().await;
+    assert_eq!(remote.lock().unwrap().writes.len(), writes);
+    report_peer(s).await;
+    tick().await;
+    let r = remote.lock().unwrap();
+    assert_eq!(r.writes.len(), writes + 1);
+    assert!(
+        !r.rules
+            .iter()
+            .any(|v| v["source_address_start"] == "198.51.100.5")
+    );
+    assert!(
+        r.rules
+            .iter()
+            .any(|v| v["source_address_start"] == "2001:db8::5")
+    );
+}
+
 async fn exercise(s: &TestState, remote: &Shared) {
     let serving = format!(
         "{ROOT}/firewalls/{}/preview",
@@ -279,6 +432,7 @@ async fn exercise(s: &TestState, remote: &Shared) {
         );
         db::delete_role("edge", role).await.unwrap();
     }
+    seed_vpn(s).await;
     for field in [
         "firewall_public_default_incoming_action",
         "firewall_public_default_outgoing_action",
@@ -298,10 +452,10 @@ async fn exercise(s: &TestState, remote: &Shared) {
         remote.lock().unwrap().server[field] = saved;
     }
     let mut invalid = profile();
-    invalid["wireguard"]["stable"] = json!(false);
+    invalid["wireguard"] = json!({"local_port":31988});
     assert_eq!(
         code(&call(s, Method::POST, PREVIEW, Some(invalid)).await.1),
-        "upcloud.unsafe"
+        "validation.failed"
     );
     let mut invalid = profile();
     invalid["mode"] = json!("enforce");
@@ -383,21 +537,23 @@ async fn exercise(s: &TestState, remote: &Shared) {
     assert_eq!(remote.lock().unwrap().writes.len(), 3);
     remote.lock().unwrap().reject = true;
     tick().await;
+    tick().await;
     let show = call(s, Method::GET, NODE, None).await.1;
     assert_eq!(show["data"]["selection"]["last_error"], "upcloud.provider");
+    assert_eq!(show["data"]["changes"][0]["attempts"], 2);
     remote.lock().unwrap().reject = false;
     // Race the same two paths as an operator change and a scheduled repair.
     let extension = extensions::registry().find("upcloud").unwrap();
     let (result, ()) = tokio::join!(extension.firewall_changed("edge"), tick());
     result.unwrap();
-    assert_eq!(remote.lock().unwrap().writes.len(), 5);
+    assert_eq!(remote.lock().unwrap().writes.len(), 6);
     assert_eq!(
         json!(remote.lock().unwrap().rules),
         review["desired"]["rules"]
     );
     call(s, Method::DELETE, NODE, None).await;
     tick().await;
-    assert_eq!(remote.lock().unwrap().writes.len(), 5);
+    assert_eq!(remote.lock().unwrap().writes.len(), 6);
     assert_eq!(
         call(s, Method::GET, NODE, None).await.1["data"]["selected"],
         false
@@ -466,6 +622,7 @@ async fn exercise_enforce(s: &TestState, remote: &Shared) {
     );
     assert_eq!(remote.lock().unwrap().writes, ["rules", "switch"]);
     exercise_rules(s, remote, input).await;
+    transition(s, remote).await;
     let writes = remote.lock().unwrap().writes.len();
     call(
         s,
@@ -505,8 +662,11 @@ fn assert_transport(review: &Value) {
         rules
             .iter()
             .any(|r| r["source_address_start"] == "198.51.100.5"
-                && r["source_port_start"] == "51234"
-                && r["destination_port_start"] == "31988")
+                && r["source_port_start"] == "51820"
+                && r["source_port_end"] == "51820"
+                && r["source_address_end"] == "198.51.100.5"
+                && r["destination_port_start"].is_null()
+                && r["destination_port_end"].is_null())
     );
     assert!(
         rules
@@ -516,7 +676,7 @@ fn assert_transport(review: &Value) {
                 && r["destination_port_end"] == "60999")
     );
     assert!(!rules.iter().any(|r| r["destination_port_start"] == "22"
-        || r["destination_port_start"] == "51234"
+        || r["destination_port_start"] == "51820"
         || r["protocol"] == "udp" && r["destination_port_start"] == "443"));
 }
 

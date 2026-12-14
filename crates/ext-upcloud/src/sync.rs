@@ -34,7 +34,7 @@ async fn inspect(s: &Selection, c: &Credentials) -> HostResult<Plan> {
     .await?;
     let (inventory, before) = read?;
     let scope = host.scope(&s.profile, s.approvals.as_ref())?;
-    let desired = host.compile(&s.profile, &inventory, &scope)?;
+    let desired = host.compile(&s.profile, &inventory, &scope, store::staged(s).await?)?;
     let fingerprint = fingerprint(s, &scope, &host, &inventory, &before, &desired);
     Ok(Plan {
         inventory,
@@ -63,6 +63,7 @@ fn fingerprint(
         host.node.roles,
         host.node.host,
         host.node.wireguard_ip,
+        host.hub,
         host.node.lan_ip,
         inventory,
         before,
@@ -75,7 +76,7 @@ fn fingerprint(
 async fn guard_write(s: &Selection, c: &Credentials, plan: &Plan) -> HostResult<()> {
     let host = policy::observe(&s.node, &s.profile).await?;
     let scope = host.scope(&s.profile, Some(&plan.scope.approvals))?;
-    let desired = host.compile(&s.profile, &plan.inventory, &scope)?;
+    let desired = host.compile(&s.profile, &plan.inventory, &scope, store::staged(s).await?)?;
     if fingerprint(s, &scope, &host, &plan.inventory, &plan.before, &desired) != plan.fingerprint {
         return Err(Refusal::conflict(
             "upcloud.host",
@@ -104,6 +105,10 @@ pub(super) async fn select(
     fingerprint: &str,
     confirmation: &crate::api::Confirmation,
 ) -> HostResult<Value> {
+    let state = laravel::resolve::<orbit_gateway_core::AppState>()
+        .await
+        .map_err(storage)?;
+    let _vpn = orbit_gateway_nodes::vpn::claim(&state).await;
     let _hold = host.lock(SLUG, &s.profile.uuid).await?;
     let c = store::credentials().await?;
     if !c.manage {
@@ -135,14 +140,14 @@ pub(super) async fn select(
 async fn apply(s: &Selection, c: &Credentials, plan: &Plan) -> HostResult<()> {
     let token = c.token.expose();
     let uuid = &s.profile.uuid;
-    if plan.before.rules != plan.desired.rules {
+    if !plan.before.rules_match(&plan.desired) {
         guard_write(s, c, plan).await?;
         upcloud_client::replace_rules(token, uuid, &plan.desired.rules)
             .await
             .map_err(|_| provider::failure())?;
         // Never enable an unverified chain, even if the replacement was accepted.
         let staged = inspect(s, c).await?;
-        if staged.before.rules != plan.desired.rules
+        if !staged.before.rules_match(&plan.desired)
             || staged.desired != plan.desired
             || staged.inventory != plan.inventory
         {
@@ -151,7 +156,7 @@ async fn apply(s: &Selection, c: &Credentials, plan: &Plan) -> HostResult<()> {
                 "The staged chain could not be verified. Orbit left the provider switch unchanged and will recheck the selected server.",
             ));
         }
-        if staged.before == plan.desired {
+        if staged.before.matches(&plan.desired) {
             return Ok(());
         }
     }
@@ -169,7 +174,7 @@ async fn reconcile(s: &Selection, c: &Credentials, preview: Option<Plan>) -> Hos
         };
         store::guard(s, &c.generation).await?;
         store::pending_allows(s, &plan.scope.pending).await?;
-        if plan.before == plan.desired {
+        if plan.before.matches(&plan.desired) {
             return store::status(s, "configuration_matches", None).await;
         }
         let change = store::snapshot(s, &plan.before, &plan.desired).await?;
@@ -224,6 +229,36 @@ pub(super) async fn enqueue(node: Option<String>) -> HostResult<()> {
                 tracing::warn!(code = error.code, "UpCloud firewall check failed");
             }
         });
+    }
+    Ok(())
+}
+
+// Called under the same VPN claim as selection. Keep the existing hub active
+// until every managed spoke can receive both the old and new source tuples.
+pub(super) async fn prepare_vpn(endpoint: Option<&str>, port: u16) -> HostResult<()> {
+    let selected = store::selected(None).await.map_err(storage)?;
+    if selected.is_empty() {
+        return Ok(());
+    }
+    let next = policy::endpoint(endpoint, port).await?;
+    let host = laravel::resolve::<dyn Host>().await.map_err(storage)?;
+    let mut ready = true;
+    for s in selected {
+        let _hold = host.lock(SLUG, &s.profile.uuid).await?;
+        let c = store::credentials().await?;
+        store::guard(&s, &c.generation).await?;
+        let current = policy::observe(&s.node, &s.profile).await?;
+        if current.hub != next {
+            store::stage(&s, next).await?;
+            reconcile(&s, &c, None).await?;
+            ready &= store::ready(&s, next).await?;
+        }
+    }
+    if !ready {
+        return Err(Refusal::conflict(
+            "upcloud.transition",
+            "The VPN endpoint is unchanged. Check the staged hub path and retry the VPN update after two minutes.",
+        ));
     }
     Ok(())
 }

@@ -894,7 +894,7 @@
         "tags": [
           "VPN"
         ],
-        "description": "Requires Gateway access. The hub address must match its Node and use the configured WireGuard network. Set endpoint to null to use the hub Node host. After the first successful convergence, updates queue reconciliation for the hub and any changed peer policy.",
+        "description": "Requires Gateway access. The hub address must match its Node and use the configured WireGuard network. Set endpoint to null to use the hub Node host. After the first successful convergence, updates queue reconciliation for the hub and any changed peer policy. With managed UpCloud spokes, a change to the hub endpoint stages both paths. Retry after two minutes on upcloud.transition. The old settings remain active until readback succeeds.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1083,11 +1083,14 @@
               }
             }
           },
+          "502": {
+            "description": "A managed provider could not verify the new VPN path."
+          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "The hub address is assigned to another Node or peer."
+            "description": "The hub address is in use, or a managed VPN path is unverified or awaiting propagation (upcloud.vpn or upcloud.transition)."
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
@@ -14884,36 +14887,6 @@
                     "type": "boolean",
                     "const": true
                   },
-                  "wireguard": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                      "peer": {
-                        "type": "string",
-                        "description": "A single public IPv4 or IPv6 address."
-                      },
-                      "peer_port": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 65535
-                      },
-                      "local_port": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 65535
-                      },
-                      "stable": {
-                        "type": "boolean",
-                        "const": true
-                      }
-                    },
-                    "required": [
-                      "peer",
-                      "peer_port",
-                      "local_port",
-                      "stable"
-                    ]
-                  },
                   "udp_returns": {
                     "type": "array",
                     "minItems": 1,
@@ -14988,7 +14961,6 @@
                   "public_ip",
                   "mode",
                   "ssh_via_tunnel",
-                  "wireguard",
                   "udp_returns"
                 ]
               }
@@ -14997,7 +14969,7 @@
         },
         "responses": {
           "200": {
-            "description": "One-use preview ID, expiry, inventory, before and desired policies, changed positions and adoption requirement."
+            "description": "One-use preview ID, expiry, inventory, before and desired policies, changed positions and adoption requirement. The hub UDP source is derived from the verified Orbit VPN endpoint and listen port."
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"

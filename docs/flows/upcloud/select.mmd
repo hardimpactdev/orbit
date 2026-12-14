@@ -19,7 +19,7 @@ sequenceDiagram
     end
   else Startup, periodic check, Node or host rule change
     G->>D: Skip disabled, paused and unselected Nodes
-    G->>G: Lock each selected server and recheck supported roles and the plan
+    G->>G: Lock each selected server and verify the applied VPN endpoint and any staged transition
   end
   opt Verified owner with both switches on
     opt Unconfirmed unrestricted or externally controlled allows
@@ -27,11 +27,11 @@ sequenceDiagram
     end
     alt Read, host or identity check fails
       G->>D: Record provider or plan error, leave host independent
-      G--xC: 502 upcloud.provider or 409 upcloud.unsupported, upcloud.identity, upcloud.host or upcloud.unsafe
+      G--xC: 502 upcloud.provider or 409 upcloud.vpn, upcloud.unsupported, upcloud.identity, upcloud.host or upcloud.unsafe
     else Configuration matches
       G->>D: Record API match, packet enforcement unverified
     else Drift or first write
-      G->>D: Save recoverable before and desired policies
+      G->>D: Save recoverable policies or count identical failed retries, with hub tuples before operator rules
       opt Ordered rules differ
         G->>U: Recheck ownership and host policy, then replace complete protected chain
         G->>U: Verify staged rules before activation

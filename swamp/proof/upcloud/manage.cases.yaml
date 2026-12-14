@@ -19,6 +19,7 @@ cases:
     covers:
       - "Disabled routes refuse changes and enabling leaves every Node unmanaged"
       - "Saving a token alone keeps management off and never returns the token"
+      - "A fixed WireGuard port cannot override the verified VPN endpoint"
       - "Incomplete previews and unknown selections fail before provider access"
       - "Deselecting an unmanaged Node leaves its provider untouched"
     setup:
@@ -56,6 +57,18 @@ cases:
           method: POST
           path: upcloud/firewalls/app-dev/preview
           body: {mode: coexist}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: upcloud/firewalls/app-dev/preview
+          body:
+            uuid: "0414e0d7-4436-4037-9dd8-6eaf47dce599"
+            mode: coexist
+            public_ip: "192.0.2.3"
+            ssh_via_tunnel: true
+            wireguard: {local_port: 31988}
+            udp_returns:
+              - {source: "203.0.113.53", source_port: 53, local_start: 40000, local_end: 60999}
           expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: PUT

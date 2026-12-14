@@ -9,12 +9,12 @@ sequenceDiagram
   alt Access refused, disabled, invalid input or missing token
     G--xC: 403, 409 extension.disabled, 422 validation.failed or 409 upcloud.not_configured
   else Configured
-    G->>N: Reject agentless Nodes, Gateway hosts and VPN hubs before checking fresh mode and live rules
+    G->>N: Check roles, fresh firewall state, active VPN hub, applied peer digest and numeric public endpoint
     G->>U: Read server identity, network inventory, switch, defaults and chain
     alt Missing Node or unreadable provider
       G--xC: 404 not_found or 502 upcloud.provider
     else Ambiguous identity, stale host, incomplete policy or over 1000 rules
-      G--xC: 409 upcloud.unsupported, upcloud.identity, upcloud.host or upcloud.unsafe
+      G--xC: 409 upcloud.vpn, upcloud.unsupported, upcloud.identity, upcloud.host or upcloud.unsafe
     else Verified
       G->>G: Keep enforced public scopes and flag unrestricted or externally controlled allows by rule ID
       G->>G: Bind expiring preview to Node, inputs and both policies

@@ -71,6 +71,7 @@ cases:
           body:
             address: "${app-dev.ip}/24"
             listen_port: 51820
+            endpoint: null
             domain: "${gateway.domain_suffix}"
           expect:
             status: 200

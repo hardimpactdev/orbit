@@ -131,7 +131,7 @@ pub(super) async fn settings() -> laravel::Result<Value> {
 
 pub(super) async fn history(node: &str) -> laravel::Result<Value> {
     let mut changes = vec![];
-    for row in sql("SELECT uuid,recorded_at,snapshot,outcome FROM upcloud_changes WHERE node=?1 ORDER BY id DESC LIMIT 10")?
+    for row in sql("SELECT uuid,recorded_at,snapshot,outcome,attempts FROM upcloud_changes WHERE node=?1 ORDER BY id DESC LIMIT 10")?
         .bind(node)
         .select()
         .await?
@@ -139,7 +139,7 @@ pub(super) async fn history(node: &str) -> laravel::Result<Value> {
         let snapshot: Encrypted<Value> = row.try_get(2)?;
         let (before, after): (Policy, Policy) = serde_json::from_value(snapshot.into_inner()).map_err(|_| laravel::Error::msg("invalid UpCloud snapshot"))?;
         changes.push(json!({"uuid":row.try_get::<String>(0)?,"recorded_at":row.try_get::<i64>(1)?,
-            "before":before.visible(),"desired":after.visible(),"outcome":row.try_get::<String>(3)?}));
+            "before":before.visible(),"desired":after.visible(),"attempts":row.try_get::<i64>(4)?,"outcome":row.try_get::<String>(3)?}));
     }
     let settings = settings().await?;
     let selection = settings["nodes"]
@@ -241,7 +241,7 @@ pub(super) async fn own(s: &Selection, generation: &str, approvals: &Approvals) 
         sql(
             "INSERT INTO upcloud_firewalls(node,uuid,selection,profile,approvals,status) VALUES (?1,?2,?3,?4,?5,'pending')
             ON CONFLICT(node) DO UPDATE SET selection=excluded.selection,profile=excluded.profile,approvals=excluded.approvals,status='pending',
-            last_error=NULL,checked_at=NULL,submitted_at=NULL",
+            last_error=NULL,checked_at=NULL,submitted_at=NULL,staged_hub=NULL,staged_at=NULL",
         )
         .map_err(storage)?
         .bind(&s.node)
@@ -295,7 +295,18 @@ pub(super) async fn guard(s: &Selection, generation: &str) -> HostResult<()> {
 }
 
 pub(super) async fn snapshot(s: &Selection, before: &Policy, after: &Policy) -> HostResult<i64> {
-    let snapshot = FillValue::<Encrypted<Value>>::fill(json!([before, after]))
+    let pair = json!([before, after]);
+    if let Some(row) = sql("SELECT id,snapshot,outcome FROM upcloud_changes WHERE node=?1 AND uuid=?2 ORDER BY id DESC LIMIT 1")
+        .map_err(storage)?.bind(&s.node).bind(&s.profile.uuid).select_one().await.map_err(storage)?
+        && row.try_get::<String>(2).map_err(storage)?.starts_with("upcloud.")
+        && row.try_get::<Encrypted<Value>>(1).map_err(storage)?.into_inner() == pair
+    {
+        let id = row.try_get::<i64>(0).map_err(storage)?;
+        sql("UPDATE upcloud_changes SET attempts=attempts+1,recorded_at=unixepoch(),outcome='uncertain' WHERE id=?1")
+            .map_err(storage)?.bind(id).statement().await.map_err(storage)?;
+        return Ok(id);
+    }
+    let snapshot = FillValue::<Encrypted<Value>>::fill(pair)
         .await
         .map_err(storage)?;
     sql(
@@ -351,4 +362,44 @@ pub(super) async fn pending_allows(s: &Selection, ids: &[i64]) -> HostResult<()>
         .await
         .map_err(storage)?;
     Ok(())
+}
+
+pub(super) async fn stage(s: &Selection, next: std::net::SocketAddr) -> HostResult<()> {
+    sql(
+        "UPDATE upcloud_firewalls SET staged_hub=?2, staged_at=unixepoch()
+        WHERE selection=?1 AND (staged_hub IS NOT ?2 OR staged_at<=unixepoch()-900)",
+    )
+    .map_err(storage)?
+    .bind(&s.id)
+    .bind(next.to_string())
+    .statement()
+    .await
+    .map_err(storage)?;
+    Ok(())
+}
+
+pub(super) async fn staged(s: &Selection) -> HostResult<Option<std::net::SocketAddr>> {
+    sql("SELECT staged_hub FROM upcloud_firewalls WHERE selection=?1 AND staged_at>unixepoch()-900")
+        .map_err(storage)?
+        .bind(&s.id)
+        .scalar::<String>()
+        .await
+        .map_err(storage)?
+        .map(|raw| raw.parse().map_err(|_| crate::policy::vpn_error()))
+        .transpose()
+}
+
+pub(super) async fn ready(s: &Selection, next: std::net::SocketAddr) -> HostResult<bool> {
+    Ok(sql(
+        "SELECT 1 FROM upcloud_firewalls WHERE selection=?1 AND staged_hub=?2
+        AND status='configuration_matches' AND staged_at>unixepoch()-900
+        AND max(staged_at,coalesce(submitted_at,0))<=unixepoch()-120",
+    )
+    .map_err(storage)?
+    .bind(&s.id)
+    .bind(next.to_string())
+    .select_one()
+    .await
+    .map_err(storage)?
+    .is_some())
 }

@@ -20,13 +20,13 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             selection TEXT NOT NULL, profile TEXT NOT NULL,
             approvals TEXT NOT NULL, pending TEXT NOT NULL DEFAULT '[]',
             status TEXT NOT NULL, last_error TEXT, checked_at INTEGER,
-            submitted_at INTEGER
+            staged_hub TEXT, staged_at INTEGER, submitted_at INTEGER
         )",
         "CREATE TABLE upcloud_changes (
             id INTEGER PRIMARY KEY, node TEXT NOT NULL, uuid TEXT NOT NULL,
             recorded_at INTEGER NOT NULL,
             snapshot TEXT NOT NULL /* Encrypted<Value> */,
-            outcome TEXT NOT NULL
+            attempts INTEGER NOT NULL DEFAULT 1, outcome TEXT NOT NULL
         )",
         "CREATE INDEX upcloud_changes_node ON upcloud_changes(node, id)",
     ] {

@@ -1,0 +1,45 @@
+sequenceDiagram
+  %% command: vpn:show
+  autonumber
+  participant C as HTTP / MCP
+  participant G as Gateway
+  participant E as Enabled extensions
+  participant H as VPN hub
+  participant N as Peers
+  alt No Gateway authority
+    G--xC: 403
+  else Show
+    C->>G: vpn:show
+    G-->>C: 200 VPN view or null
+  else Update
+    C->>G: vpn:update
+    alt Invalid settings or address already assigned
+      G--xC: 422 validation.failed or 409 vpn.address_in_use
+    else Valid
+      opt Endpoint or listen port changes
+        G->>E: Prepare the change while the current endpoint remains active
+        alt Managed public firewall needs a verified hub path
+          E->>E: Stage both source tuples on selected servers and verify propagation window
+          E--xG: Refuse unsafe, incomplete or unconfirmed transition
+          G--xC: 409 upcloud.vpn, upcloud.transition or host check failure, 502 upcloud.provider
+        else No dependency or new path ready
+          E-->>G: Continue
+        end
+      end
+      G->>G: Commit approved settings and queue refresh for a converged hub
+      G-->>C: 200 VPN view
+    end
+  else Converge
+    C->>G: vpn:converge
+    alt Missing hub
+      G--xC: 409 vpn.hub_missing
+    else Configured
+      G-->>C: 202 Operation
+    end
+  end
+  opt Convergence or refresh
+    G->>H: Send verified hub policy
+    H-->>G: Public key and zone digest or Operation error
+    G->>N: Apply peer policy to online peers
+    N-->>G: Peer keys and applied input digests or peer errors
+  end

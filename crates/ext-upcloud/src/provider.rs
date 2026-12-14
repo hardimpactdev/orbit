@@ -31,6 +31,37 @@ impl Policy {
         self.enabled || !self.rules.is_empty() || self.outgoing != "accept"
     }
 
+    // A provider can omit an explicit final default. Compare both chains
+    // under the defaults in force *now*, including during staging.
+    pub(super) fn rules_match(&self, desired: &Self) -> bool {
+        fn effective<'a>(rules: &'a [Value], defaults: &Policy) -> Vec<&'a Value> {
+            let mut seen = BTreeSet::new();
+            rules
+                .iter()
+                .rev()
+                .filter(|rule| {
+                    let direction = rule["direction"].as_str().unwrap_or_default();
+                    let action = if direction == "in" {
+                        &defaults.incoming
+                    } else {
+                        &defaults.outgoing
+                    };
+                    !seen.insert(direction)
+                        || rule["action"] != *action
+                        || rule.as_object().is_none_or(|fields| fields.len() != 2)
+                })
+                .collect()
+        }
+        effective(&self.rules, self) == effective(&desired.rules, self)
+    }
+
+    pub(super) fn matches(&self, desired: &Self) -> bool {
+        self.enabled == desired.enabled
+            && self.incoming == desired.incoming
+            && self.outgoing == desired.outgoing
+            && self.rules_match(desired)
+    }
+
     pub(super) fn visible(&self) -> Value {
         let mut policy = json!(self);
         if let Some(rules) = policy["rules"].as_array_mut() {
@@ -160,6 +191,20 @@ pub(super) async fn read(
         rule.as_object_mut()
             .ok_or_else(failure)?
             .retain(|key, val| key != "position" && val != "");
+        for key in [
+            "source_address_start",
+            "source_address_end",
+            "destination_address_start",
+            "destination_address_end",
+        ] {
+            if let Some(address) = rule.get_mut(key) {
+                let ip: IpAddr = address
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(failure)?;
+                *address = json!(ip);
+            }
+        }
     }
     Ok((
         inventory,
@@ -187,4 +232,30 @@ pub(super) fn changes(before: &Policy, after: &Policy) -> Value {
         list.push(index + 1);
     }
     json!({"keep":keep,"replace":replace,"remove":remove,"add":add})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_final_unconditional_match_of_the_actual_default_is_redundant() {
+        let exception =
+            json!({"direction":"in","action":"accept","family":"IPv4","protocol":"tcp"});
+        let drop = json!({"direction":"in","action":"drop"});
+        let out = json!({"direction":"out","action":"accept"});
+        let desired = Policy::desired(vec![exception.clone(), drop.clone(), out.clone()]);
+        let mut current = Policy::desired(vec![exception.clone()]);
+        assert!(current.matches(&desired));
+        current.incoming = "accept".into();
+        assert!(!current.rules_match(&desired));
+        current.incoming = "drop".into();
+        current.rules = vec![drop, exception.clone(), out];
+        assert!(!current.matches(&desired));
+        current.rules = vec![
+            exception,
+            json!({"direction":"in","action":"drop","family":"IPv4"}),
+        ];
+        assert!(!current.matches(&desired));
+    }
 }

@@ -3608,6 +3608,7 @@ dependencies = [
  "laravel-rust",
  "orbit-extension",
  "orbit-gateway-core",
+ "orbit-gateway-nodes",
  "orbit-proto",
  "serde",
  "serde_json",

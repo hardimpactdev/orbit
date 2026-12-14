@@ -12,6 +12,7 @@ ipnet = "2"
 laravel-rust.workspace = true
 orbit-extension = { path = "../extension" }
 orbit-gateway-core = { path = "../gateway-core" }
+orbit-gateway-nodes = { path = "../gateway-nodes" }
 orbit-proto = { path = "../proto" }
 serde.workspace = true
 serde_json.workspace = true

@@ -75,6 +75,14 @@ impl Extension for UpCloud {
         Box::pin(sync::enqueue(Some(node.to_owned())))
     }
 
+    fn prepare_vpn_endpoint<'a>(
+        &'a self,
+        endpoint: Option<&'a str>,
+        listen_port: u16,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(sync::prepare_vpn(endpoint, listen_port))
+    }
+
     fn firewall_changed<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(sync::check(Some(node)))
     }

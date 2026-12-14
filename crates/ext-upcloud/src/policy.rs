@@ -1,7 +1,7 @@
 //! Translate only verified public input. The protected-port catalogue is an admission guard.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     num::NonZeroU16,
 };
 
@@ -40,7 +40,6 @@ pub(super) struct Profile {
     pub public_ip: IpAddr,
     mode: PolicyMode,
     ssh_via_tunnel: bool,
-    wireguard: Tunnel,
     udp_returns: Vec<Reply>,
     web: Option<Web>,
     #[serde(default)]
@@ -53,15 +52,6 @@ struct Web {
     http: NonZeroU16,
     https: NonZeroU16,
     quic: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Tunnel {
-    peer: IpAddr,
-    peer_port: NonZeroU16,
-    local_port: NonZeroU16,
-    stable: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,21 +104,12 @@ impl Profile {
             return Err(invalid());
         }
         if !self.ssh_via_tunnel
-            || !self.wireguard.stable
-            || matches!(self.wireguard.local_port.get(), 68 | 546)
-            || !public(self.wireguard.peer)
             || self.udp_returns.is_empty()
             || self.udp_returns.len() > 1000
             || self.udp_returns.iter().any(|r| {
-                !public(r.source)
-                    || r.local_start.get() < 1024
-                    || r.local_end < r.local_start
-                    || r.local_start == self.wireguard.local_port
-                        && r.local_end == self.wireguard.local_port
+                !public(r.source) || r.local_start.get() < 1024 || r.local_end < r.local_start
             })
-            || self.web.as_ref().is_some_and(|w| {
-                w.http == w.https || w.quic && w.https == self.wireguard.local_port
-            })
+            || self.web.as_ref().is_some_and(|w| w.http == w.https)
         {
             return Err(unsafe_plan());
         }
@@ -146,10 +127,99 @@ pub(super) struct Scope {
 
 pub(super) struct HostPolicy {
     pub node: Node,
+    pub hub: SocketAddr,
     operators: Vec<(Rule, Option<IpNet>)>,
     web: Option<Web>,
     ssh: u16,
     tunnel: IpNet,
+}
+
+pub(super) fn vpn_error() -> Refusal {
+    Refusal::conflict(
+        "upcloud.vpn",
+        "Verify the active VPN hub, public IP endpoint, matching listen port and converged peer configuration.",
+    )
+}
+
+pub(super) async fn endpoint(raw: Option<&str>, port: u16) -> HostResult<SocketAddr> {
+    let socket = if let Some(raw) = raw {
+        raw.parse::<SocketAddr>().map_err(|_| vpn_error())?
+    } else {
+        let name = db::vpn::active_hub()
+            .await
+            .map_err(storage)?
+            .ok_or_else(vpn_error)?;
+        let hub = db::get_node(&name)
+            .await
+            .map_err(storage)?
+            .ok_or_else(vpn_error)?;
+        SocketAddr::new(hub.host.parse().map_err(|_| vpn_error())?, port)
+    };
+    if port == 0
+        || socket.port() != port
+        || !public(socket.ip())
+        || matches!(socket, SocketAddr::V6(v6) if v6.scope_id() != 0)
+    {
+        return Err(vpn_error());
+    }
+    Ok(socket)
+}
+
+async fn peer_endpoint(
+    node: &Node,
+    observed: Option<&orbit_proto::state::WireGuardPeerState>,
+) -> HostResult<SocketAddr> {
+    use orbit_gateway_core::api::canonical_wireguard_key;
+    use orbit_gateway_nodes::vpn;
+    let settings = db::vpn::settings()
+        .await
+        .map_err(storage)?
+        .ok_or_else(vpn_error)?;
+    let address = settings
+        .address
+        .parse::<vpn::HubAddress>()
+        .map_err(|()| vpn_error())?;
+    let hubs = db::node_settings::role_holders("vpn")
+        .await
+        .map_err(storage)?;
+    let [(name, status)] = hubs.as_slice() else {
+        return Err(vpn_error());
+    };
+    let hub = db::get_node(name)
+        .await
+        .map_err(storage)?
+        .ok_or_else(vpn_error)?;
+    let peer = observed.ok_or_else(vpn_error)?;
+    if status != "active"
+        || !hub.agent
+        || !vpn::address_matches_network(address)
+        || hub.wireguard_ip.as_deref() != Some(&address.address.to_string())
+        || !hub
+            .wireguard_public_key
+            .as_deref()
+            .is_some_and(canonical_wireguard_key)
+        || node.wireguard_public_key.as_deref() != Some(&peer.public_key)
+        || !canonical_wireguard_key(&peer.public_key)
+    {
+        return Err(vpn_error());
+    }
+    // Use the exact input the Gateway issues. This checks hub_node, convergence,
+    // the peer address, hub public key, and Orbit's endpoint fallback together.
+    let input = vpn::bootstrap_peer_input(&node.name)
+        .await
+        .map_err(|_| vpn_error())?
+        .ok_or_else(vpn_error)?;
+    let socket = endpoint(settings.endpoint.as_deref(), settings.listen_port).await?;
+    if input["hub"]["endpoint"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        != Some(socket)
+        || orbit_proto::state::wireguard_peer_input_digest(&input).map_err(|_| vpn_error())?
+            != peer.input_digest
+    {
+        return Err(vpn_error());
+    }
+    Ok(socket)
 }
 
 pub(super) async fn observe(name: &str, profile: &Profile) -> HostResult<HostPolicy> {
@@ -197,6 +267,7 @@ pub(super) async fn observe(name: &str, profile: &Profile) -> HostResult<HostPol
     {
         return Err(host_error());
     }
+    let hub = peer_endpoint(&node, observed.wireguard_peer.as_ref()).await?;
     let ports = NodePorts::for_node(
         &rules::node_add_input(name).await.map_err(storage)?,
         &node.settings,
@@ -242,7 +313,6 @@ pub(super) async fn observe(name: &str, profile: &Profile) -> HostResult<HostPol
             || [w.http.get(), w.https.get()]
                 .iter()
                 .any(|p| [22, ports.ssh].contains(p))
-            || w.quic && w.https == profile.wireguard.local_port
     }) {
         return Err(unsafe_plan());
     }
@@ -259,6 +329,7 @@ pub(super) async fn observe(name: &str, profile: &Profile) -> HostResult<HostPol
         .map_err(|_| unsafe_plan())?;
     Ok(HostPolicy {
         node,
+        hub,
         operators: public_operators(operators, tunnel)?,
         web,
         ssh: ports.ssh,
@@ -356,13 +427,12 @@ fn ports(rule: &mut Value, start: u16, end: u16) {
     rule["destination_port_end"] = json!(end.to_string());
 }
 
-fn reply(ip: IpAddr, remote: u16, start: u16, end: u16) -> Value {
+fn from_udp(ip: IpAddr, remote: u16) -> Value {
     let mut rule = inbound(family(ip), "udp", "accept");
     rule["source_address_start"] = json!(ip);
     rule["source_address_end"] = json!(ip);
     rule["source_port_start"] = json!(remote.to_string());
     rule["source_port_end"] = json!(remote.to_string());
-    ports(&mut rule, start, end);
     rule
 }
 
@@ -402,7 +472,6 @@ impl HostPolicy {
         &self,
         row: &Rule,
         source: Option<IpNet>,
-        profile: &Profile,
         families: &BTreeSet<&str>,
         chain: &mut Vec<Value>,
     ) -> HostResult<()> {
@@ -419,22 +488,12 @@ impl HostPolicy {
         let action = match row.action.as_str() {
             "allow" => {
                 if protocols.contains(&"tcp") && (range.contains(&self.ssh) || range.contains(&22))
-                    || protocols.contains(&"udp")
-                        && range.contains(&profile.wireguard.local_port.get())
                 {
                     return Err(unsafe_plan());
                 }
                 "accept"
             }
-            "deny" => {
-                if protocols.contains(&"udp")
-                    && range.contains(&profile.wireguard.local_port.get())
-                    && source.is_none_or(|net| net.contains(&profile.wireguard.peer))
-                {
-                    return Err(unsafe_plan());
-                }
-                "drop"
-            }
+            "deny" => "drop",
             _ => return Err(unsafe_plan()),
         };
         for &family_name in families {
@@ -459,14 +518,11 @@ impl HostPolicy {
         profile: &Profile,
         inventory: &Inventory,
         scope: &Scope,
+        staged: Option<SocketAddr>,
     ) -> HostResult<Policy> {
         profile.validate()?;
         let mut chain = Vec::new();
         let families: BTreeSet<_> = inventory.public.iter().copied().map(family).collect();
-        let wg = &profile.wireguard;
-        if !families.contains(family(wg.peer)) || self.tunnel.contains(&wg.peer) {
-            return Err(unsafe_plan());
-        }
         // Preserve Utility only at the server's own Utility addresses.
         for &ip in &inventory.utility {
             let mut rule = inbound(family(ip), "", "accept");
@@ -491,34 +547,28 @@ impl HostPolicy {
             ports(&mut dhcp, local, local);
             chain.push(dhcp);
         }
-        chain.push(reply(
-            wg.peer,
-            wg.peer_port.get(),
-            wg.local_port.get(),
-            wg.local_port.get(),
-        ));
+        // A spoke has no ListenPort. The verified hub tuple must precede
+        // operator drops and work for any port chosen at boot by the kernel.
+        for hub in std::iter::once(self.hub).chain(staged.filter(|s| *s != self.hub)) {
+            if !families.contains(family(hub.ip()))
+                || self.tunnel.contains(&hub.ip())
+                || inventory.public.contains(&hub.ip())
+            {
+                return Err(vpn_error());
+            }
+            chain.push(from_udp(hub.ip(), hub.port()));
+        }
         for r in &profile.udp_returns {
             if !families.contains(family(r.source)) || self.tunnel.contains(&r.source) {
                 return Err(unsafe_plan());
             }
-            // Ephemeral UDP ranges often straddle the local tunnel port. Keep that
-            // socket reachable exclusively through the reviewed peer tuple.
-            let (start, end, local) = (r.local_start.get(), r.local_end.get(), wg.local_port.get());
-            let mut allow = |a, b| chain.push(reply(r.source, r.source_port.get(), a, b));
-            if (start..=end).contains(&local) {
-                if start < local {
-                    allow(start, local - 1);
-                }
-                if local < end {
-                    allow(local + 1, end);
-                }
-            } else {
-                allow(start, end);
-            }
+            let mut rule = from_udp(r.source, r.source_port.get());
+            ports(&mut rule, r.local_start.get(), r.local_end.get());
+            chain.push(rule);
         }
         for (row, source) in &self.operators {
             if !scope.pending.contains(&row.id) {
-                self.operator(row, *source, profile, &families, &mut chain)?;
+                self.operator(row, *source, &families, &mut chain)?;
             }
             if chain.len() > 1000 {
                 return Err(unsafe_plan());
