@@ -1,3 +1,5 @@
+import inspect
+import json
 import os
 import subprocess
 import sys
@@ -6,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import gate
 import github
 
 # The evidence #132 left: its head commit and branch, main before it, and the merge its run tested.
@@ -259,6 +262,249 @@ class GitHubTests(unittest.TestCase):
                       patch("builtins.print") as printed):
                     github.main()
                 self.assertIn("proved=false", [call.args[0] for call in printed.call_args_list if call.args])
+
+    def lookup(self, **github_state):
+        """Run `github.py proof` as ci.yml does and return what it prints to GITHUB_OUTPUT."""
+        tree, base_tree, api, pages = self.fake_github(**github_state)
+        with (patch.object(sys, "argv", ["github.py", "proof", tree, base_tree, self.DIGEST]),
+              patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+              patch.object(github, "api", side_effect=api),
+              patch.object(github, "pages", side_effect=pages),
+              patch("builtins.print") as printed):
+            github.main()
+        return [call.args[0] for call in printed.call_args_list
+                if call.args and call.kwargs.get("file") is not sys.stderr]
+
+    def test_a_pull_request_with_a_null_base_repository_is_unproved_not_a_crash(self):
+        # GitHub answers base.repo null for a pull request whose repository record it no longer has.
+        null_base = {"pull": lambda p: {"base": {**p["base"], "repo": None}}}
+        self.assertFalse(self.proved(**null_base))
+        self.assertEqual(self.lookup(**null_base), ["proved=false"])
+        # The same evidence with the repository present still proves the tree.
+        self.assertTrue(self.proved())
+        self.assertEqual(self.lookup(), ["proved=true"])
+
+    def test_missing_or_malformed_pull_request_metadata_is_unproved(self):
+        for label, state in [
+            ("base repository missing", {"pull": lambda p: {"base": {"ref": "main"}}}),
+            ("base repository without a name", {"pull": lambda p: {"base": {**p["base"], "repo": {}}}}),
+            ("base null", {"pull": lambda p: {"base": None}}),
+            ("base is a string", {"pull": lambda p: {"base": "main"}}),
+            ("base ref null", {"pull": lambda p: {"base": {**p["base"], "ref": None}}}),
+            ("head null", {"pull": lambda p: {"head": None}}),
+            ("head sha missing", {"pull": lambda p: {"head": {"ref": BRANCH, "repo": p["head"]["repo"]}}}),
+            ("pull request number missing", {"pull": lambda p: {"number": None}}),
+            ("pull request number as a string", {"pull": lambda p: {"number": "132"}}),
+            ("merge commit not a string", {"pull": lambda p: {"merge_commit_sha": ["landed-sha"]}}),
+            ("run listing without a number", {"pulls": [{}]}),
+            ("run listing that is not an object", {"pulls": ["132"]}),
+            ("attempt without its event", {"attempt": {"event": None}}),
+            ("recorded call that is not an object", {"calls": ["refs/pull/132/merge"]}),
+            ("recorded call with a numeric sha", {"calls": [{"path": "x", "sha": 1, "ref": "refs/pull/132/merge"}]}),
+        ]:
+            with self.subTest(label):
+                self.assertFalse(self.proved(**state))
+                self.assertEqual(self.lookup(**state), ["proved=false"])
+
+    def test_malformed_run_artifact_commit_and_job_records_are_unproved(self):
+        def lookup_with(artifact=None, run=None, commits=None, jobs=None, trees=None):
+            tree, base_tree, api, pages = self.fake_github()
+
+            def changed_api(route, *args):
+                answer = api(route, *args)
+                if route == "actions/runs/42" and run:
+                    return run(answer)
+                if route.startswith("git/commits/") and commits:
+                    return commits(route, answer)
+                if route.startswith("git/trees/") and trees:
+                    return trees(answer)
+                return answer
+
+            def changed_pages(route):
+                answer = pages(route)
+                if route.startswith("actions/artifacts?") and artifact:
+                    return artifact(answer)
+                if "/jobs" in route and jobs:
+                    return jobs(answer)
+                return answer
+
+            with (patch.object(sys, "argv", ["github.py", "proof", tree, base_tree, self.DIGEST]),
+                  patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                  patch.object(github, "api", side_effect=changed_api),
+                  patch.object(github, "pages", side_effect=changed_pages),
+                  patch("builtins.print") as printed):
+                github.main()
+            return [call.args[0] for call in printed.call_args_list
+                    if call.args and call.kwargs.get("file") is not sys.stderr]
+
+        def each_artifact(change):
+            return lambda answer: [{"artifacts": [change(dict(a)) for a in page["artifacts"]]} for page in answer]
+
+        self.assertEqual(lookup_with(), ["proved=true"])
+        for label, change in [
+            ("artifact without a run", {"artifact": each_artifact(lambda a: {**a, "workflow_run": None})}),
+            ("artifact run id as a string", {"artifact": each_artifact(lambda a: {**a, "workflow_run": {"id": "42"}})}),
+            ("artifact expiry unknown", {"artifact": each_artifact(lambda a: {k: v for k, v in a.items() if k != "expired"})}),
+            ("artifact list missing", {"artifact": lambda answer: [{}]}),
+            ("artifact pages not a list", {"artifact": lambda answer: {"artifacts": []}}),
+            ("run without an attempt", {"run": lambda r: {**r, "run_attempt": None}}),
+            ("run attempt as a string", {"run": lambda r: {**r, "run_attempt": "2"}}),
+            ("run attempt a boolean", {"run": lambda r: {**r, "run_attempt": True}}),
+            ("run attempt zero", {"run": lambda r: {**r, "run_attempt": 0}}),
+            ("run head sha null", {"run": lambda r: {**r, "head_sha": None}}),
+            ("run event null", {"run": lambda r: {**r, "event": None}}),
+            ("run head repository a string", {"run": lambda r: {**r, "head_repository": "example/orbit"}}),
+            ("run not an object", {"run": lambda r: [r]}),
+            ("merge parents null", {"commits": lambda route, c: {**c, "parents": None} if route.endswith(MERGE) else c}),
+            ("merge parent without a sha", {"commits": lambda route, c: {**c, "parents": [{}, {"sha": HEAD}]}
+                                            if route.endswith(MERGE) else c}),
+            ("commit without a tree", {"commits": lambda route, c: {k: v for k, v in c.items() if k != "tree"}}),
+            ("tree entries null", {"trees": lambda t: {"tree": None}}),
+            ("tree entry without a sha", {"trees": lambda t: {"tree": [{"path": e["path"]} for e in t["tree"]]}}),
+            ("jobs missing", {"jobs": lambda answer: [{}]}),
+            ("a null job", {"jobs": lambda answer: [{"jobs": [None]}]}),
+        ]:
+            with self.subTest(label):
+                self.assertEqual(lookup_with(**change), ["proved=false"])
+
+    def test_a_malformed_artifact_does_not_hide_a_genuine_one(self):
+        tree, base_tree, api, pages = self.fake_github()
+
+        def with_broken_first(route):
+            answer = pages(route)
+            if route.startswith("actions/artifacts?"):
+                broken = {"expired": False, "name": answer[0]["artifacts"][0]["name"], "workflow_run": None}
+                return [{"artifacts": [broken, *answer[0]["artifacts"]]}]
+            return answer
+
+        with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+              patch.object(github, "api", side_effect=api),
+              patch.object(github, "pages", side_effect=with_broken_first)):
+            self.assertTrue(github.proved(tree, base_tree, self.DIGEST))
+
+    def test_listings_that_are_not_lists_are_unproved(self):
+        # Read as empty, a listing would hide a sibling pull request or a retarget: the lookup ends instead.
+        for label, prefix in [("pull requests from the branch", "pulls?"), ("issue events", "issues/")]:
+            for broken in ({"items": []}, [{"event": "base_ref_changed"}], None):
+                with self.subTest(label, answer=broken):
+                    tree, base_tree, api, pages = self.fake_github()
+                    with (patch.object(sys, "argv", ["github.py", "proof", tree, base_tree, self.DIGEST]),
+                          patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                          patch.object(github, "api", side_effect=api),
+                          patch.object(github, "pages",
+                                       side_effect=lambda route: broken if route.startswith(prefix) else pages(route)),
+                          patch("builtins.print") as printed):
+                        with self.assertRaises(github.Malformed):
+                            github.proved(tree, base_tree, self.DIGEST)
+                        github.main()
+                    self.assertIn("proved=false", [call.args[0] for call in printed.call_args_list if call.args])
+        # An event record whose name is not a string: unproved, and main() returns normally (exit 0).
+        for record in ([], {}):
+            with self.subTest("issue event name", event=record):
+                self.assertEqual(self.lookup(events=("labeled", record, "merged")), ["proved=false"])
+
+    def test_an_issue_event_without_a_valid_name_cannot_hide_a_base_change(self):
+        # Each could be the base change GitHub recorded: the lookup ends unproved, never "not retargeted".
+        for name in (None, "", 7, "BASE_REF_CHANGED", " base_ref_changed", "base_ref_changed\n"):
+            with self.subTest(name=name):
+                self.assertEqual(self.lookup(events=("labeled", name, "merged")), ["proved=false"])
+        for record in (None, "base_ref_changed", {"actor": {}}):
+            with self.subTest(record=record):
+                tree, base_tree, api, pages = self.fake_github()
+                with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                      patch.object(github, "api", side_effect=api),
+                      patch.object(github, "pages",
+                                   side_effect=lambda route: [[record]] if route.startswith("issues/") else pages(route))):
+                    with self.assertRaises(github.Malformed):
+                        github.proved(tree, base_tree, self.DIGEST)
+        # Valid events that change no base still leave the proof standing.
+        self.assertEqual(self.lookup(events=("labeled", "added_to_project_v2", "head_ref_force_pushed", "merged")),
+                         ["proved=true"])
+
+    def test_run_pull_requests_must_be_a_list_or_null(self):
+        def with_listing(*value):
+            tree, base_tree, api, pages = self.fake_github()
+
+            def changed(route, *args):
+                answer = api(route, *args)
+                if route != "actions/runs/42":
+                    return answer
+                answer = {k: v for k, v in answer.items() if k != "pull_requests"}
+                return {**answer, "pull_requests": value[0]} if value else answer
+
+            with (patch.object(sys, "argv", ["github.py", "proof", tree, base_tree, self.DIGEST]),
+                  patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                  patch.object(github, "api", side_effect=changed),
+                  patch.object(github, "pages", side_effect=pages),
+                  patch("builtins.print") as printed):
+                github.main()
+            return [call.args[0] for call in printed.call_args_list
+                    if call.args and call.kwargs.get("file") is not sys.stderr]
+
+        # Read as empty, these would hide another pull request GitHub linked to the run.
+        for value in ({}, "", 0, False, {"number": 7}):
+            with self.subTest(value=value):
+                self.assertEqual(with_listing(value), ["proved=false"])
+        with self.subTest("missing"):
+            self.assertEqual(with_listing(), ["proved=false"])
+        # GitHub answers null or an empty list when it links no pull request.
+        self.assertEqual(with_listing(None), ["proved=true"])
+        self.assertEqual(with_listing([]), ["proved=true"])
+        self.assertEqual(with_listing([{"number": 132}]), ["proved=true"])
+
+    def test_the_plan_step_falls_back_to_running_the_checks(self):
+        """ci.yml's plan step runs `github.py proof` under `set -euo pipefail` and appends its stdout
+        to GITHUB_OUTPUT; every check job runs while `proved != 'true'`. Through a real `gh` on PATH
+        that answers with the recorded evidence, a null base repository prints proved=false and exits 0,
+        so the plan succeeds and Required checks expects every selected job to have passed."""
+        tree, base_tree, api, pages = self.fake_github()
+        answers = {}
+        with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+              patch.object(github, "api", side_effect=lambda route, *a: answers.setdefault(route, api(route, *a))),
+              patch.object(github, "pages", side_effect=lambda route: answers.setdefault(route, pages(route)))):
+            self.assertTrue(github.proved(tree, base_tree, self.DIGEST))
+
+        def run(recorded):
+            with tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                (folder / "answers.json").write_text(json.dumps(recorded))
+                fake = folder / "gh"
+                fake.write_text(f"#!{sys.executable} -I\n" + inspect.cleandoc("""
+                    import json, os, sys
+                    answers = json.load(open(os.path.join(os.path.dirname(sys.argv[0]), "answers.json")))
+                    route = sys.argv[2].removeprefix("repos/example/orbit/")
+                    if route not in answers:
+                        sys.exit("gh: Not Found (HTTP 404)")
+                    print(json.dumps(answers[route]))
+                    """) + "\n")
+                fake.chmod(0o755)
+                env = {**os.environ, "GITHUB_REPOSITORY": "example/orbit", "PATH": f"{folder}:{os.environ['PATH']}"}
+                # As ci.yml runs it: `python3 tools/ci-plan/github.py proof ...`.
+                return subprocess.run([sys.executable, str(Path(github.__file__)), "proof", tree, base_tree,
+                                       self.DIGEST], env=env, capture_output=True, text=True)
+
+        genuine = run(answers)
+        self.assertEqual((genuine.returncode, genuine.stdout), (0, "proved=true\n"), genuine.stderr)
+        null_base = json.loads(json.dumps(answers))
+        null_base["pulls/132"]["base"]["repo"] = None
+        fallback = run(null_base)
+        self.assertEqual((fallback.returncode, fallback.stdout), (0, "proved=false\n"), fallback.stderr)
+        self.assertNotIn("Traceback", fallback.stderr)
+        # Unproved, Required checks fails unless every selected job ran and passed.
+        needs = {job: {"result": "skipped"} for job in gate.CHECK_JOBS} | {"plan": {"result": "success"}}
+        self.assertTrue(gate.verdict(needs, ["rust"], proved=False, event="push", checks_only=True))
+        self.assertEqual(gate.verdict(needs | {"rust": {"result": "success"}}, ["rust"], proved=False,
+                                      event="push", checks_only=True), [])
+
+    def test_a_programming_error_in_the_lookup_is_not_swallowed(self):
+        tree, base_tree, api, pages = self.fake_github()
+        with (patch.object(sys, "argv", ["github.py", "proof", tree, base_tree, self.DIGEST]),
+              patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+              patch.object(github, "api", side_effect=TypeError("a bug")),
+              patch.object(github, "pages", side_effect=pages),
+              patch("builtins.print")):
+            with self.assertRaises(TypeError):
+                github.main()
 
     def test_trusted_inputs_cover_every_definition_selector_and_gate_input(self):
         for name in (".github/workflows/ci.yml", ".github/workflows/conn-gpui-checks.yml",

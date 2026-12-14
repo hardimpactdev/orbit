@@ -64,13 +64,52 @@ def proof_name(tree, base_tree, plan_digest):
     return f"ci-tree-{PROOF_VERSION}-{tree}-{base_tree}-{plan_digest}"
 
 
+class Malformed(ValueError):
+    """A GitHub answer in the proof lookup is not the shape GitHub documents: never a proof."""
+
+
+def field(record, *keys):
+    """The value at `keys` in a GitHub answer, or None when a level is missing, null or not an object.
+
+    A missing value then fails the comparison it feeds, so it never proves a tree."""
+    for key in keys:
+        if not isinstance(record, dict):
+            return None
+        record = record.get(key)
+    return record
+
+
+def text(record, *keys):
+    """The string at `keys` in a GitHub answer, or "" when it is missing or not a string."""
+    value = field(record, *keys)
+    return value if isinstance(value, str) else ""
+
+
+def listed(value):
+    """A list GitHub must answer with. Anything else ends the lookup unproved: a list read as
+    empty could hide a pull request on the branch or an event that changed its base."""
+    if not isinstance(value, list):
+        raise Malformed(f"expected a list from GitHub, got {type(value).__name__}")
+    return value
+
+
+def nullable_list(record, key):
+    """The list at `key`, which GitHub answers null when it has none. A missing key or any other
+    value ends the lookup unproved, so it cannot hide what the list would disqualify."""
+    if not isinstance(record, dict) or key not in record:
+        raise Malformed(f"GitHub's answer has no {key}")
+    value = record[key]
+    return [] if value is None else listed(value)
+
+
 def object_at(tree, path, entries=None):
     """The Git object id of `path` in `tree`, or None."""
     entries = {} if entries is None else entries
     sha = tree
     for part in path.split("/"):
         if sha not in entries:
-            entries[sha] = {entry["path"]: entry["sha"] for entry in api(f"git/trees/{sha}")["tree"]}
+            entries[sha] = {text(entry, "path"): text(entry, "sha") or None
+                            for entry in listed(field(api(f"git/trees/{sha}"), "tree"))}
         sha = entries[sha].get(part)
         if sha is None:
             return None
@@ -78,22 +117,38 @@ def object_at(tree, path, entries=None):
 
 
 def commit_tree(sha):
-    return api(f"git/commits/{sha}")["tree"]["sha"]
+    """The tree of commit `sha`, or "" when GitHub's answer names no commit to read or no tree."""
+    if not (isinstance(sha, str) and sha):
+        return ""
+    return text(api(f"git/commits/{sha}"), "tree", "sha")
 
 
 def carries(tree, trusted):
     """`tree` holds main's own copy of every trusted input."""
     entries = {}
-    return all(object_at(tree, path, entries) == sha for path, sha in trusted.items())
+    return bool(tree) and all(object_at(tree, path, entries) == sha for path, sha in trusted.items())
 
 
 def runs_mains_ci(run, trusted):
     """The run's commit carries main's CI definition, so its artifact name and Required checks are main's own."""
-    return carries(commit_tree(run["head_sha"]), trusted)
+    return carries(commit_tree(text(run, "head_sha")), trusted)
 
 
 # Events that move a pull request to another base (issue events API; the timeline API omits them).
 RETARGETS = {"base_ref_changed", "automatic_base_change_succeeded", "automatic_base_change_failed"}
+# GitHub names every issue event in lower snake case (`labeled`, `added_to_project_v2`).
+EVENT_NAME = re.compile(r"[a-z]+(?:_[a-z0-9]+)*")
+
+
+def event_name(event):
+    """The name of an issue event. An event without a valid one could be a base change, so it
+    ends the lookup unproved rather than counting as some other event."""
+    name = field(event, "event")
+    if not (isinstance(name, str) and EVENT_NAME.fullmatch(name)):
+        raise Malformed("an issue event has no valid name")
+    return name
+
+
 COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
@@ -103,17 +158,17 @@ def tested_merge(run, repo):
     For a pull_request run GitHub resolves ci.yml's local reusable workflows (`./.github/...`) at
     the commit the run checked out, refs/pull/N/merge, and records each call on the attempt."""
     attempt = api(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}")
-    if (attempt.get("id") != run["id"] or attempt.get("run_attempt") != run["run_attempt"]
-            or attempt.get("head_sha") != run["head_sha"] or attempt.get("event") != "pull_request"
-            or attempt.get("path") != WORKFLOW):
+    if (field(attempt, "id") != run["id"] or field(attempt, "run_attempt") != run["run_attempt"]
+            or field(attempt, "head_sha") != run["head_sha"] or field(attempt, "event") != "pull_request"
+            or field(attempt, "path") != WORKFLOW):
         return None
     callees = {path for path in TRUSTED if path.startswith(".github/workflows/") and path != WORKFLOW}
     found = set()
-    for call in attempt.get("referenced_workflows") or []:
-        ref, sha = call.get("ref") or "", call.get("sha") or ""
+    for call in listed(field(attempt, "referenced_workflows") or []):
+        ref, sha = text(call, "ref"), text(call, "sha")
         number = re.fullmatch(r"refs/pull/([1-9][0-9]*)/merge", ref)
         prefix = f"{repo}/"
-        path = call.get("path") or ""
+        path = text(call, "path")
         callee = path[len(prefix):-len(f"@{sha}")] if path.startswith(prefix) and path.endswith(f"@{sha}") else None
         # Every call is a local one of main's, recorded at the merge commit: one pull request, one commit.
         if not (number and COMMIT.fullmatch(sha) and callee in callees):
@@ -124,37 +179,40 @@ def tested_merge(run, repo):
 
 def tested_for_main(run, tree, base_tree, repo, trusted):
     """Whether the run tested `tree` against `base_tree`, with main's CI, on a pull request that only ever targeted main."""
-    if run["event"] == "merge_group":
+    event, branch, head = text(run, "event"), text(run, "head_branch"), text(run, "head_sha")
+    if event == "merge_group":
         # GitHub names a merge group's branch gh-readonly-queue/<base>/...; its commit is the tree it tested.
-        return (run.get("head_branch") or "").startswith(f"gh-readonly-queue/{BRANCH}/") and commit_tree(run["head_sha"]) == tree
-    head_repository = (run.get("head_repository") or {}).get("full_name")
-    branch, head = run.get("head_branch") or "", run["head_sha"]
-    if run["event"] != "pull_request" or head_repository != repo or not branch or not COMMIT.fullmatch(head):
+        return branch.startswith(f"gh-readonly-queue/{BRANCH}/") and commit_tree(head) == tree
+    if (event != "pull_request" or field(run, "head_repository", "full_name") != repo or not branch
+            or not COMMIT.fullmatch(head)):
         return False
     if not (recorded := tested_merge(run, repo)):
         return False
     number, merge = recorded
-    if any(listed["number"] != number for listed in run.get("pull_requests") or []):
+    if any(field(listing, "number") != number for listing in nullable_list(run, "pull_requests")):
         return False
     # The run's branch has exactly one pull request ever, and it is the one GitHub recorded.
     owner = repo.split("/")[0]
-    pulls = [pull for page in pages(f"pulls?state=all&head={quote(f'{owner}:{branch}', safe='')}&per_page=100")
-             for pull in page]
-    if len(pulls) != 1 or pulls[0]["number"] != number:
+    pulls = [pull for page in listed(pages(f"pulls?state=all&head={quote(f'{owner}:{branch}', safe='')}&per_page=100"))
+             for pull in listed(page)]
+    if len(pulls) != 1 or field(pulls[0], "number") != number:
         return False
     pull = api(f"pulls/{number}")
-    landed = pull.get("merge_commit_sha")
-    if not (pull["number"] == number and pull["base"]["ref"] == BRANCH and pull["base"]["repo"]["full_name"] == repo
-            and pull["head"]["ref"] == branch and (pull["head"].get("repo") or {}).get("full_name") == repo
-            and pull["head"]["sha"] == head and landed and commit_tree(landed) == tree):
+    # A null or missing field (a base or head repository GitHub no longer has) matches nothing.
+    landed = text(pull, "merge_commit_sha")
+    if not (field(pull, "number") == number and field(pull, "base", "ref") == BRANCH
+            and field(pull, "base", "repo", "full_name") == repo
+            and field(pull, "head", "ref") == branch and field(pull, "head", "repo", "full_name") == repo
+            and field(pull, "head", "sha") == head and landed and commit_tree(landed) == tree):
         return False
     # Its base never changed, so the merge the run tested was into main.
-    if any(event.get("event") in RETARGETS for page in pages(f"issues/{number}/events?per_page=100") for event in page):
+    if any(event_name(event) in RETARGETS
+           for page in listed(pages(f"issues/{number}/events?per_page=100")) for event in listed(page)):
         return False
     # The recorded merge is main's base and this head, with exactly the tree, base tree and CI the proof names.
     commit = api(f"git/commits/{merge}")
-    parents = [parent["sha"] for parent in commit.get("parents") or []]
-    return (commit["tree"]["sha"] == tree and len(parents) == 2 and parents[1] == head
+    parents = [field(parent, "sha") for parent in listed(field(commit, "parents") or [])]
+    return (field(commit, "tree", "sha") == tree and len(parents) == 2 and parents[1] == head
             and commit_tree(parents[0]) == base_tree and carries(tree, trusted))
 
 
@@ -163,13 +221,16 @@ def proved(tree, base_tree, plan_digest):
     repo = os.environ["GITHUB_REPOSITORY"]
     name = proof_name(tree, base_tree, plan_digest)
     trusted = None
-    for page in pages(f"actions/artifacts?name={name}&per_page=100"):
-        for artifact in page["artifacts"]:
-            if artifact["expired"] or artifact["name"] != name:
+    for page in listed(pages(f"actions/artifacts?name={name}&per_page=100")):
+        for artifact in listed(field(page, "artifacts")):
+            if field(artifact, "expired") is not False or field(artifact, "name") != name:
                 continue
-            run_id = artifact["workflow_run"]["id"]
+            run_id = field(artifact, "workflow_run", "id")
+            if type(run_id) is not int:
+                continue
             run = api(f"actions/runs/{run_id}")
-            if run["path"] != WORKFLOW or run.get("id") != run_id:
+            attempt = field(run, "run_attempt")
+            if field(run, "path") != WORKFLOW or field(run, "id") != run_id or type(attempt) is not int or attempt < 1:
                 continue
             # A run whose commit changes the CI definition could name and pass any proof it likes.
             if trusted is None:
@@ -178,9 +239,9 @@ def proved(tree, base_tree, plan_digest):
             if (None in trusted.values() or not tested_for_main(run, tree, base_tree, repo, trusted)
                     or not runs_mains_ci(run, trusted)):
                 continue
-            attempt = run["run_attempt"]
-            for jobs in pages(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"):
-                if any(job["name"] == CHECK and job["conclusion"] == "success" for job in jobs["jobs"]):
+            for jobs in listed(pages(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")):
+                if any(field(job, "name") == CHECK and field(job, "conclusion") == "success"
+                       for job in listed(field(jobs, "jobs"))):
                     return True
     return False
 
