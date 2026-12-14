@@ -24,6 +24,7 @@ mod kernel;
 pub mod operation_show;
 #[cfg(feature = "schema")]
 pub mod schema;
+pub mod task;
 mod wire;
 
 pub use kernel::KernelObservation;

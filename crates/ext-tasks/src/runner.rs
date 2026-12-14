@@ -7,8 +7,6 @@
 //! The configuration is checked when it is set (`422 validation.failed`), and again when the task starts, because a node
 //! can go offline or change after it was configured.
 
-use std::sync::Arc;
-
 use orbit_extension::{Host, HostResult, MacRunner, Refusal};
 use orbit_proto::instance::VmTemplate;
 use serde::Serialize;
@@ -140,7 +138,7 @@ pub(crate) async fn check_set(field: &str, runner: &Runner) -> HostResult<()> {
 /// What a start checks before it admits the task: the node exists and runs macOS (`422 validation.failed`) and is
 /// online (`503 node.unavailable`), and the Project names the `default_branch` the VM's checkout branches from
 /// (`422 validation.failed`).
-pub(crate) async fn admit(host: &Arc<dyn Host>, runner: &Runner, project: i64) -> HostResult<()> {
+pub(crate) async fn admit(host: &dyn Host, runner: &Runner, project: i64) -> HostResult<()> {
     let node = host.node(&runner.node).await?.ok_or_else(|| {
         refusal(format!("runner.node: node {} does not exist", runner.node))
             .with_details(json!({"node": runner.node}))

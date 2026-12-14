@@ -33,14 +33,14 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Json, body::Bytes};
+use axum::{Extension as RequestExtension, Json, body::Bytes};
 use chrono::Utc;
 use futures::future::BoxFuture;
 use laravel::{
     container::{Inject, Registrar},
     db::Migrations,
 };
-use orbit_extension::{Api, Extension, Host, HostResult, Refusal, Registry};
+use orbit_extension::{Api, Caller, Extension, Host, HostResult, Refusal, Registry};
 use serde_json::{Map, Value, json};
 
 pub use model::{AgentScope, AttentionReason, TaskOrchestration};
@@ -326,10 +326,21 @@ fn database_error(_: laravel::Error) -> Refusal {
 }
 
 async fn list_route(
+    RequestExtension(caller): RequestExtension<Caller>,
+    host: Inject<dyn Host>,
     query: Result<Query<Map<String, Value>>, QueryRejection>,
 ) -> Result<Json<Value>, Refusal> {
     let Query(query) = query.map_err(|e| validation(e.body_text()))?;
-    Ok(Json(tasks::list(&tasks::ListArgs::parse(&query)?).await?))
+    Ok(Json(
+        tasks::list(
+            tasks::Reader {
+                host: &*host,
+                caller: &caller,
+            },
+            &tasks::ListArgs::parse(&query)?,
+        )
+        .await?,
+    ))
 }
 
 async fn create_route(body: Result<Json<Value>, JsonRejection>) -> Result<Response, Refusal> {
@@ -337,10 +348,23 @@ async fn create_route(body: Result<Json<Value>, JsonRejection>) -> Result<Respon
     Ok((StatusCode::CREATED, data(tasks::create(&body).await?)).into_response())
 }
 
-async fn show_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostResult<Json<Value>> {
+async fn show_route(
+    RequestExtension(caller): RequestExtension<Caller>,
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+) -> HostResult<Json<Value>> {
     let id = tasks::task_id(&json!(task))?;
     workflow::inspect(&*host, &tasks::find(id).await?).await?;
-    Ok(data(tasks::show(id).await?))
+    Ok(data(
+        tasks::read(
+            tasks::Reader {
+                host: &*host,
+                caller: &caller,
+            },
+            id,
+        )
+        .await?,
+    ))
 }
 
 async fn agents_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostResult<Json<Value>> {

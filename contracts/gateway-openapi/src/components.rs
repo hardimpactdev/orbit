@@ -62,6 +62,20 @@ pub fn components() -> Map<String, Value> {
     derived
 }
 
+/// The task routes still own their surrounding schema by hand.
+pub(crate) fn hub_task_state() -> Value {
+    let mut settings = SchemaSettings::draft2020_12();
+    settings.contract = Contract::Serialize;
+    settings.meta_schema = None;
+    settings.inline_subschemas = true;
+    let mut schema = settings
+        .into_generator()
+        .into_root_schema_for::<orbit_gateway_operations::task::HubTaskState>()
+        .to_value();
+    normalize(&mut schema);
+    schema
+}
+
 /// Applies the conventions to `schema` and every schema inside it.
 fn normalize(schema: &mut Value) {
     let Some(object) = schema.as_object_mut() else {
