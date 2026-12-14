@@ -341,12 +341,12 @@ pub fn normalize_plan_markdown_for_export(markdown: &str) -> String {
 /// (`formatSubagentDisplayTitle`).
 #[must_use]
 pub fn format_subagent_display_title(title: &str) -> String {
-    let trimmed = title.trim_start();
-    let display = if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("subagent:") {
-        trimmed[9..].trim_start()
-    } else {
-        title
-    };
+    const PREFIX: &str = "subagent:";
+    let display = title
+        .trim_start()
+        .split_at_checked(PREFIX.len())
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(PREFIX))
+        .map_or(title, |(_, rest)| rest.trim_start());
     let Some(rest) = display.strip_prefix("/root/") else {
         return display.to_owned();
     };

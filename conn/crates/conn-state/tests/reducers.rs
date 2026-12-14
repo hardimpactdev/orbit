@@ -3279,6 +3279,19 @@ fn subagent_maps_to_clickable_link_with_status_and_detail() {
 }
 
 #[test]
+fn subagent_display_title_handles_utf8_and_prefix_whitespace() {
+    for (title, expected) in [
+        ("12345678–x", "12345678–x"),
+        ("Phase 1D–1F readiness", "Phase 1D–1F readiness"),
+        ("  déjà vu  ", "  déjà vu  "),
+        ("  SuBaGeNt:\t résumé  ", "résumé  "),
+        ("Subagent: /root/équipe/étude_rapide", "Étude Rapide"),
+    ] {
+        assert_eq!(format_subagent_display_title(title), expected, "{title:?}");
+    }
+}
+
+#[test]
 fn user_message_keeps_review_comments_from_context_records() {
     let mut state = ThreadState::new("thread-review");
     let message = turn_item_event(
