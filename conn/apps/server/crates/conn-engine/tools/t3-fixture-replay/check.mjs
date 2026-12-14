@@ -34,11 +34,21 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 import { exampleBinary } from "../../../../tools/check-binaries.mjs";
-import { t3Root, repoRoot } from "../../../../tools/t3.mjs";
+import {
+  t3Root,
+  repoRoot,
+  t3ServerRelativeImport,
+  t3ServerTestkitDir,
+  t3VpBin,
+} from "../../../../tools/t3.mjs";
 import { sealedNodeEnv } from "../../../../tools/sealed-env.mjs";
 import { GUARD_IMPORT } from "../../../../tools/no-outside-fetch.mjs";
 
 const MONOREPO = t3Root();
+const TESTKIT_DIR = t3ServerTestkitDir(MONOREPO);
+const VP_BIN = t3VpBin(MONOREPO);
+const HAS_GROK_HARNESS = NodeFS.existsSync(NodePath.join(MONOREPO, "apps/server/src/orchestration-v2/Adapters/GrokAdapterV2.testkit.ts"));
+const HAS_MERGE_BACK_TEST = NodeFS.existsSync(NodePath.join(TESTKIT_DIR, "ThreadMergeBack.integration.test.ts"));
 const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const CODEX_STUB = NodePath.join(repoRoot, "crates/conn-provider-codex/tools/codex-stub.mjs");
 const CLAUDE_FAKE_HOST = NodePath.join(
@@ -72,21 +82,29 @@ const config = {
 };
 NodeFS.writeFileSync(NodePath.join(work, "config.json"), JSON.stringify(config));
 
+const CLAUDE_TESTKIT_IMPORT = t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/ClaudeAdapterV2.testkit.ts", MONOREPO);
+const CODEX_TESTKIT_IMPORT = t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/CodexAdapterV2.testkit.ts", MONOREPO);
+const GROK_TESTKIT_IMPORT = HAS_GROK_HARNESS
+  ? `import { GrokOrchestratorReplayHarness } from ${JSON.stringify(t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/GrokAdapterV2.testkit.ts", MONOREPO))};`
+  : "";
+const MERGE_BACK_IMPORT = HAS_MERGE_BACK_TEST ? 'import "./ThreadMergeBack.integration.test.ts";' : "";
+
 const TEST_SOURCE = String.raw`
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as cp from "node:child_process";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, vi } from "vitest";
 import * as Effect from "effect/Effect";
 
 import { materializeReplayTranscriptWorkspace } from "@t3tools/provider-testing/replayTranscript";
-import { ClaudeOrchestratorReplayHarness } from "../Adapters/ClaudeAdapterV2.testkit.ts";
-import { CodexOrchestratorReplayHarness } from "../Adapters/CodexAdapterV2.testkit.ts";
-import { GrokOrchestratorReplayHarness } from "../Adapters/GrokAdapterV2.testkit.ts";
+import { ClaudeOrchestratorReplayHarness } from "__CLAUDE_TESTKIT_IMPORT__";
+import { CodexOrchestratorReplayHarness } from "__CODEX_TESTKIT_IMPORT__";
+__GROK_TESTKIT_IMPORT__
 import { ORCHESTRATOR_REPLAY_FIXTURES } from "./fixtures/index.ts";
 import { itRunsReplayFixtures, runReplayFixture } from "./ProviderReplayFixtures.ts";
-// T3's merge-back test, run on this engine through the mock above.
-import "./ThreadMergeBack.integration.test.ts";
+// T3's merge-back test, run on this engine through the mock above (when present in the checkout).
+__MERGE_BACK_IMPORT__
 
 vi.mock("./ProviderReplayHarness.ts", async (importOriginal) => {
   const original: any = await importOriginal();
@@ -388,8 +406,7 @@ fs.writeFileSync(
   JSON.stringify(
     [
       ...ORCHESTRATOR_REPLAY_FIXTURES.flatMap((f) => f.providers.map((p) => f.name + "/" + p.driver)),
-      "thread_merge_back_siblings/codex",
-      "thread_merge_back_siblings/claudeAgent",
+      ...(__HAS_MERGE_BACK_TEST__ ? ["thread_merge_back_siblings/codex", "thread_merge_back_siblings/claudeAgent"] : []),
     ],
   ),
 );
@@ -401,21 +418,27 @@ describe("conn engine: T3 replay fixtures", () => {
         return Effect.void;
       }
       // Each driver as its own T3 test file runs it.
-      if (driver === "codex") {
-        return runReplayFixture({
-          ...input,
-          harness: CodexOrchestratorReplayHarness,
-          materializeWorkspace: (transcript: any, workspace: string) =>
-            Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
-        });
-      }
-      if (driver === "claudeAgent") {
-        return runReplayFixture({ ...input, harness: ClaudeOrchestratorReplayHarness });
-      }
-      if (driver === "grok") {
-        return runReplayFixture({ ...input, harness: GrokOrchestratorReplayHarness });
-      }
-      return runReplayFixture({ ...input, harness: generic(driver) as any });
+      const run = (() => {
+        if (driver === "codex") {
+          return runReplayFixture({
+            ...input,
+            harness: CodexOrchestratorReplayHarness,
+            materializeWorkspace: (transcript: any, workspace: string) =>
+              Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
+          });
+        }
+        if (driver === "claudeAgent") {
+          return runReplayFixture({ ...input, harness: ClaudeOrchestratorReplayHarness });
+        }
+        if (driver === "grok") {
+          if (!__HAS_GROK_HARNESS__) {
+            throw new Error("Upstream T3 checkout has no GrokAdapterV2.testkit.ts");
+          }
+          return runReplayFixture({ ...input, harness: __GROK_HARNESS_EXPR__ });
+        }
+        return runReplayFixture({ ...input, harness: generic(driver) as any });
+      })();
+      return run.pipe(Effect.provide(NodeCrypto.layer));
     });
   }
 });
@@ -424,8 +447,7 @@ describe("conn engine: T3 replay fixtures", () => {
 const server = NodePath.join(MONOREPO, "apps/server");
 // The name carries this run's PID, so runs side by side on one checkout do not collide.
 const testFile = NodePath.join(
-  server,
-  "src/orchestration-v2/testkit",
+  TESTKIT_DIR,
   `ConnEngineFixtureReplay.${process.pid}.tmp.test.ts`,
 );
 const cleanup = () => NodeFS.rmSync(testFile, { force: true });
@@ -439,12 +461,21 @@ const reportFile = NodePath.join(work, "report.json");
 NodeFS.writeFileSync(
   testFile,
   GUARD_IMPORT +
-    TEST_SOURCE.replaceAll("__CONFIG__", JSON.stringify(NodePath.join(work, "config.json"))),
+    TEST_SOURCE
+      .replaceAll("__CONFIG__", JSON.stringify(NodePath.join(work, "config.json")))
+      .replace("__CLAUDE_TESTKIT_IMPORT__", CLAUDE_TESTKIT_IMPORT)
+      .replace("__CODEX_TESTKIT_IMPORT__", CODEX_TESTKIT_IMPORT)
+      .replace("__GROK_TESTKIT_IMPORT__", GROK_TESTKIT_IMPORT)
+      .replace("__MERGE_BACK_IMPORT__", MERGE_BACK_IMPORT)
+      .replace("__HAS_MERGE_BACK_TEST__", String(HAS_MERGE_BACK_TEST))
+      .replace("__HAS_GROK_HARNESS__", String(HAS_GROK_HARNESS))
+      .replace("__GROK_HARNESS_EXPR__", HAS_GROK_HARNESS ? "GrokOrchestratorReplayHarness" : "null as any"),
 );
 try {
   NodeChildProcess.spawnSync(
-    "vp",
+    process.execPath,
     [
+      VP_BIN,
       "test",
       "run",
       NodePath.relative(server, testFile),

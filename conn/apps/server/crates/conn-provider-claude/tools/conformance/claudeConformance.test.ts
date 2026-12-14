@@ -429,7 +429,7 @@ describe("conformance: what claude receives from ClaudeAdapterV2", () => {
         Effect.provide(
           Layer.mergeAll(
             runQueryRunner,
-            IdAllocator.layer,
+            IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
             McpProviderSessions.layer,
             NodeServices.layer,
             NodeCrypto.layer,

@@ -9,6 +9,12 @@ import { gitEnv } from "./sealed-env.mjs";
 
 export const repoRoot = NodePath.resolve(import.meta.dirname, "..");
 
+// Current layout (since T3 #55708) and historical layout (checkpoint 1068d8a6c6 and earlier).
+const SERVER_TESTKIT_CANDIDATES = [
+  "apps/server/testkit",
+  "apps/server/src/orchestration-v2/testkit",
+];
+
 let verifiedRoot;
 
 function verifyCheckout(root) {
@@ -60,6 +66,59 @@ export function t3PackageImporter(fromPackage) {
   return (specifier) => import(NodeURL.pathToFileURL(require.resolve(specifier)).href);
 }
 
+export function t3VpBin(root = t3Root()) {
+  const bin = NodePath.join(root, "node_modules/vite-plus/bin/vp");
+  if (!NodeFS.existsSync(bin)) {
+    throw new Error(
+      `Upstream T3 dependencies are not installed at ${root} (missing node_modules/vite-plus/bin/vp). Prepare the checkout with tools/t3-checkout.sh --install.`,
+    );
+  }
+  return bin;
+}
+
+export function t3ServerTestkitDir(root = t3Root()) {
+  const matches = SERVER_TESTKIT_CANDIDATES.filter((rel) =>
+    NodeFS.existsSync(NodePath.join(root, rel, "ProviderReplayFixtures.ts")),
+  );
+  if (matches.length === 1) return NodePath.join(root, matches[0]);
+  if (matches.length > 1) {
+    throw new Error(
+      `Ambiguous upstream T3 server testkit layout at ${root}: found both ${matches.join(" and ")}.`,
+    );
+  }
+  const checked = SERVER_TESTKIT_CANDIDATES.map((rel) => `${rel}/ProviderReplayFixtures.ts`).join(" and ");
+  throw new Error(`No upstream T3 server testkit found at ${root} (checked ${checked}).`);
+}
+
+export function t3ServerTestkitFixturesDir(root = t3Root()) {
+  const matches = SERVER_TESTKIT_CANDIDATES.filter((rel) =>
+    NodeFS.existsSync(NodePath.join(root, rel, "fixtures/index.ts")),
+  );
+  if (matches.length === 1) return NodePath.join(root, matches[0], "fixtures");
+  if (matches.length > 1) {
+    throw new Error(
+      `Ambiguous upstream T3 testkit fixture layout at ${root}: found both ${matches.map((rel) => `${rel}/fixtures/index.ts`).join(" and ")}.`,
+    );
+  }
+  const checked = SERVER_TESTKIT_CANDIDATES.map((rel) => `${rel}/fixtures/index.ts`).join(" and ");
+  throw new Error(`No upstream T3 testkit fixtures found at ${root} (checked ${checked}).`);
+}
+
+export function t3ServerFixtureFile(relativePath, root = t3Root()) {
+  const fixturesDir = t3ServerTestkitFixturesDir(root);
+  const file = NodePath.join(fixturesDir, relativePath);
+  if (!NodeFS.existsSync(file)) {
+    throw new Error(`Missing upstream T3 fixture file "${relativePath}" under ${fixturesDir}.`);
+  }
+  return file;
+}
+
+export function t3ServerRelativeImport(fromDir, targetUnderServer, root = t3Root()) {
+  const target = NodePath.join(root, "apps/server", targetUnderServer);
+  const rel = NodePath.relative(fromDir, target).split(NodePath.sep).join("/");
+  return rel.startsWith(".") ? rel : `./${rel}`;
+}
+
 function isEntryPoint() {
   if (!process.argv[1]) return false;
   try {
@@ -71,7 +130,19 @@ function isEntryPoint() {
 
 if (isEntryPoint()) {
   try {
-    console.log(t3Root());
+    const flag = process.argv[2];
+    if (flag === undefined) {
+      console.log(t3Root());
+    } else if (flag === "--testkit") {
+      console.log(t3ServerTestkitDir());
+    } else if (flag === "--testkit-fixtures") {
+      console.log(t3ServerTestkitFixturesDir());
+    } else if (flag === "--vp-bin") {
+      console.log(t3VpBin());
+    } else {
+      console.error("usage: node tools/t3.mjs [--testkit|--testkit-fixtures|--vp-bin]");
+      process.exitCode = 2;
+    }
   } catch (error) {
     console.error(error.message);
     process.exitCode = 2;

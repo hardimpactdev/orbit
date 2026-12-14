@@ -28,11 +28,20 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 import { exampleBinary } from "../../../tools/check-binaries.mjs";
-import { t3Root, repoRoot } from "../../../tools/t3.mjs";
+import {
+  t3Root,
+  repoRoot,
+  t3ServerFixtureFile,
+  t3ServerRelativeImport,
+  t3ServerTestkitDir,
+  t3VpBin,
+} from "../../../tools/t3.mjs";
 import { sealedNodeEnv } from "../../../tools/sealed-env.mjs";
 import { GUARD_IMPORT } from "../../../tools/no-outside-fetch.mjs";
 
 const MONOREPO = t3Root();
+const TESTKIT_DIR = t3ServerTestkitDir(MONOREPO);
+const VP_BIN = t3VpBin(MONOREPO);
 const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const STUB = NodePath.join(HERE, "codex-stub.mjs");
 
@@ -227,10 +236,7 @@ const KNOWN = [
 // Every fixture variant in the T3 test kit that replays a Codex recording runs as
 // `rec-<fixture>`, unchanged, and both sides' stdin frames are asserted against the
 // recording's `expect_outbound` frames (normalized as the TS replay driver does).
-const FIXTURE_INDEX = NodePath.join(
-  MONOREPO,
-  "apps/server/src/orchestration-v2/testkit/fixtures/index.ts",
-);
+const FIXTURE_INDEX = t3ServerFixtureFile("index.ts", MONOREPO);
 {
   const index = NodeFS.readFileSync(FIXTURE_INDEX, "utf8");
   const re = /\.\/([\w-]+)\/codex_transcript\.ndjson/g;
@@ -319,10 +325,7 @@ const wrapper = (dir, extra = {}) => {
  * recording expects T3's reply for the fixture's `approve_next_runtime_request`.
  */
 function deriveElicitation(fixture, dir) {
-  const source = NodePath.join(
-    MONOREPO,
-    `apps/server/src/orchestration-v2/testkit/fixtures/${fixture}/codex_transcript.ndjson`,
-  );
+  const source = t3ServerFixtureFile(`${fixture}/codex_transcript.ndjson`, MONOREPO);
   let swapped = 0;
   const lines = NodeFS.readFileSync(source, "utf8")
     .split("\n")
@@ -378,10 +381,7 @@ function deriveElicitation(fixture, dir) {
  * compared; the recording holds the order T3 sends them in.
  */
 function deriveSubagentStop(fixture, dir) {
-  const source = NodePath.join(
-    MONOREPO,
-    `apps/server/src/orchestration-v2/testkit/fixtures/${fixture}/codex_transcript.ndjson`,
-  );
+  const source = t3ServerFixtureFile(`${fixture}/codex_transcript.ndjson`, MONOREPO);
   const entries = NodeFS.readFileSync(source, "utf8")
     .split("\n")
     .filter((line) => line.trim() !== "")
@@ -470,7 +470,7 @@ function deriveCommandWake(fixture, dir) {
 function deriveWake(fixture, dir, pickLate) {
   const read = (name) =>
     NodeFS.readFileSync(
-      NodePath.join(MONOREPO, `apps/server/src/orchestration-v2/testkit/fixtures/${name}/codex_transcript.ndjson`),
+      t3ServerFixtureFile(`${name}/codex_transcript.ndjson`, MONOREPO),
       "utf8",
     )
       .split("\n")
@@ -598,15 +598,15 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import * as ServerConfig from "../../config.ts";
-import { fixPath } from "../../os-jank.ts";
-import * as PortScanner from "../../preview/PortScanner.ts";
-import * as CodexAdapterV2 from "../Adapters/CodexAdapterV2.ts";
-import { CodexOrchestratorReplayHarness } from "../Adapters/CodexAdapterV2.testkit.ts";
-import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
+import * as ServerConfig from "${t3ServerRelativeImport(TESTKIT_DIR, "src/config.ts", MONOREPO)}";
+import { fixPath } from "${t3ServerRelativeImport(TESTKIT_DIR, "src/os-jank.ts", MONOREPO)}";
+import * as PortScanner from "${t3ServerRelativeImport(TESTKIT_DIR, "src/preview/PortScanner.ts", MONOREPO)}";
+import * as CodexAdapterV2 from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/CodexAdapterV2.ts", MONOREPO)}";
+import { CodexOrchestratorReplayHarness } from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/CodexAdapterV2.testkit.ts", MONOREPO)}";
+import * as ProviderAdapterRegistry from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/ProviderAdapterRegistry.ts", MONOREPO)}";
 import { makeReplayServerConfig } from "./ProviderReplayHarness.ts";
 import { findReplayFixture, runReplayFixture } from "./ProviderReplayFixtures.ts";
-import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
+import { makeCodexTextGeneration } from "${t3ServerRelativeImport(TESTKIT_DIR, "src/textGeneration/CodexTextGeneration.ts", MONOREPO)}";
 import { buildThreadTitlePrompt } from "@t3tools/provider-core/server/textGenerationPrompts";
 import { toJsonSchemaObject } from "@t3tools/provider-core/server/textGenerationUtils";
 
@@ -720,7 +720,7 @@ const harnessFor = (scenario: any, log: Array<unknown>) => {
           serverConfig,
           NodeServices.layer,
           NodeCrypto.layer,
-          IdAllocator.layer,
+          IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
           PortScanner.layerTest,
         ),
       ),
@@ -802,7 +802,7 @@ if (titleScenarios.length > 0) describe("conn codex title conformance", () => {
       }).pipe(
         Effect.provide(
           ServerConfig.ServerConfig.layerTest(scenario.dir, { prefix: "conn-codex-title-" }).pipe(
-            Layer.provideMerge(NodeServices.layer),
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
           ),
         ),
         Effect.exit,
@@ -879,7 +879,7 @@ if (replayScenarios.length > 0) describe("conn codex conformance", () => {
         harness: harnessFor(scenario, log) as any,
         materializeWorkspace: (transcript, workspace) =>
           Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
-      })), Effect.ensuring(restore)).pipe(
+      })), Effect.provide(NodeCrypto.layer), Effect.ensuring(restore)).pipe(
         Effect.timeout("25 seconds"),
         Effect.exit,
         Effect.map((exit) => {
@@ -896,8 +896,7 @@ if (replayScenarios.length > 0) describe("conn codex conformance", () => {
 
 const server = NodePath.join(MONOREPO, "apps/server");
 const testFile = NodePath.join(
-  server,
-  "src/orchestration-v2/testkit",
+  TESTKIT_DIR,
   `ConnCodexConformance.${process.pid}.tmp.test.ts`,
 );
 NodeFS.writeFileSync(
@@ -907,7 +906,7 @@ NodeFS.writeFileSync(
 );
 let tsStatus;
 try {
-  tsStatus = NodeChildProcess.spawnSync("vp", ["test", "run", NodePath.relative(server, testFile)], {
+  tsStatus = NodeChildProcess.spawnSync(process.execPath, [VP_BIN, "test", "run", NodePath.relative(server, testFile)], {
     cwd: server,
     stdio: ["ignore", "inherit", "inherit"],
     // Sealed: T3's code and the stub it starts get a throwaway HOME and only what node needs.

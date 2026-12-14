@@ -27,11 +27,18 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 import { exampleBinary } from "../../../tools/check-binaries.mjs";
-import { t3Root, repoRoot } from "../../../tools/t3.mjs";
+import { t3Root, repoRoot, t3VpBin } from "../../../tools/t3.mjs";
 import { sealedNodeEnv } from "../../../tools/sealed-env.mjs";
 import { GUARD_IMPORT } from "../../../tools/no-outside-fetch.mjs";
 
 const MONOREPO = t3Root();
+const VP_BIN = t3VpBin(MONOREPO);
+if (!NodeFS.existsSync(NodePath.join(MONOREPO, "packages/provider-grok/src/server"))) {
+  console.error(
+    `Upstream T3 at ${MONOREPO} has no packages/provider-grok (T3 retired Grok ACP); run this comparator against a historical T3 revision such as the checkpoint.`,
+  );
+  process.exit(2);
+}
 const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const STUB = NodePath.join(HERE, "grok-cli-stub.mjs");
 
@@ -287,7 +294,7 @@ NodeFS.writeFileSync(
     .replace("__SERVER_CWD__", JSON.stringify(tsServerCwd)),
 );
 try {
-  NodeChildProcess.execFileSync("vp", ["test", "run", "--config", "../../vite.config.ts", NodePath.relative(pkg, testFile)], {
+  NodeChildProcess.execFileSync(process.execPath, [VP_BIN, "test", "run", "--config", "../../vite.config.ts", NodePath.relative(pkg, testFile)], {
     cwd: pkg,
     stdio: ["ignore", verbose ? "inherit" : "ignore", "inherit"],
     // Sealed: T3's code and the stub it starts get a throwaway HOME and only what node needs.

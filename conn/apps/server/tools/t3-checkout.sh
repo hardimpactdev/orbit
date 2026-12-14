@@ -12,6 +12,17 @@ while (($#)); do
   esac
 done
 
+dir_writable_or_creatable() {
+  local d="$1"
+  while [ ! -e "$d" ]; do
+    local parent
+    parent="$(dirname "$d")"
+    [ "$parent" = "$d" ] && return 1
+    d="$parent"
+  done
+  [ -d "$d" ] && [ -w "$d" ]
+}
+
 here="$(cd "$(dirname "$0")" && pwd)"
 url=https://github.com/pingdotgg/t3code.git
 case "$rev" in
@@ -37,7 +48,20 @@ git -C "$checkout" merge-base --is-ancestor "$sha" refs/remotes/origin/main || {
 }
 git -C "$checkout" checkout --quiet --detach "$sha"
 if "$install"; then
-  (cd "$checkout" && CI=1 vp i --frozen-lockfile) >&2
+  install_env=(CI=1 VP_NO_UPDATE_CHECK=1)
+  if [ -n "${pnpm_config_store_dir:-}" ] && ! dir_writable_or_creatable "$pnpm_config_store_dir"; then
+    fallback_store="${TMPDIR:-/tmp}/conn-t3-pnpm-store-$(id -u)"
+    (umask 077 && mkdir -p "$fallback_store")
+    echo "pnpm_config_store_dir ($pnpm_config_store_dir) is not writable; using $fallback_store" >&2
+    install_env+=("pnpm_config_store_dir=$fallback_store")
+  fi
+  if [ -n "${VP_HOME:-}" ] && ! dir_writable_or_creatable "$VP_HOME"; then
+    fallback_vp_home="${TMPDIR:-/tmp}/conn-t3-vp-home-$(id -u)"
+    (umask 077 && mkdir -p "$fallback_vp_home")
+    echo "VP_HOME ($VP_HOME) is not writable; using $fallback_vp_home" >&2
+    install_env+=("VP_HOME=$fallback_vp_home")
+  fi
+  (cd "$checkout" && env "${install_env[@]}" vp i --frozen-lockfile) >&2
 fi
 echo "Upstream T3 $sha" >&2
 printf '%s\n' "$checkout"
