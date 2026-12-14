@@ -61,6 +61,8 @@ impl ConnApp {
         label: Option<String>,
         cx: &mut Context<'_, Self>,
     ) {
+        // This connection replaces any target read still out: stop it.
+        self.stop_target_read();
         self.connection_gen = self.connection_gen.wrapping_add(1);
         let generation = self.connection_gen;
         self.server_url = Some(config.http_base_url.to_string());
@@ -212,12 +214,14 @@ impl ConnApp {
 
         let target_title = target.display_title();
         // The read can take up to 60 s. A later choice of primary, another target read or any
-        // connection, replaces it; its answer then changes nothing.
+        // connection, replaces it; its answer then changes nothing. Each also stops it, so no
+        // replaced read keeps polling the Gateway.
         self.orbit.target_read_generation = self.orbit.target_read_generation.wrapping_add(1);
         let read = (self.orbit.target_read_generation, self.connection_gen);
+        self.stop_target_read();
+        let task = crate::live::RT.spawn(crate::orbit_sync::orbit_held_session(server_id.clone()));
+        self.orbit.target_read = Some(task.abort_handle());
         cx.spawn(async move |this, cx| {
-            let task =
-                crate::live::RT.spawn(crate::orbit_sync::orbit_held_session(server_id.clone()));
             let outcome = match task.await {
                 Ok(res) => res,
                 Err(err) => Err(conn_desktop::orbit::ProfileError::Unreachable(
@@ -227,6 +231,7 @@ impl ConnApp {
             let _ = this.update(cx, |app, cx| match outcome {
                 _ if (app.orbit.target_read_generation, app.connection_gen) != read => {}
                 Ok(session) => {
+                    app.orbit.target_read = None;
                     let config = ServerConfig {
                         http_base_url: session.url,
                         credential: conn_client::Credential::Bearer(session.access_token.clone()),
@@ -254,6 +259,7 @@ impl ConnApp {
                     app.connect_to_server_config(config, Some(server_id), Some(target_title), cx);
                 }
                 Err(err) => {
+                    app.orbit.target_read = None;
                     eprintln!("orbit pairing failed for {target_title}: {err}");
                     app.orbit.connecting_server_id = None;
                     app.orbit.notice = Some(format!("Pairing failed for {target_title}: {err}"));
@@ -263,5 +269,13 @@ impl ConnApp {
             });
         })
         .detach();
+    }
+
+    /// Aborts the held-session read `connect_orbit_target` left out, if any: its future is
+    /// dropped, so it polls the Gateway no more. The server's hold Operation is shared and stays.
+    fn stop_target_read(&mut self) {
+        if let Some(read) = self.orbit.target_read.take() {
+            read.abort();
+        }
     }
 }

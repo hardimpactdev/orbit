@@ -45,6 +45,9 @@ pub(crate) struct OrbitSyncState {
     pub(crate) connecting_server_id: Option<String>,
     /// Counts the held-session reads `connect_orbit_target` starts; only the latest may connect.
     pub(crate) target_read_generation: u64,
+    /// The latest of those reads while it runs; a replacing read or connection aborts it, which
+    /// stops its polls.
+    pub(crate) target_read: Option<tokio::task::AbortHandle>,
     pub(crate) waking_instance_id: Option<i64>,
     pub(crate) notice: Option<String>,
     pub(crate) workspaces: Vec<OrbitWorkspace>,
@@ -93,6 +96,7 @@ impl Default for OrbitSyncState {
             active_server_id: None,
             connecting_server_id: None,
             target_read_generation: 0,
+            target_read: None,
             waking_instance_id: None,
             notice: None,
             workspaces,

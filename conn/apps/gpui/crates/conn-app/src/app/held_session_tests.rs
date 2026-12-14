@@ -609,22 +609,21 @@ fn a_session_read_for_a_replaced_primary_is_dropped(cx: &mut TestAppContext) {
     assert_eq!(gateway.seen(), vec![Seen::session(env)]);
 }
 
-/// Runs the app until `gateway` has answered `count` requests and the app has taken them in.
-fn settle_answered(cx: &mut TestAppContext, gateway: &ScriptedGateway, count: usize) {
+/// The read `connect_orbit_target` holds now, to watch it stop once a later choice replaces it.
+fn target_read(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> tokio::task::AbortHandle {
+    read(cx, app, |app| app.orbit.target_read.clone()).expect("a target read is out")
+}
+
+/// Runs the app until `read`'s task has ended. Called while its Gateway answer is still gated,
+/// so the task can only have ended by being stopped, never by an answer.
+fn until_stopped(cx: &mut TestAppContext, read: &tokio::task::AbortHandle) {
     let deadline = Instant::now() + SETTLE;
-    while gateway.answered() < count {
-        assert!(
-            Instant::now() < deadline,
-            "the Gateway was not read in time"
-        );
+    while !read.is_finished() {
+        assert!(Instant::now() < deadline, "the replaced read did not stop");
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(10));
     }
-    // The read's task ends on the Tokio runtime, then its answer lands on the app.
-    for _ in 0..20 {
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    cx.run_until_parked();
 }
 
 /// Starts `connect_orbit_target` for `environment` and runs until its gated read is in flight.
@@ -645,9 +644,10 @@ fn start_target(
 }
 
 /// The user picks target A, then target B while A's read is still out (a hold can take up to
-/// 60 s). A's late session must not keep A's bearer, connect A or replace B's "Connecting"
-/// notice; B's own answer connects B. Then the user picks C and, while C's read is out, B
-/// again, which connects at once with B's cached bearer: C's late session changes nothing.
+/// 60 s). Picking B stops A's read before the Gateway answers it: A keeps no bearer, connects
+/// nothing, reads nothing more and leaves B's "Connecting" notice; B's own answer connects B.
+/// Then the user picks C and, while C's read is out, B again, which connects at once with B's
+/// cached bearer and stops C's read the same way: C changes nothing.
 #[gpui_kit::test]
 fn a_late_target_read_does_not_replace_a_later_choice(cx: &mut TestAppContext) {
     let (first, second) = ("env-1b-target-first", "env-1b-target-second");
@@ -662,10 +662,18 @@ fn a_late_target_read_does_not_replace_a_later_choice(cx: &mut TestAppContext) {
     let _second = Installed::new(second, &second_gateway);
 
     start_target(cx, &app, first, &first_gateway);
+    let first_read = target_read(cx, &app);
     start_target(cx, &app, second, &second_gateway);
-    // A answers while B is still being read.
+    // Picking B stopped A's read while its answer was still gated; opening the gate now
+    // delivers nothing.
+    until_stopped(cx, &first_read);
     first_gate.notify_one();
-    settle_answered(cx, &first_gateway, 1);
+    cx.run_until_parked();
+    assert_eq!(
+        first_gateway.answered(),
+        0,
+        "A's stopped read takes no answer"
+    );
 
     let (bearer, active, connecting, notice) = read(cx, &app, |app| {
         (
@@ -693,6 +701,7 @@ fn a_late_target_read_does_not_replace_a_later_choice(cx: &mut TestAppContext) {
         None
     );
     assert_eq!(first_gateway.seen(), vec![Seen::session(first)]);
+    assert_eq!(first_gateway.answered(), 0);
     assert_eq!(second_gateway.seen(), vec![Seen::session(second)]);
 
     let third = "env-1b-target-third";
@@ -709,10 +718,23 @@ fn a_late_target_read_does_not_replace_a_later_choice(cx: &mut TestAppContext) {
         Arc::new(ScriptedGateway::new(third, vec![held(third)]).gated(Arc::clone(&third_gate)));
     let _third = Installed::new(third, &third_gateway);
     start_target(cx, &app, third, &third_gateway);
+    let third_read = target_read(cx, &app);
     let id = second.to_owned();
     cx.update(|cx| app.update(cx, |app, cx| app.connect_orbit_target(id, cx)));
+    // Connecting B stopped C's read while its answer was still gated.
+    until_stopped(cx, &third_read);
     third_gate.notify_one();
-    settle_answered(cx, &third_gateway, 1);
+    cx.run_until_parked();
+    assert_eq!(
+        third_gateway.answered(),
+        0,
+        "C's stopped read takes no answer"
+    );
+    assert_eq!(
+        third_gateway.seen(),
+        vec![Seen::session(third)],
+        "C reads nothing more"
+    );
 
     let (bearer, active) = read(cx, &app, |app| {
         (
@@ -730,5 +752,343 @@ fn a_late_target_read_does_not_replace_a_later_choice(cx: &mut TestAppContext) {
         second_gateway.seen(),
         vec![Seen::session(second)],
         "B reused its bearer"
+    );
+    assert_eq!(
+        first_gateway.seen(),
+        vec![Seen::session(first)],
+        "A reads nothing more"
+    );
+    assert_eq!(first_gateway.answered(), 0);
+}
+
+/// Runs the app for `wait` of wall time, long enough for a live read to poll again
+/// (the held-session pending interval is 2 s).
+fn run_for(cx: &mut TestAppContext, wait: Duration) {
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// How long a stopped read is watched for another poll: past one pending interval.
+const PAST_A_POLL: Duration = Duration::from_secs(3);
+
+/// Runs until `gateway` has answered `count` requests, without waiting for the app to take them.
+fn until_answered(cx: &mut TestAppContext, gateway: &ScriptedGateway, count: usize) {
+    let deadline = Instant::now() + SETTLE;
+    while gateway.answered() < count {
+        assert!(
+            Instant::now() < deadline,
+            "the Gateway was not read in time"
+        );
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A fleet update removes a linked environment while its held session is still being read (the
+/// Gateway said the session is pending, so the read polls again in 2 s). The read stops: no
+/// further poll, no bearer kept, no connection, no backoff. Before the fix the read kept polling
+/// and its late session connected the removed environment.
+#[gpui_kit::test]
+fn a_linked_read_stops_when_the_fleet_drops_its_environment(cx: &mut TestAppContext) {
+    let env = "env-1b-linked-removed";
+    let app = mount_with(cx, vec![node(env)]);
+    let gateway = Arc::new(ScriptedGateway::new(
+        env,
+        vec![case("session_pending"), held(env)],
+    ));
+    let _installed = Installed::new(env, &gateway);
+
+    let started = cx.update(|cx| app.update(cx, |app, cx| app.pair_planned_for_test(env, cx)));
+    assert!(started, "the planner pairs {env}");
+    until_answered(cx, &gateway, 1);
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.set_fleet_for_test(OrbitFleet::from_targets(Vec::new(), None));
+            app.drop_unplanned_for_test();
+        });
+    });
+    assert!(!read(cx, &app, |app| app.pairing_for_test(env)));
+    run_for(cx, PAST_A_POLL);
+
+    assert_eq!(gateway.seen(), vec![Seen::session(env)], "no late poll");
+    let (bearer, held, failures, waking) = read(cx, &app, |app| {
+        (
+            app.orbit.sessions.bearer_for(env).map(str::to_owned),
+            app.linked_generation_for_test(env),
+            app.pair_failures_for_test(env),
+            app.orbit.waking_instance_id,
+        )
+    });
+    assert_eq!(bearer, None, "no bearer is kept");
+    assert_eq!(held, None, "no linked connection");
+    assert_eq!(failures, None, "a stopped read is not a failure");
+    assert_eq!(waking, None, "no Instance is woken");
+}
+
+/// A fleet update that still lists the environment leaves its read alone: it polls again and
+/// connects, as an untouched read does.
+#[gpui_kit::test]
+fn a_linked_read_still_wanted_after_a_fleet_update_connects(cx: &mut TestAppContext) {
+    let (env, other) = ("env-1b-linked-kept", "env-1b-linked-other");
+    let app = mount_with(cx, vec![node(env), node(other)]);
+    let gateway = Arc::new(ScriptedGateway::new(
+        env,
+        vec![case("session_pending"), held(env)],
+    ));
+    let _installed = Installed::new(env, &gateway);
+
+    let started = cx.update(|cx| app.update(cx, |app, cx| app.pair_planned_for_test(env, cx)));
+    assert!(started, "the planner pairs {env}");
+    until_answered(cx, &gateway, 1);
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.set_fleet_for_test(OrbitFleet::from_targets(vec![node(env)], None));
+            app.drop_unplanned_for_test();
+        });
+    });
+    assert!(read(cx, &app, |app| app.pairing_for_test(env)));
+    settle(cx, &app, |app| !app.pairing_for_test(env));
+
+    assert_eq!(gateway.seen(), vec![Seen::session(env), Seen::session(env)]);
+    let (bearer, held) = read(cx, &app, |app| {
+        (
+            app.orbit.sessions.bearer_for(env).map(str::to_owned),
+            app.linked_generation_for_test(env),
+        )
+    });
+    assert_eq!(bearer.as_deref(), Some(CANARY));
+    assert!(held.is_some(), "the linked connection starts");
+}
+
+/// The environment is removed while its first read waits on the Gateway, then listed again and
+/// paired again at once: the stopped read is no attempt to wait out. Removal stopped the first
+/// read before its refusal was answered, so nothing backs the environment off or ends the newer
+/// read; the newer read connects, once.
+#[gpui_kit::test]
+fn a_readded_environment_ignores_its_removed_reads_late_answer(cx: &mut TestAppContext) {
+    let env = "env-1b-linked-readded";
+    let app = mount_with(cx, vec![node(env)]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let gateway = Arc::new(
+        ScriptedGateway::new(env, vec![denied(), case("session_pending"), held(env)])
+            .gated(Arc::clone(&gate)),
+    );
+    let _installed = Installed::new(env, &gateway);
+
+    let started = cx.update(|cx| app.update(cx, |app, cx| app.pair_planned_for_test(env, cx)));
+    assert!(started, "the planner pairs {env}");
+    let deadline = Instant::now() + SETTLE;
+    while gateway.seen().is_empty() {
+        assert!(Instant::now() < deadline, "the read did not start");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.set_fleet_for_test(OrbitFleet::from_targets(Vec::new(), None));
+            app.drop_unplanned_for_test();
+            app.set_fleet_for_test(OrbitFleet::from_targets(vec![node(env)], None));
+        });
+    });
+    let started = cx.update(|cx| app.update(cx, |app, cx| app.pair_planned_for_test(env, cx)));
+    assert!(started, "the planner pairs {env} again");
+    until_answered(cx, &gateway, 1);
+    // Removing the environment stopped the first read before its refusal was answered, so
+    // opening its gate now, while the new read waits out its pending answer, delivers nothing.
+    gate.notify_one();
+    run_for(cx, Duration::from_millis(300));
+    let (pairing, failures) = read(cx, &app, |app| {
+        (app.pairing_for_test(env), app.pair_failures_for_test(env))
+    });
+    assert!(pairing, "the newer read is still held");
+    assert_eq!(failures, None, "nothing backs the environment off");
+
+    settle(cx, &app, |app| !app.pairing_for_test(env));
+    assert_eq!(
+        gateway.seen(),
+        vec![Seen::session(env), Seen::session(env), Seen::session(env)]
+    );
+    assert_eq!(
+        gateway.answered(),
+        2,
+        "the removed read never took its answer"
+    );
+    let (bearer, held, failures) = read(cx, &app, |app| {
+        (
+            app.orbit.sessions.bearer_for(env).map(str::to_owned),
+            app.linked_generation_for_test(env),
+            app.pair_failures_for_test(env),
+        )
+    });
+    assert_eq!(bearer.as_deref(), Some(CANARY));
+    assert!(held.is_some(), "one linked connection starts");
+    assert_eq!(failures, None);
+}
+
+/// A target read and a linked read are out, both told the session is pending, when the user
+/// picks a target with a saved bearer in Settings. That connection replaces the primary: both
+/// reads stop polling, keep no bearer and connect nothing; the chosen target stays.
+#[gpui_kit::test]
+fn a_new_primary_stops_the_reads_it_replaces(cx: &mut TestAppContext) {
+    let (target, linked, chosen) = (
+        "env-1b-replace-target",
+        "env-1b-replace-linked",
+        "env-1b-replace-chosen",
+    );
+    let app = mount_with(cx, vec![node(target), node(linked), node(chosen)]);
+    let target_gateway = Arc::new(ScriptedGateway::new(
+        target,
+        vec![case("session_pending"), held(target)],
+    ));
+    let linked_gateway = Arc::new(ScriptedGateway::new(
+        linked,
+        vec![case("session_pending"), held(linked)],
+    ));
+    let _target = Installed::new(target, &target_gateway);
+    let _linked = Installed::new(linked, &linked_gateway);
+
+    let started = cx.update(|cx| app.update(cx, |app, cx| app.pair_planned_for_test(linked, cx)));
+    assert!(started, "the planner pairs {linked}");
+    start_target(cx, &app, target, &target_gateway);
+    until_answered(cx, &target_gateway, 1);
+    until_answered(cx, &linked_gateway, 1);
+    let id = chosen.to_owned();
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.orbit
+                .sessions
+                .record_bearer(chosen, SILENT_URL, chosen, "synthetic-saved-bearer");
+            app.connect_orbit_target(id, cx);
+        });
+    });
+    run_for(cx, PAST_A_POLL);
+
+    assert_eq!(
+        target_gateway.seen(),
+        vec![Seen::session(target)],
+        "no late poll"
+    );
+    assert_eq!(
+        linked_gateway.seen(),
+        vec![Seen::session(linked)],
+        "no late poll"
+    );
+    let (target_bearer, linked_bearer, held, pairing, active) = read(cx, &app, |app| {
+        (
+            app.orbit.sessions.bearer_for(target).map(str::to_owned),
+            app.orbit.sessions.bearer_for(linked).map(str::to_owned),
+            app.linked_generation_for_test(linked),
+            app.pairing_for_test(linked),
+            app.orbit.active_server_id.clone(),
+        )
+    });
+    assert_eq!(target_bearer, None);
+    assert_eq!(linked_bearer, None);
+    assert_eq!(held, None);
+    assert!(!pairing);
+    assert_eq!(active.as_deref(), Some(chosen), "the chosen target stays");
+}
+
+/// The user picks target A, whose session is pending, then target B. A's read stops polling at
+/// once; B's read connects B.
+#[gpui_kit::test]
+fn a_replaced_target_read_stops_polling(cx: &mut TestAppContext) {
+    let (first, second) = ("env-1b-target-stop-first", "env-1b-target-stop-second");
+    let app = mount_with(cx, vec![node(first), node(second)]);
+    let first_gateway = Arc::new(ScriptedGateway::new(
+        first,
+        vec![case("session_pending"), held(first)],
+    ));
+    let second_gate = Arc::new(tokio::sync::Notify::new());
+    let second_gateway =
+        Arc::new(ScriptedGateway::new(second, vec![held(second)]).gated(Arc::clone(&second_gate)));
+    let _first = Installed::new(first, &first_gateway);
+    let _second = Installed::new(second, &second_gateway);
+
+    start_target(cx, &app, first, &first_gateway);
+    until_answered(cx, &first_gateway, 1);
+    start_target(cx, &app, second, &second_gateway);
+    run_for(cx, PAST_A_POLL);
+    assert_eq!(
+        first_gateway.seen(),
+        vec![Seen::session(first)],
+        "no late poll"
+    );
+
+    second_gate.notify_one();
+    settle(cx, &app, |app| {
+        app.orbit.active_server_id.as_deref() == Some(second)
+    });
+    assert_eq!(
+        read(cx, &app, |app| app
+            .orbit
+            .sessions
+            .bearer_for(first)
+            .map(str::to_owned)),
+        None
+    );
+    assert_eq!(second_gateway.seen(), vec![Seen::session(second)]);
+}
+
+/// Access to a linked environment is lost while its read waits on the Gateway, then given back
+/// and the environment paired again. Removal stopped the lost read before its session, with its
+/// own synthetic bearer, was answered: that session is never received or kept and never replaces
+/// the new connection, so re-adding cannot reuse a stale bearer.
+#[gpui_kit::test]
+fn a_readded_environment_never_keeps_its_removed_reads_bearer(cx: &mut TestAppContext) {
+    let env = "env-1b-linked-stale";
+    let stale = "synthetic-stale-bearer";
+    let app = mount_with(cx, vec![node(env)]);
+    let (status, mut late) = held(env);
+    late["data"]["access_token"] = json!(stale);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let gateway = Arc::new(
+        ScriptedGateway::new(env, vec![(status, late), held(env)]).gated(Arc::clone(&gate)),
+    );
+    let _installed = Installed::new(env, &gateway);
+
+    let started = cx.update(|cx| app.update(cx, |app, cx| app.pair_planned_for_test(env, cx)));
+    assert!(started, "the planner pairs {env}");
+    let deadline = Instant::now() + SETTLE;
+    while gateway.seen().is_empty() {
+        assert!(Instant::now() < deadline, "the read did not start");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.set_fleet_for_test(OrbitFleet::from_targets(Vec::new(), None));
+            app.drop_unplanned_for_test();
+            app.set_fleet_for_test(OrbitFleet::from_targets(vec![node(env)], None));
+        });
+    });
+    let started = cx.update(|cx| app.update(cx, |app, cx| app.pair_planned_for_test(env, cx)));
+    assert!(started, "the planner pairs {env} again");
+    settle(cx, &app, |app| !app.pairing_for_test(env));
+    let connected = read(cx, &app, |app| app.linked_generation_for_test(env));
+    assert!(connected.is_some(), "the new read connects");
+
+    // The lost read was stopped, so opening its gate delivers nothing.
+    gate.notify_one();
+    run_for(cx, Duration::from_millis(300));
+    let (bearer, held) = read(cx, &app, |app| {
+        (
+            app.orbit.sessions.bearer_for(env).map(str::to_owned),
+            app.linked_generation_for_test(env),
+        )
+    });
+    assert_eq!(
+        bearer.as_deref(),
+        Some(CANARY),
+        "the stale bearer is never kept"
+    );
+    assert_eq!(held, connected, "the connection is not replaced");
+    assert_eq!(
+        gateway.answered(),
+        1,
+        "the removed read never took its answer"
     );
 }
