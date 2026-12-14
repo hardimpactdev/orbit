@@ -12,6 +12,7 @@
 //! - Quiet `↑` / `↓` buttons above and below the rail step between adjacent user turns.
 
 use conn_theme::Tokens;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     AnimationExt as _, AnyElement, Context, FontWeight, InteractiveElement, IntoElement,
     MouseButton, ParentElement, SharedString, SpringAnimation, SpringConfig,
@@ -105,6 +106,7 @@ pub(super) fn render_toc_overlay(
                     .child(
                         div()
                             .id("chat-toc-load")
+                            .test_support()
                             .a11y_button("chat.toc.load", "Show all prompts")
                             .cursor_pointer()
                             .flex()
@@ -191,6 +193,7 @@ pub(super) fn render_toc_overlay(
     let rail_height = (sampled.len() as f32) * TICK_ROW_HEIGHT_PX;
     let mut ticks_stack = div()
         .id("chat-toc-rail")
+        .test_support()
         .a11y(
             gpui_kit::Role::Navigation,
             "chat.toc",
@@ -236,6 +239,7 @@ pub(super) fn render_toc_overlay(
                     "chat-toc-tick-{}",
                     entry.turn_number
                 )))
+                .test_support()
                 .a11y_button(
                     SharedString::from(format!("chat.toc.tick.{}", entry.turn_number)),
                     format!("Turn {}: {}", entry.turn_number, entry.preview),

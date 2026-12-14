@@ -309,6 +309,19 @@ fn use_store(cx: &mut TestAppContext, app: &Entity<ConnApp>, store: &ImageStore)
 }
 
 fn open_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>, id: &str, thread: ThreadState) {
+    // Let the first device read finish before injecting rows into the thread it owns.
+    if cx.read(|cx| app.read(cx).thread(id).is_none()) {
+        cx.update(|cx| app.update(cx, |app, cx| app.select_thread(id, cx)));
+        let start = Instant::now();
+        while cx.read(|cx| app.read(cx).thread(id).is_none()) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "thread never opened"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_thread_for_test(id.to_owned(), thread, cx)

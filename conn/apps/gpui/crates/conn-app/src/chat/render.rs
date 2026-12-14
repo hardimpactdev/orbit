@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use conn_state::{NoticeLevel, TimelineEntry};
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -942,6 +943,7 @@ impl Render for ChatView {
             let timeline_bounds = Rc::clone(&self.timeline_bounds);
             let mut container = div()
                 .id("chat-timeline-scroll")
+                .test_support()
                 .a11y(
                     gpui_kit::Role::Log,
                     "chat.timeline",
