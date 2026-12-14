@@ -54,15 +54,6 @@ async fn dispatch(engine: &SqliteEngine, command: Value) {
 /// Creates the thread and starts its first turn. The run's commit writes the outbox row.
 async fn start_turn(engine: &SqliteEngine, thread: &str) {
     let signal = engine.thread_push_signal().unwrap();
-    begin_turn(engine, thread).await;
-    tokio::time::timeout(Duration::from_secs(5), signal.notified())
-        .await
-        .expect("the first run's commit writes a thread push row");
-}
-
-/// Creates the thread and starts its first turn, without waiting for the row. Use it where a
-/// drain task already waits on the engine's signal.
-async fn begin_turn(engine: &SqliteEngine, thread: &str) {
     dispatch(
         engine,
         json!({
@@ -84,6 +75,9 @@ async fn begin_turn(engine: &SqliteEngine, thread: &str) {
         }),
     )
     .await;
+    tokio::time::timeout(Duration::from_secs(5), signal.notified())
+        .await
+        .expect("the first run's commit writes a thread push row");
 }
 
 /// A sender that records each thread and answers from a script, then with success.
@@ -91,7 +85,6 @@ async fn begin_turn(engine: &SqliteEngine, thread: &str) {
 struct FakeSender {
     sent: Mutex<Vec<NewThread>>,
     answers: Mutex<VecDeque<Result<(), SendError>>>,
-    arrived: tokio::sync::Notify,
 }
 
 impl FakeSender {
@@ -111,7 +104,6 @@ impl ThreadSender for FakeSender {
     fn record(&self, thread: NewThread) -> BoxFuture<'static, Result<(), SendError>> {
         self.sent.lock().unwrap().push(thread);
         let answer = self.answers.lock().unwrap().pop_front().unwrap_or(Ok(()));
-        self.arrived.notify_one();
         Box::pin(std::future::ready(answer))
     }
 }
@@ -263,26 +255,100 @@ async fn a_new_title_is_pushed_again() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn the_drain_task_wakes_on_a_new_thread() {
+async fn retired_index_keeps_retries_and_latest_titles_across_restart() {
     let dir = TempDir::new();
     let clock = Arc::new(ManualClock::at(T0));
-    let engine = Arc::new(open(&dir, &clock));
-    let sender = FakeSender::answering(vec![]);
-    let task = spawn(
-        engine.clone(),
-        sender.clone(),
-        registered(true),
-        "env-1".into(),
-    )
-    .unwrap();
-    let arrived = sender.arrived.notified();
-    // Only the drain task waits on the engine's signal, as in the server.
-    begin_turn(&engine, "t1").await;
-    tokio::time::timeout(Duration::from_secs(5), arrived)
+    let engine = open(&dir, &clock);
+    start_turn(&engine, "old").await;
+    let failing = FakeSender::answering(vec![transient()]);
+    drain_once(&engine, failing.as_ref(), &registered(true), "env-1")
         .await
-        .expect("the drain task sends the new thread");
-    assert_eq!(sender.sent(), [thread("t1", "Fix the build")]);
-    task.abort();
+        .unwrap();
+    engine.shutdown().await;
+    drop(engine);
+    clock.advance(Duration::from_secs(2));
+
+    let sender = FakeSender::answering(vec![]);
+    let engine = Arc::new(open(&dir, &clock));
+    for connected in [false, true] {
+        assert!(
+            spawn(
+                engine.clone(),
+                sender.clone(),
+                registered(connected),
+                "env-1".into()
+            )
+            .is_none()
+        );
+    }
+    let mut shell = engine
+        .subscribe_shell(from_json(json!({})).unwrap())
+        .await
+        .unwrap();
+    start_turn(&engine, "new").await;
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.metadata.update", "commandId": "new:rename", "threadId": "new",
+            "title": "Renamed",
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let item = shell.recv().await.unwrap().ok().unwrap();
+            let event = serde_json::to_value(item).unwrap();
+            if event["kind"] == "thread.updated" && event["thread"]["title"] == "Renamed" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("rename reaches a shell subscriber");
+    drop(shell);
+    engine.shutdown().await;
+    drop(engine);
+
+    let engine = Arc::new(open(&dir, &clock));
+    assert!(
+        spawn(
+            engine.clone(),
+            sender.clone(),
+            registered(true),
+            "env-1".into()
+        )
+        .is_none()
+    );
+    let rows = engine
+        .thread_push_due(engine.now_millis(), 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].thread_id.as_str(), rows[0].attempts), ("old", 1));
+    assert_eq!(
+        (rows[1].thread_id.as_str(), rows[1].title.as_str()),
+        ("new", "Renamed")
+    );
+    let mut reconnected = engine
+        .subscribe_shell(from_json(json!({})).unwrap())
+        .await
+        .unwrap();
+    let snapshot = serde_json::to_value(reconnected.recv().await.unwrap().ok().unwrap()).unwrap();
+    assert!(
+        snapshot["snapshot"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["title"] == "Renamed")
+    );
+    assert!(sender.sent().is_empty());
+
+    // Simulate the old binary on this disposable database with a recording sender.
+    let pass = drain_once(&engine, sender.as_ref(), &registered(true), "env-1")
+        .await
+        .unwrap();
+    assert_eq!(pass.sent, 2);
+    assert_eq!(sender.sent()[1], thread("new", "Renamed"));
 }
 
 #[test]

@@ -1,7 +1,7 @@
-//! Tells the Orbit Gateway about a host thread, so the Gateway's thread librarian can file it
-//! within seconds (`POST /api/v1/conn/environments/{environment}/threads`, route
-//! `conn:thread:record`). Every thread is created through a Conn Server and the Gateway never
-//! polls a host, so this push is the only way the Gateway learns of a thread.
+//! Legacy host title delivery. Hub retired its general thread index. Keep the local outbox
+//! current for rollback, but never start its worker, even after registration or restart.
+//! Project filing and ordinary thread events use separate paths.
+//! The following describes the old sender retained for compatibility tests.
 //!
 //! - The engine writes one row per thread to `thread_push_outbox` in the commit that starts the
 //!   thread's first run, and again when its title changes (`conn-engine/src/thread_push.rs`).
@@ -264,15 +264,19 @@ pub async fn drain_once(
     Ok(pass)
 }
 
-/// Drains the outbox for as long as the server runs: at start (rows left from before a
-/// restart), after each commit that wrote a row, and when a retry comes due. Starts nothing
-/// when the engine has thread pushes off.
+/// Keep the legacy worker dormant. Restoring it resumes delivery of retained rows
+/// at startup, on commit and when retries come due.
 pub fn spawn(
     engine: Arc<SqliteEngine>,
     sender: Arc<dyn ThreadSender>,
     registered: Registered,
     environment_id: String,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    // Stop before either registration branch. The old unregistered branch discards rows.
+    const GENERAL_THREAD_INDEX_SUPPORTED: bool = false;
+    if !GENERAL_THREAD_INDEX_SUPPORTED {
+        return None;
+    }
     let signal = engine.thread_push_signal()?;
     Some(tokio::spawn(async move {
         loop {

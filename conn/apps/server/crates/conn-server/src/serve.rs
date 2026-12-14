@@ -378,8 +378,7 @@ pub async fn serve_with_instances(
     config.idle_session = session_idle;
     config.host = Some(host.clone());
     config.turn_observer = Some(host.clone());
-    // A native host tells the Orbit Gateway of each new thread (`thread_push.rs`); a container
-    // server and an inert copy do not.
+    // Keep native rollback rows current without sending them to the retired index.
     config.thread_push = !inert && provision.is_none();
     config.checkpoints = !inert;
     config.recover_runs = !inert;
