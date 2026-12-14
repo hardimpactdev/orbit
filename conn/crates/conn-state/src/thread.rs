@@ -1,3 +1,5 @@
+mod history;
+use history::{Direction, History};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -822,6 +824,11 @@ pub struct ThreadState {
     pub has_more_history: bool,
     /// True while an on-demand earlier-history page request is in flight.
     pub loading_earlier: bool,
+    /// The retained window ends before the live tail.
+    pub has_newer_history: bool,
+    /// A newer page or a replacement window is pending.
+    pub loading_newer: bool,
+    history: History,
     active_provider_thread_id: Option<String>,
     /// The thread's own record: from the projection, then each thread-level event's payload
     /// (`thread.model-selection-updated`, `thread.metadata-updated`, `thread.provider-switched`,
@@ -1414,6 +1421,10 @@ impl ThreadState {
         }
         self.entries = entries;
         self.history_cursor = cursor;
+        self.history = History::default();
+        self.has_newer_history = false;
+        self.loading_newer = false;
+        self.note_first_page();
         self.has_more_history = false;
         self.loading_earlier = false;
         // The caller may still set `has_more_history`: keep the deletes an older page needs.
@@ -1438,40 +1449,30 @@ impl ThreadState {
             Some(snapshot.snapshot_sequence),
             snapshot.history_cursor.flatten(),
         );
-        self.has_more_history = snapshot.has_more_history.unwrap_or(false);
+        self.bound_snapshot(snapshot.has_more_history.unwrap_or(false));
         self.loading_earlier = false;
         self.prune_schedule_calls();
     }
 
-    /// Prepends one older history page returned by `GET /api/orchestration/threads/:id/history`
-    /// ahead of existing timeline entries, deduplicating by entry ID and updating pagination
-    /// metadata (`history_cursor`, `has_more_history`, `loading_earlier`).
-    ///
-    /// Returns the number of newly prepended [`TimelineEntry`] rows.
-    pub fn prepend_history_page(
+    fn merge_history(
         &mut self,
         page: conn_contract::OrchestrationV2ThreadHistoryPage,
+        direction: Direction,
     ) -> usize {
+        let had_tail = !self.entries.is_empty();
         let existing_ids: HashSet<String> = self
             .entries
             .iter()
             .map(|entry| entry.id().to_owned())
             .collect();
 
-        // The page's subagent records: a card far up the thread needs its model and status.
-        for sub in page.subagents.iter().flatten() {
-            self.subagent_models
-                .entry(sub.id.clone())
-                .or_insert_with(|| SubagentModel::from_subagent(sub));
-            self.subagents
-                .entry(sub.id.clone())
-                .or_insert_with(|| SubagentRecord::from_subagent(sub));
-        }
         let mut rows = page.items;
         rows.sort_by_key(|row| row.position);
 
-        let mut prepended = Vec::with_capacity(rows.len());
-        let mut prepended_index: HashMap<String, usize> = HashMap::with_capacity(rows.len());
+        let first = rows.first().map(|row| row.source_item_id.clone());
+        let last = rows.last().map(|row| row.source_item_id.clone());
+        let mut incoming = Vec::with_capacity(rows.len());
+        let mut incoming_index: HashMap<String, usize> = HashMap::with_capacity(rows.len());
         let mut older_calls: Vec<(String, ScheduleCall)> = Vec::new();
 
         for row in rows {
@@ -1532,28 +1533,54 @@ impl ThreadState {
             if let Some((id, place)) = place {
                 self.places.entry(id).or_insert(place);
             }
-            if let Some(&idx) = prepended_index.get(entry.id()) {
-                prepended[idx] = entry;
+            if let Some(&idx) = incoming_index.get(entry.id()) {
+                incoming[idx] = entry;
             } else {
-                let idx = prepended.len();
-                prepended_index.insert(entry.id().to_owned(), idx);
-                prepended.push(entry);
+                let idx = incoming.len();
+                incoming_index.insert(entry.id().to_owned(), idx);
+                incoming.push(entry);
             }
         }
 
         self.schedule_calls.observe_older(older_calls);
-        let prepended_count = prepended.len();
-        if prepended_count > 0 {
-            prepended.append(&mut self.entries);
-            self.entries = prepended;
+        let incoming_count = incoming.len();
+        if direction == Direction::Newer {
+            self.entries.append(&mut incoming);
+        } else if incoming_count > 0 {
+            incoming.append(&mut self.entries);
+            self.entries = incoming;
         }
-
-        self.history_cursor = page.next_cursor;
-        self.has_more_history = page.has_more_history;
-        self.loading_earlier = false;
+        let direction = if !had_tail {
+            Direction::Replace
+        } else {
+            direction
+        };
+        if direction != Direction::Newer {
+            self.history.before = first.filter(|_| incoming_count == 0);
+        }
+        if direction != Direction::Older {
+            self.history.after =
+                last.filter(|_| incoming_count == 0 && page.has_newer == Some(true));
+        }
+        self.finish_page(
+            direction,
+            incoming_count,
+            page.next_cursor,
+            page.has_more_history,
+            page.has_newer.unwrap_or(false),
+        );
+        // The page's subagent records: a card far up the thread needs its model and status.
+        for sub in page.subagents.iter().flatten() {
+            self.subagent_models
+                .entry(sub.id.clone())
+                .or_insert_with(|| SubagentModel::from_subagent(sub));
+            self.subagents
+                .entry(sub.id.clone())
+                .or_insert_with(|| SubagentRecord::from_subagent(sub));
+        }
         self.prune_schedule_calls();
         self.revision = next_revision();
-        prepended_count
+        incoming_count
     }
 
     /// Applies one `subscribeThread` stream item.
@@ -1575,18 +1602,25 @@ impl ThreadState {
                     Some(snapshot.snapshot_sequence),
                     snapshot.history_cursor.flatten(),
                 );
-                self.has_more_history = snapshot.has_more_history.unwrap_or(false);
+                self.bound_snapshot(snapshot.has_more_history.unwrap_or(false));
                 self.loading_earlier = false;
                 self.prune_schedule_calls();
                 true
             }
             ThreadStreamItem::Event(event_item) => {
                 self.advance_sequence(event_item.sequence);
-                self.apply_domain_event(event_item.event)
+                let before = self.entries.len();
+                let changed = self.apply_domain_event(event_item.event);
+                self.bound_live(before);
+                changed
             }
             ThreadStreamItem::Event2(event_item) => {
                 self.advance_sequence(event_item.sequence);
-                self.apply_fallback_event(&event_item.event.r#type, event_item.event.payload)
+                let before = self.entries.len();
+                let changed =
+                    self.apply_fallback_event(&event_item.event.r#type, event_item.event.payload);
+                self.bound_live(before);
+                changed
             }
         }
     }
@@ -1731,6 +1765,9 @@ impl ThreadState {
     /// Reconciles `TimelineEntry::QueuedUser` entries at the bottom of `self.entries` against
     /// tracked `runs` and `messages`, matching Conn's `deriveThreadQueueWorkflowState`.
     fn reconcile_queued_runs(&mut self, allow_placeholder: bool) -> bool {
+        if self.has_newer_history {
+            return false;
+        }
         let mut queued_runs: Vec<&TrackedRun> = self
             .runs
             .values()
@@ -1931,6 +1968,9 @@ impl ThreadState {
             }
             DomainEvent::TurnItemUpdated(ev) => {
                 let item_id = turn_item_id(&ev.payload).to_owned();
+                if self.outside_window(&item_id, turn_item_ordinal(&ev.payload)) {
+                    return false;
+                }
                 let (item_run_id, item_message_id) = match &ev.payload {
                     TurnItem::UserMessage(i) => (i.run_id.clone(), Some(i.message_id.clone())),
                     _ => (None, None),
@@ -2110,6 +2150,9 @@ impl ThreadState {
                     }
                     _ => return false,
                 }
+            }
+            if self.has_newer_history {
+                return false;
             }
             let is_thinking = event_type.contains("reasoning") || event_type.contains("thinking");
             let new_entry = if is_thinking {

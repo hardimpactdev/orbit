@@ -1,0 +1,372 @@
+use super::*;
+
+struct Transcript {
+    id: String,
+    snapshot: Value,
+    event: Value,
+}
+
+impl Transcript {
+    fn new() -> Self {
+        let items = stream("thread_turn_stream.json");
+        let snapshot = items[0].clone();
+        let id = snapshot["projection"]["thread"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let event = items
+            .into_iter()
+            .find(|i| i["event"]["type"] == "turn-item.updated")
+            .unwrap_or_else(|| panic!("assistant event"));
+        Self {
+            id,
+            snapshot,
+            event,
+        }
+    }
+
+    fn item(&self, n: usize) -> Value {
+        let mut row = self.event["event"]["payload"].clone();
+        row["id"] = json!(format!("item-{n}"));
+        row["ordinal"] = json!(n * 10);
+        row["runId"] = json!(format!("run-{}", n / 7));
+        row["messageId"] = json!(format!("message-{n}"));
+        row["text"] = json!(format!("Reply {n}"));
+        row
+    }
+
+    fn page(&self, range: std::ops::Range<usize>, newer: bool) -> OrchestrationV2ThreadHistoryPage {
+        let cursor = (range.start > 0).then(|| format!("cursor-{}", range.start));
+        let items: Vec<_> = range
+            .map(|n| {
+                json!({"position":n, "visibility":"local", "sourceThreadId":self.id,
+            "sourceItemId":format!("item-{n}"), "item": self.item(n)})
+            })
+            .collect();
+        from_json(
+            json!({"snapshotSequence":9_000_000, "items":items, "hasMoreHistory": cursor.is_some(),
+            "nextCursor":cursor, "hasNewer":newer}),
+        )
+        .unwrap_or_else(|e| panic!("history page: {e}"))
+    }
+
+    fn snapshot(&self, engine: &mut Engine, range: std::ops::Range<usize>) {
+        let page = self.page(range, false);
+        let mut snapshot = self.snapshot.clone();
+        snapshot["snapshotSequence"] = json!(9_000_000);
+        snapshot["projection"]["visibleTurnItems"] = json!(page.items);
+        snapshot["historyCursor"] = json!(page.next_cursor);
+        snapshot["hasMoreHistory"] = json!(page.has_more_history);
+        engine.handle(
+            &self.id,
+            from_json(snapshot).unwrap_or_else(|e| panic!("snapshot: {e}")),
+        );
+    }
+
+    fn send(&self, engine: &mut Engine, n: usize) {
+        let mut event = self.event.clone();
+        event["sequence"] = json!(9_000_001 + n);
+        event["event"]["payload"] = self.item(n);
+        engine.handle(
+            &self.id,
+            from_json(event).unwrap_or_else(|e| panic!("event: {e}")),
+        );
+    }
+
+    fn check(&self, engine: &Engine) -> std::ops::Range<usize> {
+        let state = engine
+            .thread(&self.id)
+            .unwrap_or_else(|| panic!("open thread"));
+        let ids = state
+            .entries
+            .iter()
+            .map(|e| {
+                e.id()
+                    .trim_start_matches("item-")
+                    .parse::<usize>()
+                    .unwrap_or_else(|_| panic!("bad id {}", e.id()))
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            !ids.is_empty() && ids.len() <= 225,
+            "bounded rows: {}",
+            ids.len()
+        );
+        assert!(
+            ids.windows(2).all(|pair| pair[0] + 1 == pair[1]),
+            "gap or overlap: {ids:?}"
+        );
+        assert!(state.entry_timings.len() <= 225, "bounded metadata");
+        assert_eq!(state.has_more_history, ids[0] != 0, "older edge");
+        ids[0]..ids[0] + ids.len()
+    }
+}
+
+async fn answer(pending: Option<Pending>) -> Option<Window> {
+    pending
+        .unwrap_or_else(|| panic!("request started"))
+        .await
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[tokio::test]
+async fn offline_reopen_seek_and_scroll_both_ways_without_gaps() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let path = dir.path().join("history.sqlite3");
+    let t = Transcript::new();
+    let id = &t.id;
+    let mut first = engine(&path, Settings::default()).await;
+    open(&mut first, id).await;
+    t.snapshot(&mut first, 0..40);
+    for n in 40..3000 {
+        t.send(&mut first, n);
+    }
+    assert_eq!(t.check(&first).end, 3000);
+    first.flush().await;
+    drop(first);
+    let mut e = engine(&path, Settings::default()).await;
+    open(&mut e, id).await;
+    assert_eq!(t.check(&e), 2925..3000, "one device page on cold open");
+    for _ in 0..45 {
+        let old = t.check(&e);
+        if old.start == 0 {
+            break;
+        }
+        let window = answer(e.older(id)).await;
+        assert!(e.finish_older(id, window) > 0, "older page at {old:?}");
+        assert!(t.check(&e).start < old.start);
+    }
+    assert_eq!(t.check(&e).start, 0);
+    for _ in 0..45 {
+        let old = t.check(&e);
+        if old.end == 3000 {
+            break;
+        }
+        let window = answer(e.newer(id)).await;
+        assert!(e.finish_newer(id, window) > 0, "newer page at {old:?}");
+        assert!(t.check(&e).end > old.end);
+    }
+    assert_eq!(t.check(&e).end, 3000);
+    assert!(e.newer(id).is_none());
+    let window = answer(e.seek(id, "item-1100")).await;
+    assert!(e.finish_seek(id, window));
+    let before = t.check(&e);
+    assert!(before.contains(&1100) && before.len() <= 75);
+    e.set_history_anchor(id, Some("item-1100"));
+    for n in 3000..3300 {
+        t.send(&mut e, n);
+    }
+    assert_eq!(t.check(&e), before, "live events cannot cross a gap");
+    let window = answer(e.latest(id)).await;
+    assert!(e.finish_seek(id, window));
+    assert_eq!(t.check(&e), 3225..3300);
+    e.set_history_anchor(id, Some("item-3233"));
+    for n in 3300..3900 {
+        t.send(&mut e, n);
+    }
+    assert!(t.check(&e).contains(&3233));
+    assert!(e.thread(id).is_some_and(|s| s.has_newer_history));
+    e.flush().await;
+}
+
+#[tokio::test]
+async fn late_page_failure_retry_and_rollback_preserve_the_right_window() {
+    let t = Transcript::new();
+    let id = &t.id;
+    let mut e = engine(Path::new(db::IN_MEMORY), Settings::default()).await;
+    open(&mut e, id).await;
+    t.snapshot(&mut e, 0..75);
+    let late_failure = answer(e.seek(id, "offline-miss")).await;
+    e.close_thread(id);
+    open(&mut e, id).await;
+    let old = answer(e.seek(id, "item-20")).await;
+    assert!(!e.finish_seek(id, late_failure));
+    assert!(e.thread(id).is_some_and(|s| s.loading_newer));
+    e.close_thread(id);
+    open(&mut e, id).await;
+    let current = answer(e.seek(id, "item-65")).await;
+    assert!(!e.finish_seek(id, old));
+    assert!(e.thread(id).is_some_and(|s| s.loading_newer));
+    assert!(e.finish_seek(id, current));
+    let before = t.check(&e);
+    let miss = answer(e.seek(id, "offline-miss")).await;
+    assert!(!e.finish_seek(id, miss));
+    assert_eq!(t.check(&e), before);
+    let retry = answer(e.seek(id, "item-2")).await;
+    assert!(e.finish_seek(id, retry));
+    let newer = answer(e.newer(id)).await;
+    e.reset(id);
+    assert_eq!(e.finish_newer(id, newer), 0);
+    assert!(e.newer(id).is_none());
+    t.snapshot(&mut e, 0..8);
+    assert_eq!(t.check(&e), 0..8);
+    assert!(e.newer(id).is_none());
+}
+
+#[tokio::test]
+async fn sparse_server_ranges_do_not_bridge_a_gap_or_move_the_resume_cursor() {
+    let t = Transcript::new();
+    let id = &t.id;
+    let mut e = engine(Path::new(db::IN_MEMORY), Settings::default()).await;
+    t.snapshot(&mut e, 400..425);
+    e.flush().await;
+    for (range, edge) in [
+        (100..120, None),
+        (80..100, Some(1000.)),
+        (120..140, Some(1190.)),
+        (370..400, Some(4000.)),
+    ] {
+        let mut page = t.page(range, true);
+        page.snapshot_sequence += 10;
+        e.write(id, page_write(id, &page, edge).unwrap_or_default());
+        e.flush().await;
+    }
+    open(&mut e, id).await;
+    assert_eq!(t.check(&e), 370..425);
+    assert_eq!(e.cursor(id), Some(9_000_000));
+    let seek = answer(e.seek(id, "item-110")).await;
+    assert!(e.finish_seek(id, seek));
+    assert_eq!(t.check(&e), 80..140);
+    assert_eq!(
+        e.thread(id).and_then(|s| s.history_cursor.as_deref()),
+        Some("cursor-80")
+    );
+    let miss = answer(e.newer(id)).await;
+    assert_eq!(
+        e.finish_newer(id, miss),
+        0,
+        "the missing range needs a server request"
+    );
+    assert_eq!(t.check(&e), 80..140);
+    t.snapshot(&mut e, 0..5);
+    let miss = answer(e.seek(id, "item-110")).await;
+    assert!(!e.finish_seek(id, miss), "snapshot invalidates sparse rows");
+}
+
+/// A device with only the tail, reading a distant prompt over HTTP, then
+/// revisiting the same range without the server.
+#[tokio::test]
+async fn server_seek_retry_edges_and_legacy_fallback() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let t = Transcript::new();
+    let mut legacy = t.page(380..400, false);
+    legacy.has_newer = None;
+    let mut inherited = t.page(50..70, true);
+    for row in &mut inherited.items {
+        row.source_thread_id = "parent".into();
+        row.visibility = conn_contract::OrchestrationV2ProjectedTurnItemVisibility::Inherited;
+    }
+    let responses = [
+        (
+            "aroundItemId=item-110",
+            "503 Service Unavailable",
+            Value::Null,
+        ),
+        (
+            "aroundItemId=item-110",
+            "200 OK",
+            json!(t.page(100..120, true)),
+        ),
+        ("cursor=cursor-100", "200 OK", json!(t.page(80..100, true))),
+        (
+            "afterItemId=item-119",
+            "200 OK",
+            json!(t.page(120..140, true)),
+        ),
+        ("aroundItemId=item-60", "200 OK", json!(inherited)),
+        ("afterItemId=item-69", "200 OK", json!(legacy)),
+        (
+            "aroundItemId=removed",
+            "400 Bad Request",
+            json!({"error":"invalid_history_cursor"}),
+        ),
+    ];
+    let server = tokio::spawn(async move {
+        for (expected, status, body) in responses {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap_or_else(|e| panic!("{e}"));
+                let mut buf = [0; 4096];
+                let len = stream.read(&mut buf).await.unwrap_or_default();
+                let request = String::from_utf8_lossy(&buf[..len]);
+                if !request.contains("/history?") {
+                    continue;
+                }
+                assert!(
+                    request.contains(&format!("/history?{expected} ")),
+                    "expected {expected}"
+                );
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}"));
+                break;
+            }
+        }
+    });
+    let config = conn_client::ServerConfig {
+        http_base_url: url::Url::parse(&format!("http://{addr}")).unwrap_or_else(|e| panic!("{e}")),
+        credential: conn_client::Credential::Bearer("test".into()),
+    };
+    let connection = Connection::start(config, &tokio::runtime::Handle::current()).0;
+    let mut e = Engine::open_in_memory("env", connection, Settings::default())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let id = &t.id;
+    t.snapshot(&mut e, 380..400);
+    open(&mut e, id).await;
+    for success in [false, true] {
+        let reply = answer(e.seek(id, "item-110")).await;
+        assert_eq!(e.finish_seek(id, reply), success);
+        assert_eq!(t.check(&e), if success { 100..120 } else { 380..400 });
+    }
+    let reply = answer(e.older(id)).await;
+    assert_eq!(e.finish_older(id, reply), 20);
+    let reply = answer(e.newer(id)).await;
+    assert_eq!(e.finish_newer(id, reply), 20);
+    assert_eq!(t.check(&e), 80..140);
+    let reply = answer(e.seek(id, "item-60")).await;
+    assert!(e.finish_seek(id, reply));
+    assert_eq!(t.check(&e), 50..70);
+    let reply = answer(e.newer(id)).await;
+    assert_eq!(e.finish_newer(id, reply), 20);
+    assert_eq!(
+        t.check(&e),
+        380..400,
+        "legacy server returned unrelated rows"
+    );
+    let reply = answer(e.seek(id, "removed")).await;
+    assert!(e.finish_seek(id, reply));
+    assert_eq!(t.check(&e), 380..400, "deleted anchor");
+    server.await.unwrap_or_else(|e| panic!("{e}"));
+    let reply = answer(e.seek(id, "item-110")).await;
+    assert!(e.finish_seek(id, reply));
+    assert_eq!(t.check(&e), 80..140, "offline return");
+}
+
+#[tokio::test]
+async fn legacy_oversized_snapshot_can_page_back_on_device() {
+    let t = Transcript::new();
+    let id = &t.id;
+    let mut e = engine(Path::new(db::IN_MEMORY), Settings::default()).await;
+    open(&mut e, id).await;
+    t.snapshot(&mut e, 0..800);
+    let state = e.thread(id).unwrap_or_else(|| panic!("held"));
+    assert_eq!(state.entries.len(), 500);
+    assert_eq!(state.entry_timings.len(), 500);
+    assert_eq!(state.older_item_id(), Some("item-300"));
+    let older = answer(e.older(id)).await;
+    assert_eq!(e.finish_older(id, older), 75);
+    assert_eq!(
+        e.thread(id).and_then(ThreadState::older_item_id),
+        Some("item-225")
+    );
+}

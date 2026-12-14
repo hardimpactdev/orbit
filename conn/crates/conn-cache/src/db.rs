@@ -16,7 +16,7 @@ use crate::rows::{self, Row};
 
 /// Bumped when the tables change; an older file is dropped and refetched (`open`), except a
 /// version [`open_file`] upgrades in place.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS rows (
@@ -28,6 +28,10 @@ CREATE INDEX IF NOT EXISTS rows_timeline ON rows(env, thread, ord) WHERE ord IS 
 CREATE INDEX IF NOT EXISTS rows_by_run ON rows(env, thread, kind, run);
 CREATE INDEX IF NOT EXISTS rows_control_run ON rows(env, thread, run) WHERE ord IS NULL;
 CREATE INDEX IF NOT EXISTS rows_control_live ON rows(env, thread) WHERE ord IS NULL AND live = 1;
+CREATE TABLE IF NOT EXISTS history_ranges (
+  env TEXT NOT NULL, thread TEXT NOT NULL, lo REAL NOT NULL, hi REAL NOT NULL, older TEXT,
+  PRIMARY KEY (env, thread, lo)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS rows_visible_id ON rows(env, thread, json_extract(body, '$.item.id')) WHERE kind = 'visible';
 CREATE TABLE IF NOT EXISTS threads (
   env TEXT NOT NULL, thread TEXT NOT NULL,
   cursor INTEGER, older TEXT, record TEXT,
@@ -61,9 +65,32 @@ pub struct ThreadIndex {
     pub floor: Option<f64>,
 }
 
+/// A continuous stretch of the timeline. Only disconnected stretches before
+/// the live tail need an index entry. Their bodies use the same rows table.
+#[derive(Debug)]
+pub(crate) struct Span {
+    pub rows: Vec<Row>,
+    pub lo: f64,
+    pub hi: f64,
+    pub older: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Read {
+    Latest,
+    Before(f64),
+    Older(String),
+    Newer(String),
+    Around(String),
+}
+
 /// A window of stored rows, oldest first.
 #[derive(Debug, Default)]
 pub struct Window {
+    pub(crate) request: u64,
+    pub(crate) boundary: Option<f64>,
+    pub(crate) newer: bool,
+    pub(crate) latest: bool,
     pub(crate) record: Value,
     pub(crate) timeline: Vec<Row>,
     pub(crate) control: Vec<Row>,
@@ -71,16 +98,9 @@ pub struct Window {
     pub(crate) more_local: bool,
     pub(crate) older: Option<String>,
     pub(crate) cursor: Option<i64>,
-    /// An older server page, drawn as sent instead of `timeline` and `control`.
-    pub(crate) page: Option<ServerPage>,
-}
-
-/// A server history page is shown, never stored, so it never becomes rows.
-#[derive(Debug)]
-pub(crate) struct ServerPage {
-    /// The place its oldest row would have as a row ([`rows::page_floor`]).
-    pub floor: Option<f64>,
-    pub page: OrchestrationV2ThreadHistoryPage,
+    /// Use the original typed reply for display and queue its rows only on acceptance.
+    pub(crate) page: Option<OrchestrationV2ThreadHistoryPage>,
+    pub(crate) store: Option<ThreadWrite>,
 }
 
 /// One thread's pending write. Later changes of the same row replace earlier ones.
@@ -88,6 +108,10 @@ pub(crate) struct ServerPage {
 pub(crate) struct ThreadWrite {
     /// Drop the thread's rows first: a fresh window.
     pub reset: bool,
+    pub spans: Vec<Span>,
+    /// Late edits below the original stream floor can update an already
+    /// paged-in row but must not insert a new row across a gap.
+    pub edits: HashMap<String, Row>,
     /// Drop the thread from the device.
     pub forget: bool,
     pub rows: HashMap<(String, String), Option<Row>>,
@@ -114,6 +138,8 @@ impl ThreadWrite {
             };
             return;
         }
+        self.edits.extend(later.edits);
+        self.spans.extend(later.spans);
         self.rows.extend(later.rows);
         if later.record.is_some() {
             self.record = later.record;
@@ -248,10 +274,10 @@ async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         .fetch_one(&pool)
         .await?;
     if version != SCHEMA_VERSION {
-        // Version 2 only added indexes: `SCHEMA` creates them, and the rows stay.
-        if version != 1 {
+        // Versions 2 and 3 only add indexes and a table. Keep existing rows.
+        if !matches!(version, 1 | 2) {
             pool.execute(
-                "DROP TABLE IF EXISTS rows; DROP TABLE IF EXISTS threads;
+                "DROP TABLE IF EXISTS history_ranges; DROP TABLE IF EXISTS rows; DROP TABLE IF EXISTS threads;
              DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS thread_views;
              DROP TABLE IF EXISTS thread_task_links; DROP TABLE IF EXISTS thread_outlines;",
             )
@@ -305,7 +331,7 @@ async fn freelist_count(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
 }
 
 /// Opens an existing database of this schema to read, without creating or migrating it. True
-/// when it has the indexes of [`CONTROL_ROWS`]; a version 1 file reads with [`CONTROL_ROWS_SCAN`].
+/// when it has range tracking. Older files use [`CONTROL_ROWS_SCAN`].
 pub(crate) async fn open_existing(path: &Path) -> Result<(SqlitePool, bool), sqlx::Error> {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -319,8 +345,8 @@ pub(crate) async fn open_existing(path: &Path) -> Result<(SqlitePool, bool), sql
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&pool)
         .await?;
-    // Version 1 has the same tables, only fewer indexes.
-    if version != SCHEMA_VERSION && version != 1 {
+    // Versions 1 and 2 have a single continuous tail.
+    if !(1..=SCHEMA_VERSION).contains(&version) {
         pool.close().await;
         return Err(sqlx::Error::RowNotFound);
     }
@@ -333,7 +359,8 @@ pub(crate) async fn read_index(
 ) -> Result<HashMap<String, ThreadIndex>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT thread, cursor, older, record, opened_at, active_at,
-           (SELECT MIN(ord) FROM rows r WHERE r.env = t.env AND r.thread = t.thread AND r.ord IS NOT NULL)
+           (SELECT MIN(ord) FROM rows r WHERE r.env = t.env AND r.thread = t.thread AND r.ord IS NOT NULL
+            AND r.ord > COALESCE((SELECT MAX(hi) FROM history_ranges h WHERE h.env = t.env AND h.thread = t.thread), -1e300))
          FROM threads t WHERE env = ?",
     )
     .bind(env)
@@ -358,6 +385,52 @@ pub(crate) async fn read_index(
         .collect())
 }
 
+/// A page is adjacent only to the edge used to request it. Intersecting
+/// spans coalesce. A direct seek must never bridge unseen rows to the tail.
+async fn merge_span(
+    tx: &mut sqlx::SqliteConnection,
+    env: &str,
+    thread: &str,
+    mut span: Span,
+) -> Result<Option<Option<String>>, sqlx::Error> {
+    let tail: Option<f64> = sqlx::query_scalar(
+        "SELECT MIN(ord) FROM rows WHERE env = ?1 AND thread = ?2 AND ord IS NOT NULL
+         AND ord > COALESCE((SELECT MAX(hi) FROM history_ranges WHERE env = ?1 AND thread = ?2), -1e300)"
+    ).bind(env).bind(thread).fetch_one(&mut *tx).await?;
+    if tail.is_some_and(|floor| span.lo >= floor) {
+        return Ok(None);
+    }
+    let overlapping = sqlx::query(
+        "DELETE FROM history_ranges WHERE env = ? AND thread = ? AND lo <= ? AND hi >= ?
+         RETURNING lo, hi, older",
+    )
+    .bind(env)
+    .bind(thread)
+    .bind(span.hi)
+    .bind(span.lo)
+    .fetch_all(&mut *tx)
+    .await?;
+    for old in overlapping {
+        if old.get::<f64, _>(0) <= span.lo {
+            span.lo = old.get(0);
+            span.older = old.get(2);
+        }
+        span.hi = span.hi.max(old.get(1));
+    }
+    if tail.is_some_and(|floor| span.hi >= floor) {
+        return Ok(Some(span.older));
+    }
+    sqlx::query("INSERT INTO history_ranges(env, thread, lo, hi, older) VALUES (?, ?, ?, ?, ?)")
+        .bind(env)
+        .bind(thread)
+        .bind(span.lo)
+        .bind(span.hi)
+        .bind(span.older)
+        .execute(tx)
+        .await?;
+    Ok(None)
+}
+
 /// Commits a batch in one transaction. Returns each thread's committed sequence.
 pub(crate) async fn commit(
     pool: &SqlitePool,
@@ -366,8 +439,13 @@ pub(crate) async fn commit(
 ) -> Result<Vec<(String, i64)>, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut committed = vec![];
-    for (thread, write) in batch {
+    for (thread, mut write) in batch {
         if write.forget || write.reset {
+            sqlx::query("DELETE FROM history_ranges WHERE env = ? AND thread = ?")
+                .bind(env)
+                .bind(&thread)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query("DELETE FROM rows WHERE env = ? AND thread = ?")
                 .bind(env)
                 .bind(&thread)
@@ -387,6 +465,19 @@ pub(crate) async fn commit(
                 .await?;
             continue;
         }
+        for mut span in write.spans {
+            let rows = std::mem::take(&mut span.rows);
+            if let Some(cursor) = merge_span(&mut tx, env, &thread, span).await? {
+                write.older = Some(cursor);
+            }
+            // The HTTP snapshot may predate an edit already on the device.
+            // Live rows in this same transaction also win, below.
+            for row in rows {
+                sqlx::query("INSERT OR IGNORE INTO rows (env,thread,kind,id,ord,run,live,body) VALUES (?,?,?,?,?,?,?,?)")
+                    .bind(env).bind(&thread).bind(row.kind).bind(row.id).bind(row.ord)
+                    .bind(row.run).bind(row.live).bind(row.body.to_string()).execute(&mut *tx).await?;
+            }
+        }
         let seq = write.seq.unwrap_or(0);
         for ((kind, id), row) in &write.rows {
             match row {
@@ -395,17 +486,17 @@ pub(crate) async fn commit(
                         "INSERT OR REPLACE INTO rows (env, thread, kind, id, ord, run, live, seq, body)
                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     )
-                    .bind(env)
-                    .bind(&thread)
-                    .bind(kind)
-                    .bind(id)
-                    .bind(row.ord)
-                    .bind(&row.run)
-                    .bind(row.live)
-                    .bind(seq)
-                    .bind(row.body.to_string())
-                    .execute(&mut *tx)
-                    .await?;
+                        .bind(env)
+                        .bind(&thread)
+                        .bind(kind)
+                        .bind(id)
+                        .bind(row.ord)
+                        .bind(&row.run)
+                        .bind(row.live)
+                        .bind(seq)
+                        .bind(row.body.to_string())
+                        .execute(&mut *tx)
+                        .await?;
                 }
                 None => {
                     sqlx::query(
@@ -419,6 +510,11 @@ pub(crate) async fn commit(
                     .await?;
                 }
             }
+        }
+        for (id, row) in write.edits {
+            sqlx::query("UPDATE rows SET body=?, live=?, seq=? WHERE env=? AND thread=? AND kind='turnItems' AND id=?")
+                .bind(row.body.to_string()).bind(row.live).bind(seq).bind(env).bind(&thread).bind(id)
+                .execute(&mut *tx).await?;
         }
         // A whole record takes in fields that came with it; fields alone patch a stored record.
         let (record, fields) = match (write.record, write.record_fields) {
@@ -473,7 +569,10 @@ WITH wanted(kind, id) AS (
   UNION SELECT kind, id FROM rows INDEXED BY rows_control_live
     WHERE env = ?1 AND thread = ?2 AND ord IS NULL AND live = 1
   UNION SELECT kind, id FROM rows INDEXED BY rows_control_run
-    WHERE env = ?1 AND thread = ?2 AND ord IS NULL AND run IN (SELECT value FROM json_each(?4))
+    WHERE env = ?1 AND thread = ?2 AND ord IS NULL AND kind <> 'messages'
+      AND run IN (SELECT value FROM json_each(?4))
+  UNION SELECT 'runs', value FROM json_each(?4)
+  -- A single long run can contain messages well outside this page.
   UNION SELECT 'messages', value FROM json_each(?5)
   -- A queued run has no row yet: its prompt and files live in its message.
   UNION SELECT 'messages', json_extract(body, '$.userMessageId') FROM rows INDEXED BY rows_control_live
@@ -487,18 +586,36 @@ pub(crate) const CONTROL_ROWS_SCAN: &str = "
 SELECT kind, id, ord, run, live, body FROM rows
 WHERE env = ?1 AND thread = ?2 AND ord IS NULL AND (
   kind IN (SELECT value FROM json_each(?3)) OR live = 1
-  OR run IN (SELECT value FROM json_each(?4))
+  OR (kind <> 'messages' AND run IN (SELECT value FROM json_each(?4)))
+  OR (kind = 'runs' AND id IN (SELECT value FROM json_each(?4)))
   OR (kind = 'messages' AND id IN (SELECT value FROM json_each(?5)))
   OR (kind = 'messages' AND id IN (SELECT json_extract(body, '$.userMessageId')
       FROM rows WHERE env = ?1 AND thread = ?2 AND kind = 'runs' AND live = 1)))";
 
 /// The newest window of a thread's stored rows older than `before` (all when `None`), and the
-/// control rows it needs: runs, requests and sessions whole; the rest of its runs, or live.
+/// control rows in scope or still live.
 pub(crate) async fn read_window(
     pool: &SqlitePool,
     env: &str,
     thread: &str,
     before: Option<f64>,
+    indexed: bool,
+) -> Result<Option<Window>, sqlx::Error> {
+    read_page(
+        pool,
+        env,
+        thread,
+        &before.map_or(Read::Latest, Read::Before),
+        indexed,
+    )
+    .await
+}
+
+pub(crate) async fn read_page(
+    pool: &SqlitePool,
+    env: &str,
+    thread: &str,
+    read: &Read,
     indexed: bool,
 ) -> Result<Option<Window>, sqlx::Error> {
     let head =
@@ -514,22 +631,88 @@ pub(crate) async fn read_window(
     let Some(record) = record.and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
         return Ok(None);
     };
-    let newest = sqlx::query(
-        "SELECT kind, id, ord, run, live, body FROM rows
-         WHERE env = ? AND thread = ? AND ord IS NOT NULL AND ord < ?
-         ORDER BY ord DESC LIMIT ?",
-    )
-    .bind(env)
-    .bind(thread)
-    .bind(before.unwrap_or(f64::MAX))
-    .bind((MAX_ROWS + 1) as i64)
-    .fetch_all(pool)
-    .await?;
-    let newest: Vec<(Row, usize)> = newest.iter().filter_map(stored_row).collect();
-    let take = rows::window_len(&newest, MIN_ROWS, MIN_TURNS, MAX_ROWS, MAX_BYTES);
-    let more_local = newest.len() > take;
-    let mut timeline: Vec<Row> = newest.into_iter().take(take).map(|(row, _)| row).collect();
-    timeline.reverse();
+    let boundary = match read {
+        Read::Latest => None,
+        Read::Before(ord) => Some(*ord),
+        Read::Older(id) | Read::Newer(id) | Read::Around(id) => {
+            let ord = sqlx::query_scalar::<_, f64>(
+                "SELECT ord FROM rows WHERE env = ?1 AND thread = ?2 AND kind = 'turnItems' AND id = ?3
+                 UNION ALL SELECT ord FROM rows WHERE env = ?1 AND thread = ?2 AND kind = 'visible'
+                    AND json_extract(body, '$.item.id') = ?3 LIMIT 1"
+            ).bind(env).bind(thread).bind(id).fetch_optional(pool).await?;
+            if ord.is_none() {
+                return Ok(None);
+            }
+            ord
+        }
+    };
+    let mut older = head.get(1);
+    let mut lo = f64::MIN;
+    let mut hi = f64::MAX;
+    if indexed {
+        let span = sqlx::query(
+            "SELECT lo,hi,older FROM history_ranges WHERE env = ? AND thread = ? AND lo <= ?
+             ORDER BY lo DESC LIMIT 1",
+        )
+        .bind(env)
+        .bind(thread)
+        .bind(boundary.unwrap_or(f64::MAX))
+        .fetch_optional(pool)
+        .await?;
+        if let Some(span) = span {
+            let end: f64 = span.get(1);
+            if boundary.is_some_and(|ord| ord <= end) {
+                lo = span.get(0);
+                hi = end;
+                older = span.get(2);
+            } else {
+                lo = end.next_up();
+            }
+        }
+    }
+    let pivot = boundary.unwrap_or(f64::MAX);
+    let around = matches!(read, Read::Around(_));
+    let forward = matches!(read, Read::Newer(_));
+    let mut timeline = vec![];
+    let mut more_local = forward;
+    let mut newer = hi < f64::MAX;
+    for ascending in [false, true] {
+        if !around && ascending != forward {
+            continue;
+        }
+        let query = if ascending {
+            "SELECT kind,id,ord,run,live,body FROM rows WHERE env=? AND thread=? AND ord > ? AND ord <= ?
+             ORDER BY ord ASC LIMIT ?"
+        } else {
+            "SELECT kind,id,ord,run,live,body FROM rows WHERE env=? AND thread=? AND ord < ? AND ord >= ?
+             ORDER BY ord DESC LIMIT ?"
+        };
+        let limit = if around { MAX_ROWS / 2 } else { MAX_ROWS };
+        let edge = if around && !ascending {
+            pivot.next_up()
+        } else {
+            pivot
+        };
+        let found = sqlx::query(query)
+            .bind(env)
+            .bind(thread)
+            .bind(edge)
+            .bind(if ascending { hi } else { lo })
+            .bind((limit + 1) as i64)
+            .fetch_all(pool)
+            .await?;
+        let rows: Vec<_> = found.iter().filter_map(stored_row).collect();
+        let take = rows::window_len(&rows, MIN_ROWS, MIN_TURNS, limit, MAX_BYTES);
+        if ascending {
+            newer |= rows.len() > take;
+        } else {
+            more_local = rows.len() > take;
+        }
+        timeline.extend(rows.into_iter().take(take).map(|(row, _)| row));
+        if !ascending {
+            timeline.reverse();
+        }
+    }
 
     let mut runs: Vec<String> = timeline.iter().filter_map(|row| row.run.clone()).collect();
     runs.sort();
@@ -539,7 +722,7 @@ pub(crate) async fn read_window(
         .filter_map(|row| row.body["messageId"].as_str())
         .collect();
     let cohort = serde_json::to_string(&runs).unwrap_or_default();
-    let control = if before.is_none() {
+    let control = if matches!(read, Read::Latest) {
         let attempts: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM rows WHERE env = ? AND thread = ? AND kind = 'attempts'
              AND run IN (SELECT value FROM json_each(?))",
@@ -585,9 +768,14 @@ pub(crate) async fn read_window(
             .map(|(row, _)| row)
             .collect(),
         more_local,
-        older: head.get(1),
+        older,
+        newer,
+        boundary,
+        latest: matches!(read, Read::Latest),
+        request: 0,
         cursor: head.get(2),
         page: None,
+        store: None,
     }))
 }
 
