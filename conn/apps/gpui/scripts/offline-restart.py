@@ -219,6 +219,10 @@ def append_turns(engine, child, start, end):
 
 def prove_outline(client, thread):
     client.call({"cmd": "select", "id": thread})
+    first = wait_for_dump(client, lambda d: d["selected"] == thread and d["timeline"]
+                          and d["timeline"]["synchronized"], "the latest page")
+    assert first["chatMetrics"]["tocTurns"] < 701
+    client.call({"cmd": "toc-open", "open": True})
     initial = wait_for_dump(client, lambda d: d["selected"] == thread and d["timeline"]
                             and d["timeline"]["synchronized"] and d["chatMetrics"]["tocTurns"] == 701,
                             "the selected thread's 701-prompt server outline")

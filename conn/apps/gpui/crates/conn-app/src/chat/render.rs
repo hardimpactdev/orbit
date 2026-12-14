@@ -263,6 +263,16 @@ impl ChatView {
             .text_color(destructive)
             .child(icons::icon(icons::ERROR_CIRCLE, 15.0, destructive))
             .child(div().flex_1().min_w_0().child(message.to_owned()))
+            .when(message == super::navigation::HISTORY_ERROR, |banner| {
+                banner.child(
+                    div()
+                        .id("chat-history-retry")
+                        .a11y_button("chat.history.retry", "Retry loading messages")
+                        .cursor_pointer()
+                        .child("Retry")
+                        .on_click(cx.listener(|view, _, _, cx| view.retry_history(cx))),
+                )
+            })
             .child(
                 div()
                     .id("chat-error-banner-dismiss")
@@ -926,7 +936,8 @@ impl Render for ChatView {
 
             let active_toc = self.active_toc_index();
             let hovered_slot = self.toc_hovered_slot.or(self.toc_pinned_slot);
-            let show_latest_pill = self.anchored_prompt.is_some() || !self.is_at_bottom();
+            let show_latest_pill =
+                self.loading_newer || self.anchored_prompt.is_some() || !self.is_at_bottom();
 
             let timeline_bounds = Rc::clone(&self.timeline_bounds);
             let mut container = div()
@@ -980,6 +991,7 @@ impl Render for ChatView {
 
             if let Some(toc_overlay) = toc::render_toc_overlay(
                 self.toc_entries(),
+                self.whole_outline.is_none() && (self.has_more_history || self.has_newer_history),
                 active_toc,
                 hovered_slot,
                 &self.tokens,

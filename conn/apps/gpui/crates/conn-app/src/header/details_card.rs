@@ -244,6 +244,7 @@ pub(crate) struct DetailsCardProps<'a> {
     /// The shell row, else the open thread's record (`ThreadRecord::resolve`).
     pub(crate) thread: ThreadRecord<'a>,
     pub(crate) task_links: Option<&'a conn_state::ThreadTaskLinks>,
+    pub(crate) can_load_task_links: bool,
     /// The thread's timeline: its `subagent` rows list the children on other environments.
     pub(crate) timeline: Option<&'a ThreadState>,
     /// Names the models of child agents.
@@ -425,42 +426,61 @@ pub(crate) fn render_thread_details_card(
         body = body.child(vc);
     }
 
-    let mut tasks_section = None;
+    let mut tasks_section = section(
+        "thread-details.linked-tasks",
+        "Linked tasks",
+        Some("Tasks".into()),
+        true,
+        None,
+        tokens,
+    );
     for (&id, title) in props.task_links.into_iter().flat_map(|tasks| &tasks.links) {
-        let rows = tasks_section.take().unwrap_or_else(|| {
-            section(
-                "thread-details.linked-tasks",
-                "Linked tasks",
-                Some("Tasks".into()),
-                true,
-                None,
-                tokens,
-            )
-        });
         let text = format!("#{id} · {title}");
         let hover = hsla(tokens.shell_highlight);
-        tasks_section = Some(
-            rows.child(
-                row_base(SharedString::from(format!("details-task-{id}")), tokens)
-                    .a11y_button(format!("thread-details.task.{id}"), text.clone())
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .conn_tooltip(title.to_owned(), tokens)
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        app.toggle_thread_details(window, cx);
-                        app.open_task_in_panel(id, cx);
-                    }))
-                    .child(icons::concept(
-                        "superhero/checklist.svg",
-                        ICON_PX,
-                        hsla(tokens.muted_foreground),
-                    ))
-                    .child(label(text))
-                    .test_support(),
-            ),
+        tasks_section = tasks_section.child(
+            row_base(SharedString::from(format!("details-task-{id}")), tokens)
+                .a11y_button(format!("thread-details.task.{id}"), text.clone())
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .conn_tooltip(title.to_owned(), tokens)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.toggle_thread_details(window, cx);
+                    app.open_task_in_panel(id, cx);
+                }))
+                .child(icons::concept(
+                    "superhero/checklist.svg",
+                    ICON_PX,
+                    hsla(tokens.muted_foreground),
+                ))
+                .child(label(text))
+                .test_support(),
         );
     }
-    body = body.when_some(tasks_section, |el, rows| el.child(rows));
+    if props.can_load_task_links {
+        let loading = props.state.task_history.is_some();
+        let title = if loading {
+            "Checking older messages…"
+        } else {
+            "Check older messages for tasks"
+        };
+        tasks_section = tasks_section.child(
+            row_base("details-older-tasks", tokens)
+                .a11y_button("thread-details.tasks.older", title)
+                .when(!loading, |row| {
+                    row.cursor_pointer().on_click(cx.listener(|app, _, _, cx| {
+                        app.load_older_task_links(cx);
+                    }))
+                })
+                .child(label(title))
+                .test_support(),
+        );
+    }
+    if props
+        .task_links
+        .is_some_and(|links| !links.links.is_empty() || props.can_load_task_links)
+    {
+        body = body.child(tasks_section);
+    }
 
     // Automations section (auto-hidden when nothing is bound and there is no error).
     let bound = bound_tasks(&props.state.tasks, thread.id());

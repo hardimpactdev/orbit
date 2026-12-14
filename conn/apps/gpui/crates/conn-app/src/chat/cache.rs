@@ -120,6 +120,21 @@ pub(super) enum VirtualItem {
 }
 
 impl VirtualItem {
+    /// Source entries covered by this list item, excluding synthetic rows.
+    pub(super) fn rows(&self) -> Option<std::ops::Range<usize>> {
+        match self {
+            Self::User { row_idx, .. }
+            | Self::Assistant { row_idx, .. }
+            | Self::Approval { row_idx }
+            | Self::Card { row_idx }
+            | Self::Notice { row_idx } => Some(*row_idx..*row_idx + 1),
+            Self::WorkGroup {
+                row_start, row_end, ..
+            } => Some(*row_start..*row_end),
+            _ => None,
+        }
+    }
+
     /// Stable identity key used to detect prefix preservation for `ListState::splice`.
     pub(super) fn stable_key(&self, rows: &[CachedRow]) -> String {
         match self {
@@ -767,20 +782,7 @@ impl RowCache {
         }
 
         let item_run_id = |item: &VirtualItem| -> Option<&str> {
-            let id = match item {
-                VirtualItem::User { row_idx, .. }
-                | VirtualItem::Assistant { row_idx, .. }
-                | VirtualItem::Approval { row_idx }
-                | VirtualItem::Card { row_idx }
-                | VirtualItem::Notice { row_idx } => rows[*row_idx].entry.id(),
-                VirtualItem::WorkGroup { row_end, .. } => {
-                    rows.get(row_end.saturating_sub(1))?.entry.id()
-                }
-                VirtualItem::LoadEarlier { .. }
-                | VirtualItem::ChangedFiles { .. }
-                | VirtualItem::WorktreeSetup { .. }
-                | VirtualItem::Working => return None,
-            };
+            let id = rows[item.rows()?.next_back()?].entry.id();
             entry_timings.get(id).and_then(|t| t.run_id.as_deref())
         };
 

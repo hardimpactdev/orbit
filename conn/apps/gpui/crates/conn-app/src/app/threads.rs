@@ -3,6 +3,10 @@
 //! holds. Without an engine (tests, the demo, or a device database that would not open) the
 //! open threads are subscribed plainly and held in `local`.
 
+mod history;
+#[cfg(test)]
+mod history_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,6 +42,7 @@ enum Opened {
 
 #[derive(Default)]
 pub(super) struct Threads {
+    history: history::History,
     /// The device database every engine shares; `None` keeps no engine.
     db: Option<PathBuf>,
     engines: HashMap<String, Slot>,
@@ -55,11 +60,11 @@ pub(super) struct Threads {
     /// Linked engines being opened off the main thread, by environment, with the generation
     /// each will get; a stop or a newer start makes the opened engine stale.
     opening: HashMap<String, u64>,
-    /// Outlines of opened threads, with the `updatedAt` each was read at.
-    outlines: HashMap<String, (String, Arc<ThreadOutline>)>,
-    outline_loading: Option<String>,
-    /// The thread and `updatedAt` whose outline read last failed, so it is not asked again.
-    outline_failed: Option<(String, String)>,
+    /// Distinguish two device reads of the same thread across a rapid switch.
+    reads: HashMap<(String, String), u64>,
+    /// Full prompt markers are requested only when using the minimap.
+    outlines: HashMap<(String, String), (String, Arc<ThreadOutline>)>,
+    outline_loading: HashSet<(String, String)>,
     /// A launched thread's first projection, drawn until its stream sends one.
     launched: Option<(
         String,
@@ -97,6 +102,8 @@ impl Threads {
         *self = Self {
             db: self.db.take(),
             generation: self.generation,
+            // The next chat sync parks the old reading position under its original server.
+            history: std::mem::take(&mut self.history),
             ..Self::default()
         };
     }
@@ -261,6 +268,7 @@ impl ConnApp {
     pub(super) fn stop_engine(&mut self, env: &str) {
         self.threads.engines.remove(env);
         self.threads.opening.remove(env);
+        self.threads.reads.retain(|(owner, _), _| owner != env);
         self.threads.synced.remove(env);
         self.threads
             .open
@@ -502,6 +510,7 @@ impl ConnApp {
             .map(|(key, _)| key.clone())
             .collect();
         for key in closing {
+            self.threads.reads.remove(&key);
             match self.threads.open.remove(&key) {
                 Some(Opened::Engine(generation)) => {
                     if let Some(slot) = self
@@ -548,6 +557,10 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         let started = Instant::now();
+        self.threads.generation = self.threads.generation.wrapping_add(1);
+        let read = self.threads.generation;
+        let key = (env.clone(), id.clone());
+        self.threads.reads.insert(key.clone(), read);
         cx.spawn(async move |this, cx| {
             let window = pending.await.ok().flatten();
             let _ = this.update(cx, |app, cx| {
@@ -559,9 +572,10 @@ impl ConnApp {
                 else {
                     return;
                 };
-                if !slot.engine.is_loading(&id) {
+                if app.threads.reads.get(&key) != Some(&read) || !slot.engine.is_loading(&id) {
                     return;
                 }
+                app.threads.reads.remove(&key);
                 slot.engine.finish_open(&id, window);
                 if let Some(state) = slot.engine.thread_mut(&id)
                     && state.sequence.is_none()
@@ -609,97 +623,6 @@ impl ConnApp {
         }
     }
 
-    /// Asks for the selected thread's older rows: the engine reads the device, then the
-    /// server; a thread without an engine pages the server.
-    pub(super) fn load_earlier_history(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(id) = self.layout.selected_thread_id.clone() else {
-            return;
-        };
-        let env = self.thread_env(&id).map(str::to_owned);
-        if let Some((env, slot)) = env
-            .and_then(|env| self.threads.engines.get_mut(&env).map(|slot| (env, slot)))
-            .filter(|(_, slot)| slot.engine.thread(&id).is_some())
-        {
-            let Some(pending) = slot.engine.older(&id) else {
-                return;
-            };
-            let generation = slot.generation;
-            self.sync_chat(cx);
-            cx.spawn(async move |this, cx| {
-                let window = pending.await.ok().flatten();
-                let _ = this.update(cx, |app, cx| {
-                    if let Some(slot) = app
-                        .threads
-                        .engines
-                        .get_mut(&env)
-                        .filter(|slot| slot.generation == generation)
-                    {
-                        slot.engine.finish_older(&id, window);
-                    }
-                    if app.layout.selected_thread_id.as_deref() == Some(id.as_str()) {
-                        app.sync_chat(cx);
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
-        self.load_earlier_from_server(id, cx);
-    }
-
-    fn load_earlier_from_server(&mut self, id: String, cx: &mut Context<'_, Self>) {
-        let connection = self
-            .connection_for_thread(&id)
-            .filter(|_| self.thread_connected(&id));
-        let Some(thread) = self.threads.local.get_mut(&id) else {
-            return;
-        };
-        let (Some(connection), Some(cursor)) = (connection, thread.history_cursor.clone()) else {
-            thread.has_more_history = false;
-            self.sync_chat(cx);
-            return;
-        };
-        if !thread.has_more_history || thread.loading_earlier {
-            return;
-        }
-        thread.loading_earlier = true;
-        self.sync_chat(cx);
-        let generation = self.connection_gen;
-        cx.spawn(async move |this, cx| {
-            let request = cursor.clone();
-            let thread_id = id.clone();
-            let result = crate::live::RT
-                .spawn(async move {
-                    connection
-                        .fetch_thread_history_page(&thread_id, &request)
-                        .await
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.connection_gen != generation {
-                    return;
-                }
-                if let Some(thread) = app.threads.local.get_mut(&id) {
-                    thread.loading_earlier = false;
-                    match result {
-                        Ok(Ok(page)) if thread.history_cursor.as_ref() == Some(&cursor) => {
-                            thread.prepend_history_page(page);
-                        }
-                        Ok(Ok(_)) => {}
-                        Ok(Err(err)) => {
-                            eprintln!("conn-app: failed to load earlier history ({id}): {err}");
-                        }
-                        Err(err) => eprintln!("conn-app: history task failed ({id}): {err}"),
-                    }
-                }
-                if app.layout.selected_thread_id.as_deref() == Some(id.as_str()) {
-                    app.sync_chat(cx);
-                }
-            });
-        })
-        .detach();
-    }
-
     /// Notes that a linked environment's live shell synchronized, or stopped being live.
     pub(super) fn linked_shell_synced(&mut self, env: &str, synced: bool) {
         if synced {
@@ -744,31 +667,32 @@ impl ConnApp {
         }
     }
 
-    /// The selected thread's outline, read from its server when it opens and again whenever
-    /// the thread changed since.
+    /// Until the user visits the minimap, its ticks come from the current page.
     pub(super) fn cached_outline(&self, id: &str) -> Option<Arc<ThreadOutline>> {
+        let key = (self.thread_env(id)?.to_owned(), id.to_owned());
         self.threads
             .outlines
-            .get(id)
+            .get(&key)
             .map(|(_, outline)| Arc::clone(outline))
     }
 
-    pub(super) fn refresh_selected_outline(&mut self, cx: &mut Context<'_, Self>) {
-        if self.threads.outline_loading.is_some() {
-            return;
-        }
+    fn refresh_selected_outline(&mut self, cx: &mut Context<'_, Self>) {
         let Some(id) = self.layout.selected_thread_id.clone() else {
             return;
         };
+        let Some(env) = self.thread_env(&id) else {
+            return;
+        };
+        let key = (env.to_owned(), id.clone());
         let Some(stamp) = self.shell.find_thread(&id).map(|t| t.updated_at.clone()) else {
             return;
         };
         if self
             .threads
             .outlines
-            .get(&id)
+            .get(&key)
             .is_some_and(|(read, _)| *read == stamp)
-            || self.threads.outline_failed.as_ref() == Some(&(id.clone(), stamp.clone()))
+            || self.threads.outline_loading.contains(&key)
             || !self.thread_connected(&id)
         {
             return;
@@ -776,7 +700,7 @@ impl ConnApp {
         let Some(connection) = self.connection_for_thread(&id) else {
             return;
         };
-        self.threads.outline_loading = Some(id.clone());
+        self.threads.outline_loading.insert(key.clone());
         let generation = self.connection_gen;
         cx.spawn(async move |this, cx| {
             let result = connection.fetch_thread_outline(&id).await;
@@ -784,7 +708,10 @@ impl ConnApp {
                 if app.connection_gen != generation {
                     return;
                 }
-                app.threads.outline_loading = None;
+                app.threads.outline_loading.remove(&key);
+                if app.thread_env(&id) != Some(key.0.as_str()) || app.thread(&id).is_none() {
+                    return;
+                }
                 match result {
                     Ok(outline) => {
                         let markers = outline
@@ -803,75 +730,23 @@ impl ConnApp {
                             })
                             .collect();
                         // Only threads still in memory keep theirs.
-                        let held: Vec<String> = app
+                        let held: HashSet<_> = app
                             .threads
                             .outlines
                             .keys()
-                            .filter(|kept| app.thread(kept).is_some())
+                            .filter(|(_, kept)| app.thread(kept).is_some())
                             .cloned()
                             .collect();
                         app.threads.outlines.retain(|kept, _| held.contains(kept));
                         app.threads
                             .outlines
-                            .insert(id.clone(), (stamp, Arc::new(ThreadOutline::new(markers))));
+                            .insert(key, (stamp, Arc::new(ThreadOutline::new(markers))));
                         if app.layout.selected_thread_id.as_ref() == Some(&id) {
                             app.sync_chat(cx);
                         }
                     }
                     Err(err) => {
                         eprintln!("thread outline: {err}");
-                        // Not asked again until the thread changes.
-                        app.threads.outline_failed = Some((id, stamp));
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// `Jump to` a prompt the window does not hold: the server reads the rows around it.
-    pub(super) fn resolve_prompt(&mut self, prompt: &str, cx: &mut Context<'_, Self>) {
-        let Some(id) = self.layout.selected_thread_id.clone() else {
-            return;
-        };
-        if !self.thread_connected(&id) {
-            self.chat.update(cx, |chat, cx| {
-                chat.set_error(Some(crate::chat::OFFLINE_PROMPT_NOTICE.to_owned()), cx)
-            });
-            return;
-        }
-        let Some(connection) = self.connection_for_thread(&id) else {
-            return;
-        };
-        let env = self.thread_env(&id).map(str::to_owned);
-        let generation = self.connection_gen;
-        let prompt = prompt.to_owned();
-        cx.spawn(async move |this, cx| {
-            let result = connection.fetch_thread_window(&id, &prompt).await;
-            let _ = this.update(cx, |app, cx| {
-                if app.connection_gen != generation
-                    || app.thread_env(&id).map(str::to_owned) != env
-                    || app.layout.selected_thread_id.as_ref() != Some(&id)
-                    || !app.chat.read(cx).awaiting_prompt(&prompt)
-                {
-                    return;
-                }
-                match result {
-                    Ok(page) => {
-                        let mut state = ThreadState::new(&id);
-                        state.prepend_history_page(page);
-                        app.chat.update(cx, |chat, cx| {
-                            chat.show_prompt_window(&prompt, &state.entries, cx)
-                        });
-                    }
-                    Err(err) => {
-                        let message = if app.thread_connected(&id) {
-                            format!("Could not load this message: {err}")
-                        } else {
-                            crate::chat::OFFLINE_PROMPT_NOTICE.to_owned()
-                        };
-                        app.chat
-                            .update(cx, |chat, cx| chat.set_error(Some(message), cx));
                     }
                 }
             });
@@ -883,15 +758,13 @@ impl ConnApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui_tests::{
-        details_tasks::{THREAD, snapshot},
-        kitchen_sink_shell, mount_app,
-    };
+    pub(super) use crate::ui_tests::details_tasks::{THREAD, snapshot};
+    use crate::ui_tests::{kitchen_sink_shell, mount_app};
     use conn_client::{ClientEvent, Credential, ServerConfig};
     use gpui_kit::{Entity, TestAppContext};
 
-    const ENV: &str = "http://127.0.0.1:9/";
-    const OTHER: &str = "thread-failed";
+    pub(super) const ENV: &str = "http://127.0.0.1:9/";
+    pub(super) const OTHER: &str = "thread-failed";
 
     /// An app whose primary environment keeps its threads in `db`, on a server that never answers.
     fn app_on(cx: &mut TestAppContext, db: &std::path::Path) -> Entity<ConnApp> {
@@ -901,7 +774,7 @@ mod tests {
     }
 
     /// [`app_on`] before the server sent any shell item.
-    fn launch_on(cx: &mut TestAppContext, db: &std::path::Path) -> Entity<ConnApp> {
+    pub(super) fn launch_on(cx: &mut TestAppContext, db: &std::path::Path) -> Entity<ConnApp> {
         let (_, app) = mount_app(cx);
         let config = ServerConfig {
             http_base_url: url::Url::parse(ENV).expect("server URL"),
@@ -923,7 +796,7 @@ mod tests {
         app
     }
 
-    fn entry_ids(app: &ConnApp, id: &str) -> Vec<String> {
+    pub(super) fn entry_ids(app: &ConnApp, id: &str) -> Vec<String> {
         app.thread(id)
             .map(|t| t.entries.iter().map(|e| e.id().to_owned()).collect())
             .unwrap_or_default()

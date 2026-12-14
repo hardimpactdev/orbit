@@ -85,13 +85,47 @@ pub(super) fn sample_tick_indices(total: usize, active: Option<usize>) -> Vec<us
 /// Renders Conn's subtle left-edge `TimelineMinimap` with fisheye tick wave and floating preview card.
 pub(super) fn render_toc_overlay(
     toc: &[TocEntry],
+    partial: bool,
     active_toc_idx: Option<usize>,
     hovered_slot: Option<usize>,
     tokens: &Tokens,
     cx: &mut Context<'_, ChatView>,
 ) -> Option<AnyElement> {
     if toc.len() < 2 {
-        return None;
+        // A work-heavy page may contain no prompts. Keep the whole-thread index reachable.
+        return partial.then(|| {
+            conn_ui::overlay::deferred(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(12.0))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("chat-toc-load")
+                            .a11y_button("chat.toc.load", "Show all prompts")
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .size(px(NAV_BUTTON_PX))
+                            .child(icons::icon(
+                                "superhero/chevron-up.svg",
+                                11.0,
+                                hsla(tokens.muted_foreground),
+                            ))
+                            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    view.request_outline(cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|view, _, _, cx| view.request_outline(cx))),
+                    ),
+            )
+            .with_priority(2)
+            .into_any_element()
+        });
     }
 
     let sampled = sample_tick_indices(toc.len(), active_toc_idx);
@@ -299,7 +333,9 @@ pub(super) fn render_toc_overlay(
         .items_start()
         .gap(px(6.0))
         .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
-            if !*hovered {
+            if *hovered {
+                view.request_outline(cx);
+            } else {
                 view.clear_toc_hover(cx);
             }
         }))

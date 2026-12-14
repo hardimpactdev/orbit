@@ -106,7 +106,32 @@ async fn reopened_thread_opens_older_task_from_details(cx: &mut TestAppContext) 
             .iter()
             .any(|e| matches!(e, TimelineEntry::OrbitTask { .. }))
     );
+    cx.condition(&app, |app, _| app.thread_connected_for_test(THREAD))
+        .await;
     click_row(cx, window, "Toggle thread details panel", MouseButton::Left);
+    let next = |app: &ConnApp| {
+        app.selected_timeline().and_then(|state| {
+            state
+                .task_links
+                .next_page()
+                .map(|(_, cursor)| cursor.to_owned())
+        })
+    };
+    cx.read(|cx| assert_eq!(next(app.read(cx)).as_deref(), Some("recent")));
+    click_row(
+        cx,
+        window,
+        "Check older messages for tasks",
+        MouseButton::Left,
+    );
+    cx.condition(&app, |app, _| next(app).as_deref() == Some("oldest"))
+        .await;
+    click_row(
+        cx,
+        window,
+        "Check older messages for tasks",
+        MouseButton::Left,
+    );
     cx.condition(&app, |app, _| {
         app.selected_timeline()
             .is_some_and(|state| state.task_links.links.contains_key(&482))

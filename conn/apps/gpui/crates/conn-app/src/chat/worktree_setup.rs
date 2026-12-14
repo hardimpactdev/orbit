@@ -264,7 +264,7 @@ impl ChatView {
         let stats = self.cache.resync(
             &self.entry_timings,
             &self.turn_checkpoints,
-            self.working,
+            self.working && !self.has_newer_history,
             self.has_more_history,
             self.loading_earlier,
         );
