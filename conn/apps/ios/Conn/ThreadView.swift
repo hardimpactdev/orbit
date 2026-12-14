@@ -17,16 +17,13 @@ struct ThreadView: View {
 
     @Environment(\.connTheme) private var theme
     @Environment(\.dismiss) private var dismiss
-    /// The window around a prompt picked in the outline, from the server; Jump returns to live.
-    @State private var readingWindow: FfiThreadSnapshot?
+    private var readingHistory: Bool { snapshot?.hasNewer == true }
     @State private var markers: [FfiPromptMarker] = []
     @State private var outlineQuery = ""
     @State private var showsOutline = false
     @ScaledMetric(relativeTo: .body) private var feedTextSize: CGFloat = ThreadText.size
     /// The paragraph gap below a fold row, less the feed spacing the stack already adds.
     private var foldGap: CGFloat { feedTextSize * 0.85 - ThreadFeed.spacing }
-    /// The last feed shown, kept while another thread covers this one.
-    @State private var retainedSnapshot: FfiThreadSnapshot?
     private static let titleInset: CGFloat = 16 + 44 + 16
     @State private var showsDetails = false
     /// What a details row asked for, done once the sheet has gone.
@@ -34,16 +31,6 @@ struct ThreadView: View {
     /// The feed's scroll state (pinned, jump button), owned by the feed controller.
     @State private var chrome = FeedChrome()
     @State private var historyNotice: String?
-    @State private var scrollRequest: FeedScrollRequest?
-    @State private var historyRequest = UUID()
-    /// The outline's prompt the feed scrolls to once its row is drawn (`readPrompt`).
-    @State private var pendingJump: String?
-    /// The thread this view opened; when it appears again (Back from a thread opened from it),
-    /// it resumes with the turns it drew.
-    @State private var openedThread: String?
-    /// The snapshot the last request for earlier turns was made on: one request per snapshot,
-    /// so a scroll that reports the top many times asks once.
-    @State private var earlierAskedOn: String?
     /// When this thread opened, for the first-frame log.
     @State private var openedAt = Date.distantPast
     /// The open whose first frame was logged (`logFirstFrame`); a class, so body may set it.
@@ -88,21 +75,17 @@ struct ThreadView: View {
     }
 
     private var snapshot: FfiThreadSnapshot? {
-        if let readingWindow, readingWindow.threadId == threadId { return readingWindow }
         if let current = store.openThread, current.threadId == threadId { return current }
-        // Just covered by a thread opened from this one: its last feed, until `onDisappear`
-        // keeps its own copy. Without it the feed emptied for a moment and lost its place.
-        if let covered = store.coveredThread, covered.threadId == threadId { return covered }
-        // Covered by a thread opened from a link: keep the feed, so Back returns to the same spot.
-        return retainedSnapshot?.threadId == threadId ? retainedSnapshot : nil
+        // Keep only the immediately covered thread during a navigation transition.
+        return store.coveredThread?.threadId == threadId ? store.coveredThread : nil
     }
 
     private var pendingApprovals: [FfiPendingApproval] {
-        readingWindow == nil && store.status == .connected ? snapshot?.pendingApprovals ?? [] : []
+        !readingHistory && store.status == .connected ? snapshot?.pendingApprovals ?? [] : []
     }
     private var pendingQuestion: FfiPendingQuestion? {
         // A retained feed is for display while returning to its thread.
-        guard readingWindow == nil, store.status == .connected,
+        guard !readingHistory, store.status == .connected,
               let current = store.openThread, current.threadId == threadId,
               current.pendingApprovals.isEmpty else { return nil }
         return current.pendingQuestion
@@ -126,74 +109,19 @@ struct ThreadView: View {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    /// Older rows exist above the live thread; the core loads them from the device or the server.
-    private var canReadEarlier: Bool {
-        readingWindow == nil && snapshot?.hasEarlier == true
-    }
-
     private var isWorking: Bool {
         snapshot?.working == true
     }
 
     private func latest() {
-        historyRequest = UUID()
-        pendingJump = nil
-        readingWindow = nil
         historyNotice = nil
-        scrollRequest = FeedScrollRequest(target: .end)
+        store.seekHistory(threadId: threadId, target: .end)
     }
 
-    private func loadEarlier() {
-        guard canReadEarlier, let snapshot, !snapshot.loadingEarlier else { return }
-        let key = "\(snapshot.entries.first?.entryId ?? "")|\(snapshot.entries.count)|\(snapshot.earlierFailed)"
-        guard key != earlierAskedOn else { return }
-        earlierAskedOn = key
-        store.loadEarlier(threadId: threadId)
-    }
-
-    /// Scrolls to a prompt from the outline. The core draws the feed down from it, loading older
-    /// rows from the device, then the server, until it is in; when it cannot, the server's window
-    /// around the prompt shows instead.
     private func readPrompt(_ prompt: String) {
-        let request = UUID()
-        historyRequest = request
-        readingWindow = nil
         historyNotice = nil
-        Task {
-            let shown = await store.loadTo(threadId: threadId, entryId: prompt)
-            guard request == historyRequest, store.openThreadId == threadId else { return }
-            if shown {
-                pendingJump = "e:" + prompt
-            } else {
-                readWindow(prompt, request: request)
-            }
-        }
-    }
-
-    /// The prompt's row is in the feed: scroll to it.
-    private var jumpReady: Bool {
-        guard let pendingJump, let entries = store.openThread?.entries,
-              store.openThread?.threadId == threadId else { return false }
-        return entries.contains { "e:" + $0.entryId == pendingJump }
-    }
-
-    /// Shows the server's window around a prompt from the outline, apart from the live feed.
-    private func readWindow(_ prompt: String, request: UUID) {
-        guard let reader = store.offlineReader else { return }
-        let online = store.status == .connected
-        Task {
-            do {
-                let window = try await reader.promptWindow(thread: threadId, id: prompt, online: online)
-                guard request == historyRequest, store.offlineReader === reader,
-                      store.openThreadId == threadId else { return }
-                readingWindow = window
-                scrollRequest = FeedScrollRequest(target: .item("e:" + prompt))
-                historyNotice = nil
-            } catch {
-                guard request == historyRequest else { return }
-                historyNotice = error.localizedDescription
-            }
-        }
+        let place = FeedPosition(rowId: "e:" + prompt, itemId: prompt, offset: 12)
+        store.seekHistory(threadId: threadId, target: .item(place))
     }
 
     private func loadOutline() async {
@@ -215,13 +143,14 @@ struct ThreadView: View {
             rows: feedRows,
             // The stack gap and 1 pt end marker under the last row, whatever floats above the composer.
             bottomPadding: ThreadFeed.spacing + 2,
-            forceJump: readingWindow != nil,
+            forceJump: readingHistory,
             hasContent: snapshot != nil,
-            scrollRequest: scrollRequest,
+            scrollRequest: store.openThreadId == threadId ? store.feedScroll : nil,
             chrome: chrome,
             composer: AnyView(composerArea),
             floating: AnyView(floatingControl),
-            onReachTop: { loadEarlier() }
+            onPage: { store.pageHistory(threadId: threadId, newer: $0) },
+            onPosition: { store.recordPosition($0, settled: $1, threadId: threadId) }
         )
         .ignoresSafeArea()
         .background(theme.background.ignoresSafeArea())
@@ -321,15 +250,8 @@ struct ThreadView: View {
                 .task { await loadOutline() }
             }
         }
-        .onChange(of: snapshot?.loadingEarlier ?? false) { was, loading in
-            // A load ended: the next scroll to the top may ask again, even if the page drew
-            // nothing new, so paging never stops for good on an unchanged snapshot.
-            if was && !loading { earlierAskedOn = nil }
-        }
-        .onChange(of: jumpReady) { _, ready in
-            guard ready, let pendingJump else { return }
-            self.pendingJump = nil
-            scrollRequest = FeedScrollRequest(target: .item(pendingJump))
+        .onChange(of: showsOutline) { _, visible in
+            if !visible { markers.removeAll() }
         }
         .onChange(of: store.status) { _, status in
             // The feed keeps the reader's row in place on its own; freezing a copy here left the
@@ -361,9 +283,7 @@ struct ThreadView: View {
         }
         .task(id: threadId) {
             openedAt = Date()
-            let resume = openedThread == threadId
-            openedThread = threadId
-            store.openThread(threadId, resume: resume)
+            store.openThread(threadId)
         }
         .task(id: "\(threadId)|\(store.providersRevision)|\(snapshot?.modelLabel ?? "")") {
             modelPicker = await store.modelPicker(threadId: threadId)
@@ -373,8 +293,6 @@ struct ThreadView: View {
                 .presentationDetents([.large])
         }
         .onDisappear {
-            retainedSnapshot = snapshot
-            historyRequest = UUID()
             store.closeThread(threadId)
         }
     }
@@ -396,9 +314,9 @@ struct ThreadView: View {
         // What a row draws from, beyond its id: the feed re-measures and redraws a row only when
         // this changes, so updates elsewhere (a clock tick, another row streaming) leave it alone.
         let shellStamp = feedSignature(store.shell?.threads.count, store.identityEpoch, store.status == .connected)
-        func add(_ id: String, extra: CGFloat = 0, key: Int = 0,
+        func add(_ id: String, itemIds: [String] = [], extra: CGFloat = 0, key: Int = 0,
                  @ViewBuilder _ content: @escaping @MainActor () -> some View) {
-            rows.append(FeedRow(id: id, gap: ThreadFeed.spacing + extra, signature: key) {
+            rows.append(FeedRow(id: id, gap: ThreadFeed.spacing + extra, signature: key, itemIds: itemIds) {
                 AnyView(
                     content()
                         // Card edges line up with the composer's 12-point inset.
@@ -426,7 +344,7 @@ struct ThreadView: View {
             }
             return rows
         }
-        if let setup, setup.threadId == threadId, readingWindow == nil {
+        if let setup, setup.threadId == threadId, !readingHistory {
             add("worktree", key: setup.hashValue) { ThreadWorktreeCard(setup: setup) }
         }
         if snapshot.entries.isEmpty {
@@ -453,7 +371,8 @@ struct ThreadView: View {
             let inUserRun = Set(zip(items, items.dropFirst()).compactMap { pair -> String? in
                 Self.isUserMessage(pair.0) && Self.isUserMessage(pair.1) ? pair.1.id : nil
             })
-            let interactive = readingWindow == nil && store.status == .connected
+            let interactive = !readingHistory && store.status == .connected
+            var lastItem: String?
             for item in items {
                 let extra = afterFold.contains(item.id) && logRows.contains(item.id) ? -ThreadFeed.spacing
                     : afterFold.contains(item.id) ? foldGap
@@ -462,13 +381,25 @@ struct ThreadView: View {
                 case let .workGroup(group, entries):
                     let start = snapshot.activeWorkStartedAtMs
                     let offset = snapshot.serverClockOffsetMs
-                    add(item.id, extra: extra, key: feedSignature(group, entries, start, offset)) {
+                    lastItem = group.entryIds.last
+                    add(item.id, itemIds: group.entryIds, extra: extra, key: feedSignature(group, entries, start, offset)) {
                         WorkGroupCard(group: group, entries: entries, workStartedAtMs: start, clockOffsetMs: offset)
                             .equatable()
                     }
                 case let .entry(entry):
                     let detail = snapshot.feedDetails[entry.entryId]
-                    add(item.id, extra: extra, key: feedSignature(entry, detail, interactive, shellStamp)) {
+                    switch entry {
+                    case .turnCheckpoint:
+                        // The checkpoint card belongs to the preceding timeline item.
+                        break
+                    default:
+                        lastItem = entry.entryId
+                        if snapshot.delegatedTaskIds[entry.entryId] != nil,
+                           let suffix = entry.entryId.range(of: "/result/", options: .backwards) {
+                            lastItem = String(entry.entryId[..<suffix.lowerBound])
+                        }
+                    }
+                    add(item.id, itemIds: lastItem.map { [$0] } ?? [], extra: extra, key: feedSignature(entry, detail, interactive, shellStamp)) {
                         [store, threadId, onOpenThread, onTemplate] in
                         TimelineEntryRow(
                             threadId: threadId,
@@ -485,7 +416,7 @@ struct ThreadView: View {
             }
         }
 
-        if snapshot.working && store.status == .connected && pendingApprovals.isEmpty && pendingQuestion == nil {
+        if !readingHistory && snapshot.working && store.status == .connected && pendingApprovals.isEmpty && pendingQuestion == nil {
             // Mobile's live fold row and `ThinkingTimelineRow`. A running work group already
             // carries the "Working for" row; without one it stands alone.
             let running = snapshot.workGroups.contains(where: \.hasActive)
@@ -502,7 +433,7 @@ struct ThreadView: View {
         }
         // Desktop: queued messages sit at the very bottom, after the live row.
         let queued = snapshot.entries.compactMap(QueuedMessage.init)
-        if !queued.isEmpty {
+        if !readingHistory && !queued.isEmpty {
             let editBlocked = pendingQuestion != nil || !pendingApprovals.isEmpty
             let queuedEntries = snapshot.entries.filter { QueuedMessage($0) != nil }
             add("queued-messages", key: feedSignature(queuedEntries, editBlocked, shellStamp)) { [store, threadId] in
@@ -519,7 +450,7 @@ struct ThreadView: View {
             pendingApprovals: pendingApprovals,
             pendingQuestion: pendingQuestion,
             isWorking: isWorking,
-            readingHistory: readingWindow != nil,
+            readingHistory: readingHistory,
             viewHeight: viewSize.height,
             modelDriver: modelPicker?.selectedDriver,
             modelLabel: modelPicker?.selectedLabel ?? snapshot?.modelLabel,
@@ -557,11 +488,9 @@ struct ThreadView: View {
     /// tap, so it wins; "Not connected" hides "Syncing".
     private var floatingStatus: FeedFloatingControl.Status? {
         if let historyNotice { return .history(historyNotice) }
-        if readingWindow == nil, snapshot?.earlierFailed == true {
-            return .history(store.status == .connected ? "Couldn't load earlier messages." : "Reconnect to load earlier messages.")
-        }
+        if snapshot?.historyFailed == true { return .retryHistory }
         if store.showsOffline && !store.showsSavedConnectionAlert { return .offline }
-        if snapshot.map({ !$0.synchronized }) ?? false && readingWindow == nil { return .syncing }
+        if snapshot.map({ !$0.synchronized }) ?? false && !readingHistory { return .syncing }
         return nil
     }
 
@@ -570,13 +499,14 @@ struct ThreadView: View {
             chrome: chrome,
             status: floatingStatus,
             store: store,
-            onJump: { latest() }
+            onJump: { latest() },
+            onRetryHistory: { store.retryHistory(threadId: threadId) }
         )
     }
 
     private func sendDraft() {
         // Follow the end, so the sent message and the reply stay in view.
-        scrollRequest = FeedScrollRequest(target: .end)
+        latest()
         let draft = composer
         let mode: FfiSendMode = store.followUpSteers(threadId) ? .steer : .queue
         Task {
@@ -712,12 +642,14 @@ struct FeedFloatingControl: View {
         case syncing
         case offline
         case history(String)
+        case retryHistory
     }
 
     let chrome: FeedChrome
     let status: Status?
     let store: CoreStore
     let onJump: () -> Void
+    let onRetryHistory: () -> Void
     @Environment(\.connTheme) private var theme
 
     var body: some View {
@@ -781,6 +713,14 @@ struct FeedFloatingControl: View {
                 ProgressView().controlSize(.mini).tint(theme.mutedForeground)
                 Text("Syncing")
             }
+        case .retryHistory:
+            Button(action: onRetryHistory) {
+                capsule(id: "thread.historyNotice", label: "Retry loading messages") {
+                    Text("Couldn’t load messages. Retry")
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("thread.historyNotice")
         case let .history(notice):
             capsule(id: "thread.historyNotice", label: notice) {
                 Text(notice).lineLimit(2).multilineTextAlignment(.center)

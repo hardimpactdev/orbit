@@ -392,3 +392,90 @@ fn scrolled_to_the_end_shows_the_whole_last_row() {
     let gap = gap_below(&mut ctx, window, "assistant-actions-answer-1");
     assert_gap(gap, running, "actions row at the scroll end");
 }
+
+/// Replace both ends of a measured list, then leave and return. The same text should sit at
+/// the same pixel even though its virtual list index changed twice.
+#[test]
+fn history_splices_and_thread_switch_keep_the_visible_line() {
+    fn page(start: usize) -> ThreadState {
+        let mut thread = ThreadState::new("thread-selected");
+        thread.synchronized = true;
+        thread.has_more_history = true;
+        thread.has_newer_history = true;
+        thread.entries = (start..start + 48)
+            .map(|n| assistant(&format!("row-{n}"), LONG, &format!("run-{n}")))
+            .collect();
+        thread
+    }
+    let mut ctx = headless();
+    let mut first = page(32);
+    first.has_newer_history = false;
+    let (window, app) = open(&mut ctx, "dark-ocean", first);
+    let chat = ctx.update(|cx| app.read(cx).chat_for_test());
+    let saved = super::ReadingPosition {
+        item: "row-52".into(),
+        offset: px(17.),
+    };
+    ctx.update(|cx| {
+        chat.update(cx, |chat, cx| {
+            assert!(chat.restore_position(&saved), "anchor in the middle page");
+            cx.notify();
+        })
+    });
+    settle(&mut ctx, window);
+    let read = |ctx: &mut HeadlessAppContext| ctx.update(|cx| chat.read(cx).reading_position());
+    assert_eq!(read(&mut ctx), Some(saved.clone()));
+    for start in [16, 32, 48] {
+        set_thread(&mut ctx, window, &app, page(start));
+        assert_eq!(
+            read(&mut ctx),
+            Some(saved.clone()),
+            "page beginning at {start}"
+        );
+    }
+    ctx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-failed", cx)));
+    settle(&mut ctx, window);
+    ctx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
+    settle(&mut ctx, window);
+    assert_eq!(read(&mut ctx), Some(saved));
+
+    // No edge request on paint. The same list now pages in either direction on user input.
+    let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let record = requests.clone();
+    let _events = ctx.update(|cx| {
+        cx.subscribe(&chat, move |_, event: &super::ChatEvent, _| {
+            if let super::ChatEvent::History { action, .. } = event {
+                record.borrow_mut().push(action.clone());
+            }
+        })
+    });
+    settle(&mut ctx, window);
+    assert!(
+        requests.borrow().is_empty(),
+        "painting must not start a crawl"
+    );
+    for (row, delta, expected) in [
+        (48, 10., super::HistoryAction::Older),
+        (94, -10., super::HistoryAction::Newer),
+    ] {
+        ctx.update(|cx| {
+            chat.update(cx, |chat, cx| {
+                assert!(
+                    chat.restore_position(&super::ReadingPosition {
+                        item: format!("row-{row}"),
+                        offset: px(0.)
+                    }),
+                    "jump near the page edge"
+                );
+                cx.notify();
+            })
+        });
+        settle(&mut ctx, window);
+        requests.borrow_mut().clear();
+        scroll_timeline(&mut ctx, window, delta);
+        assert!(
+            requests.borrow().contains(&expected),
+            "request {expected:?} on scroll"
+        );
+    }
+}

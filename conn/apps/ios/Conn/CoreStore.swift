@@ -51,6 +51,45 @@ final class CoreStore {
     }
     private let publications: InboxPublications
     private(set) var openThread: FfiThreadSnapshot?
+    private(set) var feedScroll: FeedScrollRequest?
+    @ObservationIgnored private var position: FeedPosition?
+    @ObservationIgnored private var historyConnection: UInt64?
+    @ObservationIgnored private var pendingSeek: FeedScrollRequest?
+    @ObservationIgnored private var lastHistory: HistoryAction?
+
+    private enum HistoryAction {
+        case page(newer: Bool)
+        case seek(FeedScrollTarget)
+    }
+
+    private struct Bookmark: Codable {
+        let environment: String
+        let thread: String
+        let position: FeedPosition
+    }
+
+    private static let bookmarkKey = "workspace.feedPositions"
+
+    private var bookmarks: [Bookmark] {
+        guard let data = UserDefaults.standard.data(forKey: Self.bookmarkKey) else { return [] }
+        return (try? JSONDecoder().decode([Bookmark].self, from: data)) ?? []
+    }
+
+    /// Keep only lightweight reading positions across eviction and launches. Absence follows live.
+    private func persist(_ position: FeedPosition?, for thread: String) {
+        let environment = attachmentEnvironment
+        guard !environment.isEmpty else { return }
+        var saved = bookmarks
+        if position == nil && !saved.contains(where: { $0.environment == environment && $0.thread == thread }) { return }
+        saved.removeAll { $0.environment == environment && $0.thread == thread }
+        if let position {
+            saved.insert(Bookmark(environment: environment, thread: thread, position: position), at: 0)
+        }
+        if let data = try? JSONEncoder().encode(Array(saved.prefix(96))) {
+            UserDefaults.standard.set(data, forKey: Self.bookmarkKey)
+        }
+    }
+
     /// The last snapshot of the thread another one replaced, so a thread covered by one opened
     /// from it keeps drawing its feed (and its place) while the new one pushes over it.
     private(set) var coveredThread: FfiThreadSnapshot?
@@ -266,6 +305,7 @@ final class CoreStore {
             for key in UserDefaults.standard.dictionaryRepresentation().keys where key.hasPrefix("workspace.route.") {
                 UserDefaults.standard.removeObject(forKey: key)
             }
+            UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
             UserDefaults.standard.removeObject(forKey: "workspace.selectedTab")
             clearLinkedSessions()
             KeychainStore.clearSession(scope: scope)
@@ -560,41 +600,115 @@ final class CoreStore {
         return try core.worktreeSetup(threadId: thread)
     }
 
-    /// `resume`: the app returns to a thread it showed (Back from a thread opened from it), which
-    /// keeps the turns it drew; otherwise it opens on the newest turns.
-    func openThread(_ threadId: String, resume: Bool = false) {
+    func openThread(_ threadId: String) {
+        guard openThreadId != threadId else { return }
         perfMark(stage: "swift.open_thread_call")
-        if openThreadId != threadId {
-            if let openThread { coveredThread = openThread }
-            openThread = nil
-        }
+        if let previous = openThreadId { persist(position, for: previous) }
+        if let openThread { coveredThread = openThread }
+        openThread = nil
+        historyConnection = nil
+        pendingSeek = nil
+        lastHistory = nil
+        position = bookmarks.first { $0.environment == attachmentEnvironment && $0.thread == threadId }?.position
+        feedScroll = position.map { FeedScrollRequest(target: .item($0)) }
         Self.openLog.info("open thread=\(threadId, privacy: .public)")
         firstSnapshotLog = threadId
         openThreadId = threadId
-        // The session closes the scope's other thread, and subscribes this one now or as soon as
-        // a connection attaches.
-        if resume {
-            session?.resumeThread(threadId: threadId)
-        } else {
-            session?.openThread(threadId: threadId)
+        session?.openThread(threadId: threadId)
+    }
+
+    func recordPosition(_ visible: FeedPosition?, settled: Bool, threadId: String) {
+        guard threadId == openThreadId, pendingSeek == nil else { return }
+        if visible?.itemId != position?.itemId {
+            core?.setHistoryAnchor(threadId: threadId, entryId: visible?.itemId)
+        }
+        position = visible
+        if settled { persist(position, for: threadId) }
+    }
+
+    func pageHistory(threadId: String, newer: Bool) {
+        guard threadId == openThreadId, pendingSeek == nil, let openThread,
+              !openThread.loadingEarlier, !openThread.loadingNewer,
+              (newer ? openThread.hasNewer : openThread.hasEarlier) else { return }
+        lastHistory = .page(newer: newer)
+        if newer { core?.loadNewer(threadId: threadId) }
+        else { core?.loadEarlier(threadId: threadId) }
+    }
+
+    func seekHistory(threadId: String, target: FeedScrollTarget) {
+        guard threadId == openThreadId else { return }
+        let request = FeedScrollRequest(target: target)
+        guard let core, historyConnection != nil else {
+            // A device preview can be visible before the session attaches.
+            feedScroll = request
+            if case .end = target { position = nil }
+            return
+        }
+        lastHistory = .seek(target)
+        pendingSeek = request
+        let item: String? = if case let .item(place) = target { place.itemId } else { nil }
+        core.seekHistory(threadId: threadId, entryId: item, requestId: request.id.uuidString)
+    }
+
+    func retryHistory(threadId: String) {
+        switch lastHistory {
+        case let .page(newer): pageHistory(threadId: threadId, newer: newer)
+        case let .seek(target): seekHistory(threadId: threadId, target: target)
+        case nil: break
         }
     }
 
-    /// Older rows above the open thread; its next snapshot carries them.
-    func loadEarlier(threadId: String) {
-        core?.loadEarlier(threadId: threadId)
-    }
-
-    /// Draws the open thread down from prompt `entryId`; false when the core cannot reach it.
-    func loadTo(threadId: String, entryId: String) async -> Bool {
-        guard let core else { return false }
-        return await core.loadTo(threadId: threadId, entryId: entryId)
+    /// Match a jump to its own rows. An authoritative reset (including reconnect) may have
+    /// replaced the reader's page. Seek once, keeping the previous frame until the result.
+    private func acceptHistory(_ snapshot: FfiThreadSnapshot, connectionId: UInt64) -> Bool {
+        let id = snapshot.threadId
+        let first = historyConnection != connectionId
+        if first {
+            historyConnection = connectionId
+            pendingSeek = nil
+        }
+        if let request = pendingSeek {
+            guard snapshot.historyRequestId == request.id.uuidString else { return false }
+            pendingSeek = nil
+            if snapshot.historyFailed {
+                feedScroll = nil
+            } else {
+                if case let .item(place) = request.target,
+                   snapshot.entries.contains(where: { $0.entryId == place.itemId }) {
+                    position = place
+                    feedScroll = request
+                } else {
+                    // A deleted anchor resolves to the current tail.
+                    position = nil
+                    feedScroll = FeedScrollRequest(target: .end)
+                }
+                persist(position, for: id)
+            }
+        } else if let position {
+            let present = snapshot.entries.contains { $0.entryId == position.itemId }
+            if !present && (first || openThread?.entries.contains { $0.entryId == position.itemId } == true) {
+                seekHistory(threadId: id, target: .item(position))
+                return false
+            }
+            if first && present {
+                core?.setHistoryAnchor(threadId: id, entryId: position.itemId)
+                feedScroll = FeedScrollRequest(target: .item(position))
+            }
+        } else if first && snapshot.hasNewer {
+            seekHistory(threadId: id, target: .end)
+            return false
+        }
+        return true
     }
 
     func closeThread(_ threadId: String) {
         if openThreadId == threadId {
+            persist(position, for: threadId)
             openThreadId = nil
             openThread = nil
+            pendingSeek = nil
+            historyConnection = nil
+            feedScroll = nil
         }
         session?.closeThread(threadId: threadId)
     }
@@ -859,8 +973,7 @@ final class CoreStore {
         guard status == .connected, let core else { return }
         do {
             try await core.deleteThread(threadId: threadId)
-            // `useThreadListActions`: a deleted thread's draft goes with it.
-            drafts[.thread(threadId)] = nil
+            discardThread(threadId)
         } catch {
             lastError = error.localizedDescription
         }
@@ -942,6 +1055,8 @@ final class CoreStore {
         discardComposerDrafts()
         coldLaunchSession = nil
         if scope.isEmpty {
+            position = nil
+            UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
             clearLinkedSessions()
             Task { await PushRegistration.shared.unregister() }
         }
@@ -953,7 +1068,9 @@ final class CoreStore {
         perfMark(stage: "swift.scene_\(phase)")
         switch phase {
         case .active: session?.foreground()
-        case .background: session?.background()
+        case .background:
+            if let openThreadId { persist(position, for: openThreadId) }
+            session?.background()
         default: return
         }
         for child in linked.values { child.handleScenePhase(phase) }
@@ -1139,7 +1256,8 @@ final class CoreStore {
         guard session?.state().connectionId == connectionId else { return }
         // An equal snapshot would still re-run every view that reads the thread.
         if openThreadId == snapshot.threadId, openThread == nil { perfMark(stage: "swift.first_open_snapshot") }
-        if openThreadId == snapshot.threadId, openThread != snapshot {
+        guard openThreadId == snapshot.threadId, acceptHistory(snapshot, connectionId: connectionId) else { return }
+        if openThread != snapshot {
             logFirstSnapshot(snapshot, source: "core")
             BodyCount.tick("store.thread")
             openThread = snapshot
@@ -1156,7 +1274,16 @@ final class CoreStore {
     /// successful delete clear a draft.
     fileprivate func handleThreadDeleted(_ threadId: String, connectionId: UInt64) {
         guard session?.state().connectionId == connectionId else { return }
+        discardThread(threadId)
+    }
+
+    private func discardThread(_ threadId: String) {
         drafts[.thread(threadId)] = nil
+        if openThreadId == threadId {
+            position = nil
+            pendingSeek = nil
+        }
+        persist(nil, for: threadId)
     }
 
     fileprivate func handleError(_ message: String) {

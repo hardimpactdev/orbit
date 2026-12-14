@@ -15805,16 +15805,26 @@ fn transcript_queries_use_their_indexes() {
     assert!(!items.contains("TEMP B-TREE"), "{items}");
     let outline = plan(<crate::outline::Markers as crate::transcript::RowSink>::ITEMS_SQL);
     assert!(
-        outline.contains("thread_outline_rows") && !outline.contains("TEMP B-TREE"),
+        outline.contains("history_outline_rows") && !outline.contains("TEMP B-TREE"),
         "{outline}"
     );
-    let messages = plan(crate::outline::MESSAGE_PAGE);
-    assert!(
-        messages.contains("thread_outline_rows") && !messages.contains("TEMP B-TREE"),
-        "{messages}"
-    );
+    use crate::store::seek::{Direction, seek_sql};
+    for direction in [Direction::Older, Direction::Newer] {
+        for (view, index) in [
+            (crate::HistoryView::Messages, "thread_message_rows"),
+            (crate::HistoryView::Timeline, "history_outline_rows"),
+        ] {
+            let seek = plan(&seek_sql(direction, view, true));
+            assert!(
+                seek.contains(index)
+                    && seek.contains("(ordinal,id)")
+                    && !seek.contains("TEMP B-TREE"),
+                "{seek}"
+            );
+        }
+    }
     let interrupts = plan(crate::store::TRANSCRIPT_INTERRUPTS_SQL);
-    assert!(interrupts.contains("turn_item_interrupts"), "{interrupts}");
+    assert!(interrupts.contains("history_stops"), "{interrupts}");
     assert!(!interrupts.contains("TEMP B-TREE"), "{interrupts}");
 }
 

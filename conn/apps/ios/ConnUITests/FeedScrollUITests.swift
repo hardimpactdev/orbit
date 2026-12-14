@@ -452,9 +452,9 @@ final class FeedScrollUITests: XCTestCase {
 
     // MARK: - 10. Long thread
 
-    private func historyRequests() throws -> Int {
+    private func historyRequests(_ counter: String = "historyRequests") throws -> Int {
         let stats = try JSONSerialization.jsonObject(with: try get("stats")) as? [String: Any]
-        return stats?["historyRequests"] as? Int ?? -1
+        return try XCTUnwrap(stats?[counter] as? Int)
     }
 
     private func probeField(_ name: String) throws -> Int {
@@ -497,18 +497,19 @@ final class FeedScrollUITests: XCTestCase {
     /// A long thread opens on its newest turns and draws them without stalling: from the server,
     /// again from memory, and after a relaunch from the device.
     func test10LongThreadOpens() throws {
-        // Five turns are three rows each (prompt, folded commands, reply).
+        // The server tail holds ten turns with three rows each (prompt, folded commands, reply).
         let open = try openLong("cold")
         XCTAssertGreaterThan(open.firstMs, 0, "the feed drew rows")
         XCTAssertLessThanOrEqual(try probe().distance, 1, "opens at the end")
-        XCTAssertLessThanOrEqual(open.rows, 16, "the newest five turns, nothing older")
+        XCTAssertLessThanOrEqual(open.rows, 31, "at most the newest server page")
         XCTAssertEqual(open.pages, 0, "no older page without scrolling")
 
         app.buttons["Back"].firstMatch.tap()
         wait(1)
         let memory = try openLong("memory", launch: false)
         XCTAssertLessThanOrEqual(try probe().distance, 1, "reopens at the end")
-        XCTAssertLessThanOrEqual(memory.rows, 16, "reopened on the newest five turns")
+        XCTAssertLessThanOrEqual(memory.rows, 31, "reopened on one page")
+        XCTAssertEqual(memory.pages, 0)
 
         // Back to the inbox first, so the relaunch shows it instead of restoring the thread.
         app.buttons["Back"].firstMatch.tap()
@@ -517,19 +518,19 @@ final class FeedScrollUITests: XCTestCase {
         app.launchArguments = []
         let device = try openLong("device")
         XCTAssertLessThanOrEqual(try probe().distance, 1, "opens at the end from the device")
-        XCTAssertLessThanOrEqual(device.rows, 16, "the device copy opens on five turns too")
+        XCTAssertLessThanOrEqual(device.rows, 31, "the device copy is bounded too")
         XCTAssertEqual(device.pages, 0, "no older page without scrolling")
     }
 
     /// Back from a thread opened from a link in an older turn returns to that turn, with the
-    /// turns drawn before; it does not reopen on the newest five.
+    /// link at the same offset even if the cached page boundaries changed.
     func test12BackFromALinkedThreadKeepsThePlace() throws {
         try openLong("back")
         let feed = app.descendants(matching: .any)["thread.feed"]
         let linkText = "Open child thread 188"
         let link = app.links.matching(NSPredicate(format: "label CONTAINS %@", linkText)).firstMatch
         let text = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", linkText)).firstMatch
-        for _ in 0..<8 where !(link.exists && link.isHittable) && !(text.exists && text.isHittable) {
+        for _ in 0..<16 where !(link.exists && link.isHittable) && !(text.exists && text.isHittable) {
             feed.swipeDown(velocity: .slow)
             wait(1.0)
         }
@@ -555,37 +556,36 @@ final class FeedScrollUITests: XCTestCase {
         print("FEEDPROOF back probe=\(probeElement.value as? String ?? "")")
         XCTAssertTrue(target.waitForExistence(timeout: 10), "back on the turn with the link")
         print("FEEDPROOF back rows=\(rows)->\(back.rows) y=\(y)->\(target.frame.minY)")
-        XCTAssertEqual(back.rows, rows, "the same turns are drawn")
+        XCTAssertLessThanOrEqual(back.rows, 120)
         XCTAssertTrue(target.isHittable, "the link is still in view")
         XCTAssertEqual(target.frame.minY, y, accuracy: 30, "where it was")
     }
 
-    /// Scrolling up draws five more turns at a time, from memory first and then from the server's
-    /// pages, keeping the row in view where it was; the outline's older prompt loads down to it.
-    func test11LongThreadPagesAndJumps() throws {
-        let open = try openLong("paging")
-        let feed = app.descendants(matching: .any)["thread.feed"]
-        var counts = [open.rows]
-        var pages = [try historyRequests()]
-        for _ in 0..<8 {
-            feed.swipeDown(velocity: .fast)
-            wait(1.2)
-            counts.append(try probe().rows)
-            pages.append(try historyRequests())
-        }
-        print("FEEDPROOF long paging rows=\(counts) pages=\(pages)")
-        shot("feed-11-long-paged")
-        XCTAssertGreaterThan(counts.last ?? 0, counts.first ?? 0, "scrolling up drew older turns")
-        // Turns come in whole, five at a time (three rows a turn); the snapshot's ten turns are
-        // drawn before any server page, and each twelve-turn page serves more than one step.
-        for (rows, used) in zip(counts, pages.map { $0 - pages[0] }) {
-            XCTAssertEqual(rows % 15, 0, "whole steps of five turns: \(counts)")
-            let turns = rows / 3
-            XCTAssertLessThanOrEqual(used, max(0, turns - 10 + 11) / 12, "pages for \(turns) turns: \(pages)")
-        }
-        XCTAssertGreaterThan(pages.last ?? 0, pages[0], "past memory, the server's pages")
+    private func anchor() throws -> (item: String, offset: Int) {
+        let value = try XCTUnwrap(probeElement.value as? String)
+        let field = try XCTUnwrap(value.split(separator: " ").first { $0.hasPrefix("anchor=") })
+        let item = String(field.dropFirst("anchor=".count))
+        XCTAssertNotEqual(item, "-")
+        return (item, try probeField("off"))
+    }
 
-        // The outline's prompt 120, far past what is drawn.
+    private func assertPosition(_ expected: (item: String, offset: Int)) throws {
+        let current = try anchor()
+        XCTAssertEqual(current.item, expected.item)
+        XCTAssertEqual(Double(current.offset), Double(expected.offset), accuracy: 3)
+    }
+
+    private func checkWindow() throws {
+        let state = try probe()
+        // Up to three 75-item pages with four commands folded per six items.
+        XCTAssertLessThanOrEqual(state.rows, 120)
+        let measured = try probeField("measured")
+        XCTAssertGreaterThan(measured, 0)
+        XCTAssertLessThanOrEqual(measured, state.rows)
+        if try probeField("newer") == 1 { XCTAssertFalse(state.pinned) }
+    }
+
+    private func choosePrompt(_ number: Int) {
         app.buttons["thread.moreButton"].tap()
         let outline = app.buttons["Thread outline"]
         XCTAssertTrue(outline.waitForExistence(timeout: 5), "outline row")
@@ -593,21 +593,103 @@ final class FeedScrollUITests: XCTestCase {
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 10), "outline search")
         search.tap()
-        search.typeText("Question 120:")
-        let marker = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Question 120:")).firstMatch
+        search.typeText("Question \(number):")
+        let marker = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Question \(number):")).firstMatch
         XCTAssertTrue(marker.waitForExistence(timeout: 10), "outline marker")
-        let jumpStart = Date()
         marker.tap()
-        let prompt = app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Question 120:")).firstMatch
-        XCTAssertTrue(prompt.waitForExistence(timeout: 20), "the prompt is drawn")
-        let jumpMs = Int(Date().timeIntervalSince(jumpStart) * 1000)
+    }
+
+    func test11LongThreadPagesAndJumps() throws {
+        try openLong("paging")
+        let feed = app.descendants(matching: .any)["thread.feed"]
+        let start = try historyRequests()
+        // Move far enough to evict the live end. Repeated callbacks in a drag must coalesce.
+        for _ in 0..<24 {
+            feed.swipeDown(velocity: .fast)
+            wait(0.45)
+            try checkWindow()
+            if try historyRequests() >= start + 4 { break }
+        }
+        XCTAssertEqual(try probeField("newer"), 1)
+        XCTAssertTrue((4...6).contains(try historyRequests() - start))
+        shot("feed-11-long-paged")
+
+        let before = try historyRequests()
+        // Keep the newer paging path well clear of the pages just saved near the live tail.
+        choosePrompt(40)
+        let prompt = text("Question 40:")
+        XCTAssertTrue(prompt.waitForExistence(timeout: 10))
         wait(0.8)
-        XCTAssertTrue(prompt.isHittable, "the prompt is in view")
-        let rows = try probe().rows
-        print("FEEDPROOF long jump ms=\(jumpMs) rows=\(rows) pages=\(try historyRequests())")
+        XCTAssertTrue(prompt.isHittable)
+        XCTAssertEqual(try historyRequests() - before, 1)
+        XCTAssertEqual(try historyRequests("aroundRequests"), 1)
+        try checkWindow()
         shot("feed-11-long-jump")
-        // Back to the newest turns: the live end is still there.
-        app.buttons["thread.scrollToEnd"].tap()
-        XCTAssertTrue(text("Reply 200.").waitForExistence(timeout: 10), "the end after Jump")
+
+        for _ in 0..<24 {
+            feed.swipeUp(velocity: .fast)
+            wait(0.45)
+            try checkWindow()
+            if try historyRequests("afterRequests") >= 4 { break }
+        }
+        XCTAssertTrue((4...6).contains(try historyRequests("afterRequests")))
+        XCTAssertGreaterThanOrEqual(try probeField("changes"), 8)
+        XCTAssertLessThanOrEqual(try probeField("drift"), 1, "stable row on prepend and eviction")
+        XCTAssertTrue(jump.isHittable)
+        jump.tap()
+        XCTAssertTrue(text("Reply 200.").waitForExistence(timeout: 10))
+        wait(0.5)
+        XCTAssertTrue(try probe().pinned)
+        XCTAssertLessThanOrEqual(try probe().distance, 1)
+    }
+
+    /// Keep a partially visible row across an authoritative refresh, a visit to the inbox,
+    /// and a process restart (no parked Rust state or collection view survives).
+    func test13RestoreHistoryAfterEviction() throws {
+        try openLong("restore")
+        choosePrompt(120)
+        XCTAssertTrue(text("Question 120:").waitForExistence(timeout: 10))
+        wait(0.8)
+        drag(from: 0.62, to: 0.43)
+        wait(0.8)
+        let place = try anchor()
+        let before = try historyRequests()
+        try get("refresh-long")
+        wait(2)
+        try assertPosition(place)
+        XCTAssertLessThanOrEqual(try historyRequests() - before, 1)
+
+        app.buttons["Back"].firstMatch.tap()
+        wait(1)
+        let memory = try openLong("return", launch: false)
+        XCTAssertLessThanOrEqual(memory.pages, 1)
+        try assertPosition(place)
+
+        // This time terminate on the thread. Launch restores the saved route directly.
+        app.terminate()
+        app.launchArguments = []
+        let requests = try historyRequests()
+        app.launch()
+        try waitForRows()
+        XCTAssertTrue(jump.waitForExistence(timeout: 10))
+        wait(1)
+        XCTAssertLessThanOrEqual(try historyRequests() - requests, 1)
+        try checkWindow()
+        try assertPosition(place)
+    }
+
+    func test14RetryDistantJump() throws {
+        try openLong("retry")
+        let before = try historyRequests()
+        try get("fail-next-history")
+        choosePrompt(120)
+        let retry = app.buttons["thread.historyNotice"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 10))
+        XCTAssertEqual(try historyRequests() - before, 1)
+        XCTAssertTrue(try probe().pinned)
+        retry.tap()
+        XCTAssertTrue(text("Question 120:").waitForExistence(timeout: 10))
+        XCTAssertEqual(try historyRequests() - before, 2)
+        try checkWindow()
     }
 }

@@ -24,6 +24,7 @@ mod read_thread;
 mod receipts;
 mod schema;
 mod search;
+pub(crate) mod seek;
 mod starts;
 mod timeline;
 mod tx_read;
@@ -291,8 +292,7 @@ impl Store {
              WHERE type NOT IN ({ROW_EVENT_TYPES})"
         ))
         .map_err(err)?;
-        conn.execute_batch(crate::outline::CREATE_INDEX)
-            .map_err(err)?;
+        schema::history_index(&conn)?;
         conn.execute_batch(crate::attention::SCHEMA).map_err(err)?;
         conn.execute_batch(crate::thread_push::SCHEMA)
             .map_err(err)?;

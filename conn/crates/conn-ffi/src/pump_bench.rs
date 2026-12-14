@@ -13,8 +13,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
     CoreListener, FfiComposerLimits, FfiConnectionStatus, FfiSavedSession, FfiShellSnapshot,
-    FfiThreadSnapshot, PumpControl, PumpState, PumpStats, SessionIdentity, TAG_SUBSCRIBE_THREAD,
-    run_pump,
+    FfiThreadSnapshot, History, PumpControl, PumpState, PumpStats, SessionIdentity,
+    TAG_SUBSCRIBE_THREAD, run_pump,
 };
 use crate::types::FfiTimelineEntry;
 
@@ -922,7 +922,7 @@ fn a_saved_thread_list_keeps_the_cores_environment_name() {
     assert_ne!(activity_of(&second, "T"), Some(NeedsAttention));
 }
 
-// -- Turn window -----------------------------------------------------------------------------
+// -- History window -----------------------------------------------------------------------------
 
 /// The prompts a snapshot draws, by turn number (`turn-item:user-<n>`), oldest first.
 fn drawn_turns(snapshot: &FfiThreadSnapshot) -> Vec<usize> {
@@ -956,7 +956,7 @@ impl Turns {
             },
         );
         let template: Value = serde_json::from_str(&raw).expect("snapshot json");
-        let rows = template["projection"]["visibleTurnItems"]
+        let mut rows = template["projection"]["visibleTurnItems"]
             .as_array()
             .cloned()
             .unwrap_or_default();
@@ -965,6 +965,11 @@ impl Turns {
             .cloned()
             .unwrap_or_default();
         assert_eq!(rows.len(), turns * 5);
+        // The template comes from another thread. Model local rows with their real ordinals.
+        for row in &mut rows {
+            row["sourceThreadId"] = json!(LONG);
+            row["item"]["threadId"] = json!(LONG);
+        }
         Self {
             rows,
             messages,
@@ -999,20 +1004,41 @@ impl Turns {
         value
     }
 
-    /// The server's page before turn `before`: at most `per_page` turns.
-    fn page(&self, before: usize, per_page: usize) -> Value {
-        let from = before.saturating_sub(per_page);
-        let (rows, _) = self.slice(from, before);
-        json!({
-            "snapshotSequence": 1,
-            "items": rows,
-            "nextCursor": (from > 0).then(|| format!("before:{from}")),
+    /// Cursor, around and exclusive-after reads use the same timeline and stable ids.
+    fn page(&self, path: &str, per_page: usize) -> Option<Value> {
+        let url = url::Url::parse(&format!("http://localhost{path}")).ok()?;
+        let (key, value) = url.query_pairs().next()?;
+        let limit = per_page * 5;
+        let (from, to) = match key.as_ref() {
+            "cursor" => {
+                let end = value.strip_prefix("before:")?.parse::<usize>().ok()? * 5;
+                (end.saturating_sub(limit), end)
+            }
+            "aroundItemId" | "afterItemId" => {
+                let index = self
+                    .rows
+                    .iter()
+                    .position(|row| row["item"]["id"] == value.as_ref())?;
+                let start = if key == "afterItemId" {
+                    index + 1
+                } else {
+                    (index / 5).saturating_sub(per_page / 2) * 5
+                };
+                (start, (start + limit).min(self.rows.len()))
+            }
+            _ => return None,
+        };
+        Some(json!({
+            "snapshotSequence": self.template["snapshotSequence"],
+            "items": self.rows.get(from..to)?,
+            "nextCursor": (from > 0).then(|| format!("before:{}", from/5)),
             "hasMoreHistory": from > 0,
-        })
+            "hasNewer": to < self.rows.len(),
+        }))
     }
 }
 
-/// Serves `GET .../history?cursor=before:<n>` with [`Turns::page`] and counts the requests.
+/// Serve one bounded page per history read. Count invalid anchors too.
 async fn history_server(
     turns: std::sync::Arc<Turns>,
     per_page: usize,
@@ -1039,19 +1065,18 @@ async fn history_server(
                 }
                 let head = String::from_utf8_lossy(&head);
                 let path = head.split_whitespace().nth(1).unwrap_or_default();
-                let before = path
-                    .contains("/history?")
-                    .then(|| path.rsplit("before%3A").next()?.parse::<usize>().ok())
-                    .flatten();
-                let response = if let Some(before) = before {
-                    served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let body = turns.page(before, per_page).to_string();
+                if !path.contains("/history?") {
+                    return;
+                }
+                served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let response = if let Some(page) = turns.page(path, per_page) {
+                    let body = page.to_string();
                     format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     )
                 } else {
-                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                         .into()
                 };
                 let _ = socket.write_all(response.as_bytes()).await;
@@ -1061,8 +1086,8 @@ async fn history_server(
     (url, count)
 }
 
-/// A pump on a thread of 60 turns, 25 of them on the device, its older pages on a server:
-/// opened, it draws only the newest five.
+/// A server with a distant tail, ten turns already available offline.
+const TURNS: usize = 240;
 fn windowed_pump(
     rt: &tokio::runtime::Runtime,
     dir: &std::path::Path,
@@ -1071,11 +1096,11 @@ fn windowed_pump(
     Ctrl,
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) {
-    let turns = std::sync::Arc::new(Turns::new(60));
+    let turns = std::sync::Arc::new(Turns::new(TURNS));
     let (url, served) = rt.block_on(history_server(turns.clone(), 12));
     let (mut state, _, mut ctrl) = bare_pump_at(rt, dir, &url);
     // The stream's snapshot reaches the device while the thread is closed.
-    state.handle_event(thread(LONG, turns.snapshot(LONG, 35, 60)));
+    state.handle_event(thread(LONG, turns.snapshot(LONG, TURNS - 10, TURNS)));
     state.handle_event(thread(LONG, json!({"kind": "synchronized"})));
     open(rt, &mut state, &mut ctrl, LONG);
     state.flush_due_at(Instant::now() + Duration::from_secs(1));
@@ -1087,124 +1112,220 @@ fn published(state: &mut PumpState) -> FfiThreadSnapshot {
     state.published.get(LONG).cloned().expect("published")
 }
 
-/// Asks for earlier turns and hands the pump the page it fetched, if it fetched one.
-fn earlier(
+fn navigate(
     rt: &tokio::runtime::Runtime,
     state: &mut PumpState,
     ctrl: &mut Ctrl,
+    request: History,
 ) -> FfiThreadSnapshot {
-    let _ = state.handle_control(PumpControl::LoadEarlier(LONG.into()));
-    // A page with no prompt in it is followed by the next one, until the step is drawn.
-    while state.earlier_in_flight.contains(LONG) {
+    let _ = state.handle_control(PumpControl::LoadHistory(LONG.into(), request));
+    if state.history.contains_key(LONG) {
         let page = rt
             .block_on(tokio::time::timeout(Duration::from_secs(10), ctrl.recv()))
             .expect("page in time")
             .expect("page");
-        assert!(matches!(page, PumpControl::FinishEarlier { .. }));
+        assert!(matches!(page, PumpControl::FinishHistory { .. }));
         let _ = state.handle_control(page);
     }
-    published(state)
+    assert!(!state.history.contains_key(LONG), "no page chains");
+    let snapshot = published(state);
+    assert!(!snapshot.loading_earlier && !snapshot.loading_newer);
+    snapshot
 }
 
-/// A thread opens on its newest five turns, though the device holds more; scrolling up draws
-/// five more at a time from the device, then from the server's pages, and a page's turns past
-/// five wait in memory and come in without another request.
+fn seek(turn: Option<usize>, token: &str) -> History {
+    History::Seek {
+        entry_id: turn.map(|n| format!("turn-item:user-{n}")),
+        request_id: token.to_owned(),
+    }
+}
+
 #[test]
-fn a_thread_opens_on_five_turns_and_pages_five_at_a_time() {
+fn sustained_paging_slides_both_edges_without_duplicate_requests() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let _rt = rt.enter();
     let dir = tempfile::tempdir().expect("dir");
     let (mut state, mut ctrl, served) = windowed_pump(&rt, dir.path());
-
-    let first = published(&mut state);
-    assert_eq!(
-        drawn_turns(&first),
-        (55..60).collect::<Vec<_>>(),
-        "the newest five"
-    );
-    assert!(first.has_earlier);
-
-    // The device's copy, five turns at a time.
-    for from in [50, 45, 40, 35] {
-        let next = earlier(&rt, &mut state, &mut ctrl);
-        assert_eq!(drawn_turns(&next), (from..60).collect::<Vec<_>>());
-        assert!(next.has_earlier);
+    let mut previous = published(&mut state);
+    assert!(previous.has_earlier && !previous.has_newer);
+    assert_eq!(drawn_turns(&previous).last(), Some(&(TURNS - 1)));
+    assert!(previous.entries.len() <= 75);
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
+    for newer in [false, true] {
+        let mut steps = 0;
+        while if newer {
+            previous.has_newer
+        } else {
+            previous.has_earlier
+        } {
+            let before = drawn_turns(&previous);
+            let edge = if newer { before.last() } else { before.first() }
+                .copied()
+                .expect("boundary");
+            let _ = state.handle_control(PumpControl::HistoryAnchor(
+                LONG.into(),
+                Some(format!("turn-item:user-{edge}")),
+            ));
+            let calls = served.load(std::sync::atomic::Ordering::SeqCst);
+            let direction = || {
+                if newer {
+                    History::Newer
+                } else {
+                    History::Older
+                }
+            };
+            for _ in 0..5 {
+                let _ = state.handle_control(PumpControl::LoadHistory(LONG.into(), direction()));
+            }
+            let next = navigate(&rt, &mut state, &mut ctrl, direction());
+            assert!(!next.history_failed);
+            assert!(
+                next.entries.len() <= 3 * 75,
+                "projected {} entries",
+                next.entries.len()
+            );
+            assert!(state.thread(LONG).expect("held").entries.len() <= 3 * 75);
+            let after = drawn_turns(&next);
+            assert!(
+                after.contains(&edge),
+                "reading anchor {edge} survived {after:?}"
+            );
+            assert!(
+                after.windows(2).all(|pair| pair[1] == pair[0] + 1),
+                "continuous turns: {after:?}"
+            );
+            assert!(if newer {
+                next.entries.last() != previous.entries.last() && after.last() >= before.last()
+            } else {
+                after.first() < before.first()
+            });
+            assert!(served.load(std::sync::atomic::Ordering::SeqCst) <= calls + 1);
+            previous = next;
+            steps += 1;
+            // Local reads stop at five prompts and can end partway through a turn.
+            assert!(
+                steps <= TURNS / 5 + 2,
+                "stalled at {after:?}, newer={newer}"
+            );
+        }
+        assert!(steps > 12);
     }
-    assert_eq!(
-        served.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "no server page yet"
-    );
+    assert_eq!(drawn_turns(&previous).last(), Some(&(TURNS - 1)));
+    assert!(!previous.has_newer);
+    // The device serves the return trip, including pages evicted from memory.
+    assert!(served.load(std::sync::atomic::Ordering::SeqCst) <= TURNS.div_ceil(12) + 1);
+}
 
-    // The device ran out: the server's page has twelve turns; five are drawn.
-    let next = earlier(&rt, &mut state, &mut ctrl);
-    assert_eq!(drawn_turns(&next), (30..60).collect::<Vec<_>>());
-    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
-    // The page's other seven come from memory.
-    let next = earlier(&rt, &mut state, &mut ctrl);
-    assert_eq!(drawn_turns(&next), (25..60).collect::<Vec<_>>());
-    assert_eq!(
-        served.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "no second request"
-    );
-    // Two are left: both come in, with three of the next page, five in all.
-    let next = earlier(&rt, &mut state, &mut ctrl);
-    assert_eq!(drawn_turns(&next), (20..60).collect::<Vec<_>>());
-    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+#[test]
+fn outline_seek_and_return_after_eviction_do_not_walk_pages() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut state, mut ctrl, served) = windowed_pump(&rt, dir.path());
+    let calls = || served.load(std::sync::atomic::Ordering::SeqCst);
+    let warm = navigate(&rt, &mut state, &mut ctrl, seek(Some(TURNS - 1), "warm"));
+    assert_eq!(warm.history_request_id.as_deref(), Some("warm"));
+    assert_eq!(calls(), 0);
+    let jumped = navigate(&rt, &mut state, &mut ctrl, seek(Some(18), "outline"));
+    assert!(jumped.has_newer && jumped.has_earlier);
+    assert!(drawn_turns(&jumped).contains(&18));
+    assert_eq!(calls(), 1);
+    let forward = navigate(&rt, &mut state, &mut ctrl, History::Newer);
+    assert_eq!(calls(), 2);
+    assert!(drawn_turns(&forward).contains(&24));
+    assert!(forward.has_newer && !forward.history_failed);
+    let _ = state.handle_control(PumpControl::CloseThread(LONG.into()));
+    for index in 0..4 {
+        let id = format!("other-{index}");
+        open(&rt, &mut state, &mut ctrl, &id);
+        let _ = state.handle_control(PumpControl::CloseThread(id));
+    }
+    assert!(state.thread(LONG).is_none());
+    open(&rt, &mut state, &mut ctrl, LONG);
+    let back = navigate(&rt, &mut state, &mut ctrl, seek(Some(18), "restore"));
+    assert_eq!(back.history_request_id.as_deref(), Some("restore"));
+    assert!(drawn_turns(&back).contains(&18));
+    assert!(calls() <= 3);
+    let latest = navigate(&rt, &mut state, &mut ctrl, seek(None, "latest"));
+    assert!(!latest.has_newer);
+    assert_eq!(drawn_turns(&latest).last(), Some(&(TURNS - 1)));
+    let before = calls();
+    let deleted = navigate(&rt, &mut state, &mut ctrl, seek(Some(999), "deleted"));
+    assert!(!deleted.has_newer && !deleted.history_failed);
+    assert_eq!(drawn_turns(&deleted).last(), Some(&(TURNS - 1)));
+    assert_eq!(calls(), before + 1);
+}
 
-    // Closing and opening again draws the newest five again, from memory.
+#[test]
+fn old_pages_cannot_complete_a_new_selection_or_jump() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut state, mut ctrl, _) = windowed_pump(&rt, dir.path());
+    let _ = state.handle_control(PumpControl::LoadHistory(LONG.into(), seek(Some(10), "old")));
+    let late = rt.block_on(ctrl.recv()).expect("old result");
     let _ = state.handle_control(PumpControl::CloseThread(LONG.into()));
     let _ = state.handle_control(PumpControl::OpenThread(LONG.into()));
-    let reopened = published(&mut state);
-    assert_eq!(drawn_turns(&reopened), (55..60).collect::<Vec<_>>());
+    let _ = state.handle_control(PumpControl::LoadHistory(
+        LONG.into(),
+        seek(Some(20), "superseded"),
+    ));
+    let superseded = rt.block_on(ctrl.recv()).expect("superseded result");
+    let chosen = navigate(&rt, &mut state, &mut ctrl, seek(Some(100), "chosen"));
+    assert!(drawn_turns(&chosen).contains(&100));
+    let _ = state.handle_control(late);
+    let _ = state.handle_control(superseded);
+    assert_eq!(published(&mut state), chosen);
 }
 
-/// The outline's older prompt: in memory it is drawn at once; past memory, pages load until it
-/// is in, and the window opens down from it.
 #[test]
-fn jumping_to_an_older_prompt_loads_up_to_it() {
+fn a_new_snapshot_during_restore_reissues_only_the_target_read() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let _rt = rt.enter();
     let dir = tempfile::tempdir().expect("dir");
     let (mut state, mut ctrl, served) = windowed_pump(&rt, dir.path());
-
-    let seek = |state: &mut PumpState, ctrl: &mut Ctrl, turn: usize| -> bool {
-        let (reply, mut rx) = oneshot::channel();
-        let _ = state.handle_control(PumpControl::LoadTo {
-            thread_id: LONG.into(),
-            entry_id: format!("turn-item:user-{turn}"),
-            reply,
-        });
-        loop {
-            if let Ok(shown) = rx.try_recv() {
-                return shown;
-            }
-            let page = rt
-                .block_on(tokio::time::timeout(Duration::from_secs(10), ctrl.recv()))
-                .expect("page in time")
-                .expect("page");
-            let _ = state.handle_control(page);
-        }
-    };
-
-    // On the device: one device page in.
-    assert!(seek(&mut state, &mut ctrl, 52));
-    assert_eq!(
-        drawn_turns(&published(&mut state)),
-        (52..60).collect::<Vec<_>>()
-    );
-
-    // Past the device: the rest of it, then two server pages.
-    assert!(seek(&mut state, &mut ctrl, 14));
-    let shown = published(&mut state);
-    assert_eq!(drawn_turns(&shown), (14..60).collect::<Vec<_>>());
-    assert!(shown.has_earlier, "the turns before it stay held back");
+    let _ = state.handle_control(PumpControl::LoadHistory(
+        LONG.into(),
+        seek(Some(60), "restore"),
+    ));
+    let late = rt.block_on(ctrl.recv()).expect("first read");
+    let turns = Turns::new(TURNS + 1);
+    state.handle_event(thread(LONG, turns.snapshot(LONG, TURNS - 9, TURNS + 1)));
+    let _ = state.handle_control(late);
+    assert!(state.history.contains_key(LONG));
+    let fresh = rt
+        .block_on(tokio::time::timeout(Duration::from_secs(10), ctrl.recv()))
+        .expect("restore read in time")
+        .expect("fresh read");
+    let _ = state.handle_control(fresh);
+    let restored = published(&mut state);
+    assert_eq!(restored.history_request_id.as_deref(), Some("restore"));
+    assert!(drawn_turns(&restored).contains(&60));
     assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
 
-    // A prompt that does not exist ends when the history does.
-    assert!(!seek(&mut state, &mut ctrl, 999));
-    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 3);
+#[test]
+fn live_events_leave_a_history_reader_in_place_until_jump_to_latest() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut state, mut ctrl, served) = windowed_pump(&rt, dir.path());
+    let before = navigate(&rt, &mut state, &mut ctrl, seek(Some(12), "history"));
+    let turns = Turns::new(TURNS + 8);
+    let sequence = turns.template["snapshotSequence"]
+        .as_i64()
+        .unwrap_or_default();
+    for (n, row) in turns.rows[TURNS * 5..].iter().enumerate() {
+        let seq = sequence + 1 + i64::try_from(n).expect("small fixture");
+        state.handle_event(thread(LONG, turn_item_event(row, seq)));
+    }
+    let history = published(&mut state);
+    assert_eq!(history.entries, before.entries);
+    assert!(history.has_newer);
+    let latest = navigate(&rt, &mut state, &mut ctrl, seek(None, "latest"));
+    assert_eq!(drawn_turns(&latest).last(), Some(&(TURNS + 7)));
+    assert!(!latest.has_newer);
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// Past the device's copy with no server to answer, the snapshot says the page failed, so the
@@ -1222,19 +1343,19 @@ fn an_older_page_that_cannot_be_read_says_so() {
     open(&rt, &mut state, &mut ctrl, LONG);
     let first = published(&mut state);
     assert_eq!(drawn_turns(&first), (15..20).collect::<Vec<_>>());
-    assert!(first.has_earlier && !first.earlier_failed);
+    assert!(first.has_earlier && !first.history_failed);
 
-    let failed = earlier(&rt, &mut state, &mut ctrl);
-    assert!(failed.earlier_failed, "the dead server's page failed");
+    let failed = navigate(&rt, &mut state, &mut ctrl, History::Older);
+    assert!(failed.history_failed, "the dead server's page failed");
     assert_eq!(drawn_turns(&failed), (15..20).collect::<Vec<_>>());
     assert!(failed.has_earlier, "still worth asking again");
 
     // Asking again while it fails keeps the notice up the whole time.
-    let _ = state.handle_control(PumpControl::LoadEarlier(LONG.into()));
-    assert!(state.earlier_in_flight.contains(LONG));
+    let _ = state.handle_control(PumpControl::LoadHistory(LONG.into(), History::Older));
+    assert!(state.history.contains_key(LONG));
     std::thread::sleep(Duration::from_millis(100));
     assert!(
-        published(&mut state).earlier_failed,
+        published(&mut state).history_failed,
         "no flicker while it asks"
     );
     let again = rt
@@ -1242,7 +1363,7 @@ fn an_older_page_that_cannot_be_read_says_so() {
         .expect("page in time")
         .expect("page");
     let _ = state.handle_control(again);
-    assert!(published(&mut state).earlier_failed);
+    assert!(published(&mut state).history_failed);
 
     // Connected again: the page may load now.
     state.handle_event(ClientEvent::Status(
@@ -1250,52 +1371,8 @@ fn an_older_page_that_cannot_be_read_says_so() {
     ));
     std::thread::sleep(Duration::from_millis(100));
     assert!(
-        !published(&mut state).earlier_failed,
+        !published(&mut state).history_failed,
         "a reconnect clears it"
-    );
-}
-
-/// Back from a thread opened from this one returns to the turns the reader had drawn; a fresh
-/// open starts on the newest five again.
-#[test]
-fn back_from_a_child_thread_keeps_the_drawn_turns() {
-    let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let _rt = rt.enter();
-    let dir = tempfile::tempdir().expect("dir");
-    let (mut state, mut ctrl, _) = windowed_pump(&rt, dir.path());
-    earlier(&rt, &mut state, &mut ctrl);
-    let read = earlier(&rt, &mut state, &mut ctrl);
-    assert_eq!(drawn_turns(&read), (45..60).collect::<Vec<_>>());
-
-    // A child thread in the same scope closes this one; Back resumes it.
-    let _ = state.handle_control(PumpControl::CloseThread(LONG.into()));
-    let _ = state.handle_control(PumpControl::OpenThread(OTHER.into()));
-    let _ = state.handle_control(PumpControl::CloseThread(OTHER.into()));
-    let _ = state.handle_control(PumpControl::ResumeThread(LONG.into()));
-    let back = published(&mut state);
-    assert_eq!(
-        drawn_turns(&back),
-        (45..60).collect::<Vec<_>>(),
-        "the same turns"
-    );
-
-    // Opened anew from the list: the newest five.
-    let _ = state.handle_control(PumpControl::CloseThread(LONG.into()));
-    let _ = state.handle_control(PumpControl::OpenThread(LONG.into()));
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(
-        drawn_turns(&published(&mut state)),
-        (55..60).collect::<Vec<_>>()
-    );
-
-    // A resume with nothing kept (another connection) opens on the newest five too.
-    let _ = state.handle_control(PumpControl::CloseThread(LONG.into()));
-    state.parked_windows.clear();
-    let _ = state.handle_control(PumpControl::ResumeThread(LONG.into()));
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(
-        drawn_turns(&published(&mut state)),
-        (55..60).collect::<Vec<_>>()
     );
 }
 
@@ -1316,10 +1393,9 @@ fn turn_item_event(row: &Value, sequence: i64) -> Value {
     })
 }
 
-/// A device copy several prompts behind opens on the newest five turns once its catch-up lands,
-/// not on the five it drew first with the catch-up's turns added under them.
+/// Catch-up follows a live reader without growing the projected window.
 #[test]
-fn a_stale_device_copy_opens_on_the_newest_five_turns() {
+fn a_stale_device_copy_catches_up_at_the_live_tail() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let _rt = rt.enter();
     let dir = tempfile::tempdir().expect("dir");
@@ -1332,7 +1408,7 @@ fn a_stale_device_copy_opens_on_the_newest_five_turns() {
     state.handle_event(thread(LONG, json!({"kind": "synchronized"})));
     open(&rt, &mut state, &mut ctrl, LONG);
     let stale = published(&mut state);
-    assert_eq!(drawn_turns(&stale), (15..20).collect::<Vec<_>>());
+    assert_eq!(drawn_turns(&stale).last(), Some(&19));
 
     // The catch-up: the ten new turns, then the stream is current.
     for (n, row) in turns.rows[20 * 5..30 * 5].iter().enumerate() {
@@ -1342,7 +1418,8 @@ fn a_stale_device_copy_opens_on_the_newest_five_turns() {
     state.handle_event(thread(LONG, json!({"kind": "synchronized"})));
     std::thread::sleep(Duration::from_millis(100));
     let current = published(&mut state);
-    assert_eq!(drawn_turns(&current), (25..30).collect::<Vec<_>>());
+    assert_eq!(drawn_turns(&current).last(), Some(&29));
+    assert!(!current.has_newer);
     assert!(current.has_earlier);
 }
 
@@ -1380,97 +1457,84 @@ fn snapshot_with_long_turn(turns: usize, long: usize, extra: usize) -> Value {
     value
 }
 
-/// A turn longer than a device page sits above the window: its first page holds no prompt and
-/// draws nothing new, so the next page follows at once, and scrolling up reaches it and the
-/// turns before it instead of stopping there for good.
+/// A very long turn can contain many pages with no prompts. Each gesture reads one
+/// device page and the reader can return to the tail with the server offline.
 #[test]
-fn scrolling_up_passes_a_turn_longer_than_a_page() {
+fn offline_paging_needs_no_prompt_boundary() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let _rt = rt.enter();
     let dir = tempfile::tempdir().expect("dir");
     let (mut state, _, mut ctrl) = bare_pump(&rt, dir.path());
-    // Turn 2 has 120 rows; turns 3..8 are the newest five.
-    state.handle_event(thread(LONG, snapshot_with_long_turn(8, 2, 120)));
+    state.handle_event(thread(LONG, snapshot_with_long_turn(1, 0, 1200)));
     state.handle_event(thread(LONG, json!({"kind": "synchronized"})));
     open(&rt, &mut state, &mut ctrl, LONG);
-    let first = published(&mut state);
-    assert_eq!(drawn_turns(&first), (3..8).collect::<Vec<_>>());
-    assert!(first.has_earlier);
-
-    let next = earlier(&rt, &mut state, &mut ctrl);
-    assert_eq!(
-        drawn_turns(&next),
-        (0..8).collect::<Vec<_>>(),
-        "past the long turn to the turns before it"
-    );
-    assert!(
-        next.entries.len() > 120,
-        "the long turn is drawn whole: {} entries",
-        next.entries.len()
-    );
+    let mut current = published(&mut state);
+    assert!(current.entries.len() <= 75);
+    for _ in 0..6 {
+        let previous = current;
+        current = navigate(&rt, &mut state, &mut ctrl, History::Older);
+        assert!(current.has_earlier && !current.history_failed);
+        assert_ne!(current.entries.first(), previous.entries.first());
+        assert!(current.entries.len() <= 225);
+    }
+    assert!(current.has_newer);
+    let next = navigate(&rt, &mut state, &mut ctrl, History::Newer);
+    assert!(!next.history_failed);
+    assert_ne!(next.entries.last(), current.entries.last());
+    let latest = navigate(&rt, &mut state, &mut ctrl, seek(None, "offline"));
+    assert!(!latest.has_newer && !latest.history_failed);
 }
 
-/// A page asked for before a child thread opened over this one lands while it is covered: it
-/// fills the engine but leaves the parked window alone, so Back returns to the reader's turns
-/// (the asked-for step included), not to the newest five.
 #[test]
-fn a_page_landing_while_a_child_is_open_keeps_the_parents_window() {
+fn an_empty_final_newer_read_clears_history_without_reporting_failure() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut state, mut ctrl, served) = windowed_pump(&rt, dir.path());
+    // The device is already at the last item when an edge is rechecked.
+    state
+        .engine
+        .as_mut()
+        .expect("engine")
+        .thread_mut(LONG)
+        .expect("held")
+        .has_newer_history = true;
+    let tail = navigate(&rt, &mut state, &mut ctrl, History::Newer);
+    assert!(!tail.has_newer);
+    assert!(!tail.history_failed);
+    assert_eq!(drawn_turns(&tail).last(), Some(&(TURNS - 1)));
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn stream_between_latest_read_and_pump_completion_rejoins_the_live_tail() {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let _rt = rt.enter();
     let dir = tempfile::tempdir().expect("dir");
     let (mut state, mut ctrl, _) = windowed_pump(&rt, dir.path());
-    let read = earlier(&rt, &mut state, &mut ctrl);
-    assert_eq!(drawn_turns(&read), (50..60).collect::<Vec<_>>());
-
-    // The next step's page is on its way when a child thread opens over this one.
-    let _ = state.handle_control(PumpControl::LoadEarlier(LONG.into()));
-    assert!(state.earlier_in_flight.contains(LONG));
-    let _ = state.handle_control(PumpControl::CloseThread(LONG.into()));
-    let _ = state.handle_control(PumpControl::OpenThread(OTHER.into()));
-    let page = rt
+    assert!(navigate(&rt, &mut state, &mut ctrl, seek(Some(12), "history")).has_newer);
+    let _ = state.handle_control(PumpControl::LoadHistory(LONG.into(), seek(None, "latest")));
+    let reply = rt
         .block_on(tokio::time::timeout(Duration::from_secs(10), ctrl.recv()))
-        .expect("page in time")
-        .expect("page");
-    assert!(matches!(page, PumpControl::FinishEarlier { .. }));
-    let _ = state.handle_control(page);
-    assert!(
-        !state.windows.contains_key(LONG),
-        "no window comes back for the closed thread"
-    );
-    // A late request for the closed thread leaves it alone too.
-    let _ = state.handle_control(PumpControl::LoadEarlier(LONG.into()));
-    assert!(!state.windows.contains_key(LONG));
-
-    // Back.
-    let _ = state.handle_control(PumpControl::CloseThread(OTHER.into()));
-    let _ = state.handle_control(PumpControl::ResumeThread(LONG.into()));
-    let back = published(&mut state);
-    assert_eq!(
-        drawn_turns(&back),
-        (45..60).collect::<Vec<_>>(),
-        "the reader's turns and the step that landed while away"
-    );
-}
-
-/// A thread with no prompts at all: one scroll fetches a bounded number of rows, not its whole
-/// history, and the next scroll goes on.
-#[test]
-fn a_step_without_prompts_stops_after_a_bounded_number_of_rows() {
-    let rt = tokio::runtime::Runtime::new().expect("runtime");
-    let _rt = rt.enter();
-    let dir = tempfile::tempdir().expect("dir");
-    let (mut state, _, mut ctrl) = bare_pump(&rt, dir.path());
-    // One turn of 1,200 rows: nothing but its prompt at the very top.
-    state.handle_event(thread(LONG, snapshot_with_long_turn(1, 0, 1200)));
-    state.handle_event(thread(LONG, json!({"kind": "synchronized"})));
-    open(&rt, &mut state, &mut ctrl, LONG);
-    let first = published(&mut state).entries.len();
-    let once = earlier(&rt, &mut state, &mut ctrl).entries.len();
-    assert!(once > first, "the scroll fetched rows");
-    assert!(
-        once < 600,
-        "one scroll fetched a bounded number of rows, not all 1,200: {once}"
-    );
-    let twice = earlier(&rt, &mut state, &mut ctrl).entries.len();
-    assert!(twice > once, "the next scroll goes on");
+        .expect("read in time")
+        .expect("reply");
+    assert!(matches!(reply, PumpControl::FinishHistory { .. }));
+    let turns = Turns::new(TURNS + 1);
+    let seq = turns.template["snapshotSequence"]
+        .as_i64()
+        .expect("sequence");
+    let row = &turns.rows[TURNS * 5];
+    state.handle_event(thread(LONG, turn_item_event(row, seq + 1)));
+    for n in 2..=250 {
+        state.handle_event(thread(LONG, delta("stream", seq + n, n as usize)));
+    }
+    let _ = state.handle_control(reply);
+    let tail = published(&mut state);
+    assert!(!tail.has_newer && !tail.history_failed);
+    assert_eq!(drawn_turns(&tail).last(), Some(&TURNS));
+    assert_eq!(tail.history_request_id.as_deref(), Some("latest"));
+    assert_eq!(stream_text_len(&tail), Some(250));
+    state.handle_event(thread(LONG, delta("stream", seq + 251, 251)));
+    state.flush_due_at(Instant::now() + Duration::from_secs(6));
+    assert_eq!(stream_text_len(&state.published[LONG]), Some(251));
 }

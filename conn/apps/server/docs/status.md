@@ -6,6 +6,12 @@ it with every merged step.
 
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
+The history route accepts `aroundItemId` and `afterItemId` alongside the existing older
+cursor. Timeline and messages pages report `hasNewer`. On first open, the engine builds
+a compact SQLite index for existing histories. The store tests cover inherited visibility,
+rollback, concurrent appends and reads outside the selected window. Run the larger synthetic
+Linux check with `cargo test -p conn-engine --lib large_history_reads -- --ignored --nocapture`.
+
 `panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
 
 Only main threads can call Desktop-facing MCP tools. Local and linked delegates keep

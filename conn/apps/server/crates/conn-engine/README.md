@@ -317,9 +317,24 @@ pages in RSS afterwards. Clients that opt in to compact snapshots get each turn 
 Bounded thread snapshots (`acceptBoundedSnapshot`, `history.rs`): the engine sends the newest
 window of rows (10 user turns, or 75 rows without a user turn, within T3's byte budget) with a
 `historyCursor`, and serves older pages through `GET /api/orchestration/threads/:id/history`
-(`OrchestrationV2ThreadHistoryPage`), as `threadHistoryPaging.ts` does. The store reads a light row
-index first (selection fields and sizes, one body at a time) and loads only the chosen bodies.
-Work folding (`deferWork`, `view=work`) is not served.
+(`OrchestrationV2ThreadHistoryPage`). Send exactly one of these query parameters.
+
+- `cursor` reads the older page. It accepts a snapshot or page cursor.
+- `aroundItemId` includes the visible turn item and its neighbors.
+- `afterItemId` starts immediately after a visible turn item.
+
+Omit `view` to include work or use `view=messages` for user and assistant messages.
+Both item parameters take `item.id` from the requested view. A hidden or deleted anchor
+returns HTTP 400 with `invalid_history_cursor`. A deleted thread returns HTTP 404.
+Pages run oldest first. Use `nextCursor` when `hasMoreHistory` is true. When `hasNewer`
+is true, pass the last item id as `afterItemId`. Older servers omit `hasNewer`.
+A single oversized item can travel alone so a page always makes progress.
+
+On first open, SQLite builds `history_rows` from existing entities. Triggers keep those
+compact descriptors in the same transaction as inserts, updates and deletes. The reader
+seeks by ordinal and id in each source of a fork. The outline reads previews from the
+descriptors. Snapshots and pages load bodies by key after selection. Work folding
+(`deferWork`, `view=work`) is not served.
 
 ## Checks
 
