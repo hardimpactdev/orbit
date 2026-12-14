@@ -1651,6 +1651,140 @@ fn a_command_finishing_during_the_final_reply_keeps_its_wake() {
     m.begin_continuation(&turn_input(2, &t, "continue", "full-access"), "default");
     assert!(!m.has_pending_background_work());
 }
+
+fn stopped_task() -> Value {
+    json!({"type":"system","subtype":"task_notification","task_id":"old","status":"stopped",
+        "summary":"Background shell command didn't finish before the previous session ended"})
+}
+
+fn empty_task_report() -> Value {
+    json!({"type":"result","subtype":"success","is_error":false,"num_turns":0,
+        "stop_reason":null,"duration_api_ms":0,"origin":{"kind":"task-notification"},"result":""})
+}
+
+fn first_resumed_turn() -> Mapper<FixedEnv> {
+    let mut m = Mapper::new(FixedEnv::default(), SESSION);
+    let mut input = turn_input(1, &provider_thread("resumed"), "hello again", "full-access");
+    input.native_thread_has_turns = Some(true);
+    m.begin_turn(&input, "default");
+    m.new_process_with_ledger(1, None);
+    m
+}
+
+/// SDK 0.3.321 with Claude Code 2.1.337 and 2.1.346, immediate prompt after
+/// a cold resume. The old command has no task_started in this process.
+#[test]
+fn an_empty_task_report_after_queue_ack_waits_for_the_echoed_reply() {
+    for version in ["2.1.337", "2.1.346"] {
+        let mut m = first_resumed_turn();
+        m.set_prompt_uuid("P");
+        for frame in [
+            stopped_task(),
+            json!({"type":"command_lifecycle","state":"queued","command_uuid":"P"}),
+            json!({"type":"system","subtype":"init","session_id":"resumed","claude_code_version":version}),
+            empty_task_report(),
+            json!({"type":"command_lifecycle","state":"started","command_uuid":"P"}),
+            json!({"type":"system","subtype":"init","session_id":"resumed","claude_code_version":version,"user_message_uuid":"P"}),
+            json!({"type":"assistant","parent_tool_use_id":null,"uuid":"a",
+                   "message":{"id":"m","content":[{"type":"text","text":"REPLY_OK"}]}}),
+        ] {
+            let out = m.handle(Inbound::from_value(frame));
+            assert!(m.turn_active(), "{version}: early terminal {out:?}");
+        }
+        let out = m.handle(Inbound::from_value(
+            json!({"type":"result","subtype":"success",
+            "is_error":false,"num_turns":1,"stop_reason":"end_turn","result":"REPLY_OK",
+            "terminal_reason":"completed","user_message_uuid":"P","user_message_uuids":["P"]}),
+        ));
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_))))
+        );
+    }
+}
+
+/// Vary the timing of the recorded empty report. The query can start while
+/// Station has opened the turn but has yet to offer its prompt.
+#[test]
+fn an_empty_task_report_before_prompt_offer_cannot_finish_the_turn() {
+    let mut m = first_resumed_turn();
+    m.handle(Inbound::from_value(stopped_task()));
+    m.handle(Inbound::from_value(
+        json!({"type":"system","subtype":"init","session_id":"resumed"}),
+    ));
+    let out = m.handle(Inbound::from_value(empty_task_report()));
+    assert!(m.turn_active(), "early terminal {out:?}");
+    m.set_prompt_uuid("P");
+    m.handle(Inbound::from_value(
+        json!({"type":"result","subtype":"success",
+        "num_turns":1,"result":"Immediate reply","user_message_uuid":"P"}),
+    ));
+    assert!(!m.turn_active());
+}
+
+/// Synthetic no-echo variant. An empty task report cannot complete a pending
+/// retry. The next ordinary result can still finish the prompt.
+#[test]
+fn an_empty_task_report_without_queue_ack_keeps_the_retry_open() {
+    let mut m = first_resumed_turn();
+    m.set_prompt_uuid("P");
+    m.handle(Inbound::from_value(stopped_task()));
+    m.handle(Inbound::from_value(
+        json!({"type":"system","subtype":"api_retry",
+        "attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":429,"error":"rate_limit"}),
+    ));
+    assert!(m.retry_active());
+    let out = m.handle(Inbound::from_value(empty_task_report()));
+    assert!(m.retry_active(), "premature recovery or terminal {out:?}");
+    m.handle(Inbound::from_value(
+        json!({"type":"assistant","uuid":"a","message":{"id":"m",
+        "content":[{"type":"text","text":"Immediate reply"}]}}),
+    ));
+    assert!(!m.retry_active());
+    assert!(m.turn_active());
+    m.handle(Inbound::from_value(
+        json!({"type":"result","subtype":"success",
+        "num_turns":1,"result":"Immediate reply"}),
+    ));
+    assert!(!m.turn_active());
+}
+
+#[test]
+fn immediate_results_on_resume_still_finish_the_prompt() {
+    let mut echoed = empty_task_report();
+    echoed["user_message_uuid"] = json!("P");
+    let wake = json!({"type":"result","subtype":"success","num_turns":1,
+        "origin":{"kind":"task-notification"},"result":"Wake"});
+    let compact = json!({"type":"result","subtype":"success","num_turns":0,
+        "result":"","local_command":"compact"});
+    let mut failed = empty_task_report();
+    failed["is_error"] = json!(true);
+    let mut nonempty = empty_task_report();
+    nonempty["result"] = json!("Immediate reply");
+    for (child, result) in [
+        (false, compact),
+        (false, echoed),
+        (false, failed),
+        (false, nonempty),
+        (false, wake.clone()),
+        (true, wake),
+    ] {
+        let mut m = first_resumed_turn();
+        m.set_prompt_uuid("P");
+        if child {
+            m.handle(Inbound::from_value(json!({"type":"system","subtype":"task_started",
+                "task_id":"child","task_type":"local_agent","tool_use_id":"tool","is_backgrounded":true})));
+            assert!(m.has_pending_background_work());
+        }
+        let out = m.handle(Inbound::from_value(result.clone()));
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_)))),
+            "child {child}: {result}"
+        );
+    }
+}
+
 /// A resumed CLI first reports a background task its previous process left unfinished: a
 /// synthetic `task-notification` result with no prompt echo, before the prompt's own output.
 /// On a fresh process the echo mode is unknown; the notification still belongs to another

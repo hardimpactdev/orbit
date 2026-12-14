@@ -3630,8 +3630,16 @@ fn is_task_notification_result(result: &ResultMsg) -> bool {
         == Some("task-notification")
 }
 
-/// Even before echo support is known, a transcript-only task report from a resumed
-/// process belongs to the old session. A real wake can settle a queued prompt.
+/// A resumed CLI reports unfinished work with an empty success before the
+/// prompt. A queued wake can also have task origin, but runs a model turn.
+fn is_empty_task_report(result: &ResultMsg) -> bool {
+    result.num_turns == Some(0)
+        && result.subtype == "success"
+        && !result.is_error
+        && result.result.as_deref() == Some("")
+        && is_task_notification_result(result)
+}
+
 fn result_for_other_turn(
     result: &ResultMsg,
     prompt: &str,
@@ -3651,7 +3659,9 @@ fn result_for_other_turn(
             .iter()
             .any(|u| *u == prompt || steers.iter().any(|(s, _)| s == u));
     }
-    if result.queue_transcript_only && is_task_notification_result(result) {
+    if is_empty_task_report(result)
+        || (result.queue_transcript_only && is_task_notification_result(result))
+    {
         return true;
     }
     mode != EchoMode::Unknown
@@ -3763,6 +3773,12 @@ impl<E: Env> Mapper<E> {
             return Some(message);
         };
         let Some(prompt) = turn.prompt_uuid.clone() else {
+            // A cold start opens the turn before the SDK accepts the prompt.
+            if !turn.continuation
+                && matches!(&message, Inbound::Result(r) if is_empty_task_report(r))
+            {
+                return None;
+            }
             return Some(message);
         };
         if turn.echo_confirmed {
