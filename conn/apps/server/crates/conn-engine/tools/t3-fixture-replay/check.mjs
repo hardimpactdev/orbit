@@ -64,6 +64,12 @@ const keep = args.includes("--keep");
 const onlyAt = args.indexOf("--only");
 const only = onlyAt === -1 ? null : args[onlyAt + 1];
 
+if (!HAS_MERGE_BACK_TEST) {
+  const missing = ["thread_merge_back_siblings/codex", "thread_merge_back_siblings/claudeAgent"];
+  console.warn(`MISSING COVERAGE: upstream testkit has no ThreadMergeBack.integration.test.ts. Not run: ${missing.join(", ")}`);
+  if (missing.includes(only)) process.exit(2);
+}
+
 const binary = exampleBinary("conn-server", "t3_fixture_replay");
 
 const work = NodeFS.realpathSync(

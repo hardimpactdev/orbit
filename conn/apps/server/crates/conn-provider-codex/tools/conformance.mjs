@@ -18,7 +18,7 @@
 //    parent's), and every stdin frame in order (method and params; request ids renumbered).
 //
 // Differences listed in KNOWN (with the reason) are reported but do not fail the check. Any
-// other difference exits 1. Rerun on every Codex CLI change and every pinned-commit change.
+// other difference exits 1. An incomplete comparison exits 2, even if a difference was found.
 
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
@@ -39,9 +39,6 @@ import {
 import { sealedNodeEnv } from "../../../tools/sealed-env.mjs";
 import { GUARD_IMPORT } from "../../../tools/no-outside-fetch.mjs";
 
-const MONOREPO = t3Root();
-const TESTKIT_DIR = t3ServerTestkitDir(MONOREPO);
-const VP_BIN = t3VpBin(MONOREPO);
 const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const STUB = NodePath.join(HERE, "codex-stub.mjs");
 
@@ -233,12 +230,19 @@ const KNOWN = [
   },
 ];
 
-// Every fixture variant in the T3 test kit that replays a Codex recording runs as
-// `rec-<fixture>`, unchanged, and both sides' stdin frames are asserted against the
-// recording's `expect_outbound` frames (normalized as the TS replay driver does).
-const FIXTURE_INDEX = t3ServerFixtureFile("index.ts", MONOREPO);
-{
-  const index = NodeFS.readFileSync(FIXTURE_INDEX, "utf8");
+// Recordings no fixture runner replays (their tests drive custom steps): not run.
+const NOT_RUN = {
+  delegated_task_status: "used by a delegated-task test with its own steps, not a fixture",
+  thread_merge_back_siblings: "used by ThreadMergeBack.integration.test.ts with its own steps",
+  queued_cancelled_while_active:
+    "its steps hold recorded frames back with the replay gate; the stub has one, but neither conformance driver runs release_replay_gate steps (the engine fixture replay does)",
+};
+
+function preparePlan(args) {
+  // Every fixture variant in the T3 test kit that replays a Codex recording runs as
+  // `rec-<fixture>`, unchanged, and both sides' stdin frames are asserted against the
+  // recording's `expect_outbound` frames (normalized as the TS replay driver does).
+  const index = NodeFS.readFileSync(t3ServerFixtureFile("index.ts"), "utf8");
   const re = /\.\/([\w-]+)\/codex_transcript\.ndjson/g;
   let m;
   while ((m = re.exec(index))) {
@@ -248,56 +252,56 @@ const FIXTURE_INDEX = t3ServerFixtureFile("index.ts", MONOREPO);
       SCENARIOS[`rec-${fixture}`] = { fixture, recording: true, covers: `recording ${m[1]}` };
     }
   }
-}
-SCENARIOS.resume.recording = true;
-SCENARIOS.fork.recording = true;
-// Recordings no fixture runner replays (their tests drive custom steps): not run.
-const NOT_RUN = {
-  delegated_task_status: "used by a delegated-task test with its own steps, not a fixture",
-  thread_merge_back_siblings: "used by ThreadMergeBack.integration.test.ts with its own steps",
-  queued_cancelled_while_active:
-    "its steps hold recorded frames back with the replay gate; the stub has one, but neither conformance driver runs release_replay_gate steps (the engine fixture replay does)",
-};
-delete SCENARIOS["rec-queued_cancelled_while_active"];
+  SCENARIOS.resume.recording = true;
+  SCENARIOS.fork.recording = true;
+  delete SCENARIOS["rec-queued_cancelled_while_active"];
 
-const args = process.argv.slice(2);
-const keep = args.includes("--keep");
-const names = args.filter((a) => !a.startsWith("--"));
-const selected = names.length > 0 ? names : Object.keys(SCENARIOS);
-for (const name of selected) {
-  if (!(name in SCENARIOS)) {
-    console.error(`unknown scenario ${name}; known: ${Object.keys(SCENARIOS).join(", ")}`);
-    process.exit(2);
+  const names = args.filter((a) => a !== "--keep");
+  const selected = names.length > 0 ? names : Object.keys(SCENARIOS);
+  for (const name of selected) {
+    if (!Object.hasOwn(SCENARIOS, name)) {
+      throw new Error(`unknown scenario ${name}; known: ${Object.keys(SCENARIOS).join(", ")}`);
+    }
   }
+
+  if (!selected.length) throw new Error("no scenarios selected");
+  if (new Set(selected).size !== selected.length) throw new Error("duplicate scenario selection");
+
+  const work = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-codex-conformance-")));
+  const codexHome = NodePath.join(work, "codex-home");
+  const attachmentsDir = NodePath.join(work, "attachments");
+  NodeFS.mkdirSync(codexHome);
+  NodeFS.mkdirSync(attachmentsDir);
+  // A 1x1 PNG and a text file, stored as T3's attachment store names them (`<id><ext>`).
+  NodeFS.writeFileSync(
+    NodePath.join(attachmentsDir, "conf-image-1.png"),
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==",
+      "base64",
+    ),
+  );
+  NodeFS.writeFileSync(NodePath.join(attachmentsDir, "conf-file-1.txt"), "conformance notes\n");
+
+  // The Codex catalog both sides see: T3's snapshot models, and Codex's models_cache.json that
+  // the Rust provider reads from CODEX_HOME.
+  const TITLE_MODELS = [
+    { slug: "gpt-6-luna", name: "GPT-6-Luna", isCustom: false, capabilities: null },
+    { slug: "gpt-6-astra", name: "GPT-6-Astra", isCustom: false, capabilities: null },
+  ];
+  NodeFS.writeFileSync(
+    NodePath.join(codexHome, "models_cache.json"),
+    JSON.stringify({
+      models: TITLE_MODELS.map((m, priority) => ({ slug: m.slug, display_name: m.name, visibility: "list", priority })),
+    }),
+  );
+
+  const plan = selected.map((name) => prepareScenario(work, name));
+  NodeFS.writeFileSync(
+    NodePath.join(work, "plan.json"),
+    JSON.stringify({ codexHome, attachmentsDir, titleModels: TITLE_MODELS, scenarios: plan }, null, 2),
+  );
+  return { plan, work };
 }
-
-const work = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-codex-conformance-")));
-const codexHome = NodePath.join(work, "codex-home");
-const attachmentsDir = NodePath.join(work, "attachments");
-NodeFS.mkdirSync(codexHome);
-NodeFS.mkdirSync(attachmentsDir);
-// A 1x1 PNG and a text file, stored as T3's attachment store names them (`<id><ext>`).
-NodeFS.writeFileSync(
-  NodePath.join(attachmentsDir, "conf-image-1.png"),
-  Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==",
-    "base64",
-  ),
-);
-NodeFS.writeFileSync(NodePath.join(attachmentsDir, "conf-file-1.txt"), "conformance notes\n");
-
-// The Codex catalog both sides see: T3's snapshot models, and Codex's models_cache.json that
-// the Rust provider reads from CODEX_HOME.
-const TITLE_MODELS = [
-  { slug: "gpt-6-luna", name: "GPT-6-Luna", isCustom: false, capabilities: null },
-  { slug: "gpt-6-astra", name: "GPT-6-Astra", isCustom: false, capabilities: null },
-];
-NodeFS.writeFileSync(
-  NodePath.join(codexHome, "models_cache.json"),
-  JSON.stringify({
-    models: TITLE_MODELS.map((m, priority) => ({ slug: m.slug, display_name: m.name, visibility: "list", priority })),
-  }),
-);
 
 const wrapper = (dir, extra = {}) => {
   NodeFS.mkdirSync(dir, { recursive: true });
@@ -325,7 +329,7 @@ const wrapper = (dir, extra = {}) => {
  * recording expects T3's reply for the fixture's `approve_next_runtime_request`.
  */
 function deriveElicitation(fixture, dir) {
-  const source = t3ServerFixtureFile(`${fixture}/codex_transcript.ndjson`, MONOREPO);
+  const source = t3ServerFixtureFile(`${fixture}/codex_transcript.ndjson`);
   let swapped = 0;
   const lines = NodeFS.readFileSync(source, "utf8")
     .split("\n")
@@ -381,7 +385,7 @@ function deriveElicitation(fixture, dir) {
  * compared; the recording holds the order T3 sends them in.
  */
 function deriveSubagentStop(fixture, dir) {
-  const source = t3ServerFixtureFile(`${fixture}/codex_transcript.ndjson`, MONOREPO);
+  const source = t3ServerFixtureFile(`${fixture}/codex_transcript.ndjson`);
   const entries = NodeFS.readFileSync(source, "utf8")
     .split("\n")
     .filter((line) => line.trim() !== "")
@@ -470,7 +474,7 @@ function deriveCommandWake(fixture, dir) {
 function deriveWake(fixture, dir, pickLate) {
   const read = (name) =>
     NodeFS.readFileSync(
-      t3ServerFixtureFile(`${name}/codex_transcript.ndjson`, MONOREPO),
+      t3ServerFixtureFile(`${name}/codex_transcript.ndjson`),
       "utf8",
     )
       .split("\n")
@@ -530,7 +534,7 @@ function loginShell(sideDir) {
   return { shell, path };
 }
 
-const plan = selected.map((name) => {
+function prepareScenario(work, name) {
   const dir = NodePath.join(work, name);
   const scenario = SCENARIOS[name];
   const extra = {
@@ -570,17 +574,13 @@ const plan = selected.map((name) => {
     tsCodex: login ? LOGIN_CODEX : tsCodex,
     rustCodex: login ? LOGIN_CODEX : rustCodex,
   };
-});
-NodeFS.writeFileSync(
-  NodePath.join(work, "plan.json"),
-  JSON.stringify({ codexHome, attachmentsDir, titleModels: TITLE_MODELS, scenarios: plan }, null, 2),
-);
+}
 
 // ---------------------------------------------------------------------------------------
 // 1. TS
 // ---------------------------------------------------------------------------------------
 
-const TEST_SOURCE = `
+const testSource = (TESTKIT_DIR, MONOREPO) => `
 import * as fs from "node:fs";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -642,24 +642,25 @@ const changedInput = (scenario: any, base: any) => {
   return { ...base, ...(scenario.runtimeMode ? { runtimeMode: scenario.runtimeMode } : {}), steps };
 };
 
+// Keep T3's in-memory approval and startup hooks. Only the session data is synthetic.
 const mcpLayer = (scenario: any) =>
-  Layer.succeed(McpProviderSessions.McpProviderSessions, {
-    set: () => Effect.void,
-    read: (threadId: any) =>
-      Effect.succeed({
-        environmentId: "env-conformance",
-        threadId,
-        providerSessionId: "provider-session:conformance",
-        providerInstanceId: "codex",
-        endpoint: "http://127.0.0.1:3773/mcp",
-        authorizationHeader: "Bearer conformance-token",
-        browserToolsAvailable: true,
-        ...(scenario.device ? { capabilities: new Set(["device"]) } : {}),
-      } as any),
-    clear: () => Effect.void,
-    recordHtmlRender: () => Effect.void,
-    takeHtmlRender: () => Effect.succeed(undefined),
-  } as any);
+  Layer.effect(
+    McpProviderSessions.McpProviderSessions,
+    Effect.map(McpProviderSessions.McpProviderSessions, (sessions) => ({
+      ...sessions,
+      read: (threadId: any) =>
+        Effect.succeed({
+          environmentId: "env-conformance",
+          threadId,
+          providerSessionId: "provider-session:conformance",
+          providerInstanceId: "codex",
+          endpoint: "http://127.0.0.1:3773/mcp",
+          authorizationHeader: "Bearer conformance-token",
+          browserToolsAvailable: true,
+          ...(scenario.device ? { capabilities: new Set(["device"]) } : {}),
+        } as any),
+    })),
+  ).pipe(Layer.provide(McpProviderSessions.layer));
 
 const harnessFor = (scenario: any, log: Array<unknown>) => {
   const factory = CodexAdapterV2.layerAppServerClientFactory.pipe(
@@ -894,45 +895,53 @@ if (replayScenarios.length > 0) describe("conn codex conformance", () => {
 });
 `;
 
-const server = NodePath.join(MONOREPO, "apps/server");
-const testFile = NodePath.join(
-  TESTKIT_DIR,
-  `ConnCodexConformance.${process.pid}.tmp.test.ts`,
-);
-NodeFS.writeFileSync(
-  testFile,
-  GUARD_IMPORT +
-    TEST_SOURCE.replace("__PLAN__", JSON.stringify(NodePath.join(work, "plan.json"))),
-);
-let tsStatus;
-try {
-  tsStatus = NodeChildProcess.spawnSync(process.execPath, [VP_BIN, "test", "run", NodePath.relative(server, testFile)], {
-    cwd: server,
-    stdio: ["ignore", "inherit", "inherit"],
-    // Sealed: T3's code and the stub it starts get a throwaway HOME and only what node needs.
-    env: sealedNodeEnv(NodePath.join(work, "ts-env")),
-  }).status;
-} finally {
-  NodeFS.rmSync(testFile, { force: true });
-}
-if (tsStatus !== 0) {
-  console.error(`the TS side failed (vp test exit ${tsStatus}); work folder: ${work}`);
-  process.exit(1);
-}
+function main(args) {
+  const MONOREPO = t3Root();
+  const TESTKIT_DIR = t3ServerTestkitDir(MONOREPO);
+  const VP_BIN = t3VpBin(MONOREPO);
+  const keep = args.includes("--keep");
+  const { plan, work } = preparePlan(args);
+  const server = NodePath.join(MONOREPO, "apps/server");
+  const testFile = NodePath.join(
+    TESTKIT_DIR,
+    `ConnCodexConformance.${process.pid}.tmp.test.ts`,
+  );
+  NodeFS.writeFileSync(
+    testFile,
+    GUARD_IMPORT +
+      testSource(TESTKIT_DIR, MONOREPO).replace("__PLAN__", JSON.stringify(NodePath.join(work, "plan.json"))),
+  );
+  let tsStatus;
+  try {
+    tsStatus = NodeChildProcess.spawnSync(process.execPath, [VP_BIN, "test", "run", NodePath.relative(server, testFile)], {
+      cwd: server,
+      stdio: ["ignore", "inherit", "inherit"],
+      // Sealed: T3's code and the stub it starts get a throwaway HOME and only what node needs.
+      env: sealedNodeEnv(NodePath.join(work, "ts-env")),
+    }).status;
+  } finally {
+    NodeFS.rmSync(testFile, { force: true });
+  }
+  if (tsStatus !== 0) {
+    throw new Error(`TS capture failed (vp test exit ${tsStatus}); work folder: ${work}`);
+  }
 
-// ---------------------------------------------------------------------------------------
-// 2. Rust
-// ---------------------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------------------
+  // 2. Rust
+  // ---------------------------------------------------------------------------------------
 
-const rust = NodeChildProcess.spawnSync(
-  NodePath.join(repoRoot, "tools/cargo-runner"),
-  [exampleBinary("conn-provider-codex", "conformance"), NodePath.join(work, "plan.json")],
-  // The same sealed runner as cargo run gives the example and its stub a throwaway HOME.
-  { cwd: repoRoot, stdio: ["ignore", "inherit", "inherit"], env: sealedNodeEnv(NodePath.join(work, "rust-env")) },
-);
-// A Rust call that failed is reported by the example and shows as a difference below.
-const rustFailed = rust.status !== 0;
-if (rustFailed) console.error(`the Rust side reported failures (exit ${rust.status}); comparing anyway`);
+  const rust = NodeChildProcess.spawnSync(
+    NodePath.join(repoRoot, "tools/cargo-runner"),
+    [exampleBinary("conn-provider-codex", "conformance"), NodePath.join(work, "plan.json")],
+    // The same sealed runner as cargo run gives the example and its stub a throwaway HOME.
+    { cwd: repoRoot, stdio: ["ignore", "inherit", "inherit"], env: sealedNodeEnv(NodePath.join(work, "rust-env")) },
+  );
+  for (const [name, reason] of Object.entries(NOT_RUN)) console.log(`\nnot run: ${name}: ${reason}`);
+  const status = reportConformance(plan, rust.status ?? rust.signal ?? rust.error?.message);
+  if (keep || status !== 0) console.log(`work folder: ${work}`);
+  else NodeFS.rmSync(work, { recursive: true, force: true });
+  return status;
+}
 
 // ---------------------------------------------------------------------------------------
 // 3. Compare
@@ -1158,20 +1167,48 @@ const titleRuns = (log, sideEnv) => {
   return runs;
 };
 
-let unexplained = 0;
-const report = [];
-for (const scenario of plan) {
+const isProtocolFrame = (frame) =>
+  (typeof frame.method === "string" && frame.method.length > 0) ||
+  (frame.id != null && ("result" in frame || "error" in frame));
+
+function compareScenario(scenario, incomplete) {
+  const read = (file) => JSON.parse(NodeFS.readFileSync(NodePath.join(scenario.dir, file), "utf8"));
+  const tsCalls = read("ts/calls.json");
+  // A protocol error can be part of a successful fixture. Only the outer Effect exit
+  // tells us whether the fixture itself completed.
+  if (tsCalls.ok !== true) {
+    incomplete(`TS capture failed: ${String(tsCalls.failure ?? "missing success flag").split("\n")[0]}`);
+  }
+  const tsEnv = read("ts/env.json");
+  const rustEnv = read("rust/env.json");
+  // A failed Rust replay may still have written comparable frames before stopping.
+  const readRustRows = (file) => {
+    if (NodeFS.existsSync(NodePath.join(scenario.dir, file))) return read(file);
+    incomplete(`missing ${file}`);
+    return [];
+  };
+  const rustResults = readRustRows("rust/results.json");
+  const capture = (side, env) => {
+    const entries = readLog(NodePath.join(scenario.dir, side, "stub.ndjson"));
+    const runs = scenario.title ? titleRuns(entries, env) : processes(entries);
+    if (!runs.length) {
+      incomplete(`${side} has no process evidence`);
+    } else if (scenario.title) {
+      if (!runs.some((r) => r.mcpList) || !runs.some((r) => r.stdin && r.schema)) {
+        incomplete(`${side} missing mcp list or exec evidence`);
+      }
+    } else if (runs.some((r) => !r.frames.some(isProtocolFrame))) {
+      incomplete(`${side} process has no protocol frames`);
+    }
+    return runs;
+  };
+  const ts = capture("ts", tsEnv);
+  const rs = capture("rust", rustEnv);
+  const diffs = [];
+  const add = (kind, detail) => diffs.push({ kind, ...detail });
+  const result = { processes: [ts.length, rs.length], frames: [0, 0], diffs };
+  if (ts.length !== rs.length) add("process-count", { ts: ts.length, rust: rs.length });
   if (scenario.title) {
-    const tsCalls = JSON.parse(NodeFS.readFileSync(NodePath.join(scenario.dir, "ts/calls.json"), "utf8"));
-    const tsEnv = JSON.parse(NodeFS.readFileSync(NodePath.join(scenario.dir, "ts/env.json"), "utf8"));
-    const rustEnvPath = NodePath.join(scenario.dir, "rust/env.json");
-    const rustEnv = NodeFS.existsSync(rustEnvPath) ? JSON.parse(NodeFS.readFileSync(rustEnvPath, "utf8")) : {};
-    const rustResultsPath = NodePath.join(scenario.dir, "rust/results.json");
-    const rustResults = NodeFS.existsSync(rustResultsPath) ? JSON.parse(NodeFS.readFileSync(rustResultsPath, "utf8")) : [];
-    const ts = titleRuns(readLog(NodePath.join(scenario.dir, "ts/stub.ndjson")), tsEnv);
-    const rs = titleRuns(readLog(NodePath.join(scenario.dir, "rust/stub.ndjson")), rustEnv);
-    const diffs = [];
-    if (ts.length !== rs.length) diffs.push({ kind: "process-count", ts: ts.length, rust: rs.length });
     for (let p = 0; p < Math.min(ts.length, rs.length); p += 1) {
       const a = ts[p];
       const b = rs[p];
@@ -1188,32 +1225,18 @@ for (const scenario of plan) {
     if (JSON.stringify(stable(tsOut)) !== JSON.stringify(stable(rsOut))) {
       diffs.push({ kind: "result", method: "generateThreadTitle", path: "<root>", ts: tsOut, rust: rsOut });
     }
-    for (const d of diffs) {
-      const known = KNOWN.find((k) => (k.scenario == null || k.scenario === scenario.name) && k.match(d));
-      d.known = known?.reason;
-      if (!known) unexplained += 1;
-    }
-    report.push({ scenario: scenario.name, covers: scenario.covers, tsOk: tsCalls.ok, tsFailure: tsCalls.failure, processes: [ts.length, rs.length], frames: [0, 0], diffs });
-    continue;
+    if (tsOut === null || rsOut === null) incomplete("missing title result");
+    return result;
   }
-  const tsCalls = JSON.parse(NodeFS.readFileSync(NodePath.join(scenario.dir, "ts/calls.json"), "utf8"));
-  const tsEnv = JSON.parse(NodeFS.readFileSync(NodePath.join(scenario.dir, "ts/env.json"), "utf8"));
-  const rustEnvPath = NodePath.join(scenario.dir, "rust/env.json");
-  const rustEnv = NodeFS.existsSync(rustEnvPath) ? JSON.parse(NodeFS.readFileSync(rustEnvPath, "utf8")) : {};
-  const ts = processes(readLog(NodePath.join(scenario.dir, "ts/stub.ndjson")));
-  const rs = processes(readLog(NodePath.join(scenario.dir, "rust/stub.ndjson")));
-  const diffs = [];
-  const add = (kind, detail) => diffs.push({ kind, ...detail });
 
-  if (ts.length !== rs.length) add("process-count", { ts: ts.length, rust: rs.length });
+  result.frames = [ts, rs].map((runs) => runs.reduce((n, p) => n + p.frames.length, 0));
   // Wake requests: T3's adapter's offers (logged by the TS side) against our
   // \`continuation.requested\` events, in order: text, notice and delivery.
   {
     const tsWakes = tsCalls.log
       .filter((e) => e.kind === "continuation")
       .map((e) => ({ detail: e.request.detail ?? null, notification: e.request.notification ?? null, delivery: e.request.delivery ?? null }));
-    const rustEventsPath = NodePath.join(scenario.dir, "rust/events.json");
-    const rustEvents = NodeFS.existsSync(rustEventsPath) ? JSON.parse(NodeFS.readFileSync(rustEventsPath, "utf8")) : [];
+    const rustEvents = readRustRows("rust/events.json");
     const rustWakes = rustEvents
       .filter((e) => e.type === "continuation.requested")
       .map((e) => ({ detail: e.detail ?? null, notification: e.notification ?? null, delivery: e.delivery ?? null }));
@@ -1291,13 +1314,14 @@ for (const scenario of plan) {
     }
   }
   if (scenario.recording) {
-    const recorded = JSON.parse(NodeFS.readFileSync(NodePath.join(scenario.dir, "transcript.json"), "utf8"));
+    const recorded = read("transcript.json");
     const ignored = new Set(recorded.metadata?.recorderThreadConfigKeys ?? []);
     const expectations = [[]];
     for (const entry of recorded.entries) {
       if (entry.type === "runtime_exit") expectations.push([]);
       if (entry.type === "expect_outbound") expectations.at(-1).push(entry.frame);
     }
+    if (!expectations.some((frames) => frames.length)) incomplete("recording has no expected frames");
     for (const [side, procs] of [["ts", ts], ["rust", rs]]) {
       let matched = 0;
       let total = 0;
@@ -1326,8 +1350,6 @@ for (const scenario of plan) {
   }
   // Answers of rollbackThread and forkThread, in call order.
   const tsResults = tsCalls.log.filter((e) => e.kind === "result");
-  const rustResultsPath = NodePath.join(scenario.dir, "rust/results.json");
-  const rustResults = NodeFS.existsSync(rustResultsPath) ? JSON.parse(NodeFS.readFileSync(rustResultsPath, "utf8")) : [];
   if (tsResults.length !== rustResults.length) {
     add("result-count", { ts: tsResults.map((r) => r.method), rust: rustResults.map((r) => r.method) });
   }
@@ -1343,30 +1365,54 @@ for (const scenario of plan) {
     }
     for (const d of diffPaths(stable(ours), stable(theirs.output))) add("result", { method: r.method, ...d });
   });
-  for (const d of diffs) {
-    const known = KNOWN.find((k) => (k.scenario == null || k.scenario === scenario.name) && k.match(d));
-    d.known = known?.reason;
-    if (!known) unexplained += 1;
-  }
-  report.push({ scenario: scenario.name, recording: scenario.recording ? `${scenario.recording_ts} TS, ${scenario.recording_rust} Rust` : undefined, covers: scenario.covers, tsOk: tsCalls.ok, tsFailure: tsCalls.failure, processes: [ts.length, rs.length], frames: [ts.reduce((n, p) => n + p.frames.length, 0), rs.reduce((n, p) => n + p.frames.length, 0)], diffs });
+  if (scenario.recording) result.recording = `${scenario.recording_ts} TS, ${scenario.recording_rust} Rust`;
+  return result;
 }
 
-for (const r of report) {
-  const open = r.diffs.filter((d) => !d.known).length;
-  console.log(
-    `\n== ${r.scenario} (${r.covers}): ${r.processes[0]}/${r.processes[1]} processes, ${r.frames[0]}/${r.frames[1]} frames (TS/Rust)${r.recording ? `, recorded frames matched: ${r.recording}` : ""}, ${r.diffs.length - open} known, ${open} open`,
-  );
-  if (!r.tsOk) console.log(`   note: the TS fixture assertions failed: ${String(r.tsFailure).split("\n")[0]}`);
-  for (const d of r.diffs) {
-    const tag = d.known ? "known" : "OPEN ";
-    const where = d.kind === "frame" || d.kind === "result" ? `${d.method} ${d.path}` : d.kind === "env" || d.kind === "login-shell" ? d.key : (d.method ?? "");
-    const values =
-      d.kind === "rust-only-frame" || d.kind === "ts-only-frame" ? short(d.frame.params ?? d.frame.result ?? null) : `ts=${short(d.ts)} rust=${short(d.rust)}`;
-    console.log(`   ${tag} ${d.kind} ${where}: ${values}${d.known ? ` (${d.known})` : ""}`);
+export function reportConformance(plan, rustStatus, log = console.log) {
+  let unexplained = 0;
+  let incomplete = false;
+  const gap = (message) => {
+    incomplete = true;
+    log(`INCOMPLETE: ${message}`);
+  };
+  if (!plan.length) gap("no scenarios selected");
+  if (rustStatus !== 0) gap(`Rust capture failed (status ${rustStatus})`);
+  for (const scenario of plan) {
+    const missing = (reason) => gap(`${scenario.name}: ${reason}`);
+    let r;
+    try {
+      r = compareScenario(scenario, missing);
+    } catch (error) {
+      missing(error.message);
+      continue;
+    }
+    for (const d of r.diffs) {
+      d.known = KNOWN.find((k) => (k.scenario == null || k.scenario === scenario.name) && k.match(d))?.reason;
+    }
+    const open = r.diffs.filter((d) => !d.known).length;
+    unexplained += open;
+    log(
+      `\n== ${scenario.name} (${scenario.covers}): ${r.processes[0]}/${r.processes[1]} processes, ${r.frames[0]}/${r.frames[1]} frames (TS/Rust)${r.recording ? `, recorded frames matched: ${r.recording}` : ""}, ${r.diffs.length - open} known, ${open} open`,
+    );
+    for (const d of r.diffs) {
+      const tag = d.known ? "known" : "OPEN ";
+      const where = d.kind === "frame" || d.kind === "result" ? `${d.method} ${d.path}` : d.kind === "env" || d.kind === "login-shell" ? d.key : (d.method ?? "");
+      const values =
+        d.kind === "rust-only-frame" || d.kind === "ts-only-frame" ? short(d.frame.params ?? d.frame.result ?? null) : `ts=${short(d.ts)} rust=${short(d.rust)}`;
+      log(`   ${tag} ${d.kind} ${where}: ${values}${d.known ? ` (${d.known})` : ""}`);
+    }
+  }
+  const outcome = incomplete ? "INCOMPLETE" : unexplained ? "FAIL" : "ok";
+  log(`\n${outcome}: ${unexplained} open difference(s) in ${plan.length} requested scenario(s)`);
+  return incomplete ? 2 : unexplained ? 1 : 0;
+}
+
+if (import.meta.main ?? (NodePath.resolve(process.argv[1] ?? "") === NodeURL.fileURLToPath(import.meta.url))) {
+  try {
+    process.exitCode = main(process.argv.slice(2));
+  } catch (error) {
+    console.error(`INCOMPLETE: ${error.message}`);
+    process.exitCode = 2;
   }
 }
-for (const [name, reason] of Object.entries(NOT_RUN)) console.log(`\nnot run: ${name}: ${reason}`);
-console.log(`\n${unexplained === 0 ? "ok" : "FAIL"}: ${unexplained} open difference(s) in ${report.length} scenario(s)`);
-if (keep || unexplained > 0) console.log(`work folder: ${work}`);
-else NodeFS.rmSync(work, { recursive: true, force: true });
-process.exit(unexplained === 0 ? 0 : 1);
