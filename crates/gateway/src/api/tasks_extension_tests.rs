@@ -117,7 +117,26 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
             "tasks.command_deliverable_required"
         ]
     );
-    assert_eq!(show(&s, &task["id"]).await, *task);
+    let mut shown = show(&s, &task["id"]).await;
+    assert_eq!(
+        shown.as_object_mut().unwrap().remove("hub").unwrap(),
+        json!({
+            "power": "unknown", "setup": "unknown", "station": "unknown", "available_actions": ["cancel"]
+        })
+    );
+    assert_eq!(shown, *task);
+    update(
+        &s,
+        &task["id"],
+        json!({"brief": READY, "deliverables": command()}),
+    )
+    .await;
+    let ready = show(&s, &task["id"]).await;
+    assert_eq!(ready["todo_readiness"]["ready"], true);
+    assert_eq!(
+        ready["hub"]["available_actions"],
+        json!(["move_to_todo", "cancel"])
+    );
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -608,6 +627,89 @@ async fn tool(s: &TestState, name: &str, arguments: Value) -> (Value, bool) {
     )
 }
 
+async fn assert_recovery(s: &TestState, task: &Value) {
+    let (shown, error) = tool(s, "task-show", json!({"task": task})).await;
+    assert!(!error, "{shown}");
+    assert_eq!(shown["data"], show(s, task).await);
+    let (listed, error) = tool(s, "task-list", json!({})).await;
+    assert!(!error, "{listed}");
+    let (status, http) = call(s, Method::GET, T, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed, http);
+    assert!(listed["data"].as_array().unwrap().contains(&shown["data"]));
+    assert_eq!(shown["data"]["hub"]["station"], "unknown");
+    assert_eq!(
+        shown["data"]["hub"]["available_actions"],
+        json!(["start", "cancel"])
+    );
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn task_recovery_before_a_conversation_requires_authority_and_instance_identity(
+    app: Application,
+) {
+    let (s, project) = ready(&app).await;
+    let task = todo_task(&s, project).await;
+    let id = task.as_i64().unwrap();
+    let now = chrono::Utc::now();
+    let instance = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project,
+            node: crate::api::tests::SERVING_NODE.into(),
+            worker_node: None,
+            name: "work".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::new(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::instances::set_status(instance.id, "active", now)
+        .await
+        .unwrap();
+    db::sql("UPDATE tasks SET status = 'running' WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    assert_eq!(show(&s, &task).await["hub"]["available_actions"], json!([]));
+    db::sql("INSERT INTO task_instances (task_id, name, instance_id) VALUES (?1, 'work', ?2)")
+        .unwrap()
+        .bind(id)
+        .bind(instance.id)
+        .statement()
+        .await
+        .unwrap();
+    assert_recovery(&s, &task).await;
+    db::sql("UPDATE task_instances SET name = 'other' WHERE task_id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    assert_eq!(show(&s, &task).await["hub"]["available_actions"], json!([]));
+    db::insert_node("outsider", "10.44.0.81", &[], now)
+        .await
+        .unwrap();
+    db::access::set_address("outsider", Some("10.44.0.81"))
+        .await
+        .unwrap();
+    for (method, suffix) in [(Method::GET, ""), (Method::POST, "/cancel")] {
+        let response = s
+            .app
+            .request(method, format!("{T}/{task}{suffix}"))
+            .with_ip(std::net::Ipv4Addr::new(10, 44, 0, 81))
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+}
+
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn the_mcp_tools_answer_the_api_json(app: Application) {
     let (s, project) = ready(&app).await;
@@ -620,9 +722,10 @@ async fn the_mcp_tools_answer_the_api_json(app: Application) {
     assert!(!error, "{created}");
     let id = created["data"]["id"].clone();
     let (shown, _) = tool(&s, "task-show", json!({"task": id})).await;
-    assert_eq!(shown, created);
+    assert_eq!(shown["data"], show(&s, &id).await);
+    assert_eq!(shown["data"]["hub"]["available_actions"], json!(["cancel"]));
     let (listed, _) = tool(&s, "task-list", json!({"project_id": project})).await;
-    assert_eq!(listed["data"][0], created["data"]);
+    assert_eq!(listed["data"][0], shown["data"]);
     assert_eq!(listed["meta"]["next_cursor"], Value::Null);
     let (filtered, error) = tool(&s, "task-list", json!({"needs_attention": true})).await;
     assert!(!error, "{filtered}");
@@ -1087,6 +1190,7 @@ async fn a_start_waits_for_the_default_refresh_and_resumes_once(app: Application
     let task = show(&s, &waiting).await;
     assert_eq!(task["instance_id"], Value::Null);
     let since = task["start_waiting"]["since"].clone();
+    assert_eq!(task["hub"]["available_actions"], json!(["start", "cancel"]));
     let name = reserved(&waiting).await.unwrap();
     let (status, body) = update(&s, &waiting, json!({"status": "backlog"})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -1529,7 +1633,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
         time::Duration,
     };
@@ -1538,6 +1642,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
     const NODE: &str = "tasks-dev";
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     let nats = live.gateway.clone();
+    static REFUSE_TURN: AtomicBool = AtomicBool::new(false);
     static PULLS: AtomicU64 = AtomicU64::new(0);
     let app = crate::app::testing_mcp_with(move |state| {
         state.nats = nats.clone();
@@ -1548,6 +1653,12 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             }
             let id = params["instance_id"].as_i64().unwrap();
             Ok(match kind {
+                rpc::kind::TASK_TURN if REFUSE_TURN.swap(false, Ordering::SeqCst) => {
+                    return Err(orbit_proto::ActionError::coded(
+                        "conn.unavailable",
+                        "No conversation.",
+                    ));
+                }
                 rpc::kind::TASK_TURN => json!({
                     "thread_id": if params["target"]["title"].as_str().is_some_and(|title| title.starts_with("Reviewer agent")) {
                         format!("reviewer-{id}")
@@ -1661,6 +1772,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             let (status, body) = create(&s, brief).await;
             assert_eq!(status, StatusCode::CREATED, "{body}");
             let task = &body["data"]["id"];
+            REFUSE_TURN.store(ending == "complete", Ordering::SeqCst);
             let (started, error) = tool(
                 &s,
                 "task-start",
@@ -1679,6 +1791,14 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 tokio::task::yield_now().await;
                 tokio::time::resume();
                 assert_eq!(PULLS.load(Ordering::SeqCst), before_idle, "idle tasks make no periodic usage calls");
+            }
+            if ending == "complete" {
+                assert_recovery(&s, task).await;
+                assert_eq!(show(&s, task).await["attention"]["reason"], "turn_failed");
+                let (agents, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
+                assert!(!error);
+                assert!(agents["data"][0]["conn"]["thread_id"].is_null());
+                start_task(&app, &s, task, None).await;
             }
             let record = show(&s, task).await;
             assert_eq!(record["status"], "running");
@@ -1757,7 +1877,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             }
 
             let initial = runs
-                .iter()
+                .iter().rev()
                 .find(|r| r.kind == rpc::kind::TASK_TURN && r.params["instance_id"] == instance)
                 .unwrap();
             assert_eq!(initial.params["target"]["type"], "new");
@@ -1785,6 +1905,42 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             let (listed, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
             assert!(!error, "{listed}");
             assert_eq!(listed, http);
+
+            if ending == "cancel" {
+                assert_recovery(&s, task).await;
+                db::access::add_grant(crate::api::tests::SERVING_NODE, NODE, chrono::Utc::now()).await.unwrap();
+            }
+            let (shown, error) = tool(&s, "task-show", json!({"task": task})).await;
+            assert!(!error);
+            assert_eq!(shown["data"], show(&s, task).await);
+            assert_eq!(shown["data"]["hub"], json!({
+                "power": "awake", "setup": "ready", "station": "usable", "available_actions": ["start", "cancel"]
+            }));
+            if ending == "complete" {
+                let now = chrono::Utc::now();
+                db::instances::set_power(instance, "asleep", now).await.unwrap();
+                let sleeping = show(&s, task).await;
+                assert_eq!(sleeping["hub"], json!({
+                    "power": "asleep", "setup": "ready", "station": "unavailable", "available_actions": ["start", "cancel"]
+                }));
+                assert_eq!(db::instances::get(instance).await.unwrap().unwrap().power, "asleep");
+                db::instances::set_power(instance, "awake", now).await.unwrap();
+                for setup in ["creating", "failed"] {
+                    db::instances::set_status(instance, setup, now).await.unwrap();
+                    let pending = show(&s, task).await;
+                    assert_eq!(pending["hub"]["setup"], "not_ready");
+                    assert_eq!(pending["hub"]["available_actions"], json!(["start", "cancel"]));
+                }
+                db::instances::set_status(instance, "active", now).await.unwrap();
+                db::conn::set_environment_id(instance, "another-environment", now).await.unwrap();
+                let stale = show(&s, task).await;
+                assert_eq!(stale["hub"]["station"], "unknown");
+                assert_eq!(stale["hub"]["available_actions"], json!(["start", "cancel"]));
+                db::conn::set_environment_id(instance, &format!("env-{instance}"), now).await.unwrap();
+                crate::presence::test_seen(NODE, "0.1.0", now - chrono::Duration::minutes(1)).await.unwrap();
+                assert_recovery(&s, task).await;
+                crate::presence::test_seen(NODE, "0.1.0", chrono::Utc::now()).await.unwrap();
+            }
 
             let observation = |id: &str, event| Observation {
                 instance_id: u64::try_from(instance).unwrap(),
@@ -2005,6 +2161,27 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                         .unwrap();
                 }
             }
+            if ending == "complete" {
+                db::instances::set_power(instance, "asleep", chrono::Utc::now()).await.unwrap();
+                let (shown, error) = tool(&s, "task-show", json!({"task": task})).await;
+                assert!(!error);
+                assert_eq!(shown["data"], show(&s, task).await);
+                assert_eq!(shown["data"]["hub"]["station"], "unavailable");
+                assert_eq!(shown["data"]["hub"]["available_actions"], json!(["complete", "cancel"]));
+                assert_eq!(db::instances::get(instance).await.unwrap().unwrap().power, "asleep");
+                // Final usage sampling during teardown needs a reachable Instance.
+                db::instances::set_power(instance, "awake", chrono::Utc::now()).await.unwrap();
+            } else {
+                assert_recovery(&s, task).await;
+            }
+            let before = show(&s, task).await;
+            let (agents, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
+            assert!(!error);
+            if ending == "complete" {
+                assert_eq!(before["instance_id"], instance);
+                assert_eq!(before["hub"]["available_actions"], json!(["complete", "cancel"]));
+                assert_eq!(agents["data"].as_array().unwrap().len(), 2);
+            }
             let before_end = PULLS.load(Ordering::SeqCst);
             let mut ended_at = Value::Null;
             for _ in 0..2 {
@@ -2017,6 +2194,22 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 assert!(kv.get(&key).await.unwrap().is_none());
                 let record = show(&s, task).await;
                 assert_eq!(record["status"], final_status);
+                assert_eq!(record["hub"]["available_actions"], json!([]));
+                assert_eq!(record["hub"]["station"], "unknown");
+                for key in ["id", "project", "title", "brief", "deliverables", "pull_request", "started_at"] {
+                    assert_eq!(record[key], before[key], "{key}");
+                }
+                let (after, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
+                assert!(!error);
+                let (_, http) = call(&s, Method::GET, &format!("{T}/{task}/agents"), None).await;
+                assert_eq!(after, http);
+                let rows = after["data"].as_array().unwrap();
+                assert_eq!(rows.len(), agents["data"].as_array().unwrap().len());
+                for (i, row) in rows.iter().enumerate() {
+                    assert_eq!(row["id"], agents["data"][i]["id"]);
+                    assert_eq!(row["conn"], agents["data"][i]["conn"]);
+                    assert!(row["conn"]["thread_id"].is_string());
+                }
                 assert!(record["instance_id"].is_null());
                 assert!(record["ended_at"].is_string());
                 if !ended_at.is_null() {
@@ -2126,6 +2319,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
             reboot_required: false,
+            kernel: None,
             wireguard_peer: None,
             instance_power: Default::default(),
             node: "dev".into(),

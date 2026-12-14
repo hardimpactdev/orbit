@@ -50,6 +50,17 @@ pub(crate) enum GoalBadge {
 }
 
 impl RowStatus {
+    /// Native agents may have no run or shell row. In that case the parent owns the status.
+    pub(crate) fn from_agent(state: conn_state::thread_details::ThreadAgentState) -> Option<Self> {
+        use conn_state::thread_details::ThreadAgentState as Agent;
+        match state {
+            Agent::Running => Some(Self::Working),
+            Agent::Waiting => Some(Self::Waiting),
+            Agent::Failed => Some(Self::Failed),
+            Agent::Done | Agent::Idle | Agent::Stopped => None,
+        }
+    }
+
     /// Whether the badge turns: work in progress.
     #[must_use]
     pub(crate) fn turns(self) -> bool {
@@ -290,6 +301,79 @@ mod tests {
         thread.activity_run_status = None;
         thread.latest_run_completed_at = Some(Some("2026-11-21T02:00:00.000Z".to_owned()));
         thread.last_visited_at = Some(Some("2026-11-21T01:00:00.000Z".to_owned()));
+    }
+
+    #[test]
+    fn agent_badges_follow_the_list_through_run_and_request_transitions() {
+        use super::super::thread_list::SidebarAgents;
+        use conn_state::thread_details::ThreadAgentState as Agent;
+
+        let mut thread = quiet_thread();
+        thread.activity_run_status = None;
+        thread.latest_run_completed_at = None;
+        let check = |child: &ThreadShell, offline: Offline<'_>, expected| {
+            let mut shell = conn_state::ShellState::default();
+            shell.threads.push(child.clone());
+            let agents = SidebarAgents::new(&shell, |_| None, offline);
+            let actual = agents.agent_status(
+                &shell,
+                "parent",
+                &child.id,
+                None,
+                Agent::from_shell(child.status),
+            );
+            assert_eq!(actual, expected);
+            assert_eq!(actual, agents.thread_status(&shell, child));
+        };
+        for (status, expected) in [
+            (Status::Running, Some(RowStatus::Working)),
+            (Status::Waiting, Some(RowStatus::Waiting)),
+            (Status::Completed, None),
+            (Status::Running, Some(RowStatus::Working)),
+            (Status::Failed, Some(RowStatus::Failed)),
+        ] {
+            thread.status = status;
+            check(&thread, Offline::default(), expected);
+            assert_eq!(RowStatus::from_agent(Agent::from_shell(status)), expected);
+        }
+        thread.status = Status::Running;
+        thread.pending_runtime_request = request(Kind::UserInput);
+        check(&thread, Offline::default(), Some(RowStatus::Input));
+        thread.pending_runtime_request = None;
+        check(&thread, Offline::default(), Some(RowStatus::Working));
+        for (wire, run, badge) in [
+            ("active", Status::Running, GoalBadge::Checking),
+            ("active", Status::Idle, GoalBadge::Active),
+            ("paused", Status::Running, GoalBadge::Paused),
+            ("usage_limited", Status::Running, GoalBadge::Limited),
+            ("budget_limited", Status::Running, GoalBadge::Limited),
+            ("blocked", Status::Running, GoalBadge::Blocked),
+            ("active", Status::Failed, GoalBadge::RunFailed),
+        ] {
+            thread.status = run;
+            thread.goal = goal(wire);
+            check(&thread, Offline::default(), Some(RowStatus::Goal(badge)));
+        }
+        unseen(&mut thread);
+        thread.goal = goal("complete");
+        check(
+            &thread,
+            Offline::default(),
+            Some(RowStatus::Goal(GoalBadge::Met)),
+        );
+        thread.last_visited_at = thread.latest_run_completed_at.clone();
+        check(&thread, Offline::default(), None);
+        thread.goal = goal("blocked");
+        thread.pending_runtime_request = request(Kind::Permission);
+        check(&thread, Offline::default(), Some(RowStatus::Approval));
+        check(
+            &thread,
+            Offline {
+                primary: true,
+                ..Offline::default()
+            },
+            Some(RowStatus::Disconnected),
+        );
     }
 
     #[test]

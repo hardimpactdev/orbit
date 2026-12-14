@@ -74,6 +74,7 @@ impl MacContext {
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
             reboot_required: false,
+            kernel: None,
             node: self.node.clone(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),

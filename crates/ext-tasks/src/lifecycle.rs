@@ -101,7 +101,7 @@ async fn group(id: i64) -> HostResult<Row> {
     Ok(task)
 }
 
-fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
+pub(crate) fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
     let status = tasks::status_of(task)?;
     if status == TaskStatus::Todo
         || (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
@@ -150,7 +150,7 @@ pub(crate) async fn start(
     if instance.is_none()
         && let Some(runner) = runner::effective(&task).await?
     {
-        runner::admit(&host, &runner, task.project_id).await?;
+        runner::admit(&*host, &runner, task.project_id).await?;
     }
     let worker = Arc::clone(&host);
     host.start_operation_with_output(
@@ -657,7 +657,7 @@ impl End {
         }
     }
 
-    fn check(self, task: &Row) -> HostResult<()> {
+    pub(crate) fn check(self, task: &Row) -> HostResult<()> {
         match (self, tasks::status_of(task)?) {
             (Self::Cancel, TaskStatus::Completed) => Err(Refusal::conflict(
                 "tasks.not_cancellable",

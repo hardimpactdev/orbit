@@ -44,6 +44,8 @@ impl ChatView {
             self.cache.clear();
             self.entry_timings.clear();
             self.subagent_models.clear();
+            self.has_agent_cards = false;
+            self.agent_badges.clear();
             self.run_timings.clear();
             self.turn_checkpoints.clear();
             self.expanded_ids.clear();
@@ -102,7 +104,9 @@ impl ChatView {
             return;
         }
         self.sender_views.clear();
+        self.has_agent_cards = false;
         for entry in &thread.entries {
+            self.has_agent_cards |= matches!(entry, TimelineEntry::Subagent { .. });
             if let TimelineEntry::User {
                 created_by_agent: true,
                 sender: Some(sender),
@@ -113,6 +117,9 @@ impl ChatView {
                 let view = resolve_sender(sender);
                 self.sender_views.insert(sender.clone(), view);
             }
+        }
+        if switched_thread || !self.has_agent_cards {
+            self.agent_badges.clear();
         }
         self.synced_revision = Some(thread.revision);
         let history =
@@ -367,6 +374,31 @@ impl ChatView {
     ) {
         self.composer
             .update(cx, |c, cx| c.set_branch_context(context, cx));
+    }
+
+    /// Follow the shell independently of timeline updates, including in the read-only task chat.
+    pub(crate) fn bind_badges(
+        &mut self,
+        app: &gpui_kit::Entity<crate::app::ConnApp>,
+        slots: crate::turning::TurningSlots,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.agent_turning = Some(slots);
+        cx.observe(app, |chat, app, cx| {
+            if !chat.has_agent_cards {
+                return;
+            }
+            let badges = chat
+                .thread_id
+                .as_deref()
+                .map(|id| app.read(cx).agent_badges(id))
+                .unwrap_or_default();
+            if chat.agent_badges != badges {
+                chat.agent_badges = badges;
+                cx.notify();
+            }
+        })
+        .detach();
     }
 
     /// Sets the child thread of each subagent card, by timeline entry id. A child whose selection

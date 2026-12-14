@@ -36,7 +36,7 @@ use super::card_face::{
     CARD_ACTION_BOX_PX, CARD_ACTION_ICON_PX, CARD_BODY_RADIUS_PX, CARD_CHEVRON_ROOM_PX,
     CARD_ICON_PX, CARD_INSET_PX, CARD_LINE_PX, CARD_META_LINE_PX, CARD_PREVIEW_LINES, CARD_TEXT_PX,
     CHECKLIST, CardFace, DOWNLOAD, card_body, card_body_hover, card_colors, card_header,
-    card_hover_surface, card_shell, disclosure_chevron, icon_with_dot, one_line_preview,
+    card_hover_surface, card_shell, disclosure_chevron, one_line_preview,
 };
 use super::color::{hsla, hsla_alpha, muted_icon, prose_foreground};
 use super::composer_state::{ComposerPendingRequest, PendingQuestion};
@@ -1988,7 +1988,7 @@ impl ChatView {
     // Subagents (`V2LifecycleRow.tsx` `SubagentTimelineLink` + `TASK_CARD_FACE_CLASS`)
     // -----------------------------------------------------------------------------------------
 
-    /// A delegated subagent: its provider mark with a status dot, then the model, effort and
+    /// A delegated subagent: its provider mark with a status badge, then the model, effort and
     /// state, and the run time at the right; below, its title and what it reported. A card with a
     /// report opens and closes on a tap on its body; a tap on its header opens the subagent's own
     /// thread. A card with no report is one button for the thread.
@@ -2013,13 +2013,6 @@ impl ChatView {
         let fg = hsla(self.tokens.foreground);
         let muted = hsla(self.tokens.muted_foreground);
         let (_tone, status_label) = subagent_status_visual(status);
-        let dot: Option<Hsla> = match status {
-            TurnItemStatus::Pending | TurnItemStatus::Running => Some(hsla(self.tokens.info)),
-            TurnItemStatus::Waiting => Some(hsla_alpha(self.tokens.muted_foreground, 0.70)),
-            TurnItemStatus::Completed => Some(hsla(self.tokens.success)),
-            TurnItemStatus::Failed => Some(hsla(self.tokens.destructive)),
-            TurnItemStatus::Idle | TurnItemStatus::Cancelled | TurnItemStatus::Interrupted => None,
-        };
         let working = matches!(
             status,
             TurnItemStatus::Pending | TurnItemStatus::Running | TurnItemStatus::Waiting
@@ -2065,26 +2058,40 @@ impl ChatView {
                 gpui_kit::Role::Image,
                 format!("chat.subagent.{id}.provider"),
                 provider_label,
-            )
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .child(crate::icons::provider_mark(
-                &provider_key,
-                CARD_ICON_PX,
-                muted,
-            ));
+            );
         #[cfg(test)]
         let provider_mark = gpui_kit::TestSupportExt::test_support(provider_mark);
         if elapsed.is_none() {
             meta_parts.push(status_label.to_owned());
         }
+        let badge = self.agent_badges.get(id).copied().or_else(|| {
+            crate::sidebar::row_status::RowStatus::from_agent(
+                conn_state::thread_details::ThreadAgentState::from_item(status),
+            )
+        });
+        let mark = crate::sidebar::thread_list::badged_mark(
+            provider_mark,
+            || crate::icons::provider_mark(&provider_key, CARD_ICON_PX, muted),
+            crate::sidebar::thread_list::BadgeOwner::Agent {
+                ax_id: format!("chat.subagent.{id}.status"),
+                title,
+            },
+            badge,
+            self.agent_turning.as_ref(),
+            self.thumb_scale,
+            &self.tokens,
+        );
+        // Centre the sidebar's 16px slot on the existing 14px provider mark.
         let mut header = card_header(false)
-            .child(icon_with_dot(
-                provider_mark.into_any_element(),
-                dot.map(|core| (core, colors.surface())),
-            ))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(CARD_ICON_PX))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(mark),
+            )
             .child(
                 div()
                     .flex_1()

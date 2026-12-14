@@ -602,6 +602,10 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
+    fn task_environment(&self, id: i64) -> BoxFuture<'_, HostResult<Option<String>>> {
+        Box::pin(crate::conn_relay::task_environment(&self.state, id))
+    }
+
     fn task_turn(
         &self,
         call: orbit_proto::rpc::TaskTurn,

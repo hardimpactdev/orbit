@@ -154,6 +154,7 @@ impl ConnApp {
     pub(super) fn render_chat_column(
         &self,
         viewport_h: f32,
+        scale_factor: f32,
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
         let header = regions::header_region(&self.regions.header, self.geometry.header_height_px);
@@ -233,6 +234,9 @@ impl ConnApp {
                     timeline: self.selected_timeline(),
                     catalog: self.server_config.catalog(),
                     subagent_children: &subagent_children,
+                    agents: &self.sidebar_agents(),
+                    turning: &self.regions.details_badges,
+                    scale_factor,
                     environment_label: &environment_label,
                     max_height: (viewport_h
                         - self.geometry.header_height_px
@@ -251,18 +255,21 @@ impl ConnApp {
             } else {
                 self.geometry.shell_inset_px
             };
-            column = column.child(
-                conn_ui::overlay::deferred(
-                    div()
-                        .absolute()
-                        .top(px(
-                            self.geometry.header_height_px + THREAD_DETAILS_CARD_GAP_PX
-                        ))
-                        .right(px(card_right_margin + THREAD_DETAILS_CARD_GAP_PX))
-                        .child(card),
-                )
-                .with_priority(4),
-            );
+            column = column.child(conn_ui::overlay::scoped(
+                &self.regions.details_cover,
+                || {
+                    conn_ui::overlay::deferred(
+                        div()
+                            .absolute()
+                            .top(px(
+                                self.geometry.header_height_px + THREAD_DETAILS_CARD_GAP_PX
+                            ))
+                            .right(px(card_right_margin + THREAD_DETAILS_CARD_GAP_PX))
+                            .child(card),
+                    )
+                    .with_priority(4)
+                },
+            ));
         }
         column
     }
@@ -849,7 +856,7 @@ impl Render for ConnApp {
 
         let maximized = self.layout.right_panel_open && self.right_panel_maximized;
         if !maximized {
-            root = root.child(self.render_chat_column(viewport_h, cx));
+            root = root.child(self.render_chat_column(viewport_h, window.scale_factor(), cx));
         }
 
         if self.layout.right_panel_open {
@@ -1000,10 +1007,12 @@ impl Render for ConnApp {
         if !self.layout.sidebar_open {
             self.regions.sidebar_badges.begin();
         }
-        // A hidden chat column paints no goal glyph either.
-        if self.layout.right_panel_open && self.right_panel_maximized {
-            self.regions.goal_glyph.begin();
-        }
+        // These views are uncached. Clear even when closed or hidden behind another panel.
+        self.regions.goal_glyph.begin();
+        self.regions.chat_badges.begin();
+        self.regions.task_badges.begin();
+        self.regions.details_badges.begin();
+        self.regions.details_cover.begin();
         let turning = &self.regions.turning;
         turning.read(cx).set_covered(!overlays.is_empty());
         root = root.child(turning.clone());

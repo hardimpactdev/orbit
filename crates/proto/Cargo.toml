@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 async-nats.workspace = true
 orbit-core-yaml = { path = "../core-yaml" }
+orbit-gateway-operations.workspace = true
 bytes = "1"
 jsonc-parser = { version = "0.34", features = ["serde"] }
 semver = "1"

@@ -1,5 +1,5 @@
-//! Turning glyphs: a sidebar badge while its thread works (and, in the chat, a goal's
-//! "Checking" glyph). Each turns once every [`TURN_SECONDS`].
+//! Turning glyphs in the sidebar, agent cards, thread details and the goal tray. Each
+//! turns once every [`TURN_SECONDS`].
 //!
 //! The render server turns them, not GPUI: each turning glyph is a Core Animation layer inside
 //! GPUI's `CAMetalLayer` ([`layers`]), spun by a `transform.rotation.z` animation, so a turning
@@ -65,15 +65,28 @@ pub(crate) struct Slot {
 
 /// One region's turning glyphs, as it last painted them; see the module docs.
 #[derive(Clone, Default)]
-pub(crate) struct TurningSlots(Rc<RefCell<Vec<Slot>>>);
+pub(crate) struct TurningSlots {
+    slots: Rc<RefCell<Vec<Slot>>>,
+    cover: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// A deferred popover paints after the host. Register in prepaint instead, and let the
+    /// host hand the still phase back to the slot to draw above the popover's surface.
+    deferred_phase: Option<Rc<Cell<Option<f64>>>>,
+}
 
 impl TurningSlots {
     /// Starts the region's render: the slots it paints now replace the old ones.
     pub(crate) fn begin(&self) {
-        self.0.borrow_mut().clear();
+        self.slots.borrow_mut().clear();
+        self.cover.set(None);
     }
 
-    /// The place of a turning glyph `size` square: it paints nothing itself.
+    /// The composer covers the transcript before the host paints. Draw a glyph scrolling
+    /// underneath it in place so the composer occludes it just like the rest of the card.
+    pub(crate) fn cover(&self, bounds: Bounds<Pixels>) {
+        self.cover.set(Some(bounds));
+    }
+
+    /// The place of a turning glyph `size` square.
     pub(crate) fn slot(
         &self,
         glyph: &'static str,
@@ -81,19 +94,39 @@ impl TurningSlots {
         size: Pixels,
     ) -> impl IntoElement + use<> {
         let slots = self.clone();
+        let phase = self.deferred_phase.clone();
         canvas(
-            |_, _, _| {},
-            move |bounds, (), window, _| {
+            move |bounds, window, _| {
                 let ContentMask { bounds: clip } = window.content_mask();
+                let slot = Slot {
+                    bounds,
+                    clip,
+                    glyph: glyph.into(),
+                    color,
+                };
+                if slots.deferred_phase.is_some() && clip.intersects(&bounds) {
+                    slots.slots.borrow_mut().push(slot.clone());
+                }
+                (slots, slot)
+            },
+            move |bounds, (slots, slot), window, cx| {
                 #[cfg(feature = "badge-bench")]
                 crate::badge_bench::paint_reference(bounds, window);
-                if clip.intersects(&bounds) {
-                    slots.0.borrow_mut().push(Slot {
-                        bounds,
-                        clip,
-                        glyph: glyph.into(),
-                        color,
-                    });
+                if let Some(phase) = phase {
+                    if let Some(turns) = phase.get() {
+                        paint_still(&[slot], turns, window, cx);
+                    }
+                } else if slots
+                    .cover
+                    .get()
+                    .is_some_and(|cover| cover.intersects(&bounds))
+                {
+                    paint_still(&[slot], 0.0, window, cx);
+                } else {
+                    let ContentMask { bounds: clip } = window.content_mask();
+                    if clip.intersects(&bounds) {
+                        slots.slots.borrow_mut().push(Slot { clip, ..slot });
+                    }
                 }
             },
         )
@@ -234,6 +267,9 @@ type SharedLayers = Rc<RefCell<Option<Box<dyn Layers>>>>;
 /// The window's turning glyphs; see the module docs.
 pub(crate) struct TurningHost {
     regions: Vec<TurningSlots>,
+    /// The details popover covers the ordinary regions but never its own badges.
+    popover: TurningSlots,
+    popover_cover: Covers,
     /// Cached regions' overlays.
     watched: Vec<Covers>,
     /// A root overlay is open (the app's [`Self::set_covered`]).
@@ -255,6 +291,11 @@ impl TurningHost {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
         Self {
             regions: Vec::new(),
+            popover: TurningSlots {
+                deferred_phase: Some(Rc::default()),
+                ..TurningSlots::default()
+            },
+            popover_cover: Covers::default(),
             watched: Vec::new(),
             covered: Rc::default(),
             layers: Rc::default(),
@@ -286,6 +327,11 @@ impl TurningHost {
         let slots = TurningSlots::default();
         self.regions.push(slots.clone());
         slots
+    }
+
+    /// The deferred details card registers its own cover separately from overlays above it.
+    pub(crate) fn popover(&self) -> (TurningSlots, Covers) {
+        (self.popover.clone(), self.popover_cover.clone())
     }
 
     /// Counts the overlays a cached region draws as covering the glyphs.
@@ -339,6 +385,7 @@ impl TurningHost {
 impl Render for TurningHost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let regions = self.regions.clone();
+        let (popover, popover_cover) = self.popover();
         let watched = self.watched.clone();
         let covered = Rc::clone(&self.covered);
         let layers = Rc::clone(&self.layers);
@@ -352,10 +399,20 @@ impl Render for TurningHost {
         canvas(
             |_, _, _| {},
             move |_, (), window, cx| {
-                let slots: Vec<Slot> = regions
+                let (mut slots, behind): (Vec<_>, Vec<_>) = regions
                     .iter()
-                    .flat_map(|region| region.0.borrow().clone())
-                    .collect();
+                    .flat_map(|region| region.slots.borrow().clone())
+                    .partition(|slot| !popover_cover.reaches(&slot.bounds));
+                let base_count = slots.len();
+                slots.extend_from_slice(&popover.slots.borrow());
+                let paint = |phase: Option<f64>, window: &mut Window, cx: &mut App| {
+                    if let Some(deferred) = &popover.deferred_phase {
+                        deferred.set(phase);
+                    }
+                    if let Some(turns) = phase {
+                        paint_still(&slots[..base_count], turns, window, cx);
+                    }
+                };
                 // An overlay covers the glyphs only where it reaches one of them: the turn list
                 // in the chat leaves the sidebar's badges turning.
                 let overlays = conn_ui::overlay::take_frame(window.window_handle().window_id());
@@ -380,7 +437,8 @@ impl Render for TurningHost {
                     // No layers: GPUI paints every glyph, still.
                     #[cfg(test)]
                     gpui_painted.set(!slots.is_empty());
-                    paint_still(&slots, 0.0, window, cx);
+                    paint_still(&behind, 0.0, window, cx);
+                    paint(Some(0.0), window, cx);
                     return;
                 };
                 let now = cx.background_executor().now();
@@ -420,10 +478,10 @@ impl Render for TurningHost {
                 }
                 #[cfg(test)]
                 gpui_painted.set(gpui_paints && !slots.is_empty());
-                if gpui_paints {
-                    let turns = layers.turns();
-                    paint_still(&slots, turns, window, cx);
+                if !behind.is_empty() {
+                    paint_still(&behind, layers.turns(), window, cx);
                 }
+                paint(gpui_paints.then(|| layers.turns()), window, cx);
             },
         )
         .absolute()

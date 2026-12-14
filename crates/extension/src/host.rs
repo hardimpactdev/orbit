@@ -652,6 +652,8 @@ pub trait Host: Transactions {
         &'a self,
         instance: &'a InstanceFacts,
     ) -> BoxFuture<'a, HostResult<orbit_proto::dependencies::Inventory>>;
+    /// Current relay environment on an online Node. Never starts an Instance or acquires a session.
+    fn task_environment(&self, id: i64) -> BoxFuture<'_, HostResult<Option<String>>>;
     /// Submits a prompt to Conn on a restricted Instance and returns its accepted conversation and run.
     fn task_turn(
         &self,

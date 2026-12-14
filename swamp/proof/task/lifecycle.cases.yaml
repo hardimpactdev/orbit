@@ -25,7 +25,7 @@ cases:
       - "PATCH /api/v1/tasks/{task} updates title and brief while in backlog"
       - "POST /tasks/{task}/start refuses a backlog task with 409 tasks.not_ready and /complete refuses with 409 tasks.not_completable"
       - "POST /tasks/{task}/cancel runs Operation tasks.cancel and transitions the task to cancelled"
-      - "DELETE /api/v1/tasks/{task} removes a backlog task cleanly"
+      - "DELETE /api/v1/tasks/{task} refuses a top-level task and removes a subtask while the parent remains in backlog"
     summary: Exercise backlog task create, list, show, update, agent list, lifecycle refusals, cancel, and destroy.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
@@ -67,6 +67,9 @@ cases:
                 request: none
                 json:
                   - {path: data.id, equals: "${task_id}"}
+                  - {path: data.todo_readiness.ready, equals: false}
+                  - {path: data.hub.station, equals: unknown}
+                  - {path: data.hub.available_actions, equals: [cancel]}
           - api:
               method: GET
               path: "tasks/${task_id}/agents"
@@ -102,6 +105,44 @@ cases:
         expect: []
       - act:
           - api:
+              method: DELETE
+              path: "tasks/${task_id}"
+              expect: {status: 409, code: tasks.not_a_subtask, request: none}
+          - api:
+              method: POST
+              path: tasks
+              body: {parent_id: "${task_id}", title: Disposable subtask, brief: Verify subtask removal.}
+              save: {data.id: subtask_id}
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.parent_id, equals: "${task_id}"}
+          - api:
+              method: DELETE
+              path: "tasks/${subtask_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.id, equals: "${subtask_id}"}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${subtask_id}"
+              expect: {status: 404, code: not_found, request: none}
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: backlog}
+                  - {path: data.subtasks, equals: []}
+                  - {path: data.hub.available_actions, equals: [cancel]}
+      - act:
+          - api:
               method: POST
               path: "tasks/${task_id}/cancel"
               expect:
@@ -118,33 +159,7 @@ cases:
                 request: none
                 json:
                   - {path: data.status, equals: cancelled}
-      - act:
-          - api:
-              method: POST
-              path: tasks
-              body:
-                project_id: "${proj.id}"
-                title: Disposable backlog task
-                brief: Created solely to prove task:destroy.
-              save:
-                data.id: disposable_id
-              expect:
-                status: 201
-                request: none
-          - api:
-              method: DELETE
-              path: "tasks/${disposable_id}"
-              expect:
-                status: 200
-                request: none
-        expect:
-          - api:
-              method: GET
-              path: "tasks/${disposable_id}"
-              expect:
-                status: 404
-                code: not_found
-                request: none
+                  - {path: data.hub.available_actions, equals: []}
 
   - id: macos-runner-target-is-validated-when-configured
     batch: enrolled-nodes
@@ -154,6 +169,7 @@ cases:
       - "PATCH /projects/{project} task_runner refuses a Linux node (no macOS platform) with 422 validation.failed and details.node"
       - "PATCH /projects/{project} task_runner refuses a vm_template that is empty, longer than 64 characters, a path, or . and .. with 422 validation.failed"
       - "POST /tasks and PATCH /tasks/{task} refuse an invalid runner with 422 validation.failed; a task without a runner shows runner null"
+      - "A runner-less task moved back to backlog offers move_to_todo, then start and cancel after the update"
       - "a refused runner changes nothing: project:show keeps task_runner null, the task keeps runner null and no Instance, and PATCH /tasks/{task} runner null is accepted"
     summary: >-
       A fleet with Linux nodes only cannot host a macOS runner, so every runner target is refused at configuration time
@@ -243,6 +259,38 @@ cases:
                 json:
                   - {path: data.runner, is_null: true}
         expect: []
+      - act:
+          - api:
+              method: PATCH
+              path: "tasks/${plain.id}"
+              body: {status: backlog}
+              expect: {status: 200, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${plain.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.todo_readiness.ready, equals: true}
+                  - {path: data.hub.available_actions, equals: [move_to_todo, cancel]}
+      - act:
+          - api:
+              method: PATCH
+              path: "tasks/${plain.id}"
+              body: {status: todo}
+              expect: {status: 200, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${plain.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.hub.available_actions, equals: [start, cancel]}
 
   - id: macos-vm-cap-setting-is-validated-and-linux-tasks-never-queue
     batch: enrolled-nodes
@@ -301,4 +349,5 @@ cases:
             request: none
             json:
               - {path: data.start_waiting, is_null: true}
+              - {path: data.hub.available_actions, equals: [start, cancel]}
               - {path: data.runner, is_null: true}

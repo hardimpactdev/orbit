@@ -40,6 +40,14 @@ cases:
           expect: {status: 409, code: node.maintenance_unmanaged, request: none}
       - api:
           method: GET
+          path: nodes/proof-ipad-maint
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.kernel, is_null: true}
+      - api:
+          method: GET
           path: nodes/proof-ipad-maint/maintenance/receipts
           expect:
             status: 200
@@ -83,3 +91,6 @@ cases:
               - {path: data.0.id, equals: "${maint_op}"}
               - {path: data.0.node_id, equals: app-dev}
               - {path: data.0.completed_at, not_null: true}
+              - {path: data.0.kernel.running_release, type: string, min_len: 1}
+              - {path: data.0.kernel.security_update_available, in: [true, false, null]}
+              - {path: data.0.reboot_required, type: boolean}

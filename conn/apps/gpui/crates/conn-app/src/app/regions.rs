@@ -90,8 +90,11 @@ pub(crate) struct ShellRegions {
     pub(crate) turning: Entity<TurningHost>,
     /// Where the sidebar's turning badges are.
     pub(crate) sidebar_badges: TurningSlots,
-    /// Where the chat's goal tray turns its Checking glyph.
     pub(crate) goal_glyph: TurningSlots,
+    pub(crate) chat_badges: TurningSlots,
+    pub(crate) task_badges: TurningSlots,
+    pub(crate) details_badges: TurningSlots,
+    pub(crate) details_cover: Covers,
 }
 
 impl ShellRegions {
@@ -99,18 +102,26 @@ impl ShellRegions {
         let app = cx.entity();
         let (sidebar_covers, header_covers) = (Covers::default(), Covers::default());
         let turning = cx.new(|cx| TurningHost::new(window, cx));
-        let (sidebar_badges, goal_glyph) = turning.update(cx, |host, _| {
-            host.watch(sidebar_covers.clone());
-            host.watch(header_covers.clone());
-            (host.slots(), host.slots())
-        });
-        Self {
-            sidebar: cx.new(|cx| ShellRegion::new(&app, RegionKind::Sidebar, sidebar_covers, cx)),
-            header: cx.new(|cx| ShellRegion::new(&app, RegionKind::Header, header_covers, cx)),
-            turning,
-            sidebar_badges,
-            goal_glyph,
-        }
+        let sidebar =
+            cx.new(|cx| ShellRegion::new(&app, RegionKind::Sidebar, sidebar_covers.clone(), cx));
+        let header =
+            cx.new(|cx| ShellRegion::new(&app, RegionKind::Header, header_covers.clone(), cx));
+        turning.update(cx, |host, _| {
+            host.watch(sidebar_covers);
+            host.watch(header_covers);
+            let (details_badges, details_cover) = host.popover();
+            Self {
+                sidebar,
+                header,
+                turning: turning.clone(),
+                sidebar_badges: host.slots(),
+                goal_glyph: host.slots(),
+                chat_badges: host.slots(),
+                task_badges: host.slots(),
+                details_badges,
+                details_cover,
+            }
+        })
     }
 }
 
