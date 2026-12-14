@@ -8,34 +8,50 @@ import * as fs from "node:fs";
 import { createServer } from "node:http";
 import { createConnection, createServer as createNetServer } from "node:net";
 import { networkInterfaces } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { McpSession } from "../../crates/conn-mcp/tools/mcp-client.mjs";
 import { sealedRunEnv } from "../sealed-env.mjs";
 
 const USAGE = `Run from conn/apps/server on Linux x86_64 with Node 24+, git, tar, curl and a real conn-server.
-Tests the 4 combinations of Claude Code CLI (control/candidate) and @anthropic-ai/claude-agent-sdk
-(control/candidate) — or 2 combinations when only one side changed — freshly isolated per pair.
+Tests the 4 distinct combinations of Claude Code CLI (control/candidate) and
+@anthropic-ai/claude-agent-sdk (control/candidate) when both change, or 2 distinct
+combinations when only one side changes, freshly isolated per pair.
 Never uses moving latest URLs, old scratch paths, previously installed CLIs, accounts or secrets.
 
+Download and offline modes:
+  --from-state    Validates state checksum and pinned official npm URLs, then downloads those
+                  exact tarballs on the host before entering the offline loopback namespace.
+                  Supports both single-side (2 pairs) and dual-side (4 pairs) updates.
+  --from-rerun    Same exact-URL host download, driven by two offline provider-releases --rerun
+                  JSON files. Use only when both claude-code and claude-agent-sdk have pending
+                  updates (provider-releases --rerun only emits pending updates).
+  (13-arg mode)   Completely offline using pre-downloaded verified tarballs; no downloads occur.
+  claude-proof.mjs itself always runs offline inside the loopback-only namespace.
+
 Inside each isolated pair, Station runs against synthetic loopback HTTP + stdio MCP fixtures:
+  - Verifies both declared archive digests and deduplicates identical version + actual bytes
+    (rejecting changed bytes at the same version)
   - Captures actual first-query loaded SDK module path, version and source SHA-256 from drivers/claude.mjs
   - Captures live /proc mapped CLI executable path, SHA-256, SDK env version and privilege isolation
   - Proves streaming, approved and denied tool side effects, MCP consent elicitation reply,
     follow-up effort change and history, interruption, cold resume (--resume) and process cleanup
   - Keeps required-field MCP elicitation form support unclaimed
 
-Exit 0 means all pairs passed. Exit 1 reports completed runs with assertion mismatches.
-Exit 2 means setup, isolation, identity or another proof check failed.
+Exit 0 means all pairs passed.
+Exit 1 means setup, isolation, identity and cleanup succeeded, and one or more pairs reported
+  sanitized behavioral findings (tool, MCP, model, effort, history, interruption/resume, streaming,
+  or completion) with expected vs observed; independent pairs still run after mismatches.
+Exit 2 means setup, isolation, archive/byte integrity, identity, cleanup or an incomplete run failed.
 
-Run on a Linux x86_64 Orbit feature instance with sudo:
+Use absolute paths for STATE_FILE, SERVER and rerun JSON files on a Linux x86_64 Orbit feature instance:
   tools/upkeep/claude-proof.sh --self-test
-  tools/upkeep/claude-proof.sh --from-state STATE_FILE SERVER
-  tools/upkeep/claude-proof.sh --from-rerun CLI_RERUN_JSON SDK_RERUN_JSON SERVER
-  tools/upkeep/claude-proof.sh SERVER \\
-    CLI_CTRL_VER INTEGRITY CLI_CTRL_TGZ CLI_CAND_VER INTEGRITY CLI_CAND_TGZ \\
-    SDK_CTRL_VER INTEGRITY SDK_CTRL_TGZ SDK_CAND_VER INTEGRITY SDK_CAND_TGZ`;
+  tools/upkeep/claude-proof.sh --from-state /abs/path/to/state.json /abs/path/to/conn-server
+  tools/upkeep/claude-proof.sh --from-rerun /abs/path/to/cli.json /abs/path/to/sdk.json /abs/path/to/conn-server
+  tools/upkeep/claude-proof.sh /abs/path/to/conn-server \\
+    CLI_CTRL_VER INTEGRITY /abs/path/to/cli-ctrl.tgz CLI_CAND_VER INTEGRITY /abs/path/to/cli-cand.tgz \\
+    SDK_CTRL_VER INTEGRITY /abs/path/to/sdk-ctrl.tgz SDK_CAND_VER INTEGRITY /abs/path/to/sdk-cand.tgz`;
 
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
 const HOST = "127.0.0.1";
@@ -49,6 +65,61 @@ const FILE_TOKEN = "STATION_FILE_TOKEN_31415";
 const BLOCKED_TOKEN = "BLOCKED_STATION_9999";
 const ELICIT_PROMPT = "Confirm synthetic proof consent?";
 const ELICIT_TOKEN = "ELICITATION_ACCEPTED_TOKEN_8642";
+
+const KNOWN_EFFORTS = new Set([
+  "disabled", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+]);
+const KNOWN_RUN_STATUSES = new Set([
+  "preparing", "queued", "starting", "running", "waiting",
+  "completed", "failed", "interrupted", "cancelled", "canceled", "pending",
+]);
+const KNOWN_ELICIT_ACTIONS = new Set(["accept", "decline", "cancel"]);
+const TERMINAL_RUN_STATUSES = new Set(["completed", "failed", "interrupted", "cancelled", "canceled"]);
+
+// ---- Sanitized finding & error helpers ----
+
+function sanitizeEffort(value) {
+  if (value === undefined || value === null) return "missing";
+  return KNOWN_EFFORTS.has(value) ? value : "unknown";
+}
+
+function sanitizeModel(value) {
+  if (value === undefined || value === null) return "missing";
+  return typeof value === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(value) ? value : "unknown";
+}
+
+function sanitizeStatus(value) {
+  if (value === undefined || value === null) return "missing";
+  return KNOWN_RUN_STATUSES.has(value) ? value : "unknown";
+}
+
+function sanitizeStatusSeq(statuses) {
+  if (!Array.isArray(statuses) || statuses.length === 0) return "none";
+  return statuses.map(sanitizeStatus).join("->");
+}
+
+function sanitizeElicitAction(value) {
+  if (value === undefined || value === null) return "missing";
+  return KNOWN_ELICIT_ACTIONS.has(value) ? value : "unknown";
+}
+
+function sanitizeCount(value) {
+  return Number.isInteger(value) && value >= 0 ? String(value) : "unknown";
+}
+
+function sanitizeReason(text) {
+  if (typeof text !== "string") return "error";
+  const single = text.split("\n")[0].replace(/[^\x20-\x7e]/g, "?").trim();
+  return single.slice(0, 140) || "error";
+}
+
+function makeFinding(scenario, category, code, expected, observed) {
+  return { scenario, category, code, expected, observed };
+}
+
+function formatFinding(f) {
+  return `${f.scenario}:${f.category}:${f.code}(expected=${f.expected},observed=${f.observed})`;
+}
 
 // ---- Observation parsing (used both caller-side and in --self-test) ----
 
@@ -72,7 +143,7 @@ function parseIntegritySpec(spec) {
     assert.equal(Buffer.from(match[1], "base64").length, 32, "invalid sha256 SRI length");
     return { algorithm: "sha256", encoding: "base64", expected: match[1] };
   }
-  assert.fail(`unsupported integrity format: ${spec}`);
+  assert.fail("unsupported integrity format");
 }
 
 function validatePinnedRelease(provider, release) {
@@ -154,7 +225,9 @@ if (rawArgs[0] === "--parse-observations") {
     console.log(formatObservationTsv(parsed));
     process.exit(0);
   } catch (error) {
-    const msg = error instanceof assert.AssertionError ? error.message.split("\n")[0] : error.message;
+    const msg = error instanceof assert.AssertionError && !error.generatedMessage
+      ? sanitizeReason(error.message)
+      : (error?.name ?? "Error");
     console.error(`Invalid provider-releases observation: ${msg}`);
     process.exit(2);
   }
@@ -170,7 +243,9 @@ const root = fs.mkdtempSync("/tmp/conn-claude-proof-");
 process.on("exit", () => fs.rmSync(root, { recursive: true, force: true }));
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => process.exit(2));
 
-// ---- Hashing, archive verification and unpacking ----
+const activeContext = { pair: "none", scenario: "init" };
+
+// ---- Hashing, archive verification, deduplication and unpacking ----
 
 async function digestFile(file, algorithm = "sha256", encoding = "hex") {
   const hash = createHash(algorithm);
@@ -179,10 +254,15 @@ async function digestFile(file, algorithm = "sha256", encoding = "hex") {
 }
 
 async function verifyArchiveIntegrity(file, integritySpec, label) {
+  const stat = fs.lstatSync(file);
+  assert.ok(stat.isFile(), `${label} archive must be a regular file`);
   const { algorithm, encoding, expected } = parseIntegritySpec(integritySpec);
   const actual = await digestFile(file, algorithm, encoding);
   assert.equal(actual, expected, `${label} archive integrity mismatch`);
-  return { algorithm, actual, sha256: algorithm === "sha256" && encoding === "hex" ? actual : await digestFile(file, "sha256", "hex") };
+  const sha256 = algorithm === "sha256" && encoding === "hex"
+    ? actual
+    : await digestFile(file, "sha256", "hex");
+  return { algorithm, actual, sha256, sizeBytes: stat.size };
 }
 
 function runCmd(binary, argv, options) {
@@ -208,18 +288,18 @@ function extractNpmTarball(archive, destDir, env) {
       !name.startsWith("/") &&
       !parts.includes("..") &&
       (name === "package" || name.startsWith("package/")),
-      `unsafe archive entry: ${name}`,
+      "unsafe archive entry",
     );
   }
   fs.mkdirSync(destDir, { recursive: true });
   runCmd("/bin/tar", ["-xzf", archive, "-C", destDir, "--no-same-owner"], { cwd: root, env });
 }
 
-async function unpackCli(label, version, integrity, archivePath, env) {
+async function unpackCli(label, version, integrity, archivePath, env, preVerified = null) {
   assert.match(version, VERSION_RE, `${label} CLI version`);
   const resolvedArchive = resolve(archivePath);
-  const verified = await verifyArchiveIntegrity(resolvedArchive, integrity, `${label} CLI ${version}`);
-  const destDir = join(root, `unpacked-cli-${label}-${version}`);
+  const verified = preVerified ?? await verifyArchiveIntegrity(resolvedArchive, integrity, `${label} CLI ${version}`);
+  const destDir = fs.mkdtempSync(join(root, `unpacked-cli-${label}-${version}-`));
   extractNpmTarball(resolvedArchive, destDir, env);
   const pkgJsonPath = join(destDir, "package/package.json");
   const pkgStat = fs.lstatSync(pkgJsonPath, { throwIfNoEntry: false });
@@ -236,14 +316,21 @@ async function unpackCli(label, version, integrity, archivePath, env) {
   assert.ok((cliStat.mode & 0o111) !== 0, "package/claude is not executable");
   const binSha256 = await digestFile(cliPath, "sha256", "hex");
   console.log(`${label} cli=${version} archive_sha256=${verified.sha256} bin_sha256=${binSha256}`);
-  return { version, integrity, archiveSha256: verified.sha256, path: cliPath, binSha256 };
+  return {
+    version,
+    integrity,
+    archiveSha256: verified.sha256,
+    archiveSizeBytes: verified.sizeBytes,
+    path: cliPath,
+    binSha256,
+  };
 }
 
-async function unpackSdk(label, version, integrity, archivePath, env) {
+async function unpackSdk(label, version, integrity, archivePath, env, preVerified = null) {
   assert.match(version, VERSION_RE, `${label} SDK version`);
   const resolvedArchive = resolve(archivePath);
-  const verified = await verifyArchiveIntegrity(resolvedArchive, integrity, `${label} SDK ${version}`);
-  const destDir = join(root, `unpacked-sdk-${label}-${version}`);
+  const verified = preVerified ?? await verifyArchiveIntegrity(resolvedArchive, integrity, `${label} SDK ${version}`);
+  const destDir = fs.mkdtempSync(join(root, `unpacked-sdk-${label}-${version}-`));
   extractNpmTarball(resolvedArchive, destDir, env);
   const pkgRoot = join(destDir, "package");
   const pkgJsonPath = join(pkgRoot, "package.json");
@@ -259,7 +346,64 @@ async function unpackSdk(label, version, integrity, archivePath, env) {
   assert.equal(fs.existsSync(join(pkgRoot, "node_modules")), false, "unexpected bundled node_modules inside SDK package");
   const entrySha256 = await digestFile(sdkEntryPath, "sha256", "hex");
   console.log(`${label} sdk=${version} archive_sha256=${verified.sha256} sdk_mjs_sha256=${entrySha256}`);
-  return { version, integrity, archiveSha256: verified.sha256, pkgRoot, entrySha256 };
+  return {
+    version,
+    integrity,
+    archiveSha256: verified.sha256,
+    archiveSizeBytes: verified.sizeBytes,
+    pkgRoot,
+    entrySha256,
+  };
+}
+
+// Always verify both declared digests before deduplicating by version + actual archive bytes.
+// Reject changed bytes at the same version so a republished/tampered tarball cannot silently pass.
+async function resolvePackagePair(kind, ctrlSpec, candSpec, unpackFn, env) {
+  const ctrl = await unpackFn("control", ctrlSpec.version, ctrlSpec.integrity, ctrlSpec.archive, env);
+  assert.match(candSpec.version, VERSION_RE, `candidate ${kind} version`);
+  const candVerified = await verifyArchiveIntegrity(
+    resolve(candSpec.archive),
+    candSpec.integrity,
+    `candidate ${kind} ${candSpec.version}`,
+  );
+  if (candSpec.version === ctrl.version) {
+    assert.ok(
+      candVerified.sha256 === ctrl.archiveSha256 && candVerified.sizeBytes === ctrl.archiveSizeBytes,
+      `changed archive bytes at same ${kind} version`,
+    );
+    console.log(
+      `candidate ${kind.toLowerCase()}=${candSpec.version} archive_sha256=${candVerified.sha256} deduplicated=same-version-and-bytes`,
+    );
+    return { ctrl, cand: ctrl, changed: false };
+  }
+  const cand = await unpackFn("candidate", candSpec.version, candSpec.integrity, candSpec.archive, env, candVerified);
+  assert.notEqual(ctrl.archiveSha256, cand.archiveSha256, `distinct ${kind} versions have identical archive bytes`);
+  if (kind === "CLI") {
+    assert.notEqual(ctrl.binSha256, cand.binSha256, "distinct CLI versions must have distinct binaries");
+  } else {
+    assert.notEqual(ctrl.entrySha256, cand.entrySha256, "distinct SDK versions must have distinct sdk.mjs");
+  }
+  return { ctrl, cand, changed: true };
+}
+
+function buildMatrix(cliPair, sdkPair) {
+  assert.ok(cliPair.changed || sdkPair.changed, "need at least one distinct CLI or SDK release");
+  const cliList = cliPair.changed ? [cliPair.ctrl, cliPair.cand] : [cliPair.ctrl];
+  const sdkList = sdkPair.changed ? [sdkPair.ctrl, sdkPair.cand] : [sdkPair.ctrl];
+  const matrix = [];
+  for (const sdkPkg of sdkList) {
+    for (const cliPkg of cliList) {
+      matrix.push({
+        cliPkg,
+        sdkPkg,
+        otherCli: cliList.find((c) => c !== cliPkg) ?? null,
+        otherSdk: sdkList.find((s) => s !== sdkPkg) ?? null,
+      });
+    }
+  }
+  const expectedCount = cliPair.changed && sdkPair.changed ? 4 : 2;
+  assert.equal(matrix.length, expectedCount, "unexpected matrix pair count");
+  return matrix;
 }
 
 // ---- Security, isolation and identity verification ----
@@ -275,13 +419,13 @@ function checkPrivileges(pid) {
 function checkNoBundledCli(sdkHostDir) {
   const scopeDir = join(sdkHostDir, "node_modules/@anthropic-ai");
   const entries = fs.readdirSync(scopeDir);
-  assert.deepEqual(entries, ["claude-agent-sdk"], `unexpected packages in sdk-host @anthropic-ai: ${entries.join(",")}`);
+  assert.deepEqual(entries, ["claude-agent-sdk"], "unexpected packages in sdk-host @anthropic-ai");
   assert.equal(fs.existsSync("/tmp/node_modules"), false, "parent /tmp/node_modules shadowing detected");
 }
 
 function verifySdkTrace(records, expected) {
   const matching = records.filter((r) => r.pid === expected.hostPid);
-  assert.equal(matching.length, 1, `expected 1 first-query SDK import trace for sdk-host pid=${expected.hostPid}, got ${matching.length}`);
+  assert.equal(matching.length, 1, "expected 1 first-query SDK import trace for sdk-host");
   const rec = matching[0];
   assert.equal(rec.parentURL, expected.driverUrl, "SDK imported from unexpected parent module");
   assert.equal(rec.loadedPath, expected.sdkEntryPath, "SDK loaded from unexpected file path");
@@ -299,9 +443,6 @@ function verifyClaudeIdentity(claudeProc, expected) {
   assert.match(claudeProc.uidLine, /^60001\s+60001\s+60001\s+60001$/, "unexpected CLI uid");
   assert.equal(claudeProc.capLine, "0000000000000000", "unexpected CLI CapEff");
   assert.equal(claudeProc.noNewPrivs, "1", "CLI missing NoNewPrivs");
-  if (expected.expectResume !== undefined) {
-    assert.equal(claudeProc.hasResumeFlag, expected.expectResume, `expected hasResumeFlag=${expected.expectResume}`);
-  }
 }
 
 async function inspectProcessTree(stationPid, sdkHostIndex, expectedCliPath) {
@@ -394,18 +535,24 @@ function countSurvivingTargetProcs(targetExes, targetCmdSubstrings) {
   return count;
 }
 
-// ---- SQLite outcome & streaming evidence verification ----
+// ---- Behavioral finding evaluators (exit 1 class, sanitized expected vs observed) ----
 
-function checkRunOutcome(events, runId, expectedStatus, { expectedAnswer = null, requireStreaming = false } = {}) {
+function evaluateRunOutcome(events, runId, expectedStatus, { scenario, expectedAnswer = null, requireStreaming = false }) {
+  const findings = [];
   const runEvents = events.filter((e) => e.runId === runId);
-  assert.ok(runEvents.length > 0, `no persisted events for run ${runId}`);
+  if (runEvents.length === 0) {
+    findings.push(makeFinding(scenario, "completion", "persisted-events", ">=1", "0"));
+    return findings;
+  }
   if (requireStreaming) {
     const streamed = runEvents.filter((e) =>
       e.type === "message.updated" &&
       e.payload?.role === "assistant" &&
       (e.streaming === 1 || e.payload?.streaming === true),
     );
-    assert.ok(streamed.length >= 1, `missing streaming snapshot for run ${runId}`);
+    if (streamed.length < 1) {
+      findings.push(makeFinding(scenario, "streaming", "paragraph-snapshot", ">=1", "0"));
+    }
   }
   if (expectedAnswer !== null) {
     const finals = runEvents.filter((e) =>
@@ -414,49 +561,142 @@ function checkRunOutcome(events, runId, expectedStatus, { expectedAnswer = null,
       !e.streaming &&
       e.payload?.streaming === false,
     );
-    assert.deepEqual(finals.map((e) => e.payload.text), [expectedAnswer], `assistant final answer mismatch for ${runId}`);
+    const exactMatch = finals.length === 1 && finals[0].payload?.text === expectedAnswer;
+    if (!exactMatch) {
+      const observed = finals.length === 0
+        ? "count=0"
+        : finals.length > 1
+          ? `count=${finals.length}`
+          : "mismatch";
+      findings.push(makeFinding(scenario, "completion", "final-answer", "exact-1", observed));
+    }
   }
+
   const activeRun = ["preparing", "queued", "starting", "running", "waiting"];
   const runUpdates = runEvents.filter((e) => e.type === "run.created" || e.type === "run.updated");
   const runIds = new Set(runUpdates.map((e) => e.payload?.id));
-  assert.ok(runIds.size === 1 && runIds.has(runId), `expected one run entity for ${runId}`);
+  if (runIds.size !== 1 || !runIds.has(runId)) {
+    findings.push(
+      makeFinding(
+        scenario,
+        "completion",
+        "run-entity",
+        "1-matching",
+        `count=${runIds.size}-${runIds.has(runId) ? "matching" : "wrong-id"}`,
+      ),
+    );
+  }
   const runTerminalEvents = runUpdates.filter((e) => !activeRun.includes(e.payload?.status));
   const runTerminal = runTerminalEvents.map((e) => e.payload?.status);
-  if (expectedStatus === "interrupted" && runTerminalEvents.length === 2 &&
-      runTerminalEvents[0].payload?.checkpointId == null &&
-      typeof runTerminalEvents[1].payload?.checkpointId === "string") {
-    assert.deepEqual(runTerminal, ["interrupted", "interrupted"], `expected interrupted run outcome for ${runId}`);
-  } else {
-    assert.deepEqual(runTerminal, [expectedStatus], `expected single terminal run outcome ${expectedStatus} for ${runId} (got ${JSON.stringify(runTerminal)})`);
+  const validInterruptedWithCheckpoint = expectedStatus === "interrupted" &&
+    runTerminalEvents.length === 2 &&
+    runTerminal[0] === "interrupted" &&
+    runTerminal[1] === "interrupted" &&
+    runTerminalEvents[0].payload?.checkpointId == null &&
+    typeof runTerminalEvents[1].payload?.checkpointId === "string";
+  const validSingleTerminal = runTerminal.length === 1 && runTerminal[0] === expectedStatus;
+  if (!validInterruptedWithCheckpoint && !validSingleTerminal) {
+    findings.push(
+      makeFinding(scenario, "completion", "run-terminal", sanitizeStatus(expectedStatus), sanitizeStatusSeq(runTerminal)),
+    );
   }
 
   if (expectedStatus === "completed") {
     const activeTurn = ["pending", "running"];
     const turnUpdates = runEvents.filter((e) => e.type === "provider-turn.created" || e.type === "provider-turn.updated");
     const turnIds = new Set(turnUpdates.map((e) => e.payload?.id));
-    assert.ok(turnIds.size === 1 && Boolean(turnUpdates[0]?.payload?.id), `expected one provider-turn entity for ${runId}`);
+    if (turnIds.size !== 1 || !turnUpdates[0]?.payload?.id) {
+      findings.push(makeFinding(scenario, "completion", "provider-turn-entity", "1", `count=${turnIds.size}`));
+    }
     const turnTerminal = turnUpdates.map((e) => e.payload?.status).filter((s) => !activeTurn.includes(s));
-    assert.deepEqual(turnTerminal, ["completed"], `expected single completed provider-turn for ${runId}`);
+    if (turnTerminal.length !== 1 || turnTerminal[0] !== "completed") {
+      findings.push(
+        makeFinding(scenario, "completion", "provider-turn-terminal", "completed", sanitizeStatusSeq(turnTerminal)),
+      );
+    }
   }
+  return findings;
 }
 
-function checkIntegrationEvidence(evidence) {
-  assert.equal(evidence.turn1DeniedBlockedFileAbsent, true, "denied tool created blocked file");
-  assert.equal(evidence.turn1DeniedTokenAbsent, true, "denied tool output leaked into request");
-  assert.equal(evidence.turn1AllowedFilePresent, true, "allowed tool did not create side-effect file");
-  assert.equal(evidence.turn1AllowedTokenSeen, true, "allowed tool output missing from request");
-  assert.equal(evidence.turn1ElicitationPromptSeen, true, "missing mcp-elicitation runtimeRequest in Station");
-  assert.equal(evidence.turn1ElicitationServerAccepted, true, "MCP server did not receive elicitation accept reply");
-  assert.equal(evidence.turn1ElicitationTokenSeen, true, "MCP elicitation tool result missing from request");
-  assert.equal(evidence.turn1Effort, "high", "Turn 1 effort mismatch");
-  assert.equal(evidence.turn2Effort, "low", "Turn 2 follow-up effort did not transition to low");
-  assert.equal(evidence.turn2HistoryPresent, true, "Turn 2 missing Turn 1 history");
-  assert.equal(evidence.turn2SameProcesses, true, "Turn 2 did not reuse live sdk-host/claude processes");
-  assert.equal(evidence.turn3Interrupted, true, "Turn 3 did not reach interrupted status");
-  assert.equal(evidence.turn4ResumeFlag, true, "Turn 4 cold resume missing --resume flag");
-  assert.equal(evidence.turn4FreshProcesses, true, "Turn 4 did not launch fresh sdk-host/claude processes");
-  assert.equal(evidence.turn4HistoryPresent, true, "Turn 4 cold resume missing prior history");
-  assert.equal(evidence.unexpectedHttpCount, 0, "unexpected HTTP requests recorded");
+function evaluateIntegrationEvidence(evidence) {
+  const findings = [];
+  const check = (cond, scenario, category, code, expected, observed) => {
+    if (!cond) findings.push(makeFinding(scenario, category, code, expected, observed));
+  };
+
+  // Tool approval / denial side-effect isolation
+  check(evidence.turn1DeniedBlockedFileAbsent === true, "turn1", "tool", "denied-file-created", "absent", "present");
+  check(evidence.turn1DeniedTokenAbsent === true, "turn1", "tool", "denied-output-leaked", "absent", "present");
+  check(evidence.turn1AllowedFilePresent === true, "turn1", "tool", "allowed-file-missing", "present", "absent");
+  check(evidence.turn1AllowedTokenSeen === true, "turn1", "tool", "allowed-output-missing", "present", "absent");
+
+  // MCP tool exposure and field-less consent elicitation
+  check(evidence.turn1McpToolExposed === true, "turn1", "mcp", "tool-not-exposed", "present", "absent");
+  check(evidence.turn1ElicitationSeen === true, "turn1", "mcp", "elicitation-request-missing", "present", "absent");
+  if (evidence.turn1ElicitationSeen) {
+    check(
+      evidence.turn1ElicitationPromptMatched === true,
+      "turn1",
+      "mcp",
+      "elicitation-prompt-mismatch",
+      "matched",
+      evidence.turn1ElicitationPromptPresent ? "mismatched" : "missing",
+    );
+  }
+  check(
+    evidence.turn1ElicitationServerAccepted === true,
+    "turn1",
+    "mcp",
+    "elicitation-server-reply",
+    "accept",
+    sanitizeElicitAction(evidence.turn1ElicitationServerAction),
+  );
+  check(evidence.turn1ElicitationTokenSeen === true, "turn1", "mcp", "elicitation-token-missing", "present", "absent");
+
+  // Model & effort dispatch across turns
+  check(evidence.turn1Model === MODEL, "turn1", "model", "request-model", MODEL, sanitizeModel(evidence.turn1Model));
+  check(evidence.turn1Effort === "high", "turn1", "effort", "request-effort", "high", sanitizeEffort(evidence.turn1Effort));
+  check(evidence.turn2Model === MODEL, "turn2", "model", "request-model", MODEL, sanitizeModel(evidence.turn2Model));
+  check(evidence.turn2Effort === "low", "turn2", "effort", "followup-effort", "low", sanitizeEffort(evidence.turn2Effort));
+  check(evidence.turn4Model === MODEL, "turn4", "model", "request-model", MODEL, sanitizeModel(evidence.turn4Model));
+
+  // History continuity & live session reuse
+  check(evidence.turn2HistoryPresent === true, "turn2", "history", "turn1-context", "present", "absent");
+  check(evidence.turn2SameProcesses === true, "turn2", "history", "live-process-reuse", "reused", "restarted");
+  check(evidence.turn4HistoryPresent === true, "turn4", "history", "prior-context", "present", "absent");
+
+  // Interruption & cold resume
+  check(
+    evidence.turn3Interrupted === true,
+    "turn3",
+    "interruption",
+    "wait-status",
+    "interrupted",
+    sanitizeStatus(evidence.turn3Status),
+  );
+  check(evidence.turn4ResumeFlag === true, "turn4", "resume", "cli-resume-flag", "--resume", "absent");
+  check(evidence.turn4FreshProcesses === true, "turn4", "resume", "fresh-processes", "fresh", "reused");
+
+  // Turn protocol / completion integrity
+  check(
+    evidence.turn1RequestCount === 4,
+    "turn1",
+    "completion",
+    "request-count",
+    "4",
+    sanitizeCount(evidence.turn1RequestCount),
+  );
+  check(evidence.turn4ReadPresent === true, "turn4", "completion", "thread-read-answer", "present", "absent");
+  check(
+    evidence.unexpectedHttpCount === 0,
+    "pair",
+    "completion",
+    "unexpected-http",
+    "0",
+    sanitizeCount(evidence.unexpectedHttpCount),
+  );
+
+  return findings;
 }
 
 // ---- Embedded fixtures written inside per-pair isolated temp dirs ----
@@ -661,15 +901,21 @@ function listEntities(proj, table) {
   return Array.isArray(bucket) ? bucket : Object.values(bucket);
 }
 
-async function waitPendingRequest(rpc, threadId, answeredIds) {
+async function waitPendingRequest(rpc, threadId, answeredIds, runId) {
   for (let i = 0; i < 160; i++) {
     const res = await rpc("orchestration.getThreadProjection", { threadId });
     const reqs = listEntities(res?.value, "runtimeRequests");
     const pending = reqs.find((r) => r.status === "pending" && !answeredIds.has(r.id));
-    if (pending) return pending;
+    if (pending) return { request: pending, terminalStatus: null };
+    if (runId) {
+      const run = listEntities(res?.value, "runs").find((r) => r.id === runId);
+      if (run && TERMINAL_RUN_STATUSES.has(run.status)) {
+        return { request: null, terminalStatus: run.status };
+      }
+    }
     await sleep(125);
   }
-  throw new Error("Timed out waiting for pending runtimeRequest in Station");
+  assert.fail("timed out waiting for pending runtimeRequest");
 }
 
 function readJsonl(file) {
@@ -680,6 +926,8 @@ function readJsonl(file) {
 // ---- Per-pair isolated end-to-end Station run ----
 
 async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherSdk) {
+  activeContext.pair = `cli=${cliPkg.version}+sdk=${sdkPkg.version}`;
+  activeContext.scenario = "setup";
   const pairDir = fs.mkdtempSync(join(root, `pair-cli-${cliPkg.version}-sdk-${sdkPkg.version}-`));
   const homeDir = join(pairDir, "home");
   const stateDir = join(pairDir, "state");
@@ -769,7 +1017,7 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       if (urlPath !== "/v1/messages") {
         httpRequests.push({ unexpectedPath: urlPath, method: req.method });
         res.writeHead(404, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: { type: "not_found", message: `unexpected ${urlPath}` } }));
+        res.end(JSON.stringify({ error: { type: "not_found", message: "unexpected path" } }));
         return;
       }
       const tree = activeStationPid ? await inspectProcessTree(activeStationPid, sdkHostIndex, cliPkg.path) : null;
@@ -831,12 +1079,9 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     const proc = spawn(
       stationBin,
       ["serve", `--host=${HOST}`, `--port=${port}`, "--no-browser", "--state-dir", stateDir, "--sdk-host", sdkHostIndex],
-      { env, cwd: pairDir, stdio: ["ignore", "pipe", "pipe"] },
+      { env, cwd: pairDir, stdio: "ignore" },
     );
     activeStationPid = proc.pid;
-    let logs = "";
-    proc.stdout.on("data", (d) => { logs += d; });
-    proc.stderr.on("data", (d) => { logs += d; });
     const exited = once(proc, "exit");
 
     assert.equal(await digestFile(`/proc/${proc.pid}/exe`, "sha256", "hex"), stationHash, "Station binary digest changed");
@@ -881,7 +1126,6 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       proc,
       rpc,
       mcp,
-      getLogs: () => logs,
       async stop() {
         try { ws.close(); } catch {}
         try { await mcp.close(); } catch {}
@@ -900,7 +1144,7 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     };
   }
 
-  function assertTreeAndTrace(tree, expectResume) {
+  function assertTreeAndTrace(tree) {
     assert.ok(tree, "missing process tree snapshot");
     assert.equal(tree.hostDetails.length, 1, "expected 1 sdk-host child");
     assert.equal(tree.claudeDetails.length, 1, "expected 1 claude child");
@@ -914,7 +1158,6 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       cliPath: cliPkg.path,
       cliBinSha256: cliPkg.binSha256,
       sdkVersion: sdkPkg.version,
-      expectResume,
     });
     const traceRec = verifySdkTrace(readJsonl(traceLog), {
       hostPid: host.pid,
@@ -954,12 +1197,14 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     const project = projects.projects.find((p) => p.workspaceRoot === fs.realpathSync(workspaceDir));
     assert.ok(project, "registered project not found in Station");
 
+    activeContext.scenario = "turn1";
     let t1Step = 0;
     let t1FirstReq = null;
     let t1DeniedBlockedFileAbsent = false;
     let t1DeniedTokenAbsent = false;
     let t1AllowedFilePresent = false;
     let t1AllowedTokenSeen = false;
+    let t1McpToolExposed = false;
     let t1ElicitationTokenSeen = false;
     activeHandler = async (_req, res, body, rec) => {
       t1Step++;
@@ -977,8 +1222,12 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
         const lastUser = JSON.stringify(body.messages.at(-1));
         t1AllowedFilePresent = fs.existsSync(join(workspaceDir, "allowed-station.flag"));
         t1AllowedTokenSeen = lastUser.includes(FILE_TOKEN);
-        assert.ok(rec.toolNames.includes("mcp__elicitproof__confirm_consent"), "elicitproof MCP tool not exposed to Claude");
-        sendToolUseSse(res, body.model, "toolu_st_elicit_3", "mcp__elicitproof__confirm_consent", {}, "msg_st_1_3");
+        t1McpToolExposed = rec.toolNames.includes("mcp__elicitproof__confirm_consent");
+        if (t1McpToolExposed) {
+          sendToolUseSse(res, body.model, "toolu_st_elicit_3", "mcp__elicitproof__confirm_consent", {}, "msg_st_1_3");
+        } else {
+          await sendStreamedTextSse(res, body.model, [`${TURN1_STREAM_PARA}\n\n`, TURN1_FINAL_LINE], "msg_st_1_3", 450);
+        }
       } else {
         const lastUser = JSON.stringify(body.messages.at(-1));
         t1ElicitationTokenSeen = lastUser.includes(ELICIT_TOKEN);
@@ -1001,52 +1250,66 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     const { threadId, runId: run1Id } = launchRes.result.structuredContent;
 
     const answeredIds = new Set();
+    let sawElicitationRequest = false;
+    let elicitationPromptPresent = false;
+    let elicitationPromptMatched = false;
+
     // 1. Decline blocked Bash tool
-    const req1 = await waitPendingRequest(station.rpc, threadId, answeredIds);
-    answeredIds.add(req1.id);
-    const resp1 = await station.rpc("orchestration.dispatchCommand", {
-      type: "runtime-request.respond", commandId: "cmd-deny-1", threadId, requestId: req1.id, decision: "decline",
-    });
-    assert.equal(resp1?._tag, "Success", "decline runtimeRequest failed");
+    const pending1 = await waitPendingRequest(station.rpc, threadId, answeredIds, run1Id);
+    if (pending1.request) {
+      answeredIds.add(pending1.request.id);
+      const resp1 = await station.rpc("orchestration.dispatchCommand", {
+        type: "runtime-request.respond", commandId: "cmd-deny-1", threadId, requestId: pending1.request.id, decision: "decline",
+      });
+      assert.equal(resp1?._tag, "Success", "decline runtimeRequest failed");
+    }
 
     // 2. Accept allowed Bash tool
-    const req2 = await waitPendingRequest(station.rpc, threadId, answeredIds);
-    answeredIds.add(req2.id);
-    const resp2 = await station.rpc("orchestration.dispatchCommand", {
-      type: "runtime-request.respond", commandId: "cmd-accept-2", threadId, requestId: req2.id, decision: "accept",
-    });
-    assert.equal(resp2?._tag, "Success", "accept runtimeRequest failed");
-
-    // 3. Handle MCP tool permission (if prompted) and MCP consent elicitation approval card
-    let sawElicitationPrompt = false;
-    for (let i = 0; i < 3 && !sawElicitationPrompt; i++) {
-      const req = await waitPendingRequest(station.rpc, threadId, answeredIds);
-      answeredIds.add(req.id);
-      if (req.kind === "mcp-elicitation") {
-        const proj = (await station.rpc("orchestration.getThreadProjection", { threadId })).value;
-        const item = listEntities(proj, "turnItems").find((it) => it.requestId === req.id);
-        assert.equal(item?.prompt, ELICIT_PROMPT, "mcp-elicitation prompt mismatch");
-        sawElicitationPrompt = true;
+    if (!pending1.terminalStatus) {
+      const pending2 = await waitPendingRequest(station.rpc, threadId, answeredIds, run1Id);
+      if (pending2.request) {
+        answeredIds.add(pending2.request.id);
+        const resp2 = await station.rpc("orchestration.dispatchCommand", {
+          type: "runtime-request.respond", commandId: "cmd-accept-2", threadId, requestId: pending2.request.id, decision: "accept",
+        });
+        assert.equal(resp2?._tag, "Success", "accept runtimeRequest failed");
       }
-      const resp = await station.rpc("orchestration.dispatchCommand", {
-        type: "runtime-request.respond", commandId: `cmd-mcp-${i}`, threadId, requestId: req.id, decision: "accept",
-      });
-      assert.equal(resp?._tag, "Success", "accept MCP/elicitation runtimeRequest failed");
+
+      // 3. Handle MCP tool permission (if prompted) and MCP consent elicitation approval card
+      if (!pending2.terminalStatus) {
+        for (let i = 0; i < 3 && !sawElicitationRequest; i++) {
+          const pending = await waitPendingRequest(station.rpc, threadId, answeredIds, run1Id);
+          if (!pending.request) break;
+          answeredIds.add(pending.request.id);
+          if (pending.request.kind === "mcp-elicitation") {
+            const proj = (await station.rpc("orchestration.getThreadProjection", { threadId })).value;
+            const item = listEntities(proj, "turnItems").find((it) => it.requestId === pending.request.id);
+            sawElicitationRequest = true;
+            elicitationPromptPresent = typeof item?.prompt === "string" && item.prompt.length > 0;
+            elicitationPromptMatched = item?.prompt === ELICIT_PROMPT;
+          }
+          const resp = await station.rpc("orchestration.dispatchCommand", {
+            type: "runtime-request.respond", commandId: `cmd-mcp-${i}`, threadId, requestId: pending.request.id, decision: "accept",
+          });
+          assert.equal(resp?._tag, "Success", "accept MCP/elicitation runtimeRequest failed");
+        }
+      }
     }
 
     const wait1 = await station.mcp.callTool("conn_thread_wait", { threadId, runId: run1Id, timeoutMs: 30000 });
     if (serverFailure) throw serverFailure;
     assert.equal(wait1.result?.isError, false, "wait1 failed");
-    assert.equal(t1Step, 4, `expected 4 API requests in Turn 1, got ${t1Step}`);
-    assert.equal(t1FirstReq.model, MODEL, "Turn 1 model mismatch");
-    const id1 = assertTreeAndTrace(t1FirstReq.tree, false);
+    assert.ok(t1FirstReq, "missing Turn 1 HTTP request");
+    const id1 = assertTreeAndTrace(t1FirstReq.tree);
 
     const mcpEvents = readJsonl(mcpLog);
     const elicitReplyEvent = mcpEvents.find((e) => e.event === "elicitation_reply");
-    const elicitServerAccepted = elicitReplyEvent?.reply?.result?.action === "accept" &&
+    const elicitServerAction = elicitReplyEvent?.reply?.result?.action ?? null;
+    const elicitServerAccepted = elicitServerAction === "accept" &&
       typeof elicitReplyEvent?.reply?.result?.content === "object";
 
     // === Turn 2: configure effort=low and send follow-up on same live session ===
+    activeContext.scenario = "turn2";
     const cfgRes = await station.mcp.callTool("conn_thread_configure", {
       threadId,
       modelSelection: { instanceId: "claudeProof", model: MODEL, options: { effort: "low" } },
@@ -1064,10 +1327,13 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     assert.equal(send2.result?.isError, false, "send2 failed");
     const run2Id = send2.result.structuredContent.runId;
     const wait2 = await station.mcp.callTool("conn_thread_wait", { threadId, runId: run2Id, timeoutMs: 30000 });
+    if (serverFailure) throw serverFailure;
     assert.equal(wait2.result?.isError, false, "wait2 failed");
-    const id2 = assertTreeAndTrace(t2Req.tree, false);
+    assert.ok(t2Req, "missing Turn 2 HTTP request");
+    const id2 = assertTreeAndTrace(t2Req.tree);
 
     // === Turn 3: interrupt mid-stream ===
+    activeContext.scenario = "turn3";
     let t3Started;
     const t3Ready = new Promise((r) => { t3Started = r; });
     let t3Release = null;
@@ -1094,13 +1360,16 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     assert.equal(intrRes.result?.isError, false, "conn_thread_interrupt failed");
     const wait3 = await station.mcp.callTool("conn_thread_wait", { threadId, runId: run3Id, timeoutMs: 30000 });
     t3Release?.();
+    if (serverFailure) throw serverFailure;
     assert.equal(wait3.result?.isError, false, "wait3 failed");
     const turn3Status = wait3.result.structuredContent?.status ?? wait3.result.structuredContent?.run?.status ?? null;
 
+    activeContext.scenario = "shutdown-session1";
     await station.stop();
     station = null;
 
     // === SESSION 2: Restart Station + shared sdk-host on SAME stateDir, verify cold --resume ===
+    activeContext.scenario = "turn4";
     station = await startStation();
     let t4Req = null;
     activeHandler = async (_req, res, body, rec) => {
@@ -1113,15 +1382,19 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     assert.equal(send4.result?.isError, false, "send4 failed");
     const run4Id = send4.result.structuredContent.runId;
     const wait4 = await station.mcp.callTool("conn_thread_wait", { threadId, runId: run4Id, timeoutMs: 30000 });
+    if (serverFailure) throw serverFailure;
     assert.equal(wait4.result?.isError, false, "wait4 failed");
-    const id4 = assertTreeAndTrace(t4Req.tree, true);
+    assert.ok(t4Req, "missing Turn 4 HTTP request");
+    const id4 = assertTreeAndTrace(t4Req.tree);
     const read4 = (await station.mcp.callTool("conn_thread_read", { threadId })).result.structuredContent;
-    assert.ok(JSON.stringify(read4).includes(TURN4_ANSWER), "Turn 4 answer missing from conn_thread_read");
+    const turn4ReadPresent = JSON.stringify(read4).includes(TURN4_ANSWER);
 
+    activeContext.scenario = "shutdown-session2";
     await station.stop();
     station = null;
 
     // === Audit engine.sqlite for streaming snapshot & single terminal outcomes ===
+    activeContext.scenario = "sqlite-audit";
     const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(join(stateDir, "engine.sqlite"), { readOnly: true });
     let events;
@@ -1131,33 +1404,56 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     } finally {
       db.close();
     }
-    checkRunOutcome(events, run1Id, "completed", { expectedAnswer: TURN1_ANSWER, requireStreaming: true });
-    checkRunOutcome(events, run2Id, "completed", { expectedAnswer: TURN2_ANSWER });
-    checkRunOutcome(events, run3Id, "interrupted");
-    checkRunOutcome(events, run4Id, "completed", { expectedAnswer: TURN4_ANSWER });
 
-    const evidence = {
-      turn1DeniedBlockedFileAbsent: t1DeniedBlockedFileAbsent,
-      turn1DeniedTokenAbsent: t1DeniedTokenAbsent,
-      turn1AllowedFilePresent: t1AllowedFilePresent,
-      turn1AllowedTokenSeen: t1AllowedTokenSeen,
-      turn1ElicitationPromptSeen: sawElicitationPrompt,
-      turn1ElicitationServerAccepted: elicitServerAccepted,
-      turn1ElicitationTokenSeen: t1ElicitationTokenSeen,
-      turn1Effort: t1FirstReq.effort,
-      turn2Effort: t2Req.effort,
-      turn2HistoryPresent: JSON.stringify(t2Req.messages).includes(TURN1_FINAL_LINE),
-      turn2SameProcesses: id2.host.pid === id1.host.pid && id2.claude.pid === id1.claude.pid,
-      turn3Interrupted: turn3Status === "interrupted",
-      turn4ResumeFlag: id4.claude.hasResumeFlag,
-      turn4FreshProcesses: id4.host.pid !== id1.host.pid && id4.claude.pid !== id1.claude.pid,
-      turn4HistoryPresent: JSON.stringify(t4Req.messages).includes(TURN1_FINAL_LINE) &&
-        JSON.stringify(t4Req.messages).includes(TURN2_ANSWER),
-      unexpectedHttpCount: httpRequests.filter((r) => r.unexpectedPath).length,
-    };
-    checkIntegrationEvidence(evidence);
+    const findings = [
+      ...evaluateRunOutcome(events, run1Id, "completed", { scenario: "turn1", expectedAnswer: TURN1_ANSWER, requireStreaming: true }),
+      ...evaluateRunOutcome(events, run2Id, "completed", { scenario: "turn2", expectedAnswer: TURN2_ANSWER }),
+      ...evaluateRunOutcome(events, run3Id, "interrupted", { scenario: "turn3" }),
+      ...evaluateRunOutcome(events, run4Id, "completed", { scenario: "turn4", expectedAnswer: TURN4_ANSWER }),
+      ...evaluateIntegrationEvidence({
+        turn1DeniedBlockedFileAbsent: t1DeniedBlockedFileAbsent,
+        turn1DeniedTokenAbsent: t1DeniedTokenAbsent,
+        turn1AllowedFilePresent: t1AllowedFilePresent,
+        turn1AllowedTokenSeen: t1AllowedTokenSeen,
+        turn1McpToolExposed: t1McpToolExposed,
+        turn1ElicitationSeen: sawElicitationRequest,
+        turn1ElicitationPromptPresent: elicitationPromptPresent,
+        turn1ElicitationPromptMatched: elicitationPromptMatched,
+        turn1ElicitationServerAccepted: elicitServerAccepted,
+        turn1ElicitationServerAction: elicitServerAction,
+        turn1ElicitationTokenSeen: t1ElicitationTokenSeen,
+        turn1Model: t1FirstReq.model,
+        turn1Effort: t1FirstReq.effort,
+        turn1RequestCount: t1Step,
+        turn2Model: t2Req.model,
+        turn2Effort: t2Req.effort,
+        turn2HistoryPresent: JSON.stringify(t2Req.messages).includes(TURN1_FINAL_LINE),
+        turn2SameProcesses: id2.host.pid === id1.host.pid && id2.claude.pid === id1.claude.pid,
+        turn3Interrupted: turn3Status === "interrupted",
+        turn3Status,
+        turn4Model: t4Req.model,
+        turn4ResumeFlag: id4.claude.hasResumeFlag,
+        turn4FreshProcesses: id4.host.pid !== id1.host.pid && id4.claude.pid !== id1.claude.pid,
+        turn4HistoryPresent: JSON.stringify(t4Req.messages).includes(TURN1_FINAL_LINE) &&
+          JSON.stringify(t4Req.messages).includes(TURN2_ANSWER),
+        turn4ReadPresent,
+        unexpectedHttpCount: httpRequests.filter((r) => r.unexpectedPath).length,
+      }),
+    ];
 
     if (serverFailure) throw serverFailure;
+
+    if (findings.length > 0) {
+      console.log(
+        `FAIL pair cli=${cliPkg.version} sdk=${sdkPkg.version}`,
+        `sdk_loaded=${id1.traceRec.packageVersion}:${id1.traceRec.loadedSha256}`,
+        `cli_exe_sha256=${id1.claude.exeSha256}`,
+        `wrong_identity=rejected`,
+        `findings=${findings.map(formatFinding).join(",")}`,
+      );
+      return { ok: false, cli: cliPkg.version, sdk: sdkPkg.version, findings };
+    }
+
     console.log(
       `PASS pair cli=${cliPkg.version} sdk=${sdkPkg.version}`,
       `sdk_loaded=${id1.traceRec.packageVersion}:${id1.traceRec.loadedSha256}`,
@@ -1165,16 +1461,7 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
       `wrong_identity=rejected stream=ok deny_allow=ok elicit_consent=ok`,
       `effort=high->low interrupt=ok cold_resume=ok required_field_form=unclaimed`,
     );
-    return {
-      ok: true,
-      cli: cliPkg.version,
-      sdk: sdkPkg.version,
-      sdkTraceSession1: id1.traceRec,
-      sdkTraceSession2: id4.traceRec,
-      cliExeSha256: id1.claude.exeSha256,
-      requiredFieldFormSupport: "unclaimed",
-      evidence,
-    };
+    return { ok: true, cli: cliPkg.version, sdk: sdkPkg.version, findings: [] };
   } finally {
     if (station) await station.stop().catch(() => {});
     apiServer.close();
@@ -1185,9 +1472,11 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
 // ---- Realistic negative controls (--self-test) ----
 
 async function runSelfTest() {
+  activeContext.pair = "self-test";
+  activeContext.scenario = "observations";
   const env = sealedRunEnv(root, { PATH: "/bin", TMPDIR: root });
 
-  // 1. Observation parsing negative controls
+  // 1. Observation parsing negative controls (including single-side state updates)
   const validCli = {
     last_good: {
       version: "2.1.337",
@@ -1229,12 +1518,13 @@ async function runSelfTest() {
   assert.throws(() => parseIntegritySpec("md5-deadbeef"), /unsupported integrity/);
   console.log("Rejected tampered state checksum, moving latest URLs and malformed integrity specs");
 
-  // 2. Archive and package negative controls
+  // 2. Archive, deduplication across digest formats, and changed-bytes-at-same-version controls
+  activeContext.scenario = "archives-and-dedup";
   const fx = join(root, "fixture");
   const pkgDir = join(fx, "package");
   fs.mkdirSync(pkgDir, { recursive: true });
   const archive = join(root, "fixture.tgz");
-  const cliManifest = { name: "@anthropic-ai/claude-code-linux-x64", version: "2.1.346", os: ["linux"], cpu: ["x64"], libc: ["glibc"] };
+  const cliManifest = { name: "@anthropic-ai/claude-code-linux-x64", version: "2.1.337", os: ["linux"], cpu: ["x64"], libc: ["glibc"] };
   fs.writeFileSync(join(pkgDir, "package.json"), JSON.stringify(cliManifest));
   fs.writeFileSync(join(pkgDir, "claude"), "not-exec", { mode: 0o600 });
   runCmd("/bin/tar", ["-czf", archive, "package"], { cwd: fx, env });
@@ -1244,14 +1534,108 @@ async function runSelfTest() {
   await verifyArchiveIntegrity(archive, goodSri, "fixture");
   await assert.rejects(() => verifyArchiveIntegrity(archive, `sha256:${"0".repeat(64)}`, "fixture"), /integrity mismatch/);
   await assert.rejects(() => verifyArchiveIntegrity(archive, `sha512-${Buffer.alloc(64, 9).toString("base64")}`, "fixture"), /integrity mismatch/);
-  await assert.rejects(() => unpackCli("bad-mode", "2.1.346", goodSri, archive, env), /not executable/);
+  await assert.rejects(() => unpackCli("bad-mode", "2.1.337", goodSri, archive, env), /not executable/);
+
+  // Valid executable CLI + SDK archives to exercise cross-digest dedup and changed-bytes rejection
+  fs.writeFileSync(join(pkgDir, "claude"), "#!/bin/sh\necho v337\n");
+  fs.chmodSync(join(pkgDir, "claude"), 0o700);
+  const cli337 = join(root, "cli-337.tgz");
+  runCmd("/bin/tar", ["-czf", cli337, "package"], { cwd: fx, env });
+  const cli337Sha256 = `sha256:${await digestFile(cli337, "sha256", "hex")}`;
+  const cli337Sri = `sha512-${await digestFile(cli337, "sha512", "base64")}`;
+
+  // Different bytes claiming the SAME CLI version 2.1.337
+  fs.writeFileSync(join(pkgDir, "claude"), "#!/bin/sh\necho v337-tampered\n", { mode: 0o700 });
+  const cli337Changed = join(root, "cli-337-changed.tgz");
+  runCmd("/bin/tar", ["-czf", cli337Changed, "package"], { cwd: fx, env });
+  const cli337ChangedSri = `sha512-${await digestFile(cli337Changed, "sha512", "base64")}`;
+
+  // Distinct CLI version 2.1.346
+  fs.writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ ...cliManifest, version: "2.1.346" }));
+  fs.writeFileSync(join(pkgDir, "claude"), "#!/bin/sh\necho v346\n", { mode: 0o700 });
+  const cli346 = join(root, "cli-346.tgz");
+  runCmd("/bin/tar", ["-czf", cli346, "package"], { cwd: fx, env });
+  const cli346Sri = `sha512-${await digestFile(cli346, "sha512", "base64")}`;
+
+  // Valid SDK archives (0.3.321 and 0.3.346)
+  const sdkFx = join(root, "sdk-fixture");
+  const sdkPkgDir = join(sdkFx, "package");
+  fs.mkdirSync(sdkPkgDir, { recursive: true });
+  fs.writeFileSync(join(sdkPkgDir, "package.json"), JSON.stringify({ name: "@anthropic-ai/claude-agent-sdk", version: "0.3.321", main: "sdk.mjs" }));
+  fs.writeFileSync(join(sdkPkgDir, "sdk.mjs"), "export const v = '0.3.321';\n");
+  const sdk321 = join(root, "sdk-321.tgz");
+  runCmd("/bin/tar", ["-czf", sdk321, "package"], { cwd: sdkFx, env });
+  const sdk321Sri = `sha512-${await digestFile(sdk321, "sha512", "base64")}`;
+
+  fs.writeFileSync(join(sdkPkgDir, "package.json"), JSON.stringify({ name: "@anthropic-ai/claude-agent-sdk", version: "0.3.346", main: "sdk.mjs" }));
+  fs.writeFileSync(join(sdkPkgDir, "sdk.mjs"), "export const v = '0.3.346';\n");
+  const sdk346 = join(root, "sdk-346.tgz");
+  runCmd("/bin/tar", ["-czf", sdk346, "package"], { cwd: sdkFx, env });
+  const sdk346Sri = `sha512-${await digestFile(sdk346, "sha512", "base64")}`;
+
+  // Same version + different digest formats (sha256 vs sha512 SRI) + identical bytes -> deduplicates
+  const dedupCli = await resolvePackagePair(
+    "CLI",
+    { version: "2.1.337", integrity: cli337Sha256, archive: cli337 },
+    { version: "2.1.337", integrity: cli337Sri, archive: cli337 },
+    unpackCli,
+    env,
+  );
+  assert.equal(dedupCli.changed, false);
+  assert.equal(dedupCli.ctrl, dedupCli.cand);
+
+  // Same version + tampered candidate digest/file must NOT skip candidate digest verification
+  await assert.rejects(() => resolvePackagePair(
+    "CLI",
+    { version: "2.1.337", integrity: cli337Sha256, archive: cli337 },
+    { version: "2.1.337", integrity: cli337Sha256, archive: cli337Changed },
+    unpackCli,
+    env,
+  ), /integrity mismatch/);
+
+  // Same version + DIFFERENT bytes (even when candidate's own digest matches!) -> REJECTED
+  await assert.rejects(() => resolvePackagePair(
+    "CLI",
+    { version: "2.1.337", integrity: cli337Sha256, archive: cli337 },
+    { version: "2.1.337", integrity: cli337ChangedSri, archive: cli337Changed },
+    unpackCli,
+    env,
+  ), /changed archive bytes at same CLI version/);
+
+  // Distinct CLI and SDK pairs -> verify exact matrix counts (2 for single-side, 4 for both, error for none)
+  const changedCli = await resolvePackagePair(
+    "CLI",
+    { version: "2.1.337", integrity: cli337Sha256, archive: cli337 },
+    { version: "2.1.346", integrity: cli346Sri, archive: cli346 },
+    unpackCli,
+    env,
+  );
+  const dedupSdk = await resolvePackagePair(
+    "SDK",
+    { version: "0.3.321", integrity: sdk321Sri, archive: sdk321 },
+    { version: "0.3.321", integrity: sdk321Sri, archive: sdk321 },
+    unpackSdk,
+    env,
+  );
+  const changedSdk = await resolvePackagePair(
+    "SDK",
+    { version: "0.3.321", integrity: sdk321Sri, archive: sdk321 },
+    { version: "0.3.346", integrity: sdk346Sri, archive: sdk346 },
+    unpackSdk,
+    env,
+  );
+  assert.equal(buildMatrix(changedCli, dedupSdk).length, 2);
+  assert.equal(buildMatrix(dedupCli, changedSdk).length, 2);
+  assert.equal(buildMatrix(changedCli, changedSdk).length, 4);
+  assert.throws(() => buildMatrix(dedupCli, dedupSdk), /at least one distinct/);
 
   // Directory instead of executable binary
+  fs.writeFileSync(join(pkgDir, "package.json"), JSON.stringify(cliManifest));
   fs.unlinkSync(join(pkgDir, "claude"));
   fs.mkdirSync(join(pkgDir, "claude"));
   runCmd("/bin/tar", ["-czf", archive, "package"], { cwd: fx, env });
   const dirArchiveSha = await digestFile(archive, "sha256", "hex");
-  await assert.rejects(() => unpackCli("dir-bin", "2.1.346", `sha256:${dirArchiveSha}`, archive, env), /missing or unsafe package\/claude/);
+  await assert.rejects(() => unpackCli("dir-bin", "2.1.337", `sha256:${dirArchiveSha}`, archive, env), /missing or unsafe package\/claude/);
 
   // External symlink escape inside archive
   fs.rmdirSync(join(pkgDir, "claude"));
@@ -1264,9 +1648,10 @@ async function runSelfTest() {
   fs.mkdirSync(join(badHost, "node_modules/@anthropic-ai/claude-agent-sdk"), { recursive: true });
   fs.mkdirSync(join(badHost, "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64"), { recursive: true });
   assert.throws(() => checkNoBundledCli(badHost), /unexpected packages/);
-  console.log("Rejected integrity mismatch, non-executable/dir binary, archive symlink escape and bundled CLI shadowing");
+  console.log("Verified cross-digest deduplication (2 vs 4 pairs), rejected changed bytes at same version, integrity/mode/symlink/shadowing faults");
 
   // 3. Real first-query ESM import trace negative control (loads a decoy sdk.mjs via real registerHooks)
+  activeContext.scenario = "sdk-trace";
   const decoyRoot = join(root, "decoy-host");
   const decoySdk = join(decoyRoot, "node_modules/@anthropic-ai/claude-agent-sdk");
   fs.mkdirSync(join(decoyRoot, "drivers"), { recursive: true });
@@ -1315,31 +1700,75 @@ async function runSelfTest() {
   }), /unexpected parent module/);
   console.log("Verified real first-query ESM import hook and rejected mismatched SDK version, SHA-256 and importer");
 
-  // 4. Process identity, integration evidence and SQLite outcome negative controls
+  // 4. Identity (exit 2 class) vs behavioral finding classification (exit 1 class) + sanitization controls
+  activeContext.scenario = "findings-classification";
   const goodProc = {
     exe: "/tmp/cli/claude", exeSha256: "b".repeat(64),
     claudeAgentSdkVersion: "0.3.346", claudeCodeEntrypoint: "t3-code",
     uidLine: "60001\t60001\t60001\t60001", capLine: "0000000000000000", noNewPrivs: "1", hasResumeFlag: true,
   };
-  verifyClaudeIdentity(goodProc, { cliPath: "/tmp/cli/claude", cliBinSha256: "b".repeat(64), sdkVersion: "0.3.346", expectResume: true });
+  verifyClaudeIdentity(goodProc, { cliPath: "/tmp/cli/claude", cliBinSha256: "b".repeat(64), sdkVersion: "0.3.346" });
+  // Missing --resume flag must NOT throw an exit-2 identity error; it is classified as a resume finding below.
+  verifyClaudeIdentity({ ...goodProc, hasResumeFlag: false }, { cliPath: "/tmp/cli/claude", cliBinSha256: "b".repeat(64), sdkVersion: "0.3.346" });
   assert.throws(() => verifyClaudeIdentity(goodProc, { cliPath: "/tmp/other/claude", cliBinSha256: "b".repeat(64), sdkVersion: "0.3.346" }), /wrong CLI mapped executable/);
   assert.throws(() => verifyClaudeIdentity(goodProc, { cliPath: "/tmp/cli/claude", cliBinSha256: "c".repeat(64), sdkVersion: "0.3.346" }), /wrong CLI mapped executable SHA-256/);
   assert.throws(() => verifyClaudeIdentity(goodProc, { cliPath: "/tmp/cli/claude", cliBinSha256: "b".repeat(64), sdkVersion: "0.3.321" }), /wrong CLAUDE_AGENT_SDK_VERSION/);
-  assert.throws(() => verifyClaudeIdentity({ ...goodProc, hasResumeFlag: false }, { cliPath: "/tmp/cli/claude", cliBinSha256: "b".repeat(64), sdkVersion: "0.3.346", expectResume: true }), /hasResumeFlag=true/);
 
   const goodEvidence = {
     turn1DeniedBlockedFileAbsent: true, turn1DeniedTokenAbsent: true,
     turn1AllowedFilePresent: true, turn1AllowedTokenSeen: true,
-    turn1ElicitationPromptSeen: true, turn1ElicitationServerAccepted: true, turn1ElicitationTokenSeen: true,
-    turn1Effort: "high", turn2Effort: "low", turn2HistoryPresent: true, turn2SameProcesses: true,
-    turn3Interrupted: true, turn4ResumeFlag: true, turn4FreshProcesses: true, turn4HistoryPresent: true,
+    turn1McpToolExposed: true, turn1ElicitationSeen: true,
+    turn1ElicitationPromptPresent: true, turn1ElicitationPromptMatched: true,
+    turn1ElicitationServerAccepted: true, turn1ElicitationServerAction: "accept",
+    turn1ElicitationTokenSeen: true,
+    turn1Model: MODEL, turn1Effort: "high", turn1RequestCount: 4,
+    turn2Model: MODEL, turn2Effort: "low", turn2HistoryPresent: true, turn2SameProcesses: true,
+    turn3Interrupted: true, turn3Status: "interrupted",
+    turn4Model: MODEL, turn4ResumeFlag: true, turn4FreshProcesses: true,
+    turn4HistoryPresent: true, turn4ReadPresent: true,
     unexpectedHttpCount: 0,
   };
-  checkIntegrationEvidence(goodEvidence);
-  assert.throws(() => checkIntegrationEvidence({ ...goodEvidence, turn1DeniedBlockedFileAbsent: false }), /denied tool created blocked file/);
-  assert.throws(() => checkIntegrationEvidence({ ...goodEvidence, turn1ElicitationServerAccepted: false }), /did not receive elicitation accept/);
-  assert.throws(() => checkIntegrationEvidence({ ...goodEvidence, turn2Effort: "high" }), /effort did not transition/);
-  assert.throws(() => checkIntegrationEvidence({ ...goodEvidence, turn4ResumeFlag: false }), /missing --resume/);
+  assert.deepEqual(evaluateIntegrationEvidence(goodEvidence), []);
+
+  // Verify each behavioral violation produces an allowlisted finding with expected vs observed (no raw leakage)
+  assert.deepEqual(
+    evaluateIntegrationEvidence({ ...goodEvidence, turn1DeniedBlockedFileAbsent: false }).map(formatFinding),
+    ["turn1:tool:denied-file-created(expected=absent,observed=present)"],
+  );
+  assert.deepEqual(
+    evaluateIntegrationEvidence({ ...goodEvidence, turn1ElicitationServerAccepted: false, turn1ElicitationServerAction: "decline" }).map(formatFinding),
+    ["turn1:mcp:elicitation-server-reply(expected=accept,observed=decline)"],
+  );
+  assert.deepEqual(
+    evaluateIntegrationEvidence({ ...goodEvidence, turn2Effort: "high" }).map(formatFinding),
+    ["turn2:effort:followup-effort(expected=low,observed=high)"],
+  );
+  assert.deepEqual(
+    evaluateIntegrationEvidence({ ...goodEvidence, turn2HistoryPresent: false }).map(formatFinding),
+    ["turn2:history:turn1-context(expected=present,observed=absent)"],
+  );
+  assert.deepEqual(
+    evaluateIntegrationEvidence({ ...goodEvidence, turn3Interrupted: false, turn3Status: "completed" }).map(formatFinding),
+    ["turn3:interruption:wait-status(expected=interrupted,observed=completed)"],
+  );
+  assert.deepEqual(
+    evaluateIntegrationEvidence({ ...goodEvidence, turn4ResumeFlag: false }).map(formatFinding),
+    ["turn4:resume:cli-resume-flag(expected=--resume,observed=absent)"],
+  );
+  // Untrusted raw strings in model/effort/status/action must sanitize to "unknown"
+  const rawFindings = evaluateIntegrationEvidence({
+    ...goodEvidence,
+    turn1Model: "sk-ant-secret\nraw payload",
+    turn2Effort: "raw vendor effort",
+    turn3Interrupted: false,
+    turn3Status: "weird-raw-status",
+    turn1ElicitationServerAccepted: false,
+    turn1ElicitationServerAction: "secret-action",
+  }).map(formatFinding);
+  assert.ok(rawFindings.includes(`turn1:model:request-model(expected=${MODEL},observed=unknown)`));
+  assert.ok(rawFindings.includes("turn2:effort:followup-effort(expected=low,observed=unknown)"));
+  assert.ok(rawFindings.includes("turn3:interruption:wait-status(expected=interrupted,observed=unknown)"));
+  assert.ok(rawFindings.includes("turn1:mcp:elicitation-server-reply(expected=accept,observed=unknown)"));
 
   const runId = "run-1";
   const goodEvents = [
@@ -1348,28 +1777,45 @@ async function runSelfTest() {
     { runId, type: "provider-turn.updated", streaming: 0, payload: { id: "turn-1", status: "completed" } },
     { runId, type: "run.updated", streaming: 0, payload: { id: runId, status: "completed" } },
   ];
-  checkRunOutcome(goodEvents, runId, "completed", { expectedAnswer: TURN1_ANSWER, requireStreaming: true });
-  assert.throws(() => checkRunOutcome(goodEvents.slice(1), runId, "completed", { expectedAnswer: TURN1_ANSWER, requireStreaming: true }), /missing streaming snapshot/);
-  assert.throws(() => checkRunOutcome([{ runId, type: "run.updated", streaming: 0, payload: { id: runId, status: "failed" } }, ...goodEvents], runId, "completed"), /single terminal run outcome/);
-  assert.throws(() => checkRunOutcome(goodEvents.map((e) => e.type === "run.updated" ? { ...e, runId: "other" } : e), runId, "completed"), /one run entity/);
-  checkRunOutcome([
+  assert.deepEqual(evaluateRunOutcome(goodEvents, runId, "completed", { scenario: "turn1", expectedAnswer: TURN1_ANSWER, requireStreaming: true }), []);
+  assert.deepEqual(
+    evaluateRunOutcome(goodEvents.slice(1), runId, "completed", { scenario: "turn1", expectedAnswer: TURN1_ANSWER, requireStreaming: true }).map(formatFinding),
+    ["turn1:streaming:paragraph-snapshot(expected=>=1,observed=0)"],
+  );
+  assert.deepEqual(
+    evaluateRunOutcome([{ runId, type: "run.updated", streaming: 0, payload: { id: runId, status: "failed" } }, ...goodEvents], runId, "completed", { scenario: "turn1" }).map(formatFinding),
+    ["turn1:completion:run-terminal(expected=completed,observed=failed->completed)"],
+  );
+  assert.ok(
+    evaluateRunOutcome(goodEvents.map((e) => e.type === "run.updated" ? { ...e, runId: "other" } : e), runId, "completed", { scenario: "turn1" })
+      .some((f) => f.code === "run-entity"),
+  );
+  assert.deepEqual(evaluateRunOutcome([
     { runId, type: "run.updated", streaming: 0, payload: { id: runId, status: "interrupted", checkpointId: null } },
     { runId, type: "run.updated", streaming: 0, payload: { id: runId, status: "interrupted", checkpointId: "cp-1" } },
-  ], runId, "interrupted");
-  assert.throws(() => checkRunOutcome([
-    { runId, type: "run.updated", streaming: 0, payload: { id: runId, status: "interrupted", checkpointId: null } },
-    { runId, type: "run.updated", streaming: 0, payload: { id: runId, status: "interrupted", checkpointId: null } },
-  ], runId, "interrupted"), /single terminal run outcome/);
-  assert.throws(() => checkRunOutcome([
-    { runId, type: "run.updated", streaming: 0, payload: { id: runId, status: "interrupted", checkpointId: null } },
-    { runId, type: "run.updated", streaming: 0, payload: { id: runId, status: "completed", checkpointId: "cp-1" } },
-  ], runId, "interrupted"), /interrupted run outcome/);
-  console.log("Rejected mismatched CLI identity, missing integration evidence, missing streaming and duplicate run outcomes");
+  ], runId, "interrupted", { scenario: "turn3" }), []);
+  assert.deepEqual(
+    evaluateRunOutcome([
+      { runId, type: "run.updated", streaming: 0, payload: { id: runId, status: "interrupted", checkpointId: null } },
+      { runId, type: "run.updated", streaming: 0, payload: { id: runId, status: "interrupted", checkpointId: null } },
+    ], runId, "interrupted", { scenario: "turn3" }).map(formatFinding),
+    ["turn3:completion:run-terminal(expected=interrupted,observed=interrupted->interrupted)"],
+  );
+  assert.deepEqual(
+    evaluateRunOutcome([
+      { runId, type: "run.updated", streaming: 0, payload: { id: runId, status: "interrupted", checkpointId: null } },
+      { runId, type: "run.updated", streaming: 0, payload: { id: runId, status: "completed", checkpointId: "cp-1" } },
+    ], runId, "interrupted", { scenario: "turn3" }).map(formatFinding),
+    ["turn3:completion:run-terminal(expected=interrupted,observed=interrupted->completed)"],
+  );
+  console.log("Verified identity rejection (exit 2) vs sanitized behavioral findings (exit 1) across tool, MCP, effort, history, interrupt/resume, streaming and completion");
 }
 
 // ---- Main entrypoint (runs inside private PID 1 unprivileged chroot) ----
 
 async function main() {
+  activeContext.pair = "isolation";
+  activeContext.scenario = "isolation";
   assert.equal(process.platform, "linux", "linux required");
   assert.equal(process.arch, "x64", "x64 required");
   assert.equal(process.pid, 1, "start in a private PID namespace");
@@ -1377,7 +1823,7 @@ async function main() {
   assert.throws(() => process.setuid(0), { code: "EPERM" });
   assert.match(process.env.PROOF_CANARY ?? "", /^\/tmp\/conn-claude-proof-stage\.\w+\/canary$/, "use claude-proof.sh");
   for (const path of [process.env.PROOF_CANARY, "/etc", "/srv", "/home", "/run", "/usr", "/bin/sudo"]) {
-    assert.throws(() => fs.lstatSync(path), { code: "ENOENT" }, `host path visible: ${path}`);
+    assert.throws(() => fs.lstatSync(path), { code: "ENOENT" }, "host path visible");
   }
   assert.deepEqual(Object.keys(networkInterfaces()), ["lo"], "loopback-only network required");
   const egressResult = await new Promise((res) => {
@@ -1394,43 +1840,33 @@ async function main() {
     return;
   }
 
+  activeContext.pair = "setup";
+  activeContext.scenario = "unpack-and-verify";
   const env = sealedRunEnv(root, { PATH: "/bin", TMPDIR: root });
   const stationBin = fs.realpathSync(resolve(rawArgs[0]));
   const stationHash = await digestFile(stationBin, "sha256", "hex");
   console.log(`Station ${stationBin} sha256=${stationHash}`);
 
-  const cliCtrl = await unpackCli("control", rawArgs[1], rawArgs[2], rawArgs[3], env);
-  const cliCand = rawArgs[4] === rawArgs[1] && rawArgs[5] === rawArgs[2]
-    ? cliCtrl
-    : await unpackCli("candidate", rawArgs[4], rawArgs[5], rawArgs[6], env);
-  const sdkCtrl = await unpackSdk("control", rawArgs[7], rawArgs[8], rawArgs[9], env);
-  const sdkCand = rawArgs[10] === rawArgs[7] && rawArgs[11] === rawArgs[8]
-    ? sdkCtrl
-    : await unpackSdk("candidate", rawArgs[10], rawArgs[11], rawArgs[12], env);
-
-  assert.ok(cliCtrl.version !== cliCand.version || sdkCtrl.version !== sdkCand.version, "need at least one distinct CLI or SDK release");
-  if (cliCtrl.version !== cliCand.version) assert.notEqual(cliCtrl.binSha256, cliCand.binSha256, "distinct CLI versions must have distinct binaries");
-  if (sdkCtrl.version !== sdkCand.version) assert.notEqual(sdkCtrl.entrySha256, sdkCand.entrySha256, "distinct SDK versions must have distinct sdk.mjs");
-
-  // Build ordered unique matrix: control pair -> single-side deltas -> candidate pair.
-  const cliList = cliCtrl === cliCand ? [cliCtrl] : [cliCtrl, cliCand];
-  const sdkList = sdkCtrl === sdkCand ? [sdkCtrl] : [sdkCtrl, sdkCand];
-  const matrix = [];
-  for (const sdkPkg of sdkList) {
-    for (const cliPkg of cliList) {
-      matrix.push({
-        cliPkg,
-        sdkPkg,
-        otherCli: cliList.find((c) => c !== cliPkg) ?? null,
-        otherSdk: sdkList.find((s) => s !== sdkPkg) ?? null,
-      });
-    }
-  }
+  const cliPair = await resolvePackagePair(
+    "CLI",
+    { version: rawArgs[1], integrity: rawArgs[2], archive: rawArgs[3] },
+    { version: rawArgs[4], integrity: rawArgs[5], archive: rawArgs[6] },
+    unpackCli,
+    env,
+  );
+  const sdkPair = await resolvePackagePair(
+    "SDK",
+    { version: rawArgs[7], integrity: rawArgs[8], archive: rawArgs[9] },
+    { version: rawArgs[10], integrity: rawArgs[11], archive: rawArgs[12] },
+    unpackSdk,
+    env,
+  );
+  const matrix = buildMatrix(cliPair, sdkPair);
 
   const results = [];
   for (const { cliPkg, sdkPkg, otherCli, otherSdk } of matrix) {
     const deadline = setTimeout(() => {
-      console.error(`Proof incomplete, timeout on cli=${cliPkg.version} sdk=${sdkPkg.version}`);
+      console.error(`Proof incomplete pair=cli=${cliPkg.version}+sdk=${sdkPkg.version} scenario=${activeContext.scenario} timeout`);
       process.exit(2);
     }, 120000);
     try {
@@ -1439,14 +1875,30 @@ async function main() {
       clearTimeout(deadline);
     }
   }
+
+  const failedPairs = results.filter((r) => !r.ok);
+  if (failedPairs.length > 0) {
+    const summary = failedPairs
+      .map((r) => `cli=${r.cli}+sdk=${r.sdk}[${r.findings.map(formatFinding).join(";")}]`)
+      .join(" ");
+    console.error(`Proof mismatches in ${failedPairs.length}/${results.length} pair(s): ${summary}`);
+    // The launcher maps 10 -> exit 1 for completed pairs with behavioral findings.
+    process.exitCode = 10;
+    return;
+  }
   console.log(`ALL ${results.length} PAIR(S) PASSED (required-field MCP elicitation form support remains unclaimed)`);
 }
 
 try {
   await main();
 } catch (error) {
-  const label = error instanceof assert.AssertionError ? error.message.split("\n")[0] : (error?.name ?? "Error");
+  // Never print CLI output, credentials, request bodies, Station logs or raw vendor data.
+  const label = error instanceof assert.AssertionError && !error.generatedMessage
+    ? sanitizeReason(error.message)
+    : (error?.name ?? "Error");
   const line = error?.stack?.match(/claude-proof\.mjs:(\d+)/)?.[1] ?? "?";
-  console.error(`Proof incomplete at line ${line} (${error?.code ?? "error"}) ${label}`);
+  console.error(
+    `Proof incomplete pair=${activeContext.pair} scenario=${activeContext.scenario} at line ${line} (${error?.code ?? "error"}) ${label}`,
+  );
   process.exit(2);
 }

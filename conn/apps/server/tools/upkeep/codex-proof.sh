@@ -1,6 +1,13 @@
 #!/bin/bash -p
 # Stage as the caller. Only fixed system tools run with privileges.
 set -euo pipefail
+# Preserve proxy settings only for unprivileged caller-side archive fetches.
+curl_proxy_env=()
+for var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+  if [[ -n ${!var-} ]]; then
+    curl_proxy_env+=("$var=${!var}")
+  fi
+done
 export PATH=/usr/bin:/bin
 unset TAR_OPTIONS GZIP
 umask 077
@@ -67,7 +74,8 @@ stage_release() {
     fi
   fi
   archive="$stage/$label.tar.gz"
-  /usr/bin/curl -qfsSL --retry 2 --max-time 150 "$url" -o "$archive"
+  /usr/bin/env -i HOME=/nonexistent PATH=/usr/bin:/bin "${curl_proxy_env[@]}" \
+    /usr/bin/curl -qfsSL --retry 2 --max-time 150 "$url" -o "$archive"
   read -r actual_sha _ < <(/usr/bin/sha256sum -- "$archive")
   if [[ $actual_sha != "$expected_sha" ]]; then
     echo "Downloaded archive SHA-256 mismatch for codex $version" >&2

@@ -1,5 +1,5 @@
-// Manual Linux proof. The caller supplies two official archives and trusted release digests,
-// or replays saved release history through codex-proof.sh --from-state.
+// Manual Linux proof. Runs offline inside the loopback-only namespace via codex-proof.sh
+// using either pre-downloaded archives or caller-staged exact pinned release assets.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -15,6 +15,7 @@ import { sealedRunEnv } from "../sealed-env.mjs";
 const host = "127.0.0.1";
 const explicitModel = "gpt-6-astra";
 const explicitEffort = "high";
+const explicitOmittedEffort = "medium";
 const candidateModel = "gpt-6.3-astra";
 const minCandidateModelVersion = "0.177.3";
 const answer = "synthetic proof complete";
@@ -24,15 +25,27 @@ const KNOWN_EFFORTS = new Set([
 
 function usage() {
   console.log(`Run from conn/apps/server on Linux x86_64 with Node 24+, git, tar and a real conn-server.
-Supply two different stable codex-package-x86_64-unknown-linux-musl.tar.gz files, or pass
---from-state STATE_JSON to replay saved scanner history without querying moving latest.
 Use the core.yaml version and SHA-256 for the control and the official release asset
 version and SHA-256 for the candidate. If equal, label the run as a historical pair
-and use the previous stable release as control. This script never fetches packages.
+and use the previous stable release as control.
+
+Download and offline modes:
+  --from-state STATE_JSON  codex-proof.sh verifies the state checksum, exact pinned
+                           rust-v<version> GitHub asset URLs and SHA-256 digests, and
+                           downloads those exact URLs on the host before entering the
+                           offline loopback-only namespace (never queries releases/latest).
+  --cache-dir DIR          With --from-state, reuses verified <version>.tar.gz archives
+                           offline when present and downloads only missing ones.
+  (7-argument mode)        Completely offline using two pre-downloaded verified
+                           codex-package-x86_64-unknown-linux-musl.tar.gz archives;
+                           no downloads occur.
+  codex-proof.mjs itself always runs offline inside the loopback-only namespace and
+  never fetches packages.
 
 Modes:
   (default)          Each release sends gpt-6-astra at high effort using the option array,
-                     falls back to medium when omitted, then sends high again.
+                     checks the current catalog expectation of medium when omitted, then
+                     sends high again.
   --object-options   Each release sends gpt-6-astra at high effort using the MCP object form.
   --catalog          Probes ready catalog, minVersion advice (< 0.177.3), T3-preferred default
                      vs actual implicit MCP turn on synthetic HTTP, capability non-regression,
@@ -40,15 +53,23 @@ Modes:
   --release-check    Runs --catalog plus explicit array, omitted/restored and object-options.
   --self-test        Verifies isolation, archive safety, outcome checks, and seeded failure cases.
 
-Exit 0 means success. Exit 1 reports observed proof mismatches after both releases.
-Exit 2 means setup or another proof check failed and the comparison is incomplete.
+Failure classification:
+  [invariant]           Permanent runtime, catalog-health, dispatch, parity or protocol truth.
+  [catalog-expectation] Sensitive expectation for current Codex catalog baselines
+                        (gpt-6.3-astra/low since 0.177.3, explicit gpt-6-astra/medium);
+                        kept sensitive so upstream catalog shifts are caught and reviewed.
 
-Run on a Linux x86_64 Orbit feature instance with sudo and a Station binary.
+Exit 0 means success.
+Exit 1 reports sanitized observed proof mismatches (with scenario, kind, expected vs observed)
+  after both releases complete setup, isolation, identity and cleanup.
+Exit 2 means setup, isolation, archive/binary integrity, identity, cleanup or an incomplete run failed.
+
+Use absolute paths for STATE_JSON, DIR, SERVER and ARCHIVE on a Linux x86_64 Orbit feature instance:
 tools/upkeep/codex-proof.sh --self-test
-tools/upkeep/codex-proof.sh [--object-options|--catalog|--release-check] SERVER \\
-  CONTROL_VERSION SHA256 ARCHIVE CANDIDATE_VERSION SHA256 ARCHIVE
+tools/upkeep/codex-proof.sh [--object-options|--catalog|--release-check] /abs/path/to/conn-server \\
+  CONTROL_VERSION SHA256 /abs/path/to/control.tar.gz CANDIDATE_VERSION SHA256 /abs/path/to/candidate.tar.gz
 tools/upkeep/codex-proof.sh [--object-options|--catalog|--release-check] \\
-  --from-state STATE_JSON [--cache-dir DIR] SERVER`);
+  --from-state /abs/path/to/state.json [--cache-dir /abs/path/to/cache] /abs/path/to/conn-server`);
 }
 
 function compareSemver(a, b) {
@@ -67,7 +88,22 @@ function safeToken(value) {
 }
 
 function formatEffort(effort) {
-  return KNOWN_EFFORTS.has(effort) ? effort : "missing or unknown";
+  if (effort === undefined || effort === null) return "missing";
+  return KNOWN_EFFORTS.has(effort) ? effort : "unknown";
+}
+
+function sanitizeReason(text) {
+  if (typeof text !== "string") return "error";
+  const single = text.split("\n")[0].replace(/[^\x20-\x7e]/g, "?").trim();
+  return single.slice(0, 140) || "error";
+}
+
+function finding(kind, code, expected, observed) {
+  return { kind, code, expected, observed };
+}
+
+function formatFinding(scope, f) {
+  return `${scope} [${f.kind}] ${f.code}(expected=${f.expected},observed=${f.observed})`;
 }
 
 function expectedCodexUrl(version) {
@@ -112,7 +148,9 @@ if (args.length === 2 && args[0] === "--read-state") {
     );
     process.exit(0);
   } catch (error) {
-    const label = error instanceof assert.AssertionError ? error.message.split("\n")[0] : error.name;
+    const label = error instanceof assert.AssertionError && !error.generatedMessage
+      ? sanitizeReason(error.message)
+      : (error?.name ?? "Error");
     console.error(`Invalid scanner state: ${label}`);
     process.exit(2);
   }
@@ -132,6 +170,8 @@ const station = selfTest ? "" : resolve(args[0]);
 const root = fs.mkdtempSync("/tmp/conn-codex-proof-");
 process.on("exit", () => fs.rmSync(root, { recursive: true, force: true }));
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => process.exit(2));
+
+const activeContext = { pair: "none", scenario: "init" };
 
 function profile(dir, extraEnv = {}) {
   const temp = join(dir, "tmp");
@@ -176,16 +216,16 @@ function extract(archive, dir, options) {
 }
 
 async function unpack(label, [version, digest, archive]) {
-  assert.match(version, /^\d+\.\d+\.\d+$/);
-  assert.match(digest, /^[a-f0-9]{64}$/);
+  assert.match(version, /^\d+\.\d+\.\d+$/, `${label} version`);
+  assert.match(digest, /^[a-f0-9]{64}$/, `${label} sha256 format`);
   const dir = join(root, version);
   const options = { cwd: root, env: profile(join(root, label)) };
   assert.equal(await sha256(archive), digest, "archive SHA-256");
   extract(resolve(archive), dir, options);
   const manifest = JSON.parse(fs.readFileSync(join(dir, "codex-package.json")));
-  assert.equal(manifest.target, "x86_64-unknown-linux-musl");
-  assert.equal(manifest.version, version);
-  assert.equal(manifest.entrypoint, "bin/codex");
+  assert.equal(manifest.target, "x86_64-unknown-linux-musl", "manifest target");
+  assert.equal(manifest.version, version, "manifest version");
+  assert.equal(manifest.entrypoint, "bin/codex", "manifest entrypoint");
   const path = join(dir, manifest.entrypoint);
   console.log(`${label} codex ${version} archive=${digest}`);
   return { version, path, digest: await sha256(path) };
@@ -235,6 +275,27 @@ function checkChild(actual, expected) {
 function checkExplicitEffort(actual, expected) {
   const observed = formatEffort(actual);
   assert.equal(actual, expected, `reasoning effort expected ${expected}, observed ${observed}`);
+}
+
+function evaluateExplicitRequest(phase, request) {
+  const failures = [];
+  if (request?.model !== explicitModel) {
+    failures.push(finding("invariant", "explicit-model", explicitModel, safeToken(request?.model)));
+  }
+  if (phase === "omitted") {
+    if (request?.effort !== explicitOmittedEffort) {
+      failures.push(
+        finding("catalog-expectation", "omitted-effort", explicitOmittedEffort, formatEffort(request?.effort)),
+      );
+    } else {
+      assert.throws(() => checkExplicitEffort(request.effort, explicitEffort), /reasoning effort/);
+    }
+    return { failures, assertion: failures.length ? "mismatch" : "failed-as-expected" };
+  }
+  if (request?.effort !== explicitEffort) {
+    failures.push(finding("invariant", "explicit-effort", explicitEffort, formatEffort(request?.effort)));
+  }
+  return { failures, assertion: failures.length ? "mismatch" : "passed" };
 }
 
 function respond(res) {
@@ -368,85 +429,246 @@ function summarizeCatalog(configEntry, capabilitiesProvider) {
 
 function validateCatalogAndImplicit({ version, summary, implicitSelection, implicitHttp }) {
   const failures = [];
-  const check = (cond, reason) => { if (!cond) failures.push(reason); };
+  const check = (cond, kind, code, expected, observed) => {
+    if (!cond) failures.push(finding(kind, code, expected, observed));
+  };
 
-  check(summary.status === "ready", `status=${safeToken(summary.status)}`);
-  check(summary.installed === true, "not-installed");
-  check(summary.version === version, `catalog-version=${safeToken(summary.version)}`);
-  check(summary.models.length > 0, "empty-catalog");
-  check(summary.capabilities?.canRunChildTask === true, "cannot-run-child-task");
-  check(summary.capabilities?.canRunCrossProviderChildTask === true, "cannot-run-cross-provider-child");
-  check((summary.capabilities?.constraints?.length ?? 1) === 0, "non-empty-constraints");
-  check(summary.preferredDefaults.length === 1, `preferred-default-count=${summary.preferredDefaults.length}`);
+  // Permanent runtime & catalog-health invariants
+  check(summary.status === "ready", "invariant", "status", "ready", safeToken(summary.status));
+  check(summary.installed === true, "invariant", "installed", "true", "false");
+  check(summary.version === version, "invariant", "catalog-version", version, safeToken(summary.version));
+  check(summary.models.length > 0, "invariant", "catalog-models", ">=1", "0");
+  check(summary.capabilities?.canRunChildTask === true, "invariant", "mcp-can-run-child-task", "true", "false");
+  check(
+    summary.capabilities?.canRunCrossProviderChildTask === true,
+    "invariant",
+    "mcp-can-run-cross-provider-child",
+    "true",
+    "false",
+  );
+  check(
+    (summary.capabilities?.constraints?.length ?? 1) === 0,
+    "invariant",
+    "mcp-constraints",
+    "0",
+    String(summary.capabilities?.constraints?.length ?? "missing"),
+  );
+  check(
+    summary.preferredDefaults.length === 1,
+    "invariant",
+    "preferred-default-count",
+    "1",
+    String(summary.preferredDefaults.length),
+  );
+  check(
+    implicitSelection?.instanceId === "proof",
+    "invariant",
+    "implicit-instance",
+    "proof",
+    safeToken(implicitSelection?.instanceId),
+  );
+  check(
+    implicitHttp?.model === implicitSelection?.model,
+    "invariant",
+    "implicit-http-model-matches-selection",
+    safeToken(implicitSelection?.model),
+    safeToken(implicitHttp?.model),
+  );
 
+  // Current catalog expectation: explicit model gpt-6-astra with medium default & low/medium/high efforts
   const astra = summary.models.find((m) => m.slug === explicitModel);
-  check(Boolean(astra), `missing-model:${explicitModel}`);
+  check(Boolean(astra), "catalog-expectation", "explicit-model-present", explicitModel, "missing");
   if (astra) {
-    check(astra.defaultEffort === "medium", `${explicitModel}-default-effort=${safeToken(astra.defaultEffort)}`);
+    check(
+      astra.defaultEffort === explicitOmittedEffort,
+      "catalog-expectation",
+      "explicit-model-default-effort",
+      explicitOmittedEffort,
+      safeToken(astra.defaultEffort),
+    );
     for (const level of ["low", "medium", "high"]) {
-      check(astra.efforts.some((e) => e.id === level), `${explicitModel}-missing-effort:${level}`);
+      check(
+        astra.efforts.some((e) => e.id === level),
+        "catalog-expectation",
+        `explicit-model-effort:${level}`,
+        level,
+        "missing",
+      );
     }
   }
   const capAstra = summary.capabilities?.models?.find((m) => m.id === explicitModel);
-  check(Boolean(capAstra), `capabilities-missing-model:${explicitModel}`);
+  check(Boolean(capAstra), "catalog-expectation", "capabilities-explicit-model-present", explicitModel, "missing");
   if (capAstra) {
-    check(capAstra.defaultEffort === "medium", `capabilities-${explicitModel}-default=${safeToken(capAstra.defaultEffort)}`);
+    check(
+      capAstra.defaultEffort === explicitOmittedEffort,
+      "catalog-expectation",
+      "capabilities-explicit-model-default",
+      explicitOmittedEffort,
+      safeToken(capAstra.defaultEffort),
+    );
   }
-
-  check(implicitSelection?.instanceId === "proof", "implicit-wrong-instance");
-  check(implicitHttp?.model === implicitSelection?.model,
-    `implicit-http-model=${safeToken(implicitHttp?.model)}!=selection=${safeToken(implicitSelection?.model)}`);
 
   let agreement = "mismatch";
   const hasCandidateModel = compareSemver(version, minCandidateModelVersion) >= 0;
   if (!hasCandidateModel) {
-    check(!summary.models.some((m) => m.slug === candidateModel), `unexpected-model-before-${minCandidateModelVersion}:${candidateModel}`);
+    check(
+      !summary.models.some((m) => m.slug === candidateModel),
+      "catalog-expectation",
+      "candidate-model-absent-before-min-version",
+      "absent",
+      candidateModel,
+    );
     const hint = summary.updateRequiredModels.find((m) => m.slug === candidateModel);
-    check(hint?.minVersion === minCandidateModelVersion,
-      `missing-minVersion-advice:${candidateModel}>=${minCandidateModelVersion}`);
-    check(summary.preferredDefault?.slug === explicitModel,
-      `preferred-default-model=${safeToken(summary.preferredDefault?.slug)}!=expected:${explicitModel}`);
-    check(summary.preferredDefault?.defaultEffort === "medium",
-      `preferred-default-effort=${safeToken(summary.preferredDefault?.defaultEffort)}!=expected:medium`);
-    check(implicitSelection?.model === summary.firstModel?.slug,
-      `implicit-selection=${safeToken(implicitSelection?.model)}!=first-model=${safeToken(summary.firstModel?.slug)}`);
-    check(implicitHttp?.effort === summary.firstModel?.defaultEffort,
-      `implicit-http-effort=${formatEffort(implicitHttp?.effort)}!=first-effort=${safeToken(summary.firstModel?.defaultEffort)}`);
+    check(
+      hint?.minVersion === minCandidateModelVersion,
+      "catalog-expectation",
+      "upgrade-hint-min-version",
+      `${candidateModel}>=${minCandidateModelVersion}`,
+      hint ? `${safeToken(hint.slug)}>=${safeToken(hint.minVersion)}` : "none",
+    );
+    check(
+      summary.preferredDefault?.slug === explicitModel,
+      "catalog-expectation",
+      "preferred-default-model",
+      explicitModel,
+      safeToken(summary.preferredDefault?.slug),
+    );
+    check(
+      summary.preferredDefault?.defaultEffort === explicitOmittedEffort,
+      "catalog-expectation",
+      "preferred-default-effort",
+      explicitOmittedEffort,
+      safeToken(summary.preferredDefault?.defaultEffort),
+    );
+    check(
+      implicitSelection?.model === summary.firstModel?.slug,
+      "invariant",
+      "implicit-selection-matches-first-model",
+      safeToken(summary.firstModel?.slug),
+      safeToken(implicitSelection?.model),
+    );
+    check(
+      implicitHttp?.effort === summary.firstModel?.defaultEffort,
+      "invariant",
+      "implicit-http-effort-matches-first-model",
+      safeToken(summary.firstModel?.defaultEffort),
+      formatEffort(implicitHttp?.effort),
+    );
     if (version === "0.177.1") {
-      check(implicitHttp?.model === "gpt-6.2-sol", `0.177.1-implicit-model=${safeToken(implicitHttp?.model)}!=gpt-6.2-sol`);
-      check(implicitHttp?.effort === "low", `0.177.1-implicit-effort=${formatEffort(implicitHttp?.effort)}!=low`);
+      check(
+        implicitHttp?.model === "gpt-6.2-sol",
+        "catalog-expectation",
+        "baseline-0.177.1-implicit-model",
+        "gpt-6.2-sol",
+        safeToken(implicitHttp?.model),
+      );
+      check(
+        implicitHttp?.effort === "low",
+        "catalog-expectation",
+        "baseline-0.177.1-implicit-effort",
+        "low",
+        formatEffort(implicitHttp?.effort),
+      );
     }
     const agreed = implicitHttp?.model === summary.preferredDefault?.slug
       && implicitHttp?.effort === summary.preferredDefault?.defaultEffort;
     agreement = agreed ? "agreed" : "preexisting-discrepancy";
   } else {
+    // Current catalog expectations since 0.177.3: gpt-6.3-astra/low default + Persistent advertised
     const newAstra = summary.models.find((m) => m.slug === candidateModel);
-    check(Boolean(newAstra), `missing-model:${candidateModel}`);
-    check(newAstra?.isLegacy !== true, `${candidateModel}-marked-legacy`);
-    check(summary.updateRequiredModels.length === 0,
-      `unexpected-upgrade-hint:${summary.updateRequiredModels.map((m) => safeToken(m.slug)).join(",")}`);
-    check(summary.preferredDefault?.slug === candidateModel,
-      `preferred-default-model=${safeToken(summary.preferredDefault?.slug)}!=expected:${candidateModel}`);
-    check(summary.preferredDefault?.defaultEffort === "low",
-      `preferred-default-effort=${safeToken(summary.preferredDefault?.defaultEffort)}!=expected:low`);
+    check(Boolean(newAstra), "catalog-expectation", "candidate-model-present", candidateModel, "missing");
+    check(newAstra?.isLegacy !== true, "catalog-expectation", "candidate-model-not-legacy", "active", "legacy");
+    check(
+      summary.updateRequiredModels.length === 0,
+      "catalog-expectation",
+      "upgrade-hint-cleared",
+      "none",
+      summary.updateRequiredModels.map((m) => safeToken(m.slug)).join(",") || "none",
+    );
+    check(
+      summary.preferredDefault?.slug === candidateModel,
+      "catalog-expectation",
+      "preferred-default-model",
+      candidateModel,
+      safeToken(summary.preferredDefault?.slug),
+    );
+    check(
+      summary.preferredDefault?.defaultEffort === "low",
+      "catalog-expectation",
+      "preferred-default-effort",
+      "low",
+      safeToken(summary.preferredDefault?.defaultEffort),
+    );
     const persistentOpt = newAstra?.efforts?.find((e) => e.id === "persistent");
-    check(Boolean(persistentOpt), `${candidateModel}-missing-effort:persistent`);
-    check(persistentOpt?.label === "Persistent", `persistent-label=${safeToken(persistentOpt?.label)}!=Persistent`);
+    check(
+      Boolean(persistentOpt),
+      "catalog-expectation",
+      "candidate-model-persistent-effort",
+      "persistent",
+      "missing",
+    );
+    if (persistentOpt) {
+      check(
+        persistentOpt.label === "Persistent",
+        "invariant",
+        "persistent-label",
+        "Persistent",
+        safeToken(persistentOpt.label),
+      );
+    }
     const capNewAstra = summary.capabilities?.models?.find((m) => m.id === candidateModel);
-    check(Boolean(capNewAstra), `capabilities-missing-model:${candidateModel}`);
-    check(capNewAstra?.defaultEffort === "low", `capabilities-${candidateModel}-default=${safeToken(capNewAstra?.defaultEffort)}`);
-    check(capNewAstra?.efforts?.includes("persistent") === true, `capabilities-${candidateModel}-missing:persistent`);
-    check(summary.firstModel?.slug === candidateModel,
-      `first-model=${safeToken(summary.firstModel?.slug)}!=expected:${candidateModel}`);
-    check(implicitSelection?.model === candidateModel,
-      `implicit-selection=${safeToken(implicitSelection?.model)}!=expected:${candidateModel}`);
-    check(implicitHttp?.model === candidateModel,
-      `implicit-http-model=${safeToken(implicitHttp?.model)}!=expected:${candidateModel}`);
-    check(implicitHttp?.effort === "low",
-      `implicit-http-effort=${formatEffort(implicitHttp?.effort)}!=expected:low`);
+    check(Boolean(capNewAstra), "catalog-expectation", "capabilities-candidate-model-present", candidateModel, "missing");
+    check(
+      capNewAstra?.defaultEffort === "low",
+      "catalog-expectation",
+      "capabilities-candidate-model-default",
+      "low",
+      safeToken(capNewAstra?.defaultEffort),
+    );
+    check(
+      capNewAstra?.efforts?.includes("persistent") === true,
+      "catalog-expectation",
+      "capabilities-candidate-model-persistent",
+      "persistent",
+      "missing",
+    );
+    check(
+      summary.firstModel?.slug === candidateModel,
+      "catalog-expectation",
+      "first-model",
+      candidateModel,
+      safeToken(summary.firstModel?.slug),
+    );
+    check(
+      implicitSelection?.model === candidateModel,
+      "catalog-expectation",
+      "implicit-selection-model",
+      candidateModel,
+      safeToken(implicitSelection?.model),
+    );
+    check(
+      implicitHttp?.model === candidateModel,
+      "catalog-expectation",
+      "implicit-http-model",
+      candidateModel,
+      safeToken(implicitHttp?.model),
+    );
+    check(
+      implicitHttp?.effort === "low",
+      "catalog-expectation",
+      "implicit-http-effort",
+      "low",
+      formatEffort(implicitHttp?.effort),
+    );
     const agreed = implicitHttp?.model === summary.preferredDefault?.slug
       && implicitHttp?.effort === summary.preferredDefault?.defaultEffort;
-    check(agreed, "catalog-and-implicit-disagree");
+    check(
+      agreed,
+      "invariant",
+      "catalog-implicit-agreement",
+      `${safeToken(summary.preferredDefault?.slug)}/${safeToken(summary.preferredDefault?.defaultEffort)}`,
+      `${safeToken(implicitHttp?.model)}/${formatEffort(implicitHttp?.effort)}`,
+    );
     agreement = agreed ? "agreed" : "mismatch";
   }
 
@@ -457,27 +679,27 @@ function checkCapabilityParity(controlSummary, candidateSummary) {
   const failures = [];
   if (!candidateSummary.capabilities?.canRunChildTask || !candidateSummary.capabilities?.canRunCrossProviderChildTask
       || (candidateSummary.capabilities?.constraints?.length ?? 1) !== 0) {
-    failures.push("candidate-lost-readiness");
+    failures.push(finding("invariant", "candidate-readiness", "ready", "not-ready"));
   }
   const candBySlug = new Map(candidateSummary.models.map((m) => [m.slug, m]));
   const ctrlSlugs = new Set(controlSummary.models.map((m) => m.slug));
   for (const ctrlModel of controlSummary.models) {
     const candModel = candBySlug.get(ctrlModel.slug);
     if (!candModel) {
-      failures.push(`dropped-model:${safeToken(ctrlModel.slug)}`);
+      failures.push(finding("invariant", "dropped-model", safeToken(ctrlModel.slug), "missing"));
       continue;
     }
     for (const effort of ctrlModel.efforts) {
       const match = candModel.efforts.find((e) => e.id === effort.id);
       if (!match) {
-        failures.push(`dropped-effort:${safeToken(ctrlModel.slug)}:${safeToken(effort.id)}`);
+        failures.push(finding("invariant", "dropped-effort", `${safeToken(ctrlModel.slug)}:${safeToken(effort.id)}`, "missing"));
       } else if (effort.id === "persistent" && match.label !== "Persistent") {
-        failures.push(`regressed-persistent-label:${safeToken(ctrlModel.slug)}`);
+        failures.push(finding("invariant", "regressed-persistent-label", "Persistent", safeToken(match.label)));
       }
     }
     for (const tier of ctrlModel.serviceTiers) {
       if (!candModel.serviceTiers.includes(tier)) {
-        failures.push(`dropped-serviceTier:${safeToken(ctrlModel.slug)}:${safeToken(tier)}`);
+        failures.push(finding("invariant", "dropped-service-tier", `${safeToken(ctrlModel.slug)}:${safeToken(tier)}`, "missing"));
       }
     }
   }
@@ -487,22 +709,27 @@ function checkCapabilityParity(controlSummary, candidateSummary) {
 
 function validatePersistent(boundaryFrames, httpRequest, expectedModel) {
   const failures = [];
-  const check = (cond, reason) => { if (!cond) failures.push(reason); };
+  const check = (cond, code, expected, observed) => {
+    if (!cond) failures.push(finding("invariant", code, expected, observed));
+  };
   const threadStarts = boundaryFrames.filter((f) => f.method === "thread/start");
   const turnStarts = boundaryFrames.filter((f) => f.method === "turn/start");
-  check(threadStarts.length === 1, `thread-start-count=${threadStarts.length}`);
-  check(turnStarts.length === 1, `turn-start-count=${turnStarts.length}`);
+  check(threadStarts.length === 1, "thread-start-count", "1", String(threadStarts.length));
+  check(turnStarts.length === 1, "turn-start-count", "1", String(turnStarts.length));
   const ts = threadStarts[0];
   const turn = turnStarts[0];
-  check(ts?.model === expectedModel, `thread-start-model=${safeToken(ts?.model)}`);
-  check(ts?.modelReasoningEffort === "persistent",
-    `thread-start-effort=${formatEffort(ts?.modelReasoningEffort)}`);
-  check(turn?.model === expectedModel, `turn-start-model=${safeToken(turn?.model)}`);
-  check(turn?.effort === "persistent", `turn-start-effort=${formatEffort(turn?.effort)}`);
-  check(turn?.collaborationEffort === "persistent",
-    `turn-start-collab-effort=${formatEffort(turn?.collaborationEffort)}`);
-  check(httpRequest?.model === expectedModel, `responses-model=${safeToken(httpRequest?.model)}`);
-  check(httpRequest?.effort === "disabled", `responses-effort=${formatEffort(httpRequest?.effort)}`);
+  check(ts?.model === expectedModel, "thread-start-model", expectedModel, safeToken(ts?.model));
+  check(ts?.modelReasoningEffort === "persistent", "thread-start-effort", "persistent", formatEffort(ts?.modelReasoningEffort));
+  check(turn?.model === expectedModel, "turn-start-model", expectedModel, safeToken(turn?.model));
+  check(turn?.effort === "persistent", "turn-start-effort", "persistent", formatEffort(turn?.effort));
+  check(
+    turn?.collaborationEffort === "persistent",
+    "turn-start-collab-effort",
+    "persistent",
+    formatEffort(turn?.collaborationEffort),
+  );
+  check(httpRequest?.model === expectedModel, "responses-model", expectedModel, safeToken(httpRequest?.model));
+  check(httpRequest?.effort === "disabled", "responses-effort", "disabled", formatEffort(httpRequest?.effort));
   return failures;
 }
 
@@ -607,49 +834,50 @@ async function checkCompletion(state, { threadId, runId }) {
 
 async function runIsolatedStation({ pkg, other, stationHash, probeOn = false, useTap = false, runTurn }) {
   const dir = fs.mkdtempSync(join(root, "scenario-"));
-  const env = profile(dir, probeOn ? { CONN_CODEX_STATUS_PROBE: "on" } : {});
-  const state = join(dir, "state");
-  const options = { env, cwd: join(dir, "project") };
-  for (const path of [env.CODEX_HOME, state, options.cwd]) fs.mkdirSync(path);
-  run("/bin/git", ["init", "-q", "-b", "main"], options);
-  const logPath = join(dir, "app-server-requests.jsonl");
-  const binaryPath = useTap ? writeTapWrapper(dir, pkg.path, logPath) : pkg.path;
+  try {
+    const env = profile(dir, probeOn ? { CONN_CODEX_STATUS_PROBE: "on" } : {});
+    const state = join(dir, "state");
+    const options = { env, cwd: join(dir, "project") };
+    for (const path of [env.CODEX_HOME, state, options.cwd]) fs.mkdirSync(path);
+    run("/bin/git", ["init", "-q", "-b", "main"], options);
+    const logPath = join(dir, "app-server-requests.jsonl");
+    const binaryPath = useTap ? writeTapWrapper(dir, pkg.path, logPath) : pkg.path;
 
-  let request;
-  let received = false;
-  let server;
-  let failure;
-  const endpoint = createServer(async (req, res) => {
-    try {
-      assert.ok(!received, "duplicate HTTP request");
-      received = true;
-      assert.equal(req.method, "POST", "HTTP method");
-      assert.equal(req.url, "/v1/responses", "Responses endpoint");
-      assert.ok(req.headers.authorization === "Bearer dummy", "dummy credential");
-      req.setEncoding("utf8");
-      let body = "";
-      for await (const chunk of req) {
-        body += chunk;
-        assert.ok(body.length < 2 ** 20, "unexpected request size");
+    let request;
+    let received = false;
+    let server;
+    let failure;
+    const endpoint = createServer(async (req, res) => {
+      try {
+        assert.ok(!received, "duplicate HTTP request");
+        received = true;
+        assert.equal(req.method, "POST", "HTTP method");
+        assert.equal(req.url, "/v1/responses", "Responses endpoint");
+        assert.ok(req.headers.authorization === "Bearer dummy", "dummy credential");
+        req.setEncoding("utf8");
+        let body = "";
+        for await (const chunk of req) {
+          body += chunk;
+          assert.ok(body.length < 2 ** 20, "unexpected request size");
+        }
+        const data = JSON.parse(body);
+        request = { model: data.model, effort: data.reasoning?.effort };
+        const child = useTap ? await tapChildIdentity(server.pid, binaryPath) : await childIdentity(server.pid);
+        checkChild(child, pkg);
+        assert.equal(run(child.exe, ["--version"], options), `codex-cli ${pkg.version}`, "wrong child version");
+        assert.throws(() => checkChild(child, other), /wrong executable/);
+        assert.throws(() => checkChild(child, { ...pkg, digest: other.digest }), /wrong child SHA-256/);
+        respond(res);
+      } catch (error) {
+        failure = error;
+        res.writeHead(400).end();
       }
-      const data = JSON.parse(body);
-      request = { model: data.model, effort: data.reasoning?.effort };
-      const child = useTap ? await tapChildIdentity(server.pid, binaryPath) : await childIdentity(server.pid);
-      checkChild(child, pkg);
-      assert.equal(run(child.exe, ["--version"], options), `codex-cli ${pkg.version}`, "wrong child version");
-      assert.throws(() => checkChild(child, other), /wrong executable/);
-      assert.throws(() => checkChild(child, { ...pkg, digest: other.digest }), /wrong child SHA-256/);
-      respond(res);
-    } catch (error) {
-      failure = error;
-      res.writeHead(400).end();
-    }
-  });
-  const api = await listen(endpoint);
-  const probe = createServer();
-  const port = await listen(probe);
-  probe.close();
-  fs.writeFileSync(join(env.CODEX_HOME, "config.toml"), `model_provider = "proof"
+    });
+    const api = await listen(endpoint);
+    const probe = createServer();
+    const port = await listen(probe);
+    probe.close();
+    fs.writeFileSync(join(env.CODEX_HOME, "config.toml"), `model_provider = "proof"
 model = "gpt-5.5"
 check_for_update_on_startup = false
 [model_providers.proof]
@@ -658,39 +886,43 @@ base_url = "http://127.0.0.1:${api}/v1"
 wire_api = "responses"
 env_key = "PROOF_KEY"
 `);
-  fs.writeFileSync(join(state, "settings.json"), JSON.stringify({
-    providerInstances: {
-      claudeAgent: { driver: "claudeAgent", enabled: false },
-      codex: { driver: "codex", enabled: false },
-      proof: { driver: "codex", config: { binaryPath, homePath: env.CODEX_HOME },
-        environment: [{ name: "PROOF_KEY", value: "dummy" }] },
-    },
-  }));
-  server = spawn(station, ["serve", "--state-dir", state, "--host", host, "--port", String(port), "--no-browser"],
-    { ...options, stdio: "ignore" });
-  const exited = once(server, "exit");
-  let turnResult;
-  try {
-    assert.equal(await sha256(`/proc/${server.pid}/exe`), stationHash, "Station binary changed");
-    turnResult = await runTurn({ origin: `http://${host}:${port}`, port, options, state });
+    fs.writeFileSync(join(state, "settings.json"), JSON.stringify({
+      providerInstances: {
+        claudeAgent: { driver: "claudeAgent", enabled: false },
+        codex: { driver: "codex", enabled: false },
+        proof: { driver: "codex", config: { binaryPath, homePath: env.CODEX_HOME },
+          environment: [{ name: "PROOF_KEY", value: "dummy" }] },
+      },
+    }));
+    server = spawn(station, ["serve", "--state-dir", state, "--host", host, "--port", String(port), "--no-browser"],
+      { ...options, stdio: "ignore" });
+    const exited = once(server, "exit");
+    let turnResult;
+    try {
+      assert.equal(await sha256(`/proc/${server.pid}/exe`), stationHash, "Station binary changed");
+      turnResult = await runTurn({ origin: `http://${host}:${port}`, port, options, state });
+    } finally {
+      server.kill("SIGTERM");
+      const force = setTimeout(() => server.kill("SIGKILL"), 5000);
+      const [code] = await exited;
+      clearTimeout(force);
+      endpoint.close();
+      if (failure) throw failure;
+      assert.equal(code, 0, "graceful Station shutdown");
+    }
+    assert.ok(request, "missing HTTP request");
+    await checkCompletion(state, turnResult.launched);
+    const boundaryFrames = useTap && fs.existsSync(logPath)
+      ? fs.readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+      : [];
+    return { request, boundaryFrames, ...turnResult };
   } finally {
-    server.kill("SIGTERM");
-    const force = setTimeout(() => server.kill("SIGKILL"), 5000);
-    const [code] = await exited;
-    clearTimeout(force);
-    endpoint.close();
-    if (failure) throw failure;
-    assert.equal(code, 0, "graceful Station shutdown");
+    fs.rmSync(dir, { recursive: true, force: true });
   }
-  assert.ok(request, "missing HTTP request");
-  await checkCompletion(state, turnResult.launched);
-  const boundaryFrames = useTap && fs.existsSync(logPath)
-    ? fs.readFileSync(logPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
-    : [];
-  return { request, boundaryFrames, ...turnResult };
 }
 
 async function explicitScenario(pkg, other, phase, stationHash) {
+  activeContext.scenario = `${pkg.version}:${phase}`;
   const selection = { instanceId: "proof", model: explicitModel };
   if (phase === "object-options") {
     selection.options = { reasoningEffort: explicitEffort };
@@ -703,29 +935,21 @@ async function explicitScenario(pkg, other, phase, stationHash) {
       launched: await launch(origin, options, state, selection),
     }),
   });
-  assert.equal(request.model, explicitModel, "model");
-  const observed = formatEffort(request.effort);
-  const checkEffort = () => checkExplicitEffort(request.effort, explicitEffort);
-  let assertion = "passed";
-  if (phase === "omitted") {
-    assert.equal(request.effort, "medium", "known Astra default");
-    assert.throws(checkEffort, /reasoning effort/);
-    assertion = "failed-as-expected";
-  } else {
-    try {
-      checkEffort();
-    } catch (error) {
-      if (!(error instanceof assert.AssertionError)) throw error;
-      assertion = "mismatch";
-    }
-  }
-  console.log(`${pkg.version} ${phase} child=${pkg.path} sha256=${pkg.digest} wrong-child=rejected`,
-    `request=1 model=${safeToken(request.model)} expected=${explicitEffort} observed=${observed}`,
-    `assertion=${assertion} answer=1 provider-completion=1 run-completion=1`);
-  return assertion;
+  const { failures, assertion } = evaluateExplicitRequest(phase, request);
+  const expectedEffort = phase === "omitted" ? explicitOmittedEffort : explicitEffort;
+  const observedEffort = formatEffort(request.effort);
+  console.log(
+    `${pkg.version} ${phase} child=${pkg.path} sha256=${pkg.digest} wrong-child=rejected`,
+    `request=1 model-expected=${explicitModel} model-observed=${safeToken(request.model)}`,
+    `effort-expected=${expectedEffort} effort-observed=${observedEffort}`,
+    `assertion=${assertion} answer=1 provider-completion=1 run-completion=1`,
+  );
+  for (const f of failures) console.log(`MISMATCH ${formatFinding(`${pkg.version} ${phase}`, f)}`);
+  return failures;
 }
 
 async function catalogScenario(pkg, other, stationHash) {
+  activeContext.scenario = `${pkg.version}:catalog`;
   const { request, launched, configEntry } = await runIsolatedStation({
     pkg, other, stationHash, probeOn: true,
     runTurn: async ({ origin, port, options, state }) => {
@@ -770,10 +994,12 @@ async function catalogScenario(pkg, other, stationHash) {
     `agreement=${agreement} assertion=${failures.length ? "mismatch" : "passed"}`,
     `answer=1 provider-completion=1 run-completion=1`,
   );
+  for (const f of failures) console.log(`MISMATCH ${formatFinding(`${pkg.version} catalog`, f)}`);
   return { summary, failures };
 }
 
 async function persistentScenario(pkg, other, modelSlug, stationHash) {
+  activeContext.scenario = `${pkg.version}:persistent`;
   const selection = {
     instanceId: "proof",
     model: modelSlug,
@@ -799,6 +1025,7 @@ async function persistentScenario(pkg, other, modelSlug, stationHash) {
     `responses-effort=${formatEffort(request.effort)} assertion=${failures.length ? "mismatch" : "passed"}`,
     `answer=1 provider-completion=1 run-completion=1`,
   );
+  for (const f of failures) console.log(`MISMATCH ${formatFinding(`${pkg.version} persistent`, f)}`);
   return failures;
 }
 
@@ -868,6 +1095,8 @@ function fixtureCatalog(version, {
 }
 
 function negativeFixtures() {
+  activeContext.pair = "self-test";
+  activeContext.scenario = "archives";
   const cwd = join(root, "fixture");
   const options = { cwd, env: profile(root) };
   const archive = join(root, "fixture.tar.gz");
@@ -892,6 +1121,7 @@ function negativeFixtures() {
   rejectPackage("directory", /missing or unsafe bin\/codex/);
   console.log("Rejected missing and non-executable helper, external symlink and directory entrypoint");
 
+  activeContext.scenario = "outcomes";
   const runId = "run-1";
   const update = (kind, status) => ({
     runId, type: `${kind}.updated`, payload: { id: kind === "run" ? runId : "turn-1", status },
@@ -911,17 +1141,53 @@ function negativeFixtures() {
   }
   console.log("Rejected wrong run IDs and duplicate terminal outcomes including failed then completed");
 
-  // Seeded wrong child and wrong explicit effort.
+  // Seeded wrong child (exit 2) vs explicit model/effort mismatches (exit 1 class, never uncaught setup throw).
+  activeContext.scenario = "explicit-and-identity";
   const expectedChild = { path: "/tmp/0.177.4/bin/codex", digest: "a".repeat(64) };
   checkChild(expectedChild, expectedChild);
   assert.throws(() => checkChild({ ...expectedChild, path: "/tmp/0.177.1/bin/codex" }, expectedChild), /wrong executable/);
   assert.throws(() => checkChild({ ...expectedChild, digest: "b".repeat(64) }, expectedChild), /wrong child SHA-256/);
   checkExplicitEffort("high", "high");
   assert.throws(() => checkExplicitEffort("medium", "high"), /reasoning effort expected high, observed medium/);
-  assert.throws(() => checkExplicitEffort(undefined, "high"), /reasoning effort expected high, observed missing or unknown/);
-  console.log("Rejected seeded wrong child path/SHA-256 and wrong explicit effort");
+  assert.throws(() => checkExplicitEffort(undefined, "high"), /reasoning effort expected high, observed missing/);
+
+  assert.deepEqual(evaluateExplicitRequest("selected", { model: "gpt-6-astra", effort: "high" }), {
+    failures: [], assertion: "passed",
+  });
+  assert.deepEqual(evaluateExplicitRequest("omitted", { model: "gpt-6-astra", effort: "medium" }), {
+    failures: [], assertion: "failed-as-expected",
+  });
+  // Model mismatch and omitted-effort mismatch MUST return structured findings (exit 1 class), never throw exit 2.
+  const wrongExplicitModel = evaluateExplicitRequest("selected", { model: "gpt-6.3-astra", effort: "high" });
+  assert.equal(wrongExplicitModel.assertion, "mismatch");
+  assert.deepEqual(wrongExplicitModel.failures, [
+    finding("invariant", "explicit-model", "gpt-6-astra", "gpt-6.3-astra"),
+  ]);
+  const wrongOmittedEffort = evaluateExplicitRequest("omitted", { model: "gpt-6-astra", effort: "low" });
+  assert.equal(wrongOmittedEffort.assertion, "mismatch");
+  assert.deepEqual(wrongOmittedEffort.failures, [
+    finding("catalog-expectation", "omitted-effort", "medium", "low"),
+  ]);
+  const wrongOmittedHigh = evaluateExplicitRequest("omitted", { model: "gpt-6-astra", effort: "high" });
+  assert.equal(wrongOmittedHigh.assertion, "mismatch");
+  assert.deepEqual(wrongOmittedHigh.failures, [
+    finding("catalog-expectation", "omitted-effort", "medium", "high"),
+  ]);
+  const wrongObjectEffort = evaluateExplicitRequest("object-options", { model: "gpt-6-astra", effort: "medium" });
+  assert.equal(wrongObjectEffort.assertion, "mismatch");
+  assert.deepEqual(wrongObjectEffort.failures, [
+    finding("invariant", "explicit-effort", "high", "medium"),
+  ]);
+  // Untrusted raw strings sanitize to "unknown"
+  const rawExplicit = evaluateExplicitRequest("selected", { model: "raw secret\nmodel", effort: "raw effort" });
+  assert.deepEqual(rawExplicit.failures, [
+    finding("invariant", "explicit-model", "gpt-6-astra", "unknown"),
+    finding("invariant", "explicit-effort", "high", "unknown"),
+  ]);
+  console.log("Verified wrong child rejection (exit 2) and explicit model/effort classification (exit 1) with sanitization");
 
   // Seeded catalog, default, minVersion, implicit agreement, and capability-drop checks.
+  activeContext.scenario = "catalog-and-parity";
   const baseModels = [
     { slug: "gpt-6.2-sol", defaultEffort: "low", efforts: ["low", "medium", "high"] },
     { slug: "gpt-6-astra", isDefault: true, defaultEffort: "medium", efforts: ["low", "medium", "high"] },
@@ -938,13 +1204,13 @@ function negativeFixtures() {
   });
   assert.deepEqual(oldCheck, { failures: [], agreement: "preexisting-discrepancy" });
 
-  // Seeded pre-0.177.3 missing minVersion advice or wrong preferred default.
+  // Seeded pre-0.177.3 missing minVersion advice or wrong preferred default -> catalog-expectation.
   const oldNoHint = fixtureCatalog("0.177.1", { models: baseModels, updateRequiredModels: [] });
   assert.ok(validateCatalogAndImplicit({
     version: "0.177.1", summary: oldNoHint,
     implicitSelection: { instanceId: "proof", model: "gpt-6.2-sol" },
     implicitHttp: { model: "gpt-6.2-sol", effort: "low" },
-  }).failures.includes("missing-minVersion-advice:gpt-6.3-astra>=0.177.3"));
+  }).failures.some((f) => f.kind === "catalog-expectation" && f.code === "upgrade-hint-min-version"));
 
   const oldWrongDefault = fixtureCatalog("0.177.1", {
     models: [
@@ -957,7 +1223,7 @@ function negativeFixtures() {
     version: "0.177.1", summary: oldWrongDefault,
     implicitSelection: { instanceId: "proof", model: "gpt-6.2-sol" },
     implicitHttp: { model: "gpt-6.2-sol", effort: "low" },
-  }).failures.some((f) => f.startsWith("preferred-default-model=")));
+  }).failures.some((f) => f.kind === "catalog-expectation" && f.code === "preferred-default-model"));
 
   const newModels = [
     {
@@ -988,7 +1254,7 @@ function negativeFixtures() {
     version: "0.177.4", summary: candMissingModel,
     implicitSelection: { instanceId: "proof", model: "gpt-6.2-sol" },
     implicitHttp: { model: "gpt-6.2-sol", effort: "low" },
-  }).failures.includes("missing-model:gpt-6.3-astra"));
+  }).failures.some((f) => f.kind === "catalog-expectation" && f.code === "candidate-model-present"));
 
   const candWrongDefault = fixtureCatalog("0.177.4", {
     models: newModels.map((m) => ({ ...m, isDefault: m.slug === "gpt-6-astra" })),
@@ -997,7 +1263,7 @@ function negativeFixtures() {
     version: "0.177.4", summary: candWrongDefault,
     implicitSelection: { instanceId: "proof", model: "gpt-6.3-astra" },
     implicitHttp: { model: "gpt-6.3-astra", effort: "low" },
-  }).failures.some((f) => f.startsWith("preferred-default-model=")));
+  }).failures.some((f) => f.kind === "catalog-expectation" && f.code === "preferred-default-model"));
 
   const candBadHint = fixtureCatalog("0.177.4", {
     models: newModels,
@@ -1007,14 +1273,14 @@ function negativeFixtures() {
     version: "0.177.4", summary: candBadHint,
     implicitSelection: { instanceId: "proof", model: "gpt-6.3-astra" },
     implicitHttp: { model: "gpt-6.3-astra", effort: "low" },
-  }).failures.some((f) => f.startsWith("unexpected-upgrade-hint:")));
+  }).failures.some((f) => f.kind === "catalog-expectation" && f.code === "upgrade-hint-cleared"));
 
   const candWrongImplicit = validateCatalogAndImplicit({
     version: "0.177.4", summary: newGood,
     implicitSelection: { instanceId: "proof", model: "gpt-6.2-sol" },
     implicitHttp: { model: "gpt-6.2-sol", effort: "low" },
   });
-  assert.ok(candWrongImplicit.failures.includes("catalog-and-implicit-disagree"));
+  assert.ok(candWrongImplicit.failures.some((f) => f.kind === "invariant" && f.code === "catalog-implicit-agreement"));
 
   const candBadLabel = fixtureCatalog("0.177.4", {
     models: [
@@ -1026,11 +1292,13 @@ function negativeFixtures() {
     version: "0.177.4", summary: candBadLabel,
     implicitSelection: { instanceId: "proof", model: "gpt-6.3-astra" },
     implicitHttp: { model: "gpt-6.3-astra", effort: "low" },
-  }).failures.includes("persistent-label=persistent!=Persistent"));
+  }).failures.some((f) => f.kind === "invariant" && f.code === "persistent-label" && f.observed === "persistent"));
 
-  // No automatic baseline acceptance when candidate drops a model, effort, serviceTier or readiness.
+  // No automatic baseline acceptance when candidate drops a model, effort, serviceTier or readiness (all invariants).
   const candDroppedModel = fixtureCatalog("0.177.4", { models: [newModels[0], newModels[2]] });
-  assert.ok(checkCapabilityParity(oldGood, candDroppedModel).failures.includes("dropped-model:gpt-6.2-sol"));
+  assert.ok(checkCapabilityParity(oldGood, candDroppedModel).failures.some(
+    (f) => f.kind === "invariant" && f.code === "dropped-model" && f.expected === "gpt-6.2-sol",
+  ));
 
   const candDroppedEffort = fixtureCatalog("0.177.4", {
     models: [
@@ -1039,7 +1307,9 @@ function negativeFixtures() {
       { slug: "gpt-6-astra", defaultEffort: "medium", efforts: ["low", "medium"] },
     ],
   });
-  assert.ok(checkCapabilityParity(oldGood, candDroppedEffort).failures.includes("dropped-effort:gpt-6-astra:high"));
+  assert.ok(checkCapabilityParity(oldGood, candDroppedEffort).failures.some(
+    (f) => f.kind === "invariant" && f.code === "dropped-effort" && f.expected === "gpt-6-astra:high",
+  ));
 
   const candDroppedPersistent = fixtureCatalog("0.177.5", {
     models: [
@@ -1047,18 +1317,25 @@ function negativeFixtures() {
       ...newModels.slice(1),
     ],
   });
-  assert.ok(checkCapabilityParity(newGood, candDroppedPersistent).failures.includes("dropped-effort:gpt-6.3-astra:persistent"));
+  assert.ok(checkCapabilityParity(newGood, candDroppedPersistent).failures.some(
+    (f) => f.kind === "invariant" && f.code === "dropped-effort" && f.expected === "gpt-6.3-astra:persistent",
+  ));
 
   const candDroppedTier = fixtureCatalog("0.177.4", {
     models: [newModels[0], { ...newModels[1], serviceTiers: ["default"] }, newModels[2]],
   });
-  assert.ok(checkCapabilityParity(oldGood, candDroppedTier).failures.includes("dropped-serviceTier:gpt-6.2-sol:priority"));
+  assert.ok(checkCapabilityParity(oldGood, candDroppedTier).failures.some(
+    (f) => f.kind === "invariant" && f.code === "dropped-service-tier" && f.expected === "gpt-6.2-sol:priority",
+  ));
 
   const candNotReady = fixtureCatalog("0.177.4", { models: newModels, canRunChildTask: false });
-  assert.ok(checkCapabilityParity(oldGood, candNotReady).failures.includes("candidate-lost-readiness"));
-  console.log("Rejected seeded wrong defaults, missing models, lingering hints, implicit drift and dropped capabilities");
+  assert.ok(checkCapabilityParity(oldGood, candNotReady).failures.some(
+    (f) => f.kind === "invariant" && f.code === "candidate-readiness",
+  ));
+  console.log("Rejected seeded catalog expectations and permanent invariants distinctly across catalog, implicit and parity checks");
 
-  // Seeded Persistent boundary & Responses mapping rejections.
+  // Seeded Persistent boundary & Responses mapping rejections (all invariants).
+  activeContext.scenario = "persistent";
   const goodBoundary = [
     { method: "thread/start", model: "gpt-6.3-astra", modelReasoningEffort: "persistent" },
     { method: "turn/start", model: "gpt-6.3-astra", effort: "persistent", collaborationEffort: "persistent" },
@@ -1067,21 +1344,22 @@ function negativeFixtures() {
   assert.ok(validatePersistent(
     [{ ...goodBoundary[0], modelReasoningEffort: "low" }, goodBoundary[1]],
     { model: "gpt-6.3-astra", effort: "disabled" }, "gpt-6.3-astra",
-  ).includes("thread-start-effort=low"));
+  ).some((f) => f.kind === "invariant" && f.code === "thread-start-effort" && f.observed === "low"));
   assert.ok(validatePersistent(
     [goodBoundary[0], { ...goodBoundary[1], effort: "high" }],
     { model: "gpt-6.3-astra", effort: "disabled" }, "gpt-6.3-astra",
-  ).includes("turn-start-effort=high"));
+  ).some((f) => f.kind === "invariant" && f.code === "turn-start-effort" && f.observed === "high"));
   assert.ok(validatePersistent(
     [goodBoundary[0], { ...goodBoundary[1], collaborationEffort: "low" }],
     { model: "gpt-6.3-astra", effort: "disabled" }, "gpt-6.3-astra",
-  ).includes("turn-start-collab-effort=low"));
+  ).some((f) => f.kind === "invariant" && f.code === "turn-start-collab-effort" && f.observed === "low"));
   assert.ok(validatePersistent(
     goodBoundary, { model: "gpt-6.3-astra", effort: "low" }, "gpt-6.3-astra",
-  ).includes("responses-effort=low"));
+  ).some((f) => f.kind === "invariant" && f.code === "responses-effort" && f.observed === "low"));
   console.log("Rejected seeded Persistent app-server boundary and Responses mapping mismatches");
 
   // Seeded saved scanner state validation rejections (never accept moving latest or tampered checksum).
+  activeContext.scenario = "scanner-state";
   const writeState = (name, linuxObj, checksumOverride) => {
     const file = join(root, `${name}.json`);
     const checksum = checksumOverride ?? createHash("sha256").update(JSON.stringify(linuxObj)).digest("hex");
@@ -1116,7 +1394,7 @@ function negativeFixtures() {
 
 async function withDeadline(label, fn) {
   const deadline = setTimeout(() => {
-    console.error(`Proof incomplete, timeout on ${label}`);
+    console.error(`Proof incomplete pair=${activeContext.pair} scenario=${label} timeout`);
     process.exit(2);
   }, 45000);
   try {
@@ -1127,8 +1405,10 @@ async function withDeadline(label, fn) {
 }
 
 async function main() {
-  assert.equal(process.platform, "linux");
-  assert.equal(process.arch, "x64");
+  activeContext.pair = "isolation";
+  activeContext.scenario = "isolation";
+  assert.equal(process.platform, "linux", "linux required");
+  assert.equal(process.arch, "x64", "x64 required");
   assert.equal(process.pid, 1, "start in a private PID namespace");
   checkPrivileges("self");
   assert.throws(() => process.setuid(0), { code: "EPERM" });
@@ -1139,12 +1419,16 @@ async function main() {
   assert.deepEqual(Object.keys(networkInterfaces()), ["lo"], "isolate network first");
   console.log("Isolation verified, external canary inaccessible, uid=60001, no-new-privs, setuid(0) denied, loopback only");
   if (selfTest) return negativeFixtures();
+
+  activeContext.pair = "setup";
+  activeContext.scenario = "unpack";
   assert.notEqual(args[1], args[4], "need distinct releases");
   const control = await unpack("control", args.slice(1, 4));
   const candidate = await unpack("candidate", args.slice(4));
   assert.notEqual(control.digest, candidate.digest, "need distinct executables");
   const stationHash = await sha256(station);
   console.log(`Station ${station} sha256=${stationHash}`);
+  activeContext.pair = `${control.version}->${candidate.version}`;
 
   const failures = [];
   if (mode === "catalog" || mode === "release-check") {
@@ -1152,33 +1436,39 @@ async function main() {
     for (const pkg of [control, candidate]) {
       const other = pkg === control ? candidate : control;
       const { summary, failures: catFailures } = await withDeadline(
-        `${pkg.version} catalog`, () => catalogScenario(pkg, other, stationHash),
+        `${pkg.version}:catalog`, () => catalogScenario(pkg, other, stationHash),
       );
       summaries.set(pkg.version, summary);
-      for (const reason of catFailures) failures.push(`${pkg.version} catalog:${reason}`);
+      for (const f of catFailures) failures.push(formatFinding(`${pkg.version} catalog`, f));
 
       const persistentModel = summary.models.find((m) => m.slug === candidateModel && m.efforts.some((e) => e.id === "persistent"))
         ?? summary.models.find((m) => m.efforts.some((e) => e.id === "persistent"));
       if (persistentModel) {
         const persFailures = await withDeadline(
-          `${pkg.version} persistent`, () => persistentScenario(pkg, other, persistentModel.slug, stationHash),
+          `${pkg.version}:persistent`, () => persistentScenario(pkg, other, persistentModel.slug, stationHash),
         );
-        for (const reason of persFailures) failures.push(`${pkg.version} persistent:${reason}`);
+        for (const f of persFailures) failures.push(formatFinding(`${pkg.version} persistent`, f));
       } else if (compareSemver(pkg.version, minCandidateModelVersion) >= 0) {
+        const f = finding("catalog-expectation", "persistent-advertised", `from-${minCandidateModelVersion}`, "not-advertised");
         console.log(`${pkg.version} persistent missing=required-from-${minCandidateModelVersion} assertion=mismatch`);
-        failures.push(`${pkg.version} persistent:not-advertised`);
+        console.log(`MISMATCH ${formatFinding(`${pkg.version} persistent`, f)}`);
+        failures.push(formatFinding(`${pkg.version} persistent`, f));
       } else {
         console.log(`${pkg.version} persistent unsupported=not-advertised`);
       }
     }
+    activeContext.scenario = "parity";
     const parity = checkCapabilityParity(summaries.get(control.version), summaries.get(candidate.version));
     console.log(
       `parity control=${control.version} candidate=${candidate.version}`,
       `added-models=${parity.addedModels.length ? parity.addedModels.map(safeToken).join(",") : "none"}`,
-      `dropped=${parity.failures.length ? parity.failures.join(",") : "none"}`,
+      `dropped=${parity.failures.length ? parity.failures.map((f) => `${f.code}:${f.expected}`).join(",") : "none"}`,
       `assertion=${parity.failures.length ? "mismatch" : "passed"}`,
     );
-    for (const reason of parity.failures) failures.push(`parity:${reason}`);
+    for (const f of parity.failures) {
+      console.log(`MISMATCH ${formatFinding("parity", f)}`);
+      failures.push(formatFinding("parity", f));
+    }
   }
 
   if (mode === "array" || mode === "object-options" || mode === "release-check") {
@@ -1190,16 +1480,16 @@ async function main() {
     for (const pkg of [control, candidate]) {
       const other = pkg === control ? candidate : control;
       for (const phase of phases) {
-        const result = await withDeadline(
-          `${pkg.version} ${phase}`, () => explicitScenario(pkg, other, phase, stationHash),
+        const phaseFailures = await withDeadline(
+          `${pkg.version}:${phase}`, () => explicitScenario(pkg, other, phase, stationHash),
         );
-        if (result === "mismatch") failures.push(`${pkg.version} ${phase}`);
+        for (const f of phaseFailures) failures.push(formatFinding(`${pkg.version} ${phase}`, f));
       }
     }
   }
 
   if (failures.length) {
-    console.error(`Proof mismatches (${failures.length}) ${failures.join(", ")}`);
+    console.error(`Proof mismatches (${failures.length}) pair=${activeContext.pair}: ${failures.join("; ")}`);
     // The launcher reserves 1 for a measured mismatch. Setup tools can also return 1.
     process.exitCode = 10;
   }
@@ -1209,8 +1499,12 @@ try {
   await main();
 } catch (error) {
   // Never print CLI output, credentials, request bodies or provider errors.
-  const label = error instanceof assert.AssertionError ? error.message.split("\n")[0] : error.name;
-  const line = error.stack.match(/codex-proof\.mjs:(\d+)/)?.[1];
-  console.error(`Proof incomplete at line ${line} (${error.code ?? "error"}) ${label}`);
+  const label = error instanceof assert.AssertionError && !error.generatedMessage
+    ? sanitizeReason(error.message)
+    : (error?.name ?? "Error");
+  const line = error?.stack?.match(/codex-proof\.mjs:(\d+)/)?.[1] ?? "?";
+  console.error(
+    `Proof incomplete pair=${activeContext.pair} scenario=${activeContext.scenario} at line ${line} (${error?.code ?? "error"}) ${label}`,
+  );
   process.exit(2);
 }
