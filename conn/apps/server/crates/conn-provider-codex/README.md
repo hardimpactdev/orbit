@@ -72,8 +72,11 @@ dies, open turns end as failed, and the next call starts a new process and resum
 - **Turn policy:** per turn, from the runtime mode (table in `PROTOCOL.md`), or the policy's
   `approval_policy` / `sandbox_policy` override (sandbox decoded as TS does), so model, effort
   and mode changes apply on the next turn.
-- **Turn context:** with the `conn` MCP server, `additionalContext` carries T3's
-  orchestration, runtime and tool text, byte for byte (`src/instructions.rs`, hand-owned).
+- **Turn context:** with the `conn` MCP server, `additionalContext` carries orchestration, runtime and tool
+  instructions from `src/instructions.rs`. Main threads, including linked ones, get browser
+  and device guidance according to their separate session grants. Local and linked Conn
+  delegates keep `html_preview` and ask their parent for Desktop work, including publication
+  and secret requests.
 - **Attachments:** a path line per attachment in the text (`attachmentPrompt.ts`), and GIF,
   JPEG, PNG and WebP images inline as data URLs, from `CodexConfig::attachments_dir`.
   File reads and base64 encoding run on the blocking pool.
@@ -153,8 +156,7 @@ An async question in an agent message becomes a user-input request.
   delegated task will wake the thread (`goalsPausedForWake`). Two differences: an answer to
   `thread/goal/set` does not replace a goal notification for the same thread that came after
   the request went out, and the goal row shows before the run's terminal.
-- **T3 context details:** browser tools are assumed on (TS reads them from the MCP session);
-  device tools follow the session's `device` capability (`McpServer.device_tools`). App context entries go in `additionalContext` as `untrusted`.
+- **T3 context details:** App context entries go in `additionalContext` as `untrusted`.
   Snapshot window context of image attachments is not added.
 - **Tool rows:** MCP presentation (titles, icons, surfaces).
 - **Elicitations:** URL elicitations and forms an approval cannot fill are declined, as in T3.

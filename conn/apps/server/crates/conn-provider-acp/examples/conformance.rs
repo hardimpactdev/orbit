@@ -76,6 +76,7 @@ async fn main() {
         let mcp: Vec<conn_provider::McpServer> = scenario["mcp"]["endpoint"]
             .as_str()
             .map(|endpoint| conn_provider::McpServer {
+                desktop: Default::default(),
                 device_tools: false,
                 name: "conn".into(),
                 url: endpoint.to_owned(),

@@ -277,6 +277,7 @@ async fn main_device_prompt_is_not_sent_as_subagent_start_context() {
         helper,
         tx,
         vec![conn_provider::McpServer {
+            desktop: Default::default(),
             device_tools: true,
             name: "conn".into(),
             url: "http://127.0.0.1:9/mcp".into(),
@@ -545,6 +546,7 @@ async fn an_abandoned_start_aborts_the_booting_query() {
         helper.clone(),
         tx,
         vec![conn_provider::McpServer {
+            desktop: Default::default(),
             device_tools: false,
             name: "t3".into(),
             url: "http://127.0.0.1:9/mcp".into(),
@@ -1243,6 +1245,7 @@ async fn an_unavailable_conn_server_is_reconnected_once() {
         helper.clone(),
         tx,
         vec![conn_provider::McpServer {
+            desktop: Default::default(),
             device_tools: false,
             name: crate::launch::T3_MCP_SERVER.into(),
             url: "http://127.0.0.1:9/mcp".into(),
@@ -2584,6 +2587,7 @@ async fn a_conversation_missing_during_the_mcp_boot_is_recoverable_and_remembere
                 helper.clone(),
                 tx,
                 vec![conn_provider::McpServer {
+                    desktop: Default::default(),
                     device_tools: false,
                     name: "t3".into(),
                     url: "http://127.0.0.1:9/mcp".into(),

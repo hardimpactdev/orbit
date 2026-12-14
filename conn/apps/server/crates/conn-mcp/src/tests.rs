@@ -2744,6 +2744,7 @@ impl conn_engine::EngineHost for CredentialHost {
             .issue_thread_credential(credential_request(&session));
         Some(conn_engine::AgentTools {
             servers: vec![conn_provider::McpServer {
+                desktop: Default::default(),
                 device_tools: !session.subagent,
                 name: crate::SERVER_NAME.to_owned(),
                 url: entry.url,

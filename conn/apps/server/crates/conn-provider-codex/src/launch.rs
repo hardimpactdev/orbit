@@ -926,6 +926,7 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
     #[test]
     fn t3_code_splits_its_wait_tool_onto_a_direct_server() {
         let server = McpServer {
+            desktop: Default::default(),
             device_tools: false,
             name: "conn".into(),
             url: "http://127.0.0.1:3773/mcp".into(),

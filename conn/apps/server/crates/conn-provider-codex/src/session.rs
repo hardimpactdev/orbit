@@ -433,17 +433,14 @@ impl CodexSession {
                 .await?;
         }
         inner.check_open()?;
-        // TS: `hasT3Mcp` when the thread has an MCP session; the engine passes it as the
-        // `conn` server, with the session's `device` capability. Browser tools on: the
-        // session carries no finer answer (TS reads `browserToolsAvailable`).
         let t3_tools = inner
             .lock()
             .mcp_servers
             .iter()
             .find(|s| s.name == "conn")
             .map(|s| ToolAvailability {
+                desktop: s.desktop,
                 device: s.device_tools,
-                ..ToolAvailability::default()
             });
         let catalog = crate::lock(&inner.catalog).clone();
         // An orphan turn can start, and the goal can end or change, at any point before the

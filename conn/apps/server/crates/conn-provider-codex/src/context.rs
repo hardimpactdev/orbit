@@ -4,27 +4,19 @@
 //! the monorepo into [`crate::instructions`]; `tests` compares the built values with what the
 //! TS functions return (`testdata/instructions.json`).
 
+use conn_provider::DesktopAccess;
 use serde_json::{Map, Value, json};
 
 use crate::instructions::{
-    BROWSER_TOOLS, DEVICE_TOOLS, ORCHESTRATION_SECTIONS, PULL_REQUEST_LINKING,
+    BROWSER_TOOLS, DEVICE_TOOLS, ORCHESTRATION, PULL_REQUEST_LINKING, thread_instructions,
+    visual_instructions,
 };
 
-/// `T3CodeToolAvailability`: which T3 tool families the thread can use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Tool families available to this session when building the Codex turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ToolAvailability {
-    pub browser: bool,
+    pub desktop: DesktopAccess,
     pub device: bool,
-}
-
-impl Default for ToolAvailability {
-    /// What TS assumes without an MCP session's own answer: browser tools on, devices off.
-    fn default() -> Self {
-        Self {
-            browser: true,
-            device: false,
-        }
-    }
 }
 
 /// `toSingleLine`: runs of whitespace become one space; the ends are trimmed.
@@ -58,19 +50,22 @@ pub fn runtime_instructions(harness: &str, model: &str, effort: Option<&str>) ->
 pub fn additional_context(model: &str, effort: Option<&str>, tools: ToolAvailability) -> Value {
     let entry = |value: &str| json!({ "kind": "application", "value": value });
     let mut context = Map::new();
-    for (index, section) in ORCHESTRATION_SECTIONS.iter().enumerate() {
-        context.insert(
-            format!("conn_orchestration_{:02}", index + 1),
-            entry(section),
-        );
-    }
+    context.insert("conn_orchestration_01".into(), entry(ORCHESTRATION));
+    context.insert(
+        "conn_orchestration_02".into(),
+        entry(&thread_instructions(tools.desktop)),
+    );
+    context.insert(
+        "conn_orchestration_03".into(),
+        entry(&visual_instructions(tools.desktop)),
+    );
     context.insert(
         "conn_runtime".into(),
         entry(&runtime_instructions("Codex", model, effort)),
     );
     let tool_text = [
-        tools.browser.then_some(BROWSER_TOOLS),
-        tools.device.then_some(DEVICE_TOOLS),
+        (tools.desktop == DesktopAccess::WithBrowser).then_some(BROWSER_TOOLS),
+        (tools.desktop != DesktopAccess::Unavailable && tools.device).then_some(DEVICE_TOOLS),
     ]
     .into_iter()
     .flatten()
@@ -86,31 +81,64 @@ pub fn additional_context(model: &str, effort: Option<&str>, tools: ToolAvailabi
 mod tests {
     use super::*;
 
-    /// Every case recorded through the TS function (`testdata/instructions.json`).
+    /// The TS recordings include the preview bullet even when the browser is off.
+    /// Only that exact suffix may differ from the recording in those cases.
     #[test]
-    fn matches_the_ts_builder_byte_for_byte() {
+    fn matches_the_ts_builder_except_for_unavailable_browser_guidance() {
         let samples: Vec<Value> =
             serde_json::from_str(include_str!("../testdata/instructions.json")).unwrap();
         assert!(!samples.is_empty());
         for sample in samples {
             let runtime = &sample["runtime"];
-            let tools = match &sample["tools"] {
-                Value::Bool(b) => ToolAvailability {
-                    browser: *b,
-                    device: false,
+            let browser = sample["tools"]
+                .as_bool()
+                .unwrap_or(sample["tools"]["browser"] == true);
+            let tools = ToolAvailability {
+                desktop: if browser {
+                    DesktopAccess::WithBrowser
+                } else {
+                    DesktopAccess::WithoutBrowser
                 },
-                t => ToolAvailability {
-                    browser: t["browser"] == true,
-                    device: t["device"] == true,
-                },
+                device: sample["tools"]["device"] == true,
             };
             let built = additional_context(
                 runtime["model"].as_str().unwrap(),
                 runtime["reasoningEffort"].as_str(),
                 tools,
             );
-            assert_eq!(built, sample["context"], "case {runtime}");
+            let mut expected = sample["context"].clone();
+            if !browser {
+                let visuals = &mut expected["conn_orchestration_03"]["value"];
+                let prefix = visuals
+                    .as_str()
+                    .unwrap()
+                    .strip_suffix(crate::instructions::PREVIEW)
+                    .unwrap()
+                    .strip_suffix('\n')
+                    .unwrap();
+                *visuals = json!(prefix);
+            }
+            assert_eq!(built, expected, "case {runtime}");
         }
+    }
+
+    #[test]
+    fn unavailable_desktop_also_suppresses_device_guidance() {
+        let context = additional_context(
+            "gpt-6-astra",
+            None,
+            ToolAvailability {
+                desktop: DesktopAccess::Unavailable,
+                device: true,
+            },
+        );
+        assert!(context.get("conn_tools").is_none());
+        let secrets = context["conn_orchestration_02"]["value"].as_str().unwrap();
+        assert!(secrets.contains("ask your parent"));
+        assert!(!secrets.contains("sudo -S"));
+        let visuals = context["conn_orchestration_03"]["value"].as_str().unwrap();
+        assert!(visuals.contains("Ask your parent to publish"));
+        assert!(visuals.contains("html_preview"));
     }
 
     #[test]
@@ -120,7 +148,7 @@ mod tests {
                 "gpt-6-astra",
                 None,
                 ToolAvailability {
-                    browser: true,
+                    desktop: DesktopAccess::WithBrowser,
                     device,
                 },
             );

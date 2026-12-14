@@ -2,9 +2,10 @@
 // Conn monorepo. The audit's watch list (`tools/upkeep/followed-files.txt`) reports upstream
 // changes to its sources.
 
+use conn_provider::DesktopAccess;
+
 /// `T3_CODE_ORCHESTRATION_SECTIONS` (`orchestrationInstructions.ts`).
-pub const ORCHESTRATION_SECTIONS: &[&str] = &[
-    r#"## Conn orchestration
+pub const ORCHESTRATION: &str = r#"## Conn orchestration
 
 Ordinary coding tasks need no Conn tools.
 
@@ -14,18 +15,41 @@ In a top-level General thread, when the conversation first identifies one Orbit 
 - Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error or a user-named provider change. Settings go in `target.options`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.
 - Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `conn_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.
 - Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup, or native `schedule`/timer/cron tools). Stop a delegate run you replace or no longer need with `task_cancel`, never `conn_thread_interrupt` on a `childThreadId`.
-- As a subagent or child, do the work yourself. Start no subagents unless your task says to."#,
-    r#"- `conn_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to."#;
+
+const THREADS: &str = r#"- `conn_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.
 - Given a thread id, `conn_thread_read` it before you answer about it. Asked to settle a thread, this one too: `conn_thread_organize`.
 - Orbit instance or linked machine: `conn_environment_links` lists both. Pass its `environmentId` to Conn tools (`target.environmentId` for `delegate_task`). Conn opens Orbit sessions and Orbit handles node grants: never fetch, print or log a session token, and never ask the user to approve a connection card. Report errors. No card or host fallback.
-- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.
-- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p '' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.
-- Conn tools may load late. Try the name once before you call it absent."#,
-    r#"### Visuals and preview
+- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id."#;
 
-- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`.
-- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. For multi-step browsing, searching, filtering, or form flows, prefer `preview_run` first (pass `url` and known text in `inputs`); fall back to `preview_snapshot` (`compact: true`) and `preview_act` when inspecting specific elements or if `preview_run` is unconfigured. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it."#,
-];
+const SECRETS: &str = r#"- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p '' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument."#;
+const CHILD_SECRETS: &str = "- If only the user can supply a secret, ask your parent to handle that step securely. Never ask for secrets in chat.";
+const SCHEDULING: &str = r#"Asked only to schedule: `schedule_task` without running its prompt.
+- Conn tools may load late. Try the name once before you call it absent."#;
+
+pub(crate) fn thread_instructions(desktop: DesktopAccess) -> String {
+    let secrets = match desktop {
+        DesktopAccess::Unavailable => CHILD_SECRETS,
+        _ => SECRETS,
+    };
+    format!("{THREADS}\n{secrets} {SCHEDULING}")
+}
+
+const VISUALS: &str = r#"### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`."#;
+pub(crate) const PREVIEW: &str = r#"- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. For multi-step browsing, searching, filtering, or form flows, prefer `preview_run` first (pass `url` and known text in `inputs`); fall back to `preview_snapshot` (`compact: true`) and `preview_act` when inspecting specific elements or if `preview_run` is unconfigured. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it."#;
+const CHILD_VISUALS: &str = r#"### Visuals and preview
+
+- Answer data with a trend or comparison with a chart. Use `html_preview` to check HTML without displaying it to the user. Ask your parent to publish visuals and handle browser, device or other Desktop work. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path."#;
+
+pub(crate) fn visual_instructions(desktop: DesktopAccess) -> String {
+    match desktop {
+        DesktopAccess::WithBrowser => format!("{VISUALS}\n{PREVIEW}"),
+        DesktopAccess::WithoutBrowser => VISUALS.to_owned(),
+        DesktopAccess::Unavailable => CHILD_VISUALS.to_owned(),
+    }
+}
 
 /// `T3_CODE_BROWSER_TOOL_INSTRUCTIONS`.
 pub const BROWSER_TOOLS: &str = r#"
