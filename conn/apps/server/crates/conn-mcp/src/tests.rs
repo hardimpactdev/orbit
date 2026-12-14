@@ -1000,6 +1000,66 @@ async fn a_run_reports_the_model_its_provider_turn_ran() {
     );
 }
 
+/// T3's ModelSelection decoder accepts MCP's object map and stores an array for providers.
+#[tokio::test(flavor = "current_thread")]
+async fn object_model_options_survive_launch_configure_and_the_next_turn() {
+    let codex = || FakeProvider::new("codex").with_driver("codex");
+    let f = fixture_with("model-options", None, codex());
+    let mut c = Client::open(&f.service, client(true)).await;
+    let selection =
+        |options: Value| json!({"instanceId": "codex", "model": "gpt-6-astra", "options": options});
+    let launched = c
+        .ok(
+            "conn_thread_launch",
+            json!({"projectId": project_id(), "title": "Options", "message": "first",
+                "modelSelection": selection(json!({"reasoningEffort": "high"}))}),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap();
+    let first = selection(json!([{"id": "reasoningEffort", "value": "high"}]));
+    assert_eq!(launched["modelSelection"], first);
+    let wait =
+        |run: &Value| json!({"threadId": thread, "runId": run["runId"], "timeoutMs": 10_000});
+    assert_eq!(
+        c.ok("conn_thread_wait", wait(&launched)).await["status"],
+        "completed"
+    );
+
+    c.ok(
+        "conn_thread_configure",
+        json!({"threadId": thread, "modelSelection": selection(json!({
+            "fastMode": false, "futureOption": true, "reasoningEffort ": " low ",
+            " ": true, "blank": " ", "nested": {}, "list": [], "number": 1, "null": null
+        }))}),
+    )
+    .await;
+    let next = selection(json!([
+        {"id": "fastMode", "value": false},
+        {"id": "futureOption", "value": true},
+        {"id": "reasoningEffort", "value": "low"}
+    ]));
+    drop(c);
+    let f = reopen(f, codex()).await;
+    let mut c = Client::open(&f.service, client(true)).await;
+    let saved = projection_of(&f, thread).await;
+    assert_eq!(saved["runs"][0]["modelSelection"], first);
+    assert_eq!(saved["thread"]["modelSelection"], next);
+    let sent = c
+        .ok(
+            "conn_thread_send",
+            json!({"threadId": thread, "message": "second"}),
+        )
+        .await;
+    assert_eq!(
+        c.ok("conn_thread_wait", wait(&sent)).await["status"],
+        "completed"
+    );
+    assert_eq!(
+        projection_of(&f, thread).await["runs"][1]["modelSelection"],
+        next
+    );
+}
+
 /// Launches a thread from Swamp in the given modes with a first message; returns its id.
 async fn launch_as_swamp(
     swamp: &mut Client<'_>,
