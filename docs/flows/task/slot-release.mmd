@@ -9,7 +9,7 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane I icon=server pill=core tone=amber
   %% lane H icon=workflow pill=macos tone=green
-  participant C as Trigger<br/>task:cancel · task fail · task:complete · node settings
+  participant C as Trigger<br/>task end · task:cancel · task:complete · node settings
   participant G as Gateway<br/>tasks extension
   participant D as Database<br/>slots · queue
   participant I as Instance family<br/>instance.create · instance.destroy
@@ -19,9 +19,9 @@ sequenceDiagram
   %%> - the cap is the Gateway's per-host `max_concurrent_vms` setting (integer `1` to `2`, macOS nodes only, else `422 validation.failed` on the settings change; see `node/update`); it defaults to `2`, the Apple Virtualization.framework limit on concurrent VMs
   %%> - the slot count and the FIFO queue are Gateway records: a start takes a slot or queues in `task/start`, and both survive a Gateway restart
   alt a task ends or is cancelled while holding a slot
-    C->>G: task:cancel · task failure · task:complete<br/>task with a macOS runner Instance
+    C->>G: Pull request merged or closed · task:cancel · task:complete<br/>task with a macOS runner Instance
     %%> What it does:
-    %%> - a completed task has already published through its existing `pr_when_done` flow; cancel, failure and complete all end by destroying the task's Instance
+    %%> - a task completes only after its pull request merges (see `task/publish-and-merge`); a merge, a pull request closed without merging, `task:cancel` and a `task:complete` cleanup retry all end by destroying the task's Instance
     %%> - a cancelled task that is only queued holds no slot: its queue entry and reservation are removed and no one is woken
     G->>I: Destroy the task's VM<br/>instance.destroy · reserved name
     I->>H: Remove the VM<br/>VMPal delete · clone disk

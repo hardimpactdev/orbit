@@ -1,0 +1,76 @@
+sequenceDiagram
+  %% command: task:cancel
+  %% kind: tasks.cancel
+  %% not built yet: closing the task's open pull request on GitHub, and withdrawing it from the merge queue, before the Instance is destroyed; today `task:cancel` leaves the pull request open, and Factory's merge queue then treats it as outside any task
+  %% not built yet: the refusal of a task whose recorded merge (`merged_at`) awaits cleanup (`409 tasks.not_cancellable`); today such a task can be cancelled
+  %% not built yet: the same teardown runs when the task's pull request closes without merging (see `task/publish-and-merge`)
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane I icon=server pill=core tone=amber
+  %% lane GH icon=cloud pill=external tone=teal
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>task records
+  participant I as Instance family<br/>tasks.check · instance.destroy
+  participant GH as GitHub<br/>pull request · merge queue
+  C->>G: task:cancel<br/>POST /api/v1/tasks/{task}/cancel
+  %%> Request:
+  %%> - `POST /api/v1/tasks/{task}/cancel` with no body
+  %%> - MCP: `tools/call` `task-cancel` with `{ "task": <id> }`
+  Note over G: Authenticate and check the task<br/>switch · top-level · task lock · not completed
+  %%> Checks:
+  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
+  %%> - no other start, cancel, complete, publication or merge step holds the task (`409 extension.busy`); a running `tasks.provision` holds it while the copy is created, up to two hours, and cancel does not interrupt it: repeat `task:cancel` once the start ends
+  %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`): subtasks end with their task
+  %%> - the task is not `completed`, and its pull request has no recorded merge (`409 tasks.not_cancellable`): merged work finishes with `task:complete`; every other task cancels, so a task in `backlog`, `todo`, `running`, `reviewing` or `waiting_for_review` ends here
+  alt refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
+  else admitted
+    G-->>C: 202 Accepted<br/>tasks.cancel Operation
+    opt a Project check runs
+      G->>I: Cancel the check and wait for it to end<br/>tasks.check
+    end
+    opt the task published a pull request
+      G->>GH: Close the pull request<br/>withdrawn from the merge queue · Gateway's GitHub App
+      %%> What it does:
+      %%> - runs before the Instance is destroyed, so no open pull request outlives its task; the pull request is withdrawn from GitHub's merge queue when it is queued, then closed
+      %%> - a pull request GitHub already reports closed needs nothing; the closed webhook that follows finds the task cancelling or cancelled and changes nothing
+      alt pull request closed
+        GH-->>G: Closed<br/>or already closed
+      else GitHub refuses or is unreachable
+        GH--xG: Refused or unreachable
+        G--xC: Operation failed<br/>github.unavailable
+        %%> Errors:
+        %%> - nothing is torn down: the task keeps its status, its Instance and its macOS slot; repeat `task:cancel` to retry
+      end
+    end
+    G->>D: Read the task's Instance<br/>reservation · recorded ID or reserved name
+    %%> What it does:
+    %%> - a `backlog` task, or a `todo` task that never started, has no reservation and nothing to tear down
+    %%> - finds a copy created just before a Gateway restart by its reserved name, even when its ID was never recorded
+    opt the Instance exists
+      G->>I: Destroy the task Instance<br/>instance.destroy
+      %%> What it does:
+      %%> - destroying the Instance stops its agents and their Conn Server turns; core's destroy runs extension teardown before it removes the Instance, so the task's AI Router key and model guard go with it
+    end
+    alt destroy fails
+      I--xG: Operation failed
+      G--xC: Operation failed<br/>tasks.instance_operation_failed
+      %%> Errors:
+      %%> - the task keeps its status, its reservation and its macOS slot; repeat `task:cancel` to retry
+    else Instance gone, or none was left
+      G->>D: Mark cancelled and release the task<br/>ended_at · attention cleared · reservation and slot
+      %%> What it does:
+      %%> - one transaction: the status becomes `cancelled`, every subtask still `todo`, `running` or `reviewing` becomes `cancelled`, and the reservation, any `start_waiting`, the macOS queue entry and the VM slot go, so a waiting or queued start never resumes
+      %%> - the workflow stops and its agents show `stopped`
+      G-)G: Wake the macOS host's queue<br/>only when a slot was held · see task/slot-release
+      %%> What it does:
+      %%> - a start that was only queued held no slot, so no one is woken
+      G-)C: task.updated live event<br/>task group finished for the merge queue
+      G-->>C: Operation succeeded
+      %%> Result:
+      %%> - repeating `task:cancel` on a cancelled task finds nothing left and succeeds; the task's subtasks, receipts, agents and usage stay readable
+    end
+  end

@@ -1,9 +1,69 @@
 ---
 title: "Tasks"
-description: "Gateway extension that drives coding tasks from todo to an open pull request through Conn Server events, receipt gates, pull-only usage, and zero-credential task containers."
+description: "Gateway extension that drives coding tasks from backlog to a merged pull request through Conn Server events, receipt gates, pull-only usage, and zero-credential task containers."
 ---
 
-**Tasks** (`tasks`) is an Orbit [extension](/concepts/extensions) (depending on [`ai-router`](/concepts/ai-router)) that orchestrates coding tasks in isolated development Instances from `todo` to an open, ready-for-review pull request.
+**Tasks** (`tasks`) is an Orbit [extension](/concepts/extensions) (depending on [`ai-router`](/concepts/ai-router)) that runs coding tasks in isolated development Instances, from a prepared brief to a merged pull request. Agents implement and review the work inside the task's Instance, and the Gateway publishes it, keeps the Instance alive while the pull request is open, and removes the Instance once the pull request merges or closes.
+
+## Task lifecycle
+
+Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task between `backlog` and `todo`, [`task:start`](/api/task/start) starts it, and from there the Gateway moves it on as the agents and the pull request progress.
+
+| Status | Meaning |
+| --- | --- |
+| `backlog` | Preparation. The title, brief, deliverables and subtasks change freely, and `todo_readiness` lists what stops the move to `todo`. |
+| `todo` | Ready to start. The task met the todo brief contract; its title and brief are fixed. A start that waits for the Project's default or for a macOS VM slot keeps the task in `todo` and shows `start_waiting`. |
+| `running` | The task has its Instance, and the implementer agent works on the current subtask or on a fixup. |
+| `reviewing` | The Project check passed on the implementer's commit, and the reviewer agent reviews it. |
+| `waiting_for_review` | The reviewer approved the last subtask. The pull request is open and ready for review, and the task Instance stays alive. |
+| `completed` | The pull request merged. The Instance and its model guard are gone. |
+| `cancelled` | [`task:cancel`](/api/task/cancel) ended the task, or its pull request closed without merging. Any open pull request is closed, and the Instance and its model guard are gone. |
+
+`completed` and `cancelled` are the only ends. A task's subtasks, receipts, agents and usage stay readable after it ends.
+
+**`needs_attention`** is a flag, not a status. The Gateway sets it with a reason when work cannot go on by itself. The task keeps its status and its Instance, so an operator can answer the agent in Conn, retry, or cancel the task. The flag clears when the event clears or the next valid receipt arrives.
+
+| Reason | Meaning and next step |
+| --- | --- |
+| `agent_question`, `approval` | An agent asks a question or asks for approval. Answer it in Conn. |
+| `missing_receipt`, `turn_failed` | An agent turn failed, or ended twice without a valid receipt. Retry with `task:start`. |
+| `check_failed` | The Project check failed after three repairs in a row. |
+| `start_failed` | An automatic resume of a waiting start failed. Start the task again with `task:start`. |
+| `publish_failed` | The approved commit could not be published. Retry with `task:start`. |
+| `ci_failed` | CI stayed red after three fixup rounds in a row on the open pull request. |
+| `cleanup_failed` | The pull request merged, but the teardown did not finish. Retry with `task:complete`. |
+
+<div className="flow-at" data-chart="task/lifecycle"></div>
+
+### The Instance lives until the pull request merges
+
+Opening a pull request never completes a task or destroys its Instance. CI can still fail, a reviewer can still request changes, and the default branch can move under the pull request, and each of these needs the same Instance, branch and agents to fix. The task stays `waiting_for_review` with its Instance alive until one of these ends it:
+
+- **The pull request merges.** The Gateway records `merged_at`, destroys the task Instance and its model guard, releases its macOS VM slot, and marks the task `completed`. A teardown that fails keeps the task `waiting_for_review` and flags it `needs_attention` with reason `cleanup_failed`.
+- **The pull request closes without merging.** The Gateway tears the task down the same way and marks it `cancelled`.
+- **[`task:cancel`](/api/task/cancel)** ends the task from any status before `completed`. It closes an open pull request on GitHub, and withdraws it from the merge queue, before it destroys the Instance.
+
+[`task:complete`](/api/task/complete) retries a cleanup that did not finish after a merge. When the merge is not recorded yet, because the merged webhook never arrived, it reads the pull request from GitHub: a merged pull request is recorded and the task completes, and an unmerged one is refused with `409 tasks.not_merged`.
+
+### While the pull request is open
+
+After the final approval, the Gateway publishes the approved commit through its GitHub App and marks the pull request ready for review. A publication that fails flags the task `needs_attention` with reason `publish_failed`; [`task:start`](/api/task/start) on the `waiting_for_review` task retries it.
+
+The tasks extension reacts to every GitHub event on its own open pull requests, driven by webhooks with no polling. Three things wake the task's Instance for a fixup round:
+
+- **Trusted review feedback**: a `changes_requested` review or a `/fix` comment from an account on the repository's trusted list.
+- **A merge conflict with the default branch**: GitHub sends no pull request event when the default branch moves, so each `push` to the default branch makes the Gateway read the Project's open task pull requests. One that reads `mergeable: false` starts a merge round, whether or not `auto_merge` is on.
+- **Red CI on the published head.** After three red CI rounds in a row, the task needs attention with reason `ci_failed` instead of starting a fourth.
+
+In a round the task shows `running` while the implementer fixes the work and the Project check runs, then `reviewing` while the reviewer reviews the new commit. When the Gateway has pushed the approved commit to the same pull request, the task returns to `waiting_for_review`. The pull request stays open throughout.
+
+Two per-Project settings on [`project:update`](/api/project/update) add autonomy: with `auto_merge` on, a pull request whose approved head has green CI joins GitHub's merge queue, and `maintenance` runs dependency maintenance rounds (see [Factory](/concepts/factory)).
+
+<div className="flow-at" data-chart="task/publish-and-merge"></div>
+
+<Note>
+Parts of this lifecycle are being built: one tasks extension that owns every pull request reaction (today these run through the separate [Factory](/concepts/factory) extension), publishing every approved task at once, fixup rounds for red CI, conflict checks on a push to the default branch, completing the task when its pull request merges, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Trusted feedback rounds also need the Factory extension on, and merge-conflict rounds need its `auto_merge` setting.
+</Note>
 
 ## Trust boundary and zero-credential containers
 
@@ -21,14 +81,14 @@ The Gateway orchestrates each active task through `task_orchestration`, reacting
 2. **Delivery receipt gate:** When the delivery agent finishes, the Gateway verifies its delivery receipt before advancing.
 3. **`tasks.check`:** Runs automated checks and starts the review gate.
 4. **Review receipt gate:** Verifies the review receipt before publishing.
-5. **`tasks.sync`, `tasks.publish`, and `tasks.pr_ready`:** Syncs the branch, publishes commits through the Gateway's GitHub App, and marks the pull request ready for review.
-6. **`tasks.cancel`:** Cancels an active task and tears down its task-owned resources cleanly.
+5. **`tasks.sync`, `tasks.publish`, and `tasks.pr_ready`:** Syncs the branch, publishes commits through the Gateway's GitHub App, and marks the pull request ready for review. The Instance stays alive for fixup rounds until the pull request merges or closes.
+6. **`tasks.cancel`:** Cancels an active task, closes its open pull request, and tears down its task-owned resources cleanly.
 
-If a gate cannot proceed automatically, the task transitions to `needs_attention` so an operator can inspect it and intervene.
+If a gate cannot proceed automatically, the task is flagged `needs_attention` so an operator can inspect it and intervene.
 
 ## Pull-only usage and model pricing
 
-Usage and line-diff metrics are **pull-only**—the Gateway pulls usage from Conn Server through `orbit-agent` when queried or at turn boundaries rather than running a blind periodic polling loop. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
+Usage and line-diff metrics are **pull-only**: the Gateway pulls usage from Conn Server through `orbit-agent` when queried or at turn boundaries rather than running a blind periodic polling loop. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
 
 ## Endpoints
 
@@ -41,7 +101,7 @@ Usage and line-diff metrics are **pull-only**—the Gateway pulls usage from Con
 | [`task:destroy`](/api/task/destroy) | `task-destroy` | Delete a subtask. |
 | [`task:start`](/api/task/start) | `task-start` | Start a task (`tasks.provision`). |
 | [`task:cancel`](/api/task/cancel) | `task-cancel` | Cancel a task (`tasks.cancel`). |
-| [`task:complete`](/api/task/complete) | `task-complete` | Complete a task. |
+| [`task:complete`](/api/task/complete) | `task-complete` | Finish the cleanup of a task whose pull request merged (`tasks.complete`). |
 | [`task:agent:list`](/api/task/agent-list) | `task-agent-list` | List task agents with pull-only usage and diff stats. |
 | [`model-price:list`](/api/model-price/list) | `model-price-list` | List configured model prices. |
 | [`model-price:create`](/api/model-price/create) | `model-price-create` | Create a model price record. |

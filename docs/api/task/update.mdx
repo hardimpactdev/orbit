@@ -5,7 +5,7 @@ openapi: "/openapi.json PATCH /api/v1/tasks/{task}"
 description: "Update a task or subtask."
 ---
 
-Update a task or subtask's title, description, or metadata.
+Prepare a task in `backlog`, move it between `backlog` and `todo`, or change a subtask that has not started. Every other status change belongs to the Gateway (see [task lifecycle](/concepts/tasks#task-lifecycle)).
 
 ```bash
 curl -s -X PATCH "$GATEWAY/api/v1/tasks/1" \
@@ -17,7 +17,16 @@ curl -s -X PATCH "$GATEWAY/api/v1/tasks/1" \
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Fields**: A task takes `title`, `brief`, `status`, its own `deliverables` and `runner`. A subtask takes `title`, `brief`, `deliverables` and `position`. The whole update is one transaction, so a refusal changes nothing.
+- **Backlog and todo**: `title` and `brief` change only in `backlog`. `status` moves only between `backlog` and `todo`; [`task:start`](/api/task/start), [`task:cancel`](/api/task/cancel) and the task's pull request move it from there. Moving to `todo` checks the todo brief contract, the same checks `todo_readiness` shows on a `backlog` task, and records `ready_at` the first time.
+- **Todo brief contract**: The task has deliverables of its own, or at least two subtasks that each have deliverables. Its brief has `Problem`, `Expected outcome` and `Guardrails` sections, each subtask brief has a `Slice` section, and a `command` deliverable proves the work unless the task brief has a `Proof` section. A refusal names each issue and returns the required brief template.
+- **Started tasks**: A `todo` task that has reserved its Instance takes no change until its start ends or it is cancelled. The task's own `deliverables` and `runner` change only in `backlog` or `todo`.
+- **Subtasks**: While the task is in `backlog`, a subtask changes freely. After that, only a subtask still in `todo` changes, under the todo brief contract, and it moves only within the tail of subtasks that have not started.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-update` when `tasks` is enabled.
+
+## Flow
+
+<div className="flow-at" data-chart="task/update"></div>
 
 ## Error codes
 
@@ -25,5 +34,13 @@ curl -s -X PATCH "$GATEWAY/api/v1/tasks/1" \
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
 | `404` | `not_found` | Task not found. |
-| `409` | `extension.disabled` or state conflict | The `tasks` extension switch is off, or the task cannot be modified in its current state. |
-| `422` | `validation.failed` | Invalid update payload. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `409` | `tasks.provisioning` | The task reserved its Instance. Retry the start or cancel the task. |
+| `409` | `tasks.not_in_backlog` | The change is allowed only while the task is in `backlog`. |
+| `409` | `tasks.deliverables_locked` | The task has subtasks, has started, or the subtask has started. |
+| `409` | `tasks.runner_locked` | The runner changes only in `backlog` or `todo`. |
+| `422` | `validation_failed`, `validation.failed` | Unknown or invalid field, or an invalid runner. |
+| `422` | `tasks.update_required` | The body holds no change. |
+| `422` | `tasks.status_move_refused` | `task:update` moves a task only between `backlog` and `todo`. |
+| `422` | `tasks.no_subtasks`, `tasks.one_subtask`, `tasks.no_open_subtasks`, `tasks.subtask_deliverables_missing` | The task's shape does not meet the todo brief contract. |
+| `422` | `tasks.brief_invalid`, `tasks.command_deliverable_required` | A brief or the proof does not meet the todo brief contract. |

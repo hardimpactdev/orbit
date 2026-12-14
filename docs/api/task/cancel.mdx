@@ -2,10 +2,10 @@
 title: "task:cancel"
 sidebarTitle: "task:cancel"
 openapi: "/openapi.json POST /api/v1/tasks/{task}/cancel"
-description: "Cancel a running task via a tasks.cancel Operation."
+description: "Cancel a task via a tasks.cancel Operation."
 ---
 
-Cancel an active task and tear down its task-owned resources via a `tasks.cancel` Operation.
+Cancel a task from any status before `completed` and tear down its task-owned resources via a `tasks.cancel` Operation: a running Project check, a waiting or queued start, an open pull request, the task's Instance and model guard, and its macOS VM slot.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/cancel"
@@ -16,7 +16,17 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/cancel"
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Asynchronous**: Returns HTTP `202 Accepted` with a running `tasks.cancel` Operation and `poll_after_seconds`.
+- **Any status before completed**: A task in `backlog`, `todo`, `running`, `reviewing` or `waiting_for_review` can be cancelled. A `completed` task cannot, and neither can a task whose pull request merged: finish it with [`task:complete`](/api/task/complete). While a start, complete, publication or merge step holds the task, cancel answers `409 extension.busy`. A running start holds the task while its copy is created; repeat `task:cancel` once it ends.
+- **Pull request**: Before it tears anything down, the Operation withdraws the task's open pull request from GitHub's merge queue and closes it through the Gateway's GitHub App, so no pull request outlives its task. When GitHub refuses or cannot be reached, the Operation fails with `github.unavailable` and nothing is torn down.
+- **Teardown**: The Operation cancels a running Project check, destroys the task's Instance (core's destroy removes the task's model guard with it, and the agents stop with the Instance), then in one step marks the task `cancelled`, cancels every subtask that has not ended, and removes the reservation, any `start_waiting`, the macOS queue entry and the VM slot. A waiting or queued start never resumes. A freed slot wakes the host's queue (see [`task:start`](/api/task/start)).
+- **Retry**: When the Instance cannot be destroyed, the Operation fails and the task keeps its status and its slot. Repeat `task:cancel` to retry. On a cancelled task it finds nothing left and succeeds.
+- **Closed pull request**: A pull request that closes without merging cancels its task the same way (see [task lifecycle](/concepts/tasks#the-instance-lives-until-the-pull-request-merges)).
+- **History**: The task's subtasks, receipts, agents and usage stay readable with [`task:show`](/api/task/show) and [`task:agent:list`](/api/task/agent-list).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-cancel` when `tasks` is enabled.
+
+## Flow
+
+<div className="flow-at" data-chart="task/cancel"></div>
 
 ## Error codes
 
@@ -24,5 +34,10 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/cancel"
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
 | `404` | `not_found` | Task not found. |
-| `409` | `extension.disabled` or state conflict | The `tasks` extension switch is off, or the task is already terminal. |
-| `422` | `validation.failed` | Invalid task identifier. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `409` | `extension.busy` | Another start, cancel, complete, publication or merge step holds the task. |
+| `409` | `tasks.subtask_lifecycle` | The record is a subtask; a subtask ends with its task. |
+| `409` | `tasks.not_cancellable` | The task is completed, or its pull request merged and it awaits `task:complete`. |
+| `422` | `validation_failed` | Invalid task identifier. |
+
+The Operation fails with `github.unavailable` when GitHub cannot close the pull request, and with `tasks.instance_operation_failed` when the task's Instance cannot be destroyed.
