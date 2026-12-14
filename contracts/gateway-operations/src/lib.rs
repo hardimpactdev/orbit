@@ -20,11 +20,13 @@
 pub mod conn_environment_session;
 pub mod conn_me;
 pub mod instance_wake;
+mod kernel;
 pub mod operation_show;
 #[cfg(feature = "schema")]
 pub mod schema;
 mod wire;
 
+pub use kernel::KernelObservation;
 pub use wire::{
     BoundProfile, ConnMe, DecodeError, ErrorBody, ErrorDetail, HeldSession, OperationRecord,
     OperationStatus, ProgressPhase, Reply, TokenType,
