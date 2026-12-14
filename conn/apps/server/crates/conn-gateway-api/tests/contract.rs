@@ -1,8 +1,9 @@
-//! The published Gateway document serves `conn-environment-session` and `operation-show` exactly
-//! as their Rust definitions in `contracts/gateway-operations` say: path, method, parameters,
-//! statuses, codes, bodies, examples, and the shapes of the schemas their wire types read.
+//! The published Gateway document serves `conn-environment-session`, `operation-show`,
+//! `instance-wake` and `conn-me` exactly as their Rust definitions in `contracts/gateway-operations`
+//! say: path, method, parameters, statuses, codes, bodies, examples, and the shapes of the schemas
+//! their wire types read.
 //!
-//! Nothing is generated for these two operations (`contract` in `operations.txt`), so these
+//! Nothing is generated for these operations (`contract` in `operations.txt`), so these
 //! tests, not the generator, catch a document that drifts from the definitions Conn decodes
 //! with. Each failure names the operation or schema with `CONTRACT`.
 //!
@@ -12,10 +13,11 @@
 
 use std::collections::BTreeSet;
 
+use conn_gateway_api::ops::CONTRACT_OPERATION_IDS;
 use orbit_gateway_operations::{
-    Access, Body, ErrorBody, HeldSession, Location, Operation, OperationRecord, OperationStatus,
-    Parameter, ProgressPhase, Schema, TokenType, conn_environment_session as session,
-    operation_show as show,
+    Access, Body, ConnMe, ErrorBody, HeldSession, Location, Operation, OperationRecord,
+    OperationStatus, Parameter, ProgressPhase, Schema, TokenType,
+    conn_environment_session as session, conn_me, instance_wake as wake, operation_show as show,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -125,7 +127,7 @@ fn check_operation(doc: &Value, op: &Operation) {
             Some(&json!([])),
             "CONTRACT {id}: a public route publishes `security: []`"
         ),
-        Access::WireGuardPeer | Access::ServingNodeGrant => assert!(
+        Access::WireGuardPeer | Access::ServingNodeGrant | Access::AnyNodeGrant => assert!(
             schemes.iter().all(|scheme| *scheme == "wireguardPeer"),
             "CONTRACT {id}: published security {schemes:?}, the definition admits a WireGuard peer only"
         ),
@@ -275,6 +277,41 @@ fn published_conn_environment_session_matches_its_rust_definition() {
 fn published_operation_show_matches_its_rust_definition() {
     let doc = document();
     check_operation(&doc, &show::OPERATION);
+}
+
+#[test]
+fn published_instance_wake_matches_its_rust_definition() {
+    let doc = document();
+    check_operation(&doc, &wake::OPERATION);
+    // The optional replay key travels as a header; the Instance is the one path value.
+    let key = component(&doc, "parameters", "IdempotencyKey");
+    assert_eq!(
+        (&key["in"], &key["required"]),
+        (&json!("header"), &json!(false)),
+        "CONTRACT instance-wake: Idempotency-Key is an optional header"
+    );
+}
+
+#[test]
+fn published_conn_me_matches_its_rust_definition() {
+    let doc = document();
+    check_operation(&doc, &conn_me::OPERATION);
+}
+
+/// Every operation `operations.txt` reads with its Rust definition is checked above, and no other.
+#[test]
+fn every_contract_operation_is_checked_against_the_document() {
+    let mut checked = [
+        session::OPERATION.operation_id,
+        show::OPERATION.operation_id,
+        wake::OPERATION.operation_id,
+        conn_me::OPERATION.operation_id,
+    ];
+    checked.sort_unstable();
+    assert_eq!(
+        CONTRACT_OPERATION_IDS, checked,
+        "CONTRACT: a `contract` operation without its document check"
+    );
 }
 
 // ---------------------------------------------------------------- schemas against wire types
@@ -562,5 +599,37 @@ fn published_session_schemas_match_the_rust_wire_types() {
         detail,
         &error["error"],
         &|value| accepts::<ErrorBody>(&json!({ "error": value })),
+    );
+}
+
+/// `ConnMe`, `GET /conn/me`'s `data`, against the published component, with its profile inline.
+#[test]
+fn published_conn_me_schema_matches_the_rust_wire_type() {
+    let doc = document();
+    let text = std::fs::read_to_string(format!("{ROOT}/../../../../../contracts/conn-me.json"))
+        .expect("contracts/conn-me.json");
+    let fixture: Value = serde_json::from_str(&text).expect("the fixture is JSON");
+    let bound = fixture["bound"]["data"].clone();
+    assert!(
+        accepts::<ConnMe>(&fixture["unbound"]["data"]),
+        "CONTRACT ConnMe: the Rust type takes the unbound node"
+    );
+    check_object(
+        &doc,
+        "ConnMe",
+        &reference("schemas", "ConnMe"),
+        &bound,
+        &accepts::<ConnMe>,
+    );
+    check_object(
+        &doc,
+        "ConnMe.profile",
+        &component(&doc, "schemas", "ConnMe")["properties"]["profile"],
+        &bound["profile"],
+        &|profile| {
+            let mut me = bound.clone();
+            me["profile"] = profile.clone();
+            accepts::<ConnMe>(&me)
+        },
     );
 }

@@ -6,7 +6,8 @@
 #
 # 0. Export, offline, before any Gateway build: orbit-gateway-openapi (contracts/gateway-openapi)
 #    writes docs/openapi.json's derived slots from the Rust definitions in
-#    contracts/gateway-operations (conn-environment-session, operation-show). The contracts
+#    contracts/gateway-operations (conn-environment-session, operation-show, instance-wake,
+#    conn-me: four operations, six owned slots with the ConnMe schema). The contracts
 #    workspace's locked crates are fetched first (skipped with CARGO_NET_OFFLINE=true, when they
 #    must already be there); every exporter run is offline. The runs start from source: a base
 #    with every derived operation and derived schema replaced by a placeholder. Two separate runs
@@ -27,26 +28,31 @@
 #    operation:show answers contracts/gateway-operations/tests/operation-show-node-action.json (a
 #    node.action's array result, a string input) byte for byte, which orbit-gateway-operations'
 #    definition reads back unchanged. The script first checks that fixture still holds those shapes.
+#    instance:wake and conn:me answer and refuse alike over HTTP and MCP from their Rust
+#    definitions, and orbit-gateway-operations reads the synthetic
+#    contracts/gateway-operations/tests/instance-wake.json and conn-me.json with them.
 # 4. Conn's side: conn-gateway-api generated from the served copy (`--document`) is exactly the
-#    checked-in src/ (14 generated ids; `contract` ids come from the Rust definitions, the
-#    `unsupported` ones keep release 2214's 46-id list); tests/contract.rs checks the published
-#    conn-environment-session and operation-show against their Rust definitions and wire types;
-#    tests/pin.rs decodes every fixture; the shared held-session machine (tests/held_session.rs)
-#    reads conn-session.json's held, pending, succeeded, failed, cancelled and refusal answers, and
-#    reads the fixture's array result through the definition while a hold with a non-object input
-#    or result still ends the read.
-#    conn-orbit's hand-written clients (OrbitProfileClient, the realtime grant request) and its
-#    held-session read over that machine decode the same fixtures.
+#    checked-in src/ (12 generated ids; the 4 `contract` ids come from the Rust definitions, the
+#    30 `unsupported` ones keep release 2214's 46-id list); tests/contract.rs checks the published
+#    conn-environment-session, operation-show, instance-wake and conn-me against their Rust
+#    definitions and wire types; tests/pin.rs decodes every fixture, conn-me.json and
+#    instance-wake.json through the Rust definitions; the shared held-session machine
+#    (tests/held_session.rs) reads conn-session.json's held, pending, succeeded, failed, cancelled
+#    and refusal answers, and reads the fixture's array result through the definition while a hold
+#    with a non-object input or result still ends the read.
+#    conn-orbit's hand-written clients (OrbitProfileClient, the realtime grant request, the wake),
+#    its contract requests and its held-session read over that machine decode the same fixtures.
 #    The iPhone app's Gateway mock (conn/apps/ios/scripts/thread-inventory-gateway.mjs) answers
 #    conn-session.json: its one comparison test runs on the node on PATH.
 # 5. Negative (in temp copies, never in the checkout):
-#    a. retyping GET /conn/me's profile (`settings_version` a string, `updated_at` an integer)
-#       fails the drift gate (`--check`: digest);
-#    b. the same edit, pinned and regenerated, fails exactly one test,
-#       `conn_me_get_decodes_the_bound_contract`, with its expected diagnostic: the untouched
-#       contracts/conn-me.json no longer decodes with ConnMe. A compile error or any other failure
-#       fails this step;
-#    c. a document that drops a generated operation (conn-me) fails the generator;
+#    a. retyping PUT /conn/me/profile's profile (`settings_version` a string, `updated_at` an
+#       integer), a generated operation, fails the drift gate (`--check`: digest);
+#    b. the same edit, pinned and regenerated, reaches only the PUT's generated type and fails
+#       exactly one test, `conn_me_profile_put_decodes_the_bound_and_unbound_contract`, with its
+#       expected diagnostic: the untouched contracts/conn-me.json no longer decodes with
+#       ConnMeProfile. A compile error or any other failure fails this step;
+#    c. a document that drops a generated operation (conn-me-profile) fails the generator, and so
+#       does one that drops a `contract` operation (instance-wake);
 #    d. a document that drops the session's 502, pinned and regenerated, generates the same code
 #       (only the digest changes) and fails exactly
 #       `published_conn_environment_session_matches_its_rust_definition` on the statuses;
@@ -55,8 +61,16 @@
 #    f. the shared Rust definition without its 502 fails exactly the three tests that read it:
 #       the published statuses, the 502 decoding and the documented failures;
 #    g. contracts/gateway-openapi/check-shape.sh: a retyped or added wire field changes exactly
-#       its slots in the export, and a definition removed from Rust stops the exporter.
-#    Each of b and d-f: a compile error, any other failing test or a missing diagnostic fails it.
+#       its slots in the export (cases 0-4, ConnMe's included), and a definition removed from Rust
+#       stops the exporter;
+#    h. a document without the wake's 422, pinned and regenerated, generates the same code and
+#       fails exactly `published_instance_wake_matches_its_rust_definition` on the statuses;
+#    i. a document whose ConnMe profile retypes `settings_version` to a string, pinned and
+#       regenerated, generates the same code and fails exactly
+#       `published_conn_me_schema_matches_the_rust_wire_type`: conn-me is read with the Rust type,
+#       so the untouched fixture still decodes and only the schema check catches the drift.
+#    Each of b, d-f, h and i: a compile error, any other failing test or a missing diagnostic fails
+#    it.
 #
 # Nothing is fetched from a Gateway. Step 0 fetches the contracts workspace's crates (unless
 # CARGO_NET_OFFLINE=true); other builds may download crates unless CARGO_NET_OFFLINE=true. Step 5g
@@ -222,6 +236,12 @@ orbit_tests=(
   api::conn_client_tests::openapi_examples_are_the_shared_session_contract
   api::conn_client_tests::held_session_answers_match_the_shared_contract_fixture
   api::conn_client_tests::defined_operations_are_the_published_ones
+  api::wake_and_me_tests::wake_and_me_registrations_keep_their_routes_tools_and_switch
+  api::wake_and_me_tests::wake_and_me_tools_list_their_frozen_inputs
+  api::wake_and_me_tests::instance_wake_answers_and_replays_alike_over_http_and_mcp
+  api::wake_and_me_tests::instance_wake_refuses_the_same_callers_over_http_and_mcp
+  api::wake_and_me_tests::instance_wake_lifecycle_refusals_match_over_http_and_mcp
+  api::wake_and_me_tests::conn_me_answers_and_refuses_alike_over_http_and_mcp
 )
 ORBIT_OPENAPI_EXPORT="$served" run_in "$repo" test --locked "${jobs[@]}" -p orbit-gateway --bins -- \
   --exact "${orbit_tests[@]}" >"$work/orbit.log" 2>&1 || { cat "$work/orbit.log"; fail "Orbit's contract tests failed"; }
@@ -271,11 +291,21 @@ core_tests=(
 run_in "$repo" test --locked "${jobs[@]}" -p orbit-gateway-core --lib -- --exact "${core_tests[@]}" \
   >"$work/core.log" 2>&1 || { cat "$work/core.log"; fail "Orbit's replay and Operation record tests failed"; }
 expect_ran "$work/core.log" "${core_tests[@]##*::}"
-# The shared definition reads every stored shape the Gateway answers.
+# The shared definitions read every stored shape the Gateway answers, the wake's synthetic
+# answers and conn-me.json.
+operations_tests=(
+  operation_show_reads_every_stored_shape
+  both_are_published_operations
+  wake_answers_the_running_operation
+  wake_refusals_keep_their_status_and_code
+  conn_me_reads_the_shared_fixture
+  conn_me_refuses_broken_answers
+)
 CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$contracts_target" run_in "$repo/contracts" test --locked "${jobs[@]}" \
-  -p orbit-gateway-operations --test session_contract -- --exact operation_show_reads_every_stored_shape \
-  >"$work/operations.log" 2>&1 || { cat "$work/operations.log"; fail "orbit-gateway-operations' shape test failed"; }
-expect_ran "$work/operations.log" operation_show_reads_every_stored_shape
+  -p orbit-gateway-operations --test session_contract --test write_extension_contract -- --exact \
+  "${operations_tests[@]}" >"$work/operations.log" 2>&1 ||
+  { cat "$work/operations.log"; fail "orbit-gateway-operations' fixture tests failed"; }
+expect_ran "$work/operations.log" "${operations_tests[@]}"
 
 say "4. Conn decodes them: generated types from the served copy, and the hand-written clients"
 gen "$crate" "$target" --check --document "$served"
@@ -298,7 +328,12 @@ expect_ran "$work/gateway-api.log" \
   conn_environment_session_decodes_every_documented_failure \
   published_conn_environment_session_matches_its_rust_definition \
   published_operation_show_matches_its_rust_definition \
+  published_instance_wake_matches_its_rust_definition \
+  published_conn_me_matches_its_rust_definition \
+  every_contract_operation_is_checked_against_the_document \
   published_session_schemas_match_the_rust_wire_types \
+  published_conn_me_schema_matches_the_rust_wire_type \
+  instance_wake_decodes_the_running_operation_and_its_refusals \
   request_shapes_come_from_the_rust_definitions \
   held_200_returns_the_validated_session \
   pending_202_follows_the_operation_then_reads_again \
@@ -322,6 +357,9 @@ generated=$(grep -Evc '^(#|$|contract |unsupported )' "$crate/operations.txt")
 defined=$(grep -c '^contract ' "$crate/operations.txt")
 unsupported=$(grep -c '^unsupported ' "$crate/operations.txt")
 echo "   operations.txt: $generated generated, $defined defined in Rust (contract), $unsupported unsupported"
+contract_ids=$(sed -n 's/^contract \([^ ]*\).*/\1/p' "$crate/operations.txt" | sort | tr '\n' ' ')
+[ "$contract_ids" = "conn-environment-session conn-me instance-wake operation-show " ] ||
+  fail "operations.txt reads [${contract_ids% }] with the Rust definitions, not the four migrated operations"
 # Release 2214's 46 ids stay decided (every_release_2214_operation_is_generated_or_unsupported
 # checks which); a line that is neither kind would fall out of this sum.
 [ $((generated + defined + unsupported)) = 46 ] ||
@@ -333,7 +371,15 @@ sed -n 's/^unsupported \([^ ]*\) *# GAP: \(.*\)$/     GAP \1: \2/p' "$crate/oper
 conn_orbit_tests=(
   profile::tests::me_and_bind_decode_the_shared_conn_me_contract
   profile::tests::me_refuses_a_contract_answer_without_the_node_name
+  profile::tests::me_reads_older_and_newer_gateway_answers
+  profile::tests::me_refusals_and_unknown_answers_keep_their_errors
   profile::tests::profile_client_decodes_the_shared_profiles_contract
+  fleet::tests::wake_posts_once_to_the_instance_and_returns_the_operation_id
+  fleet::tests::wake_reads_tolerant_operation_answers
+  fleet::tests::wake_refusals_and_unknown_answers_are_not_retried
+  fleet::tests::wake_and_wait_follows_the_operation_until_it_ends
+  fleet::tests::wake_reads_the_shared_instance_wake_answers
+  gateway::tests::contract_requests_follow_their_rust_definitions
   realtime::tests::grant_requests_decode_the_shared_realtime_auth_contract
   held_session::tests::pending_accepted_completed_then_ready
   held_session::tests::repeated_session_pending_retries_every_2_s
@@ -410,14 +456,34 @@ repin() { sed -i "s/^sha256 = .*/sha256 = \"$(sha "$1/../../../../../docs/openap
 # built for another copy would point elsewhere.
 negative_target="$target-negative"
 
-say "5a. retyping GET /conn/me's profile fails the drift gate"
+# only_digest_changed <step> <copy>: nothing is generated for a `contract` id, so the copy's
+# regenerated src/ differs from the checkout's only in the pinned digest.
+only_digest_changed() {
+  python3 -I - "$crate/src" "$2/src" "$(sha "$repo/docs/openapi.json")" "$(sha "$2/../../../../../docs/openapi.json")" <<'EOF2' ||
+import os, sys
+before, after, old, new = sys.argv[1:5]
+def files(root):
+    return sorted(os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs)
+assert files(before) == files(after), "the regenerated src/ has other files"
+for name in files(before):
+    a = open(os.path.join(before, name), encoding="utf-8").read()
+    b = open(os.path.join(after, name), encoding="utf-8").read()
+    assert a.replace(old, new) == b, f"src/{name} changed beyond the digest"
+EOF2
+    fail "$1: regeneration changed generated code, not only the digest"
+  echo "   regenerated: only the pinned digest changed"
+}
+
+say "5a. retyping PUT /conn/me/profile's profile (a generated operation) fails the drift gate"
 edited=$(copy edited)
 python3 -I - "$edited/../../../../../docs/openapi.json" <<'EOF'
 import json, sys
 path = sys.argv[1]
 doc = json.load(open(path))
-get = doc["paths"]["/api/v1/conn/me"]["get"]["responses"]["200"]["content"]["application/json"]
-profile = get["schema"]["properties"]["data"]["properties"]["profile"]["oneOf"][0]["properties"]
+put = doc["paths"]["/api/v1/conn/me/profile"]["put"]
+assert put["operationId"] == "conn-me-profile" and "x-orbit-http-only" not in put, "conn-me-profile is generated"
+body = put["responses"]["200"]["content"]["application/json"]
+profile = body["schema"]["properties"]["data"]["properties"]["profile"]["oneOf"][0]["properties"]
 assert profile["settings_version"]["type"] == "integer" and profile["updated_at"]["type"] == "string"
 profile["settings_version"] = {"type": "string"}
 profile["updated_at"] = {"type": "integer"}
@@ -433,39 +499,51 @@ say "5b. pinned and regenerated, the edit rejects the untouched bound fixture"
 repin "$edited"
 gen "$edited" "$negative_target-edited" >"$work/5b-gen.log" 2>&1 || { cat "$work/5b-gen.log"; fail "regeneration failed"; }
 types="$edited/src/types.rs"
-# The GET type took the edit; the PUT type, a separate schema, did not.
-python3 -I - "$types" <<'EOF' || fail "the edit did not reach the generated types as expected"
+# The PUT type took the edit. GET /conn/me is read with the Rust definition: nothing is generated
+# for it, before or after.
+python3 -I - "$crate/src/types.rs" "$types" <<'EOF' || fail "the edit did not reach the generated types as expected"
 import re, sys
-src = open(sys.argv[1]).read()
-def fields(name):
+before, after = (open(p).read() for p in sys.argv[1:3])
+def fields(src, name):
     body = re.search(r"pub struct %s \{(.*?)\n\}" % name, src, re.S).group(1)
     return dict(re.findall(r"pub (\w+): ([^,]+),", body))
-get, put = fields("ConnMeResponseDataProfile"), fields("ConnMeProfileResponseDataProfile")
-assert get["settings_version"] == "::std::string::String" and get["updated_at"] == "i64", get
-assert put["settings_version"] == "i64" and put["updated_at"] == "::std::string::String", put
-print("   ConnMeResponseDataProfile: settings_version String, updated_at i64; PUT type unchanged")
+was, put = fields(before, "ConnMeProfileResponseDataProfile"), fields(after, "ConnMeProfileResponseDataProfile")
+assert was["settings_version"] == "i64" and was["updated_at"] == "::std::string::String", was
+assert put["settings_version"] == "::std::string::String" and put["updated_at"] == "i64", put
+for src in (before, after):
+    assert not re.search(r"pub struct ConnMeResponse\b", src), "a type is generated for contract conn-me"
+print("   ConnMeProfileResponseDataProfile: settings_version String, updated_at i64; no generated ConnMeResponse")
 EOF
 if crate_tests "$edited" "$negative_target-edited" --no-fail-fast >"$work/5b.log" 2>&1; then
   fail "an incompatible schema passed the contract tests"
 fi
-exactly_failed 5b "$work/5b.log" conn_me_get_decodes_the_bound_contract \
-  'CONTRACT conn-me bound: ConnMe refused contracts/conn-me.json: status 200: invalid type: integer `1`, expected a string'
+exactly_failed 5b "$work/5b.log" conn_me_profile_put_decodes_the_bound_and_unbound_contract \
+  'CONTRACT conn-me-profile bound: ConnMeProfile refused contracts/conn-me.json: status 200: invalid type: integer `1`, expected a string'
 
-say "5c. a document that drops a generated operation fails the generator"
-dropped=$(copy dropped)
-python3 -I - "$dropped/../../../../../docs/openapi.json" <<'EOF'
+say "5c. a document that drops a generated or a contract operation fails the generator"
+# drop <name> <path> <method> <generator message>
+drop() {
+  local name=$1 path=$2 method=$3 message=$4 dir
+  dir=$(copy "$name")
+  python3 -I - "$dir/../../../../../docs/openapi.json" "$path" "$method" <<'EOF'
 import json, sys
-path = sys.argv[1]
-doc = json.load(open(path))
-del doc["paths"]["/api/v1/conn/me"]
-open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
+file, path, method = sys.argv[1:4]
+doc = json.load(open(file))
+del doc["paths"][path][method]
+if not doc["paths"][path]:
+    del doc["paths"][path]
+open(file, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
 EOF
-repin "$dropped"
-if gen "$dropped" "$negative_target-dropped" >"$work/5c.log" 2>&1; then
-  cat "$work/5c.log"; fail "a document without conn-me generated"
-fi
-grep -q "the document does not serve conn-me" "$work/5c.log" || { cat "$work/5c.log"; fail "5c failed for another reason"; }
-echo "   refused: $(grep -o 'the document does not serve conn-me' "$work/5c.log")"
+  repin "$dir"
+  if gen "$dir" "$negative_target-$name" >"$work/5c-$name.log" 2>&1; then
+    cat "$work/5c-$name.log"; fail "a document without $method $path generated"
+  fi
+  grep -qF "$message" "$work/5c-$name.log" || { cat "$work/5c-$name.log"; fail "5c ($name) failed for another reason"; }
+  echo "   refused: $message"
+}
+drop dropped /api/v1/conn/me/profile put "the document does not serve conn-me-profile;"
+drop dropped-wake "/api/v1/instances/{instance}/wake" post \
+  "the document does not serve instance-wake, which Conn reads with its Rust definition"
 
 say "5d. without the session's 502, the published statuses no longer match the Rust definition"
 no502=$(copy no502)
@@ -480,20 +558,7 @@ open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
 EOF2
 repin "$no502"
 gen "$no502" "$negative_target-no502" >"$work/5d-gen.log" 2>&1 || { cat "$work/5d-gen.log"; fail "regeneration failed"; }
-# Nothing is generated for a `contract` id: regenerated, only the pinned digest changes.
-python3 -I - "$crate/src" "$no502/src" "$(sha "$repo/docs/openapi.json")" "$(sha "$no502/../../../../../docs/openapi.json")" <<'EOF2' ||
-import os, sys
-before, after, old, new = sys.argv[1:5]
-def files(root):
-    return sorted(os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs)
-assert files(before) == files(after), "the regenerated src/ has other files"
-for name in files(before):
-    a = open(os.path.join(before, name), encoding="utf-8").read()
-    b = open(os.path.join(after, name), encoding="utf-8").read()
-    assert a.replace(old, new) == b, f"src/{name} changed beyond the digest"
-EOF2
-  fail "5d: regeneration changed generated code, not only the digest"
-echo "   regenerated: only the pinned digest changed"
+only_digest_changed 5d "$no502"
 if crate_tests "$no502" "$negative_target-no502" --no-fail-fast >"$work/5d.log" 2>&1; then
   fail "a document without the session's 502 passed the contract tests"
 fi
@@ -548,10 +613,55 @@ shape_env=()
 [ "${#jobs[@]}" = 0 ] || shape_env+=(CARGO_BUILD_JOBS=2)
 env "${shape_env[@]}" "$repo/contracts/gateway-openapi/check-shape.sh" >"$work/5g.log" 2>&1 ||
   { cat "$work/5g.log"; fail "check-shape.sh failed"; }
-for case in 0 1 2 3; do
+for case in 0 1 2 3 4; do
   grep -q "^== $case\. " "$work/5g.log" || { cat "$work/5g.log"; fail "check-shape.sh did not run case $case"; }
 done
 grep -qx '== gateway-openapi shape checks passed' "$work/5g.log" || { cat "$work/5g.log"; fail "check-shape.sh did not pass"; }
 sed -n 's/^\(   .*\)$/\1/p' "$work/5g.log"
+
+say "5h. without the wake's 422, the published statuses no longer match the Rust definition"
+no422=$(copy no422)
+python3 -I - "$no422/../../../../../docs/openapi.json" <<'EOF2'
+import json, sys
+path = sys.argv[1]
+doc = json.load(open(path))
+post = doc["paths"]["/api/v1/instances/{instance}/wake"]["post"]
+# A write that publishes x-orbit-http-only false: the flag does not exempt it from the check.
+assert post["operationId"] == "instance-wake" and post["x-orbit-http-only"] is False
+assert post["responses"]["422"], "the wake documents a 422"
+del post["responses"]["422"]
+open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
+EOF2
+repin "$no422"
+gen "$no422" "$negative_target-no422" >"$work/5h-gen.log" 2>&1 || { cat "$work/5h-gen.log"; fail "regeneration failed"; }
+only_digest_changed 5h "$no422"
+if crate_tests "$no422" "$negative_target-no422" --no-fail-fast >"$work/5h.log" 2>&1; then
+  fail "a document without the wake's 422 passed the contract tests"
+fi
+exactly_failed 5h "$work/5h.log" published_instance_wake_matches_its_rust_definition \
+  'CONTRACT instance-wake: published statuses [202, 403, 404, 409], Rust definition [202, 403, 404, 409, 422]'
+
+say "5i. a ConnMe field retyped in the document no longer matches the Rust wire type"
+retyped=$(copy retyped)
+python3 -I - "$retyped/../../../../../docs/openapi.json" <<'EOF2'
+import json, sys
+path = sys.argv[1]
+doc = json.load(open(path))
+get = doc["paths"]["/api/v1/conn/me"]["get"]
+assert get["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["data"] == \
+    {"$ref": "#/components/schemas/ConnMe"}, "GET /conn/me answers the ConnMe component"
+profile = doc["components"]["schemas"]["ConnMe"]["properties"]["profile"]["properties"]
+assert profile["settings_version"]["type"] == "integer"
+profile["settings_version"]["type"] = "string"
+open(path, "w").write(json.dumps(doc, indent=2, ensure_ascii=True) + "\n")
+EOF2
+repin "$retyped"
+gen "$retyped" "$negative_target-retyped" >"$work/5i-gen.log" 2>&1 || { cat "$work/5i-gen.log"; fail "regeneration failed"; }
+only_digest_changed 5i "$retyped"
+if crate_tests "$retyped" "$negative_target-retyped" --no-fail-fast >"$work/5i.log" 2>&1; then
+  fail "a document with a retyped ConnMe passed the contract tests"
+fi
+exactly_failed 5i "$work/5i.log" published_conn_me_schema_matches_the_rust_wire_type \
+  'CONTRACT ConnMe.profile.settings_version: published as string, Rust takes another type'
 
 say "gateway API contract checks passed"

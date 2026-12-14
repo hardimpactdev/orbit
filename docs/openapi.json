@@ -18047,7 +18047,8 @@
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
           }
-        }
+        },
+        "x-orbit-http-only": false
       }
     },
     "/api/v1/instances/{instance}/transfer": {
@@ -20527,48 +20528,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "type": "object",
-                      "required": [
-                        "name",
-                        "profile"
-                      ],
-                      "properties": {
-                        "name": {
-                          "type": "string",
-                          "description": "The calling node."
-                        },
-                        "profile": {
-                          "oneOf": [
-                            {
-                              "type": "object",
-                              "required": [
-                                "id",
-                                "name",
-                                "settings_version",
-                                "updated_at"
-                              ],
-                              "properties": {
-                                "id": {
-                                  "type": "integer"
-                                },
-                                "name": {
-                                  "type": "string"
-                                },
-                                "settings_version": {
-                                  "type": "integer"
-                                },
-                                "updated_at": {
-                                  "type": "string",
-                                  "format": "date-time"
-                                }
-                              }
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
-                        }
-                      }
+                      "$ref": "#/components/schemas/ConnMe"
                     }
                   }
                 }
@@ -20588,7 +20548,8 @@
               }
             }
           }
-        }
+        },
+        "x-orbit-http-only": false
       }
     },
     "/api/v1/conn/me/profile": {
@@ -25879,6 +25840,52 @@
           }
         },
         "description": "The calling node's held bearer session for a Conn Server."
+      },
+      "ConnMe": {
+        "type": "object",
+        "required": [
+          "name",
+          "profile"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The calling node."
+          },
+          "profile": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "id",
+              "name",
+              "settings_version",
+              "updated_at"
+            ],
+            "properties": {
+              "id": {
+                "type": "integer",
+                "description": "Profile ID."
+              },
+              "name": {
+                "type": "string",
+                "description": "Profile name."
+              },
+              "settings_version": {
+                "type": "integer",
+                "description": "The settings document's version."
+              },
+              "updated_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "UTC timestamp of the profile's last change."
+              }
+            },
+            "description": "The Conn profile the node is bound to, or null before it binds."
+          }
+        },
+        "description": "The calling node and the Conn profile it is bound to."
       },
       "GitHubToken": {
         "type": "object",

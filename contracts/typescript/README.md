@@ -15,7 +15,12 @@ permission, route or transport. It narrows what a caller may name:
 | --- | --- | --- |
 | `operation-show` `GET /api/v1/operations/{id}` | eligible | Read-only, redacted compact `input`, no secret-shaped field, published `"x-orbit-http-only": false`. |
 | `conn-environment-session` `GET /api/v1/conn/environments/{environment}/session` | denied | Published `"x-orbit-http-only": true`. Its `200` carries `access_token` (`Cache-Control: no-store`). Only its method and path are exported. A call is refused before any request. |
+| `instance-wake` `POST /api/v1/instances/{instance}/wake` | not callable | A write. It publishes `"x-orbit-http-only": false`, but the exporter takes reads only and refuses it if listed. |
+| `conn-me` `GET /api/v1/conn/me` | not callable | Publishes `"x-orbit-http-only": false`, but it is not on the allowlist. |
 | anything else | not callable | Not in the export. |
+
+`"x-orbit-http-only": false` makes an operation eligible to be listed, never exposed: only
+`ELIGIBLE` in `export.mjs` exposes one, and only a `GET`.
 
 The desktop bridge still forwards the session route to any `orbit.gateway` panel. This package
 does not close that path: only the desktop can (see the hand-back).
@@ -26,7 +31,8 @@ does not close that path: only the desktop can (see the hand-back).
   of `docs/openapi.json` as JSON values. It writes `gateway-bridge.export.ts` with the document's
   sha256. It refuses an eligible operation that does not publish `"x-orbit-http-only": false`
   (absent, `true` or not a boolean), or whose answers carry a secret-shaped field or set
-  `Cache-Control`. A denied operation must fail the same guard.
+  `Cache-Control`, and any eligible operation that is not a `GET`. A denied operation must fail
+  the same guard.
 - `src/schema.ts` derives TypeScript types (`Answer`, `AnswerWith`, `PathParams`) and a runtime
   check from that export. A JSON Schema keyword it does not handle becomes a type no value
   satisfies, so a type can never quietly widen to `unknown`. A schema of annotations alone
@@ -36,7 +42,8 @@ does not close that path: only the desktop can (see the hand-back).
   the schema and throws a `BridgeError` on anything else. Error messages never contain the answer.
 - `tests/types.ts` is the type check: the document's examples satisfy the derived types, and
   denied and incompatible shapes fail. `tests/bridge.test.mjs` exercises `call` against a fake
-  bridge with `contracts/conn-session.json`.
+  bridge with `contracts/conn-session.json`. `tests/exposure.mjs` checks that the export exposes
+  `operation-show` alone and lists what the allowlist keeps out.
 
 Plain TypeScript, with no native or Conn runtime. The only dependency is `typescript` 5.9.3, the
 version the bundled panels lock, used as a dev dependency.
@@ -52,13 +59,16 @@ node export.mjs                 # after docs/openapi.json changes
 
 `check.sh` runs these steps:
 
-1. Checks the export is current (digest and bytes).
+1. Checks the export is current (digest and bytes) and exposes exactly `operation-show`. It lists
+   the other operations that publish `"x-orbit-http-only": false` (`instance-wake`, `conn-me`).
 2. Runs `tsc`.
 3. Runs the runtime tests.
-4. Runs six negative checks on temp copies:
+4. Runs seven negative checks on temp copies:
    - A changed document fails the digest.
    - Retyping `Operation.created_at` fails `tsc` exactly on the two document examples.
    - Adding an `access_token` makes `operation-show` ineligible.
    - Dropping `operation-show` fails the export.
    - `operation-show` without `"x-orbit-http-only": false` (absent, `true`, a string) fails the export.
    - Listing `conn-environment-session` as eligible fails the export.
+   - Listing `instance-wake` as eligible fails the export as a write, although the document
+     publishes it with `"x-orbit-http-only": false`.

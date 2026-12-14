@@ -8,9 +8,10 @@ nckrtl/conn#227. The generator checks the pinned document. For a Gateway change,
 | --- | --- |
 | `openapi.source` | The Gateway document: Orbit's `docs/openapi.json` in this monorepo (path relative to this crate), and its pinned sha256. |
 | `operations.txt` | The operations Conn calls, by `operationId`. Plain ids are generated. `contract` lines name the ones Conn reads with their Rust definitions; nothing is generated for them. `unsupported` lines keep the ones the document no longer serves, with the reason. |
-| `CONTRACT.md` | How the 46 operations of release 2214 map onto Orbit's document (14 generated, 2 Rust contract, 30 unsupported), and what Conn code really calls. |
+| `CONTRACT.md` | How the 46 operations of release 2214 map onto Orbit's document (12 generated, 4 Rust contract, 30 unsupported), and what Conn code really calls. |
 | `src/types.rs` | Generated serde types (typify) for every schema those operations use. |
 | `src/ops.rs` | Generated: one struct per operation, implementing `GatewayOperation`, and `UNSUPPORTED_OPERATION_IDS`. |
+| `src/contract.rs` | Hand-written: the Rust-defined operations re-exported from `orbit-gateway-operations`, with their method, auth and filled-in path, for a client's own transport. `conn-orbit` sends `instance-wake` and `conn-me` with it. |
 | `src/held_session.rs` | Hand-written: the transport-free held-session read (`conn-environment-session`, then its `conn.session_hold` Operation through `operation-show`) that `conn-orbit` and `conn-server` drive. It uses the two operations' Rust definitions, not generated code. |
 | `tests/contract.rs` | The document against those Rust definitions: path, method, parameters, statuses, codes, bodies, examples, and the schemas' fields, required and nullable fields, types and enums. |
 | `src/bin/gen.rs` | The generator, behind the `gen` feature. |
@@ -51,16 +52,21 @@ one is not served at the method and path of its Rust definition.
 ## Operations defined in Rust
 
 `contract conn-environment-session` and `contract operation-show` in `operations.txt` name the
-operations the held-session read uses. Their definitions in `contracts/gateway-operations` give
+operations the held-session read uses; `contract instance-wake` and `contract conn-me` name the
+wake and node read `conn-orbit` sends. Their definitions in `contracts/gateway-operations` give
 the method, path, parameters, answers by status, error codes and wire types; the Gateway answers
 from the same values and the exporter writes them into `docs/openapi.json`. The generator writes
 nothing for them and lists them in `ops::CONTRACT_OPERATION_IDS`. `Operation`,
 `OperationEnvelope` and `ErrorResponse` are still generated for the other operations.
 
 The generator cannot see a document that drifts from those definitions, so `tests/contract.rs`
-does: `published_conn_environment_session_matches_its_rust_definition` and
-`published_operation_show_matches_its_rust_definition` compare each operation, and
-`published_session_schemas_match_the_rust_wire_types` compares the schemas with the wire types by
+does: `published_conn_environment_session_matches_its_rust_definition`,
+`published_operation_show_matches_its_rust_definition`,
+`published_instance_wake_matches_its_rust_definition` and
+`published_conn_me_matches_its_rust_definition` compare each operation
+(`every_contract_operation_is_checked_against_the_document` keeps that list complete), and
+`published_session_schemas_match_the_rust_wire_types` and
+`published_conn_me_schema_matches_the_rust_wire_type` compare the schemas with the wire types by
 decoding samples. A field must be required, nullable and typed alike in both, and every compared
 property must publish a `type`; a `oneOf` or an untyped property that constrains anything fails the
 test. A property that publishes only a `description` (`Operation.input`, `Operation.result`) is

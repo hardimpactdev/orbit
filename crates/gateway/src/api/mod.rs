@@ -45,6 +45,8 @@ mod secret_json_tests;
 mod tasks_extension_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod wake_and_me_tests;
 
 use axum::{
     Json,

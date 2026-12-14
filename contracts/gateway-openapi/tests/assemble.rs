@@ -6,8 +6,9 @@ use orbit_gateway_openapi::{
     ExportError, Fixtures, HTTP_ONLY, assemble, components, fragment, to_bytes,
 };
 use orbit_gateway_operations::{
-    Access, Auth, Body, ErrorBody, HeldSession, Method, OPERATIONS, Operation, OperationRecord,
-    Response, Schema, conn_environment_session as session, operation_show as show,
+    Access, Auth, Body, ConnMe, ErrorBody, HeldSession, Method, OPERATIONS, Operation,
+    OperationRecord, Response, Schema, conn_environment_session as session, conn_me,
+    instance_wake as wake, operation_show as show,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -16,6 +17,9 @@ const DOCUMENT: &[u8] = include_bytes!("../../../docs/openapi.json");
 const SESSION_FIXTURE: &str = include_str!("../../conn-session.json");
 const SESSION_PATH: &str = "/paths/~1api~1v1~1conn~1environments~1{environment}~1session/get";
 const SHOW_PATH: &str = "/paths/~1api~1v1~1operations~1{id}/get";
+const WAKE_PATH: &str = "/paths/~1api~1v1~1instances~1{instance}~1wake/post";
+const ME_PATH: &str = "/paths/~1api~1v1~1conn~1me/get";
+const ME_PROFILE_PATH: &str = "/paths/~1api~1v1~1conn~1me~1profile/put";
 
 fn fixtures() -> Fixtures {
     Fixtures::from_values([(
@@ -161,12 +165,22 @@ fn references_resolve_and_bodies_are_derived() {
     doc["components"]["responses"]
         .as_object_mut()
         .expect("responses")
-        .shift_remove("ValidationFailed");
+        .shift_remove("GatewayReleaseAutomation");
     assert_eq!(
         assemble_value(&doc).expect_err("dangling"),
         ExportError::Component(
-            "$ref #/components/responses/ValidationFailed does not resolve".into()
+            "$ref #/components/responses/GatewayReleaseAutomation does not resolve".into()
         )
+    );
+    // An owned operation's shared answer must exist.
+    let mut doc = document();
+    doc["components"]["responses"]
+        .as_object_mut()
+        .expect("responses")
+        .shift_remove("ValidationFailed");
+    assert_eq!(
+        assemble_value(&doc).expect_err("missing"),
+        ExportError::Component("components/responses/ValidationFailed is missing".into())
     );
     // A body may only name a derived schema: its shape has one author.
     const HAND_WRITTEN: Operation = Operation {
@@ -204,7 +218,12 @@ fn http_only_is_explicit_on_every_derived_operation() {
             "{at}"
         );
     }
-    let auth = [session::OPERATION.auth, show::OPERATION.auth];
+    let auth = [
+        session::OPERATION.auth,
+        show::OPERATION.auth,
+        wake::OPERATION.auth,
+        conn_me::OPERATION.auth,
+    ];
     assert_eq!(
         auth,
         [
@@ -214,6 +233,14 @@ fn http_only_is_explicit_on_every_derived_operation() {
             },
             Auth {
                 access: Access::WireGuardPeer,
+                http_only: false
+            },
+            Auth {
+                access: Access::ServingNodeGrant,
+                http_only: false
+            },
+            Auth {
+                access: Access::AnyNodeGrant,
                 http_only: false
             }
         ],
@@ -283,6 +310,8 @@ fn derived_schemas_agree_with_the_wire_types() {
     agrees::<OperationRecord>("Operation", &fixture["succeeded"]["answer"]["data"]);
     let refusal = json!({ "error": { "code": "c", "message": "m", "details": { "k": 1 } } });
     agrees::<ErrorBody>("ErrorResponse", &refusal);
+    let me: Value = serde_json::from_str(include_str!("../../conn-me.json")).expect("conn-me.json");
+    agrees::<ConnMe>("ConnMe", &me["bound"]["data"]);
     let derived = components();
     let names: Vec<&String> = derived.keys().collect();
     assert_eq!(
@@ -292,7 +321,8 @@ fn derived_schemas_agree_with_the_wire_types() {
             "OperationEnvelope",
             "Operation",
             "OperationStatus",
-            "ErrorResponse"
+            "ErrorResponse",
+            "ConnMe"
         ]
     );
     // A required field the Gateway writes as null keeps null in its type.
@@ -376,10 +406,14 @@ fn every_example_decodes_with_its_operation() {
                 );
                 let value = doc.pointer(&at).expect("example");
                 let bytes = serde_json::to_vec(value).expect("JSON");
-                let ok = if op.operation_id == session::OPERATION.operation_id {
-                    session::Answer::decode(r.status, &bytes).map(|_| ())
-                } else {
-                    show::decode(r.status, &bytes).map(|_| ())
+                let ok = match op.operation_id {
+                    "conn-environment-session" => {
+                        session::Answer::decode(r.status, &bytes).map(|_| ())
+                    }
+                    "operation-show" => show::decode(r.status, &bytes).map(|_| ()),
+                    "instance-wake" => wake::decode(r.status, &bytes).map(|_| ()),
+                    "conn-me" => conn_me::decode(r.status, &bytes).map(|_| ()),
+                    other => panic!("{other}: no reader"),
                 };
                 ok.unwrap_or_else(|err| panic!("{at}: {err}"));
             }
@@ -397,4 +431,74 @@ fn no_example_or_schema_carries_a_real_secret() {
         !show.contains("access_token"),
         "operation:show carries no token"
     );
+}
+
+/// The wake route keeps its shared parameters, the optional `Idempotency-Key` header among them,
+/// and every refusal the hand-written route documented.
+#[test]
+fn wake_keeps_its_parameters_and_refusals() {
+    let doc = document();
+    let wake = doc.pointer(WAKE_PATH).expect("wake");
+    assert_eq!(
+        wake["parameters"],
+        json!([
+            { "$ref": "#/components/parameters/InstanceId" },
+            { "$ref": "#/components/parameters/IdempotencyKey" }
+        ])
+    );
+    assert_eq!(
+        doc["components"]["parameters"]["IdempotencyKey"]["required"],
+        json!(false)
+    );
+    assert!(wake.get("requestBody").is_none(), "no body");
+    let statuses: Vec<&String> = wake["responses"]
+        .as_object()
+        .expect("responses")
+        .keys()
+        .collect();
+    assert_eq!(statuses, ["202", "403", "404", "409", "422"]);
+    assert_eq!(
+        wake["responses"]["202"]["content"]["application/json"]["schema"],
+        json!({ "$ref": "#/components/schemas/OperationEnvelope" })
+    );
+    assert_eq!(
+        wake["responses"]["422"],
+        json!({ "$ref": "#/components/responses/ValidationFailed" })
+    );
+}
+
+/// `conn:me` publishes the wire type the Gateway writes, and the bound answer of the hand-written
+/// `PUT /conn/me/profile` (the same body) keeps the same fields and types.
+#[test]
+fn conn_me_names_its_wire_type() {
+    let doc = document();
+    let me = doc.pointer(ME_PATH).expect("conn-me");
+    assert_eq!(
+        me["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["data"],
+        json!({ "$ref": "#/components/schemas/ConnMe" })
+    );
+    assert_eq!(
+        me["responses"]["409"]["description"],
+        json!("The conn extension is off (`extension.disabled`).")
+    );
+    assert!(me.get("parameters").is_none());
+    let derived = &doc["components"]["schemas"]["ConnMe"];
+    let put = doc
+        .pointer(&format!(
+            "{ME_PROFILE_PATH}/responses/200/content/application~1json/schema/properties/data"
+        ))
+        .expect("PUT stays hand-written");
+    assert!(put.get("$ref").is_none(), "PUT is not an exporter slot");
+    assert_eq!(derived["required"], put["required"]);
+    let put_profile = &put["properties"]["profile"]["oneOf"][0];
+    let profile = &derived["properties"]["profile"];
+    assert_eq!(profile["type"], json!(["object", "null"]));
+    assert_eq!(profile["required"], put_profile["required"]);
+    for (field, p) in put_profile["properties"].as_object().expect("fields") {
+        assert_eq!(profile["properties"][field]["type"], p["type"], "{field}");
+        assert_eq!(
+            profile["properties"][field]["format"], p["format"],
+            "{field}"
+        );
+    }
 }

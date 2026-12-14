@@ -80,27 +80,6 @@ pub struct ConnMeProfileResponseDataProfile {
     pub settings_version: i64,
     pub updated_at: ::std::string::String,
 }
-///`ConnMeResponse`
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
-pub struct ConnMeResponse {
-    pub data: ConnMeResponseData,
-}
-///`ConnMeResponseData`
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
-pub struct ConnMeResponseData {
-    ///The calling node.
-    pub name: ::std::string::String,
-    #[serde(deserialize_with = "::std::option::Option::deserialize")]
-    pub profile: ::std::option::Option<ConnMeResponseDataProfile>,
-}
-///`ConnMeResponseDataProfile`
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
-pub struct ConnMeResponseDataProfile {
-    pub id: i64,
-    pub name: ::std::string::String,
-    pub settings_version: i64,
-    pub updated_at: ::std::string::String,
-}
 ///`ConnProfileCreateRequest`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ConnProfileCreateRequest {
@@ -298,26 +277,6 @@ pub struct ErrorResponseError {
     pub details: ::serde_json::Map<::std::string::String, ::serde_json::Value>,
     ///Human-readable error description.
     pub message: ::std::string::String,
-}
-///`InstanceWakeResponse`
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
-#[serde(transparent)]
-pub struct InstanceWakeResponse(pub OperationEnvelope);
-impl ::std::ops::Deref for InstanceWakeResponse {
-    type Target = OperationEnvelope;
-    fn deref(&self) -> &OperationEnvelope {
-        &self.0
-    }
-}
-impl ::std::convert::From<InstanceWakeResponse> for OperationEnvelope {
-    fn from(value: InstanceWakeResponse) -> Self {
-        value.0
-    }
-}
-impl ::std::convert::From<OperationEnvelope> for InstanceWakeResponse {
-    fn from(value: OperationEnvelope) -> Self {
-        Self(value)
-    }
 }
 ///A Project's inner Orbit fleet. Only a staged default and the copies of a nested default run it; the Project's plain Instances stay plain. It names no command.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]

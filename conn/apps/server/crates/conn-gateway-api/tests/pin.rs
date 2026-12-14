@@ -2,14 +2,16 @@
 //! (`contract`) or marked unsupported, generated operations build requests and decode the
 //! Gateway's answers, and the Rust definitions Conn adopted decode the shared session fixture.
 
+use conn_gateway_api::contract;
 use conn_gateway_api::ops::{
-    CONTRACT_OPERATION_IDS, ConnEnvironmentUnregister, ConnMe, ConnMeProfile, ConnProfileCreate,
+    CONTRACT_OPERATION_IDS, ConnEnvironmentUnregister, ConnMeProfile, ConnProfileCreate,
     ConnProfileList, ConnProfileSettingsPatch, ConnProfileSettingsShow, OPERATION_IDS,
     OperationCancel, RealtimeAuth, RealtimeShow, UNSUPPORTED_OPERATION_IDS,
 };
 use conn_gateway_api::{AuthKind, DecodeError, GatewayOperation, Method, OPENAPI_SHA256, types};
 use orbit_gateway_operations::{
-    ErrorCode, OperationStatus, Reply, conn_environment_session as session, operation_show as show,
+    ErrorCode, OperationStatus, Reply, conn_environment_session as session, conn_me,
+    instance_wake as wake, operation_show as show,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -146,16 +148,18 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
             CONTRACT_OPERATION_IDS.len(),
             UNSUPPORTED_OPERATION_IDS.len()
         ),
-        (14, 2, 30),
+        (12, 4, 30),
         "generated, Rust contract and unsupported"
     );
     assert_eq!(
         CONTRACT_OPERATION_IDS,
         [
             session::OPERATION.operation_id,
-            show::OPERATION.operation_id
+            conn_me::OPERATION.operation_id,
+            wake::OPERATION.operation_id,
+            show::OPERATION.operation_id,
         ],
-        "the held-session read's two operations are the Rust definitions"
+        "the held-session read's two operations, the wake and the node read are the Rust definitions"
     );
     for id in CONTRACT_OPERATION_IDS {
         assert!(
@@ -202,8 +206,22 @@ fn builds_requests() {
         "/api/v1/operations/9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81/cancel",
         "path"
     );
-    assert_eq!(ConnMe.path(), "/api/v1/conn/me", "no parameters");
-    assert!(ConnMe.body().is_none(), "a GET sends no body");
+    assert_eq!(
+        (
+            contract::method(&conn_me::OPERATION),
+            contract::path(&conn_me::OPERATION, &[]).as_deref()
+        ),
+        (Method::Get, Some("/api/v1/conn/me")),
+        "no parameters"
+    );
+    assert_eq!(
+        (
+            contract::method(&wake::OPERATION),
+            contract::path(&wake::OPERATION, &["42"]).as_deref()
+        ),
+        (Method::Post, Some("/api/v1/instances/42/wake")),
+        "the Instance fills the path; the optional Idempotency-Key is a header"
+    );
 
     let unregister = ConnEnvironmentUnregister {
         environment: "env 1/x".to_owned(),
@@ -233,7 +251,8 @@ fn builds_requests() {
 fn every_route_authenticates_the_wireguard_peer() {
     // Orbit's document declares no bearer scheme for these routes. Permissions are the Gateway's.
     for auth in [
-        ConnMe::AUTH,
+        contract::auth(&conn_me::OPERATION),
+        contract::auth(&wake::OPERATION),
         ConnMeProfile::AUTH,
         OperationCancel::AUTH,
         RealtimeAuth::AUTH,
@@ -243,27 +262,37 @@ fn every_route_authenticates_the_wireguard_peer() {
     }
 }
 
+/// Decodes `GET /api/v1/conn/me`'s answer with its Rust definition (`conn_me`) and encodes it again.
+fn conn_me_round_trip(answer: &Value) -> Result<Value, String> {
+    match conn_me::decode(200, &bytes(answer)) {
+        Ok(Reply::Answer(me)) => Ok(conn_me::to_body(&me)),
+        Ok(Reply::Refusal(code, _)) => Err(format!("a refusal {}", code.code)),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// `GET /api/v1/conn/me` for an unbound node, decoded with its Rust definition.
 #[test]
 fn conn_me_get_decodes_the_unbound_contract() {
     let unbound = &conn_me_contract()["unbound"];
-    match round_trip::<ConnMe>(200, unbound) {
-        Ok(decoded) => assert_eq!(&decoded, unbound, "ConnMe keeps every unbound field"),
+    match conn_me_round_trip(unbound) {
+        Ok(decoded) => assert_eq!(&decoded, unbound, "conn_me keeps every unbound field"),
         Err(error) => {
-            panic!("CONTRACT conn-me unbound: ConnMe refused contracts/conn-me.json: {error}")
+            panic!("CONTRACT conn-me unbound: conn_me refused contracts/conn-me.json: {error}")
         }
     }
 }
 
-/// `GET /api/v1/conn/me` for a bound node, decoded with `ConnMe`, the type generated for that route.
-/// `contracts/check-gateway-api.sh` step 4b expects exactly this test to fail, with this message, when the
-/// document retypes the GET profile's fields.
+/// `GET /api/v1/conn/me` for a bound node, decoded with its Rust definition. The document's GET
+/// schema is exported from the same wire type, so `tests/contract.rs`
+/// (`published_conn_me_schema_matches_the_rust_wire_type`) catches a retyped document.
 #[test]
 fn conn_me_get_decodes_the_bound_contract() {
     let bound = &conn_me_contract()["bound"];
-    match round_trip::<ConnMe>(200, bound) {
-        Ok(decoded) => assert_eq!(&decoded, bound, "ConnMe keeps every bound field"),
+    match conn_me_round_trip(bound) {
+        Ok(decoded) => assert_eq!(&decoded, bound, "conn_me keeps every bound field"),
         Err(error) => {
-            panic!("CONTRACT conn-me bound: ConnMe refused contracts/conn-me.json: {error}")
+            panic!("CONTRACT conn-me bound: conn_me refused contracts/conn-me.json: {error}")
         }
     }
 }
@@ -285,7 +314,7 @@ fn conn_me_profile_put_decodes_the_bound_and_unbound_contract() {
     }
 }
 
-/// Both generated types refuse answers that break the contract. The broken values are wrong for any scalar
+/// The Rust definition and the generated PUT type refuse answers that break the contract. The broken values are wrong for any scalar
 /// type, so this test does not depend on how the document types a field.
 #[test]
 fn conn_me_types_refuse_broken_contract_answers() {
@@ -301,10 +330,10 @@ fn conn_me_types_refuse_broken_contract_answers() {
         let body = bytes(&contract["bound"]);
         assert!(
             matches!(
-                ConnMe::decode_success(200, &body),
-                Err(DecodeError::Json { status: 200, .. })
+                conn_me::decode(200, &body),
+                Err(orbit_gateway_operations::DecodeError::Body(200, _))
             ),
-            "ConnMe: {pointer} breaks the contract"
+            "conn_me: {pointer} breaks the contract"
         );
         assert!(
             matches!(
@@ -321,8 +350,7 @@ fn conn_me_types_refuse_broken_contract_answers() {
         .remove("profile");
     let body = bytes(&missing["unbound"]);
     assert!(
-        ConnMe::decode_success(200, &body).is_err()
-            && ConnMeProfile::decode_success(200, &body).is_err(),
+        conn_me::decode(200, &body).is_err() && ConnMeProfile::decode_success(200, &body).is_err(),
         "profile is required, null when unbound"
     );
 }
@@ -596,4 +624,71 @@ fn realtime_show_decodes_the_discovery_answer() {
     let decoded = RealtimeShow::decode_success(200, answer).expect("discovery decodes");
     assert!(decoded.data.url.is_none(), "no WSS URL configured");
     assert_eq!(decoded.data.subject, "orbit.events.>", "fleet subject");
+}
+
+/// `contracts/gateway-operations/tests/instance-wake.json` (synthetic): the running `instance.wake`
+/// Operation decodes with its Rust definition without losing a field, every documented `409` and
+/// `422` keeps its code, and an undocumented status, code or `200` is refused, never read as a wake.
+#[test]
+fn instance_wake_decodes_the_running_operation_and_its_refusals() {
+    let text = std::fs::read_to_string(format!(
+        "{ROOT}/../../../../../contracts/gateway-operations/tests/instance-wake.json"
+    ))
+    .expect("instance-wake.json");
+    let fixture: Value = serde_json::from_str(&text).expect("the fixture is JSON");
+    let status =
+        |case: &str| u16::try_from(fixture[case]["status"].as_u64().expect("status")).expect("u16");
+    let answer = |case: &str| bytes(&fixture[case]["answer"]);
+
+    match wake::decode(status("accepted"), &answer("accepted")) {
+        Ok(Reply::Answer(op)) => {
+            assert_eq!(op.status, OperationStatus::Running, "running");
+            assert_eq!(
+                wake::to_body(&op),
+                fixture["accepted"]["answer"],
+                "the Operation keeps every field"
+            );
+        }
+        other => panic!("CONTRACT instance-wake accepted: {other:?}"),
+    }
+    let cases: [(&str, ErrorCode); 5] = [
+        ("lifecycle_busy", wake::LIFECYCLE_BUSY),
+        ("lifecycle_conflict", wake::LIFECYCLE_CONFLICT),
+        ("release_unavailable", wake::RELEASE_UNAVAILABLE),
+        (
+            "idempotency_conflict",
+            orbit_gateway_operations::IDEMPOTENCY_CONFLICT,
+        ),
+        ("invalid_key", orbit_gateway_operations::VALIDATION_FAILED),
+    ];
+    for (case, expected) in cases {
+        match wake::decode(status(case), &answer(case)) {
+            Ok(Reply::Refusal(code, body)) => {
+                assert_eq!(*code, expected, "{case}");
+                assert_eq!(body.error.code, code.code, "{case}");
+            }
+            other => panic!("CONTRACT instance-wake {case}: {other:?}"),
+        }
+    }
+    let mut unlisted = fixture["lifecycle_busy"]["answer"].clone();
+    unlisted["error"]["code"] = json!("instance.some_future_code");
+    assert!(
+        matches!(
+            wake::decode(409, &bytes(&unlisted)),
+            Err(orbit_gateway_operations::DecodeError::UndocumentedCode(
+                409,
+                _
+            ))
+        ),
+        "an unlisted code is not one of the definition's"
+    );
+    for status in [200, 500, 503] {
+        assert!(
+            matches!(
+                wake::decode(status, &answer("accepted")),
+                Err(orbit_gateway_operations::DecodeError::UndocumentedStatus(s)) if s == status
+            ),
+            "{status} is not documented"
+        );
+    }
 }

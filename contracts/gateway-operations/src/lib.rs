@@ -6,25 +6,28 @@
 //! Conn's clients read the answers with the wire types beside it, and `orbit-gateway-openapi`
 //! derives the route's OpenAPI 3.1 operation from the same value.
 //!
-//! Only the routes migrated so far are here ([`conn_environment_session`], [`operation_show`]);
+//! Only the routes migrated so far are here ([`conn_environment_session`], [`operation_show`],
+//! [`instance_wake`], [`conn_me`]);
 //! every other route is still written by hand in `docs/openapi.json`. The body schemas these
 //! routes name are derived from the wire types ([`schema`], with the `schema` feature) and
 //! published as that document's components, which the remaining routes share. Shared parameters
-//! and answers (`ConnEnvironmentId`, `Forbidden`, `NotFound`) stay in the document and are named,
-//! never copied.
+//! and answers (`ConnEnvironmentId`, `InstanceId`, `IdempotencyKey`, `Forbidden`, `NotFound`,
+//! `ValidationFailed`) stay in the document and are named, never copied.
 //!
 //! No transport, retries or business rules: a definition says what the wire carries, not how to
 //! send it or when to read again.
 
 pub mod conn_environment_session;
+pub mod conn_me;
+pub mod instance_wake;
 pub mod operation_show;
 #[cfg(feature = "schema")]
 pub mod schema;
 mod wire;
 
 pub use wire::{
-    DecodeError, ErrorBody, ErrorDetail, HeldSession, OperationRecord, OperationStatus,
-    ProgressPhase, Reply, TokenType,
+    BoundProfile, ConnMe, DecodeError, ErrorBody, ErrorDetail, HeldSession, OperationRecord,
+    OperationStatus, ProgressPhase, Reply, TokenType,
 };
 
 /// The prefix the Gateway mounts every API route under.
@@ -34,6 +37,8 @@ pub const API_PREFIX: &str = "/api/v1";
 pub const OPERATIONS: &[&Operation] = &[
     &conn_environment_session::OPERATION,
     &operation_show::OPERATION,
+    &instance_wake::OPERATION,
+    &conn_me::OPERATION,
 ];
 
 /// An HTTP method.
@@ -94,7 +99,7 @@ pub struct Operation {
     pub tags: &'static [&'static str],
     /// Who may call the operation.
     pub auth: Auth,
-    /// Path and query parameters, in order.
+    /// Path, query and header parameters, in order.
     pub parameters: &'static [Parameter],
     /// Every documented answer, by ascending status.
     pub responses: &'static [Response],
@@ -143,6 +148,9 @@ pub enum Access {
     /// A registered WireGuard peer with a direct access grant to the node that serves the resource, or that
     /// node itself (`403 node_access.required` otherwise).
     ServingNodeGrant,
+    /// A registered WireGuard peer with Gateway authority or a direct access grant to any node
+    /// (`403 node_access.required` otherwise): the Gateway's collection scope.
+    AnyNodeGrant,
 }
 
 impl Access {
@@ -152,7 +160,7 @@ impl Access {
         match self {
             Self::Public => &[],
             Self::WireGuardPeer => &[PEER_IDENTITY_UNKNOWN, PEER_ORIGIN_FORBIDDEN],
-            Self::ServingNodeGrant => &[
+            Self::ServingNodeGrant | Self::AnyNodeGrant => &[
                 PEER_IDENTITY_UNKNOWN,
                 PEER_ORIGIN_FORBIDDEN,
                 NODE_ACCESS_REQUIRED,
@@ -194,6 +202,14 @@ impl Parameter {
             Self::Component { name, .. } | Self::Path { name, .. } => name,
         }
     }
+
+    /// Where the parameter is sent.
+    pub const fn location(&self) -> Location {
+        match self {
+            Self::Component { location, .. } => *location,
+            Self::Path { .. } => Location::Path,
+        }
+    }
 }
 
 /// Where a parameter is sent.
@@ -203,6 +219,8 @@ pub enum Location {
     Path,
     /// In the query string.
     Query,
+    /// In a request header.
+    Header,
 }
 
 impl Location {
@@ -211,6 +229,7 @@ impl Location {
         match self {
             Self::Path => "path",
             Self::Query => "query",
+            Self::Header => "header",
         }
     }
 }
@@ -323,6 +342,22 @@ pub const NODE_ACCESS_REQUIRED: ErrorCode = ErrorCode {
     code: "node_access.required",
 };
 
+/// `409 extension.disabled`: the extension that owns the route is switched off.
+pub const EXTENSION_DISABLED: ErrorCode = ErrorCode {
+    status: 409,
+    code: "extension.disabled",
+};
+/// `409 operation.idempotency_conflict`: the `Idempotency-Key` belongs to another request.
+pub const IDEMPOTENCY_CONFLICT: ErrorCode = ErrorCode {
+    status: 409,
+    code: "operation.idempotency_conflict",
+};
+/// `422 validation.failed`, the shared `ValidationFailed` answer.
+pub const VALIDATION_FAILED: ErrorCode = ErrorCode {
+    status: 422,
+    code: "validation.failed",
+};
+
 /// The shared `Forbidden` answer and its codes.
 pub(crate) const FORBIDDEN: Response = Response {
     status: 403,
@@ -340,6 +375,14 @@ pub(crate) const NOT_FOUND_RESPONSE: Response = Response {
     status: 404,
     body: Body::Component("NotFound"),
     codes: &[NOT_FOUND],
+    headers: &[],
+};
+
+/// The shared `ValidationFailed` answer.
+pub(crate) const VALIDATION_FAILED_RESPONSE: Response = Response {
+    status: 422,
+    body: Body::Component("ValidationFailed"),
+    codes: &[VALIDATION_FAILED],
     headers: &[],
 };
 
@@ -369,7 +412,11 @@ mod tests {
                     assert_eq!(c.status, r.status, "{} {}", op.name, c.code);
                 }
             }
-            for p in op.parameters {
+            for p in op
+                .parameters
+                .iter()
+                .filter(|p| p.location() == Location::Path)
+            {
                 assert!(
                     op.path.contains(&format!("{{{}}}", p.name())),
                     "{}: {} is in the path",

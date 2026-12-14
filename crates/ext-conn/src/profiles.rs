@@ -13,6 +13,7 @@ use orbit_extension::{
     ConnEnvironmentAccess, Host, Refusal,
     live::{self, Audience, LiveEvent, RecordId},
 };
+use orbit_gateway_operations::{BoundProfile, ConnMe, conn_me};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -120,12 +121,21 @@ async fn settings(host: &dyn Host, node: &str, mut p: Profile) -> Result<Value> 
     }))
 }
 
+/// `node` and the profile it is bound to, as `conn:me` defines its answer, `{"data": ConnMe}`.
 async fn caller_view(node: &str) -> Result<Value> {
     let profile = match store::binding(node).await? {
-        Some(id) => store::by_id(id).await?.as_ref().map(summary),
+        Some(id) => store::by_id(id).await?.map(|p| BoundProfile {
+            id: p.id,
+            name: p.name,
+            settings_version: p.version,
+            updated_at: p.updated_at,
+        }),
         None => None,
     };
-    Ok(json!({ "data": {"name": node, "profile": profile} }))
+    Ok(conn_me::to_body(&ConnMe {
+        name: node.to_owned(),
+        profile,
+    }))
 }
 
 /// `conn:me`: the calling node and the profile it is bound to (null before it binds).
@@ -134,7 +144,8 @@ pub(crate) async fn me(node: &str) -> Result<Value> {
 }
 
 /// `conn:me:profile`: binds a node to one profile, `{"profile_id": <id>, "node": <name>}`, replacing any earlier
-/// binding. `node` defaults to the caller. Only a Gateway admin binds: a device may only confirm the binding it has.
+/// binding, and answers what `conn:me` reads for that node. `node` defaults to the caller. Only a Gateway admin binds:
+/// a device may only confirm the binding it has.
 pub(crate) async fn bind(host: &dyn Host, viewer: Viewer<'_>, body: &Value) -> Result<Value> {
     let mut v = Validator::default();
     let node = match body.get("node") {

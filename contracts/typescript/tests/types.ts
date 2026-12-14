@@ -50,5 +50,7 @@ async function calls() {
   await call(bridge, "conn-environment-session", { environment: "env-default" });
   // @ts-expect-error operations outside the export cannot be named
   await call(bridge, "conn-me", {});
+  // @ts-expect-error the wake is a write: the export holds reads only
+  await call(bridge, "instance-wake", { instance: "12" });
 }
 void calls;

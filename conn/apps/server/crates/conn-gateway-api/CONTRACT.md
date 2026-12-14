@@ -5,10 +5,10 @@ Gateway). The crate now generates from Orbit's `docs/openapi.json` in this monor
 the Gateway embeds and serves. This file maps each of the 46 ids. `tests/pin.rs` fails when an
 id leaves without a decision.
 
-Summary: 14 generated, 2 Rust contract, 30 unsupported (46). Of the served 16, 14 keep their
-release 2214 route and 2 moved. The 2 Rust contract operations, `conn-environment-session` and
-`operation-show`, are read with their definitions in `contracts/gateway-operations`, not
-generated (`contract` in `operations.txt`). Of the unsupported, 5 are still called by Conn code
+Summary: 12 generated, 4 Rust contract, 30 unsupported (46). Of the served 16, 14 keep their
+release 2214 route and 2 moved. The 4 Rust contract operations, `conn-environment-session`,
+`operation-show`, `instance-wake` and `conn-me`, are read with their definitions in
+`contracts/gateway-operations`, not generated (`contract` in `operations.txt`). Of the unsupported, 5 are still called by Conn code
 (marked GAP); 25 have no caller. No endpoint was added to Orbit's document for Conn, and no
 permission changed. Every served route authenticates the WireGuard peer, as before.
 
@@ -30,7 +30,7 @@ permission changed. Every served route authenticates the WireGuard peer, as befo
 | `conn-managed-introspect` | `POST /api/v1/conn/managed/introspect` | none | managed bearer | unsupported: GAP: conn-server managed/gateway.rs posts /conn/managed/introspect |
 | `conn-managed-realtime` | `POST /api/v1/conn/managed/realtime` | none | managed bearer | unsupported: GAP: conn-server managed/gateway.rs posts /conn/managed/realtime |
 | `conn-managed-token-create` | `POST /api/v1/conn/environments/{environment}/managed-tokens` | none | peer | unsupported: no caller |
-| `conn-me` | `GET /api/v1/conn/me` | same | peer → peer | generated |
+| `conn-me` | `GET /api/v1/conn/me` | same | peer → peer | Rust contract |
 | `conn-me-profile` | `PUT /api/v1/conn/me/profile` | same | peer → peer | generated |
 | `conn-pairing-create` | `POST /api/v1/conn/environments/{environment}/pairings` | none | peer | unsupported: GAP: conn-server orbit_link.rs posts /conn/environments/{id}/pairings |
 | `conn-pairing-list` | `GET /api/v1/conn/environments/{environment}/pairings` | none | peer | unsupported: no caller |
@@ -53,7 +53,7 @@ permission changed. Every served route authenticates the WireGuard peer, as befo
 | `conn-thread-list` | `GET /api/v1/conn/threads` | none | peer | unsupported: no caller |
 | `conn-thread-record` | `POST /api/v1/conn/environments/{environment}/threads` | none | peer | unsupported: no caller |
 | `instance-complete` | `POST /api/v1/instances/{instance}/complete` | none | peer | unsupported: no caller |
-| `instance-wake` | `POST /api/v1/instances/{instance}/wake` | same | peer → peer | generated |
+| `instance-wake` | `POST /api/v1/instances/{instance}/wake` | same | peer → peer | Rust contract |
 | `operation-cancel` | `POST /api/v1/operations/{operation}/cancel` | same | peer → peer | generated |
 | `operation-show` | `GET /api/v1/operations/{operation}` | `GET /api/v1/operations/{id}` | peer → peer | Rust contract |
 | `project-list` | `GET /api/v1/projects` | same | peer → peer | generated |
@@ -84,11 +84,18 @@ permission changed. Every served route authenticates the WireGuard peer, as befo
 - `Operation` has `error_code` (string or null), which every Operation answer already carried.
 - `ADDED_FIELDS` is empty: its entries belonged to `conn-environment-list`.
 
-`conn-orbit` and `conn-server` now use the library without `gen`, but only for the held-session
-read (`conn-environment-session` and `operation-show`, through `src/held_session.rs`, on their
-Rust definitions). Their other Gateway calls still use hand-written decoders.
+`conn-orbit` and `conn-server` use the library without `gen` for the held-session read
+(`conn-environment-session` and `operation-show`, through `src/held_session.rs`, on their Rust
+definitions). `conn-orbit` also sends `instance-wake` (`OrbitFleetClient::wake_instance`) and
+`conn-me` (`OrbitProfileClient::me`) with their definitions (`src/contract.rs`: method and path)
+and reads each answer with the definition first. An answer the definition does not document (an
+older Gateway's node without `profile` or with its legacy `id`, `wireguard_ip` and
+`profile_channel`, another 2xx, an Operation state such as `waiting` or `interrupted`, an
+unlisted code, a body that is not the Gateway's) is read with the earlier hand-written decoder,
+with the same result as before; nothing is sent again, and no wake starts on its own. Their
+other Gateway calls still use hand-written decoders.
 
-## The two Rust contract operations
+## The Rust contract operations
 
 The definitions are stricter than the generated decoders were in these ways. The Gateway's
 answers meet them; `tests/contract.rs` proves the document and the definitions agree otherwise.

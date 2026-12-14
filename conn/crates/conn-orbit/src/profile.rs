@@ -20,7 +20,9 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use super::client::OrbitErrorReason;
-use super::gateway::{GatewayRequest, GatewayTransport, OrbitGateway};
+use super::gateway::{
+    GatewayRequest, GatewayResponse, GatewayTransport, OrbitGateway, contract_request,
+};
 mod panels;
 pub use panels::{
     PanelDriver, PanelItem, ProfilePanelEdit, ProfilePanelRow, ProfilePanelsSection,
@@ -898,48 +900,39 @@ impl OrbitProfileClient {
 
     async fn call<T: DeserializeOwned>(&self, request: GatewayRequest) -> ProfileResult<T> {
         let path = request.path.clone();
-        let response = self
-            .transport
-            .send(request)
-            .await
-            .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-        if !(200..300).contains(&response.status) {
-            let json = serde_json::from_str::<Value>(&response.body).unwrap_or(Value::Null);
-            let err_obj = json.get("error").and_then(Value::as_object);
-            let code = err_obj
-                .and_then(|e| e.get("code"))
-                .and_then(Value::as_str)
-                .unwrap_or("gateway.request_failed")
-                .to_owned();
-            if response.status == 409 && code == SETTINGS_VERSION_CONFLICT {
-                return Err(ProfileError::VersionConflict);
-            }
-            let message = err_obj
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .map_or_else(
-                    || format!("The Orbit Gateway answered {}.", response.status),
-                    ToOwned::to_owned,
-                );
-            return Err(ProfileError::Gateway {
-                code,
-                message,
-                status: response.status,
-            });
-        }
-        #[derive(Deserialize)]
-        struct Envelope<T> {
-            data: T,
-        }
-        serde_json::from_str::<Envelope<T>>(&response.body)
-            .map(|res| res.data)
-            .map_err(|_| invalid(&path))
+        let response = self.send(request).await?;
+        read_envelope(&path, response)
     }
 
-    /// `GET /me`
+    async fn send(&self, request: GatewayRequest) -> ProfileResult<GatewayResponse> {
+        self.transport
+            .send(request)
+            .await
+            .map_err(|err| ProfileError::Unreachable(err.to_string()))
+    }
+
+    /// `GET /conn/me`, sent and read with its Rust definition (`conn_me`).
     pub async fn me(&self) -> ProfileResult<OrbitNode> {
-        let data = self.call(GatewayRequest::get("/me")).await?;
-        decode_node(&data, "/me")
+        use conn_gateway_api::contract::{Reply, conn_me};
+        let request = contract_request(&conn_me::OPERATION, &[])
+            .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
+        let path = request.path.clone();
+        let response = self.send(request).await?;
+        match conn_me::decode(response.status, response.body.as_bytes()) {
+            Ok(Reply::Answer(me)) => {
+                let legacy = read_envelope::<Value>(&path, response).unwrap_or(Value::Null);
+                Ok(node_from_conn_me(me, &legacy))
+            }
+            Ok(Reply::Refusal(code, body)) => Err(ProfileError::Gateway {
+                code: code.code.to_owned(),
+                message: body.error.message,
+                status: response.status,
+            }),
+            // An answer the definition does not document: an older Gateway's node without
+            // `profile`, another 2xx, a code it does not list, a body that is not the Gateway's.
+            // Read exactly as before; nothing is sent again.
+            Err(_) => decode_node(&read_envelope(&path, response)?, &path),
+        }
     }
 
     /// `GET /profiles`
@@ -1158,33 +1151,87 @@ fn decode_profile(value: &Value, path: &str) -> ProfileResult<OrbitProfile> {
     })
 }
 
+/// The `data` of a success answer as `T`, or the Gateway's refusal as a [`ProfileError`].
+fn read_envelope<T: DeserializeOwned>(path: &str, response: GatewayResponse) -> ProfileResult<T> {
+    if !(200..300).contains(&response.status) {
+        let json = serde_json::from_str::<Value>(&response.body).unwrap_or(Value::Null);
+        let err_obj = json.get("error").and_then(Value::as_object);
+        let code = err_obj
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str)
+            .unwrap_or("gateway.request_failed")
+            .to_owned();
+        if response.status == 409 && code == SETTINGS_VERSION_CONFLICT {
+            return Err(ProfileError::VersionConflict);
+        }
+        let message = err_obj
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .map_or_else(
+                || format!("The Orbit Gateway answered {}.", response.status),
+                ToOwned::to_owned,
+            );
+        return Err(ProfileError::Gateway {
+            code,
+            message,
+            status: response.status,
+        });
+    }
+    #[derive(Deserialize)]
+    struct Envelope<T> {
+        data: T,
+    }
+    serde_json::from_str::<Envelope<T>>(&response.body)
+        .map(|res| res.data)
+        .map_err(|_| invalid(path))
+}
+
 fn decode_node(value: &Value, path: &str) -> ProfileResult<OrbitNode> {
     let obj = value.as_object().ok_or_else(|| invalid(path))?;
     let profile = match obj.get("profile") {
         None | Some(Value::Null) => None,
         Some(other) => Some(decode_profile(other, path)?),
     };
-    let profile_channel = obj
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid(path))?
+        .to_owned();
+    Ok(with_legacy_identity(name, profile, value))
+}
+
+/// The node `GET /conn/me`'s definition decoded, with the identity fields an older Gateway sent
+/// beside it (`legacy` is the answer's `data`).
+fn node_from_conn_me(me: conn_gateway_api::contract::ConnMe, legacy: &Value) -> OrbitNode {
+    let profile = me.profile.map(|p| OrbitProfile {
+        id: p.id,
+        name: p.name,
+        settings_version: p.settings_version,
+        updated_at: p.updated_at,
+    });
+    with_legacy_identity(me.name, profile, legacy)
+}
+
+/// A node with the `id`, `wireguard_ip` and `profile_channel` an older Gateway sent in `data`.
+/// Orbit's current `/conn/me` sends none of them: `0`, `""` and `None`.
+fn with_legacy_identity(name: String, profile: Option<OrbitProfile>, data: &Value) -> OrbitNode {
+    let profile_channel = data
         .get("profile_channel")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    Ok(OrbitNode {
-        id: obj.get("id").and_then(Value::as_i64).unwrap_or_default(),
-        name: obj
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid(path))?
-            .to_owned(),
-        wireguard_ip: obj
+    OrbitNode {
+        id: data.get("id").and_then(Value::as_i64).unwrap_or_default(),
+        name,
+        wireguard_ip: data
             .get("wireguard_ip")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
         profile,
         profile_channel,
-    })
+    }
 }
 
 fn decode_string_vec(value: Option<&Value>, path: &str) -> ProfileResult<Vec<String>> {
@@ -2167,6 +2214,127 @@ mod tests {
                 "{answer}"
             );
         }
+    }
+
+    /// `GET /conn/me` answers from older and newer Gateways: extra fields, a missing `profile`,
+    /// and the legacy node `id`, `wireguard_ip` and `profile_channel` a Gateway once sent.
+    #[tokio::test]
+    async fn me_reads_older_and_newer_gateway_answers() {
+        let home = OrbitProfile {
+            id: 1,
+            name: "home".to_owned(),
+            settings_version: 1,
+            updated_at: "2026-12-01T09:30:00+00:00".to_owned(),
+        };
+        let node = |id, ip: &str, profile: Option<OrbitProfile>, channel: Option<&str>| OrbitNode {
+            id,
+            name: "phone".to_owned(),
+            wireguard_ip: ip.to_owned(),
+            profile,
+            profile_channel: channel.map(str::to_owned),
+        };
+        let cases = [
+            // No `profile` at all: an older Gateway, read as unbound.
+            (json!({"data": {"name": "phone"}}), node(0, "", None, None)),
+            // Extra fields at every level, including inside the profile.
+            (
+                json!({"data": {"name": "phone", "kind": "phone", "profile": {
+                    "id": 1, "name": "home", "settings_version": 1,
+                    "updated_at": "2026-12-01T09:30:00+00:00", "owner": "x"
+                }}, "meta": {"v": 2}}),
+                node(0, "", Some(home.clone()), None),
+            ),
+            // The legacy identity fields and the profile channel, kept as sent (channel trimmed).
+            (
+                json!({"data": {"id": 7, "name": "phone", "wireguard_ip": "10.44.0.9",
+                    "profile": null, "profile_channel": " private-conn-profile.k1 "}}),
+                node(7, "10.44.0.9", None, Some("private-conn-profile.k1")),
+            ),
+            // Legacy fields of the wrong type or a blank channel read as absent, not as a failure.
+            (
+                json!({"data": {"id": "7", "name": "phone", "wireguard_ip": 9,
+                    "profile": null, "profile_channel": "  "}}),
+                node(0, "", None, None),
+            ),
+        ];
+        for (body, expected) in cases {
+            let client = OrbitProfileClient::new(contract_gateway(&[&body]));
+            assert_eq!(client.me().await.expect("decodes"), expected, "{body}");
+        }
+    }
+
+    /// `GET /conn/me` refusals keep their status, code and message; an unknown status or a body
+    /// that is not a node is never read as one, and nothing is sent again.
+    #[tokio::test]
+    async fn me_refusals_and_unknown_answers_keep_their_errors() {
+        let refusal =
+            |code: &str| json!({"error": {"code": code, "message": format!("{code} message")}});
+        let gateway = |status, code: &str| ProfileError::Gateway {
+            code: code.to_owned(),
+            message: format!("{code} message"),
+            status,
+        };
+        let invalid = ProfileError::InvalidResponse {
+            path: "/me".to_owned(),
+        };
+        let cases = [
+            (
+                403,
+                refusal("peer.identity_unknown"),
+                gateway(403, "peer.identity_unknown"),
+            ),
+            (
+                403,
+                refusal("node_access.required"),
+                gateway(403, "node_access.required"),
+            ),
+            (
+                409,
+                refusal("extension.disabled"),
+                gateway(409, "extension.disabled"),
+            ),
+            (
+                409,
+                refusal("conn.future_code"),
+                gateway(409, "conn.future_code"),
+            ),
+            (404, refusal("not_found"), gateway(404, "not_found")),
+            (
+                500,
+                json!("upstream"),
+                ProfileError::Gateway {
+                    code: "gateway.request_failed".to_owned(),
+                    message: "The Orbit Gateway answered 500.".to_owned(),
+                    status: 500,
+                },
+            ),
+            (200, json!({"node": {"name": "phone"}}), invalid.clone()),
+            (200, json!({"data": ["phone"]}), invalid.clone()),
+            (
+                200,
+                json!({"data": {"name": "phone", "profile": {"id": 1}}}),
+                invalid.clone(),
+            ),
+            (
+                200,
+                json!({"data": {"name": "phone", "profile": "home"}}),
+                invalid.clone(),
+            ),
+        ];
+        for (status, body, expected) in cases {
+            let gateway = contract_gateway_with(&[(status, &body)]);
+            let client = OrbitProfileClient::new(Arc::clone(&gateway) as Arc<dyn GatewayTransport>);
+            assert_eq!(client.me().await.unwrap_err(), expected, "{status} {body}");
+            assert_eq!(
+                gateway.sent.lock().unwrap().len(),
+                1,
+                "never sent again: {status} {body}"
+            );
+        }
+        assert_eq!(
+            gateway(403, "peer.identity_unknown").reason(),
+            OrbitErrorReason::NotANode
+        );
     }
 
     /// The profile and settings answers in the monorepo's `contracts/conn-profiles.json`, which Orbit's HTTP tests

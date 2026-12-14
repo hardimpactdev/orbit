@@ -3,18 +3,16 @@
 //! One struct per Gateway operation in `operations.txt`.
 
 /// sha256 of the Gateway document this code comes from (`openapi.source`).
-pub const OPENAPI_SHA256: &str = "ee96d5f4507905c7531bad85741c7c0505380b9cc3852215e022024eb7a3df32";
+pub const OPENAPI_SHA256: &str = "5f7cb8c0bca37d7e0a38d3d363fec93fbbcb332d24e030facc74e1e8f13a7bda";
 /// The `operationId` of every generated operation.
 pub const OPERATION_IDS: &[&str] = &[
     "conn-environment-register",
     "conn-environment-unregister",
-    "conn-me",
     "conn-me-profile",
     "conn-profile-create",
     "conn-profile-list",
     "conn-profile-settings-patch",
     "conn-profile-settings-show",
-    "instance-wake",
     "operation-cancel",
     "project-list",
     "realtime-auth",
@@ -24,6 +22,8 @@ pub const OPERATION_IDS: &[&str] = &[
 /// Operations Conn reads with their Rust definitions in `orbit-gateway-operations` (`contract` in operations.txt). Nothing is generated for them.
 pub const CONTRACT_OPERATION_IDS: &[&str] = &[
     "conn-environment-session",
+    "conn-me",
+    "instance-wake",
     "operation-show",
 ];
 /// Operations Conn used that the Gateway document does not serve: `(operationId, why)`. Nothing is generated for them.
@@ -147,41 +147,6 @@ impl crate::GatewayOperation for ConnEnvironmentUnregister {
     }
     fn body(&self) -> Option<&Self::Body> {
         self.body.as_ref()
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            200 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`GET /api/v1/conn/me`: Show the calling node and its Conn profile
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ConnMe;
-impl crate::GatewayOperation for ConnMe {
-    const ID: &'static str = "conn-me";
-    const METHOD: crate::Method = crate::Method::Get;
-    const PATH_TEMPLATE: &'static str = "/api/v1/conn/me";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[200];
-    const ERROR_STATUSES: &'static [u16] = &[403, 409];
-    type Body = crate::NoBody;
-    type Success = crate::types::ConnMeResponse;
-    type Error = crate::types::ErrorResponse;
-    fn path(&self) -> String {
-        "/api/v1/conn/me".to_owned()
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        None
     }
     fn decode_success(
         status: u16,
@@ -383,52 +348,6 @@ impl crate::GatewayOperation for ConnProfileSettingsShow {
     ) -> Result<Self::Success, crate::DecodeError> {
         match status {
             200 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`POST /api/v1/instances/{instance}/wake`: Wake a sleeping Instance
-#[derive(Debug, Clone)]
-pub struct InstanceWake {
-    /// Numeric Instance ID.
-    pub instance: i64,
-    /// Optional replay key (1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-`). Replaying the same key, command, target and input returns the original Operation (HTTP 202) or Cluster response (HTTP 200 or 201). Reusing a key with a different target or input returns HTTP 409. WebSocket registry commands also refuse reuse across commands.
-    pub idempotency_key: Option<String>,
-}
-impl crate::GatewayOperation for InstanceWake {
-    const ID: &'static str = "instance-wake";
-    const METHOD: crate::Method = crate::Method::Post;
-    const PATH_TEMPLATE: &'static str = "/api/v1/instances/{instance}/wake";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[202];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409, 422];
-    type Body = crate::NoBody;
-    type Success = crate::types::InstanceWakeResponse;
-    type Error = crate::types::ErrorResponse;
-    fn path(&self) -> String {
-        format!(
-            "/api/v1/instances/{}/wake", crate ::encode_component(& self.instance
-            .to_string())
-        )
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        [self.idempotency_key.as_ref().map(|value| ("Idempotency-Key", value.clone()))]
-            .into_iter()
-            .flatten()
-            .collect()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        None
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            202 => crate::decode_json(status, body),
             _ => Err(crate::DecodeError::UnexpectedStatus(status)),
         }
     }
