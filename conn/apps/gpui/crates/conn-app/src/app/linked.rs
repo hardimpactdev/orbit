@@ -163,6 +163,21 @@ struct PendingChild {
     generation: u64,
 }
 
+/// A held-session read `pair_linked` started. Dropping it, when the environment is no longer
+/// wanted or the primary connection changes, stops the read and its polls; only the attempt still
+/// held when the read ends may settle it.
+#[derive(Debug)]
+struct PendingPairing {
+    attempt: u64,
+    read: tokio::task::AbortHandle,
+}
+
+impl Drop for PendingPairing {
+    fn drop(&mut self) {
+        self.read.abort();
+    }
+}
+
 /// A thread opened by an environment-qualified link or launch before its shell row arrives.
 struct OpenedThread {
     id: String,
@@ -189,8 +204,10 @@ pub(super) struct LinkedEnvironments {
     save_armed: bool,
     origins: Origins,
     set: Option<EnvironmentSet>,
-    /// Environments a pairing is being minted for.
-    pairing: HashSet<String>,
+    /// Environments a held session is being read for, with the read ([`PendingPairing`]).
+    pairing: HashMap<String, PendingPairing>,
+    /// Counts the pairings started, so a read settles only its own attempt.
+    pair_attempts: u64,
     pair_attempted_at_ms: HashMap<String, i64>,
     /// Environments whose last pairings failed, for their backoff ([`PairFailure`]).
     pair_failures: HashMap<String, PairFailure>,
@@ -2200,22 +2217,7 @@ impl ConnApp {
 
         // The primary environment is listed by its own connection.
         let mut changed = linking_enabled && self.linked.shells.remove(&primary_id);
-        for environment_id in &plan.disconnect {
-            if self.linked.pairing.remove(environment_id) {
-                continue;
-            }
-            if let Some(set) = self.linked.set.as_mut() {
-                set.disconnect(environment_id);
-                self.stop_engine(environment_id);
-            }
-            self.linked.statuses.remove(environment_id);
-            self.forget_connection(Some(environment_id));
-            // An asleep or unreachable environment keeps listing its saved threads; one the user
-            // switched off does not list at all.
-            if !self.linked.settings.is_enabled(environment_id) {
-                changed |= self.linked.shells.remove(environment_id);
-            }
-        }
+        changed |= self.drop_unwanted_linked(&plan.disconnect);
         let verdict = self.orbit.sessions.reconcile_gone(
             self.linked
                 .shells
@@ -2242,6 +2244,7 @@ impl ConnApp {
             self.linked.settings.disabled.remove(environment_id);
             self.linked.settings.instances.remove(environment_id);
             self.linked.pair_failures.remove(environment_id);
+            self.linked.pairing.remove(environment_id);
             if let Some(store) = &self.linked.store {
                 store.remove_shell(environment_id);
             }
@@ -2294,6 +2297,45 @@ impl ConnApp {
         }
     }
 
+    /// Drops the environments the plan no longer wants: a pairing still reading is dropped, which
+    /// stops its read, and a held connection disconnects. Returns whether a shell went.
+    fn drop_unwanted_linked(&mut self, disconnect: &[String]) -> bool {
+        let mut changed = false;
+        for environment_id in disconnect {
+            if self.linked.pairing.remove(environment_id).is_some() {
+                // The read stopped before it answered: it is no attempt to wait out, so the
+                // environment, listed again, reads a new session at once. A failure's backoff
+                // stays.
+                self.linked.pair_attempted_at_ms.remove(environment_id);
+                continue;
+            }
+            if let Some(set) = self.linked.set.as_mut() {
+                set.disconnect(environment_id);
+                self.stop_engine(environment_id);
+            }
+            self.linked.statuses.remove(environment_id);
+            self.forget_connection(Some(environment_id));
+            // An asleep or unreachable environment keeps listing its saved threads; one the user
+            // switched off does not list at all.
+            if !self.linked.settings.is_enabled(environment_id) {
+                changed |= self.linked.shells.remove(environment_id);
+            }
+        }
+        changed
+    }
+
+    /// Test helper: drops what the planner no longer wants, as `sync_linked_environments` does
+    /// with Orbit sync on (it is off in tests), e.g. after a fleet update.
+    #[cfg(test)]
+    pub(crate) fn drop_unplanned_for_test(&mut self) {
+        let saved: HashSet<String> = self.orbit.sessions.sessions.keys().cloned().collect();
+        let targets = self.linked_targets();
+        let plan = self.linked_plan(&targets, &self.primary_environment_id(), &saved, now_ms());
+        if self.drop_unwanted_linked(&plan.disconnect) {
+            self.remerge_linked_shells();
+        }
+    }
+
     /// Every server the Orbit fleet lists: Nodes, then Instances.
     fn linked_targets(&self) -> Vec<conn_desktop::orbit::OrbitServerTarget> {
         self.orbit
@@ -2319,7 +2361,7 @@ impl ConnApp {
             .as_ref()
             .map(|set| set.environment_ids().into_iter().collect())
             .unwrap_or_default();
-        held.extend(self.linked.pairing.iter().cloned());
+        held.extend(self.linked.pairing.keys().cloned());
         let opt_in: HashSet<String> = self.linked.settings.instances.iter().cloned().collect();
         let disabled: HashSet<String> = self.linked.settings.disabled.iter().cloned().collect();
         let demand = self.linked_demand();
@@ -2378,17 +2420,37 @@ impl ConnApp {
 
     /// Retrieves the held session for `environment_id`, then connects with it.
     fn pair_linked(&mut self, environment_id: String, label: String, cx: &mut Context<'_, Self>) {
-        self.linked.pairing.insert(environment_id.clone());
         self.linked
             .pair_attempted_at_ms
             .insert(environment_id.clone(), now_ms());
         let generation = self.connection_gen;
+        self.linked.pair_attempts = self.linked.pair_attempts.wrapping_add(1);
+        let attempt = self.linked.pair_attempts;
+        let task = crate::live::RT.spawn(crate::orbit_sync::orbit_held_session(
+            environment_id.clone(),
+        ));
+        // Replacing an older pairing of this environment drops it, which stops its read.
+        self.linked.pairing.insert(
+            environment_id.clone(),
+            PendingPairing {
+                attempt,
+                read: task.abort_handle(),
+            },
+        );
         cx.spawn(async move |this, cx| {
-            let task = crate::live::RT.spawn(crate::orbit_sync::orbit_held_session(
-                environment_id.clone(),
-            ));
             let outcome = task.await;
             let _ = this.update(cx, |app, cx| {
+                // A read whose pairing was dropped or replaced since settles nothing: not the
+                // session store, the backoff, the connection or a newer pairing of the same
+                // environment.
+                if app
+                    .linked
+                    .pairing
+                    .get(&environment_id)
+                    .is_none_or(|pending| pending.attempt != attempt)
+                {
+                    return;
+                }
                 app.linked.pairing.remove(&environment_id);
                 if app.connection_gen != generation {
                     return;
@@ -2539,7 +2601,7 @@ impl ConnApp {
     /// Test helper: whether a held-session read for `environment_id` is in flight.
     #[cfg(test)]
     pub(crate) fn pairing_for_test(&self, environment_id: &str) -> bool {
-        self.linked.pairing.contains(environment_id)
+        self.linked.pairing.contains_key(environment_id)
     }
 
     /// Test helper: how many pairings of `environment_id` failed in a row, if any.
