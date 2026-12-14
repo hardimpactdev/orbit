@@ -17,8 +17,9 @@
 // 3. The two stub logs are compared: argv, the environment the child got (relative to the
 //    parent's), and every stdin frame in order (method and params; request ids renumbered).
 //
-// Differences listed in KNOWN (with the reason) are reported but do not fail the check. Any
-// other difference exits 1. An incomplete comparison exits 2, even if a difference was found.
+// RAW rows retain product and harness differences alongside the checked payloads.
+// KNOWN lists pre-existing exceptions. Any open difference exits 1. Incomplete
+// comparisons exit 2, even when differences have already been found.
 
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
@@ -27,6 +28,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
+import { contextKeys, matchesInstruction } from "./context-comparison.mjs";
 import { exampleBinary } from "../../../tools/check-binaries.mjs";
 import {
   t3Root,
@@ -960,7 +962,7 @@ const processes = (log) => {
   const out = [];
   const auxiliary = new Map();
   for (const entry of log) {
-    if (entry.kind === "start") out.push({ start: entry, frames: [], childReads: [], extra: [], missing: [], end: [] });
+    if (entry.kind === "start") out.push({ start: entry, frames: [], childReads: [], extra: [], missing: [], exits: [], end: [] });
     // An old stub can still log its shutdown after the resumed process starts.
     const current = out.find((p) => p.start.pid === entry.pid);
     if (current === undefined) continue;
@@ -982,6 +984,7 @@ const processes = (log) => {
       if (at !== -1) current.frames.splice(at, 1);
       current.childReads.push(entry.frame);
     }
+    if (entry.kind === "runtime_exit") current.exits.push(entry.status);
     if (entry.kind === "extra") current.extra.push(entry.frame);
     if (entry.kind === "missing") current.missing.push(entry.expected);
     if (entry.kind === "alive") current.lastAlive = entry.afterMs;
@@ -1131,33 +1134,110 @@ const diffPaths = (a, b, path = "") => {
   return [{ path: path || "<root>", ts: a, rust: b }];
 };
 
-function* frameDiffs(scenario, x, y) {
-  yield* diffPaths(x.params ?? x.result, y.params ?? y.result);
-  if (!SCENARIOS[scenario.name]?.mcp || x.method !== "thread/start") return;
-
-  // Keep the raw name differences. Only compare the two fixture roles when
-  // neither entry already has a same-name counterpart.
-  const ts = x.params?.config ?? {};
-  const rust = y.params?.config ?? {};
-  for (const suffix of ["", "-direct"]) {
-    const a = `mcp_servers.t3-code${suffix}`;
-    const b = `mcp_servers.conn${suffix}`;
-    if (!Object.hasOwn(ts, a) || !Object.hasOwn(rust, b)) continue;
-    if (Object.hasOwn(ts, b) || Object.hasOwn(rust, a)) continue;
-    const path = `config.${a}/conn${suffix}`;
-    for (const d of diffPaths(ts[a], rust[b], path)) {
-      // A missing or shorter list must still show a missing delegate_task
-      // separately from the different names of the wait tool.
-      const { ts: left = [], rust: right = [] } = d;
-      if (d.path === `${path}.enabled_tools` && Array.isArray(left) && Array.isArray(right) && (left.length || right.length)) {
-        for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
-          yield* diffPaths(left[i], right[i], `${d.path}[${i}]`);
-        }
-      } else {
-        yield d;
-      }
-    }
+// Only the two fresh MCP fixtures use this comparison. Both harnesses
+// have private prefixes. Match the entire parent PATH before the suffix.
+const launchPath = (child, parent) => {
+  if (child.HOME === parent.HOME) {
+    if (child.PATH === parent.PATH) return "inherited";
+    if (child.PATH === `${parent.PATH}:${parent.HOME}/.local/bin`) return "appended";
   }
+  return "unexpected";
+};
+
+const freshMcp = (scenario) => SCENARIOS[scenario.name]?.mcp && !scenario.recording;
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function* serverDiffs(ts, rust, path, direct) {
+  const list = direct ? "enabled_tools" : "disabled_tools";
+  if (!isObject(ts) || !isObject(rust)) {
+    yield { path, ts, rust };
+    return;
+  }
+  const { [list]: a = [], ...left } = ts;
+  const { [list]: b = [], ...right } = rust;
+  yield* diffPaths(left, right, path);
+  if (!Array.isArray(a) || !Array.isArray(b)) {
+    yield { path: `${path}.${list}`, ts: a, rust: b };
+    return;
+  }
+  // Only the wait tool in the first slot changes name. Even identical lists
+  // are wrong if one side started using the other product's tool.
+  const raw = a[0] === "t3_thread_wait" && b[0] === "conn_thread_wait" ? "Conn wait tool" : undefined;
+  yield { path: `${path}.${list}[0]`, ts: a[0], rust: b[0], raw };
+  for (let i = 1; i < Math.max(a.length, b.length); i += 1) {
+    yield* diffPaths(a[i], b[i], `${path}.${list}[${i}]`);
+  }
+}
+
+function* contextDiffs(ts, rust, path, key, device) {
+  if (!isObject(ts) || !isObject(rust)) {
+    yield { path, ts, rust };
+    return;
+  }
+  const { value: a, ...left } = ts;
+  const { value: b, ...right } = rust;
+  yield* diffPaths(left, right, path);
+  if (left.kind === right.kind && left.kind !== "application") {
+    yield { path: `${path}.kind`, ts: left.kind, rust: right.kind };
+  }
+  const valid = (v) => typeof v === "string" && v.length > 0 && Buffer.byteLength(v) <= 4000;
+  if (!valid(a) || !valid(b) || !matchesInstruction(key, a, b, device)) {
+    yield { path: `${path}.value`, ts: a, rust: b };
+  }
+}
+
+function* frameDiffs(scenario, x, y) {
+  if (!freshMcp(scenario)) {
+    yield* diffPaths(x.params ?? x.result, y.params ?? y.result);
+    return;
+  }
+  // Compare the envelope too, including error replies and request vs notification.
+  const { params: a, ...left } = x;
+  const { params: b, ...right } = y;
+  yield* diffPaths(left, right, "frame");
+  const servers = x.method === "thread/start";
+  const context = x.method === "turn/start";
+  if (!servers && !context) {
+    for (const d of diffPaths(a, b)) {
+      if (x.method === "initialize" && d.path === "clientInfo.version" &&
+          !Object.hasOwn(a, d.path) && !Object.hasOwn(b, d.path)) {
+        d.raw = "client identity metadata, checked against each declaration";
+      }
+      yield d;
+    }
+    return;
+  }
+
+  const field = servers ? "config" : "additionalContext";
+  const ts = a?.[field];
+  const rust = b?.[field];
+  if (!isObject(ts) || !isObject(rust)) {
+    yield* diffPaths(a, b);
+    if (JSON.stringify(ts) === JSON.stringify(rust)) yield { path: field, ts, rust };
+    return;
+  }
+
+  // Remove only verified pairs from the ordinary comparison. Extra names,
+  // collisions, absent entries and all siblings stay in the comparison.
+  const tsRest = { ...ts };
+  const rustRest = { ...rust };
+  for (const key of servers ? ["", "-direct"] : contextKeys) {
+    const from = servers ? `mcp_servers.t3-code${key}` : `t3_code_${key}`;
+    const to = servers ? `mcp_servers.conn${key}` : `conn_${key}`;
+    const path = `${field}.${from}/${servers ? to.slice("mcp_servers.".length) : to}`;
+    if (!Object.hasOwn(ts, from) || !Object.hasOwn(rust, to) || Object.hasOwn(ts, to) || Object.hasOwn(rust, from)) {
+      yield { path: `${path}.identity`, ts: Object.hasOwn(ts, from), rust: Object.hasOwn(rust, to) };
+      continue;
+    }
+    const raw = servers ? "MCP server name" : "application key, body compared separately";
+    yield { path: `${field}.${from}`, ts: ts[from], raw };
+    yield { path: `${field}.${to}`, rust: rust[to], raw };
+    delete tsRest[from];
+    delete rustRest[to];
+    if (servers) yield* serverDiffs(ts[from], rust[to], path, key === "-direct");
+    else yield* contextDiffs(ts[from], rust[to], path, key, !!SCENARIOS[scenario.name].device);
+  }
+  yield* diffPaths({ ...a, [field]: tsRest }, { ...b, [field]: rustRest });
 }
 
 const short = (v) => {
@@ -1165,15 +1245,26 @@ const short = (v) => {
   return s === undefined ? "<absent>" : s.length > 160 ? `${s.slice(0, 157)}...` : s;
 };
 
-// Missing frames, configs and server objects can all include authorization headers.
-const shortMcp = (v, path) => {
-  if (v === undefined) return short(v);
-  if (!path || path === "<root>" || path === "config" || path === "config.mcp_servers") return "<redacted>";
-  if (!path.startsWith("config.mcp_servers.")) return short(v);
-  if (path.includes(".http_headers")) return "<redacted>";
-  if (/\.(enabled_tools|disabled_tools|omit_tools_from)\[\d+\]$/.test(path) && typeof v === "string") return short(v);
+// Do not echo header values, environment paths, prompts, arbitrary error text,
+// missing frames or containers that might hold any of them.
+function displayValue(d, v, mcp) {
+  if (v === undefined) return "<absent>";
+  if (d.kind === "env") return d.pathChange ? short(v) : "<redacted>";
+  if (d.kind === "login-shell") return "<redacted>";
+  if (!mcp) return short(v);
+  if (d.kind === "client-version" || d.path === "clientInfo.version") {
+    return versionString(v) ? short(v) : "<malformed>";
+  }
+  if (d.path?.startsWith("additionalContext.")) {
+    const body = isObject(v) ? v.value : v;
+    if (typeof body === "string") return `<redacted, ${Buffer.byteLength(body)} bytes>`;
+  }
+  if (d.path?.includes("http_headers")) return "<redacted>";
+  if (/\.(enabled_tools|disabled_tools|omit_tools_from)\[\d+\]$/.test(d.path) &&
+      typeof v === "string" && /^[a-z0-9_]+$/.test(v)) return short(v);
+  if (d.path === "threadSource" && ["user", "subagent"].includes(v)) return short(v);
   return typeof v === "number" || typeof v === "boolean" ? short(v) : "<redacted>";
-};
+}
 
 /**
  * A title scenario's CLI runs, comparable across sides: each command's argv (the schema and
@@ -1210,13 +1301,52 @@ const isProtocolFrame = (frame) =>
   (typeof frame.method === "string" && frame.method.length > 0) ||
   (frame.id != null && ("result" in frame || "error" in frame));
 
-function compareScenario(scenario, incomplete) {
+const versionString = (v) => typeof v === "string" && /^\d+\.\d+\.\d+$/.test(v);
+
+function clientVersions() {
+  const pkg = NodeFS.readFileSync(NodePath.join(t3Root(), "apps/server/package.json"), "utf8");
+  const contract = NodeFS.readFileSync(NodePath.join(repoRoot, "crates/conn-contract/src/upstream.rs"), "utf8");
+  return {
+    ts: JSON.parse(pkg).version,
+    rust: /^pub const T3_SERVER_VERSION: &str = "([^"]+)";$/m.exec(contract)?.[1],
+  };
+}
+
+// A difference in client metadata is expected only if each process actually
+// identified itself by its own declaration. Even identical values can be wrong.
+function checkInitialization(run, side, process, versions, add, incomplete) {
+  const frames = run.frames.filter((frame) => frame.method === "initialize");
+  if (!frames.length) incomplete(`${side} process ${process} missing initialize`);
+  if (frames.length > 1 || (frames.length && run.frames[0] !== frames[0])) {
+    add("initialize-order", { process, [side]: frames.length });
+  }
+  for (const frame of frames) {
+    const value = frame.params?.clientInfo?.version;
+    if (value !== versions[side]) {
+      add("client-version", {
+        process,
+        method: `initialize ${side} clientInfo.version (process ${process}, expected ${versions[side]})`,
+        [side]: value,
+      });
+    }
+  }
+}
+
+function compareScenario(scenario, incomplete, readVersions) {
+  const mcp = freshMcp(scenario);
+  const versions = mcp ? readVersions() : undefined;
+  if (mcp && (!versionString(versions?.ts) || !versionString(versions?.rust))) {
+    incomplete("missing or malformed client version declaration");
+    return;
+  }
+  const diffs = [];
+  const add = (kind, detail) => diffs.push({ kind, ...detail });
   const read = (file) => JSON.parse(NodeFS.readFileSync(NodePath.join(scenario.dir, file), "utf8"));
   const tsCalls = read("ts/calls.json");
   // A protocol error can be part of a successful fixture. Only the outer Effect exit
   // tells us whether the fixture itself completed.
   if (tsCalls.ok !== true) {
-    incomplete(`TS capture failed: ${String(tsCalls.failure ?? "missing success flag").split("\n")[0]}`);
+    incomplete("TS capture failed or missing success flag");
   }
   const tsEnv = read("ts/env.json");
   const rustEnv = read("rust/env.json");
@@ -1239,12 +1369,25 @@ function compareScenario(scenario, incomplete) {
     } else if (runs.some((r) => !r.frames.some(isProtocolFrame))) {
       incomplete(`${side} process has no protocol frames`);
     }
+    if (mcp) {
+      if (typeof env.HOME !== "string" || !env.HOME || typeof env.PATH !== "string") {
+        incomplete(`${side} missing parent HOME or PATH`);
+      }
+      runs.forEach((run, p) => {
+        checkInitialization(run, side, p, versions, add, incomplete);
+        if (run.exits.length !== 1 || run.exits[0] !== "success") {
+          incomplete(`${side} process ${p} missing successful stub exit or duplicate exit`);
+        }
+        if (!run.frames.every(isProtocolFrame)) incomplete(`${side} invalid protocol capture`);
+        for (const method of ["thread/start", "turn/start"]) {
+          if (!run.frames.some((f) => f.method === method)) incomplete(`${side} missing ${method}`);
+        }
+      });
+    }
     return runs;
   };
   const ts = capture("ts", tsEnv);
   const rs = capture("rust", rustEnv);
-  const diffs = [];
-  const add = (kind, detail) => diffs.push({ kind, ...detail });
   const result = { processes: [ts.length, rs.length], frames: [0, 0], diffs };
   if (ts.length !== rs.length) add("process-count", { ts: ts.length, rust: rs.length });
   if (scenario.title) {
@@ -1276,6 +1419,11 @@ function compareScenario(scenario, incomplete) {
       .filter((e) => e.kind === "continuation")
       .map((e) => ({ detail: e.request.detail ?? null, notification: e.request.notification ?? null, delivery: e.request.delivery ?? null }));
     const rustEvents = readRustRows("rust/events.json");
+    if (mcp) {
+      const terminal = rustEvents.filter((e) => e.type === "turn.terminal");
+      if (terminal.length !== 1 || terminal[0].status !== "completed") incomplete("missing single completed Rust turn");
+      if (!tsCalls.log.some((e) => e.kind === "call" && e.method === "startTurn")) incomplete("missing TS startTurn");
+    }
     const rustWakes = rustEvents
       .filter((e) => e.type === "continuation.requested")
       .map((e) => ({ detail: e.detail ?? null, notification: e.notification ?? null, delivery: e.delivery ?? null }));
@@ -1315,7 +1463,15 @@ function compareScenario(scenario, incomplete) {
     const db = loginPath(envDelta(b.start.env, rustEnv), scenario.rustShellPath, rustEnv);
     for (const key of [...new Set([...Object.keys(da), ...Object.keys(db)])].sort()) {
       if (HOST_NOISE.test(key)) continue;
-      if (da[key] !== db[key]) add("env", { process: p, key, ts: da[key], rust: db[key] });
+      if (mcp && key === "PATH") {
+        const left = launchPath(a.start.env, tsEnv);
+        const right = launchPath(b.start.env, rustEnv);
+        const appended = left === "appended" && right === "appended";
+        if (!appended || da[key] !== db[key]) {
+          const raw = appended ? "each exact parent PATH plus HOME/.local/bin" : undefined;
+          add("env", { process: p, key, pathChange: true, ts: left, rust: right, raw });
+        }
+      } else if (da[key] !== db[key]) add("env", { process: p, key, ts: da[key], rust: db[key] });
     }
     const fa = normalizeFrames(a.frames);
     const fb = normalizeFrames(b.frames);
@@ -1326,6 +1482,16 @@ function compareScenario(scenario, incomplete) {
       const x = fa[i];
       const y = fb[j];
       if (x && y && label(x) === label(y)) {
+        // stable() sorts object keys. Check the original application entry
+        // order before comparing individual instruction bodies.
+        if (mcp && x.method === "turn/start") {
+          for (const [side, f, prefix] of [["ts", a.frames[i], "t3_code_"], ["rust", b.frames[j], "conn_"]]) {
+            const keys = Object.keys(f.params?.additionalContext ?? {});
+            if (keys.length !== contextKeys.length || keys.some((k, n) => k !== prefix + contextKeys[n])) {
+              add("frame", { process: p, method: label(x), path: "additionalContext.order", [side]: keys });
+            }
+          }
+        }
         for (const d of frameDiffs(scenario, x, y)) {
           add("frame", { process: p, method: label(x), index: i, ...d });
         }
@@ -1408,7 +1574,7 @@ function compareScenario(scenario, incomplete) {
   return result;
 }
 
-export function reportConformance(plan, rustStatus, log = console.log) {
+export function reportConformance(plan, rustStatus, log = console.log, readVersions = clientVersions) {
   let unexplained = 0;
   let incomplete = false;
   const gap = (message) => {
@@ -1421,27 +1587,30 @@ export function reportConformance(plan, rustStatus, log = console.log) {
     const missing = (reason) => gap(`${scenario.name}: ${reason}`);
     let r;
     try {
-      r = compareScenario(scenario, missing);
+      r = compareScenario(scenario, missing, readVersions);
+      if (!r) continue;
     } catch (error) {
-      missing(error.message);
+      missing(error instanceof SyntaxError ? "invalid capture or declaration JSON" : error.message);
       continue;
     }
     for (const d of r.diffs) {
       d.known = KNOWN.find((k) => (k.scenario == null || k.scenario === scenario.name) && k.match(d))?.reason;
     }
-    const open = r.diffs.filter((d) => !d.known).length;
+    const raw = r.diffs.filter((d) => d.raw);
+    const compared = r.diffs.filter((d) => !d.raw);
+    const open = compared.filter((d) => !d.known).length;
     unexplained += open;
     log(
-      `\n== ${scenario.name} (${scenario.covers}): ${r.processes[0]}/${r.processes[1]} processes, ${r.frames[0]}/${r.frames[1]} frames (TS/Rust)${r.recording ? `, recorded frames matched: ${r.recording}` : ""}, ${r.diffs.length - open} known, ${open} open`,
+      `\n== ${scenario.name} (${scenario.covers}): ${r.processes[0]}/${r.processes[1]} processes, ${r.frames[0]}/${r.frames[1]} frames (TS/Rust)${r.recording ? `, recorded frames matched: ${r.recording}` : ""}, ${compared.length - open} known, ${open} open, ${raw.length} raw product or harness differences`,
     );
-    for (const d of r.diffs) {
-      const tag = d.known ? "known" : "OPEN ";
+    for (const d of [...raw, ...compared]) {
+      const tag = d.raw ? "RAW  " : d.known ? "known" : "OPEN ";
       const where = d.kind === "frame" || d.kind === "result" ? `${d.method} ${d.path}` : d.kind === "env" || d.kind === "login-shell" ? d.key : (d.method ?? "");
-      const show = SCENARIOS[scenario.name]?.mcp && d.method === "thread/start" ? (v) => shortMcp(v, d.path) : short;
+      const show = (v) => displayValue(d, v, freshMcp(scenario));
       const values = d.kind === "rust-only-frame" || d.kind === "ts-only-frame"
         ? show(d.frame.params ?? d.frame.result ?? null)
         : `ts=${show(d.ts)} rust=${show(d.rust)}`;
-      log(`   ${tag} ${d.kind} ${where}: ${values}${d.known ? ` (${d.known})` : ""}`);
+      log(`   ${tag} ${d.kind} ${where}: ${values}${d.raw || d.known ? ` (${d.raw ?? d.known})` : ""}`);
     }
   }
   const outcome = incomplete ? "INCOMPLETE" : unexplained ? "FAIL" : "ok";
