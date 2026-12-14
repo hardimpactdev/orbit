@@ -164,6 +164,33 @@ struct Report {
     errors: BTreeMap<Provider, String>,
 }
 
+impl Report {
+    fn deliver(&self, mut stdout: impl Write) -> Result<()> {
+        use std::fmt::Write as _;
+
+        if self.releases.is_empty() && self.errors.is_empty() {
+            return Ok(());
+        }
+        let json = serde_json::to_string(self)?;
+        if let Err(error) = writeln!(stdout, "{json}").and_then(|()| stdout.flush()) {
+            let mut message = format!("failed to write report to stdout ({})", error.kind());
+            if !self.releases.is_empty() {
+                message.push_str(
+                    ". Releases are already saved. An ordinary scan won't repeat them. \
+                     Replay each separately using the same state file in place of FILE.",
+                );
+                for provider in self.releases.keys() {
+                    let name = serde_json::to_value(provider)?;
+                    let name = name.as_str().context("invalid provider name")?;
+                    write!(message, "\n  --state FILE --rerun {name}")?;
+                }
+            }
+            anyhow::bail!(message);
+        }
+        Ok(())
+    }
+}
+
 async fn scan(
     path: &Path,
     mut lookup: impl AsyncFnMut(Provider) -> Result<(Option<Release>, Release)>,
@@ -231,9 +258,7 @@ async fn run() -> Result<ExitCode> {
         }
         _ => anyhow::bail!("usage: provider-releases --state FILE [--rerun PROVIDER]"),
     };
-    if !report.releases.is_empty() || !report.errors.is_empty() {
-        writeln!(io::stdout(), "{}", serde_json::to_string(&report)?)?;
-    }
+    report.deliver(io::stdout().lock())?;
     Ok(if report.errors.is_empty() {
         ExitCode::SUCCESS
     } else {

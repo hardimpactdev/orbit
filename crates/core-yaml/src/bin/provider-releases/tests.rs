@@ -146,6 +146,34 @@ async fn simultaneous_releases_are_reported_once_and_replay_is_explicit() {
 }
 
 #[tokio::test]
+async fn failed_delivery_lists_only_saved_releases_for_explicit_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let lookup = async |p| {
+        if p == ClaudeCode {
+            anyhow::bail!("metadata HTTP 503");
+        }
+        Ok((pin(p), fixture(p, 1)))
+    };
+    let report = scan(&path, lookup).await.unwrap();
+    // Buffer the whole report, then fail when delivery flushes to the empty slice.
+    let output = io::BufWriter::with_capacity(4096, &mut [][..]);
+    let error = report.deliver(output).unwrap_err().to_string();
+    assert!(error.contains("stdout") && error.contains("already saved"));
+    assert_eq!(
+        error.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "  --state FILE --rerun codex",
+            "  --state FILE --rerun claude-agent-sdk"
+        ]
+    );
+    assert!(scan(&path, lookup).await.unwrap().releases.is_empty());
+    for (provider, saved) in report.releases {
+        assert_eq!(rerun(&path, provider).unwrap().releases[&provider], saved);
+    }
+}
+
+#[tokio::test]
 async fn invalid_updates_preserve_history_and_pin_catch_up_is_quiet() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state");
