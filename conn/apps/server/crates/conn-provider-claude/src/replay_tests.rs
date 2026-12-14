@@ -2050,3 +2050,199 @@ fn claude_5_1_thinking_before_a_tool_call_shows_as_assistant_text() {
         assert_eq!(shown, expected, "{model}");
     }
 }
+
+#[test]
+fn an_unmarked_task_result_settles_a_prompt_only_before_echo_support_is_known() {
+    for (acknowledged, echo, settled) in [
+        (false, None, true),
+        (true, None, false),
+        (false, Some("other"), false),
+        (true, Some("prompt"), true),
+    ] {
+        let mut m = Mapper::new(FixedEnv::default(), SESSION);
+        m.begin_turn(
+            &turn_input(1, &provider_thread("queued"), "stop", "full-access"),
+            "default",
+        );
+        m.set_prompt_uuid("prompt");
+        if acknowledged {
+            m.handle(Inbound::from_value(
+                json!({"type":"command_lifecycle","command_uuid":"prompt","state":"started"}),
+            ));
+        }
+        let out = m.handle(Inbound::from_value(json!({
+            "type":"result","subtype":"success","num_turns":1,"result":"Stopped",
+            "origin":{"kind":"task-notification"},"user_message_uuid":echo
+        })));
+        assert_eq!(
+            out.iter()
+                .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_)))),
+            settled
+        );
+        assert_eq!(m.turn_active(), !settled);
+    }
+}
+
+fn retrying_mapper() -> Mapper<FixedEnv> {
+    let mut m = Mapper::new(FixedEnv::default(), SESSION);
+    m.begin_turn(
+        &turn_input(1, &provider_thread("retry"), "try", "full-access"),
+        "default",
+    );
+    m.handle(Inbound::from_value(json!({"type":"system","subtype":"api_retry",
+        "attempt":10,"max_retries":10,"retry_delay_ms":500,"error_status":429,"error":"rate_limit"})));
+    assert!(m.retry_active());
+    m
+}
+
+#[test]
+fn a_synthetic_limit_keeps_the_retry_for_the_failed_terminal() {
+    for (message, reset) in [
+        ("API Error: 429", Value::Null),
+        (
+            "API Error: Request rejected (429) · All credentials for model opus are cooling down (reset after 1m)",
+            json!("1970-01-01T00:01:00.000Z"),
+        ),
+    ] {
+        let mut m = retrying_mapper();
+        m.handle(Inbound::from_value(
+            json!({"type":"assistant","uuid":"a","error":"rate_limit",
+            "message":{"id":"m","model":"<synthetic>","content":[{"type":"text","text":message}]}}),
+        ));
+        assert!(m.retry_active());
+        let out = m.handle(Inbound::from_value(
+            json!({"type":"result","subtype":"success",
+            "is_error":true,"terminal_reason":"api_error","api_error_status":429,"result":message}),
+        ));
+        let terminal = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Event(ProviderEvent::TurnTerminal(t)) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(terminal.retry.as_ref().unwrap().attempt, 10);
+        let failure = to_json(terminal.failure.as_ref().unwrap());
+        assert_eq!(failure["class"], "usage_limit");
+        assert_eq!(failure["code"], "api_error_429");
+        assert_eq!(failure.get("resetAt"), Some(&reset));
+    }
+}
+
+#[test]
+fn real_assistant_output_recovers_a_retry_once_and_cancellation_stops_it() {
+    for (frame, expected) in [
+        (
+            json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m","model":"opus"}}}),
+            "completed",
+        ),
+        (
+            json!({"type":"assistant","uuid":"a","message":{"id":"m","model":"opus","content":[]}}),
+            "completed",
+        ),
+        (
+            json!({"type":"result","subtype":"error_during_execution","errors":["cancelled"]}),
+            "cancelled",
+        ),
+    ] {
+        let mut m = retrying_mapper();
+        let mut out = m.handle(Inbound::from_value(frame));
+        assert!(!m.retry_active());
+        if m.turn_active() {
+            out.extend(m.handle(Inbound::from_value(
+                json!({"type":"result","subtype":"success","result":"ok"}),
+            )));
+        }
+        let retries: Vec<_> = out
+            .iter()
+            .filter_map(|o| match o {
+                Out::Event(ProviderEvent::TurnItemUpdated { turn_item }) => {
+                    Some(to_json(turn_item))
+                }
+                _ => None,
+            })
+            .filter(|item| item["retry"].is_object())
+            .collect();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0]["status"], expected);
+        assert_eq!(
+            retries[0]["title"] == "Provider recovered",
+            expected == "completed"
+        );
+    }
+}
+
+#[test]
+fn claude_auth_failure_keeps_cli_and_api_key_guidance_and_preserves_forbidden_detail() {
+    for status in [401, 403] {
+        let mut m = Mapper::new(FixedEnv::default(), SESSION);
+        m.begin_turn(
+            &turn_input(1, &provider_thread("auth"), "hello", "full-access"),
+            "default",
+        );
+        m.handle(Inbound::from_value(
+            json!({"type":"assistant","uuid":"a","error":"authentication_failed",
+            "message":{"id":"m","model":"<synthetic>","content":[]}}),
+        ));
+        let out = m.handle(Inbound::from_value(json!({"type":"result","subtype":"success","is_error":true,
+            "terminal_reason":"api_error","api_error_status":status,"result":"Access denied by organization"})));
+        let failure = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Event(ProviderEvent::TurnTerminal(t)) => t.failure.as_ref().map(to_json),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(failure["code"], format!("api_error_{status}"));
+        let message = failure["message"].as_str().unwrap();
+        if status == 403 {
+            assert_eq!(message, "Access denied by organization");
+        } else {
+            assert!(message.contains("claude auth login") && message.contains("API-key"));
+            assert!(!message.contains("provider's settings"));
+        }
+    }
+}
+
+#[test]
+fn auto_fallback_is_once_per_matching_native_session_on_an_auto_user_turn() {
+    let mut m = Mapper::new(FixedEnv::default(), SESSION);
+    let mut out = Vec::new();
+    for (n, native, runtime, expected) in [
+        (1, "a", "approval-required", 0),
+        (2, "a", "auto", 0),
+        (3, "a", "auto", 1),
+        (4, "a", "auto", 0),
+        (5, "b", "auto", 1),
+        (6, "a", "auto", 0),
+    ] {
+        let input = turn_input(n, &provider_thread(native), "work", runtime);
+        if n == 2 {
+            m.begin_continuation(&input, "auto");
+        } else {
+            m.begin_turn(&input, "auto");
+        }
+        m.announce_auto_fallback("unrelated", &mut out);
+        m.announce_auto_fallback(native, &mut out);
+        m.announce_auto_fallback(native, &mut out);
+        assert_eq!(out.len(), expected, "turn {n}");
+        for event in out.drain(..) {
+            let Out::Event(ProviderEvent::TurnItemUpdated { turn_item }) = event else {
+                panic!()
+            };
+            let item = to_json(&turn_item);
+            assert_eq!(item["type"], "system_notice");
+            assert_eq!(item["status"], "completed");
+            assert_eq!(item["message"], item["title"]);
+            assert!(
+                item["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Asking about each action")
+            );
+        }
+        m.handle(Inbound::from_value(
+            json!({"type":"result","subtype":"success","result":"ok"}),
+        ));
+    }
+}

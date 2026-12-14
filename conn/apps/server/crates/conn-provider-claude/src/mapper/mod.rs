@@ -115,6 +115,7 @@ pub struct Mapper<E: Env> {
     wakes: wakes::Wakes,
     /// How this CLI process echoes a prompt (`promptEchoMode`).
     echo_mode: EchoMode,
+    announced_auto_fallbacks: VecDeque<String>,
     /// Claude's pending `ScheduleWakeup` (`scheduledWakeupsByNativeThread`).
     scheduled: wakes::Scheduled,
     /// CronCreate and /loop jobs live only in the Claude process; each turn's Stop hook reports
@@ -287,6 +288,7 @@ struct Turn {
     native_turn_id: String,
     started_at: String,
     permission_mode: String,
+    requested_auto: bool,
     ordinals: HashMap<String, u32>,
     plan_ids: HashMap<String, String>,
     last_reply: Option<LastReply>,
@@ -433,6 +435,7 @@ impl<E: Env> Mapper<E> {
             last_provider_thread: None,
             wakes: wakes::Wakes::default(),
             echo_mode: EchoMode::Unknown,
+            announced_auto_fallbacks: VecDeque::new(),
             scheduled: wakes::Scheduled::default(),
             has_session_crons: false,
             closing: false,
@@ -632,6 +635,29 @@ impl<E: Env> Mapper<E> {
         }
     }
 
+    pub(super) fn announce_auto_fallback(&mut self, native: &str, out: &mut Vec<Out>) {
+        let Some(turn) = &mut self.turn else { return };
+        if turn.continuation
+            || !turn.requested_auto
+            || turn.provider_thread["nativeThreadRef"]["nativeId"] != native
+            || self.announced_auto_fallbacks.iter().any(|id| id == native)
+        {
+            return;
+        }
+        if self.announced_auto_fallbacks.len() == 1000 {
+            self.announced_auto_fallbacks.pop_front();
+        }
+        self.announced_auto_fallbacks.push_back(native.to_owned());
+        let id = format!("auto-mode-unavailable:{}", turn.provider_turn_id);
+        let mut item = notice_base(turn, &id, &self.env.now(), "completed");
+        let text = "Asking about each action: Claude's auto mode is unavailable here, and Claude did not say why. Some models have none. Switch this thread to Supervised or Auto-accept edits, or try another model.";
+        item["nativeItemRef"]["strength"] = json!("weak");
+        item["type"] = json!("system_notice");
+        item["title"] = json!(text);
+        item["message"] = json!(text);
+        out.push(turn_item(item));
+    }
+
     /// Opens a turn after its user message was written to the CLI.
     pub fn begin_turn(&mut self, input: &TurnInput, permission_mode: &str) -> Vec<Out> {
         self.wakes.start_user_turn();
@@ -665,6 +691,7 @@ impl<E: Env> Mapper<E> {
             native_turn_id,
             started_at: now.clone(),
             permission_mode: permission_mode.into(),
+            requested_auto: crate::session::requests_auto(&input.runtime_policy),
             ordinals: HashMap::new(),
             plan_ids: HashMap::new(),
             last_reply: None,
@@ -976,7 +1003,9 @@ impl<E: Env> Mapper<E> {
             return;
         };
         let message_id = msg.message.id.clone();
-        complete_retry(turn, &now, out);
+        if msg.message.model.as_deref() != Some("<synthetic>") {
+            complete_retry(turn, &now, out);
+        }
         turn.last_reply = None;
         let mut agent_launches = Vec::new();
         let mut todos = Vec::new();
@@ -3601,11 +3630,8 @@ fn is_task_notification_result(result: &ResultMsg) -> bool {
         == Some("task-notification")
 }
 
-/// `isClaudeResultForOtherTurn`, with one addition: a `task-notification` result belongs to
-/// another turn even before the CLI showed whether it echoes prompts. A resumed CLI first
-/// reports the background tasks its previous process left unfinished, ahead of the prompt;
-/// the prompt never yields that origin. T3 trusts the origin only once the echo mode is known,
-/// so its first turn on a resumed process ends empty there.
+/// Even before echo support is known, a transcript-only task report from a resumed
+/// process belongs to the old session. A real wake can settle a queued prompt.
 fn result_for_other_turn(
     result: &ResultMsg,
     prompt: &str,
@@ -3625,7 +3651,7 @@ fn result_for_other_turn(
             .iter()
             .any(|u| *u == prompt || steers.iter().any(|(s, _)| s == u));
     }
-    if is_task_notification_result(result) {
+    if result.queue_transcript_only && is_task_notification_result(result) {
         return true;
     }
     mode != EchoMode::Unknown

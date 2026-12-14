@@ -416,7 +416,7 @@ impl Inner {
                     &thread_id,
                     &run_id,
                     "failed",
-                    Some(failure("provider_error", &message, None)),
+                    Some(failure("provider_error", &message, None).into()),
                     None,
                     RunEnd::Settled,
                 )
@@ -546,7 +546,7 @@ impl Inner {
         thread_id: &str,
         run_id: &str,
         status: &'static str,
-        failure: Option<Value>,
+        failure: Option<RunFailure>,
         stop_reason: Option<String>,
         end: RunEnd,
     ) {
@@ -556,7 +556,7 @@ impl Inner {
         // (`usageLimitHoldsQueue`), so work on another provider can still start.
         let held_on_failure = failure.as_ref().is_some_and(|f| {
             !matches!(
-                f["class"].as_str(),
+                f.detail["class"].as_str(),
                 Some("validation_error" | "usage_limit")
             )
         });
@@ -2666,6 +2666,7 @@ impl Inner {
                 Translated::Terminal {
                     status,
                     failure,
+                    retry,
                     broken,
                     reason,
                     end,
@@ -2676,6 +2677,7 @@ impl Inner {
                     if let Some(run_id) = run_id {
                         live.take_active();
                         let failure = oom_failure(&thread_id, status, failure).await;
+                        let failure = failure.map(|detail| RunFailure { detail, retry });
                         self.end_run(&thread_id, &run_id, status, failure, reason, end)
                             .await;
                         if broken {
@@ -4080,7 +4082,7 @@ impl Inner {
                 thread_id,
                 &active.run_id,
                 "failed",
-                failure,
+                failure.map(Into::into),
                 None,
                 RunEnd::Detached,
             )
@@ -4286,6 +4288,27 @@ fn steer_follow_up_command(
     command
 }
 
+pub(crate) struct RunFailure {
+    pub(crate) detail: Value,
+    pub(crate) retry: Option<TerminalRetry>,
+}
+
+impl From<Value> for RunFailure {
+    fn from(detail: Value) -> Self {
+        Self {
+            detail,
+            retry: None,
+        }
+    }
+}
+
+/// Only a provider terminal that carries a retry can replace a live retry row.
+pub(crate) struct TerminalRetry {
+    pub(crate) provider_thread_id: conn_contract::ProviderThreadId,
+    pub(crate) provider_turn_id: ProviderTurnId,
+    pub(crate) retry: conn_contract::ProviderRetry,
+}
+
 enum Translated {
     Ignore,
     Event(Draft),
@@ -4294,6 +4317,7 @@ enum Translated {
     Terminal {
         status: &'static str,
         failure: Option<Value>,
+        retry: Option<TerminalRetry>,
         /// The native thread cannot take another turn.
         broken: bool,
         /// The provider's stop reason.
@@ -4538,6 +4562,7 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
                 return Translated::Terminal {
                     status: "failed",
                     failure: Some(session_ended()),
+                    retry: None,
                     broken,
                     reason: None,
                     end: RunEnd::Detached,
@@ -4546,6 +4571,11 @@ fn translate(thread_id: &str, active: Option<&ActiveRun>, event: ProviderEvent) 
             Translated::Terminal {
                 status,
                 failure,
+                retry: terminal.retry.map(|retry| TerminalRetry {
+                    provider_thread_id: terminal.provider_thread_id,
+                    provider_turn_id: terminal.provider_turn_id,
+                    retry,
+                }),
                 broken,
                 reason: terminal.reason,
                 // A failed root whose native children keep working settles without them

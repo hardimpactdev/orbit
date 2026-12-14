@@ -255,6 +255,17 @@ struct State {
 }
 
 impl State {
+    fn announce_auto_fallback(&mut self, out: &mut Vec<Out>) {
+        if let Some(live) = &self.live
+            && live.received_init
+            && live.requested_auto
+            && live.opened_permission_mode != "auto"
+        {
+            self.mapper
+                .announce_auto_fallback(&live.native_thread_id, out);
+        }
+    }
+
     fn resolve_native_id<'a>(&'a self, id: &'a str) -> &'a str {
         self.adopted_native_ids.get(id).map_or(id, String::as_str)
     }
@@ -468,6 +479,7 @@ struct Live {
     permission_mode: String,
     /// The mode the CLI reported in its first `init` (T3's `openedPermissionMode`).
     opened_permission_mode: String,
+    requested_auto: bool,
     should_resume: bool,
     received_init: bool,
     /// The CLI sent a message (T3's `answered`): stderr after it is not a startup failure.
@@ -1383,7 +1395,11 @@ async fn drive(
             }
             let retry_attempt =
                 matches!(&message, Inbound::System(msg) if msg.subtype == "api_retry");
-            let outs = state.mapper.handle(message);
+            let init = matches!(&message, Inbound::System(msg) if msg.subtype == "init");
+            let mut outs = state.mapper.handle(message);
+            if init {
+                state.announce_auto_fallback(&mut outs);
+            }
             // A stopping process's late result must not replace its successor's anchor.
             if is_result
                 && !stopping.load(Ordering::Relaxed)
@@ -1803,6 +1819,10 @@ impl OwnedPolicyInput {
     fn plan_without_approvals(&self) -> bool {
         self.interaction_mode == "plan" && self.approval_policy.as_deref() == Some("never")
     }
+}
+
+pub(super) fn requests_auto(policy: &RuntimePolicy) -> bool {
+    launch::permission_mode_for(&OwnedPolicyInput::new(policy).input()) == "auto"
 }
 
 /// The policy without settings (no bypass check): for live mode changes.
@@ -2458,7 +2478,7 @@ impl ClaudeSession {
                 .map_or(policy.permission_mode.clone(), |l| {
                     l.permission_mode.clone()
                 });
-            let outs = if opened_early {
+            let mut outs = if opened_early {
                 state.mapper.set_permission_mode(&mode);
                 Vec::new()
             } else {
@@ -2467,6 +2487,8 @@ impl ClaudeSession {
                 }
                 state.mapper.begin_turn(&input, &mode)
             };
+            // A reused query may have received init before the turn attached.
+            state.announce_auto_fallback(&mut outs);
             let uuid = SystemEnv.uuid();
             state.mapper.set_prompt_uuid(&uuid);
             let native = state
@@ -2575,6 +2597,7 @@ impl ClaudeSession {
         let mut options = launch::query_options(&inner.config, &input, env, &applied);
         let scope = conn_provider_support::agent_scope::current();
         let unit = launch::scope_query(&scope, &mut options, &input.thread_id).await;
+        let requested_auto = options["permissionMode"] == "auto";
         let mut query = inner.helper.open(options, json!({"stopHook": true}))?;
         let Some(rx) = query.take_events() else {
             return Err(failed_err("start_turn", "the query has no event stream"));
@@ -2613,6 +2636,7 @@ impl ClaudeSession {
                 cwd: input.cwd.clone(),
                 permission_mode: input.policy.permission_mode.clone(),
                 opened_permission_mode: input.policy.permission_mode.clone(),
+                requested_auto,
                 should_resume: input.resume,
                 received_init: false,
                 answered: false,
