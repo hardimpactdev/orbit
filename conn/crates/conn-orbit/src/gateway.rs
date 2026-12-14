@@ -144,6 +144,40 @@ impl GatewayRequest {
     }
 }
 
+/// The request for an operation defined in Rust (`conn_gateway_api::contract`): its method, and
+/// its path with `values` filled in, below `/api/v1/conn` or, for any other `/api/v1` path, at
+/// the root. No body, query, header or timeout: the caller adds what it sends. The allowlist still
+/// decides whether it goes out; a definition whose path falls outside it is refused here.
+pub(crate) fn contract_request(
+    operation: &conn_gateway_api::contract::Operation,
+    values: &[&str],
+) -> Result<GatewayRequest, GatewayError> {
+    use conn_gateway_api::Method;
+    let full =
+        conn_gateway_api::contract::path(operation, values).ok_or(GatewayError::PathNotAllowed)?;
+    let method = match conn_gateway_api::contract::method(operation) {
+        Method::Get => GatewayMethod::Get,
+        Method::Post => GatewayMethod::Post,
+        Method::Put => GatewayMethod::Put,
+        Method::Patch => GatewayMethod::Patch,
+        Method::Delete => GatewayMethod::Delete,
+    };
+    let request = if let Some(path) = full
+        .strip_prefix(CONN_PREFIX)
+        .filter(|p| p.starts_with('/'))
+    {
+        GatewayRequest::with_method(method, path)
+    } else if let Some(path) = full.strip_prefix("/api/v1").filter(|p| p.starts_with('/')) {
+        GatewayRequest::with_method(method, path).at_root()
+    } else {
+        return Err(GatewayError::PathNotAllowed);
+    };
+    if !is_allowed_conn_method(&request) || has_unsafe_segment(&request.path) {
+        return Err(GatewayError::PathNotAllowed);
+    }
+    Ok(request)
+}
+
 /// The Gateway's answer: any HTTP status, with the body as text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayResponse {
@@ -664,6 +698,43 @@ mod tests {
                 checked_url(&request),
                 Err(GatewayError::QueryNotAllowed),
                 "{request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn contract_requests_follow_their_rust_definitions() {
+        use conn_gateway_api::contract::{conn_environment_session, conn_me, instance_wake};
+        let wake = contract_request(&instance_wake::OPERATION, &["42"]).expect("wake");
+        assert_eq!(wake, GatewayRequest::post("/instances/42/wake").at_root());
+        assert_eq!(
+            checked_url(&wake).expect("allowed").as_str(),
+            "https://gateway.orbit/api/v1/instances/42/wake"
+        );
+        let me = contract_request(&conn_me::OPERATION, &[]).expect("me");
+        assert_eq!(me, GatewayRequest::get("/me"));
+        assert_eq!(
+            checked_url(&me).expect("allowed").as_str(),
+            "https://gateway.orbit/api/v1/conn/me"
+        );
+        let session = contract_request(&conn_environment_session::OPERATION, &["d0b0-1"]);
+        assert_eq!(
+            session,
+            Ok(GatewayRequest::get("/environments/d0b0-1/session"))
+        );
+        // A value the allowlist refuses, or a wrong number of values, never becomes a request.
+        for (operation, values) in [
+            (&instance_wake::OPERATION, &["0"][..]),
+            (&instance_wake::OPERATION, &["4 2"][..]),
+            (&instance_wake::OPERATION, &[][..]),
+            (&conn_me::OPERATION, &["x"][..]),
+            (&conn_environment_session::OPERATION, &[".."][..]),
+        ] {
+            assert_eq!(
+                contract_request(operation, values),
+                Err(GatewayError::PathNotAllowed),
+                "{} {values:?}",
+                operation.name
             );
         }
     }

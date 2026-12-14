@@ -7,12 +7,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::gateway::{GatewayRequest, GatewayTransport, OrbitGateway};
+use super::gateway::{GatewayRequest, GatewayTransport, OrbitGateway, contract_request};
 use super::held_session::{HeldSessionError, HeldSessionRequest, read_held_session};
 use super::profile::{ProfileError, ProfileResult};
 use super::projects::list_rows;
 use super::tasks::PowerState;
-use super::thread_start::{call_data, decode_operation, poll_operation};
+use super::thread_start::{decode_operation, poll_operation, response_data};
 
 /// Registration status of an Orbit Node or Instance on the Gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -687,9 +687,31 @@ impl OrbitFleetClient {
         &self,
         instance_id: i64,
     ) -> ProfileResult<super::thread_start::OrbitOperation> {
-        let path = format!("/instances/{instance_id}/wake");
-        let data = call_data(&*self.transport, GatewayRequest::post(&path).at_root()).await?;
-        decode_operation(&data, &path)
+        use conn_gateway_api::contract::{Reply, instance_wake};
+        let request = contract_request(&instance_wake::OPERATION, &[&instance_id.to_string()])
+            .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
+        let path = request.path.clone();
+        let response = self
+            .transport
+            .send(request)
+            .await
+            .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
+        match instance_wake::decode(response.status, response.body.as_bytes()) {
+            // The running Operation, read with its definition. The fields Conn follows come from
+            // the record the definition decoded.
+            Ok(Reply::Answer(op)) => {
+                decode_operation(&serde_json::to_value(&op).unwrap_or(Value::Null), &path)
+            }
+            Ok(Reply::Refusal(code, body)) => Err(ProfileError::Gateway {
+                code: code.code.to_owned(),
+                message: body.error.message,
+                status: response.status,
+            }),
+            // An answer the definition does not document: another 2xx, an Operation state or
+            // shape an older or newer Gateway sends, a code it does not list, a body that is not
+            // the Gateway's. Read exactly as before; nothing is sent again.
+            Err(_) => decode_operation(&response_data(&path, response)?, &path),
+        }
     }
 
     /// Requests Orbit to wake a stopped Instance and returns the Operation UUID.
@@ -1377,5 +1399,349 @@ mod tests {
                 .find_by_server_id("env-inst-42")
                 .is_some_and(|t| t.is_instance())
         );
+    }
+
+    /// Every request a wake sends, recorded with the URL the allowlist resolves it to.
+    type Sent = Arc<Mutex<Vec<(GatewayRequest, String)>>>;
+
+    /// A Gateway that records each request and answers from `answers` in order.
+    fn wake_gateway(
+        answers: Vec<Result<GatewayResponse, GatewayError>>,
+    ) -> (Arc<MockGateway>, Sent) {
+        let sent: Sent = Arc::default();
+        let log = Arc::clone(&sent);
+        let mut answers = answers.into_iter();
+        let transport = MockGateway::new(move |request| {
+            let url = super::super::gateway::checked_url(&request)
+                .expect("the allowlist admits every request a wake sends")
+                .to_string();
+            log.lock().unwrap().push((request, url));
+            answers
+                .next()
+                .expect("no request after the scripted answers")
+        });
+        (transport, sent)
+    }
+
+    fn answer(status: u16, body: serde_json::Value) -> Result<GatewayResponse, GatewayError> {
+        Ok(GatewayResponse {
+            status,
+            body: body.to_string(),
+        })
+    }
+
+    const WAKE_ID: &str = "9e0ca5d8-da15-4f2c-a30a-5e11629c94ec";
+
+    /// The Gateway's running `instance.wake` Operation (`OperationEnvelope`), with `extra` merged in.
+    fn wake_operation(status: &str, extra: serde_json::Value) -> serde_json::Value {
+        let mut data = serde_json::json!({
+            "id": WAKE_ID, "node": "dev", "kind": "instance.wake",
+            "input": {"instance_id": 42}, "status": status, "result": null,
+            "error": null, "error_code": null,
+            "created_at": "2026-12-01T09:30:00+00:00", "finished_at": null,
+            "poll_after_seconds": 2
+        });
+        for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+            data[key] = value;
+        }
+        serde_json::json!({ "data": data })
+    }
+
+    #[tokio::test]
+    async fn wake_posts_once_to_the_instance_and_returns_the_operation_id() {
+        for status in [202, 200] {
+            let (transport, sent) = wake_gateway(vec![answer(
+                status,
+                wake_operation("running", serde_json::json!({})),
+            )]);
+            let id = OrbitFleetClient::new(transport)
+                .wake_instance(42)
+                .await
+                .expect("a running wake");
+            assert_eq!(id.as_deref(), Some(WAKE_ID), "{status}");
+            let sent = sent.lock().unwrap().clone();
+            assert_eq!(sent.len(), 1, "one request, never polled: {status}");
+            let (request, url) = &sent[0];
+            assert_eq!(url, "https://gateway.orbit/api/v1/instances/42/wake");
+            assert_eq!(
+                (
+                    request.method,
+                    request.root,
+                    request.body.as_deref(),
+                    request.timeout,
+                    request.idempotency_key.as_deref(),
+                    request.query.is_empty(),
+                ),
+                (
+                    crate::gateway::GatewayMethod::Post,
+                    true,
+                    None,
+                    None,
+                    None,
+                    true
+                ),
+                "no body, default timeout, no idempotency key, no query"
+            );
+        }
+    }
+
+    /// Older and newer Gateways answer more or fewer Operation fields, and states this Conn reads
+    /// as their own (`waiting`, `interrupted`); a wake still starts.
+    #[tokio::test]
+    async fn wake_reads_tolerant_operation_answers() {
+        let minimal = serde_json::json!({"data": {"id": WAKE_ID, "status": "queued"}});
+        let cases = [
+            minimal,
+            wake_operation("waiting", serde_json::json!({"future_field": {"x": 1}})),
+            wake_operation(
+                "interrupted",
+                serde_json::json!({"progress": [], "error": "interrupted: restart"}),
+            ),
+            wake_operation(
+                "succeeded",
+                serde_json::json!({"kind": null, "poll_after_seconds": null}),
+            ),
+        ];
+        for body in cases {
+            let (transport, sent) = wake_gateway(vec![answer(202, body.clone())]);
+            let id = OrbitFleetClient::new(transport).wake_instance(42).await;
+            assert_eq!(id.ok().flatten().as_deref(), Some(WAKE_ID), "{body}");
+            assert_eq!(sent.lock().unwrap().len(), 1, "{body}");
+        }
+    }
+
+    /// Refusals keep their status, code and message; an undocumented status or a body that is not
+    /// an Operation is never read as a started wake, and nothing is sent again.
+    #[tokio::test]
+    async fn wake_refusals_and_unknown_answers_are_not_retried() {
+        let refusal = |status: u16, code: &str| {
+            answer(
+                status,
+                serde_json::json!({"error": {"code": code, "message": format!("{code} message")}}),
+            )
+        };
+        let cases: Vec<(Result<GatewayResponse, GatewayError>, ProfileError)> = vec![
+            (
+                refusal(403, "node_access.required"),
+                ProfileError::Gateway {
+                    code: "node_access.required".to_owned(),
+                    message: "node_access.required message".to_owned(),
+                    status: 403,
+                },
+            ),
+            (
+                refusal(404, "not_found"),
+                ProfileError::Gateway {
+                    code: "not_found".to_owned(),
+                    message: "not_found message".to_owned(),
+                    status: 404,
+                },
+            ),
+            (
+                refusal(409, "instance.lifecycle_busy"),
+                ProfileError::Gateway {
+                    code: "instance.lifecycle_busy".to_owned(),
+                    message: "instance.lifecycle_busy message".to_owned(),
+                    status: 409,
+                },
+            ),
+            (
+                refusal(409, "instance.some_future_code"),
+                ProfileError::Gateway {
+                    code: "instance.some_future_code".to_owned(),
+                    message: "instance.some_future_code message".to_owned(),
+                    status: 409,
+                },
+            ),
+            (
+                refusal(422, "validation.failed"),
+                ProfileError::Gateway {
+                    code: "validation.failed".to_owned(),
+                    message: "validation.failed message".to_owned(),
+                    status: 422,
+                },
+            ),
+            (
+                Ok(GatewayResponse {
+                    status: 500,
+                    body: "<html>upstream</html>".to_owned(),
+                }),
+                ProfileError::Gateway {
+                    code: "gateway.request_failed".to_owned(),
+                    message: "The Orbit Gateway answered 500.".to_owned(),
+                    status: 500,
+                },
+            ),
+            (
+                refusal(503, "gateway.unavailable"),
+                ProfileError::Gateway {
+                    code: "gateway.unavailable".to_owned(),
+                    message: "gateway.unavailable message".to_owned(),
+                    status: 503,
+                },
+            ),
+            (
+                answer(
+                    202,
+                    serde_json::json!({"data": {"id": WAKE_ID, "status": "paused"}}),
+                ),
+                ProfileError::InvalidResponse {
+                    path: "/instances/42/wake".to_owned(),
+                },
+            ),
+            (
+                answer(202, serde_json::json!({"data": {"status": "running"}})),
+                ProfileError::InvalidResponse {
+                    path: "/instances/42/wake".to_owned(),
+                },
+            ),
+            (
+                answer(202, serde_json::json!({"operation": {"id": WAKE_ID}})),
+                ProfileError::InvalidResponse {
+                    path: "/instances/42/wake".to_owned(),
+                },
+            ),
+            (
+                Ok(GatewayResponse {
+                    status: 202,
+                    body: "not json".to_owned(),
+                }),
+                ProfileError::InvalidResponse {
+                    path: "/instances/42/wake".to_owned(),
+                },
+            ),
+            (
+                Err(GatewayError::Timeout),
+                ProfileError::Unreachable(GatewayError::Timeout.to_string()),
+            ),
+        ];
+        for (reply, expected) in cases {
+            let (transport, sent) = wake_gateway(vec![reply]);
+            let client = OrbitFleetClient::new(transport);
+            assert_eq!(
+                client.wake_instance(42).await.unwrap_err(),
+                expected,
+                "wake_instance"
+            );
+            assert_eq!(
+                sent.lock().unwrap().len(),
+                1,
+                "never sent again: {expected:?}"
+            );
+        }
+    }
+
+    /// `wake_and_wait_instance` follows the started Operation with `operation:show` until it ends.
+    #[tokio::test(start_paused = true)]
+    async fn wake_and_wait_follows_the_operation_until_it_ends() {
+        let finished =
+            |status: &str, extra: serde_json::Value| answer(200, wake_operation(status, extra));
+        let (transport, sent) = wake_gateway(vec![
+            answer(202, wake_operation("queued", serde_json::json!({}))),
+            finished("running", serde_json::json!({"progress": []})),
+            finished(
+                "succeeded",
+                serde_json::json!({"finished_at": "2026-12-01T09:30:05+00:00", "poll_after_seconds": null, "progress": []}),
+            ),
+        ]);
+        OrbitFleetClient::new(transport)
+            .wake_and_wait_instance(42)
+            .await
+            .expect("the wake succeeded");
+        let urls: Vec<String> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, url)| url.clone())
+            .collect();
+        let show = format!("https://gateway.orbit/api/v1/operations/{WAKE_ID}");
+        assert_eq!(
+            urls,
+            [
+                "https://gateway.orbit/api/v1/instances/42/wake".to_owned(),
+                show.clone(),
+                show
+            ]
+        );
+
+        let (transport, _) = wake_gateway(vec![
+            answer(202, wake_operation("running", serde_json::json!({}))),
+            finished(
+                "failed",
+                serde_json::json!({"error": "asleep", "error_code": "instance.release_unavailable", "poll_after_seconds": null}),
+            ),
+        ]);
+        assert_eq!(
+            OrbitFleetClient::new(transport)
+                .wake_and_wait_instance(42)
+                .await
+                .unwrap_err(),
+            ProfileError::Gateway {
+                code: "instance.release_unavailable".to_owned(),
+                message: "asleep".to_owned(),
+                status: 500,
+            },
+            "a failed wake ends with its code"
+        );
+    }
+
+    /// The wake answers in `contracts/gateway-operations/tests/instance-wake.json` (synthetic),
+    /// sent through `wake_instance`: the running Operation and every documented refusal, each read
+    /// with the `instance_wake` definition, one request each.
+    #[tokio::test]
+    async fn wake_reads_the_shared_instance_wake_answers() {
+        use conn_gateway_api::contract::{Reply, instance_wake};
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contracts/gateway-operations/tests/instance-wake.json"
+        ))
+        .unwrap();
+        let reply = |case: &str| {
+            let status = u16::try_from(fixture[case]["status"].as_u64().unwrap()).unwrap();
+            (status, fixture[case]["answer"].clone())
+        };
+
+        let (status, body) = reply("accepted");
+        assert!(matches!(
+            instance_wake::decode(status, body.to_string().as_bytes()),
+            Ok(Reply::Answer(_))
+        ));
+        let (transport, sent) = wake_gateway(vec![answer(status, body.clone())]);
+        let id = OrbitFleetClient::new(transport).wake_instance(12).await;
+        assert_eq!(id.ok().flatten().as_deref(), body["data"]["id"].as_str());
+        assert_eq!(
+            sent.lock().unwrap()[0].1,
+            "https://gateway.orbit/api/v1/instances/12/wake"
+        );
+
+        for case in [
+            "lifecycle_busy",
+            "lifecycle_conflict",
+            "release_unavailable",
+            "idempotency_conflict",
+            "invalid_key",
+        ] {
+            let (status, body) = reply(case);
+            assert!(
+                matches!(
+                    instance_wake::decode(status, body.to_string().as_bytes()),
+                    Ok(Reply::Refusal(..))
+                ),
+                "{case} is documented"
+            );
+            let (transport, sent) = wake_gateway(vec![answer(status, body.clone())]);
+            assert_eq!(
+                OrbitFleetClient::new(transport)
+                    .wake_instance(12)
+                    .await
+                    .unwrap_err(),
+                ProfileError::Gateway {
+                    code: body["error"]["code"].as_str().unwrap().to_owned(),
+                    message: body["error"]["message"].as_str().unwrap().to_owned(),
+                    status,
+                },
+                "{case}"
+            );
+            assert_eq!(sent.lock().unwrap().len(), 1, "{case}: never sent again");
+        }
     }
 }

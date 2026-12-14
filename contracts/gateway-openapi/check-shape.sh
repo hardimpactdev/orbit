@@ -13,6 +13,8 @@
 #    list, the shared component every Operation answer in the document names.
 # 3. Removing operation:show from OPERATIONS stops the exporter (exit 2): the document still
 #    holds the derived operation, which no definition owns any more.
+# 4. Retyping conn:me's BoundProfile.settings_version (i64 -> String) fails --check on exactly
+#    ConnMe's settings_version type; the hand-written PUT /conn/me/profile answer stays as it is.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -112,5 +114,15 @@ export_ 3 --check || status=$?
 grep -q 'operations~1{id}/get: carries x-orbit-http-only but no definition owns it' "$work/3.out" ||
   { cat "$work/3.out"; fail "3 failed for another reason"; }
 echo "   refused: $(cat "$work/3.out")"
+
+say "4. a retyped conn:me field changes exactly its schema"
+copy 4
+edit "$work/4/contracts/gateway-operations/src/wire.rs" \
+  's = s.replace("    pub settings_version: i64,\n", "    pub settings_version: String,\n", 1)'
+if export_ 4 --check; then fail "a retyped settings_version passed --check"; fi
+got=$(drift 4)
+want="~/components/schemas/ConnMe/properties/profile/properties/settings_version/type"
+[ "$got" = "$want" ] || { cat "$work/4.out"; fail "4 expected drift [$want], got [$got]"; }
+echo "   --check refused: $got"
 
 say "gateway-openapi shape checks passed"

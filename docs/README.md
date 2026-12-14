@@ -33,8 +33,10 @@ npx mint broken-links
 
 `openapi.json` is the one copy of the Gateway's API document. The Gateway serves these bytes. Most of it is written by hand. The exporter in `contracts/gateway-openapi` writes two kinds of slot from Rust definitions in `contracts/gateway-operations`:
 
-- the operations defined there (`conn:environment:session` and `operation:show`), each marked with `x-orbit-http-only`
-- the component schemas their wire types derive (`ConnHeldSession`, `Operation`, `OperationEnvelope`, `OperationStatus` and `ErrorResponse`)
+- the four operations defined there (`conn:environment:session`, `operation:show`, `instance:wake` and `conn:me`), each marked with `x-orbit-http-only`
+- the six component schemas their wire types derive (`ConnHeldSession`, `ConnMe`, `Operation`, `OperationEnvelope`, `OperationStatus` and `ErrorResponse`)
+
+`"x-orbit-http-only": false` means only that the route is not reserved for HTTP callers; `instance:wake` and `conn:me` are also MCP tools. It exposes nothing to a Conn panel: the [TypeScript bridge](../contracts/typescript/README.md) exports reads it lists by name, at present `operation:show` alone.
 
 Edit those in Rust, never in this file. The exporter replaces a hand edit there, and `--check` reports it as drift. Every other path and component is still edited here. Run from `contracts/` after changing either side:
 

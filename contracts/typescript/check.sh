@@ -3,7 +3,10 @@
 #
 #   contracts/typescript/check.sh      # needs node 24 and `bun install --frozen-lockfile` here once
 #
-# 1. The export on disk is the export of docs/openapi.json (sha256 and bytes).
+# 1. The export on disk is the export of docs/openapi.json (sha256 and bytes), and it exposes
+#    exactly operation-show: the document's other operations that publish
+#    `"x-orbit-http-only": false` (instance-wake, a write, and conn-me) stay out through the
+#    allowlist, not through that flag.
 # 2. tsc: the derived types accept the document's examples and reject the shapes tests/types.ts
 #    marks with @ts-expect-error, including calling the denied held session.
 # 3. node --test: calls go through the bridge's /api/send to https://gateway.orbit; the shared
@@ -17,7 +20,10 @@
 #    d. a document without operation-show fails the export;
 #    e. operation-show without `"x-orbit-http-only": false` (absent, true, or not a boolean) fails
 #       the export;
-#    f. an export.mjs that lists conn-environment-session as eligible fails the export.
+#    f. an export.mjs that lists conn-environment-session as eligible fails the export;
+#    g. an export.mjs that lists instance-wake as eligible fails the export on its method. The
+#       document publishes that write with `"x-orbit-http-only": false`, so only the GET rule
+#       refuses it.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -31,6 +37,8 @@ fail() { printf 'check: %s\n' "$*" >&2; exit 1; }
 
 say "1. export is current"
 node "$here/export.mjs" --check
+# Exposure: what the export lets a panel name, against what the document marks callable.
+node "$here/tests/exposure.mjs" "$doc" || fail "the export exposes more than operation-show"
 
 say "2. type check"
 "$tsc" -p "$here"
@@ -116,5 +124,20 @@ if exporter f >"$work/f.log" 2>&1; then fail "conn-environment-session was expor
 grep -q "conn-environment-session is not eligible for the scoped bridge: marked x-orbit-http-only" "$work/f.log" ||
   { cat "$work/f.log"; fail "4f failed for another reason"; }
 echo "   refused: $(cat "$work/f.log")"
+
+say "4g. listing the wake, a write, as eligible fails the export"
+copy g
+python3 -I -c '
+import json, sys
+op = json.load(open(sys.argv[1]))["paths"]["/api/v1/instances/{instance}/wake"]["post"]
+assert op["operationId"] == "instance-wake" and op["x-orbit-http-only"] is False, op.get("x-orbit-http-only")
+' "$work/g/openapi.json" || fail "4g: the document no longer publishes POST instance-wake with x-orbit-http-only false"
+sed 's/^const ELIGIBLE = \["operation-show"\];$/const ELIGIBLE = ["operation-show", "instance-wake"];/' \
+  "$here/export.mjs" >"$work/g/export.mjs"
+grep -q '"instance-wake"\];$' "$work/g/export.mjs" || fail "4g could not list the wake as eligible"
+if exporter g >"$work/g.log" 2>&1; then fail "instance-wake was exported as eligible"; fi
+grep -qx "export: instance-wake is POST; the pilot exports reads only" "$work/g.log" ||
+  { cat "$work/g.log"; fail "4g failed for another reason"; }
+echo "   refused (published x-orbit-http-only false): $(cat "$work/g.log")"
 
 say "typescript bridge contract checks passed"

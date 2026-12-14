@@ -16,13 +16,11 @@
 # Served by docs/openapi.json, same method and path as in release 2214:
 conn-environment-register
 conn-environment-unregister
-conn-me
 conn-me-profile
 conn-profile-create
 conn-profile-list
 conn-profile-settings-patch
 conn-profile-settings-show
-instance-wake    # /api/v1/instances/{instance}/wake
 operation-cancel # /api/v1/operations/{operation}/cancel
 project-list     # /api/v1/projects
 realtime-show    # /api/v1/realtime
@@ -32,9 +30,12 @@ task-insights    # /api/v1/task-insights
 realtime-auth    # POST /api/v1/realtime/auth; was /api/v1/broadcasting/auth
 
 # Defined in Rust in contracts/gateway-operations and served by docs/openapi.json. The held-session
-# read (src/held_session.rs) uses these definitions:
+# read (src/held_session.rs) uses the first two; conn-orbit's wake and node read use the others
+# (through src/contract.rs):
 contract conn-environment-session # GET /api/v1/conn/environments/{environment}/session, as in release 2214
 contract operation-show           # GET /api/v1/operations/{id} (a UUID); was {operation}, an integer
+contract instance-wake            # POST /api/v1/instances/{instance}/wake, as in release 2214
+contract conn-me                  # GET /api/v1/conn/me, as in release 2214
 
 # Not served by docs/openapi.json. Conn code still calls these: real gaps.
 unsupported conn-managed-ack        # GAP: conn-server managed/gateway.rs posts /conn/managed/ack

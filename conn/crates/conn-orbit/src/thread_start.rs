@@ -647,10 +647,18 @@ pub(crate) async fn call_data(
         .send(request)
         .await
         .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-    parse_response_envelope(&path, response)?
+    response_data(&path, response)
+}
+
+/// The `data` of a success answer, or the Gateway's refusal as a [`ProfileError`].
+pub(crate) fn response_data(
+    path: &str,
+    response: super::gateway::GatewayResponse,
+) -> ProfileResult<Value> {
+    parse_response_envelope(path, response)?
         .get("data")
         .cloned()
-        .ok_or_else(|| invalid(&path))
+        .ok_or_else(|| invalid(path))
 }
 
 pub(crate) fn parse_response_envelope(

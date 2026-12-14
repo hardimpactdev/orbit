@@ -5,23 +5,24 @@ use std::time::Duration;
 
 use axum::{extract::Path, response::Response};
 use laravel::container::Inject;
+use orbit_gateway_operations::instance_wake;
 use serde_json::json;
 
 use super::{active_unbusy, find};
 use crate::{
     AppState,
-    api::{ApiError, ApiResult, accepted},
+    api::{ApiError, ApiResult, accepted, defined_answer, operations::accepted_record},
     db::{self, instances as idb},
     operations::{self, instances as ops, power},
 };
 
 pub fn routes(route: &mut crate::api::Api<'_>) {
     route.post("instance:sleep", "/instances/{instance}/sleep", sleep);
-    route.post("instance:wake", "/instances/{instance}/wake", wake);
+    route.defined(&instance_wake::OPERATION, wake);
 }
 
-/// Records and runs a caller's `instance.sleep` or `instance.wake` for Instance `id`.
-pub async fn start(state: &AppState, id: &str, kind: &'static str) -> ApiResult<Response> {
+/// Records and runs a caller's `instance.sleep` or `instance.wake` for Instance `id`: the running Operation.
+async fn start(state: &AppState, id: &str, kind: &'static str) -> ApiResult<db::Operation> {
     // The check and the record share one transaction, so two requests cannot both pass the check.
     let op = crate::api::transaction(async || {
         let i = find(id).await?;
@@ -45,17 +46,23 @@ pub async fn start(state: &AppState, id: &str, kind: &'static str) -> ApiResult<
             power::wake(s, id).await
         }
     });
-    Ok(accepted(op))
+    Ok(op)
 }
 
 /// Starts instance.sleep: the agent freezes the container, or stops it when its memory does not fit in swap.
 async fn sleep(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    start(&state, &id, power::SLEEP).await
+    Ok(accepted(start(&state, &id, power::SLEEP).await?))
 }
 
-/// Starts instance.wake: the agent resumes or boots the container and waits until it serves.
+/// Starts instance.wake: the agent resumes or boots the container and waits until it serves. Answers the running
+/// Operation as `instance_wake` defines its `202`. A keyed retry is replayed before this handler runs.
 async fn wake(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
-    start(&state, &id, power::WAKE).await
+    let op = accepted_record(start(&state, &id, power::WAKE).await?)?;
+    Ok(defined_answer(
+        &instance_wake::OPERATION,
+        202,
+        instance_wake::to_body(&op),
+    ))
 }
 
 /// Wakes sleeping development Instance `i` for a request that needs its container running (`instance:rename` with a

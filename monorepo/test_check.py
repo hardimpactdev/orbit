@@ -373,9 +373,12 @@ class ApiDrift(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             check.cmd_api_drift()
-        self.assertIn("generated: 14; contract (contracts/gateway-operations): 2; unsupported: 30", out.getvalue())
+        self.assertIn("generated: 12; contract (contracts/gateway-operations): 4; unsupported: 30", out.getvalue())
         self.assertIn("listed: 46", out.getvalue())
-        self.assertTrue(check.shared_operation_ids() >= {"conn-environment-session", "operation-show"})
+        self.assertEqual(check.shared_operation_ids(),
+                         {"conn-environment-session", "operation-show", "instance-wake", "conn-me"})
+        self.assertIn("CONTRACT instance-wake: POST /api/v1/instances/{instance}/wake", out.getvalue())
+        self.assertIn("CONTRACT conn-me: GET /api/v1/conn/me", out.getvalue())
         self.assertNotIn("contract but not", out.getvalue())
 
 
@@ -506,7 +509,13 @@ class SelectorOnRealGraphs(unittest.TestCase):
             with self.subTest(path):
                 self.assertTrue(select(path).contracts and select(path).typescript)
         # A fixture no contract crate includes stays the API job's alone.
-        self.assertFalse(select("contracts/conn-me.json").contracts or select("contracts/conn-me.json").typescript)
+        self.assertFalse(select("contracts/realtime-auth.json").contracts or select("contracts/realtime-auth.json").typescript)
+        # conn-me.json: orbit-gateway-operations' and the exporter's tests read it (conn:me is defined
+        # in Rust), so it runs the contracts job too; the TypeScript bridge never names conn-me.
+        self.assertIn(f"{SHARED_OPERATIONS}/tests/write_extension_contract.rs",
+                      surfaces.included_by(ROOT)["contracts/conn-me.json"])
+        self.assertTrue(select("contracts/conn-me.json").contracts)
+        self.assertFalse(select("contracts/conn-me.json").typescript)
 
     def test_the_shape_proofs_run_once_per_lane(self):
         """CI's contracts job runs check-shape.sh after fetching the locked dependencies (it is
@@ -585,12 +594,17 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertEqual(result.jobs(), {"conn-checks", "conn-server-checks", "conn-server-ci"})
         self.assertFalse(result.gpui or result.core or result.gateway_api)
         # Fixtures and the API checker run the Gateway API contract only.
-        for path in ("contracts/conn-me.json", "contracts/realtime-auth.json", "contracts/check-gateway-api.sh"):
+        for path in ("contracts/conn-profiles.json", "contracts/realtime-auth.json", "contracts/check-gateway-api.sh"):
             with self.subTest(path):
                 result = select(path)
                 self.assertTrue(result.gateway_api)
                 self.assertFalse(result.contracts or result.server)
                 self.assertEqual(result.jobs(), {"conn-checks"})
+        # A fixture a contract crate's tests read adds the contracts job, still in conn-checks alone.
+        result = select("contracts/conn-me.json")
+        self.assertTrue(result.gateway_api and result.contracts)
+        self.assertFalse(result.server)
+        self.assertEqual(result.jobs(), {"conn-checks"})
         # The boundary check and its tests run the contracts job only.
         for path in ("contracts/check_boundaries.py", "contracts/test_check_boundaries.py", "contracts/Cargo.lock"):
             with self.subTest(path):

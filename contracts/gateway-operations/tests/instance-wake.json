@@ -1,0 +1,72 @@
+{
+  "accepted": {
+    "status": 202,
+    "answer": {
+      "data": {
+        "id": "00000000-0000-4000-8000-000000000002",
+        "node": "dev",
+        "kind": "instance.wake",
+        "input": {
+          "instance_id": 12
+        },
+        "status": "running",
+        "result": null,
+        "error": null,
+        "error_code": null,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "finished_at": null,
+        "poll_after_seconds": 2
+      }
+    }
+  },
+  "lifecycle_busy": {
+    "status": 409,
+    "answer": {
+      "error": {
+        "code": "instance.lifecycle_busy",
+        "message": "The Instance is busy with another lifecycle operation."
+      }
+    }
+  },
+  "lifecycle_conflict": {
+    "status": 409,
+    "answer": {
+      "error": {
+        "code": "instance.lifecycle_conflict",
+        "message": "The Instance is not active."
+      }
+    }
+  },
+  "release_unavailable": {
+    "status": 409,
+    "answer": {
+      "error": {
+        "code": "instance.release_unavailable",
+        "message": "The Instance has no live release."
+      }
+    }
+  },
+  "idempotency_conflict": {
+    "status": 409,
+    "answer": {
+      "error": {
+        "code": "operation.idempotency_conflict",
+        "message": "This operation kind already has the Idempotency-Key with another target or input."
+      }
+    }
+  },
+  "invalid_key": {
+    "status": 422,
+    "answer": {
+      "error": {
+        "code": "validation.failed",
+        "message": "The request data is invalid.",
+        "details": {
+          "Idempotency-Key": [
+            "The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."
+          ]
+        }
+      }
+    }
+  }
+}

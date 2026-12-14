@@ -104,6 +104,15 @@ test("the held session is denied before any request, and so is an unknown operat
   assert.equal(sent.length, 0);
 });
 
+test("the wake, a write the document publishes with x-orbit-http-only false, is never sent", async () => {
+  const { fetch, sent } = fakeBridge(202, { data: {} });
+  await rejectsWith(call(bridge, "instance-wake", { instance: "12" }, { fetch }), "operation_unknown");
+  assert.equal(sent.length, 0);
+  assert.deepEqual(Object.keys(scope.eligible), ["operation-show"]);
+  for (const route of Object.values(scope.eligible)) assert.equal(route.method, "GET");
+  assert.ok(!JSON.stringify(document).includes("/wake"));
+});
+
 test("the export holds no schema or example of a denied operation", () => {
   const text = JSON.stringify(document);
   assert.ok(!text.includes("ConnHeldSession"));

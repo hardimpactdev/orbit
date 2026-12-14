@@ -171,6 +171,32 @@ pub struct ProgressPhase {
     pub seconds: Option<f64>,
 }
 
+/// The calling node and the Conn profile it is bound to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ConnMe {
+    /// The calling node.
+    pub name: String,
+    /// The Conn profile the node is bound to, or null before it binds.
+    #[serde(deserialize_with = "nullable")]
+    pub profile: Option<BoundProfile>,
+}
+
+/// A Conn profile as a bound node sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]
+pub struct BoundProfile {
+    /// Profile ID.
+    pub id: i64,
+    /// Profile name.
+    pub name: String,
+    /// The settings document's version.
+    pub settings_version: i64,
+    /// UTC timestamp of the profile's last change.
+    #[cfg_attr(feature = "schema", schemars(extend("format" = "date-time")))]
+    pub updated_at: String,
+}
+
 /// The Gateway's error body, `{"error": {...}}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

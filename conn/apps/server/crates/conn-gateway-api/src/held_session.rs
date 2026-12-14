@@ -209,33 +209,11 @@ impl GatewayRequest {
     fn of(operation: &'static contract::Operation, value: &str, timeout: Duration) -> Self {
         Self {
             operation_id: operation.operation_id,
-            method: method(operation.method),
-            auth: auth(operation.auth),
+            method: crate::contract::method(operation),
+            auth: crate::contract::auth(operation),
             path_and_query: path(operation, value),
             timeout,
         }
-    }
-}
-
-/// The method as this crate names it.
-const fn method(method: contract::Method) -> Method {
-    match method {
-        contract::Method::Get => Method::Get,
-        contract::Method::Post => Method::Post,
-        contract::Method::Put => Method::Put,
-        contract::Method::Patch => Method::Patch,
-        contract::Method::Delete => Method::Delete,
-    }
-}
-
-/// How the transport identifies the caller. Every access the definitions name admits a
-/// registered WireGuard peer by its address; the grant checks are the Gateway's. None of them
-/// takes a bearer.
-const fn auth(auth: contract::Auth) -> AuthKind {
-    match auth.access {
-        contract::Access::Public
-        | contract::Access::WireGuardPeer
-        | contract::Access::ServingNodeGrant => AuthKind::WireGuardPeer,
     }
 }
 

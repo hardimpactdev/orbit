@@ -614,7 +614,8 @@ async fn conn_me_answers_match_the_shared_contract_fixture(app: Application) {
 }
 
 /// `docs/openapi.json` requires exactly the fields the `contracts/conn-me.json` answers carry, so a client generated
-/// from the document decodes them without optional fields.
+/// from the document decodes them without optional fields. `GET /conn/me` names the `ConnMe` schema its definition
+/// derives (a nullable `profile`); `PUT /conn/me/profile` keeps its hand-written `oneOf`.
 #[test]
 fn conn_me_document_requires_the_contract_fields() {
     let fixture: Value =
@@ -633,25 +634,43 @@ fn conn_me_document_requires_the_contract_fields() {
         names.sort_unstable();
         names
     };
+    let resolve = |schema: &Value| -> Value {
+        match schema["$ref"].as_str() {
+            Some(uri) => openapi
+                .pointer(uri.strip_prefix('#').unwrap())
+                .unwrap_or_else(|| panic!("{uri} resolves"))
+                .clone(),
+            None => schema.clone(),
+        }
+    };
     for (path, method) in [
         ("/api/v1/conn/me", "get"),
         ("/api/v1/conn/me/profile", "put"),
     ] {
-        let data = &openapi["paths"][path][method]["responses"]["200"]["content"]["application/json"]
-            ["schema"]["properties"]["data"];
+        let data = resolve(
+            &openapi["paths"][path][method]["responses"]["200"]["content"]["application/json"]["schema"]
+                ["properties"]["data"],
+        );
         assert_eq!(
             sorted(&data["required"]),
             sorted(&fixture["bound"]["data"]),
             "{method} {path}"
         );
+        let profile = &data["properties"]["profile"];
+        let (bound, nullable) = match profile.get("oneOf") {
+            Some(one_of) => (one_of[0].clone(), one_of[1] == json!({"type": "null"})),
+            None => (
+                profile.clone(),
+                profile["type"] == json!(["object", "null"]),
+            ),
+        };
         assert_eq!(
-            sorted(&data["properties"]["profile"]["oneOf"][0]["required"]),
+            sorted(&bound["required"]),
             sorted(&fixture["bound"]["data"]["profile"]),
             "{method} {path} profile"
         );
-        assert_eq!(
-            data["properties"]["profile"]["oneOf"][1],
-            json!({"type": "null"}),
+        assert!(
+            nullable,
             "{method} {path}: an unbound node has a null profile"
         );
     }

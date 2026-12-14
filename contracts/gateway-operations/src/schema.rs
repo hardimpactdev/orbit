@@ -6,13 +6,14 @@
 
 use schemars::SchemaGenerator;
 
-use crate::{ErrorBody, HeldSession, OperationRecord, wire::Data};
+use crate::{ConnMe, ErrorBody, HeldSession, OperationRecord, wire::Data};
 
 /// Adds the schema of every wire type an operation's [`Schema`](crate::Schema) names, and those
 /// they refer to, to `generator`'s definitions: `ConnHeldSession`, `OperationEnvelope`,
-/// `Operation`, `OperationStatus` and `ErrorResponse`.
+/// `Operation`, `OperationStatus`, `ErrorResponse` and `ConnMe`.
 pub fn register(generator: &mut SchemaGenerator) {
     generator.subschema_for::<HeldSession>();
     generator.subschema_for::<Data<OperationRecord>>();
     generator.subschema_for::<ErrorBody>();
+    generator.subschema_for::<ConnMe>();
 }
