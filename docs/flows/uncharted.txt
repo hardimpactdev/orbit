@@ -16,8 +16,6 @@ document/entries.cases.yaml
 document/storage.cases.yaml
 factory/ci-runners.cases.yaml
 factory/insights.cases.yaml
-gateway/release-automation.cases.yaml
-gateway/release-deploy.cases.yaml
 gateway/trust-and-openapi.cases.yaml
 instance/analytics-disable.cases.yaml
 instance/mailpit-setup.cases.yaml

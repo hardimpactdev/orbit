@@ -80,6 +80,10 @@ impl Settings {
         Ok(current)
     }
 
+    pub fn needs_download(&self, commit: &str) -> bool {
+        install::needs_download(&self.root, commit)
+    }
+
     pub fn version(&self, id: &str) -> Result<Version> {
         install::read_version(&self.root, id)
     }

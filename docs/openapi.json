@@ -292,7 +292,17 @@
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "A release is in progress (gateway.release_in_progress), the Gateway does not run from a managed release (gateway.release_not_adopted), the requested release is already current (gateway.release_already_current), or the rollback target or requested backup is unavailable (gateway.release_not_prepared).",
+            "description": "A release is in progress (gateway.release_in_progress), the Gateway does not run from a managed release (gateway.release_not_adopted), the requested release is already current (gateway.release_already_current), or the binary or checksum is not published yet (gateway.release_not_ready). Retry after publication. No Operation starts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Publication could not be checked (gateway.release_source_unavailable). Retry when the source is available. No Operation starts.",
             "content": {
               "application/json": {
                 "schema": {
