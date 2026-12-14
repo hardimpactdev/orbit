@@ -356,7 +356,7 @@ async fn transition(s: &TestState, remote: &Shared) {
             .position(|v| v["action"] == "drop" && v["destination_port_start"] == "31988")
             .unwrap();
         for (ip, port) in [("198.51.100.5", "51820"), ("2001:db8::5", "51821")] {
-            for local in [31988, 41112] {
+            for local in ["31988", "41112"] {
                 assert!(
                     r.rules[..deny]
                         .iter()
@@ -366,7 +366,7 @@ async fn transition(s: &TestState, remote: &Shared) {
                             && v["protocol"] == "udp"
                             && v["action"] == "accept"
                             && (v["destination_port_start"].is_null()
-                                || v["destination_port_start"] == local.to_string()))
+                                || v["destination_port_start"] == local))
                 );
             }
         }
