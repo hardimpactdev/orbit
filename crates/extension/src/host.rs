@@ -755,7 +755,7 @@ pub trait Host: Transactions {
         &'a self,
         node: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<CaddyMetricsTargets>>>;
-    /// Awake, active web Instances whose metrics can be scraped on a node.
+    /// IDs of awake, active web Instances with effective `FrankenPHP` metrics enabled, sorted ascending.
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>>;
     /// A Route by domain.
     fn route<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, HostResult<Option<RouteFacts>>>;

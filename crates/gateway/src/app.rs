@@ -763,6 +763,7 @@ mod tests {
             "DROP TRIGGER instances_insert_removing_node".to_owned(),
             "DROP TRIGGER instances_update_removing_node".to_owned(),
             "ALTER TABLE instances DROP COLUMN worker_node".to_owned(),
+            "ALTER TABLE instances DROP COLUMN metrics".to_owned(),
             "CREATE TRIGGER nodes_delete_instances BEFORE DELETE ON nodes
                 WHEN EXISTS (SELECT 1 FROM instances WHERE node = OLD.name)
                 BEGIN SELECT RAISE(ABORT, 'node.has_instances'); END"

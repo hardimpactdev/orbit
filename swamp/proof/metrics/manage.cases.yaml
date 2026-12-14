@@ -149,7 +149,8 @@ cases:
     covers:
       - "PUT /api/v1/metrics/exporters/{node} defaults to host mode, verifies the Linux native exporter, and starts cAdvisor on Docker nodes"
       - "PUT /api/v1/metrics/exporters/{node} probes an independently managed external exporter"
-      - "GET /api/v1/metrics/discovery publishes direct node_exporter, cAdvisor, Caddy, and awake FrankenPHP targets"
+      - "GET /api/v1/metrics/discovery publishes direct node_exporter, cAdvisor, Caddy, and awake routed FrankenPHP targets for Instances with effective metrics enabled"
+      - "GET /api/v1/metrics/discovery omits FrankenPHP targets for development Instances by default, during sleep, and after resetting the override while awake"
       - "DELETE /api/v1/metrics/exporters/{node} records the disabled selection in status and discovery still omits it after node convergence"
       - "DELETE /api/v1/metrics clears the Caddy metrics listener"
       - "Prometheus reports a 32-day retention period and a 20 GB size limit"
@@ -261,6 +262,14 @@ cases:
               - {path: data.exporters.1.node_exporter, equals: running}
       - api:
           method: GET
+          path: "instances/${inst.id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.power, equals: awake}
+              - {path: data.metrics, equals: false}
+      - api:
+          method: GET
           path: metrics/discovery
           as: app-dev
           expect:
@@ -272,6 +281,24 @@ cases:
                 contains: {targets: ["${dev_ip}:19102"], labels: {job: cadvisor, node: app-dev}}
               - path: ""
                 contains: {targets: ["${dev_ip}:19101"], labels: {job: caddy, node: app-dev, __metrics_path__: /metrics}}
+              - path: ""
+                not_contains: {targets: ["${dev_ip}:19101"], labels: {job: frankenphp, node: app-dev, orbit_instance: "${instance_label}", __metrics_path__: "/frankenphp/${inst.id}"}}
+      - api:
+          method: PATCH
+          path: "instances/${inst.id}"
+          body: {metrics: true}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.metrics, equals: true}
+      - api:
+          method: GET
+          path: metrics/discovery
+          as: app-dev
+          expect:
+            status: 200
+            json:
               - path: ""
                 contains: {targets: ["${dev_ip}:19101"], labels: {job: frankenphp, node: app-dev, orbit_instance: "${instance_label}", __metrics_path__: "/frankenphp/${inst.id}"}}
       - node_sh:
@@ -298,6 +325,46 @@ cases:
           expect:
             status: 200
             json:
+              - path: ""
+                not_contains: {targets: ["${dev_ip}:19101"], labels: {job: frankenphp, node: app-dev, orbit_instance: "${instance_label}", __metrics_path__: "/frankenphp/${inst.id}"}}
+      - api:
+          method: POST
+          path: "instances/${inst.id}/wake"
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: GET
+          path: metrics/discovery
+          as: app-dev
+          expect:
+            status: 200
+            json:
+              - path: ""
+                contains: {targets: ["${dev_ip}:19101"], labels: {job: frankenphp, node: app-dev, orbit_instance: "${instance_label}", __metrics_path__: "/frankenphp/${inst.id}"}}
+      - api:
+          method: PATCH
+          path: "instances/${inst.id}"
+          body: {metrics: null}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.power, equals: awake}
+              - {path: data.metrics, equals: false}
+      - api:
+          method: GET
+          path: metrics/discovery
+          as: app-dev
+          expect:
+            status: 200
+            json:
+              - path: ""
+                contains: {targets: ["${dev_ip}:9100"], labels: {job: node_exporter, node: app-dev}}
+              - path: ""
+                contains: {targets: ["${dev_ip}:19102"], labels: {job: cadvisor, node: app-dev}}
+              - path: ""
+                contains: {targets: ["${dev_ip}:19101"], labels: {job: caddy, node: app-dev, __metrics_path__: /metrics}}
               - path: ""
                 not_contains: {targets: ["${dev_ip}:19101"], labels: {job: frankenphp, node: app-dev, orbit_instance: "${instance_label}", __metrics_path__: "/frankenphp/${inst.id}"}}
       - api:

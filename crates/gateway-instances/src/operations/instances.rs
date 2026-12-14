@@ -1381,6 +1381,7 @@ mod tests {
             auto_deploy: idb::AutoDeploy::default(),
             power: idb::power::AWAKE.into(),
             never_sleep: false,
+            metrics: false,
             php_version: None,
             bun_version: None,
         }

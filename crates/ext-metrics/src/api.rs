@@ -368,24 +368,36 @@ async fn direct_web_targets(
     if targets.listener.scraper != scraper || targets.listener.port != port {
         return Ok(Vec::new());
     }
-    let node = &selected.node;
-    let address = SocketAddrV4::new(selected.address, port);
+    let eligible = host.web_instances(&selected.node).await?;
+    Ok(web_target_groups(
+        &selected.node,
+        SocketAddrV4::new(selected.address, port),
+        targets.instances,
+        &eligible,
+    ))
+}
+
+fn web_target_groups(
+    node: &str,
+    address: SocketAddrV4,
+    routed: Vec<u64>,
+    eligible: &[i64],
+) -> Vec<TargetGroup> {
     let mut groups = vec![TargetGroup::direct_web(
         "caddy",
         node,
         address,
         "/metrics".into(),
     )];
-    let active = host.web_instances(node).await?;
-    for id in targets.instances {
-        if i64::try_from(id).is_ok_and(|id| active.binary_search(&id).is_ok()) {
+    for id in routed {
+        if i64::try_from(id).is_ok_and(|id| eligible.binary_search(&id).is_ok()) {
             let mut group =
                 TargetGroup::direct_web("frankenphp", node, address, format!("/frankenphp/{id}"));
             group.labels.insert("orbit_instance", id.to_string());
             groups.push(group);
         }
     }
-    Ok(groups)
+    groups
 }
 
 pub(super) async fn task_insights(
@@ -550,4 +562,20 @@ async fn exporter_status(
         node_exporter,
         cadvisor,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_targets_include_caddy_and_the_intersection_of_routed_and_eligible_instances() {
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 19101);
+        let groups = web_target_groups("app-dev", address, vec![1, 2], &[2, 3]);
+        let paths: Vec<_> = groups
+            .iter()
+            .map(|group| group.labels["__metrics_path__"].as_str())
+            .collect();
+        assert_eq!(paths, ["/metrics", "/frankenphp/2"]);
+    }
 }

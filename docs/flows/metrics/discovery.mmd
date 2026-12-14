@@ -10,11 +10,12 @@ sequenceDiagram
   participant C as Caddy · 19101
   participant F as FrankenPHP · 19180
   P->>G: GET /api/v1/metrics/discovery over WireGuard
-  Note over G: Omit disabled exporter selections
+  Note over G: Omit disabled exporter selections<br/>Host exporters and node-level Caddy metrics include eligible app-dev nodes
   opt Online host exporter with a Caddy metrics listener
     G->>A: Read listener and awake routed Instance IDs
     A-->>G: Current Caddy paths
   end
+  Note over G: Filter FrankenPHP targets to awake routed Instances with effective metrics enabled<br/>Unset defaults to true for production and false for development
   G-->>P: Target groups with job, node and metrics path labels
   opt Linux host exporter and configured Caddy metrics listener
     opt Active edge cache Routes
@@ -35,7 +36,7 @@ sequenceDiagram
   opt Online host node with a configured Caddy metrics listener
     P->>C: GET /metrics over WireGuard
     C-->>P: Prometheus text
-    opt Awake routed Instance
+    opt Awake routed Instance with effective metrics enabled
       P->>C: GET /frankenphp/:id over WireGuard
       C->>F: GET /metrics on guest port 19180
       F-->>C: Prometheus text

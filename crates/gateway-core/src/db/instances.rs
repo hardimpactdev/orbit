@@ -82,6 +82,8 @@ pub struct Instance {
     pub power: String,
     /// Effective idle sleep exemption, including the default for attached Node services.
     pub never_sleep: bool,
+    /// Effective `FrankenPHP` metrics setting. Defaults to enabled for production.
+    pub metrics: bool,
     /// The Instance's PHP minor override; `None` takes its Project's.
     pub php_version: Option<String>,
     /// The Instance's Bun minor override; `None` takes its Project's.
@@ -155,6 +157,12 @@ macro_rules! never_sleep {
     };
 }
 
+macro_rules! effective_metrics {
+    () => {
+        "COALESCE(metrics, kind = 'production')"
+    };
+}
+
 /// The `instances` columns [`row`] reads, in its order.
 macro_rules! columns {
     () => {
@@ -162,7 +170,7 @@ macro_rules! columns {
          source_instance_id, seed_snapshot, seed_commit, created_at, updated_at, kind, candidate_instance_id, \
          release_live, release_old, release_artifact, deployment_branch, shared_paths, auto_deploy, \
          auto_deploy_merge_check, auto_deploy_resumed_after, auto_deploy_state, power, ", never_sleep!(), ", \
-         php_version, bun_version, worker_node")
+         php_version, bun_version, worker_node, ", effective_metrics!())
     };
 }
 
@@ -212,6 +220,7 @@ fn row(r: &Row) -> Result<Instance> {
         php_version: r.try_get(29)?,
         bun_version: r.try_get(30)?,
         worker_node: r.try_get(31)?,
+        metrics: r.try_get::<i64>(32)? != 0,
     })
 }
 
@@ -312,6 +321,34 @@ pub async fn set_never_sleep(id: i64, value: Option<bool>, now: DateTime<Utc>) -
         .update()
         .await?;
     realtime::updated(Record::Instance(id)).await
+}
+
+/// Sets or clears the Instance's `FrankenPHP` metrics override.
+pub async fn set_metrics(id: i64, value: Option<bool>, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE instances SET metrics = ?2, updated_at = ?3 WHERE id = ?1")?
+        .bind(id)
+        .bind(value.map(i64::from))
+        .bind(ts(now))
+        .update()
+        .await?;
+    realtime::updated(Record::Instance(id)).await
+}
+
+/// Returns awake web Instances eligible for `FrankenPHP` scraping on this node.
+pub(crate) async fn metrics_web_instances(node: &str) -> Result<Vec<i64>> {
+    sql(concat!(
+        "SELECT id FROM instances WHERE node = ?1 AND status = 'active'
+         AND power = 'awake' AND (address IS NOT NULL OR release_live IS NOT NULL)
+         AND ",
+        effective_metrics!(),
+        " != 0 ORDER BY id"
+    ))?
+    .bind(node)
+    .select()
+    .await?
+    .iter()
+    .map(|row| row.try_get(0))
+    .collect()
 }
 
 /// Reads the current idle sleep policy for an active Instance on its own node.
@@ -1012,6 +1049,33 @@ mod unit_tests {
     use super::tests::{instance, new, project};
     use super::*;
     use crate::db;
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn frankenphp_metrics_follow_instance_kind_until_overridden() {
+        let prod = instance("prod-shop").await;
+        let dev = insert(&new(project("dev-shop").await, "dev", None), Utc::now())
+            .await
+            .unwrap()
+            .id;
+        sql("UPDATE instances SET status = 'active', address = '10.253.0.8'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+
+        assert!(!get(dev).await.unwrap().unwrap().metrics);
+        assert!(get(prod).await.unwrap().unwrap().metrics);
+        assert_eq!(metrics_web_instances("n1").await.unwrap(), vec![prod]);
+
+        set_metrics(dev, Some(true), Utc::now()).await.unwrap();
+        set_metrics(prod, Some(false), Utc::now()).await.unwrap();
+        assert_eq!(metrics_web_instances("n1").await.unwrap(), vec![dev]);
+
+        for id in [dev, prod] {
+            set_metrics(id, None, Utc::now()).await.unwrap();
+        }
+        assert_eq!(metrics_web_instances("n1").await.unwrap(), vec![prod]);
+    }
 
     #[laravel::test(app = crate::testing::testing)]
     async fn production_idle_sleep_follows_the_powersync_attachment_until_overridden() {

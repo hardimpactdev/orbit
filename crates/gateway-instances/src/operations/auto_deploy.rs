@@ -1629,6 +1629,7 @@ mod tests {
             shared_paths: None,
             power: idb::power::AWAKE.into(),
             never_sleep: false,
+            metrics: true,
             php_version: None,
             bun_version: None,
         }

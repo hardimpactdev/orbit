@@ -874,12 +874,9 @@ impl<S: Resources> Host for GatewayHost<S> {
 
     fn web_instances<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Vec<i64>>> {
         Box::pin(async move {
-            let rows = db::sql("SELECT id FROM instances WHERE node = ?1 AND status = 'active'
-                AND power = 'awake' AND (address IS NOT NULL OR release_live IS NOT NULL) ORDER BY id")
-                .map_err(db_error)?.bind(node).select().await.map_err(db_error)?;
-            rows.iter()
-                .map(|row| row.try_get(0).map_err(db_error))
-                .collect()
+            instances::metrics_web_instances(node)
+                .await
+                .map_err(db_error)
         })
     }
 

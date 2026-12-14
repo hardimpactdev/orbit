@@ -12,25 +12,28 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   C->>G: Update Instance settings<br/>PATCH /api/v1/instances/{instance}
   %%> Request:
-  %%> - `PATCH /api/v1/instances/{instance}` and JSON body holding at least one of `branch`, `shared_paths`, or `never_sleep`
+  %%> - `PATCH /api/v1/instances/{instance}` and a JSON body with at least one supported update field, such as `metrics`
   %%> - unknown fields are refused with `422 validation.failed`
   %%> - MCP: `tools/call instance-update`
-  Note over G: Authenticate, validate, and check Instance<br/>WireGuard peer · deployment settings · idle sleep
+  Note over G: Authenticate, validate, and check Instance<br/>WireGuard peer · deployment settings · idle sleep · FrankenPHP metrics
   %%> Guards:
   %%> - WireGuard peer identity and node access (`403`) and numeric Instance ID (`404 not_found`)
   %%> - `branch`: valid Git branch name up to 255 bytes (remote existence is checked at deploy time)
   %%> - `shared_paths`: up to 32 distinct, non-overlapping relative directory paths, `[]` to disable sharing, or `null` to restore the Project-type default (`422 validation.failed`)
   %%> - `never_sleep`: boolean or `null` to follow the default
+  %%> - `metrics`: boolean to set an override or `null` to restore the default (production `true`, development `false`). Other values return `422 validation.failed`.
   %%> - deployment settings require a production Instance that is `creating` or `active` with a deployment branch (`409 deployment_config.unavailable`)
   alt allowed
     G->>D: Update the supplied fields<br/>instances (one transaction)
     %%> What it does:
     %%> - stores the new `deployment_branch` override and/or `shared_paths` override for the next `instance:deploy`
     %%> - leaves `selected_branch`, deploy steps, and automatic deployment settings untouched
+    %%> - stores or clears the supplied `metrics` override even if the Instance is asleep or unreachable
+    %%> - preserves omitted settings, including idle sleep, runtime overrides, and deployment settings
     %%> Not included:
     %%> - no node contact, no Operation, no JetStream order
     D-->>G: Updated Instance
-    G-->>C: 200 Instance<br/>data
+    G-->>C: 200 Instance<br/>data with effective boolean metrics
   else refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
   end
