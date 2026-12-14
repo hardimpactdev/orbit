@@ -125,9 +125,11 @@ For example, the node below still runs release `6.8.0-85-generic`. It has alread
 
 Treat a missing or `null` observation as unknown. The Gateway returns `kernel: null` for operator nodes, non-Linux nodes and agents that omit the observation. It also returns `null` if the state report is missing or at least 75 seconds old. Each field can also be `null`. For example, a container can report the host’s running release without an installed image package of its own.
 
-The agent compares package versions using the local Ubuntu security index. It checks signed generic images for Ubuntu 24.04 (`6.8.0`) and 26.04 (`7.0.0`). The agent can reuse a comparison for up to 15 minutes. It rejects an index at its expiry or 48 hours after publication, whichever comes first.
+The agent compares package versions using the local Ubuntu security index. It checks signed generic images for Ubuntu 24.04 (`6.8.0`) and 26.04 (`7.0.0`). The agent can reuse a comparison for up to 15 minutes.
 
-If the image is unsupported, the installed package is unknown or the index is expired or unverifiable, the security result and target version are both `null`. A difference between the running and installed releases alone says nothing about security update availability or the OS reboot flag.
+Orbit disables Ubuntu’s daily APT timers on managed nodes. The scheduled maintenance window (`ORBIT_NODE_MAINTENANCE_UTC`) or a manual [`node:maintenance:run`](/api/node/maintenance-run) refreshes the local package lists. Maintenance can also upgrade packages. The observer never refreshes APT. If the signed security index has expired or was published at least 48 hours ago, availability is unknown (`null`), even if the last refresh succeeded.
+
+The same applies if the image is unsupported, the installed package is unknown or the index cannot be verified. In all these cases, the target version is also `null`. A difference between the running and installed releases alone says nothing about security update availability or the OS reboot flag.
 
 Clients can ignore unfamiliar fields. A [maintenance receipt](/api/node/maintenance-receipts) preserves the observation from that pass. Read the node again for current status.
 
