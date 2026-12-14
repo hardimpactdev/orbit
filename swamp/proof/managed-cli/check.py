@@ -1,0 +1,1006 @@
+#!/usr/bin/env python3
+"""Isolated check for the 3 Swamp managed CLI verification cases.
+
+Reuses the real Swamp proof loader (`swamp/proof/runner/spec.py`) and `node_sh`
+assertion runner (`swamp/proof/runner/steps.py`) against the verified `core.yaml`
+Claude Code and Codex archives inside a no-privilege private root and loopback-only
+network namespace.
+"""
+import argparse
+import copy
+import hashlib
+import http.server
+import json
+import os
+import posixpath
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+RUNNER_DIR = REPO_ROOT / 'swamp/proof/runner'
+if str(RUNNER_DIR) not in sys.path:
+    sys.path.insert(0, str(RUNNER_DIR))
+
+import spec as swamp_spec  # noqa: E402
+import steps as swamp_steps  # noqa: E402
+
+CASE_CODEX_CATALOG = ('swamp/proof/ai-router/setup.cases.yaml', 'forwarding-serves-codex-its-catalogue-in-a-dev-instance')
+CASE_CLAUDE_COPY = ('swamp/proof/instance/create.cases.yaml', 'fresh-copy-runs-the-pinned-claude-code')
+CASE_NESTED_GUESTS = ('swamp/proof/instance/create.cases.yaml', 'nested-default-staged-promoted-two-copies-retry-and-teardown')
+
+PLAIN_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+EXPECTED_UID = 60001
+FORWARDER_PORT = 8319
+SYNTHETIC_TOKEN = 'synthetic-orbit-managed-cli-proof-token'
+
+
+class CheckError(Exception):
+    """Setup, pin, or isolation error (maps to exit 2)."""
+
+
+class ProofFailure(Exception):
+    """Assertion or negative-control failure (maps to exit 1)."""
+
+
+@dataclass(frozen=True)
+class Pin:
+    name: str
+    version: str
+    url: str
+    sha256: str
+
+
+def load_pins(core_yaml_path: Path) -> dict[str, Pin]:
+    data = yaml.safe_load(Path(core_yaml_path).read_text(encoding='utf-8'))
+    if not isinstance(data, dict) or not isinstance(data.get('packages'), dict):
+        raise CheckError(f'{core_yaml_path}: missing packages mapping')
+    packages = data['packages']
+    wanted = (
+        ('claude-code', 'CLAUDE_CODE', 'https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/'),
+        ('codex', 'CODEX', 'https://github.com/openai/codex/releases/download/rust-v'),
+    )
+    pins: dict[str, Pin] = {}
+    for pkg_name, artifact_key, url_prefix in wanted:
+        pkg = packages.get(pkg_name)
+        if not isinstance(pkg, dict):
+            raise CheckError(f'{core_yaml_path}: missing package {pkg_name}')
+        version = str(pkg.get('version', '')).strip()
+        if not PLAIN_NAME_RE.fullmatch(version):
+            raise CheckError(f'{core_yaml_path}: invalid {pkg_name} version {version!r}')
+        artifacts = pkg.get('artifacts') or {}
+        art = artifacts.get(artifact_key)
+        if not isinstance(art, dict):
+            raise CheckError(f'{core_yaml_path}: missing {pkg_name}.artifacts.{artifact_key}')
+        url = str(art.get('url', '')).strip()
+        sha = str(art.get('sha256', '')).strip()
+        if not url.startswith(url_prefix) or version not in url:
+            raise CheckError(f'{core_yaml_path}: unexpected {pkg_name} url {url!r}')
+        if not SHA256_RE.fullmatch(sha):
+            raise CheckError(f'{core_yaml_path}: invalid {pkg_name} sha256 {sha!r}')
+        pins[pkg_name] = Pin(name=pkg_name, version=version, url=url, sha256=sha)
+    return pins
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open('rb') as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_sha256(path: Path, expected: str, label: str) -> None:
+    if not path.is_file() or path.is_symlink():
+        raise CheckError(f'{label}: expected regular archive at {path}')
+    actual = sha256_file(path)
+    if actual != expected:
+        raise CheckError(f'{label}: sha256 mismatch (got {actual}, expected {expected})')
+
+
+def _norm_tar_path(name: str) -> str:
+    cleaned = name
+    while cleaned.startswith('./'):
+        cleaned = cleaned[2:]
+    if cleaned.startswith('/'):
+        raise ProofFailure(f'archive entry uses absolute path: {name!r}')
+    parts = [p for p in cleaned.split('/') if p not in ('', '.')]
+    if any(p == '..' for p in parts):
+        raise ProofFailure(f'archive entry escapes root: {name!r}')
+    return '/'.join(parts)
+
+
+def validate_tarball_members(archive_path: Path, *, allow_in_root_symlinks: bool) -> list[str]:
+    names: list[str] = []
+    with tarfile.open(archive_path, mode='r:gz') as tf:
+        for member in tf.getmembers():
+            norm = _norm_tar_path(member.name)
+            if member.isdev() or member.isfifo():
+                raise ProofFailure(f'archive entry has unsafe special file: {member.name!r}')
+            if member.islnk():
+                raise ProofFailure(f'archive entry has disallowed hard link: {member.name!r} -> {member.linkname!r}')
+            if member.issym():
+                if not allow_in_root_symlinks:
+                    raise ProofFailure(f'archive entry has disallowed symlink: {member.name!r} -> {member.linkname!r}')
+                if member.linkname.startswith('/'):
+                    raise ProofFailure(f'archive symlink uses absolute target: {member.name!r} -> {member.linkname!r}')
+                parent = posixpath.dirname(norm)
+                resolved = posixpath.normpath(posixpath.join(parent, member.linkname))
+                if resolved == '..' or resolved.startswith('../'):
+                    raise ProofFailure(f'archive symlink escapes root: {member.name!r} -> {member.linkname!r}')
+            if norm:
+                names.append(norm)
+    return names
+
+
+def _safe_extract(archive_path: Path, dest: Path, *, allow_in_root_symlinks: bool) -> list[str]:
+    names = validate_tarball_members(archive_path, allow_in_root_symlinks=allow_in_root_symlinks)
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive_path, mode='r:gz') as tf:
+        try:
+            tf.extractall(path=dest, filter='tar')
+        except TypeError:
+            tf.extractall(path=dest)
+    return names
+
+
+def install_managed_clis(runtime_root: Path, claude_pin: Pin, claude_archive: Path, codex_pin: Pin, codex_archive: Path) -> dict:
+    """Unpack verified Claude Code & Codex archives into Orbit's exact runtime layout."""
+    verify_sha256(claude_archive, claude_pin.sha256, f'claude-code {claude_pin.version}')
+    verify_sha256(codex_archive, codex_pin.sha256, f'codex {codex_pin.version}')
+
+    claude_dir = runtime_root / 'claude' / claude_pin.version
+    claude_unpack = runtime_root / 'claude' / f'.unpack-{claude_pin.version}'
+    if claude_dir.exists():
+        shutil.rmtree(claude_dir)
+    if claude_unpack.exists():
+        shutil.rmtree(claude_unpack)
+    _safe_extract(claude_archive, claude_unpack, allow_in_root_symlinks=False)
+    unpacked_bin = claude_unpack / 'package' / 'claude'
+    try:
+        st = os.lstat(unpacked_bin)
+    except OSError as exc:
+        raise ProofFailure(f'claude-code {claude_pin.version}: missing package/claude ({exc})') from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ProofFailure(f'claude-code {claude_pin.version}: package/claude is not a regular file')
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    claude_bin = claude_dir / 'claude'
+    shutil.move(str(unpacked_bin), str(claude_bin))
+    os.chmod(claude_bin, 0o755)
+    shutil.rmtree(claude_unpack)
+
+    codex_dir = runtime_root / 'codex' / codex_pin.version
+    if codex_dir.exists():
+        shutil.rmtree(codex_dir)
+    codex_members = _safe_extract(codex_archive, codex_dir, allow_in_root_symlinks=True)
+
+    install_runtime_symlinks(runtime_root, claude_pin.version, codex_pin.version)
+    return {'codex_members': codex_members}
+
+
+def _atomic_symlink(link_path: Path, target: str) -> None:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.exists() or link_path.is_symlink():
+        link_path.unlink()
+    os.symlink(target, link_path)
+
+
+def install_runtime_symlinks(runtime_root: Path, claude_version: str, codex_version: str) -> None:
+    _atomic_symlink(runtime_root / 'claude' / 'current', claude_version)
+    _atomic_symlink(runtime_root / 'bin' / 'claude', '../claude/current/claude')
+    _atomic_symlink(runtime_root / 'codex' / 'current', codex_version)
+    _atomic_symlink(runtime_root / 'bin' / 'codex', '../codex/current/bin/codex')
+    _atomic_symlink(runtime_root / 'current' / 'bin', '../bin')
+
+
+def _require_regular_file(path: Path, *, executable: bool, label: str) -> list[str]:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return [f'{label}: missing {path}']
+    if not stat.S_ISREG(st.st_mode):
+        kind = 'directory' if stat.S_ISDIR(st.st_mode) else ('symlink' if stat.S_ISLNK(st.st_mode) else 'non-regular file')
+        return [f'{label}: expected regular file at {path}, found {kind}']
+    if executable and (st.st_mode & 0o111) == 0:
+        return [f'{label}: expected executable file at {path} (mode {stat.S_IMODE(st.st_mode):04o})']
+    return []
+
+
+def validate_installed_packages(runtime_root: Path, claude_version: str, codex_version: str) -> list[str]:
+    """Validate installed binaries, helpers (regular file + executable), and codex-package.json."""
+    failures: list[str] = []
+    failures.extend(_require_regular_file(
+        runtime_root / 'claude' / claude_version / 'claude',
+        executable=True,
+        label='claude',
+    ))
+
+    codex_dir = runtime_root / 'codex' / codex_version
+    manifest_path = codex_dir / 'codex-package.json'
+    manifest_err = _require_regular_file(manifest_path, executable=False, label='codex-manifest')
+    failures.extend(manifest_err)
+    if not manifest_err:
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        except (OSError, json.JSONDecodeError) as exc:
+            failures.append(f'codex-manifest: invalid json: {exc}')
+        else:
+            got_version = manifest.get('version')
+            if got_version != codex_version:
+                failures.append(f'codex-manifest: version {got_version!r} != expected {codex_version!r}')
+
+    # Required executables matching crates/agent/src/executor/roles/runtime/agent_cli.rs
+    for rel in ('bin/codex', 'bin/codex-code-mode-host'):
+        failures.extend(_require_regular_file(codex_dir / rel, executable=True, label=f'codex:{rel}'))
+
+    # Optional packaged helpers documented in crates/core-yaml/core.yaml; if present, verify file + executable.
+    for rel in ('codex-path/rg', 'codex-resources/bwrap'):
+        candidate = codex_dir / rel
+        if candidate.exists() or candidate.is_symlink():
+            failures.extend(_require_regular_file(candidate, executable=True, label=f'codex:{rel}'))
+
+    return failures
+
+
+def validate_runtime_symlinks(runtime_root: Path, claude_version: str, codex_version: str) -> list[str]:
+    failures: list[str] = []
+    expected_links = (
+        (runtime_root / 'claude' / 'current', claude_version),
+        (runtime_root / 'bin' / 'claude', '../claude/current/claude'),
+        (runtime_root / 'codex' / 'current', codex_version),
+        (runtime_root / 'bin' / 'codex', '../codex/current/bin/codex'),
+        (runtime_root / 'current' / 'bin', '../bin'),
+    )
+    for link_path, want_target in expected_links:
+        try:
+            got_target = os.readlink(link_path)
+        except OSError as exc:
+            failures.append(f'symlink {link_path}: missing or not a symlink ({exc})')
+            continue
+        if got_target != want_target:
+            failures.append(f'symlink {link_path}: points to {got_target!r}, expected {want_target!r}')
+
+    expected_resolved = (
+        (runtime_root / 'bin' / 'claude', runtime_root / 'claude' / claude_version / 'claude'),
+        (runtime_root / 'current' / 'bin' / 'claude', runtime_root / 'claude' / claude_version / 'claude'),
+        (runtime_root / 'bin' / 'codex', runtime_root / 'codex' / codex_version / 'bin' / 'codex'),
+        (runtime_root / 'current' / 'bin' / 'codex', runtime_root / 'codex' / codex_version / 'bin' / 'codex'),
+    )
+    for link_path, want_real in expected_resolved:
+        got_real = Path(os.path.realpath(link_path))
+        if got_real != want_real.resolve() or not got_real.is_file():
+            failures.append(f'symlink {link_path}: resolved to {got_real}, expected existing file {want_real}')
+    return failures
+
+
+def verify_isolation(canary_path: str | None) -> dict:
+    uid, euid = os.getuid(), os.geteuid()
+    gid, egid = os.getgid(), os.getegid()
+    if (uid, euid, gid, egid) != (EXPECTED_UID, EXPECTED_UID, EXPECTED_UID, EXPECTED_UID):
+        raise CheckError(f'expected unprivileged uid/gid {EXPECTED_UID}, got {(uid, euid, gid, egid)}')
+
+    status_text = Path('/proc/self/status').read_text(encoding='utf-8')
+    status_fields = {}
+    for line in status_text.splitlines():
+        if ':' in line:
+            k, v = line.split(':', 1)
+            status_fields[k.strip()] = v.strip()
+    if status_fields.get('NoNewPrivs') != '1':
+        raise CheckError(f'expected NoNewPrivs=1, got {status_fields.get("NoNewPrivs")!r}')
+    for cap in ('CapEff', 'CapPrm', 'CapInh', 'CapAmb', 'CapBnd'):
+        if status_fields.get(cap) != '0000000000000000':
+            raise CheckError(f'expected {cap}=0, got {status_fields.get(cap)!r}')
+
+    try:
+        os.setuid(0)
+    except PermissionError:
+        pass
+    else:
+        raise CheckError('setuid(0) unexpectedly succeeded')
+
+    if not canary_path:
+        raise CheckError('PROOF_CANARY environment variable is required inside isolated root')
+    if Path(canary_path).exists():
+        raise CheckError(f'external canary path is visible inside isolated root: {canary_path}')
+
+    # Confirm non-loopback network is unreachable in the private loopback-only netns.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        try:
+            sock.connect(('192.0.2.1', 80))
+        except OSError:
+            non_loopback_blocked = True
+        else:
+            non_loopback_blocked = False
+    finally:
+        sock.close()
+    if not non_loopback_blocked:
+        raise CheckError('non-loopback route unexpectedly available in isolated netns')
+
+    return {
+        'uid': uid,
+        'no_new_privs': True,
+        'caps_zero': True,
+        'canary_hidden': True,
+        'loopback_only_net': True,
+    }
+
+
+def _find_case(loaded_spec, case_id: str):
+    for case in loaded_spec.cases:
+        if case.id == case_id:
+            return case
+    if case_id in loaded_spec.pending:
+        return loaded_spec.pending[case_id]
+    if case_id in loaded_spec.waiting:
+        return loaded_spec.waiting[case_id]
+    raise CheckError(f'unknown Swamp proof case: {case_id}')
+
+
+def load_swamp_cases(repo_root: Path) -> dict:
+    batches = repo_root / 'swamp/proof/batches.yaml'
+    ai_spec = swamp_spec.load(repo_root / CASE_CODEX_CATALOG[0], batches)
+    inst_spec = swamp_spec.load(repo_root / CASE_CLAUDE_COPY[0], batches)
+    return {
+        'codex_catalog': _find_case(ai_spec, CASE_CODEX_CATALOG[1]),
+        'claude_copy': _find_case(inst_spec, CASE_CLAUDE_COPY[1]),
+        'nested_guests': _find_case(inst_spec, CASE_NESTED_GUESTS[1]),
+    }
+
+
+def extract_http_stub_routes(codex_case) -> dict:
+    for step in codex_case.setup:
+        if step.name == 'http_stub' and step.args.get('as') == 'cliproxy':
+            return copy.deepcopy(step.args['routes'])
+    raise CheckError(f'{codex_case.id}: missing cliproxy http_stub setup step')
+
+
+def extract_codex_inner_check_and_grep(codex_case) -> tuple[str, str]:
+    stdin_text = codex_case.stages[0].act[0].args.get('stdin') or ''
+    check_match = re.search(r"sh -c '\n(.*?)\n'", stdin_text, flags=re.DOTALL)
+    if not check_match:
+        raise CheckError(f'{codex_case.id}: could not extract inner sh -c check from act[0].stdin')
+    grep_lines = [line for line in stdin_text.splitlines() if 'grep -o' in line and 'models' in line]
+    if not grep_lines:
+        raise CheckError(f'{codex_case.id}: could not extract models grep line from act[0].stdin')
+    return check_match.group(1), grep_lines[-1]
+
+
+def extract_claude_inner_script(claude_case) -> str:
+    stdin_text = claude_case.stages[0].act[0].args.get('stdin') or ''
+    match = re.search(r"INNER='\n(.*?)\n'", stdin_text, flags=re.DOTALL)
+    if not match:
+        raise CheckError(f'{claude_case.id}: could not extract INNER script from act[0].stdin')
+    return match.group(1)
+
+
+def extract_nested_guest_step_and_script(nested_case):
+    for step in nested_case.stages[0].act:
+        if step.name == 'node_sh' and 'codex-code-mode-host' in str(step.args.get('cmd', '')):
+            cmd = str(step.args['cmd'])
+            match = re.search(r"sh -c '\n(.*?)\n'\nGUEST", cmd, flags=re.DOTALL)
+            if not match:
+                raise CheckError(f'{nested_case.id}: could not extract inner guest script from node_sh cmd')
+            return step, match.group(1)
+    raise CheckError(f'{nested_case.id}: missing nested guest runtime node_sh step')
+
+
+class _LocalFleet:
+    """Minimal Fleet adapter for swamp/proof/runner/steps.py `node_sh`."""
+
+    def __init__(self, env: dict[str, str] | None = None, cwd: str | None = None):
+        self.env = env
+        self.cwd = cwd
+
+    def sh(self, node: str, cmd: str, timeout: int = 60, stdin_text: str | None = None):
+        return subprocess.run(
+            ['/bin/sh', '-c', cmd],
+            input=stdin_text,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            env=self.env,
+            cwd=self.cwd,
+        )
+
+
+class _LocalRun:
+    def __init__(self, fleet: _LocalFleet):
+        self.fleet = fleet
+        self.names: dict[str, str] = {}
+
+
+def run_node_sh_assertions(step_args: dict, cmd: str, *, env: dict[str, str] | None = None,
+                           cwd: str | None = None, stdin_text: str | None = None,
+                           contains_override: list[str] | None = None) -> tuple[list[str], str]:
+    """Run `cmd` and evaluate it with the real `swamp/proof/runner/steps.py:node_sh`."""
+    captured: dict[str, str] = {'stdout': ''}
+
+    class _CapturingFleet(_LocalFleet):
+        def sh(self, node: str, command: str, timeout: int = 60, stdin_text: str | None = None):
+            done = super().sh(node, command, timeout=timeout, stdin_text=stdin_text)
+            captured['stdout'] = done.stdout
+            return done
+
+    adapted = copy.deepcopy(step_args)
+    adapted['cmd'] = cmd
+    if stdin_text is not None:
+        adapted['stdin'] = stdin_text
+    else:
+        adapted.pop('stdin', None)
+    if contains_override is not None:
+        adapted['contains'] = list(contains_override)
+
+    run = _LocalRun(_CapturingFleet(env=env, cwd=cwd))
+    failures = swamp_steps.node_sh(run, adapted)
+    return failures, captured['stdout']
+
+
+def adapt_unprivileged_contains(contains: list[str]) -> tuple[list[str], list[str]]:
+    """Strip only the `root ` owner prefix for unprivileged uid 60001 while keeping mode and path."""
+    adapted: list[str] = []
+    skipped_owner: list[str] = []
+    for item in contains:
+        text = str(item)
+        if text.startswith('root '):
+            skipped_owner.append(text)
+            adapted.append(text[len('root '):])
+        else:
+            adapted.append(text)
+    return adapted, skipped_owner
+
+
+class LoopbackStubServer:
+    """Loopback-only HTTP stub matching `swamp/proof/runner/steps.py` STUB_SERVER_CODE routing."""
+
+    def __init__(self, routes: dict, port: int = 0):
+        self.routes = copy.deepcopy(routes)
+        self.recorded: list[dict] = []
+        self.auth_headers: list[str | None] = []
+        self._lock = threading.Lock()
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _handle(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                raw = self.rfile.read(length).decode('utf-8', errors='replace') if length else ''
+                if self.path == '/__stub/health':
+                    self._send(200, {'ok': True})
+                    return
+                if self.path == '/__stub/requests':
+                    with parent._lock:
+                        payload = {'requests': list(parent.recorded)}
+                    self._send(200, payload)
+                    return
+                with parent._lock:
+                    parent.recorded.append({'method': self.command, 'path': self.path, 'body_len': len(raw)})
+                    parent.auth_headers.append(self.headers.get('Authorization'))
+                key = f'{self.command} {self.path}'
+                spec_entry = parent.routes.get(key) or parent.routes.get(self.path) or parent.routes.get('*')
+                if spec_entry is None:
+                    self._send(404, {'error': 'stub route not matched', 'key': key})
+                    return
+                self._send(int(spec_entry.get('status', 200)), spec_entry.get('body', {}), spec_entry.get('headers') or {})
+
+            def _send(self, status, body, headers=None):
+                data = json.dumps(body).encode('utf-8') if not isinstance(body, str) else body.encode('utf-8')
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = _handle
+            do_POST = _handle
+            do_PUT = _handle
+            do_PATCH = _handle
+            do_DELETE = _handle
+
+        class _ReuseServer(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._httpd = _ReuseServer(('127.0.0.1', port), Handler)
+        self.port = self._httpd.server_address[1]
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=5)
+
+
+def render_orbit_codex_config(port: int) -> str:
+    """Render `/etc/codex/config.toml` matching `crates/ai-forwarder/src/files.rs:codex_config`."""
+    return (
+        '# Managed by Orbit.\n'
+        'model_provider = "orbit"\n'
+        'check_for_update_on_startup = false\n'
+        '\n'
+        '[model_providers.orbit]\n'
+        'name = "Orbit"\n'
+        f'base_url = "http://127.0.0.1:{port}/v1"\n'
+        'wire_api = "responses"\n'
+        'supports_websockets = false\n'
+        '\n'
+        '[model_providers.orbit.auth]\n'
+        'command = "/bin/sh"\n'
+        'args = ["-c", \'printf %s "$ROUTER_TOKEN"\']\n'
+    )
+
+
+def write_codex_config(config_path: Path, port: int) -> None:
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(render_orbit_codex_config(port), encoding='utf-8')
+    os.chmod(config_path, 0o644)
+
+
+def _clean_env(scratch_home: Path, path_value: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {
+        'HOME': str(scratch_home),
+        'CODEX_HOME': str(scratch_home),
+        'CLAUDE_CONFIG_DIR': str(scratch_home),
+        'DISABLE_AUTOUPDATER': '1',
+        'PATH': path_value,
+    }
+    if extra:
+        env.update(extra)
+    return env
+
+
+def run_case_codex_catalog(codex_case, codex_pin: Pin, runtime_root: Path, config_path: Path,
+                           *, routes_override: dict | None = None, port: int = FORWARDER_PORT,
+                           stub_expect_override: list[str] | None = None) -> dict:
+    routes = extract_http_stub_routes(codex_case) if routes_override is None else routes_override
+    inner_check, grep_line = extract_codex_inner_check_and_grep(codex_case)
+    act_step = codex_case.stages[0].act[0]
+    expect_config_step = codex_case.stages[0].expect[0]
+    expect_stub_step = codex_case.stages[0].expect[1]
+
+    with LoopbackStubServer(routes, port=port) as stub:
+        write_codex_config(config_path, stub.port)
+        with tempfile.TemporaryDirectory(prefix='codex-case-home-') as home_dir:
+            home = Path(home_dir)
+            conn_path = f'{runtime_root}/bin:/usr/bin:/bin'
+            act_cmd = (
+                f'{inner_check}\n'
+                'models=$(codex debug models 2>/dev/null) || echo codex-models-failed\n'
+                f'{grep_line}\n'
+            )
+            act_failures, act_stdout = run_node_sh_assertions(
+                act_step.args,
+                act_cmd,
+                env=_clean_env(home, conn_path, {'ROUTER_TOKEN': SYNTHETIC_TOKEN}),
+                cwd=str(home),
+            )
+
+        cfg_contains, skipped_owner = adapt_unprivileged_contains(expect_config_step.args.get('contains') or [])
+        cfg_failures, _ = run_node_sh_assertions(
+            expect_config_step.args,
+            f'stat -c "%U %a" {config_path}; cat {config_path}',
+            contains_override=cfg_contains,
+        )
+
+        # Fetch /__stub/requests via loopback with no proxy, then validate via real `steps.node_sh`.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f'http://127.0.0.1:{stub.port}/__stub/requests', timeout=5) as resp:
+            stub_requests_body = resp.read().decode('utf-8')
+
+        stub_contains = stub_expect_override if stub_expect_override is not None else expect_stub_step.args.get('contains')
+        stub_failures, _ = run_node_sh_assertions(
+            expect_stub_step.args,
+            'cat',
+            stdin_text=stub_requests_body,
+            contains_override=stub_contains,
+        )
+
+        exact_expected_path = f'/v1/models?client_version={codex_pin.version}'
+        exact_failures: list[str] = []
+        if len(stub.recorded) != 1:
+            exact_failures.append(f'stub expected exactly 1 request, got {len(stub.recorded)}: {stub.recorded}')
+        else:
+            req = stub.recorded[0]
+            if req['method'] != 'GET' or req['path'] != exact_expected_path:
+                exact_failures.append(f'stub expected GET {exact_expected_path}, got {req["method"]} {req["path"]}')
+            if stub.auth_headers != [f'Bearer {SYNTHETIC_TOKEN}']:
+                exact_failures.append('stub did not receive expected Bearer synthetic ROUTER_TOKEN')
+
+        return {
+            'case': codex_case.id,
+            'act_failures': act_failures,
+            'config_failures': cfg_failures,
+            'stub_expect_failures': stub_failures,
+            'exact_stub_failures': exact_failures,
+            'recorded_requests': stub.recorded,
+            'skipped_root_owner_checks': skipped_owner,
+            'act_stdout': act_stdout.strip().splitlines(),
+            'all_failures': act_failures + cfg_failures + stub_failures + exact_failures,
+        }
+
+
+def run_case_claude_copy(claude_case, runtime_root: Path) -> dict:
+    act_step = claude_case.stages[0].act[0]
+    expect_step = claude_case.stages[0].expect[0]
+    inner_script = extract_claude_inner_script(claude_case)
+
+    with tempfile.TemporaryDirectory(prefix='claude-case-home-') as home_dir:
+        home = Path(home_dir)
+        conn_path = f'{runtime_root}/bin:/usr/bin:/bin'
+        act_failures, act_stdout = run_node_sh_assertions(
+            act_step.args,
+            inner_script,
+            env=_clean_env(home, conn_path),
+            cwd=str(home),
+        )
+
+    exp_contains, skipped_owner = adapt_unprivileged_contains(expect_step.args.get('contains') or [])
+    exp_failures, exp_stdout = run_node_sh_assertions(
+        expect_step.args,
+        str(expect_step.args['cmd']),
+        contains_override=exp_contains,
+    )
+
+    return {
+        'case': claude_case.id,
+        'act_failures': act_failures,
+        'expect_failures': exp_failures,
+        'skipped_root_owner_checks': skipped_owner,
+        'act_stdout': act_stdout.strip().splitlines(),
+        'expect_stdout': exp_stdout.strip().splitlines(),
+        'all_failures': act_failures + exp_failures,
+    }
+
+
+def run_case_nested_guests(nested_case, runtime_root: Path) -> dict:
+    guest_step, guest_script = extract_nested_guest_step_and_script(nested_case)
+    per_guest: dict[str, dict] = {}
+    all_failures: list[str] = []
+
+    for guest_label in ('instance-staged', 'instance-one'):
+        with tempfile.TemporaryDirectory(prefix=f'nested-{guest_label}-') as home_dir:
+            home = Path(home_dir)
+            conn_path = f'{runtime_root}/bin:/usr/bin:/bin'
+            failures, stdout = run_node_sh_assertions(
+                guest_step.args,
+                guest_script,
+                env=_clean_env(home, conn_path),
+                cwd=str(home),
+            )
+            per_guest[guest_label] = {
+                'failures': failures,
+                'stdout': stdout.strip().splitlines(),
+            }
+            all_failures.extend(f'{guest_label}: {f}' for f in failures)
+
+    return {
+        'case': nested_case.id,
+        'guests': per_guest,
+        'all_failures': all_failures,
+    }
+
+
+def run_archive_safety_negatives() -> list[str]:
+    failures: list[str] = []
+    with tempfile.TemporaryDirectory(prefix='neg-tar-') as tmp:
+        tmp_path = Path(tmp)
+
+        claude_sym = tmp_path / 'claude-symlink.tgz'
+        with tarfile.open(claude_sym, 'w:gz') as tf:
+            info = tarfile.TarInfo('package/claude')
+            info.type = tarfile.SYMTYPE
+            info.linkname = '/bin/sh'
+            tf.addfile(info)
+        try:
+            validate_tarball_members(claude_sym, allow_in_root_symlinks=False)
+            failures.append('neg_archive_claude_symlink: symlink in Claude archive was not rejected')
+        except ProofFailure:
+            pass
+
+        codex_escape = tmp_path / 'codex-escape.tar.gz'
+        with tarfile.open(codex_escape, 'w:gz') as tf:
+            info = tarfile.TarInfo('bin/escape')
+            info.type = tarfile.SYMTYPE
+            info.linkname = '../../../etc/passwd'
+            tf.addfile(info)
+        try:
+            validate_tarball_members(codex_escape, allow_in_root_symlinks=True)
+            failures.append('neg_archive_codex_escape_symlink: escaping symlink in Codex archive was not rejected')
+        except ProofFailure:
+            pass
+
+        dummy = tmp_path / 'dummy.tgz'
+        dummy.write_bytes(b'not-the-pinned-archive')
+        try:
+            verify_sha256(dummy, '0' * 64, 'dummy')
+            failures.append('neg_archive_digest: wrong sha256 was not rejected')
+        except CheckError:
+            pass
+    return failures
+
+
+def run_negative_controls(cases: dict, claude_pin: Pin, codex_pin: Pin,
+                          runtime_root: Path, config_path: Path) -> dict[str, dict]:
+    results: dict[str, dict] = {}
+
+    def record(name: str, passed: bool, detail: str) -> None:
+        results[name] = {'passed': passed, 'detail': detail}
+
+    # 1. Wrong stub route / mismatched client_version
+    orig_config = config_path.read_text(encoding='utf-8') if config_path.exists() else None
+    try:
+        wrong_routes = {
+            'GET /v1/models?client_version=0.0.0-wrong': {
+                'status': 200,
+                'body': {'models': [{'slug': 'proof-codex-model'}]},
+            },
+            '*': {'status': 200, 'body': {}},
+        }
+        wrong_route_res = run_case_codex_catalog(
+            cases['codex_catalog'],
+            codex_pin,
+            runtime_root,
+            config_path,
+            routes_override=wrong_routes,
+            port=0,
+            stub_expect_override=['/v1/models?client_version=0.0.0-wrong'],
+        )
+        record(
+            'wrong_stub_route_version',
+            bool(wrong_route_res['act_failures']) and bool(wrong_route_res['stub_expect_failures']),
+            f'act_failures={len(wrong_route_res["act_failures"])}, stub_expect_failures={len(wrong_route_res["stub_expect_failures"])}',
+        )
+    finally:
+        if orig_config is not None:
+            config_path.write_text(orig_config, encoding='utf-8')
+            os.chmod(config_path, 0o644)
+
+    # 2. Stale case expectation version (catches forgetting to bump .cases.yaml when core.yaml changes)
+    stale_ok = True
+    stale_details: list[str] = []
+    codex_inner_check, _ = extract_codex_inner_check_and_grep(cases['codex_catalog'])
+    for label, case_obj, step_obj, pin_ver in (
+        ('case1', cases['codex_catalog'], cases['codex_catalog'].stages[0].act[0], codex_pin.version),
+        ('case2', cases['claude_copy'], cases['claude_copy'].stages[0].act[0], claude_pin.version),
+        ('case3', cases['nested_guests'], extract_nested_guest_step_and_script(cases['nested_guests'])[0], codex_pin.version),
+    ):
+        stale_contains = [str(x).replace(pin_ver, '0.0.0-stale') for x in (step_obj.args.get('contains') or [])]
+        with tempfile.TemporaryDirectory(prefix='stale-check-') as hd:
+            home = Path(hd)
+            conn_path = f'{runtime_root}/bin:/usr/bin:/bin'
+            if label == 'case2':
+                cmd = extract_claude_inner_script(case_obj)
+            elif label == 'case3':
+                cmd = extract_nested_guest_step_and_script(case_obj)[1]
+            else:
+                cmd = codex_inner_check
+            fails, _ = run_node_sh_assertions(
+                step_obj.args,
+                cmd,
+                env=_clean_env(home, conn_path),
+                cwd=str(home),
+                contains_override=stale_contains,
+            )
+            if not fails:
+                stale_ok = False
+            stale_details.append(f'{label}:{len(fails)}_failures')
+    record('stale_case_version_expectation', stale_ok, ', '.join(stale_details))
+
+    # 3. Helper removal (codex-code-mode-host removed)
+    helper_path = runtime_root / 'codex' / codex_pin.version / 'bin' / 'codex-code-mode-host'
+    backup_dir = Path(tempfile.mkdtemp(prefix='helper-backup-'))
+    backup_path = backup_dir / 'codex-code-mode-host'
+    try:
+        shutil.move(str(helper_path), str(backup_path))
+        pkg_fails = validate_installed_packages(runtime_root, claude_pin.version, codex_pin.version)
+        case1_helper_fails, _ = run_node_sh_assertions(
+            cases['codex_catalog'].stages[0].act[0].args,
+            codex_inner_check,
+            env=_clean_env(backup_dir, f'{runtime_root}/bin:/usr/bin:/bin'),
+            cwd=str(backup_dir),
+        )
+        nested_fails = run_case_nested_guests(cases['nested_guests'], runtime_root)['all_failures']
+        passed = bool(pkg_fails) and bool(case1_helper_fails) and bool(nested_fails)
+        record('helper_removed', passed,
+               f'pkg_fails={len(pkg_fails)}, case1_fails={len(case1_helper_fails)}, nested_fails={len(nested_fails)}')
+
+        # 4. Helper replaced with an executable directory (mode 0755 passes shell `[ -x ]`, must still be rejected!)
+        helper_path.mkdir(mode=0o755)
+        os.chmod(helper_path, 0o755)
+        dir_fails = validate_installed_packages(runtime_root, claude_pin.version, codex_pin.version)
+        record('helper_is_directory', any('directory' in f for f in dir_fails), f'dir_fails={dir_fails}')
+        helper_path.rmdir()
+    finally:
+        if helper_path.is_dir():
+            helper_path.rmdir()
+        elif helper_path.exists() or helper_path.is_symlink():
+            helper_path.unlink()
+        if backup_path.exists():
+            shutil.move(str(backup_path), str(helper_path))
+        shutil.rmtree(backup_dir, ignore_errors=True)
+
+    # 5. Helper non-executable (chmod 0644)
+    orig_mode = stat.S_IMODE(os.lstat(helper_path).st_mode)
+    try:
+        os.chmod(helper_path, 0o644)
+        pkg_fails = validate_installed_packages(runtime_root, claude_pin.version, codex_pin.version)
+        nested_fails = run_case_nested_guests(cases['nested_guests'], runtime_root)['all_failures']
+        record('helper_not_executable', bool(pkg_fails) and bool(nested_fails),
+               f'pkg_fails={len(pkg_fails)}, nested_fails={len(nested_fails)}')
+    finally:
+        os.chmod(helper_path, orig_mode)
+
+    # 6. Symlink errors (wrong claude/current, wrong bin/claude, broken current/bin, wrong codex/current)
+    symlink_mutations = (
+        ('symlink_claude_current_wrong', runtime_root / 'claude' / 'current', '0.0.0-wrong', 'claude'),
+        ('symlink_bin_claude_wrong', runtime_root / 'bin' / 'claude', '../claude/0.0.0-wrong/claude', 'claude'),
+        ('symlink_current_bin_broken', runtime_root / 'current' / 'bin', '../missing-bin', 'claude'),
+        ('symlink_codex_current_wrong', runtime_root / 'codex' / 'current', '0.0.0-wrong', 'nested'),
+    )
+    for name, link_path, bad_target, case_kind in symlink_mutations:
+        orig_target = os.readlink(link_path)
+        try:
+            _atomic_symlink(link_path, bad_target)
+            sym_fails = validate_runtime_symlinks(runtime_root, claude_pin.version, codex_pin.version)
+            if case_kind == 'claude':
+                case_fails = run_case_claude_copy(cases['claude_copy'], runtime_root)['all_failures']
+            else:
+                case_fails = run_case_nested_guests(cases['nested_guests'], runtime_root)['all_failures']
+            record(name, bool(sym_fails) and bool(case_fails),
+                   f'sym_fails={len(sym_fails)}, case_fails={len(case_fails)}')
+        finally:
+            _atomic_symlink(link_path, orig_target)
+
+    # 7. Archive safety & digest mismatch
+    tar_fails = run_archive_safety_negatives()
+    record('archive_safety_and_digest', not tar_fails, 'rejected unsafe symlinks and wrong sha256' if not tar_fails else '; '.join(tar_fails))
+
+    return results
+
+
+def cmd_print_pins(core_yaml: Path) -> int:
+    pins = load_pins(core_yaml)
+    for key in ('claude-code', 'codex'):
+        p = pins[key]
+        print(f'{p.name}\t{p.version}\t{p.sha256}\t{p.url}')
+    return 0
+
+
+def cmd_self_test() -> int:
+    iso = verify_isolation(os.environ.get('PROOF_CANARY'))
+    tar_fails = run_archive_safety_negatives()
+    if tar_fails:
+        print(json.dumps({'ok': False, 'isolation': iso, 'archive_safety_failures': tar_fails}, indent=2))
+        return 10
+    print(json.dumps({'ok': True, 'mode': 'self-test', 'isolation': iso}, indent=2))
+    return 0
+
+
+def cmd_run(args) -> int:
+    iso = verify_isolation(os.environ.get('PROOF_CANARY'))
+    repo = Path(args.repo).resolve()
+    runtime_root = Path(args.runtime_root)
+    config_path = Path(args.codex_config)
+
+    pins = load_pins(repo / 'crates/core-yaml/core.yaml')
+    claude_pin = pins['claude-code']
+    codex_pin = pins['codex']
+    cases = load_swamp_cases(repo)
+
+    install_info = install_managed_clis(
+        runtime_root,
+        claude_pin,
+        Path(args.claude_archive),
+        codex_pin,
+        Path(args.codex_archive),
+    )
+
+    pkg_failures = validate_installed_packages(runtime_root, claude_pin.version, codex_pin.version)
+    sym_failures = validate_runtime_symlinks(runtime_root, claude_pin.version, codex_pin.version)
+
+    case1 = run_case_codex_catalog(cases['codex_catalog'], codex_pin, runtime_root, config_path)
+    case2 = run_case_claude_copy(cases['claude_copy'], runtime_root)
+    case3 = run_case_nested_guests(cases['nested_guests'], runtime_root)
+
+    negatives = run_negative_controls(cases, claude_pin, codex_pin, runtime_root, config_path)
+
+    # Re-verify positive layout stayed cleanly restored after negative controls.
+    post_pkg_failures = validate_installed_packages(runtime_root, claude_pin.version, codex_pin.version)
+    post_sym_failures = validate_runtime_symlinks(runtime_root, claude_pin.version, codex_pin.version)
+
+    failed_negatives = [name for name, res in negatives.items() if not res['passed']]
+    all_ok = not (
+        pkg_failures
+        or sym_failures
+        or case1['all_failures']
+        or case2['all_failures']
+        or case3['all_failures']
+        or failed_negatives
+        or post_pkg_failures
+        or post_sym_failures
+    )
+
+    report = {
+        'ok': all_ok,
+        'isolation': iso,
+        'pins': {
+            'claude-code': {'version': claude_pin.version, 'sha256': claude_pin.sha256},
+            'codex': {'version': codex_pin.version, 'sha256': codex_pin.sha256},
+        },
+        'layout': {
+            'runtime_root': str(runtime_root),
+            'package_failures': pkg_failures,
+            'symlink_failures': sym_failures,
+            'codex_optional_helpers_present': [
+                rel for rel in ('codex-path/rg', 'codex-resources/bwrap')
+                if (runtime_root / 'codex' / codex_pin.version / rel).exists()
+            ],
+            'codex_archive_member_count': len(install_info['codex_members']),
+        },
+        'cases': {
+            'ai_router_codex_catalog': case1,
+            'instance_fresh_copy_claude': case2,
+            'instance_nested_two_guests': case3,
+        },
+        'negative_controls': negatives,
+        'simulated_only': [
+            'Incus container creation/exec (orbit-instances, orbit-nested) and shifted mounts',
+            'systemd conn-server.service MainPID /proc/<pid>/environ and EnvironmentFile drop-in (clean env -i with Conn PATH and synthetic ROUTER_TOKEN used instead)',
+            'Orbit Gateway AI Router API, bridge forwarder (:8319) and Gateway relay (loopback-only stub on 127.0.0.1:8319 used directly)',
+            'Root file ownership (stat %U == root on /etc/codex/config.toml and /opt/orbit-runtime/claude/<ver>/claude; isolated check runs unprivileged as uid 60001 and verifies modes 644/755 instead)',
+            'Nested fleet two-container topology (instance-staged and instance-one exercised as two separate clean-home invocations against the private runtime root)',
+        ],
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if all_ok else 10
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description='Isolated check for the 3 Swamp managed CLI verification cases.')
+    parser.add_argument('--print-pins', metavar='CORE_YAML', help='Print pinned claude-code and codex metadata as TSV.')
+    parser.add_argument('--self-test', action='store_true', help='Verify isolation and archive safety without full archives.')
+    parser.add_argument('--repo', default=str(REPO_ROOT), help='Path to staged repo subset containing core.yaml and swamp/proof.')
+    parser.add_argument('--runtime-root', default='/opt/orbit-runtime', help='Private runtime root path inside isolated root.')
+    parser.add_argument('--codex-config', default='/etc/codex/config.toml', help='Private Codex system config path.')
+    parser.add_argument('--claude-archive', help='Path to verified Claude Code tarball.')
+    parser.add_argument('--codex-archive', help='Path to verified Codex tarball.')
+    args = parser.parse_args(argv)
+
+    try:
+        if args.print_pins:
+            return cmd_print_pins(Path(args.print_pins))
+        if args.self_test:
+            return cmd_self_test()
+        if not args.claude_archive or not args.codex_archive:
+            raise CheckError('--claude-archive and --codex-archive are required')
+        return cmd_run(args)
+    except ProofFailure as exc:
+        print(f'PROOF FAILURE: {exc}', file=sys.stderr)
+        return 10
+    except CheckError as exc:
+        print(f'CHECK ERROR: {exc}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
