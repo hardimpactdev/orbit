@@ -484,11 +484,12 @@ class SelectorOnRealGraphs(unittest.TestCase):
                         <= check.ci_plan.closure({"orbit-gateway-operations"}, orbit.normal))
 
     def test_the_shared_operations_crate_selects_hub_and_clients(self):
-        """contracts/gateway-operations is a path package of Orbit's Gateway and of conn-gateway-api
-        (so conn-orbit, conn-ffi, Desktop and Server), and the source of the document's derived
-        slots: its sources and tests run every user's checks, the contracts workspace, the Gateway
-        API contract and the TypeScript bridge's check. Only its library releases, and only the
-        Gateway. Its PROVENANCE.md is prose: no check beyond Swamp's, no release."""
+        """contracts/gateway-operations is a path package of Orbit's Gateway and Agent (via
+        orbit-proto) and of conn-gateway-api (so conn-orbit, conn-ffi, Desktop and Server), and the
+        source of the document's derived slots: its sources and tests run every user's checks, the
+        contracts workspace, the Gateway API contract and the TypeScript bridge's check. Only its
+        library releases, and only the Gateway and Agent. Its PROVENANCE.md is prose: no check
+        beyond Swamp's, no release."""
         users = {"conn-checks", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-ios"}
         self.assertTrue({"conn/apps/server/crates/conn-gateway-api"} <= GRAPHS.normal[SHARED_OPERATIONS])
         files = sorted(str(p.relative_to(ROOT)) for p in (ROOT / SHARED_OPERATIONS).rglob("*") if p.is_file())
@@ -507,11 +508,14 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertFalse(result.full or result.unknown)
         sources = [p for p in files if "/src/" in p]
         orbit, conn = check.selection(sources)
-        self.assertTrue({"orbit-gateway-operations", "orbit-gateway", "orbit-gateway-core"} <= set(orbit.packages))
-        self.assertEqual(orbit.releases, ["orbit-gateway"])
+        self.assertTrue(
+            {"orbit-gateway-operations", "orbit-gateway", "orbit-gateway-core", "orbit-proto", "orbit-agent"}
+            <= set(orbit.packages)
+        )
+        self.assertEqual(orbit.releases, ["orbit-gateway", "orbit-agent"])
         self.assertTrue(orbit.swamp)
         out = check.ci_plan.outputs(orbit, conn)
-        self.assertEqual((out["gateway_changed"], out["agent_changed"]), (True, False))
+        self.assertEqual((out["gateway_changed"], out["agent_changed"]), (True, True))
         orbit, conn = check.selection([p for p in files if "/tests/" in p])
         self.assertIn("orbit-gateway-operations", orbit.packages)
         self.assertTrue(conn.gateway_api and conn.typescript)
