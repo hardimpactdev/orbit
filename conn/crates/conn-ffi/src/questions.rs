@@ -30,8 +30,7 @@ pub struct FfiPendingQuestion {
     pub context_markdown: Option<String>,
     /// The same text as plain lines, for the three-line clamp (`markdownPreviewText`).
     pub context_preview: Option<String>,
-    /// The provider still waits for the answer. When it does not, the panel is dimmed and says
-    /// the provider process is gone.
+    /// The server can deliver the answer to the provider, live or by message.
     pub answerable: bool,
     /// The question can be skipped unanswered (`responseMode: "message"`).
     pub dismissible: bool,
@@ -119,6 +118,7 @@ pub(crate) fn pending_question(thread: &ThreadState) -> Option<FfiPendingQuestio
             id,
             request_id,
             questions,
+            pending: true,
             dismissible,
             ..
         } = entry
@@ -403,6 +403,7 @@ fn core_option(option: &FfiUserInputOption) -> UserInputOption {
 mod tests {
     use conn_contract::OrchestrationV2TurnItemStatus;
     use conn_state::PendingRequest;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -526,6 +527,93 @@ mod tests {
             snapshot.pending_question.map(|q| q.request_id).as_deref(),
             Some("req-1"),
             "the snapshot carries the panel"
+        );
+    }
+
+    #[test]
+    fn codex_async_question_can_be_answered_after_its_turn() {
+        let mut thread = ThreadState::new("t");
+        let now = "2026-12-01T10:00:00Z";
+        let update = |sequence: i64, kind: &str, payload: &Value| {
+            conn_contract::from_json(json!({
+                "kind": "event", "sequence": sequence, "event": {
+                    "id": format!("event-{sequence}"), "type": kind, "threadId": "t",
+                    "occurredAt": now, "payload": payload
+                }
+            }))
+            .expect("thread event")
+        };
+        // The Codex adapter normalizes an async agentMessage's title and string options.
+        let mut item = json!({
+            "type": "user_input_request", "id": "item", "threadId": "t", "nodeId": "node",
+            "ordinal": 1, "status": "waiting", "updatedAt": now, "requestId": "req",
+            "responseMode": "message", "questions": [{"id": "0", "header": "Question",
+                "question": "Proceed?", "options": [
+                    {"label": "Yes", "description": "Yes"}, {"label": "No", "description": "No"}
+                ]}]
+        });
+        let mut request = json!({
+            "id": "req", "kind": "user_input", "nodeId": "node", "status": "pending",
+            "createdAt": now, "responseCapability": {"type": "message"}
+        });
+        thread.apply(update(1, "turn-item.updated", &item));
+        assert!(
+            pending_question(&thread).is_none(),
+            "item arrived before request"
+        );
+        thread.apply(update(2, "runtime-request.updated", &request));
+        let pending = pending_question(&thread).expect("pending async request");
+        let first = panel(&pending, 0, &HashMap::new(), "");
+        assert!(
+            !first.options_disabled,
+            "the answer can be delivered by message"
+        );
+        let drafts = question_toggle_option(
+            pending.clone(),
+            first.question_id,
+            HashMap::new(),
+            first.options[1].value.clone(),
+        );
+        let picked = panel(&pending, 0, &drafts, "");
+        assert!(
+            picked.options[1].selected && picked.show_send && !picked.send_disabled,
+            "the pick enables Send"
+        );
+        assert_eq!(
+            question_answers(pending, drafts).unwrap(),
+            [FfiUserInputSubmission {
+                question_id: "0".into(),
+                value: FfiUserInputAnswerValue::Single { value: "No".into() }
+            }],
+            "Send keeps the provider question ID and the selected label"
+        );
+
+        request["responseCapability"] = json!({"type": "not_resumable", "reason": "session ended"});
+        thread.apply(update(3, "runtime-request.updated", &request));
+        assert!(
+            !pending_question(&thread).unwrap().answerable,
+            "the item alone cannot enable answers"
+        );
+        request["responseCapability"] = json!({"type": "live", "providerSessionId": "session"});
+        thread.apply(update(4, "runtime-request.updated", &request));
+        assert!(
+            pending_question(&thread).unwrap().answerable,
+            "a live callback can take the answer"
+        );
+
+        // Either half of the join may settle first during catch-up.
+        for status in ["resolved", "expired", "cancelled"] {
+            let mut closed = thread.clone();
+            request["status"] = json!(status);
+            closed.apply(update(5, "runtime-request.updated", &request));
+            assert!(pending_question(&closed).is_none(), "{status} request");
+        }
+        item["questionAnswer"] =
+            json!({"requestId": "req", "answers": {"0": "No"}, "attachmentsByQuestionId": {}});
+        thread.apply(update(5, "turn-item.updated", &item));
+        assert!(
+            pending_question(&thread).is_none(),
+            "the item already has an answer"
         );
     }
 

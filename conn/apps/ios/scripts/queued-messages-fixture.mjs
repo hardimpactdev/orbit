@@ -1,7 +1,8 @@
 // PORT=47931 bun apps/ios/scripts/queued-messages-fixture.mjs .   (from the repo root)
 // A disposable Conn server for the queued-messages proof. Based on the header-evidence fixture.
 // Threads: "qbusy" (a running turn and four queued messages) and "qidle" (stopped, one held
-// queued message), plus filler. It serves queued-run.cancel / .edit / .start and
+// queued message), "qasync" (a completed turn with a pending Codex question), plus filler.
+// It serves runtime-request.respond, queued-run.cancel / .edit / .start and
 // queued-message.promote-to-steer by changing the projection and pushing a new snapshot.
 // GET /commands lists every dispatched command and GET /reset starts over. An edit whose text
 // contains "[fail]" is refused.
@@ -61,6 +62,7 @@ const detailsThreads = [
       prLink(1931, "Attach images in the composer", "open", false, 10),
     ] },
   { id: "qplain", projectId: "project-notes", title: "Sort the meeting notes", branch: null, pullRequests: [] },
+  { id: "qasync", projectId: "project-apps", title: "Answer an async question", branch: null, pullRequests: [] },
 ];
 const claude = (model, effort) => ({ instanceId: "claudeAgent", model, options: [{ id: "effort", value: effort }] });
 const codex = (model, effort) => ({ instanceId: "codex", model, options: [{ id: "reasoningEffort", value: effort }] });
@@ -184,6 +186,20 @@ function buildProjection(id) {
     p.messages.push(message(p, run, "qm" + q, "user", queuedTexts[q % queuedTexts.length], at, id));
   }
   p.visibleTurnItems = [];
+  if (id === "qasync") {
+    // Codex request_user_input_async after the turn has completed.
+    const run = p.runs.at(-1);
+    const at = run.completedAt;
+    p.runtimeRequests.push({ id: "req-async", kind: "user_input", nodeId: "node-async",
+      status: "pending", responseCapability: { type: "message" }, createdAt: at });
+    p.turnItems.push({ id: "item-async", threadId: id, runId: run.id, nodeId: "node-async",
+      ordinal: ordinal * 1000000 + 3, type: "user_input_request", status: "waiting", updatedAt: at,
+      requestId: "req-async", responseMode: "message", questions: [{ id: "0", header: "Question",
+        question: "Proceed?", options: ["Yes", "No"].map(label => ({ label, description: label })) }] });
+    p.visibleTurnItems = p.turnItems.map((item, position) => ({
+      item, position, sourceItemId: item.id, sourceThreadId: id, visibility: "local",
+    }));
+  }
   return p;
 }
 
@@ -221,6 +237,17 @@ function apply(cmd) {
   const p = projection(id);
   const at = iso(Date.now());
   switch (cmd.type) {
+    case "runtime-request.respond": {
+      const request = p.runtimeRequests.find(r => r.id === cmd.requestId && r.status === "pending");
+      const item = p.turnItems.find(i => i.type === "user_input_request" && i.requestId === cmd.requestId);
+      if (!request || !item) return "No pending question for this request.";
+      request.status = "resolved";
+      request.resolvedAt = at;
+      item.status = "completed";
+      item.completedAt = item.updatedAt = at;
+      item.questionAnswer = { requestId: cmd.requestId, answers: cmd.answers, attachmentsByQuestionId: {} };
+      return null;
+    }
     case "queued-run.cancel": {
       const run = p.runs.find((r) => r.id === cmd.runId && r.status === "queued");
       if (!run) return "Queued run " + cmd.runId + " does not exist.";

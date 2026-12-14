@@ -101,7 +101,11 @@ struct ThreadView: View {
         readingWindow == nil && store.status == .connected ? snapshot?.pendingApprovals ?? [] : []
     }
     private var pendingQuestion: FfiPendingQuestion? {
-        readingWindow == nil && pendingApprovals.isEmpty && store.status == .connected ? snapshot?.pendingQuestion : nil
+        // A retained feed is for display while returning to its thread.
+        guard readingWindow == nil, store.status == .connected,
+              let current = store.openThread, current.threadId == threadId,
+              current.pendingApprovals.isEmpty else { return nil }
+        return current.pendingQuestion
     }
 
 
