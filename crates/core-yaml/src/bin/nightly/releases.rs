@@ -15,20 +15,9 @@ use super::github::output;
 /// release found here replaces it.
 pub(super) const CONN_SERVER_RELEASES: &str = "hardimpactdev/orbit";
 
-#[derive(Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-    assets: Vec<GitHubAsset>,
-}
-
-#[derive(Deserialize)]
-struct GitHubAsset {
-    name: String,
-    browser_download_url: String,
-    digest: Option<String>,
-}
+#[path = "asset.rs"]
+mod asset;
+use asset::{CODEX_ASSET, CODEX_REPO, CODEX_TAG, GitHubRelease};
 
 #[derive(Deserialize)]
 struct NodeRelease {
@@ -131,29 +120,8 @@ fn select_release(
         return Ok(None);
     };
     let name = asset_name(&version);
-    let asset = release
-        .assets
-        .into_iter()
-        .find(|asset| asset.name == name)
-        .with_context(|| format!("{repository} {version} is missing {name}"))?;
-    let expected = format!(
-        "https://github.com/{repository}/releases/download/{}/{name}",
-        release.tag_name
-    );
-    ensure!(
-        asset.browser_download_url == expected,
-        "{repository} {version} serves {name} from {}, not {expected}",
-        asset.browser_download_url
-    );
-    let digest = asset
-        .digest
-        .as_deref()
-        .and_then(|digest| digest.strip_prefix("sha256:"))
-        .with_context(|| format!("{repository} {version} is missing the SHA-256 for {name}"))?;
-    Ok(Some((
-        version,
-        download_pin(asset.browser_download_url, digest)?,
-    )))
+    let (url, digest) = release.asset(repository, &version, &name)?;
+    Ok(Some((version, download_pin(url, &digest)?)))
 }
 
 fn node_release(current: &Version) -> Result<Option<(Version, Artifact)>> {
@@ -224,9 +192,7 @@ pub(super) fn newer(name: &str, pin: &Package) -> Result<Option<Package>> {
                 format!("conn-server-{version}-linux-x64.tar.gz")
             })?
         }
-        "codex" => github_release("openai/codex", "rust-v", &current, |_| {
-            "codex-package-x86_64-unknown-linux-musl.tar.gz".into()
-        })?,
+        "codex" => github_release(CODEX_REPO, CODEX_TAG, &current, |_| CODEX_ASSET.into())?,
         "mailpit" => github_release("axllent/mailpit", "v", &current, |_| {
             "mailpit-linux-amd64.tar.gz".into()
         })?,
