@@ -36,6 +36,7 @@ pub(super) mod mail;
 mod nested;
 pub(crate) mod peer;
 mod phases;
+pub(super) mod php_bridge;
 mod phpactor;
 pub(super) mod publish;
 mod release;

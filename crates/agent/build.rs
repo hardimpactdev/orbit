@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (name, identifier) in [
         ("caddy", "CADDY_VERSION"),
         ("node", "NODE_VERSION"),
+        ("php-data-bridge", "PHP_DATA_BRIDGE_VERSION"),
         ("composer", "COMPOSER_VERSION"),
         ("vp", "VITE_PLUS_VERSION"),
         ("conn-server", "CONN_SERVER_VERSION"),

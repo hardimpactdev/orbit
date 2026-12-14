@@ -99,6 +99,7 @@ sequenceDiagram
         %%> - runs the role's install steps; each step checks before it acts
         %%> - records the steps' digest in the role mark only after success
         %%> - `app-dev` also gets each active development Instance's recorded address and reserves it on each running container whose `eth0` reserves none; a container with no address yet is skipped; a container on another address is listed in the role's `problems` with `instance.address_changed` and drifts the role, without failing it
+        %%> - Only `app-dev` fetches the pinned PHP Data Bridge. A missing or damaged cached download drifts the role. Reject a digest mismatch before activation. Repair existing development containers, including the obsolete shared prepend. Switch only classic PHP web units after verified publication and restart only changed running web services. Restore the previous activation on restart failure and fail the role. A missing or corrupt archive disables collection until repair.
       end
       Note over N: Reconcile the firewall<br/>host policy · transport ports
       %%> What it does:
