@@ -644,6 +644,9 @@ async fn update_node(
         Ok(())
     })
     .await?;
+    if !unchanged {
+        crate::extensions::firewall_changed(renamed.clone());
+    }
     if name.is_some()
         && let Err(error) = crate::nats_auth::disconnect_node(state, &current.name).await
     {

@@ -3599,6 +3599,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-ext-upcloud"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "futures",
+ "ipnet",
+ "laravel-rust",
+ "orbit-extension",
+ "orbit-gateway-core",
+ "orbit-gateway-nodes",
+ "orbit-proto",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "orbit-ext-vault"
 version = "0.1.0"
 dependencies = [
@@ -3685,6 +3705,7 @@ dependencies = [
  "orbit-ext-probe",
  "orbit-ext-probe-dependent",
  "orbit-ext-tasks",
+ "orbit-ext-upcloud",
  "orbit-ext-vault",
  "orbit-extension",
  "orbit-gateway-core",

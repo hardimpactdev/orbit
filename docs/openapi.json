@@ -894,7 +894,7 @@
         "tags": [
           "VPN"
         ],
-        "description": "Requires Gateway access. The hub address must match its Node and use the configured WireGuard network. Set endpoint to null to use the hub Node host. After the first successful convergence, updates queue reconciliation for the hub and any changed peer policy.",
+        "description": "Requires Gateway access. The hub address must match its Node and use the configured WireGuard network. Set endpoint to null to use the hub Node host. After the first successful convergence, updates queue reconciliation for the hub and any changed peer policy. With managed UpCloud spokes, a change to the hub endpoint stages both paths. Retry after two minutes on upcloud.transition. The old settings remain active until readback succeeds.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1083,11 +1083,14 @@
               }
             }
           },
+          "502": {
+            "description": "A managed provider could not verify the new VPN path."
+          },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "The hub address is assigned to another Node or peer."
+            "description": "The hub address is in use, or a managed VPN path is unverified or awaiting propagation (upcloud.vpn or upcloud.transition)."
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
@@ -14672,6 +14675,316 @@
           },
           "409": {
             "description": "The Metrics switch is off (extension.disabled)."
+          }
+        }
+      }
+    },
+    "/api/v1/upcloud": {
+      "get": {
+        "operationId": "upcloud-settings",
+        "summary": "Show UpCloud connection and firewall settings",
+        "tags": [
+          "Extensions"
+        ],
+        "responses": {
+          "200": {
+            "description": "Connection status, global opt-in and selected Nodes with provider status."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled or the configuration, plan or ownership check refused the request."
+          }
+        }
+      },
+      "put": {
+        "operationId": "upcloud-configure",
+        "summary": "Configure the scoped token or Manage UpCloud firewalls",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "token": {
+                    "type": "string",
+                    "format": "password",
+                    "writeOnly": true,
+                    "description": "Scoped bearer token. Saving a token clears selections."
+                  },
+                  "manage_firewalls": {
+                    "type": "boolean",
+                    "description": "Manage UpCloud firewalls. Defaults to false. Turning this off clears all selections."
+                  }
+                },
+                "minProperties": 1
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated settings without the token."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled or the configuration, plan or ownership check refused the request."
+          },
+          "422": {
+            "description": "Invalid request fields."
+          }
+        }
+      }
+    },
+    "/api/v1/upcloud/firewalls/{node}": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "upcloud-firewall-show",
+        "summary": "Inspect a Node\u2019s UpCloud firewall status",
+        "tags": [
+          "Extensions"
+        ],
+        "responses": {
+          "200": {
+            "description": "Selection and ten most recent change snapshots without provider comments."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled or the configuration, plan or ownership check refused the request."
+          }
+        }
+      },
+      "put": {
+        "operationId": "upcloud-firewall-select",
+        "summary": "Select a Node and apply its reviewed public firewall policy",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "preview_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "adopt": {
+                    "type": "boolean",
+                    "description": "Take full ownership of the existing provider policy."
+                  }
+                },
+                "required": [
+                  "preview_id"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Selection and provider status. Packet enforcement remains unverified."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled or the configuration, plan or ownership check refused the request."
+          },
+          "422": {
+            "description": "Invalid request fields."
+          },
+          "404": {
+            "description": "The Node does not exist."
+          },
+          "502": {
+            "description": "UpCloud did not confirm the requested configuration."
+          }
+        }
+      },
+      "delete": {
+        "operationId": "upcloud-firewall-deselect",
+        "summary": "Stop managing a Node\u2019s UpCloud firewall",
+        "tags": [
+          "Extensions"
+        ],
+        "responses": {
+          "200": {
+            "description": "The selection ends and the remote policy remains in place."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled or the configuration, plan or ownership check refused the request."
+          }
+        }
+      }
+    },
+    "/api/v1/upcloud/firewalls/{node}/preview": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "upcloud-firewall-preview",
+        "summary": "Preview an UpCloud public firewall replacement",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "uuid": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "public_ip": {
+                    "type": "string",
+                    "description": "A single public IPv4 or IPv6 address."
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "coexist",
+                      "enforce"
+                    ]
+                  },
+                  "ssh_via_tunnel": {
+                    "type": "boolean",
+                    "const": true
+                  },
+                  "udp_returns": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 1000,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "source": {
+                          "type": "string",
+                          "description": "A single public IPv4 or IPv6 address."
+                        },
+                        "source_port": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 65535
+                        },
+                        "local_start": {
+                          "type": "integer",
+                          "minimum": 1024,
+                          "maximum": 65535
+                        },
+                        "local_end": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 65535
+                        }
+                      },
+                      "required": [
+                        "source",
+                        "source_port",
+                        "local_start",
+                        "local_end"
+                      ]
+                    }
+                  },
+                  "web": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "http": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535
+                      },
+                      "https": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535
+                      },
+                      "quic": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "http",
+                      "https",
+                      "quic"
+                    ]
+                  },
+                  "public_allow_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "description": "Existing unrestricted or externally controlled host allows explicitly verified for public access."
+                  }
+                },
+                "required": [
+                  "uuid",
+                  "public_ip",
+                  "mode",
+                  "ssh_via_tunnel",
+                  "udp_returns"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One-use preview ID, expiry, inventory, before and desired policies, changed positions and adoption requirement. The hub UDP source is derived from the verified Orbit VPN endpoint and listen port."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is disabled or the configuration, plan or ownership check refused the request."
+          },
+          "422": {
+            "description": "Invalid request fields."
+          },
+          "404": {
+            "description": "The Node does not exist."
+          },
+          "502": {
+            "description": "UpCloud did not confirm the requested configuration."
           }
         }
       }

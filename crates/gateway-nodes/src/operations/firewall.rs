@@ -34,10 +34,12 @@ pub fn create_kind(rule_action: &str) -> &'static str {
 
 /// The job of a firewall Operation, by kind.
 pub async fn job(state: AppState, kind: String, node: String, rule_id: i64) -> JobResult {
-    match kind.as_str() {
-        REMOVE => remove(state, node, rule_id).await,
-        _ => ensure(state, node, rule_id).await,
-    }
+    let result = match kind.as_str() {
+        REMOVE => remove(state, node.clone(), rule_id).await,
+        _ => ensure(state, node.clone(), rule_id).await,
+    };
+    crate::extensions::firewall_changed(node);
+    result
 }
 
 async fn load(node: &str, id: i64) -> Result<fdb::Rule, JobError> {
