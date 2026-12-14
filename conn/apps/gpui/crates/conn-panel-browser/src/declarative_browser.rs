@@ -372,6 +372,7 @@ pub struct DeclarativeBrowserPanel {
     tokens: Tokens,
     connection: Option<Connection>,
     environment_id: Option<String>,
+    annotator_environment: Option<String>,
     history_project: Option<String>,
     history_hostname: Option<String>,
     annotations: Option<(Vec<AnnotationRecord>, conn_state::ClaimerTitles, bool)>,
@@ -447,6 +448,7 @@ impl DeclarativeBrowserPanel {
             tokens,
             connection,
             environment_id: None,
+            annotator_environment: None,
             history_project: None,
             history_hostname: None,
             annotations: None,
@@ -515,6 +517,18 @@ impl DeclarativeBrowserPanel {
         cx.notify();
     }
 
+    /// Linked threads can own a browser on a different environment from the toolbar.
+    pub fn set_annotator_environment(
+        &mut self,
+        environment: Option<&str>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.annotator_environment.as_deref() != environment {
+            self.annotator_environment = environment.map(str::to_owned);
+            self.refresh_active_surface_context(cx);
+        }
+    }
+
     pub fn set_environment(&mut self, environment_id: String, cx: &mut Context<'_, Self>) {
         self.environment_id = Some(environment_id.clone());
         for entry in self.surfaces.values() {
@@ -574,6 +588,11 @@ impl DeclarativeBrowserPanel {
         let (project, root) = (self.project_id.clone(), self.workspace_root.clone());
         let annotations = self.annotations.clone();
         browser.update(cx, |b, cx| {
+            b.set_annotator_owner(
+                self.annotator_environment.as_deref(),
+                self.thread_id.as_deref(),
+                cx,
+            );
             b.set_project(project, cx);
             b.set_workspace_root(root, cx);
             if let Some((records, claimers, ready)) = annotations {
@@ -1675,7 +1694,16 @@ impl DeclarativeBrowserPanel {
         let panel_visible = self.visible;
         for (id, entry) in &self.surfaces {
             let show = panel_visible && self.active_surface_id.as_deref() == Some(id.as_str());
-            entry.browser.update(cx, |b, cx| b.set_visible(show, cx));
+            entry.browser.update(cx, |b, cx| {
+                if show && surface_belongs_to_owner(id, &self.owner_key) {
+                    b.set_annotator_owner(
+                        self.annotator_environment.as_deref(),
+                        self.thread_id.as_deref(),
+                        cx,
+                    );
+                }
+                b.set_visible(show, cx);
+            });
         }
     }
 

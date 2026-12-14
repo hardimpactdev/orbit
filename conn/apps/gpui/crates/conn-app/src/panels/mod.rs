@@ -683,6 +683,14 @@ impl RightPanel {
         }
     }
 
+    fn browser_owner_environment(&self) -> Option<&str> {
+        self.owner
+            .as_ref()
+            .map(|owner| owner.environment.as_str())
+            .or(self.linked_environment.as_deref())
+            .or(self.environment_id.as_deref())
+    }
+
     fn declarative_owner_key(&self) -> String {
         if let Some(thread_id) = &self.thread_id {
             return format!("thread:{thread_id}");
@@ -791,6 +799,7 @@ impl RightPanel {
             if let Some((records, claimers, ready)) = annotations {
                 p.sync_annotations(records, claimers, ready, cx);
             }
+            p.set_annotator_environment(self.browser_owner_environment(), cx);
             p.set_context(owner_key.clone(), thread_id, project_id, workspace_root, cx);
             for (tab, url, source) in pending_others {
                 p.queue_tab_url(tab, url, source, cx);
@@ -2675,6 +2684,18 @@ impl RightPanel {
         }
         let root = self.workspace_root.clone();
         for_each_thread_panel(self, root, thread_id, thread_shell, cx);
+        if self.surface_visible
+            && self.tab == RightPanelTab::Browser
+            && let Some(browser) = self.active_browser_entity()
+        {
+            browser.update(cx, |b, cx| {
+                b.set_annotator_owner(
+                    self.browser_owner_environment(),
+                    self.thread_id.as_deref(),
+                    cx,
+                )
+            });
+        }
         self.sync_web_panel_contexts(cx);
         #[cfg(feature = "panel-database")]
         if let Some(database) = &self.database {
@@ -2686,6 +2707,7 @@ impl RightPanel {
             let project = self.project_id.clone();
             let workspace_root = self.workspace_root.clone();
             panel.update(cx, |p, cx| {
+                p.set_annotator_environment(self.browser_owner_environment(), cx);
                 p.set_context(owner_key, thread, project, workspace_root, cx);
             });
         }
@@ -2718,6 +2740,11 @@ impl RightPanel {
         let (project, root) = (self.project_id.clone(), self.workspace_root.clone());
         let annotations = self.annotations.clone();
         browser.update(cx, |p, cx| {
+            p.set_annotator_owner(
+                self.browser_owner_environment(),
+                self.thread_id.as_deref(),
+                cx,
+            );
             p.set_project(project, cx);
             p.set_workspace_root(root, cx);
             if let Some((annotations, claimers, ready)) = annotations {
@@ -4196,6 +4223,7 @@ mod right_panel_bridge_tests {
                             id: "orbit".into(),
                             label: "Orbit".into(),
                             external_url: Some("https://panel-dev.orbit-panel.test:5173".into()),
+                            is_preview_route: false,
                             static_root: None,
                             capabilities: vec![super::web_bridge::CAPABILITY_ORBIT_GATEWAY.into()],
                             requests_store: None,

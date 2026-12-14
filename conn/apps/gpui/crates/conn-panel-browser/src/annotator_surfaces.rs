@@ -5,6 +5,7 @@
 //!
 //! Contract: `annotator/apps/mac/docs/surfaces.md`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use conn_web::CdpHandle;
-use gpui_kit::{Bounds, Pixels, Window};
+use gpui_kit::{App, Bounds, Pixels, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -161,6 +162,110 @@ pub fn window_surface_frame(
     Some((geometry.window_id, frame))
 }
 
+/// Decode strictly so malformed names fail closed and a shortened path ends on a
+/// complete UTF-8 character. Keep the original encoding on the wire.
+fn decode_percent(raw: &str) -> Option<String> {
+    let mut bytes = raw.bytes();
+    let mut decoded = Vec::with_capacity(raw.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            (high * 16 + low) as u8
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn sensitive_parameter(item: &str) -> bool {
+    let raw = item.split_once('=').map_or(item, |(key, _)| key);
+    let Some(decoded) = decode_percent(raw) else {
+        return true;
+    };
+    let name = decoded
+        .trim_matches(|c: char| c.is_whitespace() || c == '+')
+        .to_ascii_lowercase();
+    let key = name.replace(['-', '_'], "");
+    matches!(
+        key.as_str(),
+        "auth"
+            | "authorization"
+            | "key"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "bearer"
+            | "session"
+            | "sessionid"
+            | "sid"
+            | "code"
+            | "sig"
+            | "jwt"
+            | "nonce"
+            | "state"
+    ) || crate::web_panel::BRIDGE_URL_PARAMS.contains(&name.as_str())
+        || name.starts_with("x-amz-")
+        || name.starts_with("x-goog-")
+        || [
+            "token",
+            "secret",
+            "signature",
+            "credential",
+            "credentials",
+            "apikey",
+            "accesskey",
+            "privatekey",
+        ]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+        || ["_key", "-key", "_password", "-password"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+/// Annotator's URLSanitizer plus Conn bridge and signed storage URL parameters.
+fn sanitize_url(raw: &str) -> Option<String> {
+    const LIMIT: usize = 1000;
+    let mut url = url::Url::parse(raw.trim()).ok()?;
+    if url.host_str().is_none_or(str::is_empty)
+        && url.scheme() != "file"
+        && !(url.scheme() == "about" && url.path() == "blank")
+    {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        url.set_username("").ok()?;
+        url.set_password(None).ok()?;
+    }
+    url.set_fragment(None);
+    if let Some(query) = url.query() {
+        let kept = query
+            .split('&')
+            .filter(|item| !sensitive_parameter(item))
+            .collect::<Vec<_>>()
+            .join("&");
+        url.set_query((!kept.is_empty()).then_some(&kept));
+    }
+    if url.as_str().len() <= LIMIT {
+        return Some(url.into());
+    }
+    url.set_query(None);
+    let path_start = url.as_str().len() - url.path().len();
+    let mut route = String::from(url);
+    if route.len() > LIMIT {
+        if path_start > LIMIT {
+            return None;
+        }
+        route.truncate(route.floor_char_boundary(LIMIT));
+        while decode_percent(&route[path_start..]).is_none() {
+            route.pop()?;
+        }
+    }
+    Some(route)
+}
+
 /// DOM element hit-test response matching Annotator's `surfaces.md` schema.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -197,6 +302,7 @@ impl HitTestResult {
             return None;
         }
         self.tag = tag;
+        self.url = self.url.as_deref().and_then(sanitize_url);
         if self.frame_coordinate_space.trim().is_empty() {
             self.frame_coordinate_space = "surface".to_owned();
         }
@@ -251,9 +357,7 @@ impl SurfaceHitTester for CdpHitTester {
             if value.is_null() {
                 return None;
             }
-            serde_json::from_value::<HitTestResult>(value)
-                .ok()?
-                .normalized()
+            serde_json::from_value::<HitTestResult>(value).ok()
         })
     }
 }
@@ -464,14 +568,176 @@ fn build_hit_test_js(local_x: f64, local_y: f64) -> String {
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "surfaceKind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+enum Owner {
+    Browser {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        environment_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+    },
+    WebPanel {
+        panel_id: String,
+        is_preview_route: bool,
+    },
+}
+
+fn owner_id(value: &str) -> Option<String> {
+    let id = value.trim();
+    ((1..=200).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c)))
+    .then(|| id.to_owned())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Context {
+    #[serde(flatten)]
+    owner: Owner,
+    document_generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    document_url: Option<String>,
+    // Even a URL change that sanitizes to the same route invalidates a frozen click.
+    #[serde(skip)]
+    revision: u64,
+}
+
+/// CEF callbacks invalidate hits immediately. GPUI publishes the next snapshot on prepaint.
+#[derive(Clone)]
+pub(crate) struct SurfaceState {
+    context: Arc<Mutex<Context>>,
+    // Never serialized. A panel can reflect its own bridge token in DOM text or a selector.
+    bridge_token: Option<Arc<str>>,
+}
+
+impl fmt::Debug for SurfaceState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SurfaceState").finish_non_exhaustive()
+    }
+}
+
+impl SurfaceState {
+    fn new(owner: Owner, bridge_token: Option<&str>) -> Self {
+        Self {
+            context: Arc::new(Mutex::new(Context {
+                owner,
+                document_generation: 0,
+                document_url: None,
+                revision: 0,
+            })),
+            bridge_token: bridge_token
+                .filter(|token| !token.is_empty())
+                .map(Arc::from),
+        }
+    }
+
+    pub(crate) fn browser() -> Self {
+        Self::new(
+            Owner::Browser {
+                environment_id: None,
+                thread_id: None,
+            },
+            None,
+        )
+    }
+
+    pub(crate) fn web_panel(
+        panel_id: String,
+        is_preview_route: bool,
+        bridge_token: Option<&str>,
+    ) -> Self {
+        Self::new(
+            Owner::WebPanel {
+                panel_id,
+                is_preview_route,
+            },
+            bridge_token,
+        )
+    }
+
+    fn safe_to_publish(&self, value: &str) -> bool {
+        self.bridge_token
+            .as_deref()
+            .is_none_or(|token| !value.contains(token))
+    }
+
+    pub(crate) fn set_browser_owner(
+        &self,
+        environment: Option<&str>,
+        thread: Option<&str>,
+    ) -> bool {
+        let owner = Owner::Browser {
+            environment_id: environment.and_then(owner_id),
+            thread_id: thread.and_then(owner_id),
+        };
+        let Ok(mut current) = self.context.lock() else {
+            return false;
+        };
+        if current.owner == owner {
+            return false;
+        }
+        current.owner = owner;
+        current.revision += 1;
+        true
+    }
+
+    pub(crate) fn invalidate(&self) {
+        if let Ok(mut current) = self.context.lock() {
+            current.revision += 1;
+        }
+    }
+
+    pub(crate) fn address_changed(&self, url: &str) {
+        let Ok(mut current) = self.context.lock() else {
+            return;
+        };
+        current.document_url = sanitize_url(url).filter(|route| self.safe_to_publish(route));
+        current.revision += 1;
+    }
+
+    pub(crate) fn load_started(&self, url: &str) {
+        let Ok(mut current) = self.context.lock() else {
+            return;
+        };
+        current.document_generation += 1;
+        current.document_url = sanitize_url(url).filter(|route| self.safe_to_publish(route));
+        current.revision += 1;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SurfaceMetadata {
+    session_id: &'static str,
+    generation: u64,
+    z_index: u64,
+    #[serde(flatten)]
+    context: Context,
+}
+
+#[derive(Serialize)]
+struct HitResponse {
+    #[serde(flatten)]
+    hit: HitTestResult,
+    #[serde(flatten)]
+    metadata: SurfaceMetadata,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SurfaceManifest {
     pid: u32,
     surfaces: Vec<ManifestSurface>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ManifestSurface {
     id: String,
@@ -482,6 +748,8 @@ struct ManifestSurface {
     frame: SurfaceFrame,
     hit_test_url: String,
     token: String,
+    #[serde(flatten)]
+    metadata: SurfaceMetadata,
 }
 
 #[derive(Debug, Deserialize)]
@@ -510,6 +778,8 @@ struct RegisteredSurface {
     window_id: Option<u32>,
     frame: SurfaceFrame,
     hit_tester: Arc<dyn SurfaceHitTester>,
+    state: SurfaceState,
+    metadata: SurfaceMetadata,
 }
 
 struct HitTestServer {
@@ -579,6 +849,7 @@ struct SurfaceRegistryInner {
     server: Option<HitTestServer>,
     last_manifest: Option<SurfaceManifest>,
     tmp_seq: u64,
+    generation: u64,
 }
 
 impl SurfaceRegistryInner {
@@ -603,9 +874,10 @@ impl SurfaceRegistryInner {
                 frame: entry.frame,
                 hit_test_url: hit_test_url.clone(),
                 token: token.clone(),
+                metadata: entry.metadata.clone(),
             })
             .collect();
-        surfaces.sort_by(|a, b| a.id.cmp(&b.id));
+        surfaces.sort_by_key(|s| (s.window_id, s.metadata.z_index, s.metadata.generation));
         Some(SurfaceManifest {
             pid: self.pid,
             surfaces,
@@ -663,6 +935,7 @@ impl SurfaceRegistry {
                 server: None,
                 last_manifest: None,
                 tmp_seq: 0,
+                generation: 0,
             })),
         }
     }
@@ -671,12 +944,13 @@ impl SurfaceRegistry {
     ///
     /// Deduplicates identical rounded frames and metadata so 120 Hz paint callbacks with
     /// unchanged rects perform zero allocations and zero disk I/O.
-    pub fn upsert(
+    fn upsert(
         &self,
         id: &str,
         label: Option<&str>,
-        window_id: Option<u32>,
-        frame: SurfaceFrame,
+        (window_id, frame): (Option<u32>, SurfaceFrame),
+        state: &SurfaceState,
+        z_index: u64,
         hit_tester: &Arc<dyn SurfaceHitTester>,
     ) {
         if id.is_empty() || !frame.is_finite_and_at_least(MIN_SURFACE_SIZE_PT) {
@@ -693,11 +967,17 @@ impl SurfaceRegistry {
             return;
         };
 
+        let Ok(context) = state.context.lock() else {
+            return;
+        };
         // Fast path: unchanged surface on steady-state repaint -> zero allocations, zero disk I/O.
         if let Some(existing) = guard.surfaces.get(id)
             && existing.label.as_deref() == label
             && existing.window_id == window_id
             && existing.frame == rounded
+            && existing.metadata.z_index == z_index
+            && existing.metadata.context == *context
+            && Arc::ptr_eq(&existing.state.context, &state.context)
             && Arc::ptr_eq(&existing.hit_tester, hit_tester)
         {
             return;
@@ -713,6 +993,16 @@ impl SurfaceRegistry {
             }
         }
 
+        // A process-wide sequence also prevents reuse when a hidden tab reappears.
+        static SESSION: OnceLock<String> = OnceLock::new();
+        guard.generation += 1;
+        let metadata = SurfaceMetadata {
+            session_id: SESSION.get_or_init(|| uuid::Uuid::new_v4().to_string()),
+            generation: guard.generation,
+            z_index,
+            context: context.clone(),
+        };
+        drop(context);
         guard.surfaces.insert(
             id.to_owned(),
             RegisteredSurface {
@@ -721,6 +1011,8 @@ impl SurfaceRegistry {
                 window_id,
                 frame: rounded,
                 hit_tester: Arc::clone(hit_tester),
+                state: state.clone(),
+                metadata,
             },
         );
         guard.sync_manifest_to_disk();
@@ -799,15 +1091,39 @@ fn global_registry() -> &'static SurfaceRegistry {
     REGISTRY.get_or_init(|| SurfaceRegistry::new(default_manifest_dir(), std::process::id()))
 }
 
-/// Registers or updates an active offscreen CEF surface in the process-wide Annotator registry.
-pub fn upsert(
+/// Number visible canvases in GPUI prepaint (hitbox) order. Deferred effects
+/// run after the draw, so an unchanged stack keeps the same indices next frame.
+fn next_z_index(cx: &mut App) -> u64 {
+    thread_local! { static NEXT: Cell<u64> = const { Cell::new(0) }; }
+    let index = NEXT.get();
+    if index == 0 {
+        cx.defer(|_| NEXT.set(0));
+    }
+    NEXT.set(index + 1);
+    index
+}
+
+pub(crate) fn register(
     id: &str,
-    label: Option<&str>,
-    window_id: Option<u32>,
-    frame: SurfaceFrame,
+    label: &str,
+    state: &SurfaceState,
     hit_tester: &Arc<dyn SurfaceHitTester>,
+    window: &Window,
+    bounds: Bounds<Pixels>,
+    cx: &mut App,
 ) {
-    global_registry().upsert(id, label, window_id, frame, hit_tester);
+    if let Some(geometry) = window_surface_frame(window, bounds) {
+        global_registry().upsert(
+            id,
+            Some(label),
+            geometry,
+            state,
+            next_z_index(cx),
+            hit_tester,
+        );
+    } else {
+        remove(id);
+    }
 }
 
 /// Unregisters a surface from the process-wide Annotator registry.
@@ -1020,6 +1336,37 @@ async fn read_exact_body(
     Some(body)
 }
 
+async fn hit_test(registry: &Mutex<SurfaceRegistryInner>, req: &HitTestRequest) -> Option<String> {
+    let (tester, generation) = {
+        let guard = registry.lock().ok()?;
+        let entry = guard.surfaces.get(&req.surface_id)?;
+        (Arc::clone(&entry.hit_tester), entry.metadata.generation)
+    };
+    let hit = tokio::time::timeout(HIT_TEST_TIMEOUT, tester.hit_test(req.local_x, req.local_y))
+        .await
+        .ok()??
+        .normalized()?;
+
+    // Navigation can precede prepaint, or a tab can disappear during CDP evaluation.
+    let guard = registry.lock().ok()?;
+    let entry = guard.surfaces.get(&req.surface_id)?;
+    if generation != entry.metadata.generation
+        || entry.state.context.lock().ok()?.revision != entry.metadata.context.revision
+    {
+        return None;
+    }
+    let mut metadata = entry.metadata.clone();
+    let state = entry.state.clone();
+    drop(guard);
+    if metadata.context.document_url.is_some() && metadata.context.document_url != hit.url {
+        // The renderer can already be in the next document before CEF reports its address.
+        return None;
+    }
+    metadata.context.document_url.clone_from(&hit.url);
+    let body = serde_json::to_string(&HitResponse { hit, metadata }).ok()?;
+    (body.len() <= MAX_RESPONSE_BYTES && state.safe_to_publish(&body)).then_some(body)
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     expected_token: Arc<str>,
@@ -1079,41 +1426,15 @@ async fn handle_connection(
                                 &json_error_body("Non-finite coordinates"),
                             )
                         }
-                        Ok(req) => {
-                            let tester = {
-                                let guard = registry.lock().ok();
-                                guard.and_then(|g| {
-                                    g.surfaces
-                                        .get(&req.surface_id)
-                                        .map(|entry| Arc::clone(&entry.hit_tester))
-                                })
-                            };
-                            let hit = match tester {
-                                Some(tester) => tokio::time::timeout(
-                                    HIT_TEST_TIMEOUT,
-                                    tester.hit_test(req.local_x, req.local_y),
-                                )
-                                .await
-                                .ok()
-                                .flatten()
-                                .and_then(HitTestResult::normalized),
-                                None => None,
-                            };
-                            match hit {
-                                Some(result) => match serde_json::to_vec(&result) {
-                                    Ok(body) if body.len() <= MAX_RESPONSE_BYTES => {
-                                        build_http_response(
-                                            200,
-                                            "OK",
-                                            Some("application/json; charset=utf-8"),
-                                            &body,
-                                        )
-                                    }
-                                    _ => build_http_response(204, "No Content", None, &[]),
-                                },
-                                None => build_http_response(204, "No Content", None, &[]),
-                            }
-                        }
+                        Ok(req) => match hit_test(&registry, &req).await {
+                            Some(body) => build_http_response(
+                                200,
+                                "OK",
+                                Some("application/json; charset=utf-8"),
+                                body.as_bytes(),
+                            ),
+                            None => build_http_response(204, "No Content", None, &[]),
+                        },
                     },
                 }
             }
@@ -1147,6 +1468,85 @@ mod tests {
     }
 
     #[test]
+    fn credentials_never_reach_annotator() {
+        let url = "http://user:SYNTHETIC_SECRET@127.0.0.1:5173/panels/tasks?bridge=local&token=SYNTHETIC_SECRET&page=2&sort=a%20b&monkey=1#SYNTHETIC_SECRET";
+        assert_eq!(
+            sanitize_url(url).as_deref(),
+            Some("http://127.0.0.1:5173/panels/tasks?page=2&sort=a%20b&monkey=1")
+        );
+        for name in [
+            "auth",
+            "authorization",
+            "key",
+            "secret",
+            "password",
+            "passwd",
+            "pwd",
+            "bearer",
+            "session",
+            "session_id",
+            "sid",
+            "code",
+            "sig",
+            "signature",
+            "jwt",
+            "nonce",
+            "state",
+            "X-Amz-Date",
+            "X-Goog-Algorithm",
+            "api-key",
+            "accessKey",
+            "privateKey",
+            "clientSecret",
+            "credential",
+            "credentials",
+            "bridge_token",
+            "custom_key",
+            "db-password",
+            "%74oken",
+            "%20AuTh%20",
+            "%FF",
+            "invalid%zz",
+        ] {
+            let url = format!("https://example.test/a?x=1&{name}=SYNTHETIC_SECRET&x=2");
+            assert_eq!(
+                sanitize_url(&url).as_deref(),
+                Some("https://example.test/a?x=1&x=2"),
+                "{name}"
+            );
+        }
+        for url in [
+            "not a url",
+            "javascript:alert(1)",
+            "data:text/html,SYNTHETIC_SECRET",
+        ] {
+            assert_eq!(sanitize_url(url), None);
+        }
+        assert_eq!(
+            sanitize_url("about:blank#hidden").as_deref(),
+            Some("about:blank")
+        );
+        assert_eq!(
+            sanitize_url("file:///tmp/test?ok#hidden").as_deref(),
+            Some("file:///tmp/test?ok")
+        );
+    }
+
+    #[test]
+    fn long_urls_lose_the_query_before_truncating_the_encoded_path() {
+        let route = "https://example.test/route/";
+        assert_eq!(
+            sanitize_url(&format!("{route}?q={}", "a".repeat(1000))).as_deref(),
+            Some(route)
+        );
+        for remaining in 0..12 {
+            let prefix = format!("{route}{}", "a".repeat(1000 - route.len() - remaining));
+            let url = format!("{prefix}🌍?page=2");
+            assert_eq!(sanitize_url(&url), Some(prefix));
+        }
+    }
+
+    #[test]
     fn manifest_atomic_write_mode_0600_dedup_and_cleanup() {
         let Ok(tmp) = tempfile::tempdir() else {
             panic!("tempdir should create");
@@ -1164,16 +1564,21 @@ mod tests {
         );
 
         let tester: Arc<dyn SurfaceHitTester> = Arc::new(MockHitTester { reply: None });
+        let state = SurfaceState::web_panel("api".into(), false, None);
         registry.upsert(
             "web-panel.api",
             Some("API Panel"),
-            Some(4711),
-            SurfaceFrame {
-                x: 420.4,
-                y: 109.6,
-                width: 640.2,
-                height: 519.8,
-            },
+            (
+                Some(4711),
+                SurfaceFrame {
+                    x: 420.4,
+                    y: 109.6,
+                    width: 640.2,
+                    height: 519.8,
+                },
+            ),
+            &state,
+            2,
             &tester,
         );
 
@@ -1256,13 +1661,17 @@ mod tests {
         registry.upsert(
             "web-panel.api",
             Some("API Panel"),
-            Some(4711),
-            SurfaceFrame {
-                x: 419.6,
-                y: 110.4,
-                width: 639.7,
-                height: 520.3,
-            },
+            (
+                Some(4711),
+                SurfaceFrame {
+                    x: 419.6,
+                    y: 110.4,
+                    width: 639.7,
+                    height: 520.3,
+                },
+            ),
+            &state,
+            2,
             &tester,
         );
         let Ok(after_same) = std::fs::read(&path) else {
@@ -1278,13 +1687,17 @@ mod tests {
         registry.upsert(
             "web-panel.api",
             Some("API Panel"),
-            Some(4711),
-            SurfaceFrame {
-                x: 450.0,
-                y: 110.0,
-                width: 640.0,
-                height: 520.0,
-            },
+            (
+                Some(4711),
+                SurfaceFrame {
+                    x: 450.0,
+                    y: 110.0,
+                    width: 640.0,
+                    height: 520.0,
+                },
+            ),
+            &state,
+            2,
             &tester,
         );
         let Ok(after_move) = std::fs::read_to_string(&path) else {
@@ -1304,11 +1717,182 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_frame_republishes_changes_and_rejects_stale_hits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = SurfaceRegistry::new(tmp.path().to_owned(), 41414);
+        let frame = SurfaceFrame {
+            x: 0.,
+            y: 0.,
+            width: 100.,
+            height: 100.,
+        };
+        let request: HitTestRequest = serde_json::from_value(serde_json::json!({
+            "surfaceId": "tab", "localX": 1, "localY": 1
+        }))
+        .unwrap();
+        let url = "https://example.test/a?token=SYNTHETIC_SECRET";
+        let tester: Arc<dyn SurfaceHitTester> = Arc::new(MockHitTester {
+            reply: Some(
+                serde_json::from_value(serde_json::json!({
+                    "tag": "div", "frame": frame, "frameCoordinateSpace": "surface", "url": url
+                }))
+                .unwrap(),
+            ),
+        });
+        let mut last_generation = 0;
+        let mut publish = |state: &SurfaceState, z_index| {
+            registry.upsert(
+                "tab",
+                Some("Tab"),
+                (Some(1), frame),
+                state,
+                z_index,
+                &tester,
+            );
+            let manifest: Value =
+                serde_json::from_slice(&std::fs::read(registry.manifest_path()).unwrap()).unwrap();
+            let entry = &manifest["surfaces"][0];
+            let generation = entry["generation"].as_u64().unwrap();
+            assert!(generation > last_generation);
+            last_generation = generation;
+            let response = conn_ui::RT
+                .block_on(hit_test(&registry.inner, &request))
+                .unwrap();
+            let body: Value = serde_json::from_str(&response).unwrap();
+            for key in [
+                "generation",
+                "sessionId",
+                "documentGeneration",
+                "documentUrl",
+                "zIndex",
+                "surfaceKind",
+                "panelId",
+                "isPreviewRoute",
+                "environmentId",
+                "threadId",
+            ] {
+                assert_eq!(entry.get(key), body.get(key), "{key}");
+            }
+            body
+        };
+
+        let browser = SurfaceState::browser();
+        browser.load_started(url);
+        browser.set_browser_owner(Some(" nick-vm "), Some("thread:1"));
+        let first = publish(&browser, 0);
+        assert_eq!(first["surfaceKind"], "browser");
+        assert_eq!(first["environmentId"], "nick-vm");
+        assert_eq!(first["threadId"], "thread:1");
+        assert!(first.get("panelId").is_none());
+        assert_eq!(first["documentUrl"], "https://example.test/a");
+
+        browser.set_browser_owner(Some("beast"), Some("thread:1"));
+        assert!(
+            conn_ui::RT
+                .block_on(hit_test(&registry.inner, &request))
+                .is_none()
+        );
+        assert_eq!(publish(&browser, 0)["environmentId"], "beast");
+        browser.set_browser_owner(Some("beast"), Some("thread:2"));
+        assert_eq!(publish(&browser, 0)["threadId"], "thread:2");
+        assert_eq!(publish(&browser, 1)["zIndex"], 1);
+        browser.address_changed("https://example.test/a#next");
+        assert_eq!(publish(&browser, 1)["documentGeneration"], 1);
+        browser.load_started(url);
+        assert_eq!(publish(&browser, 1)["documentGeneration"], 2);
+        registry.remove("tab");
+        assert_eq!(publish(&browser, 1)["sessionId"], first["sessionId"]);
+
+        let panel = SurfaceState::web_panel("tasks-addon".into(), false, None);
+        panel.load_started(url);
+        let tasks = publish(&panel, 1);
+        assert_eq!(tasks["panelId"], "tasks-addon");
+        assert_eq!(tasks["isPreviewRoute"], false);
+        panel.invalidate();
+        assert_eq!(publish(&panel, 1)["documentGeneration"], 1);
+        let preview = SurfaceState::web_panel("tasks-addon".into(), true, None);
+        preview.load_started(url);
+        assert_eq!(publish(&preview, 1)["isPreviewRoute"], true);
+
+        let panel = SurfaceState::web_panel("orbit".into(), false, Some("SYNTHETIC_SECRET"));
+        let reflected: Arc<dyn SurfaceHitTester> = Arc::new(MockHitTester {
+            reply: Some(
+                serde_json::from_value(serde_json::json!({
+                    "tag": "div", "text": "token=SYNTHETIC_SECRET", "frame": frame,
+                    "frameCoordinateSpace": "surface", "url": url
+                }))
+                .unwrap(),
+            ),
+        });
+        registry.upsert("tab", Some("Tab"), (Some(1), frame), &panel, 1, &reflected);
+        assert!(
+            conn_ui::RT
+                .block_on(hit_test(&registry.inner, &request))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn navigation_during_hit_test_discards_the_dom_even_at_the_same_url() {
+        #[derive(Debug)]
+        struct Reload(SurfaceState);
+        impl SurfaceHitTester for Reload {
+            fn hit_test(&self, _: f64, _: f64) -> HitTestFuture {
+                let state = self.0.clone();
+                Box::pin(async move {
+                    state.load_started("https://example.test/");
+                    Some(serde_json::from_value(serde_json::json!({
+                        "tag": "div", "url": "https://example.test/", "frameCoordinateSpace": "surface",
+                        "frame": { "x": 0, "y": 0, "width": 10, "height": 10 }
+                    })).unwrap())
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = SurfaceRegistry::new(tmp.path().to_owned(), 42425);
+        let state = SurfaceState::browser();
+        state.load_started("https://example.test/");
+        let tester: Arc<dyn SurfaceHitTester> = Arc::new(Reload(state.clone()));
+        let frame = SurfaceFrame {
+            x: 0.,
+            y: 0.,
+            width: 100.,
+            height: 100.,
+        };
+        registry.upsert("tab", None, (None, frame), &state, 0, &tester);
+        let request = serde_json::from_value(serde_json::json!({
+            "surfaceId": "tab", "localX": 1, "localY": 1
+        }))
+        .unwrap();
+        assert!(
+            conn_ui::RT
+                .block_on(hit_test(&registry.inner, &request))
+                .is_none()
+        );
+        assert_eq!(state.context.lock().unwrap().document_generation, 2);
+    }
+
+    #[gpui_kit::test]
+    fn stacking_order_restarts_after_each_draw(cx: &mut gpui_kit::TestAppContext) {
+        for _ in 0..2 {
+            cx.update(|cx| {
+                assert_eq!(next_z_index(cx), 0);
+                assert_eq!(next_z_index(cx), 1);
+            });
+        }
+    }
+
+    #[test]
     fn hit_test_endpoint_auth_unknown_surface_and_valid_response() {
         let Ok(tmp) = tempfile::tempdir() else {
             panic!("tempdir should create");
         };
         let registry = SurfaceRegistry::new(tmp.path().to_path_buf(), 51515);
+        let state = SurfaceState::web_panel("api".into(), true, Some("SYNTHETIC_SECRET"));
+        let raw_url =
+            "http://127.0.0.1:5173/api?bridge=local&token=SYNTHETIC_SECRET&page=2#private";
+        state.load_started(raw_url);
         let expected_hit = HitTestResult {
             tag: "button".to_owned(),
             selector: Some("#toolbar > button.send".to_owned()),
@@ -1320,7 +1904,7 @@ mod tests {
             component: Some("SendButton".to_owned()),
             file: Some("src/panels/ApiPanel.tsx".to_owned()),
             line: Some(42),
-            url: Some("http://127.0.0.1:5173/api".to_owned()),
+            url: Some(raw_url.to_owned()),
             frame_coordinate_space: "surface".to_owned(),
             frame: SurfaceFrame {
                 x: 120.0,
@@ -1335,13 +1919,17 @@ mod tests {
         registry.upsert(
             "web-panel.api",
             Some("API Panel"),
-            Some(99),
-            SurfaceFrame {
-                x: 400.0,
-                y: 100.0,
-                width: 600.0,
-                height: 500.0,
-            },
+            (
+                Some(99),
+                SurfaceFrame {
+                    x: 400.0,
+                    y: 100.0,
+                    width: 600.0,
+                    height: 500.0,
+                },
+            ),
+            &state,
+            2,
             &tester,
         );
 
@@ -1430,6 +2018,38 @@ mod tests {
                 .await
                 .map_err(|e| format!("decode hit-test JSON failed: {e}"))?;
 
+            let raw = std::fs::read_to_string(registry.manifest_path()).unwrap();
+            let manifest: Value = serde_json::from_str(&raw).unwrap();
+            let published = &manifest["surfaces"][0];
+            assert!(!raw.contains("SYNTHETIC_SECRET"));
+            assert!(!body.to_string().contains("SYNTHETIC_SECRET"));
+            assert_eq!(body["url"], "http://127.0.0.1:5173/api?page=2");
+            assert_eq!(body["documentUrl"], body["url"]);
+            assert_eq!(body["surfaceKind"], "web-panel");
+            assert_eq!(body["panelId"], "api");
+            assert_eq!(body["isPreviewRoute"], true);
+            assert_eq!(body["documentGeneration"], 1);
+            assert_eq!(body["zIndex"], 2);
+            assert!(body["generation"].as_u64().unwrap() > 0);
+            assert!(uuid::Uuid::parse_str(body["sessionId"].as_str().unwrap()).is_ok());
+            for key in [
+                "sessionId",
+                "generation",
+                "documentGeneration",
+                "documentUrl",
+                "surfaceKind",
+                "panelId",
+                "isPreviewRoute",
+                "zIndex",
+            ] {
+                assert_eq!(published[key], body[key], "{key}");
+            }
+            for key in ["environmentId", "threadId"] {
+                assert!(published.get(key).is_none() && body.get(key).is_none());
+            }
+            assert_eq!(body["id"], "send-btn");
+            assert_eq!(body["text"], "Send Request");
+            assert_eq!(body["a11yId"], "api-send");
             assert_eq!(
                 body.get("tag").and_then(Value::as_str),
                 Some("button"),

@@ -262,6 +262,7 @@ pub struct BrowserPanel {
     view: Rc<RefCell<Option<BrowserView>>>,
     /// Stable surface id published to Annotator while this tab's CEF page is visible.
     annotator_id: String,
+    annotator_state: annotator_surfaces::SurfaceState,
     /// Cached CDP hit-tester for the live `BrowserView`.
     hit_tester: Rc<RefCell<Option<Arc<dyn SurfaceHitTester>>>>,
     rendered_frame: Option<(u64, Arc<RenderImage>)>,
@@ -469,6 +470,7 @@ impl BrowserPanel {
             phase: initial_phase(),
             focus_handle,
             view,
+            annotator_state: annotator_surfaces::SurfaceState::browser(),
             annotator_id: format!(
                 "browser.tab.{}",
                 NEXT_ANNOTATOR_SURFACE_ID.fetch_add(1, Ordering::Relaxed)
@@ -955,6 +957,18 @@ impl BrowserPanel {
             .update(cx, |bar, cx| bar.set_environment(environment_id, cx));
         #[cfg(not(feature = "panel-web-toolbar"))]
         let _ = (environment_id, cx);
+    }
+
+    /// Bind the visible tab to its owning environment, including linked threads.
+    pub fn set_annotator_owner(
+        &self,
+        environment: Option<&str>,
+        thread: Option<&str>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.annotator_state.set_browser_owner(environment, thread) {
+            cx.notify();
+        }
     }
 
     /// The workspace root: the debug bar opens source files only inside it.
@@ -2324,6 +2338,7 @@ impl BrowserPanel {
         let initial_scheme = self.color_scheme;
         let view_slot = self.view.clone();
         let hit_tester_slot = self.hit_tester.clone();
+        let annotator = self.annotator_state.clone();
         let creating_flag = self.creating_view.clone();
         let last_bounds = self.last_bounds.clone();
         let last_scale = self.last_scale.clone();
@@ -2442,7 +2457,11 @@ impl BrowserPanel {
                     });
                     let start_tx = overlay_tx.clone();
                     let response_tx = overlay_tx.clone();
-                    browser_view.on_load_start(move |_url| {
+                    let address = annotator.clone();
+                    browser_view.on_address_change(move |url| address.address_changed(url));
+                    let start = annotator.clone();
+                    browser_view.on_load_start(move |url| {
+                        start.load_started(url);
                         let _ = start_tx.send(BrowserOverlayEvent::LoadStart);
                     });
                     browser_view.on_toolbar_response(move |response| {
@@ -2456,6 +2475,7 @@ impl BrowserPanel {
                         });
                     });
                     browser_view.on_load_end(move |url, status| {
+                        annotator.address_changed(url);
                         let _ = overlay_tx.send(BrowserOverlayEvent::LoadEnd {
                             url: url.to_owned(),
                             status,
@@ -3646,6 +3666,7 @@ impl Render for BrowserPanel {
             let view_for_prepaint = self.view.clone();
             let hit_tester_for_prepaint = self.hit_tester.clone();
             let annotator_id = self.annotator_id.clone();
+            let annotator = self.annotator_state.clone();
             let show_cef_surface = !self.recent_page_visible()
                 && self
                     .view
@@ -3710,16 +3731,15 @@ impl Render for BrowserPanel {
                     }
 
                     if usable && visible.get() && show_cef_surface {
-                        if let Some(tester) = hit_tester_for_prepaint.borrow().as_ref()
-                            && let Some((window_id, global_frame)) =
-                                annotator_surfaces::window_surface_frame(window, bounds)
-                        {
-                            annotator_surfaces::upsert(
+                        if let Some(tester) = hit_tester_for_prepaint.borrow().as_ref() {
+                            annotator_surfaces::register(
                                 &annotator_id,
-                                Some("Browser"),
-                                window_id,
-                                global_frame,
+                                "Browser",
+                                &annotator,
                                 tester,
+                                window,
+                                bounds,
+                                cx,
                             );
                         }
                     } else {
