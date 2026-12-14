@@ -1089,6 +1089,13 @@ pub struct WebPanelHost {
     connection_tx: tokio::sync::watch::Sender<Option<conn_client::Connection>>,
     /// Task draining validated `HostPanelAction` intents from the bundled host bridge.
     _host_action_task: Option<gpui_kit::Task<()>>,
+    /// The host's own sender on the host action channel. The bridge's sender drops on the bridge
+    /// runtime's thread when the bridge shuts down, and a Tokio receiver is woken only when its
+    /// last sender drops: while the host lives, that runtime drop wakes no waiting host action
+    /// task (GPUI's test scheduler rejects a UI wake from another thread). When the host goes, the
+    /// task above is cancelled first, so whichever sender drops last finds no waiting receiver to
+    /// wake.
+    _host_action_tx: Option<tokio::sync::mpsc::Sender<super::web_host_bridge::HostPanelAction>>,
     /// Docked native debug toolbar for the trusted bundled API Client (`api-addon`).
     #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
     laravel_toolbar: Option<Entity<WebToolbar>>,
@@ -1168,6 +1175,7 @@ impl WebPanelHost {
     ) -> Self {
         let (connection_tx, connection_rx) = tokio::sync::watch::channel(connection);
         let mut host_action_rx = None;
+        let mut host_action_tx = None;
         #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         let mut api_response_rx = None;
         #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
@@ -1201,8 +1209,9 @@ impl WebPanelHost {
                 let needs_host_actions = bridge_config
                     .capabilities
                     .contains(super::web_host_bridge::CAPABILITY_CONN_HOST_ACTIONS);
-                let host_action_tx = if needs_host_actions {
+                let bridge_action_tx = if needs_host_actions {
                     let (action_tx, action_rx) = tokio::sync::mpsc::channel(32);
+                    host_action_tx = Some(action_tx.clone());
                     host_action_rx = Some(action_rx);
                     Some(action_tx)
                 } else {
@@ -1211,7 +1220,7 @@ impl WebPanelHost {
                 bridge_config.host_runtime = Some(super::web_host_bridge::HostBridgeRuntime {
                     connection: needs_connection.then_some(connection_rx),
                     orbit_tasks: if needs_orbit_tasks { orbit_tasks } else { None },
-                    host_action_tx,
+                    host_action_tx: bridge_action_tx,
                 });
             }
             match WebBridge::start_with_config(bridge_config) {
@@ -1434,6 +1443,7 @@ impl WebPanelHost {
             pending_tools_waiters: Vec::new(),
             connection_tx,
             _host_action_task,
+            _host_action_tx: host_action_tx,
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
             laravel_toolbar,
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
@@ -3170,6 +3180,173 @@ mc.registerTool({{
         // thread, and the toolbar task still waits until the host goes.
         cx.run_until_parked();
         assert!(waiting(cx), "the toolbar task still waits");
+    }
+
+    /// Hosted run 49216376346: a bundled panel's bridge shuts down on its runtime thread
+    /// (`conn-client`), and the last host action sender dropped there woke the waiting host action
+    /// task, which GPUI's test scheduler reports as nondeterminism. Here the host action task is
+    /// parked in `recv` first and still dispatches, then the bridge goes while the host stays, and
+    /// the test waits until the runtime has really dropped the bridge's sender: that drop must wake
+    /// no waiting receiver. When the host goes, no sender is left behind.
+    #[gpui_kit::test]
+    fn a_host_action_bridge_shutting_down_never_wakes_the_host_from_its_runtime(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::web_host_bridge::{
+            CAPABILITY_CONN_HOST_ACTIONS, HostPanelAction, PULL_REQUEST_ADDON_ID,
+        };
+        use gpui_kit::{AppContext as _, WindowOptions};
+
+        struct DummyCdp;
+        impl Cdp for DummyCdp {
+            fn send(&self, _: &str, _: Value) -> conn_preview_driver::CdpFuture {
+                Box::pin(async { Ok(json!({})) })
+            }
+            fn on_event(
+                &self,
+                _: conn_preview_driver::EventListener,
+            ) -> conn_preview_driver::Subscription {
+                conn_preview_driver::Subscription::new(|| {})
+            }
+        }
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let bundled = temp.path().join("bundled");
+        let panel_dir = bundled.join(PULL_REQUEST_ADDON_ID);
+        std::fs::create_dir_all(panel_dir.join("dist")).expect("panel dir");
+        let _bundled = super::super::addons::set_test_bundled_panels_dir(Some(bundled));
+        let config = WebPanelConfig {
+            id: PULL_REQUEST_ADDON_ID.to_owned(),
+            label: "Pull request".to_owned(),
+            external_url: None,
+            static_root: Some(StaticAddonRoot {
+                root_dir: panel_dir,
+                entry_rel_path: "dist/index.html".to_owned(),
+            }),
+            capabilities: vec![CAPABILITY_CONN_HOST_ACTIONS.to_owned()],
+            requests_store: None,
+        };
+        assert!(
+            config
+                .bridge_config()
+                .capabilities
+                .contains(CAPABILITY_CONN_HOST_ACTIONS),
+            "the bundled panel holds host actions"
+        );
+
+        let actions = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+        let actions_seen = std::rc::Rc::clone(&actions);
+        let (window, host) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(TestPanelPages {
+                make_page: |_| Arc::new(DummyCdp),
+                loaded: false,
+            });
+            let theme = conn_theme::theme_by_id("dark-ocean").expect("theme");
+            let tokens = conn_theme::Tokens::derive(&theme);
+            let (window, host) =
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let ctx = WebPanelContext {
+                        #[cfg(feature = "panel-api")]
+                        requests_scope: None,
+                        owner_key: "env:thread".to_owned(),
+                        thread_id: Some("thread".to_owned()),
+                        project_id: None,
+                        workspace_root: None,
+                        settings: None,
+                    };
+                    cx.new(|cx| {
+                        WebPanelHost::new(
+                            config,
+                            tokens,
+                            ctx,
+                            conn_ui::chrome::CardClip::default(),
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .expect("window");
+            cx.subscribe(&host, move |_, event: &WebPanelEvent, _| {
+                if matches!(
+                    event,
+                    WebPanelEvent::HostAction(HostPanelAction::OpenPullRequestsInbox)
+                ) {
+                    actions_seen.set(actions_seen.get() + 1);
+                }
+            })
+            .detach();
+            (window, host)
+        });
+
+        let (sender, listening) = host.read_with(cx, |host, _| {
+            (
+                host._host_action_tx
+                    .as_ref()
+                    .map(tokio::sync::mpsc::Sender::downgrade),
+                host.bridge.is_some() && host._host_action_task.is_some(),
+            )
+        });
+        let sender = sender.expect("the panel keeps its own host action sender");
+        assert!(
+            listening,
+            "the panel runs its bridge and its host action task"
+        );
+        // `cx.update` only queues spawned tasks: drain the foreground scheduler so the host action
+        // task runs and parks in `recv`, its waker registered, before the bridge shuts down.
+        cx.run_until_parked();
+        let waiting = |cx: &mut gpui_kit::TestAppContext| {
+            host.read_with(cx, |host, _| {
+                host._host_action_task
+                    .as_ref()
+                    .is_some_and(|task| !task.is_ready())
+            })
+        };
+        assert!(waiting(cx), "the host action task waits for actions");
+        assert_eq!(
+            sender.strong_count(),
+            2,
+            "the host's sender and the bridge's"
+        );
+
+        // A validated action still reaches the host and its subscribers.
+        sender
+            .upgrade()
+            .expect("sender alive")
+            .try_send(HostPanelAction::OpenPullRequestsInbox)
+            .expect("queue a host action");
+        cx.run_until_parked();
+        assert_eq!(actions.get(), 1, "the host emits the action once");
+        assert!(waiting(cx), "the host action task waits again");
+
+        // The bridge shuts down; wait until its runtime has dropped the bridge's sender.
+        host.update(cx, |host, _| drop(host.bridge.take()));
+        let released = |count: usize| {
+            conn_ui::RT.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while sender.strong_count() > count {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .is_ok()
+            })
+        };
+        assert!(released(1), "the bridge's runtime released its sender");
+        assert_eq!(sender.strong_count(), 1, "only the host's sender is left");
+        // The runtime's drop woke no waiting receiver: the scheduler saw no activity from another
+        // thread, and the host action task still waits until the host goes.
+        cx.run_until_parked();
+        assert!(waiting(cx), "the host action task still waits");
+        assert_eq!(actions.get(), 1, "the shutdown emits no action");
+
+        // The host goes: its task is cancelled and its sender dropped, leaving none behind.
+        drop(host);
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("close window");
+        cx.run_until_parked();
+        assert!(released(0), "the host released its sender");
     }
 
     #[gpui_kit::test]
