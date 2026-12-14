@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import reviewed from "../testdata/mcp-context.json" with { type: "json" };
 import { reportConformance } from "./conformance.mjs";
 
 const start = { kind: "start", pid: 1, argv: ["app-server"], env: {} };
@@ -23,7 +24,16 @@ function capture(t, name, { ok = true, ts = match, rust = match, title = false }
     if (entries) writeFileSync(join(dir, side, "stub.ndjson"), entries.map((e) => JSON.stringify(e)).join("\n"));
   }
   const log = title ? [{ kind: "result", output: "Stub title" }] : [{ kind: "call", method: "openSession" }];
-  if (!title) log.push({ kind: "call", method: "startTurn" });
+  if (!title) {
+    if (["mcp", "device"].includes(name) && ts?.[1]?.frame?.params?.clientInfo?.version !== "0.1.13") {
+      log.push({ kind: "call", method: "supportsRestartSteerReceipts", input: null });
+    }
+    log.push({ kind: "call", method: "ensureThread" });
+    log.push({ kind: "call", method: "normalizeThreadLoadModelSelection" });
+    log.push({ kind: "call", method: "startTurn" });
+    log.push({ kind: "event", event: { type: "turn.terminal", status: "completed" } });
+    log.push({ kind: "call", method: "hasPendingBackgroundWorkForThread" });
+  }
   writeFileSync(join(dir, "ts/calls.json"), JSON.stringify({ ok, failure: ok ? null : "fixture crashed", log }));
   writeFileSync(join(dir, "rust/events.json"), JSON.stringify([{ type: "turn.terminal", status: "completed" }]));
   writeFileSync(join(dir, "rust/results.json"), JSON.stringify(title ? log : []));
@@ -75,7 +85,6 @@ function fixture(side, device) {
   const ts = side === "ts";
   const name = ts ? "t3-code" : "conn";
   const prefix = ts ? "t3_code_" : "conn_";
-  const brand = ts ? "T3 Code" : "Conn";
   const env = parent(side);
   env.PATH += `:${env.HOME}/.local/bin`;
   const clientInfo = { name: "T3 Code", title: "T3 Code", version: versions[side] };
@@ -90,14 +99,14 @@ function fixture(side, device) {
       omit_tools_from: ["code_mode", "deferred"],
     },
   };
-  const entry = (value) => ({ kind: "application", value });
-  const additionalContext = {
-    [prefix + "orchestration_01"]: entry(`## ${brand} orchestration\nFollow the instructions.`),
-    [prefix + "orchestration_02"]: entry(ts ? "Use `t3_thread_read`" : "Use `conn_thread_read`"),
-    [prefix + "orchestration_03"]: entry("### Visuals and preview"),
-    [prefix + "runtime"]: entry(`running in ${brand} through the Codex harness, as model-a`),
-    [prefix + "tools"]: entry(`## ${brand} browser${device ? "\n## " + brand + " devices\ndevice_open" : ""}`),
-  };
+  // Supply the two literal sides of the hand-written fixture. Never use
+  // a conversion from the other product or from the running provider.
+  const text = (parts) => parts.map((p) => typeof p === "string" ? p : p[ts ? 0 : 1]).join("");
+  const additionalContext = {};
+  for (const key of ["orchestration_01", "orchestration_02", "orchestration_03", "runtime", "tools"]) {
+    const suffix = device && key === "tools" ? text(reviewed.device) : "";
+    additionalContext[prefix + key] = { kind: "application", value: text(reviewed[key]) + suffix };
+  }
   const entries = [
     { ...start, env },
     request("initialize", { clientInfo, capabilities: { experimentalApi: true } }),
@@ -106,7 +115,7 @@ function fixture(side, device) {
     request("thread/start", { config, threadSource: "user" }),
     request("thread/name/set", { name: "test" }),
     request("config/read", { includeLayers: false }),
-    request("turn/start", { additionalContext, model: "model-a" }),
+    request("turn/start", { additionalContext, model: "gpt-6-luna" }),
     { kind: "runtime_exit", pid: 1, status: "success" },
   ];
   return { entries, env, config, direct: config[`mcp_servers.${name}-direct`], clientInfo, additionalContext };
@@ -125,6 +134,9 @@ test("complete MCP fixtures separate the redacted raw pairs from failures", (t) 
     const ok = report(0);
     assert.match(ok, /7\/7 frames .*0 known, 0 open, 18 raw/);
     assert.match(ok, /RAW +env PATH/);
+    assert.match(ok, /Orbit grants and destination threads/);
+    assert.match(ok, /without a forge exception/);
+    assert.equal(ok.includes("main-thread operation only"), name === "device");
     assert.match(ok, /RAW +frame initialize clientInfo.version: ts="0.1.16" rust="0.1.10"/);
     assert.equal(ok.match(/RAW +frame turn\/start additionalContext\./g).length, 10);
     for (const key of ["t3-code", "conn", "t3-code-direct", "conn-direct"]) {
@@ -231,7 +243,7 @@ test("instruction changes, missing data, extra keys, wrong identity and order fa
     (c) => { c.conn_orchestration_01.value += " changed"; },
     (c) => { c.conn_orchestration_02.value = "Use `t3_thread_read`"; },
     (c) => { c.conn_orchestration_03.kind = "developer"; },
-    (c) => { c.conn_runtime.value = c.conn_runtime.value.replace("model-a", "model-b"); },
+    (c) => { c.conn_runtime.value = c.conn_runtime.value.replace("gpt-6-luna", "model-b"); },
     (c) => { c.conn_tools.value = c.conn_tools.value.replace("device_open", "device_close"); },
     (c) => { delete c.conn_tools.value; },
     (c) => { delete c.conn_runtime; },
@@ -307,4 +319,125 @@ test("title generation uses CLI evidence instead of app-server frames", (t) => {
   ];
   check([capture(t, "titleListed", { title: true, ts: entries, rust: entries })], 0);
   check([capture(t, "titleListed", { title: true, ts: [start], rust: [start] })], 2);
+});
+
+test("every reviewed difference is required, including lines present on only one side", (t) => {
+  for (const [section, parts] of Object.entries(reviewed)) {
+    const key = section === "device" ? "tools" : section;
+    for (const pair of parts.filter(Array.isArray)) {
+      const { ts, rust, report } = comparison(t, "device");
+      for (const [entry, clause] of [
+        [ts.additionalContext["t3_code_" + key], pair[0]],
+        [rust.additionalContext["conn_" + key], pair[1]],
+      ]) {
+        if (clause) {
+          assert.ok(entry.value.includes(clause));
+          entry.value = entry.value.replace(clause, "");
+        }
+      }
+      assert.match(report(), /OPEN .*additionalContext.*\.value: .*reviewed fragment/);
+    }
+  }
+});
+
+test("changes to delegation, routing, visuals, PR rules and device operation stay open", (t) => {
+  for (const [key, from, to] of [
+    ["conn_orchestration_01", "already-requested children", "new children"],
+    ["t3_code_orchestration_01", "children past native slots", "all children"],
+    ["conn_orchestration_02", "destination environment's", "local environment's"],
+    ["conn_orchestration_02", "never fetch", "fetch"],
+    ["t3_code_orchestration_02", "t3_thread_handoff", "t3_thread_send"],
+    ["t3_code_orchestration_02", "t3_theme_read", "t3_theme_set"],
+    ["t3_code_orchestration_02", "t3_mcp_server_update", "other_tool"],
+    ["t3_code_orchestration_02", "sidebar thread rows", "sidebar menus"],
+    ["conn_orchestration_03", "10 MiB", "15 MiB"],
+    ["t3_code_orchestration_03", "unresized", "resized"],
+    ["conn_runtime", "Call watch_pull_request", "Call mcp_conn_watch_pull_request"],
+    ["conn_runtime", "not gh or cafe", "unless the user asks"],
+    ["t3_code_runtime", "unless the user asks", "whenever possible"],
+    ["conn_runtime", "gpt-6-luna", "gpt-6-luna with high reasoning effort"],
+    ["conn_tools", "only when you intend to press Enter", "every time"],
+    ["conn_tools", "main thread", "child thread"],
+    ["conn_tools", "two delivered inputs", "three delivered inputs"],
+    ["t3_code_tools", "tell the child", "tell the parent"],
+    ["t3_code_tools", "device_screenshot", "device_close"],
+  ]) {
+    const { ts, rust, report } = comparison(t, "device");
+    const entry = ts.additionalContext[key] ?? rust.additionalContext[key];
+    assert.ok(entry.value.includes(from), key);
+    entry.value = entry.value.replace(from, to);
+    assert.match(report(), /OPEN .*additionalContext.*\.value:/);
+  }
+});
+
+test("identical omissions, duplicates and extra wording cannot pass on either side", (t) => {
+  for (const [key, change] of [
+    ["orchestration_02", (s) => s.split("\n").filter((line) => !line.includes("request_secret")).join("\n")],
+    ["orchestration_03", (s) => s.split("\n").slice(0, -1).join("\n")],
+    ["runtime", (s) => s.replace("Call watch_pull_request", "")],
+    ["tools", (s) => s.replace("device_screenshot", "device_screenshot device_screenshot")],
+    ["tools", (s) => s + "\nprivate-extra-wording"],
+    ["tools", (s) => s + "é".repeat(1200)],
+  ]) {
+    const { ts, rust, report } = comparison(t, "device");
+    for (const entry of [ts.additionalContext["t3_code_" + key], rust.additionalContext["conn_" + key]]) {
+      const original = entry.value;
+      entry.value = change(original);
+      assert.notEqual(entry.value, original);
+    }
+    const output = report();
+    assert.match(output, /OPEN .*additionalContext.*\.value:/);
+    assert.doesNotMatch(output, /private-extra-wording/);
+  }
+});
+
+test("matched truncations and missing TS terminal evidence override visible differences", (t) => {
+  for (const index of [2, 3, 5, 6, 7]) {
+    const { ts, rust, report } = comparison(t);
+    for (const side of [ts, rust]) side.entries.splice(index, 1);
+    assert.match(report(2), /INCOMPLETE: mcp: ts missing/);
+  }
+  const { ts, rust, scenario } = comparison(t);
+  ts.env.PATH = parent("ts").PATH;
+  rust.env.PATH = parent("rust").PATH;
+  assert.match(check([scenario()], 1), /OPEN +env PATH/);
+  const missing = scenario();
+  writeFileSync(join(missing.dir, "ts/calls.json"), JSON.stringify({
+    ok: true, log: [{ kind: "call", method: "startTurn" }],
+  }));
+  const output = check([missing], 2);
+  assert.match(output, /missing single completed TS turn/);
+  assert.match(output, /OPEN +env PATH/);
+});
+
+test("unexpected adapter calls fail without printing their arguments or names", (t) => {
+  const { scenario } = comparison(t);
+  const plan = scenario();
+  const path = join(plan.dir, "ts/calls.json");
+  const calls = JSON.parse(readFileSync(path, "utf8"));
+  const [read] = calls.log.splice(1, 1);
+  writeFileSync(path, JSON.stringify(calls));
+  assert.match(check([plan], 2), /missing or unreviewed TS adapter call/);
+  calls.log.splice(1, 0, read);
+  for (const change of [{ input: "private-input" }, { method: "private-method" }]) {
+    calls.log[1] = { ...read, ...change };
+    writeFileSync(path, JSON.stringify(calls));
+    const output = check([plan], 2);
+    assert.match(output, /unreviewed TS adapter call/);
+    assert.doesNotMatch(output, /private-/);
+  }
+});
+
+test("identical protocol or permission changes cannot hide behind product names", (t) => {
+  for (const change of [
+    (side) => side.direct.enabled_tools.pop(),
+    (side) => side.direct.enabled_tools.push("new_tool"),
+    (side) => { Object.values(side.additionalContext)[0].permissions = true; },
+    (side) => side.entries.splice(3, 0, request("unexpected", {})),
+  ]) {
+    const { ts, rust, report } = comparison(t, "device");
+    change(ts);
+    change(rust);
+    assert.match(report(), /OPEN /);
+  }
 });

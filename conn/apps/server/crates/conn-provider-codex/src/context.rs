@@ -1,8 +1,7 @@
 //! The T3 text a Codex turn carries in `additionalContext` when the thread has T3's MCP
 //! server: `buildCodexAdditionalContext` (`CodexDeveloperInstructions.ts`) and
-//! `buildRuntimeInstructions` (`runtimeInstructions.ts`). The fixed texts are generated from
-//! the monorepo into [`crate::instructions`]; `tests` compares the built values with what the
-//! TS functions return (`testdata/instructions.json`).
+//! `buildRuntimeInstructions` (`runtimeInstructions.ts`). The texts in [`crate::instructions`]
+//! are hand-owned. Tests keep the original TS samples and check each Conn change explicitly.
 
 use conn_provider::DesktopAccess;
 use serde_json::{Map, Value, json};
@@ -81,10 +80,16 @@ pub fn additional_context(model: &str, effort: Option<&str>, tools: ToolAvailabi
 mod tests {
     use super::*;
 
-    /// The TS recordings include the preview bullet even when the browser is off.
-    /// Only that exact suffix may differ from the recording in those cases.
+    // Keep the original samples intact. Each edit must find its exact old text
+    // once, and the complete result must match the provider, including whitespace.
+    fn edit(entry: &mut Value, before: &str, after: &str) {
+        let text = entry["value"].as_str().unwrap();
+        assert_eq!(text.matches(before).count(), 1, "{before}");
+        entry["value"] = json!(text.replacen(before, after, 1));
+    }
+
     #[test]
-    fn matches_the_ts_builder_except_for_unavailable_browser_guidance() {
+    fn matches_the_frozen_samples_with_only_reviewed_conn_changes() {
         let samples: Vec<Value> =
             serde_json::from_str(include_str!("../testdata/instructions.json")).unwrap();
         assert!(!samples.is_empty());
@@ -107,18 +112,49 @@ mod tests {
                 tools,
             );
             let mut expected = sample["context"].clone();
-            if !browser {
-                let visuals = &mut expected["conn_orchestration_03"]["value"];
-                let prefix = visuals
-                    .as_str()
-                    .unwrap()
-                    .strip_suffix(crate::instructions::PREVIEW)
-                    .unwrap()
-                    .strip_suffix('\n')
-                    .unwrap();
-                *visuals = json!(prefix);
+            let delegation = &mut expected["conn_orchestration_01"];
+            edit(
+                delegation,
+                "another provider's model, user-asked settings, a separate checkout",
+                "another provider's model (native types too), user-asked settings, already-requested children beyond native slots, a separate checkout",
+            );
+            edit(
+                delegation,
+                " A native type on another provider's model counts too.",
+                "",
+            );
+            edit(
+                &mut expected["conn_orchestration_02"],
+                "No card or host fallback.",
+                "No card or host fallback. For an existing thread, use the destination environment's `threadId`.",
+            );
+            edit(
+                &mut expected["conn_orchestration_03"],
+                "Never start a server for it.",
+                "Never start a server for it. Use absolute paths to original, unresized local images within the limits of 10 MiB per image and 25 MiB per page after inlining.",
+            );
+            edit(
+                &mut expected["conn_runtime"],
+                "watch_pull_request (or mcp_conn_watch_pull_request)",
+                "watch_pull_request",
+            );
+            if browser {
+                edit(
+                    &mut expected["conn_tools"],
+                    " (and `submit: true` on `preview_act` type).",
+                    ". Use `submit: true` on `preview_act` type only when you intend to press Enter.",
+                );
+            } else {
+                edit(
+                    &mut expected["conn_orchestration_03"],
+                    "\n- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. For multi-step browsing, searching, filtering, or form flows, prefer `preview_run` first (pass `url` and known text in `inputs`); fall back to `preview_snapshot` (`compact: true`) and `preview_act` when inspecting specific elements or if `preview_run` is unconfigured. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.",
+                    "",
+                );
             }
             assert_eq!(built, expected, "case {runtime}");
+            for entry in built.as_object().unwrap().values() {
+                assert!(entry["value"].as_str().unwrap().len() <= 4000);
+            }
         }
     }
 
@@ -139,6 +175,16 @@ mod tests {
         let visuals = context["conn_orchestration_03"]["value"].as_str().unwrap();
         assert!(visuals.contains("Ask your parent to publish"));
         assert!(visuals.contains("html_preview"));
+        assert!(visuals.contains("original, unresized local images"));
+        for tool in [
+            "preview_",
+            "device_",
+            "request_secret",
+            "html_render",
+            "conn_theme_",
+        ] {
+            assert!(!context.to_string().contains(tool), "{tool}");
+        }
     }
 
     #[test]

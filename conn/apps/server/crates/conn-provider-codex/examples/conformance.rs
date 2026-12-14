@@ -534,6 +534,12 @@ async fn run_scenario(
             | "hasPendingBackgroundWorkForThread"
             | "getModelContextWindow"
             | "canReuseContextUsage" => {}
+            // The target reads a cached version flag. It sends no app-server
+            // request. These fresh turns cannot prove restart behavior.
+            "supportsRestartSteerReceipts" if input.is_null() => {
+                eprintln!("conformance: supportsRestartSteerReceipts is not replayed");
+            }
+            _ if scenario["mcp"] == true => return Err("unreviewed MCP adapter call".into()),
             other => eprintln!("conformance: {other} is not replayed"),
         }
     }

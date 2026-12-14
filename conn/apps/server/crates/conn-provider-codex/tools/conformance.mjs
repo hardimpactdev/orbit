@@ -27,8 +27,9 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
-import { contextKeys, matchesInstruction } from "./context-comparison.mjs";
+import { contextKeys, reviewInstruction } from "./context-comparison.mjs";
 import { exampleBinary } from "../../../tools/check-binaries.mjs";
 import {
   t3Root,
@@ -1164,8 +1165,10 @@ function* serverDiffs(ts, rust, path, direct) {
   // are wrong if one side started using the other product's tool.
   const raw = a[0] === "t3_thread_wait" && b[0] === "conn_thread_wait" ? "Conn wait tool" : undefined;
   yield { path: `${path}.${list}[0]`, ts: a[0], rust: b[0], raw };
-  for (let i = 1; i < Math.max(a.length, b.length); i += 1) {
-    yield* diffPaths(a[i], b[i], `${path}.${list}[${i}]`);
+  for (let i = 1; i < Math.max(2, a.length, b.length); i += 1) {
+    if (i !== 1 || a[i] !== "delegate_task" || b[i] !== "delegate_task") {
+      yield { path: `${path}.${list}[${i}]`, ts: a[i], rust: b[i] };
+    }
   }
 }
 
@@ -1180,10 +1183,15 @@ function* contextDiffs(ts, rust, path, key, device) {
   if (left.kind === right.kind && left.kind !== "application") {
     yield { path: `${path}.kind`, ts: left.kind, rust: right.kind };
   }
-  const valid = (v) => typeof v === "string" && v.length > 0 && Buffer.byteLength(v) <= 4000;
-  if (!valid(a) || !valid(b) || !matchesInstruction(key, a, b, device)) {
-    yield { path: `${path}.value`, ts: a, rust: b };
+  if (Object.keys(left).some((k) => k !== "kind" && Object.hasOwn(right, k))) {
+    yield { path: `${path}.unexpected-metadata`, ts: left, rust: right };
   }
+  const valid = (v) => typeof v === "string" && v.length > 0 && Buffer.byteLength(v) <= 4000;
+  const review = valid(a) && valid(b) ? reviewInstruction(key, a, b, device) : {};
+  if (!review.reason) {
+    yield { path: `${path}.value`, ts: a, rust: b, mismatch: review.mismatch };
+  }
+  return review.reason;
 }
 
 function* frameDiffs(scenario, x, y) {
@@ -1231,11 +1239,14 @@ function* frameDiffs(scenario, x, y) {
     }
     const raw = servers ? "MCP server name" : "application key, body compared separately";
     yield { path: `${field}.${from}`, ts: ts[from], raw };
-    yield { path: `${field}.${to}`, rust: rust[to], raw };
+    let reason;
+    if (!servers) {
+      reason = yield* contextDiffs(ts[from], rust[to], path, key, !!SCENARIOS[scenario.name].device);
+    }
+    yield { path: `${field}.${to}`, rust: rust[to], raw: reason ?? raw };
     delete tsRest[from];
     delete rustRest[to];
     if (servers) yield* serverDiffs(ts[from], rust[to], path, key === "-direct");
-    else yield* contextDiffs(ts[from], rust[to], path, key, !!SCENARIOS[scenario.name].device);
   }
   yield* diffPaths({ ...a, [field]: tsRest }, { ...b, [field]: rustRest });
 }
@@ -1332,6 +1343,44 @@ function checkInitialization(run, side, process, versions, add, incomplete) {
   }
 }
 
+// These are single-turn fixtures. Equal but truncated captures are not a match.
+const mcpFrames = [
+  "initialize", "initialized", "config/read", "thread/start", "thread/name/set", "config/read", "turn/start",
+];
+
+function checkMcpFrames(frames, side, process, add, incomplete) {
+  const methods = frames.map(label);
+  if (isDeepStrictEqual(methods, mcpFrames)) return;
+  add("frame-order", { process, [side]: methods });
+  // Keep the remaining differences visible even when evidence is missing.
+  for (const method of new Set(mcpFrames)) {
+    const count = (list) => list.filter((m) => m === method).length;
+    if (count(methods) < count(mcpFrames)) incomplete(`${side} missing ${method}`);
+  }
+}
+
+function checkMcpTurn(log, rustEvents, version, incomplete) {
+  const tsEvents = log.filter((e) => e.kind === "event").map((e) => e.event);
+  for (const [side, events] of [["TS", tsEvents], ["Rust", rustEvents]]) {
+    const terminal = events.filter((e) => e.type === "turn.terminal");
+    if (terminal.length !== 1 || terminal[0].status !== "completed") incomplete(`missing single completed ${side} turn`);
+  }
+  // The target also reads a cached flag. The historical adapter predates it.
+  const calls = log.filter((e) => e.kind === "call");
+  const expected = [
+    "openSession",
+    ...(version === "0.1.13" ? [] : ["supportsRestartSteerReceipts"]),
+    "ensureThread",
+    "normalizeThreadLoadModelSelection",
+    "startTurn",
+    "hasPendingBackgroundWorkForThread",
+  ];
+  if (!isDeepStrictEqual(calls.map((e) => e.method), expected) ||
+      calls.some((e) => e.method === "supportsRestartSteerReceipts" && e.input !== null)) {
+    incomplete("missing or unreviewed TS adapter call");
+  }
+}
+
 function compareScenario(scenario, incomplete, readVersions) {
   const mcp = freshMcp(scenario);
   const versions = mcp ? readVersions() : undefined;
@@ -1379,9 +1428,7 @@ function compareScenario(scenario, incomplete, readVersions) {
           incomplete(`${side} process ${p} missing successful stub exit or duplicate exit`);
         }
         if (!run.frames.every(isProtocolFrame)) incomplete(`${side} invalid protocol capture`);
-        for (const method of ["thread/start", "turn/start"]) {
-          if (!run.frames.some((f) => f.method === method)) incomplete(`${side} missing ${method}`);
-        }
+        checkMcpFrames(run.frames, side, p, add, incomplete);
       });
     }
     return runs;
@@ -1389,7 +1436,7 @@ function compareScenario(scenario, incomplete, readVersions) {
   const ts = capture("ts", tsEnv);
   const rs = capture("rust", rustEnv);
   const result = { processes: [ts.length, rs.length], frames: [0, 0], diffs };
-  if (ts.length !== rs.length) add("process-count", { ts: ts.length, rust: rs.length });
+  if (ts.length !== rs.length || (mcp && ts.length !== 1)) add("process-count", { ts: ts.length, rust: rs.length });
   if (scenario.title) {
     for (let p = 0; p < Math.min(ts.length, rs.length); p += 1) {
       const a = ts[p];
@@ -1420,9 +1467,7 @@ function compareScenario(scenario, incomplete, readVersions) {
       .map((e) => ({ detail: e.request.detail ?? null, notification: e.request.notification ?? null, delivery: e.request.delivery ?? null }));
     const rustEvents = readRustRows("rust/events.json");
     if (mcp) {
-      const terminal = rustEvents.filter((e) => e.type === "turn.terminal");
-      if (terminal.length !== 1 || terminal[0].status !== "completed") incomplete("missing single completed Rust turn");
-      if (!tsCalls.log.some((e) => e.kind === "call" && e.method === "startTurn")) incomplete("missing TS startTurn");
+      checkMcpTurn(tsCalls.log, rustEvents, versions.ts, incomplete);
     }
     const rustWakes = rustEvents
       .filter((e) => e.type === "continuation.requested")
@@ -1461,7 +1506,9 @@ function compareScenario(scenario, incomplete, readVersions) {
     }
     const da = loginPath(envDelta(a.start.env, tsEnv), scenario.tsShellPath, tsEnv);
     const db = loginPath(envDelta(b.start.env, rustEnv), scenario.rustShellPath, rustEnv);
-    for (const key of [...new Set([...Object.keys(da), ...Object.keys(db)])].sort()) {
+    const envKeys = new Set([...Object.keys(da), ...Object.keys(db)]);
+    if (mcp) envKeys.add("PATH");
+    for (const key of [...envKeys].sort()) {
       if (HOST_NOISE.test(key)) continue;
       if (mcp && key === "PATH") {
         const left = launchPath(a.start.env, tsEnv);
@@ -1594,6 +1641,7 @@ export function reportConformance(plan, rustStatus, log = console.log, readVersi
       continue;
     }
     for (const d of r.diffs) {
+      if (freshMcp(scenario)) continue;
       d.known = KNOWN.find((k) => (k.scenario == null || k.scenario === scenario.name) && k.match(d))?.reason;
     }
     const raw = r.diffs.filter((d) => d.raw);
@@ -1610,7 +1658,8 @@ export function reportConformance(plan, rustStatus, log = console.log, readVersi
       const values = d.kind === "rust-only-frame" || d.kind === "ts-only-frame"
         ? show(d.frame.params ?? d.frame.result ?? null)
         : `ts=${show(d.ts)} rust=${show(d.rust)}`;
-      log(`   ${tag} ${d.kind} ${where}: ${values}${d.raw || d.known ? ` (${d.raw ?? d.known})` : ""}`);
+      const note = d.raw ?? d.known ?? (d.mismatch && `reviewed fragment ${d.mismatch} differs`);
+      log(`   ${tag} ${d.kind} ${where}: ${values}${note ? ` (${note})` : ""}`);
     }
   }
   const outcome = incomplete ? "INCOMPLETE" : unexplained ? "FAIL" : "ok";

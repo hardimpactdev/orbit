@@ -291,6 +291,57 @@ replay of all 21 recordings with `completionWake`, unit tests
 - `turn.terminal` has no `failureItemOrdinal` or `retryStartedAt`: the trait has no field.
 - Capabilities switch off what is listed above.
 
+### Codex MCP and device comparison
+
+From `conn/apps/server`, use the prepared T3 checkout in a disposable copy or
+overlay. The harness writes a temporary test there. Set `CONN_T3_CHECKOUT` to
+that copy. Use the same sealed, offline debug example for both revisions.
+`CONN_CHECK_BINARIES`, when set, must contain `conn-provider-codex/conformance`.
+
+```sh
+cargo test --locked --offline -p conn-provider-codex
+cargo build --locked --offline -p conn-provider-codex --example conformance
+node --test crates/conn-provider-codex/tools/conformance.test.mjs
+node crates/conn-provider-codex/tools/conformance.mjs mcp device
+```
+
+These two fresh turns use the simple fixture, Codex with `gpt-6-luna` and no
+explicit effort. Each side must capture one process, seven frames in order,
+a successful stub exit and one completed turn. The target also reads
+`supportsRestartSteerReceipts` from the adapter. This cached flag produces no
+app-server request. The example reports that it does not replay the read.
+Neither turn tests restart behavior, model decisions or live tool execution.
+
+The [reviewed fragments](testdata/mcp-context.json) cover T3
+`318b6bcd5274b74baa2c5803e60539405dd0f87c`. A string must appear on both
+sides. A pair gives the exact T3 and Conn text in that order. An empty string
+requires absence on that side. The device fragments follow the browser text
+only in `device`. The comparator consumes every fragment and requires both
+entries to end there. It checks key order, application kind and the 4,000-byte
+limit separately. Review changes by hand. Keep the original TS samples in
+`testdata/instructions.json` unchanged.
+
+| Area | Reviewed differences |
+| --- | --- |
+| Launch and identity | Each harness has its own parent PATH and HOME. Each child appends only its own `HOME/.local/bin`. T3 declares 0.1.16 at the target. Conn keeps 0.1.10. Both must send their declared version. |
+| MCP registration | `t3-code` and `t3-code-direct` correspond to `conn` and `conn-direct`. The first disabled or enabled tool is the product's thread wait tool, followed by `delegate_task`. The remaining server settings and headers are compared. |
+| Orchestration 01 | Conn uses its own names, files General threads under Orbit projects and forbids native timers for polling. Only already-requested children beyond native slots go to `delegate_task` for that reason. |
+| Orchestration 02 | Conn uses its thread tools, `conn_environment_links`, the destination environment's thread ID and `target.environmentId` for delegates. Orbit owns sessions and grants. Conn omits self-service linking, handoff, MCP configuration, app theme routing and sidebar changes. This provider change grants no Desktop access. |
+| Orchestration 03 | Conn spells out file paths and publication, keeps original local images within 10 MiB each and 25 MiB per inlined page, and prefers `preview_run` with snapshot and action fallback for multi-step work. |
+| Runtime | Conn names its own file viewer, uses `watch_pull_request`, bans native timers for PR waits and requires listed PR and CI tools. T3's user-requested forge CLI exception does not apply. |
+| Browser | Conn prefers multi-step runs and compact snapshots. Typing uses `submit: true` only for an intended Enter. Browser-off main threads omit both the preview bullet and browser tools. |
+| Device | Conn maps the listed `id` to `deviceId`, spells out bound commands, retry and session rules, and keeps device operation in the main thread. T3 tells a delegate to open the device. Conn children retain headless `html_preview` and ask the parent for publication, secrets and Desktop operations. |
+
+`RAW` keeps the product and harness differences visible, including the paired
+`t3_code_*` and `conn_*` keys. Bodies and header values stay redacted.
+`OPEN` means a comparison failed (exit 1). Incomplete evidence takes precedence
+(exit 2). The target has 18 RAW and zero OPEN rows per scenario. The historical
+`1068d8a6c6902353630c825fb45878b9c0ac43f1` comparison stays red with 7 OPEN
+in `mcp` and 8 in `device`. Both differ in PATH, the direct header,
+`threadSource` and four instruction entries. Device wording also differs.
+These are differences against the reviewed target. In particular, the old PR
+wording already agrees with Conn's listed-tool policy.
+
 ## Stop that Codex never confirms
 
 As T3 since b5b470542a: when Codex does not end the turn within 10 s of `turn/interrupt`
