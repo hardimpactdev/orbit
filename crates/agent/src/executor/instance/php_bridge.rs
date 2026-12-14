@@ -208,6 +208,20 @@ impl Release<'static> {
     }
 }
 
+impl Release<'_> {
+    fn matches(&self, bytes: &[u8]) -> bool {
+        format!("{:x}", Sha256::digest(bytes)) == self.digest
+    }
+
+    fn cached(&self) -> Result<Vec<u8>, String> {
+        let bytes = std::fs::read(&self.source).map_err(|e| e.to_string())?;
+        if !self.matches(&bytes) {
+            return Err("checksum mismatch".into());
+        }
+        Ok(bytes)
+    }
+}
+
 fn reconcile<G: Guest>(
     guest: &mut G,
     prefix: &str,
@@ -230,11 +244,27 @@ fn reconcile<G: Guest>(
         && guest.read("/etc/orbit/php/php.ini")?.is_none();
     let mut repaired = false;
     let desired = if enabled {
-        let bytes =
-            std::fs::read(&release.source).map_err(|e| format!("read PHP Data Bridge: {e}"))?;
-        let (archive, config) = verified(prefix, release.digest, &bytes)?;
-        repaired = guest.publish(&archive, &bytes)?;
-        Some(config)
+        let archive = format!(
+            "/etc/{prefix}/php-data-bridge/{VERSION}-{}.tar.gz",
+            release.digest
+        );
+        let config = activation(&archive, release.digest);
+        match release.cached() {
+            Ok(bytes) => {
+                repaired = guest.publish(&archive, &bytes)?;
+                Some(config)
+            }
+            Err(error) => {
+                // The old agent may have applied app-dev before the binary swap.
+                // Keep only an already selected, independently verified guest release.
+                tracing::warn!(%error, "PHP Data Bridge cache drift, converge app-dev to repair");
+                let keep = old.as_deref() == Some(config.as_bytes())
+                    && guest
+                        .read(&archive)?
+                        .is_some_and(|bytes| release.matches(&bytes));
+                keep.then_some(config)
+            }
+        }
     } else {
         None
     };
@@ -265,15 +295,6 @@ fn reconcile<G: Guest>(
     Ok(true)
 }
 
-fn verified(prefix: &str, digest: &str, bytes: &[u8]) -> Result<(String, String), String> {
-    if format!("{:x}", Sha256::digest(bytes)) != digest {
-        return Err("PHP Data Bridge checksum mismatch".into());
-    }
-    let archive = format!("/etc/{prefix}/php-data-bridge/{VERSION}-{digest}.tar.gz");
-    let config = activation(&archive, digest);
-    Ok((archive, config))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +304,7 @@ mod tests {
     struct Fake {
         files: BTreeMap<String, Vec<u8>>,
         changes: Vec<String>,
+        fail_systemctl: bool,
     }
 
     impl Guest for Fake {
@@ -311,6 +333,9 @@ mod tests {
 
         fn systemctl(&mut self, args: &[&str]) -> Result<(), String> {
             self.changes.push(args.join(" "));
+            if self.fail_systemctl {
+                return Err("reload refused".into());
+            }
             Ok(())
         }
     }
@@ -350,6 +375,42 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_without_new_role_apply_still_starts_web_units() {
+        // The old agent converged before the swap, so the new pin is not cached yet.
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"fixture";
+        let digest = format!("{:x}", Sha256::digest(data));
+        let release = Release {
+            source: dir.path().join("archive"),
+            digest: &digest,
+        };
+        let mut guest = Fake::default();
+        let start = |g: &mut Fake| {
+            reconcile(g, "test", true, &release, |g, changed| {
+                g.changes.push(format!("start changed={changed}"));
+                Ok(())
+            })
+        };
+        assert!(!start(&mut guest).unwrap());
+        fs::create_dir(&release.source).unwrap(); // read fails even as root
+        assert!(!start(&mut guest).unwrap());
+        fs::remove_dir(&release.source).unwrap();
+        fs::write(&release.source, b"wrong digest").unwrap();
+        assert!(!start(&mut guest).unwrap());
+        assert_eq!(guest.changes, ["start changed=false"; 3]);
+        assert!(guest.files.is_empty());
+        let error = reconcile(&mut guest, "test", true, &release, |_, _| {
+            Err("port closed".into())
+        });
+        assert_eq!(error.unwrap_err(), "port closed");
+
+        fs::write(&release.source, data).unwrap();
+        assert!(start(&mut guest).unwrap());
+        assert_eq!(guest.changes.last().unwrap(), "start changed=true");
+        assert!(!start(&mut guest).unwrap());
+    }
+
+    #[test]
     fn verifies_before_activation_repairs_same_version_and_yields_to_app_ini() {
         let dir = tempfile::tempdir().unwrap();
         let data = b"fixture";
@@ -367,9 +428,6 @@ mod tests {
                 Ok(())
             })
         };
-        fs::write(&release.source, b"bad").unwrap();
-        assert!(apply(&mut guest).unwrap_err().contains("checksum"));
-        assert!(guest.changes.is_empty());
         fs::write(&release.source, data).unwrap();
         assert!(apply(&mut guest).unwrap());
         let archive = guest.changes[0].clone();
@@ -379,6 +437,19 @@ mod tests {
         guest.changes.clear();
         assert!(!apply(&mut guest).unwrap());
         assert!(guest.changes.is_empty());
+        fs::remove_file(&release.source).unwrap();
+        assert!(!apply(&mut guest).unwrap());
+        fs::write(&release.source, b"bad").unwrap();
+        assert!(!apply(&mut guest).unwrap());
+        assert!(guest.changes.is_empty());
+        assert_eq!(guest.files[&archive], data);
+        guest.files.insert(archive.clone(), b"broken".to_vec());
+        assert!(apply(&mut guest).unwrap());
+        assert!(!guest.files.contains_key(&config));
+        assert_eq!(guest.files[&archive], b"broken");
+        fs::write(&release.source, data).unwrap();
+        assert!(apply(&mut guest).unwrap());
+        guest.changes.clear();
         guest.files.insert(archive.clone(), b"broken".to_vec());
         assert!(apply(&mut guest).unwrap());
         guest.files.remove(&archive);
@@ -432,5 +503,26 @@ mod tests {
             "restart -- test-frankenphp.service"
         );
         assert!(!deploy(&mut guest, b"first", false).unwrap());
+
+        // Both archives are present. Cache loss must never select the staged second
+        // release, even if deactivation and then the rollback reload both fail.
+        fs::remove_file(&source).unwrap();
+        let second = Release {
+            source,
+            digest: &format!("{:x}", Sha256::digest(b"second")),
+        };
+        guest.fail_systemctl = true;
+        let error = reconcile(&mut guest, "test", true, &second, |g, changed| {
+            assert!(changed);
+            assert!(!g.files.keys().any(|p| p.ends_with(".conf")));
+            Err("restart refused".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("restart refused") && error.contains("rollback: reload refused"));
+        assert!(
+            previous
+                .iter()
+                .all(|(path, data)| guest.files[path] == *data)
+        );
     }
 }
