@@ -1,6 +1,8 @@
 # Codex CLI
 
-Use the `codex` pin in [core.yaml](../../../../../crates/core-yaml/core.yaml) and the existing [shared asset resolver](../../../../../crates/core-yaml/src/bin/nightly/asset.rs). Match the [stable `openai/codex` release](https://api.github.com/repos/openai/codex/releases/latest) tag `rust-v<version>`, exact `codex-package-x86_64-unknown-linux-musl.tar.gz` URL and release asset SHA-256. Check the control against its pin. Keep the whole package, including helper binaries. Verify `codex-package.json` target, version and entrypoint.
+Use the `codex` pin in [core.yaml](../../../../../crates/core-yaml/core.yaml) and the existing [shared asset resolver](../../../../../crates/core-yaml/src/bin/nightly/asset.rs). Match the [stable `openai/codex` release](https://api.github.com/repos/openai/codex/releases/latest) tag `rust-v<version>`, exact `codex-package-x86_64-unknown-linux-musl.tar.gz` URL and release asset SHA-256. Check the control against the pin at the time of the comparison. Keep the whole package, including helper binaries. Verify `codex-package.json` target, version and entrypoint.
+
+For the [saved comparison](saved-comparison.md), the current pin `0.177.4` equals the saved candidate. The control `0.177.1` is the prior pin at `3fbc89be^`. A preserved `last_good` / `seen` pair still works with `--from-state`. Never reconstruct the control from today’s pin or reset scan history.
 
 In `crates/conn-provider-codex/src/` follow `launch.rs`, `client.rs` and `session.rs`. Set `config.binaryPath` to the staged `bin/codex` and `homePath` to a private Codex home. Check `T3CODE_CODEX_LAUNCH_ARGS` precedence over `launchArgs`. Observe `codex app-server` over stdio through initialize, thread load, turn and completion.
 
@@ -11,47 +13,30 @@ From `conn/apps/server/` use [the launcher](../../../../apps/server/tools/upkeep
 Always pass **absolute paths** for `STATE`, `STATION`, cache directories and archives.
 
 - **`--from-state` (exact-URL download on host):** Validates the scanner state checksum, exact pinned `rust-v<version>` GitHub asset URLs and SHA-256 digests, and downloads those exact URLs on the host before entering the offline loopback-only namespace (never querying moving `releases/latest`).
-- **`--from-state` + `--cache-dir` (verified offline reuse):** Reuses verified `<version>.tar.gz` archives from `CACHE_DIR` when present and downloads only missing ones from the exact pinned URL.
+- **`--from-state` + `--cache-dir` (may download):** Reuses verified `<version>.tar.gz` archives from `CACHE_DIR` when present and downloads only missing ones from the exact pinned URL.
 - **7-argument mode (completely offline):** Uses two pre-downloaded verified archives directly; no downloads occur. `codex-proof.mjs` itself always runs offline inside the loopback-only namespace and never fetches packages.
 
 ```bash
-# Always use absolute paths for STATE, CACHE_DIR and STATION.
-STATE=/abs/path/to/linux-x86_64.json
-STATION=/abs/path/to/conn-server
-
-(
-  cd /srv/workspace/conn/apps/server
-  tools/upkeep/codex-proof.sh --self-test
-  tools/upkeep/codex-proof.sh --release-check --from-state "$STATE" "$STATION"
-)
+# Only with authorized host downloads, from conn/apps/server/
+tools/upkeep/codex-proof.sh --self-test
+tools/upkeep/codex-proof.sh --release-check --from-state "${STATE:?}" "${STATION:?}"
 ```
 
-To run completely offline with already-staged archives, or to run a historical pair when the pin equals the candidate, pass the seven explicit arguments. Modes are default (explicit array, omitted and restored effort on `gpt-6-astra`), `--object-options` (MCP object form), `--catalog` (effective ready catalog, upgrade hint, implicit MCP turn, capability parity and `Persistent`) and `--release-check` (all checks combined).
+For a fully offline historical repeat, set `ARCHIVES` to the absolute directory holding both complete release assets named `<version>.tar.gz` and use the seven explicit arguments. Obtain them separately from `https://github.com/openai/codex/releases/download/rust-v<version>/codex-package-x86_64-unknown-linux-musl.tar.gz` only when downloads are authorized. Modes are default (explicit array, omitted and restored effort on `gpt-6-astra`), `--object-options` (MCP object form), `--catalog` (effective ready catalog, upgrade hint, implicit MCP turn, capability parity and `Persistent`) and `--release-check` (all checks combined).
 
 ```bash
 (
   set -eu
   umask 077
-  STATION=/abs/path/to/conn-server
-  cd /srv/workspace/conn/apps/server
+  dir=${ARCHIVES:?}
   tools/upkeep/codex-proof.sh --self-test
-  dir=$(/usr/bin/mktemp -d /tmp/codex-packages.XXXXXXXX)
-  trap '/usr/bin/rm -rf -- "$dir"' EXIT
-  for v in 0.177.1 0.177.4; do
-    /usr/bin/curl -qfsSL --retry 2 --max-time 150 \
-      "https://github.com/openai/codex/releases/download/rust-v$v/codex-package-x86_64-unknown-linux-musl.tar.gz" \
-      -o "$dir/$v.tar.gz"
-  done
   pair=(
-    "$STATION"
+    "${STATION:?}"
     0.177.1 adddda54e486a41e38b700771d4bb0da1a1d51cc77a2b57dbd0ebfb08f06abf3 "$dir/0.177.1.tar.gz"
     0.177.4 5723c51c71532ed4b14f842a1378b1662ec893164613f639aa61a6bdb13248e9 "$dir/0.177.4.tar.gz"
   )
   tools/upkeep/codex-proof.sh --release-check "${pair[@]}"
-  # Focused legacy modes remain supported:
-  tools/upkeep/codex-proof.sh "${pair[@]}"
-  tools/upkeep/codex-proof.sh --object-options "${pair[@]}"
-  tools/upkeep/codex-proof.sh --catalog "${pair[@]}"
+
 )
 ```
 

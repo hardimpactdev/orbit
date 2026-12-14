@@ -27,6 +27,7 @@ dev/cargo.sh run --locked -p orbit-core-yaml --features provider-releases --bin 
 | `claude-code` and `claude-agent-sdk` (independently) | [Claude Code and Claude Agent SDK](references/claude.md) |
 | `grok-unified` | [Grok ACP](references/grok.md) |
 | `antigravity` | [Antigravity CLI](references/antigravity.md) |
+| Explicit repeat of the saved Linux Claude and Codex comparison | [Fresh session, pinned inputs and focused replays](references/saved-comparison.md) |
 | Scoped T3 checkout, fixtures, offline comparators | [T3 comparison](references/t3-comparison.md) |
 | Local Swamp verification after a candidate managed-CLI recipe change | [Managed CLI Swamp checks](references/managed-cli.md) |
 

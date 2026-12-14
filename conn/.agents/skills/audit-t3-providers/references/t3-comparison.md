@@ -2,9 +2,11 @@
 
 Read this guide only when a release changed, a saved comparison is explicitly rerun, or an explicit T3 audit is requested. Do not run T3 checkouts during an ordinary no-change scan.
 
-Paths and commands start in `conn/apps/server/`. Follow [server safety](../../../../apps/server/AGENTS.md) and [Rust build hygiene](../../rust-build-hygiene/SKILL.md) before Cargo. Never create worktrees for upstream T3; use `tools/t3-checkout.sh`, which fetches `pingdotgg/t3code` `origin/main` into a disposable detached checkout and verifies ancestry.
+Paths and commands start in `conn/apps/server/`. Follow [server safety](../../../../apps/server/AGENTS.md) and [Rust build hygiene](../../rust-build-hygiene/SKILL.md) before Cargo. Never create worktrees for upstream T3. For the [saved Claude and Codex comparison](saved-comparison.md), use the exact independent source pins, offline private copies and focused commands there. This includes recovery from a filtered Git checkout without fetching missing objects.
 
 ## Prepare upstream T3
+
+**Online staging only.** Choose one command. Even without `--install`, the script fetches `pingdotgg/t3code` `origin/main` and verifies ancestry. Installation runs `vp i --frozen-lockfile`. Record the resolved full SHA before comparing.
 
 ```sh
 # Historical checkpoint (default — recorded in docs/upkeep.md)
@@ -12,7 +14,7 @@ CONN_T3_CHECKOUT="$(tools/t3-checkout.sh --install)" && export CONN_T3_CHECKOUT
 
 # Current upstream main, or a specific full 40-character SHA
 CONN_T3_CHECKOUT="$(tools/t3-checkout.sh --rev tip --install)" && export CONN_T3_CHECKOUT
-CONN_T3_CHECKOUT="$(tools/t3-checkout.sh --rev <full-40-char-sha> --install)" && export CONN_T3_CHECKOUT
+CONN_T3_CHECKOUT="$(tools/t3-checkout.sh --rev "${SHA:?}" --install)" && export CONN_T3_CHECKOUT
 ```
 
 - Omit `--install` for source-only inspection (`git log`, `git diff`, `tools/sdk-pin.mjs`, model manifest checks).
@@ -30,7 +32,7 @@ CONN_T3_CHECKOUT="$(tools/t3-checkout.sh --rev <full-40-char-sha> --install)" &&
 - **Current layout (since T3 `#55708`):** `apps/server/testkit` and `apps/server/testkit/fixtures`
 - **Historical layout (checkpoint `1068d8a6c6` and earlier):** `apps/server/src/orchestration-v2/testkit` and `apps/server/src/orchestration-v2/testkit/fixtures`
 
-If neither layout exists, both exist, a requested fixture file is missing, or `node_modules/vite-plus/bin/vp` is absent, `tools/t3.mjs` exits `2` naming the exact checked paths. Comparators invoke upstream's installed `node_modules/vite-plus/bin/vp` through `node` under sealed environments so offline runs never attempt network downloads.
+If neither layout exists, both exist, a requested fixture file is missing, or `node_modules/vite-plus/bin/vp` is absent, `tools/t3.mjs` exits `2` naming the exact checked paths. Comparators run the installed `node_modules/vite-plus/bin/vp` through Node under sealed environments. Use the loopback namespace in the saved procedure to enforce offline execution.
 
 ## Run scoped offline comparators
 
@@ -45,7 +47,11 @@ Compare the same Conn build against both `--rev checkpoint` and the target upstr
 | Engine replay fixtures | `node crates/conn-engine/tools/t3-fixture-replay/check.mjs --only '<fixture>/<driver>'` |
 | Full audit + range report | `tools/audit.sh --from <BASE> --to <TIP>` (with `$CONN_T3_CHECKOUT` at `<TIP>`) |
 
-## Interpret failures
+## Interpret results
+
+For engine replays, omit `--only` for all variants or quote `--only '*/claudeAgent'` for a driver. A single exact selector must report `1 of 1` to pass. Exit 0 means the selected results agree with the expected-failure list. A narrow Claude 401 `INTENTIONAL DIFF` may still print. Record any missing merge-back coverage separately. Selecting an absent merge-back case directly exits 2.
+
+Missing or malformed Vitest results, variant inventory or required 401 comparison evidence, skipped selected tests and unmatched filters are coverage gaps. Inspect the reported work folder privately. A genuine failed assertion stays a failure even if it prevented writing the 401 comparison.
 
 - **Broken setup or unsupported revision (exit `2`, missing fixture/module, vitest boot error):** Report as a setup gap or upstream retirement (for example Grok ACP on current T3). Never mask it by falling back to local fixtures or skipping assertions.
 - **Real upstream differences (exit `1` with scenario `DIFF` / `OPEN` frames):** Valid red result. Distinguish differences already present at the checkpoint from new deltas introduced between checkpoint and target. Never suppress differences to make a comparator pass.

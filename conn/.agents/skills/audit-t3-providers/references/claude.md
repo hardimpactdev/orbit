@@ -1,9 +1,11 @@
 # Claude Code and Claude Agent SDK
 
-Track two independent npm stable releases. Resolve each exact version and tarball through the official registry, verify `dist.integrity` (SHA-512) before extraction and record the digest.
+Track two independent npm stable releases. For new releases resolve each exact version and tarball through the official registry, verify `dist.integrity` (SHA-512) before extraction and record the digest.
 
 - **CLI** — Use [`@anthropic-ai/claude-code-linux-x64`](https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/latest) for Linux x64 glibc and the `claude-code` control in [core.yaml](../../../../../crates/core-yaml/core.yaml). Check the pinned tarball SHA-256 too. Flag platform publication lag.
 - **SDK** — Compare [`@anthropic-ai/claude-agent-sdk`](https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/latest) with `helpers/sdk-host/package.json` and the exact module’s `version`, `resolved` and `integrity` in `package-lock.json` there. Preserve `.npmrc` exclusions. Optional bundled CLIs and the helper build lock are separate.
+
+The [saved comparison](saved-comparison.md) uses the **prior** CLI pin `2.1.337` at `3fbc89be^` as control. The current CLI pin `2.1.346` equals the saved candidate. Keep the helper and lock at `0.3.321`. SDK `0.3.346` is a separate package proof input. The saved CLI control has only the prior trusted archive SHA-256. The launcher checks that digest. Do not claim npm SHA-512 verification for this control without separately checking the exact version’s published integrity. The other three saved inputs have npm SHA-512 values.
 
 Run the control pair. Change only the CLI with the locked SDK, or only the SDK with the control CLI. When both change in this scan, test both single changes before the candidate pair. Restart the shared host between runs.
 
@@ -17,18 +19,12 @@ Always pass **absolute paths** for `STATE`, `STATION`, rerun JSON files, and loc
 - Use `--from-rerun` **only when both** `claude-code` and `claude-agent-sdk` have pending updates, because `provider-releases --rerun <provider>` rejects providers with no pending update.
 
 ```bash
-# Always use absolute paths for STATE and STATION.
-STATE=/abs/path/to/linux-x86_64.json
-STATION=/abs/path/to/conn-server
-
-(
-  cd /srv/workspace/conn/apps/server
-  tools/upkeep/claude-proof.sh --self-test
-  tools/upkeep/claude-proof.sh --from-state "$STATE" "$STATION"
-)
+# Only with authorized host downloads, from conn/apps/server/
+tools/upkeep/claude-proof.sh --self-test
+tools/upkeep/claude-proof.sh --from-state "${STATE:?}" "${STATION:?}"
 ```
 
-When **both** `claude-code` and `claude-agent-sdk` have pending updates in `STATE`, you can also drive the 4-pair proof from offline `provider-releases --rerun` outputs:
+When **both** `claude-code` and `claude-agent-sdk` have pending updates in `STATE`, the scanner can emit the two saved observations offline. The `--from-rerun` launcher still needs authorized archive downloads.
 
 ```bash
 # Run from the monorepo root (read-only against STATE; both providers must be pending).
@@ -41,12 +37,28 @@ dev/cargo.sh run --locked -p orbit-core-yaml --features provider-releases --bin 
 dev/cargo.sh run --locked -p orbit-core-yaml --features provider-releases --bin provider-releases -- \
   --state "$STATE" --rerun claude-agent-sdk > "$dir/claude-agent-sdk.json"
 (
-  cd /srv/workspace/conn/apps/server
+  cd conn/apps/server
+  tools/upkeep/claude-proof.sh --self-test
   tools/upkeep/claude-proof.sh --from-rerun "$dir/claude-code.json" "$dir/claude-agent-sdk.json" "$STATION"
 )
 ```
 
-For a fully offline run with pre-downloaded verified tarballs, pass absolute paths for the Station binary and all four `(VERSION INTEGRITY ARCHIVE)` triples directly (`tools/upkeep/claude-proof.sh --help`).
+For the fully offline historical proof, run from `conn/apps/server/` with absolute `STATION` and `ARCHIVES` paths. Stage the four official npm tarballs named below in `ARCHIVES`. The current CLI must also match its checked-in SHA-256. Keep all four version, integrity and archive triples in order.
+
+```bash
+(
+  set -eu
+  dir=${ARCHIVES:?}
+  tools/upkeep/claude-proof.sh --self-test
+  printf '%s  %s\n' 99130257232466f5f88f078959bf61c7e337e3200c3cc1b7552f70802a17bd9a \
+    "$dir/claude-code-linux-x64-2.1.346.tgz" | sha256sum -c -
+  tools/upkeep/claude-proof.sh "${STATION:?}" \
+    2.1.337 sha256:707ad7e061a871d06bb8bc6ef2d0b8ea9b75402b106bfc31fae0b3e0806740e9 "$dir/claude-code-linux-x64-2.1.337.tgz" \
+    2.1.346 sha512-Q6rFxBhRL4snF1iEsAVkDXGYQbSEDjgkbDmmtCBhFHYt1N3v0k7AB0R6MZFbqkUBvRclX5RD9lDNfYMqrPrM8w== "$dir/claude-code-linux-x64-2.1.346.tgz" \
+    0.3.321 sha512-Smer/h/jQLTtT+l4sxaAUwZq7wif/9RzzuqltS5Gy+kAFo/iP89H7JHa8avhVT0xGkPBvBD/1Bbdg3pcArhQcw== "$dir/claude-agent-sdk-0.3.321.tgz" \
+    0.3.346 sha512-WLrQu0V0WxareDXVlzk352Cv7Vmuri4GGyUIf1doTs9PfdIuk4zhbN6XzVbrNMJ0KIVIx6te/Fk0QcmPkCx0AQ== "$dir/claude-agent-sdk-0.3.346.tgz"
+)
+```
 
 ### Exit codes and failure handling
 

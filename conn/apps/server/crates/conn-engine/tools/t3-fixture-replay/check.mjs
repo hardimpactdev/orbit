@@ -32,6 +32,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import { parseArgs } from "node:util";
 
 import { exampleBinary } from "../../../../tools/check-binaries.mjs";
 import {
@@ -43,11 +44,32 @@ import {
 } from "../../../../tools/t3.mjs";
 import { sealedNodeEnv } from "../../../../tools/sealed-env.mjs";
 import { GUARD_IMPORT } from "../../../../tools/no-outside-fetch.mjs";
-import { claude401Difference } from "./claude-401.mjs";
+import { replayEvidence } from "./evidence.mjs";
 
-const MONOREPO = t3Root();
-const TESTKIT_DIR = t3ServerTestkitDir(MONOREPO);
-const VP_BIN = t3VpBin(MONOREPO);
+function requireCoverage(read, work) {
+  try {
+    return read();
+  } catch (error) {
+    console.error(`MISSING COVERAGE: t3-fixture-replay: ${error.message}`);
+    if (work) console.error(`work folder: ${work}`);
+    process.exit(2);
+  }
+}
+
+function options() {
+  const { values } = parseArgs({
+    options: { keep: { type: "boolean" }, only: { type: "string", multiple: true } },
+  });
+  if (values.only && (values.only.length !== 1 || !values.only[0])) {
+    throw new Error("expected one --only <fixture>/<driver> or --only '*/<driver>'");
+  }
+  return { keep: values.keep, only: values.only?.[0] ?? null };
+}
+
+const { keep, only } = requireCoverage(options);
+const MONOREPO = requireCoverage(t3Root);
+const TESTKIT_DIR = requireCoverage(() => t3ServerTestkitDir(MONOREPO));
+const VP_BIN = requireCoverage(() => t3VpBin(MONOREPO));
 const HAS_GROK_HARNESS = NodeFS.existsSync(NodePath.join(MONOREPO, "apps/server/src/orchestration-v2/Adapters/GrokAdapterV2.testkit.ts"));
 const HAS_MERGE_BACK_TEST = NodeFS.existsSync(NodePath.join(TESTKIT_DIR, "ThreadMergeBack.integration.test.ts"));
 const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
@@ -60,18 +82,13 @@ const ACP_STUB = NodePath.join(repoRoot, "crates/conn-provider-acp/tools/acp-stu
 const ACP_REPLAY_AGENT = NodePath.join(MONOREPO, "apps/server/scripts/acp-replay-agent.ts");
 const EXPECTED = NodePath.join(HERE, "expected-failures.txt");
 
-const args = process.argv.slice(2);
-const keep = args.includes("--keep");
-const onlyAt = args.indexOf("--only");
-const only = onlyAt === -1 ? null : args[onlyAt + 1];
-
 if (!HAS_MERGE_BACK_TEST) {
   const missing = ["thread_merge_back_siblings/codex", "thread_merge_back_siblings/claudeAgent"];
   console.warn(`MISSING COVERAGE: upstream testkit has no ThreadMergeBack.integration.test.ts. Not run: ${missing.join(", ")}`);
   if (missing.includes(only)) process.exit(2);
 }
 
-const binary = exampleBinary("conn-server", "t3_fixture_replay");
+const binary = requireCoverage(() => exampleBinary("conn-server", "t3_fixture_replay"));
 
 const work = NodeFS.realpathSync(
   NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-t3-fixture-replay-")),
@@ -500,8 +517,9 @@ NodeFS.writeFileSync(
       .replace("__HAS_GROK_HARNESS__", String(HAS_GROK_HARNESS))
       .replace("__GROK_HARNESS_EXPR__", HAS_GROK_HARNESS ? "GrokOrchestratorReplayHarness" : "null as any"),
 );
+let run;
 try {
-  NodeChildProcess.spawnSync(
+  run = NodeChildProcess.spawnSync(
     process.execPath,
     [
       VP_BIN,
@@ -523,36 +541,7 @@ try {
 } finally {
   cleanup();
 }
-if (!NodeFS.existsSync(reportFile)) {
-  console.error(`t3-fixture-replay: vitest wrote no report; work folder: ${work}`);
-  process.exit(1);
-}
-
-// ---------------------------------------------------------------------------------------
-// Compare with the expected failures.
-// ---------------------------------------------------------------------------------------
-
-const report = JSON.parse(NodeFS.readFileSync(reportFile, "utf8"));
-const results = new Map();
-for (const file of report.testResults ?? []) {
-  for (const test of file.assertionResults ?? []) {
-    const title = test.title ?? test.fullName ?? "";
-    const message = (test.failureMessages ?? []).join("\n").split("\n")[0] ?? "";
-    const merge = /merges two sibling fork deltas into the original (\S+) thread/.exec(title);
-    if (merge !== null) {
-      results.set(`thread_merge_back_siblings/${merge[1]}`, { status: test.status, message });
-      continue;
-    }
-    const m = /runs (\S+)\/(\S+) through/.exec(title);
-    if (m === null) continue;
-    results.set(`${m[1]}/${m[2]}`, { status: test.status, message });
-  }
-}
-const variants = JSON.parse(NodeFS.readFileSync(NodePath.join(work, "variants.json"), "utf8"));
-if ((only === null || only === "*/claudeAgent" || only === config.claude401) && !variants.includes(config.claude401)) {
-  console.error(`MISSING COVERAGE: ${config.claude401}`);
-  process.exit(2);
-}
+const { variants, selected, results, difference } = requireCoverage(() => replayEvidence(config, run), work);
 
 const expected = new Map();
 for (const line of NodeFS.readFileSync(EXPECTED, "utf8").split("\n")) {
@@ -565,18 +554,14 @@ for (const line of NodeFS.readFileSync(EXPECTED, "utf8").split("\n")) {
 const byDriver = new Map();
 let open = 0;
 const lines = [];
-for (const variant of variants) {
-  if (only !== null && variant !== only && only !== `*/${variant.split("/").at(-1)}`) continue;
+for (const variant of selected) {
   const driver = variant.split("/").at(-1);
   const counts = byDriver.get(driver) ?? { passed: 0, total: 0 };
   counts.total += 1;
-  const result = results.get(variant) ?? { status: "missing", message: "no test result" };
+  const result = results.get(variant);
   const passed = result.status === "passed";
-  if (passed && variant === config.claude401) {
-    const difference = claude401Difference(JSON.parse(NodeFS.readFileSync(config.claude401Report, "utf8")));
-    if (difference !== null) {
-      lines.push(`INTENTIONAL DIFF  ${variant} (Orbit owns provider accounts)\n  ${difference}`);
-    }
+  if (variant === config.claude401 && difference !== null) {
+    lines.push(`INTENTIONAL DIFF  ${variant} (Orbit owns provider accounts)\n  ${difference}`);
   }
   if (passed) counts.passed += 1;
   byDriver.set(driver, counts);
