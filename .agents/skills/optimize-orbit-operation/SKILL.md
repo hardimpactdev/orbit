@@ -11,12 +11,21 @@ Start at the repository root with `AGENTS.orbit.md` and the Hard Invariants in `
 
 1. Map the caller's HTTP method and route in `docs/openapi.json` or public MCP tool to its handler, Operation kind, Gateway job and agent action. Search with `rg -F '<kind>' crates docs/flows swamp/proof`. One command can start several kinds. Select the exact request within a named case and variant in `swamp/proof/<family>/<command>.cases.yaml`. Follow its `chart:` to `docs/flows/<chart>.mmd`.
 2. Derive expected effects from the contract independently of the implementation. For each affected branch, map chart steps to actual assertions, including what must remain unchanged. Check terminal result, durable state and live effects through a separate observation that would catch a false success. Assert stored state before any live read that can reconcile it. Probe the actual effect independently where feasible. Inspect failure, contention, retry and recovery paths. Case names, `covers` and route counts alone establish none of this.
-3. Resolve discrepancies before timing. Follow Orbit's discussion and chart-first stages for behavior changes. Fill gaps with permanent Swamp assertions and focused fault tests. Demonstrate that a missing effect fails the check. Run `python3 swamp/proof/runner/runner.py validate` and the full command via `swamp/workflows/workflow-proof-verify.yaml` on a fan-out clone. Require a passing control.
+3. Resolve discrepancies before timing. Follow Orbit's discussion and chart-first stages for behavior changes. Fill gaps with permanent Swamp assertions and focused fault tests. Demonstrate that a missing effect fails the check. Run `python3 swamp/proof/runner/runner.py validate` and the full command via [proof-verify](../../../swamp/workflows/workflow-proof-verify.yaml) on a fan-out clone. Check for guarded setup steps first (see below). Require a passing control.
 4. Pin the control SHA, case file digest, expanded inputs, setup, assertions, runner and observation method for both arms. Never weaken or edit the frozen workload to favor a candidate. If coverage changes, reprove and restart both arms.
+
+## Choose the proof path
+
+Use the [fan-out guide](../../../dev/fanout/README.md) on an authorized host. Verify exclusive disposable clone identity, inner targets and health before mutation. Never target the serving fleet, shared base or host firewall.
+
+- **Reset-backed proof.** Keep `no_reset=false`. The [runner](../../../swamp/proof/runner/runner.py) restores the fixed `base` snapshot of inner guests and attached Instance pools before each batch. Cases within a batch can share state. After every restore, compare the running Gateway and agent executable hashes (`/proc/<pid>/exe` for current service PIDs) with the intended artifacts. Bind mounts can survive a restore or expose a different inode than the running process. Stop on mismatch, failed reset or uncertain isolation.
+- **Diagnostic only.** `--no-reset` skips restores. Setup and mutations still run and history carries over. Verify starting state, cleanup and absence of pending work between batches. Disclose carryover and keep these results separate from reset-backed proof.
+- **Guarded setup.** Ordinary `proof-verify` invokes `job`, which cannot authorize [`firewall_drift`](../../../swamp/proof/runner/step_ops/slice5.py) even on an `orbit-s5-proof-*` clone. Follow the [Slice 5 runbook](../../../swamp/proof/README.md#sharded-multi-host-runs-slice5). Resolve assignments with `slice5 --host <host> --plan`, then use the documented disposable clone and wrapper on the assigned host. Use `--suite family:command` only for a focused rerun. Never bypass guards. Preserve both verdicts and receipts. Report a guard refusal as blocked infrastructure, separate from an executed assertion failure. Neither counts as a pass.
 
 ## Trace and compare
 
-- Use `dev/fanout/README.md` and `dev/fanout/orbit-clone.sh` on an authorized host. Verify exclusive disposable clone identity, inner Gateway and Node targets, installed revisions and health before mutation. Default to proof resets. Restore the same clean snapshot and replay setup before each independent sample, preserving state within staged cases. Verify cleanup and absence of pending jobs. Stop on isolation or reset failure. Never target the serving fleet, shared base or host firewall.
+- For independent timing samples, restore and replay setup or demonstrate equivalent starting state. Compare actual stored and live fixtures across arms, including rule contents, order, drift state and pending work. Discard mismatched pairs.
+- Treat wall time after a recorded timestamp as an interval that can include scheduling, persistence and observation delays. Attribute cost only with correlated monotonic spans around the stage itself.
 - Match build profile, toolchain, resources, topology, caller, data volume, concurrency, cache policy, warmups and instrumentation. Separate cold, warm, changed, repeat and failure distributions. Use fresh idempotency keys for independent starts where supported. Reserve key reuse for replay tests.
 - Time with a monotonic clock from public submission through verified completion. Correlate by Operation ID. Record acceptance, terminal outcome and required independent verification separately. Exclude fixture setup and teardown. Follow `docs/guides/follow-an-operation.mdx` for client polling. Bound observer lag with a deadline and short fallback interval for missed events. Measure actual lag and verification overhead separately. Treat differences within observation noise as unresolved. Use correlated internal spans to diagnose smaller differences. Never claim a win from earlier 202, deferred work or faster polling.
 - Overlay each branch's trace on the Mermaid sequence diagram. Mark dispatch, queue waits, locks, durable writes, receipts, readbacks and joins. Check which outputs each successor consumes. Compare observed order and overlap with arrows and `par` branches using causal IDs and local durations across hosts. Investigate unexpected serialization and missing barriers. Count overlapping time once on the longest dependent path. `docs/flows/check.py` checks structure and generated data only. It cannot establish runtime ordering.
@@ -34,13 +43,7 @@ For wins and rejected trials, link evidence to the mechanism, affected path, con
 
 ## Firewall allow pilot · Orbit report 257
 
-Run the direct Swamp job from the repository root on the isolated inner fleet:
-
-```sh
-python3 swamp/proof/runner/runner.py job firewall-rule:create --parallel 1 --evidence "$(mktemp -d)"
-```
-
-Append `--no-reset` only on an exclusive, disposable, already enrolled fleet after verifying targets, health, empty rule lists, no pending work and safe cleanup between batches. It skips batch snapshot restores. Setup and mutations still run, including offline recovery. History persists, so disclose carryover. This diagnostic run cannot replace a reset-backed `proof-verify`.
+For `firewall-rule:create` diagnostics, verify enrollment and empty rule lists first. Setup includes offline recovery. The related list and destroy suites use guarded `firewall_drift` setup.
 
 Use the case inputs in `swamp/proof/firewall-rule/create.cases.yaml`. Keep harnesses, logs, raw evidence and rejected patches private outside Git. Compare zero and 48 extra scoped TCP rules. Warm up each arm once per block, then retain four samples across each of six alternating AB/BA block pairs. Keep setup and deletes outside timing.
 
@@ -50,4 +53,10 @@ Use the case inputs in `swamp/proof/firewall-rule/create.cases.yaml`. Keep harne
 
 Check normalized input and terminal result, then GET stored rules without `live`. Require fresh drift timestamps and active, `in_sync` rules before the live list can repair drift via `read_and_record`. Separately probe peer TCP access before, during and after the exception (blocked, allowed, blocked). Distinguish mandatory agent table verification and atomic save from the Gateway's best-effort drift refresh.
 
-The pilot tested avoiding a rules file replacement on identical content. With 24 samples per arm per case and size, 50-rule repeats improved verified p50 from 96.03 to 85.46 ms but worsened p95 from 138.76 to 170.18 ms. **Rejected** against the 10% tail limit. Six paired blocks give sparse tails. Fresh paired 95% block bootstrap intervals included zero at both sizes. The pilot used WAL notifications with a 1 ms fallback and retained history. It established neither a reliable fresh gain nor equivalent durability. Keep the required save.
+The pilot rejected skipping identical rules file replacements. Repeat latency improved at the median but regressed in the tail, and equivalent durability remained unproven. Keep the required save.
+
+## Firewall drift · Orbit report 259
+
+Measure matching separately from persistence. For fresh allows at 500 total rules, indexed matching took 0.46 ms versus 1.11 ms for a scan (medians). The control spent a median of 101.48 ms awaiting drift updates. Verified p95 rose from 470.74 to 525.98 ms, exceeding the preset 10% limit. Reject the index for this trial. Noisy control/control runs preclude attributing the increase to indexing.
+
+Before batching drift writes, check timestamp semantics, partial failures and how long other writers queue. When the second write failed, the first stayed committed and later timestamps stayed unchanged. The caller succeeded while the new rule’s drift status remained unverifiable.
