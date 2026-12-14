@@ -7,6 +7,8 @@ Enable [automatic releases](/api/gateway/auto-release-enable) to update an adopt
 
 The Gateway uses the configured release repository and Required check. It looks for binaries with checksums on the `builds-main` release. Set `ORBIT_GATEWAY_RELEASE_URL` to the HTTPS origin the Nodes use to download private Agent assets. The Gateway verifies an Agent tarball before changing any pins and supplies short-lived download grants to Nodes.
 
+For each binary, the Gateway follows the first parent of each commit on `main`, newest first, for up to 10 pages of 100 commits. It checks up to 20 published builds with matching checksums. Commits without that binary and previously failed Gateway releases consume no check requests. The Required check must pass on the exact commit, and a replacement must descend from the current Gateway or last rolled-out Agent commit.
+
 | Published build | Rollout |
 | --- | --- |
 | Gateway and Agent | Deploy and health-check the Gateway first. After it restarts, pin the newest green Agent build and start a full fleet converge. |

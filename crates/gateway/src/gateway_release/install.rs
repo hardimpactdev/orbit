@@ -86,24 +86,43 @@ pub(super) fn verify(file: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-/// Use a manually staged artifact or an already installed version, when present.
-pub(super) fn stage_local(root: &Path, commit: &str) -> Result<bool> {
+enum Local {
+    Staged(PathBuf, String),
+    Retained,
+}
+
+/// Inspect the same sources for admission and preparation. Only preparation installs files.
+fn local(root: &Path, commit: &str) -> io::Result<Option<Local>> {
     let source = root.join("artifacts").join(commit);
     let file = source.join("orbit-gateway");
     match fs::read_to_string(source.join("sha256")) {
-        Ok(expected) if file.try_exists()? => {
+        Ok(expected) if file.try_exists()? => return Ok(Some(Local::Staged(file, expected))),
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    Ok(root
+        .join(release_id(commit))
+        .try_exists()?
+        .then_some(Local::Retained))
+}
+
+pub(super) fn needs_download(root: &Path, commit: &str) -> bool {
+    // Local read errors, collisions and corrupt artifacts remain release preparation failures.
+    matches!(local(root, commit), Ok(None))
+}
+
+/// Use a manually staged artifact or an already installed version, when present.
+pub(super) fn stage_local(root: &Path, commit: &str) -> Result<bool> {
+    match local(root, commit)? {
+        None => return Ok(false),
+        Some(Local::Staged(file, expected)) => {
             stage(root, commit, &file, expected.trim())?;
             return Ok(true);
         }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
+        Some(Local::Retained) => {}
     }
-
     let dest = root.join(release_id(commit));
-    if !dest.try_exists()? {
-        return Ok(false);
-    }
     let version = read_version(root, release_id(commit))?;
     ensure!(
         version.commit == commit,
@@ -224,7 +243,10 @@ mod tests {
     fn only_a_matching_sha256_installs_an_immutable_version() {
         let root = tempfile::tempdir().unwrap();
         let commit = "a".repeat(40);
+        assert!(needs_download(root.path(), &commit));
         artifact(root.path(), &commit, b"wrong");
+        assert!(!needs_download(root.path(), &commit));
+        assert!(!binary(root.path(), &commit).exists());
         assert!(
             stage_local(root.path(), &commit)
                 .unwrap_err()
@@ -239,6 +261,9 @@ mod tests {
         let source = root.path().join("artifacts").join(&commit);
         fs::write(source.join("sha256"), "3".repeat(64)).unwrap();
         assert!(stage_local(root.path(), &commit).is_err());
+        fs::remove_dir_all(source).unwrap();
+        assert!(!needs_download(root.path(), &commit));
+        assert!(stage_local(root.path(), &commit).unwrap());
         assert_eq!(digest(&binary(root.path(), &commit)).unwrap(), SHA256_ABC);
     }
 
