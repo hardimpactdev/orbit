@@ -19,7 +19,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use orbit_proto::firewall::{FirewallState, TransportPorts};
 use orbit_proto::{
     Heartbeat, InstallOutcome, ROLES,
-    state::{DesiredTool, NodeState, STATE_FRESH_SECS},
+    state::{DesiredTool, KernelObservation, NodeState, STATE_FRESH_SECS},
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,11 +59,22 @@ impl NodeStates {
         }
     }
 
-    pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) {
-        self.reports
+    /// Stores every report, returning whether the kernel facts or reboot marker changed.
+    pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) -> bool {
+        let state = Arc::new(state);
+        let previous = self
+            .reports
             .write()
             .expect("node state write lock is not poisoned")
-            .insert(state.node.clone(), (Arc::new(state), received_at));
+            .insert(state.node.clone(), (Arc::clone(&state), received_at));
+        let previous = previous
+            .as_ref()
+            .filter(|(_, at)| is_fresh(*at, received_at));
+        previous.is_some_and(|(report, _)| report.reboot_required) != state.reboot_required
+            || previous
+                .and_then(|(report, _)| report.kernel.as_ref())
+                .map(KernelObservation::facts)
+                != state.kernel.as_ref().map(KernelObservation::facts)
     }
 
     /// Projects a converge receipt without making a journal replay look like a new observation.
@@ -122,6 +133,17 @@ impl NodeStates {
 /// Whether a state that arrived at `at` still counts at `now`.
 pub fn is_fresh(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     now - at < TimeDelta::seconds(STATE_FRESH_SECS)
+}
+
+/// Only a managed Linux node can supply kernel facts for a node view or receipt.
+pub fn kernel_observation<'a>(
+    node: &db::Node,
+    report: &'a NodeState,
+) -> Option<&'a KernelObservation> {
+    report
+        .kernel
+        .as_ref()
+        .filter(|_| node.agent && node.platform == "linux")
 }
 
 /// A recorded Tool and whether Orbit can use observed state to settle it.
@@ -653,6 +675,7 @@ mod tests {
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
             reboot_required: false,
+            kernel: None,
             wireguard_peer: None,
             instance_power: Default::default(),
             node: "n1".into(),
@@ -989,6 +1012,30 @@ mod tests {
             Some(&only_ws),
         );
         assert_eq!(health(Liveness::Online, &healthy), "healthy");
+    }
+
+    #[test]
+    fn kernel_changes_trigger_updates_and_keepalives_only_refresh_the_report() {
+        let states = NodeStates::default();
+        let now = Utc::now();
+        let mut report = observed();
+        report.kernel = Some(KernelObservation {
+            running_release: Some("6.8.0-85-generic".into()),
+            ..Default::default()
+        });
+        assert!(states.record(report.clone(), now));
+        report.kernel.as_mut().unwrap().observed_at = Some(now.to_rfc3339());
+        assert!(!states.record(report.clone(), now));
+        assert_eq!(states.fresh("n1", now).unwrap().kernel, report.kernel);
+        report.kernel.as_mut().unwrap().installed_version = Some("6.8.0-86.87".into());
+        assert!(states.record(report.clone(), now));
+        report.reboot_required = true;
+        assert!(states.record(report.clone(), now));
+        let kernel = report.kernel.take();
+        assert!(states.record(report.clone(), now));
+        report.kernel = kernel;
+        assert!(states.record(report.clone(), now));
+        assert!(states.record(report, now + TimeDelta::seconds(STATE_FRESH_SECS)));
     }
 
     #[test]

@@ -19,10 +19,14 @@ curl -X POST https://gateway.example/api/v1/nodes/web-1/maintenance/run
 1. The Gateway claims the node's write lock and creates a `running` maintenance receipt.
 2. On Linux nodes, the Gateway sends `node.apt.upgrade` to `orbit-agent`, which ensures `apt-daily-upgrade.timer`, `apt-daily.timer`, and `unattended-upgrades.service` are stopped and disabled, holds Core `.deb` pins and Gateway-tracked `apt` Tools at `Pin-Priority: -1`, and runs `apt-get update && apt-get upgrade -y`. macOS nodes skip this phase (`os_status: "skipped"`).
 3. The Gateway runs `tool:update` for each owned, non-core, non-removing, non-pinned Tool on the node and records each item's before/after versions and status in the receipt.
-4. The Gateway runs a post-pass `doctor` check on the node, records `reboot_required` from `/var/run/reboot-required` (Linux), updates the node's cached state, and verifies that node health is `healthy`.
+4. The Gateway runs a post-pass `doctor` check on the node, records the [kernel observation](/concepts/node-maintenance#kernel-status) when available and the separate Linux `reboot_required` flag, updates the node's cached state, and verifies that node health is `healthy`.
 5. The Gateway persists the final receipt and releases the node lock. If any phase or Tool failed, the receipt is stored as `failed` and the Operation fails with `node.maintenance_failed`.
 
 See [Node maintenance](/concepts/node-maintenance) for the nightly schedule (`ORBIT_NODE_MAINTENANCE_UTC`), Linux `apt` ownership, and per-tool pinning.
+
+## Flow
+
+<div className="flow-at" data-chart="node/maintenance"></div>
 
 ## Error codes
 

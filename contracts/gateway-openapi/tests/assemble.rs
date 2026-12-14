@@ -6,8 +6,8 @@ use orbit_gateway_openapi::{
     ExportError, Fixtures, HTTP_ONLY, assemble, components, fragment, to_bytes,
 };
 use orbit_gateway_operations::{
-    Access, Auth, Body, ConnMe, ErrorBody, HeldSession, Method, OPERATIONS, Operation,
-    OperationRecord, Response, Schema, conn_environment_session as session, conn_me,
+    Access, Auth, Body, ConnMe, ErrorBody, HeldSession, KernelObservation, Method, OPERATIONS,
+    Operation, OperationRecord, Response, Schema, conn_environment_session as session, conn_me,
     instance_wake as wake, operation_show as show,
 };
 use serde::de::DeserializeOwned;
@@ -327,7 +327,8 @@ fn derived_schemas_agree_with_the_wire_types() {
             "Operation",
             "OperationStatus",
             "ErrorResponse",
-            "ConnMe"
+            "ConnMe",
+            "KernelObservation"
         ]
     );
     // A required field the Gateway writes as null keeps null in its type.
@@ -343,6 +344,82 @@ fn derived_schemas_agree_with_the_wire_types() {
     assert_eq!(
         derived["ErrorResponse"]["properties"]["error"]["properties"]["details"]["type"],
         json!("object")
+    );
+}
+
+#[test]
+fn node_and_receipt_share_an_optional_nullable_kernel() {
+    let doc = document();
+    let schemas = &doc["components"]["schemas"];
+    for name in ["Node", "NodeMaintenanceReceipt"] {
+        let parent = &schemas[name];
+        assert!(
+            !parent["required"]
+                .as_array()
+                .expect("required")
+                .contains(&json!("kernel"))
+        );
+        assert_eq!(
+            parent["properties"]["kernel"]["oneOf"],
+            json!([{"$ref": "#/components/schemas/KernelObservation"}, {"type": "null"}]),
+            "{name}"
+        );
+    }
+}
+
+/// The Gateway writes all seven keys even when the agent reported only some facts.
+#[test]
+fn kernel_observations_are_additive_and_unknown_is_not_false() {
+    #[derive(serde::Deserialize)]
+    struct Snapshot {
+        kernel: Option<KernelObservation>,
+    }
+    #[derive(serde::Deserialize)]
+    struct EarlierReader {
+        reboot_required: bool,
+    }
+
+    let fixture: Value = serde_json::from_str(include_str!("node-kernel.json")).expect("fixture");
+    let read = |key: &str| {
+        serde_json::from_value::<Snapshot>(fixture[key].clone())
+            .expect("snapshot")
+            .kernel
+    };
+    assert_eq!(read("without_kernel"), None);
+    assert_eq!(read("unavailable"), None);
+    let mut observation = read("partial").expect("partial observation");
+    let schema = &document()["components"]["schemas"]["KernelObservation"];
+    let unknown = serde_json::to_value(&observation).expect("wire");
+    let fields = schema["properties"].as_object().expect("properties");
+    assert_eq!(schema["required"], json!(fields.keys().collect::<Vec<_>>()));
+    for (field, property) in fields {
+        let kind = if field == "security_update_available" {
+            "boolean"
+        } else {
+            "string"
+        };
+        assert_eq!(property["type"], json!([kind, "null"]), "{field}");
+        assert_eq!(
+            unknown.get(field),
+            Some(&fixture["partial"]["kernel"][field]),
+            "{field}"
+        );
+    }
+    for field in ["observed_at", "security_checked_at"] {
+        assert_eq!(fields[field]["format"], "date-time");
+    }
+    observation.security_update_available = Some(false);
+    let known = serde_json::to_value(observation).expect("wire");
+    assert_eq!(known["security_update_available"], false);
+
+    let mut answer = fixture["update"].clone();
+    let earlier: EarlierReader = serde_json::from_value(answer.clone()).expect("earlier reader");
+    assert!(!earlier.reboot_required);
+    answer["kernel"]["future_field"] = json!(42);
+    let snapshot: Snapshot = serde_json::from_value(answer).expect("unknown field");
+    assert_eq!(
+        serde_json::to_value(snapshot.kernel).expect("wire"),
+        fixture["update"]["kernel"]
     );
 }
 

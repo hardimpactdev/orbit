@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+pub use orbit_gateway_operations::KernelObservation;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -29,6 +30,9 @@ pub struct NodeState {
     /// Whether installed updates require a manual reboot.
     #[serde(default)]
     pub reboot_required: bool,
+    /// Kernel observation from an agent that supports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<KernelObservation>,
     pub node: String,
     pub observed_at: DateTime<Utc>,
     /// Each role the agent installed (it holds a role mark), by role name.
@@ -183,6 +187,7 @@ mod tests {
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
             reboot_required: false,
+            kernel: None,
             wireguard_peer: None,
             node: "n1".into(),
             observed_at: Utc::now(),
@@ -204,6 +209,33 @@ mod tests {
             firewall: None,
             instance_power: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn kernel_is_optional_and_partial_reports_preserve_unknowns() {
+        let mut report = serde_json::to_value(state()).unwrap();
+        assert!(report.get("kernel").is_none());
+        let decode = |value| serde_json::from_value::<NodeState>(value).unwrap();
+        assert_eq!(decode(report.clone()).kernel, None);
+        report["kernel"] = serde_json::Value::Null;
+        assert_eq!(decode(report.clone()).kernel, None);
+        report["kernel"] = serde_json::json!({
+            "running_release": "6.8.0-85-generic",
+            "security_update_available": false,
+        });
+        let state = decode(report);
+        assert_eq!(
+            serde_json::to_value(state).unwrap()["kernel"],
+            serde_json::json!({
+                "running_release": "6.8.0-85-generic",
+                "installed_release": null,
+                "installed_version": null,
+                "security_update_available": false,
+                "security_update_version": null,
+                "observed_at": null,
+                "security_checked_at": null,
+            })
+        );
     }
 
     #[test]

@@ -4088,6 +4088,7 @@ dependencies = [
  "futures",
  "jsonc-parser",
  "orbit-core-yaml",
+ "orbit-gateway-operations",
  "semver",
  "serde",
  "serde_json",

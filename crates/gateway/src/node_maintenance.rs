@@ -4,7 +4,7 @@ use axum::{extract::Path, response::Response};
 use chrono::{DateTime, Days, NaiveTime, Utc};
 use laravel::container::Inject;
 use orbit_gateway_tools::operations::tools::write_held;
-use orbit_proto::{action, maintenance::AptUpgrade, rpc};
+use orbit_proto::{action, maintenance::AptUpgrade, rpc, state::KernelObservation};
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -32,6 +32,8 @@ struct Receipt {
     items: Vec<Item>,
     doctor_status: Status,
     reboot_required: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kernel: Option<KernelObservation>,
     errors: Vec<Failure>,
 }
 
@@ -127,6 +129,7 @@ async fn execute(state: AppState, name: String, id: Uuid) -> JobResult {
         items: Vec::new(),
         doctor_status: Status::Skipped,
         reboot_required: None,
+        kernel: None,
         errors: Vec::new(),
     };
     store(&receipt).await?;
@@ -222,7 +225,7 @@ async fn pass(
     for tool in &tools {
         receipt.items.push(update(state, tool, claim).await);
     }
-    let verified = verify(state, &node, &mut receipt.reboot_required).await;
+    let verified = verify(state, &node, receipt).await;
     receipt.doctor_status = stage("doctor", verified, &mut receipt.errors);
     Ok(())
 }
@@ -285,16 +288,13 @@ async fn update(state: &AppState, tool: &Tool, claim: &crate::locks::Claim) -> I
     item
 }
 
-async fn verify(
-    state: &AppState,
-    node: &db::Node,
-    reboot_required: &mut Option<bool>,
-) -> JobResult {
+async fn verify(state: &AppState, node: &db::Node, receipt: &mut Receipt) -> JobResult {
     let report = operations::call(state, &node.name, &rpc::NodeDoctor {}).await?;
     if report.node != node.name {
         return Err("agent returned another node's report".into());
     }
-    *reboot_required = Some(report.reboot_required);
+    receipt.reboot_required = Some(report.reboot_required);
+    receipt.kernel = converge::kernel_observation(node, &report).cloned();
     state.node_states.record_receipt(report, Utc::now());
     if let Err(error) = crate::realtime::updated(crate::realtime::Record::Node(&node.name)).await {
         tracing::error!(%error, node = node.name, "queue node status after maintenance");
@@ -445,11 +445,15 @@ mod tests {
                 assert_eq!(params["package"], "ripgrep");
                 Ok(json!({"installed_version":"2.0", "outcome": "applied"}))
             }
-            rpc::kind::NODE_DOCTOR => Ok(report(
-                "linux",
-                true,
-                json!({"apt": {"jq": "1.0", "ripgrep": "2.0"}}),
-            )),
+            rpc::kind::NODE_DOCTOR => {
+                let mut facts = report(
+                    "linux",
+                    true,
+                    json!({"apt": {"jq": "1.0", "ripgrep": "2.0"}}),
+                );
+                facts["kernel"] = json!({"running_release": "6.8.0-85-generic"});
+                Ok(facts)
+            }
             other => panic!("unexpected action {other}"),
         });
         let app = crate::app::testing_on(&db_path, &key, Arc::clone(&agent));
@@ -519,6 +523,11 @@ mod tests {
             assert_eq!(receipts[1]["id"], first);
             assert_eq!(receipts[1]["doctor_status"], "succeeded");
             assert_eq!(receipts[1]["reboot_required"], true);
+            assert_eq!(receipts[1]["kernel"]["running_release"], "6.8.0-85-generic");
+            assert_eq!(
+                receipts[1]["kernel"].get("security_update_available"),
+                Some(&Value::Null)
+            );
             assert_eq!(receipts[1]["items"][1]["status"], "skipped_pinned");
             assert_eq!(receipts[1]["items"][1]["new_version"], "1.0");
             assert_eq!(receipts[1]["items"][2]["old_version"], "1.0");
@@ -526,6 +535,9 @@ mod tests {
             assert_eq!(receipts[0]["items"][2]["old_version"], "2.0");
             let (_, doctor) = call(&s, Method::GET, "/api/v1/nodes/linux/doctor", None).await;
             assert_eq!(doctor["data"]["reboot_required"], true);
+            assert_eq!(doctor["data"]["kernel"], receipts[0]["kernel"]);
+            s.node_states.forget("linux");
+            assert_eq!(query(&s, "linux").await, receipts);
         }));
     }
 
@@ -538,7 +550,11 @@ mod tests {
                 "apt.test_failed",
                 "test failure",
             )),
-            rpc::kind::NODE_DOCTOR => Ok(report("mac", false, json!({}))),
+            rpc::kind::NODE_DOCTOR => {
+                let mut facts = report("mac", false, json!({}));
+                facts["kernel"] = json!({"running_release": "another-node"});
+                Ok(facts)
+            }
             other => panic!("unexpected action {other}"),
         });
         let app = crate::app::testing_on(&dir.path().join("gateway.db"), &key, Arc::clone(&agent));
@@ -565,6 +581,7 @@ mod tests {
             );
             assert_eq!(query(&s, "mac").await[0]["os_status"], "skipped");
             assert_eq!(query(&s, "mac").await[0]["reboot_required"], false);
+            assert!(query(&s, "mac").await[0].get("kernel").is_none());
             assert_eq!(query(&s, "bad-linux").await, json!([]));
             agent.hold(false);
             s.bus.release_held();
@@ -572,10 +589,11 @@ mod tests {
                 finished(&s, &op_id("bad-linux").await).await["status"],
                 "failed"
             );
-            assert_eq!(
-                query(&s, "bad-linux").await[0]["errors"][0]["code"],
-                "apt.test_failed"
-            );
+            let failed = &query(&s, "bad-linux").await[0];
+            assert_eq!(failed["errors"][0]["code"], "apt.test_failed");
+            assert_eq!(failed["doctor_status"], "failed");
+            assert!(failed["kernel"].is_null());
+            assert!(failed["reboot_required"].is_null());
             assert!(
                 agent
                     .wire_orders()
@@ -602,6 +620,7 @@ mod tests {
             items: Vec::new(),
             doctor_status: Status::Skipped,
             reboot_required: None,
+            kernel: None,
             errors: Vec::new(),
         };
         store(&receipt).await.unwrap();
@@ -611,6 +630,7 @@ mod tests {
         let saved = query(&s, "interrupted").await;
         assert_eq!(saved[0]["id"], receipt.id.to_string());
         assert_eq!(saved[0]["status"], "failed");
+        assert!(saved[0].get("kernel").is_none());
         assert_eq!(saved[0]["errors"][0]["code"], "operation.interrupted");
         assert!(saved[0]["completed_at"].is_string());
     }

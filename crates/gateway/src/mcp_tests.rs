@@ -83,6 +83,70 @@ fn tool_body(reply: &Value) -> Value {
     serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn node_reads_share_fresh_kernel_facts_over_http_and_mcp(app: Application) {
+    use chrono::{TimeDelta, Utc};
+    use orbit_proto::state::{NodeState, STATE_FRESH_SECS};
+
+    record_serving().await;
+    let state = api::tests::state(&app).await;
+    let now = Utc::now();
+    crate::db::insert_node("beast", "host", &[], now)
+        .await
+        .unwrap();
+    let kernel = json!({
+        "running_release": "6.8.0-85-generic",
+        "installed_release": "6.8.0-86-generic",
+        "installed_version": "6.8.0-86.87",
+        "security_update_available": true,
+        "security_update_version": "6.8.0-87.88",
+        "observed_at": now,
+        "security_checked_at": now - TimeDelta::minutes(5)
+    });
+    let report: NodeState = serde_json::from_value(json!({
+        "node": "beast", "observed_at": now, "roles": {}, "tools": {}, "settings": "",
+        "kernel": kernel, "reboot_required": false
+    }))
+    .unwrap();
+    for (at, expected) in [
+        (now - TimeDelta::seconds(STATE_FRESH_SECS), Value::Null),
+        (now, kernel),
+    ] {
+        state.node_states.record(report.clone(), at);
+        for (path, name, args) in [
+            ("/api/v1/nodes", "node-list", json!({})),
+            ("/api/v1/nodes/beast", "node-show", json!({"node":"beast"})),
+            (
+                "/api/v1/nodes/beast/doctor",
+                "doctor",
+                json!({"node":"beast"}),
+            ),
+        ] {
+            let (status, http) = api::tests::call(&state, Method::GET, path, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let (_, reply) =
+                rpc(&app, "tools/call", json!({"name": name, "arguments": args})).await;
+            let mcp = tool_body(&reply);
+            assert_eq!(http, mcp, "{name}");
+            let node = if name == "node-list" {
+                http["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|n| n["name"] == "beast")
+                    .unwrap()
+            } else {
+                &http["data"]
+            };
+            assert_eq!(node.get("kernel"), Some(&expected), "{path}");
+            assert_eq!(
+                node["reboot_required"],
+                json!(expected.is_object().then_some(false))
+            );
+        }
+    }
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn initialize_negotiates_versions_and_describes_the_gateway(app: Application) {
     let (status, reply) = rpc(&app, "initialize", json!({"protocolVersion": "2025-06-18"})).await;

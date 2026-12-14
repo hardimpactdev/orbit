@@ -7,4 +7,10 @@ description: "Read a node's latest health, drift, and reboot status."
 
 Use `GET /api/v1/nodes/{node}/doctor` to see what the node last reported and which items differ from what Orbit expects. The endpoint returns the same node record as [`node:show`](/api/node/show).
 
+The HTTP read and the `doctor` MCP tool use the latest recorded state. Neither contacts the agent. Check [kernel status](/concepts/node-maintenance#kernel-status) in `data.kernel` separately from `health`, `drift` and `reboot_required`. A healthy node can have a security update available.
+
 When the Gateway has a Fleet Root CA and a fresh Linux agent report includes this check, `drift.items` contains an item with family `host` and resource `fleet_root_ca`. Its `expected` value is the SHA-256 of the Gateway's CA PEM. Its `observed` value is the SHA-256 of the file on the node or `missing`. Orbit omits this item for reports from older agents and macOS nodes. Run [`node:converge`](/api/node/converge) to repair a missing or changed CA.
+
+## Flow
+
+<div className="flow-at" data-chart="node/doctor"></div>
