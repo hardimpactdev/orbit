@@ -6,7 +6,7 @@ history in a temporary folder. Selection is a hand-written stand-in, so they pro
 the diff base, the manifest, the recipe binding, the carried entries, the evidence and the refusals.
 
 The real selector on this tree's Cargo graphs and lockfiles runs in test_release_selection.py and
-test_release_preview.py when ORBIT_TEST_RELEASE_GRAPH=1 (see monorepo/README.md).
+test_release_preview.py when ORBIT_TEST_RELEASE_GRAPH=1 (see the monorepo guide).
 """
 
 from __future__ import annotations
