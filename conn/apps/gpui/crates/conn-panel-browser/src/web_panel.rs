@@ -77,6 +77,8 @@ pub struct WebPanelConfig {
     /// Active profile or loopback URL. When `None`,
     /// `static_root` is served via this host's loopback [`WebBridge`].
     pub external_url: Option<String>,
+    /// An explicit preview route overrides the panel's canonical source.
+    pub is_preview_route: bool,
     /// Optional local static directory served under `/panels/<id>/...` on [`WebBridge`].
     pub static_root: Option<StaticAddonRoot>,
     /// Bridge capabilities granted to this web panel (e.g. `["api.send"]`).
@@ -100,6 +102,7 @@ impl WebPanelConfig {
             id: addon.manifest.id.clone(),
             label: addon.manifest.name.clone(),
             external_url: addon.external_url(),
+            is_preview_route: addon.preview_url().is_some(),
             static_root,
             capabilities: addon.bridge_capabilities(),
             requests_store: trusted_requests_store(addon),
@@ -1351,7 +1354,15 @@ impl WebPanelHost {
                 window,
                 cx,
             );
-            surface.set_annotator_surface(annotator_id, label);
+            surface.set_annotator_surface(
+                annotator_id,
+                label,
+                crate::annotator_surfaces::SurfaceState::web_panel(
+                    config.id,
+                    config.is_preview_route,
+                    bridge.as_ref().map(WebBridge::token),
+                ),
+            );
             // The panel never leaves the origin it was made with, whatever it clicks or follows.
             surface.set_navigation_origin(expected_origin);
             surface.set_console_prefix(webmcp_console_prefix);
@@ -1617,8 +1628,12 @@ impl WebPanelHost {
         });
         // The page is now the new thread's; the others keep what they last saw. Its tab took
         // new facts without a load, so the host must hear of them.
-        if changed && self.write_preview_facts() {
-            cx.emit(WebPanelEvent::PageChanged);
+        if changed {
+            self.surface
+                .update(cx, |surface, cx| surface.invalidate_annotator(cx));
+            if self.write_preview_facts() {
+                cx.emit(WebPanelEvent::PageChanged);
+            }
         }
     }
 
@@ -1818,6 +1833,9 @@ impl WebPanelHost {
                 cx.notify();
             }
         }
+        // The viewed conversation invalidates an old hit but never owns the panel's source.
+        self.surface
+            .update(cx, |surface, cx| surface.invalidate_annotator(cx));
         self.context = context;
         if self.page_loaded {
             self.push_context(cx);
@@ -2764,6 +2782,7 @@ mc.registerTool({{
             id: "public".to_owned(),
             label: "Public".to_owned(),
             external_url: Some("https://example.com".to_owned()),
+            is_preview_route: false,
             static_root: None,
             capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
             requests_store: None,
@@ -2790,6 +2809,7 @@ mc.registerTool({{
             id: "orbit".to_owned(),
             label: "Orbit".to_owned(),
             external_url: external.map(str::to_owned),
+            is_preview_route: false,
             static_root: Some(root.clone()),
             capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
             requests_store: None,
@@ -2829,6 +2849,7 @@ mc.registerTool({{
             id: id.to_owned(),
             label: "MCP Client".to_owned(),
             external_url: external.map(str::to_owned),
+            is_preview_route: false,
             static_root: Some(StaticAddonRoot {
                 root_dir: root.to_path_buf(),
                 entry_rel_path: "dist/index.html".to_owned(),
@@ -2885,6 +2906,7 @@ mc.registerTool({{
                     id: id.into(),
                     label: id.into(),
                     external_url: url.map(str::to_owned),
+                    is_preview_route: false,
                     static_root: None,
                     capabilities: vec![CAPABILITY_ORBIT_GATEWAY.into()],
                     requests_store: Some(store.clone()),
@@ -2953,6 +2975,7 @@ mc.registerTool({{
                 id: "l".to_owned(),
                 label: "L".to_owned(),
                 external_url: Some("http://127.0.0.1:5173".to_owned()),
+                is_preview_route: false,
                 static_root: None,
                 capabilities: vec![CAPABILITY_ORBIT_GATEWAY.to_owned()],
                 requests_store: None,
@@ -2988,6 +3011,12 @@ mc.registerTool({{
             bundled: false,
         };
         let static_cfg = WebPanelConfig::for_addon(&local_static);
+        assert!(!static_cfg.is_preview_route);
+        let mut preview = local_static;
+        preview.manifest.preview_url = Some("http://localhost:5173/dev".into());
+        let preview_cfg = WebPanelConfig::for_addon(&preview);
+        assert!(preview_cfg.is_preview_route);
+        assert_eq!(preview_cfg.id, static_cfg.id);
         assert!(static_cfg.needs_bridge());
         let (static_url, static_attach) =
             static_cfg.resolve_target_url(Some(("http://127.0.0.1:54321", "tok123")));
@@ -3001,6 +3030,7 @@ mc.registerTool({{
             id: "api".to_owned(),
             label: "API".to_owned(),
             external_url: Some("http://127.0.0.1:5181".to_owned()),
+            is_preview_route: false,
             static_root: None,
             capabilities: vec!["api.send".to_owned()],
             requests_store: None,
@@ -3016,6 +3046,7 @@ mc.registerTool({{
             id: "notes".to_owned(),
             label: "Notes".to_owned(),
             external_url: Some("http://127.0.0.1:5182".to_owned()),
+            is_preview_route: false,
             static_root: None,
             capabilities: Vec::new(),
             requests_store: None,
@@ -3033,6 +3064,7 @@ mc.registerTool({{
             id: "api-addon".to_owned(),
             label: "API".to_owned(),
             external_url: Some("http://127.0.0.1:5181/".to_owned()),
+            is_preview_route: false,
             static_root: None,
             capabilities: vec!["api.send".to_owned()],
             requests_store: Some(std::path::PathBuf::from("/tmp/api-requests.json")),
@@ -3107,6 +3139,7 @@ mc.registerTool({{
                         id: "api".to_owned(),
                         label: "API".to_owned(),
                         external_url: Some("http://127.0.0.1:5199".to_owned()),
+                        is_preview_route: false,
                         static_root: None,
                         capabilities: vec![CAPABILITY_API_SEND.to_owned()],
                         requests_store: Some(requests),
@@ -3219,6 +3252,7 @@ mc.registerTool({{
             id: PULL_REQUEST_ADDON_ID.to_owned(),
             label: "Pull request".to_owned(),
             external_url: None,
+            is_preview_route: false,
             static_root: Some(StaticAddonRoot {
                 root_dir: panel_dir,
                 entry_rel_path: "dist/index.html".to_owned(),
@@ -3384,6 +3418,7 @@ mc.registerTool({{
                         id: "webmcp-lifecycle".to_owned(),
                         label: "WebMCP Lifecycle".to_owned(),
                         external_url: Some("http://127.0.0.1:5199".to_owned()),
+                        is_preview_route: false,
                         static_root: None,
                         capabilities: Vec::new(),
                         requests_store: None,
