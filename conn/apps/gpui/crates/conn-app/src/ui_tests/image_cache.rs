@@ -15,11 +15,14 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{kitchen_sink_shell, kitchen_sink_thread, linked_mini_shell, mount_app_with_server};
+use super::{
+    kitchen_sink_shell, kitchen_sink_thread, labelled, linked_mini_shell, mount_app_with_server,
+};
 use crate::app::ConnApp;
 use crate::chat::image_store::ImageStore;
 
 const IMAGES: usize = 3;
+const OUTLINE_PATH: &str = "/api/orchestration/threads/thread-selected/outline";
 
 /// A thread whose first message carries [`IMAGES`] PNG attachments `image-0`, `image-1`, ….
 fn image_thread() -> ThreadState {
@@ -77,8 +80,8 @@ struct Served {
     /// Upload bodies, in arrival order.
     uploads: Arc<Mutex<Vec<Vec<u8>>>>,
     dispatches: Arc<Mutex<Vec<serde_json::Value>>>,
-    /// Requests for anything else, such as a thread outline; answered `404`.
-    other: Arc<Mutex<Vec<String>>>,
+    /// Thread HTTP reads, including outlines, pages and windows.
+    thread_reads: Arc<Mutex<Vec<String>>>,
     /// Threads asked for with `orchestration.subscribeThread`, which this server refuses.
     subscribed: Arc<Mutex<Vec<String>>>,
 }
@@ -112,6 +115,14 @@ impl FakeServer {
             .expect("counts")
             .values()
             .sum::<usize>()
+    }
+
+    fn thread_reads(&self) -> Vec<String> {
+        self.state
+            .thread_reads
+            .lock()
+            .expect("thread reads")
+            .clone()
     }
 
     fn config(&self, token: &str) -> ServerConfig {
@@ -148,10 +159,26 @@ async fn serve(tcp: tokio::net::TcpStream, png: Arc<[u8]>, state: Served) {
         return;
     }
     let Some(id) = path.strip_prefix("/attachments/").map(str::to_owned) else {
-        state.other.lock().expect("requests").push(path.to_owned());
-        let _ = tcp
-            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await;
+        if path.starts_with("/api/orchestration/threads/") {
+            state
+                .thread_reads
+                .lock()
+                .expect("thread reads")
+                .push(path.to_owned());
+        }
+        let response = if path == OUTLINE_PATH {
+            let body = r#"{"snapshotSequence":1,"markers":[
+                {"entryId":"u-0","preview":"Earlier prompt","isAgentPrompt":false,"hasCheckpoint":false,"hasError":false},
+                {"entryId":"u-1","preview":"Current prompt","isAgentPrompt":false,"hasCheckpoint":false,"hasError":false}
+            ]}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+        };
+        let _ = tcp.write_all(response.as_bytes()).await;
         let _ = tcp.shutdown().await;
         return;
     };
@@ -329,7 +356,7 @@ fn until_connected(cx: &mut TestAppContext, app: &Entity<ConnApp>) {
     panic!("the primary never connected");
 }
 
-/// Lets the disk writes that follow downloads finish.
+/// Lets background HTTP requests and disk writes finish.
 fn settle(cx: &mut TestAppContext) {
     for _ in 0..20 {
         cx.run_until_parked();
@@ -356,10 +383,9 @@ fn a_reopened_thread_paints_its_pictures_in_the_first_frame_without_a_download(
         "each picture downloads once"
     );
     settle(cx);
-    assert_eq!(
-        server.state.other.lock().expect("requests").len(),
-        1,
-        "a failed outline read is not asked again for the same thread state"
+    assert!(
+        server.thread_reads().is_empty(),
+        "opening the thread needs no outline or history reads"
     );
     let subscribed = server.state.subscribed.lock().expect("subscribed").clone();
     let mut once = subscribed.clone();
@@ -389,10 +415,55 @@ fn a_reopened_thread_paints_its_pictures_in_the_first_frame_without_a_download(
         IMAGES,
         "reopening downloads nothing"
     );
+    assert!(
+        server.thread_reads().is_empty(),
+        "reopening the thread needs no outline or history reads"
+    );
     eprintln!(
         "image-cache timing: cold open {} ms, reopen (memory) {} ms",
         cold.as_millis(),
         warm.as_millis()
+    );
+}
+
+#[gpui_kit::test]
+fn a_partial_thread_fetches_its_outline_once_on_minimap_interaction(cx: &mut TestAppContext) {
+    let server = FakeServer::spawn(Arc::from([]));
+    let (window, app) = mount(cx, &server);
+    until_connected(cx, &app);
+    let mut thread = plain_thread();
+    thread.has_more_history = true;
+    open_thread(cx, &app, "thread-selected", thread);
+    assert!(labelled(cx, window, "Show all prompts"));
+    settle(cx);
+    assert!(
+        server.thread_reads().is_empty(),
+        "even a partial thread opens without fetching the outline or paging history"
+    );
+
+    // The click moves the pointer over the control first. Both events request the outline.
+    cx.update_window(window, |_, window, cx| window.click("chat-toc-load", cx))
+        .expect("mounted window");
+    let loaded = (0..500).any(|_| {
+        cx.run_until_parked();
+        if labelled(cx, window, "Turn 1: Earlier prompt") {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        false
+    });
+    assert!(loaded, "the minimap never showed the off-page prompt");
+
+    cx.update_window(window, |_, window, cx| {
+        window.hover("chat-timeline-scroll", cx);
+        window.hover("chat-toc-rail", cx);
+    })
+    .expect("mounted window");
+    settle(cx);
+    assert_eq!(
+        server.thread_reads(),
+        [OUTLINE_PATH],
+        "the click shares the hover read and revisiting the minimap uses the cached outline"
     );
 }
 
