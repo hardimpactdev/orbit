@@ -1291,3 +1291,54 @@ fn a_maximized_panel_clears_the_tray_glyph() {
         "back with the chat"
     );
 }
+
+#[test]
+fn agent_badges_have_a_hollow_gap_and_surface_ring_in_light_and_dark() {
+    for theme in ["dark-ocean", "t3-code-light"] {
+        let tokens = Tokens::derive(&conn_theme::theme_by_id(theme).unwrap());
+        let (mut ctx, window, app) = mount_thread_in(
+            theme,
+            super::details_agents::shell(false),
+            super::details_agents::parent_thread(true, false),
+        );
+        for details in [false, true] {
+            if details {
+                ctx.update_window(window, |_, w, cx| {
+                    app.update(cx, |app, cx| app.toggle_thread_details(w, cx));
+                })
+                .unwrap();
+                run_display(&mut ctx, window, 4);
+            }
+            let (scale, bounds) = ctx
+                .update_window(window, |_, w, _| {
+                    let owner = if details { "Open thread " } else { "Open " };
+                    let row =
+                        w.find_by_label(&format!("{owner}{}", super::details_agents::REMOTE_TITLE));
+                    let badge = w
+                        .find_all("agent-status")
+                        .into_iter()
+                        .find(|b| b.path().starts_with(row.path()))
+                        .expect("an agent badge");
+                    (w.scale_factor(), badge.bounds())
+                })
+                .unwrap();
+            let image = ctx.capture_screenshot(window).unwrap();
+            assert!(
+                nearest_ink(&image, scale, bounds, tokens.info) <= 24,
+                "{theme}, details={details}"
+            );
+            let sample = |dx: f32, dy: f32| {
+                image.get_pixel(
+                    ((f32::from(bounds.center().x) + dx) * scale) as u32,
+                    ((f32::from(bounds.center().y) + dy) * scale) as u32,
+                )
+            };
+            // Inside the dashed circle, clear of the 2.5px centre. A solid dot fills this gap.
+            assert_eq!(
+                sample(-2., 1.),
+                sample(-4., 4.),
+                "{theme}, details={details}"
+            );
+        }
+    }
+}

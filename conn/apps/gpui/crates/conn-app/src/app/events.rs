@@ -29,6 +29,68 @@ impl ConnApp {
         })
     }
 
+    pub(super) fn sidebar_agents(&self) -> crate::sidebar::thread_list::SidebarAgents<'_> {
+        crate::sidebar::thread_list::SidebarAgents::new(
+            &self.shell,
+            |id| self.thread(id),
+            self.offline_environments(),
+        )
+    }
+
+    /// The shell can change a badge without changing the transcript (a request, a goal, or
+    /// the connection grace expiring). Build the sidebar index only for chats with agents.
+    pub(crate) fn agent_badges(
+        &self,
+        parent: &str,
+    ) -> std::collections::HashMap<String, crate::sidebar::row_status::RowStatus> {
+        use conn_state::{TimelineEntry, thread_details::ThreadAgentState};
+        let Some(thread) = self.thread(parent) else {
+            return Default::default();
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut agents = None;
+        let mut badges = std::collections::HashMap::new();
+        for entry in thread.entries.iter().rev() {
+            let TimelineEntry::Subagent {
+                id,
+                child_thread_id,
+                remote_child,
+                status,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            let (child, environment) = match remote_child {
+                Some(remote) => (
+                    remote.thread_id.as_str(),
+                    Some(remote.environment_id.as_str()),
+                ),
+                None => (
+                    child_thread_id.as_deref().unwrap_or_default(),
+                    self.linked_environment_of_thread(parent),
+                ),
+            };
+            // A follow-up reuses the thread. Earlier cards keep their own outcome.
+            if !child.is_empty() && !seen.insert((environment, child)) {
+                continue;
+            }
+            if let Some(badge) = agents
+                .get_or_insert_with(|| self.sidebar_agents())
+                .agent_status(
+                    &self.shell,
+                    parent,
+                    child,
+                    environment,
+                    ThreadAgentState::from_item(*status),
+                )
+            {
+                badges.insert(id.clone(), badge);
+            }
+        }
+        badges
+    }
+
     /// Pushes the selected thread's timeline (or active draft state) into the chat view and right panel.
     pub(super) fn sync_chat(&mut self, cx: &mut Context<'_, Self>) {
         if self.sync_panel_owner() {
