@@ -36,15 +36,29 @@ sequenceDiagram
   opt read a task or list tasks
     C->>G: task:show or task:list<br/>GET · same Gateway access as start, complete and cancel
     G->>D: Read task, reservation and Instance<br/>current Conn environment and agent binding
-    alt no Instance before start
-      G-->>C: Lifecycle · attention and reason · backlog readiness<br/>only admitted actions
-    else missing, stale, asleep or setup incomplete
-      G-->>C: Report power and setup separately<br/>no usable Station or actions · never wake
-    else active and awake on an online Node
-      G-->>C: Station requires direct access, the expected environment and a stored conversation<br/>actions follow lifecycle guards · none after an end
+    alt Gateway denies task access
+      G--xC: 403 Forbidden
+    else task ended or required Project, authority or Instance identity cannot be verified
+      G-->>C: No actions
+    else authorized open task
+      Note over G: Offer move to todo on backlog readiness<br/>complete and cancel follow their command guards
+      Note over G: Start follows the retry or todo guard<br/>check runner admission for a new Instance even when queued
+      G-->>C: Lifecycle, attention, readiness and actions<br/>independent of Station availability
     end
+    Note over G: Report power and setup separately without waking<br/>Station requires awake, ready, online, direct access and matching conversation
     C->>G: task:agent:list<br/>GET /api/v1/tasks/{task}/agents
     G-->>C: Persisted environment and thread links<br/>history survives teardown
+  end
+  opt delete during backlog preparation
+    C->>G: task:destroy · DELETE /api/v1/tasks/{task}
+    alt top-level task
+      G--xC: 409 tasks.not_a_subtask · use task:cancel
+    else subtask of a backlog task
+      G->>D: Delete subtask and reorder siblings
+      G-->>C: 200 deleted subtask
+    else parent outside backlog
+      G--xC: 409 tasks.not_in_backlog
+    end
   end
   opt prepare the task in backlog
     C->>G: task:update<br/>edit · backlog and todo · see task/update

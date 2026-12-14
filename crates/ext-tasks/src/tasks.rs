@@ -215,18 +215,23 @@ async fn hub_state(
 ) -> HubTaskState {
     let mut hub = HubTaskState::default();
     let Reader { host, caller } = reader;
-    let Some(consumer) = caller.node() else {
+    if !matches!(host.gateway_access(caller).await, Ok(true)) {
         return hub;
-    };
+    }
     let instance = binding.and_then(|b| b.instance_id);
-    if status.active() {
+    if status.active() || instance.is_some() {
         let Some((binding, id)) = binding.zip(instance) else {
             return hub;
         };
         let Ok(Some(facts)) = host.instance(id).await else {
             return hub;
         };
-        if facts.project_id != task.project_id
+        if facts.id != id
+            || facts.project_id != task.project_id
+            || binding
+                .host
+                .as_ref()
+                .is_some_and(|node| node != &facts.node)
             || facts.name != binding.name
             || !facts.restricted
             || facts.production
@@ -245,26 +250,21 @@ async fn hub_state(
         };
         if hub.power != TaskPower::Awake || hub.setup != TaskSetup::Ready {
             hub.station = TaskStation::Unavailable;
-            return hub;
-        }
-        let Ok(Some(environment)) = host.task_environment(id).await else {
-            return hub;
-        };
-        if !matches!(
-            host.conn_environment_access(&environment, Some(consumer))
-                .await,
-            Ok(ConnEnvironmentAccess::Allowed)
-        ) || !store::agents_match(task.id, &environment)
-            .await
-            .unwrap_or(false)
+        } else if let Some(consumer) = caller.node()
+            && let Ok(Some(environment)) = host.task_environment(id).await
+            && matches!(
+                host.conn_environment_access(&environment, Some(consumer))
+                    .await,
+                Ok(ConnEnvironmentAccess::Allowed)
+            )
+            && store::agents_match(task.id, &environment)
+                .await
+                .unwrap_or(false)
         {
-            return hub;
+            hub.station = TaskStation::Usable;
         }
-        hub.station = TaskStation::Usable;
-    } else if binding.is_some() {
-        // A reservation can outlive an interrupted start.
-        return hub;
     }
+    // A Station is optional for lifecycle commands, including recovery before the first turn.
     if readiness.is_some_and(|r| r.ready) {
         hub.available_actions.push(TaskAction::MoveToTodo);
     }
