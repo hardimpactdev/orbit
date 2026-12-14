@@ -14,15 +14,22 @@ use std::net::SocketAddr;
 use axum::{
     Extension,
     extract::{ConnectInfo, Path},
-    http::{HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
+    http::StatusCode,
+    response::Response,
 };
 use chrono::Utc;
 use laravel::container::Inject;
+use orbit_gateway_operations::{
+    HeldSession, NODE_ACCESS_REQUIRED, NOT_FOUND, TokenType,
+    conn_environment_session::{
+        self as session_op, ADMIN_SESSION_EXPIRED, ENVIRONMENT_UNAVAILABLE, SESSION_FAILED,
+        SESSION_PENDING,
+    },
+};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{ApiError, ApiResult, accepted, data};
+use super::{ApiError, ApiResult, data, defined_answer};
 use crate::{
     AppState,
     access::{self, Caller},
@@ -39,12 +46,9 @@ pub fn routes(route: &mut super::Api<'_>) {
         unregister,
     );
     route.http_only("conn:environment:unregister");
-    route.get(
-        "conn:environment:session",
-        "/conn/environments/{environment}/session",
-        session,
-    );
-    route.http_only("conn:environment:session");
+    route.defined(&session_op::OPERATION, session);
+    // The answer carries a bearer token no transcript may hold.
+    route.http_only(session_op::OPERATION.name);
 }
 
 #[derive(Deserialize)]
@@ -276,12 +280,7 @@ fn unregister_force(body: &[u8]) -> Result<bool, ApiError> {
 }
 
 fn access_required(consumer: &str, serving: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::FORBIDDEN,
-        "node_access.required",
-        "Node access is required.",
-    )
-    .with_details(json!({
+    ApiError::refusal(&NODE_ACCESS_REQUIRED, "Node access is required.").with_details(json!({
         "consumer_node": {"name": consumer},
         "serving_node": {"name": serving},
     }))
@@ -399,19 +398,39 @@ async fn unregister(
     Ok(data(json!({ "removed": removed })))
 }
 
-fn no_store_session_response(environment_id: &str, url: &str, token: &str) -> Response {
-    let mut response = data(json!({
-        "environment_id": environment_id,
-        "url": url,
-        "token_type": "Bearer",
-        "access_token": token,
-        "expires_at": null,
+/// A `conn:environment:session` success, answered with the status and fixed headers its definition documents.
+fn session_answer(answer: &session_op::Answer) -> Response {
+    defined_answer(&session_op::OPERATION, answer.status(), answer.to_body())
+}
+
+/// The `200` held session: a bearer that lasts until it is revoked, sent with `Cache-Control: no-store`.
+fn held_session_response(environment_id: &str, url: &str, token: &str) -> Response {
+    session_answer(&session_op::Answer::Held(HeldSession {
+        environment_id: environment_id.to_owned(),
+        url: url.to_owned(),
+        token_type: TokenType::Bearer,
+        access_token: token.to_owned(),
+        expires_at: None,
     }))
-    .into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+}
+
+/// The `202` running `conn.session_hold` Operation, with its full public input.
+fn pending_session_response(op: db::Operation) -> ApiResult<Response> {
+    let record = crate::api::operations::accepted_record(op)?;
+    Ok(session_answer(&session_op::Answer::Pending(Box::new(
+        record,
+    ))))
+}
+
+fn environment_not_found(environment: &str) -> ApiError {
+    ApiError::refusal(
+        &NOT_FOUND,
+        format!("Conn environment {environment} not found"),
+    )
+}
+
+fn access_changing() -> ApiError {
+    ApiError::refusal(&SESSION_PENDING, "Node access is changing. Read again.")
 }
 
 async fn session(
@@ -426,9 +445,7 @@ async fn session(
     if let Some(node_env) = cdb::node_env_by_environment(&environment).await? {
         return node_session(&state, caller, peer, environment, node_env.node).await;
     }
-    Err(ApiError::not_found(format!(
-        "Conn environment {environment} not found"
-    )))
+    Err(environment_not_found(&environment))
 }
 
 async fn node_session(
@@ -447,33 +464,21 @@ async fn node_session(
     let step = {
         let access_keys =
             [consumer.as_str(), serving.as_str()].map(crate::locks::Locks::node_access_key);
-        let _claim = state.locks.try_claim(access_keys).map_err(|_| {
-            ApiError::conflict(
-                "conn.session_pending",
-                "Node access is changing. Read again.",
-            )
-        })?;
+        let _claim = state
+            .locks
+            .try_claim(access_keys)
+            .map_err(|_| access_changing())?;
         super::transaction(async || {
             let env = cdb::node_env_by_environment(&environment)
                 .await?
-                .ok_or_else(|| {
-                    ApiError::not_found(format!("Conn environment {environment} not found"))
-                })?;
+                .ok_or_else(|| environment_not_found(&environment))?;
             if env.node != serving
                 || access::wireguard_caller(peer.ip()).await?.as_ref() != Some(&caller)
                 || db::node_removal::claimed(consumer).await?
                 || db::node_removal::claimed(&env.node).await?
                 || !access::allows(consumer, &env.node).await?
             {
-                return Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "node_access.required",
-                    "Node access is required.",
-                )
-                .with_details(json!({
-                    "consumer_node": {"name": consumer},
-                    "serving_node": {"name": env.node},
-                })));
+                return Err(access_required(consumer, &env.node));
             }
             if let Some(held) = cdb::open_node_held(&env.node, consumer).await? {
                 if held.status == cdb::status::HELD
@@ -504,7 +509,7 @@ async fn node_session(
             environment_id,
             url,
             token,
-        } => Ok(no_store_session_response(&environment_id, &url, &token)),
+        } => Ok(held_session_response(&environment_id, &url, &token)),
         NodeSessionStep::Issue {
             env,
             held_id,
@@ -538,26 +543,19 @@ async fn node_session(
                         let _ = ops::revoke_node_sessions_locked(&env, &revoking).await;
                         return Err(access_required(consumer, &env.node));
                     }
-                    Ok(no_store_session_response(
-                        &env.environment_id,
-                        &env.url,
-                        &token,
-                    ))
+                    Ok(held_session_response(&env.environment_id, &env.url, &token))
                 }
                 Err(err) => {
                     cdb::mark_node_held_revoking(held_id, Utc::now()).await?;
                     let revoking = cdb::revoking_node_sessions(consumer, &env.node).await?;
                     let _ = ops::revoke_node_sessions_locked(&env, &revoking).await;
-                    let (status, code) = match err.code() {
-                        "conn.environment_unavailable" => {
-                            (StatusCode::CONFLICT, "conn.environment_unavailable")
-                        }
-                        "conn.admin_session_expired" => {
-                            (StatusCode::CONFLICT, "conn.admin_session_expired")
-                        }
-                        _ => (StatusCode::BAD_GATEWAY, "conn.session_failed"),
-                    };
-                    Err(ApiError::new(status, code, err.message().to_owned()))
+                    // Only the two codes the host path names refuse with their own code; any other failure,
+                    // a code this request does not know included, is `conn.session_failed`.
+                    let refusal = [&ENVIRONMENT_UNAVAILABLE, &ADMIN_SESSION_EXPIRED]
+                        .into_iter()
+                        .find(|known| known.code == err.code())
+                        .unwrap_or(&SESSION_FAILED);
+                    Err(ApiError::refusal(refusal, err.message().to_owned()))
                 }
             }
         }
@@ -587,16 +585,14 @@ async fn instance_session(
     let consumer = &caller.node;
     let access_keys =
         [consumer.as_str(), serving.as_str()].map(crate::locks::Locks::node_access_key);
-    let _claim = state.locks.try_claim(access_keys).map_err(|_| {
-        ApiError::conflict(
-            "conn.session_pending",
-            "Node access is changing. Read again.",
-        )
-    })?;
+    let _claim = state
+        .locks
+        .try_claim(access_keys)
+        .map_err(|_| access_changing())?;
     let started = super::transaction(async || {
-        let env = cdb::by_environment(&environment).await?.ok_or_else(|| {
-            ApiError::not_found(format!("Conn environment {environment} not found"))
-        })?;
+        let env = cdb::by_environment(&environment)
+            .await?
+            .ok_or_else(|| environment_not_found(&environment))?;
         // A grant removed after middleware admission must not issue or return a token.
         if env.node != serving
             || access::wireguard_caller(peer.ip()).await?.as_ref() != Some(&caller)
@@ -604,22 +600,14 @@ async fn instance_session(
             || db::node_removal::claimed(&env.node).await?
             || !access::allows(consumer, &env.node).await?
         {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "node_access.required",
-                "Node access is required.",
-            )
-            .with_details(json!({
-                "consumer_node": {"name": consumer},
-                "serving_node": {"name": env.node},
-            })));
+            return Err(access_required(consumer, &env.node));
         }
-        let i = idb::get(env.instance_id).await?.ok_or_else(|| {
-            ApiError::not_found(format!("Conn environment {environment} not found"))
-        })?;
+        let i = idb::get(env.instance_id)
+            .await?
+            .ok_or_else(|| environment_not_found(&environment))?;
         if i.status != idb::status::ACTIVE {
-            return Err(ApiError::conflict(
-                "conn.environment_unavailable",
+            return Err(ApiError::refusal(
+                &ENVIRONMENT_UNAVAILABLE,
                 format!("instance {} is {}", i.id, i.status),
             ));
         }
@@ -627,8 +615,8 @@ async fn instance_session(
             &operations::instances::instance_key(i.id),
             &[operations::transfer::TRANSFER],
         ) {
-            return Err(ApiError::conflict(
-                "conn.environment_unavailable",
+            return Err(ApiError::refusal(
+                &ENVIRONMENT_UNAVAILABLE,
                 format!("instance {} is transferring", i.id),
             ));
         }
@@ -651,26 +639,21 @@ async fn instance_session(
         Ok(Answer::Started(op, held))
     })
     .await?;
+    let read_again = || ApiError::refusal(&SESSION_PENDING, "read again");
     match started {
         Answer::Held(env, held) => {
-            let token = held
-                .token
-                .ok_or_else(|| ApiError::conflict("conn.session_pending", "read again"))?;
+            let token = held.token.ok_or_else(read_again)?;
             let env_id = env.environment_id.as_deref().unwrap_or(&environment);
-            Ok(no_store_session_response(env_id, &env.url, &token))
+            Ok(held_session_response(env_id, &env.url, &token))
         }
         Answer::Running(id) => {
-            let id = id
-                .parse()
-                .map_err(|_| ApiError::conflict("conn.session_pending", "read again"))?;
-            let op = db::get_operation(id)
-                .await?
-                .ok_or_else(|| ApiError::conflict("conn.session_pending", "read again"))?;
-            Ok(accepted(op))
+            let id = id.parse().map_err(|_| read_again())?;
+            let op = db::get_operation(id).await?.ok_or_else(read_again)?;
+            pending_session_response(op)
         }
         Answer::Started(op, held) => {
             operations::run(state, op.clone(), move |s| ops::hold(s, held));
-            Ok(accepted(op))
+            pending_session_response(op)
         }
     }
 }

@@ -177,6 +177,28 @@ class PlannerTests(unittest.TestCase):
                 self.assertEqual(result.releases, [])
                 self.assertTrue(result.swamp)
 
+    def test_the_typescript_contract_plans_no_orbit_check(self):
+        for path in ("contracts/typescript/src/bridge.ts", "contracts/typescript/README.md"):
+            with self.subTest(path):
+                result = plan(self.workspace, None, {path})
+                self.assertEqual((result.packages, result.releases, result.swamp, result.docs), ([], [], False, False))
+
+    def test_contract_prose_plans_swamp_only(self):
+        # orbit-gateway-operations is a root member under contracts/; its provenance tests and
+        # releases nothing, as the contracts README does not.
+        crate = self.root / "head/contracts/gateway-operations"
+        crate.mkdir(parents=True)
+        (crate / "Cargo.toml").write_text('[package]\nname = "orbit-gateway-operations"\n')
+        self.workspace.paths["orbit-gateway-operations"] = "contracts/gateway-operations"
+        self.workspace.normal["orbit-gateway-operations"] = {"orbit-gateway"}
+        for path in ("contracts/gateway-operations/PROVENANCE.md", "contracts/README.md"):
+            with self.subTest(path):
+                result = plan(self.workspace, None, {path})
+                self.assertEqual((result.packages, result.releases, result.docs), ([], [], False))
+                self.assertTrue(result.swamp)
+        result = plan(self.workspace, None, {"contracts/gateway-operations/src/lib.rs"})
+        self.assertIn("orbit-gateway", result.releases)
+
     def test_fixtures_in_inline_test_modules_run_tests_without_a_release(self):
         source = self.workspace.root / "crates/gateway/lib.rs"
         source.write_text(source.read_text() + (

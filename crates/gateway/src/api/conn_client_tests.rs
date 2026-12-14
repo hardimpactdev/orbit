@@ -206,7 +206,8 @@ fn openapi_describes_the_held_session_contract() {
         json!(["string", "null"])
     );
 
-    // Each error status names exactly the codes its handler answers with (`conn.rs`, `Locks::claim_revoking`).
+    // Each error status names exactly the codes its handler answers with (`conn.rs`, `Locks::claim_revoking`). The
+    // held-session read's codes come from its shared definition instead (`defined_operations_are_the_published_ones`).
     let codes = |path: &str, method: &str, status: &str| -> Vec<String> {
         let description = openapi["paths"][path][method]["responses"][status]["description"]
             .as_str()
@@ -220,19 +221,7 @@ fn openapi_describes_the_held_session_contract() {
     };
     let register = "/api/v1/conn/environments";
     let unregister = "/api/v1/conn/environments/{environment}";
-    let session = "/api/v1/conn/environments/{environment}/session";
     for (path, method, status, expected) in [
-        (
-            session,
-            "get",
-            "409",
-            &[
-                "conn.admin_session_expired",
-                "conn.environment_unavailable",
-                "conn.session_pending",
-            ][..],
-        ),
-        (session, "get", "502", &["conn.session_failed"]),
         (
             unregister,
             "delete",
@@ -241,7 +230,7 @@ fn openapi_describes_the_held_session_contract() {
                 "conn.environment_is_instance",
                 "conn.session_pending",
                 "node.busy",
-            ],
+            ][..],
         ),
         (unregister, "delete", "502", &["conn.revoke_failed"]),
         (
@@ -261,6 +250,64 @@ fn openapi_describes_the_held_session_contract() {
             codes(path, method, status),
             expected,
             "{method} {path} {status}"
+        );
+    }
+}
+
+/// Each operation the Gateway registers from `orbit-gateway-operations` is the one `docs/openapi.json` publishes: the
+/// same `operationId`, method and path, the same statuses, and each fixed header. The Gateway registers it under that
+/// method and path, and offers it as an MCP tool exactly when the definition allows one.
+#[laravel::test(app = crate::app::testing)]
+async fn defined_operations_are_the_published_ones(_app: laravel::Application) {
+    let openapi: Value =
+        serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
+    for defined in orbit_gateway_operations::OPERATIONS {
+        let published = &openapi["paths"][defined.path][defined.method.openapi_key()];
+        assert_eq!(
+            published["operationId"], defined.operation_id,
+            "{}",
+            defined.name
+        );
+        let statuses: Vec<String> = defined
+            .responses
+            .iter()
+            .map(|r| r.status.to_string())
+            .collect();
+        let documented: Vec<String> = published["responses"]
+            .as_object()
+            .expect("responses")
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(documented, statuses, "{} statuses", defined.name);
+        for response in defined.responses {
+            for fixed in response.headers {
+                let header =
+                    &published["responses"][response.status.to_string()]["headers"][fixed.name];
+                assert!(
+                    header.is_object(),
+                    "{} {} publishes {}",
+                    defined.name,
+                    response.status,
+                    fixed.name
+                );
+            }
+        }
+
+        let registered = crate::api::catalogue()
+            .iter()
+            .find(|op| op.name == defined.name)
+            .unwrap_or_else(|| panic!("{} is registered", defined.name));
+        assert_eq!(
+            (registered.method.as_str(), registered.path.as_str()),
+            (defined.method.as_str(), defined.path),
+            "{}",
+            defined.name
+        );
+        assert_eq!(
+            registered.tool, !defined.auth.http_only,
+            "{} is an MCP tool exactly when its definition allows one",
+            defined.name
         );
     }
 }
@@ -740,6 +787,51 @@ async fn scripted_host() -> (String, Host) {
     (format!("http://127.0.0.1:{port}"), host)
 }
 
+/// The handler's answer is one its shared definition documents: Conn's own decoder reads it as a documented success or
+/// a documented refusal with the code the body names, and a success carries each fixed header its status documents.
+fn assert_defined_answer(path: &str, status: StatusCode, headers: &header::HeaderMap, body: &[u8]) {
+    use orbit_gateway_operations::{Reply, conn_environment_session as session, operation_show};
+
+    fn erase<T>(reply: Reply<T>) -> Reply<()> {
+        match reply {
+            Reply::Answer(_) => Reply::Answer(()),
+            Reply::Refusal(code, error) => Reply::Refusal(code, error),
+        }
+    }
+
+    let (defined, reply) = if path.starts_with("/api/v1/operations/") {
+        let reply =
+            operation_show::decode(status.as_u16(), body).unwrap_or_else(|e| panic!("{path}: {e}"));
+        (&operation_show::OPERATION, erase(reply))
+    } else {
+        let reply = session::Answer::decode(status.as_u16(), body)
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+        if let Reply::Answer(answer) = &reply {
+            assert_eq!(answer.status(), status.as_u16(), "{path}");
+        }
+        (&session::OPERATION, erase(reply))
+    };
+    match reply {
+        Reply::Answer(()) => {
+            let documented = defined
+                .response(status.as_u16())
+                .expect("documented status");
+            for fixed in documented.headers {
+                assert_eq!(
+                    headers.get(fixed.name).and_then(|v| v.to_str().ok()),
+                    Some(fixed.value),
+                    "{path} {status}: {}",
+                    fixed.name
+                );
+            }
+        }
+        Reply::Refusal(code, error) => {
+            assert_eq!(code.status, status.as_u16(), "{path}");
+            assert_eq!(code.code, error.error.code, "{path}");
+        }
+    }
+}
+
 /// `actual` is `expected` once the values minted per run are taken from `expected`: an Operation's id, timestamps
 /// and row ids (each checked for its form first), and an error's message (checked to be text). Everything else, the
 /// status and every key included, must be the contract's.
@@ -829,7 +921,9 @@ fn held_session_answers_match_the_shared_contract_fixture() {
         const TABLET: [u8; 4] = [10, 44, 0, 14];
         let get_as = async |ip: [u8; 4], path: &str| {
             let response = app.get(path).with_ip(ip).await;
-            let body: Value = serde_json::from_str(&response.text()).expect("JSON");
+            let text = response.text();
+            assert_defined_answer(path, response.status(), response.headers(), text.as_bytes());
+            let body: Value = serde_json::from_str(&text).expect("JSON");
             (response.status(), body)
         };
         let access_changing = || {

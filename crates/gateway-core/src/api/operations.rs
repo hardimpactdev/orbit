@@ -16,7 +16,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{ApiError, ApiResult, accepted, data, decode_cursor, encode_cursor, page, page_limit};
+use orbit_gateway_operations::{
+    NOT_FOUND, OperationRecord, OperationStatus, ProgressPhase, operation_show,
+};
+
+use super::{
+    ApiError, ApiResult, accepted, data, decode_cursor, defined_answer, encode_cursor, page,
+    page_limit,
+};
 use crate::db::{self, Operation, OperationFilter, OperationSummary, Status};
 
 /// Minimum seconds a caller waits before reading a running Operation again.
@@ -28,7 +35,7 @@ const COMPACT_INPUT_MAX_STR_BYTES: usize = 512;
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("operation:list", "/operations", list);
-    route.get("operation:show", "/operations/{id}", show);
+    route.defined(&operation_show::OPERATION, show);
     route.post("operation:cancel", "/operations/{operation}/cancel", cancel);
 }
 
@@ -122,20 +129,57 @@ fn view_at(op: Operation, now: DateTime<Utc>) -> Value {
     v
 }
 
-/// The Operation as `operation:show` shows it (`gw:operation_show.rs:299-405`): compact scalar-only
-/// [`public_input`], [`poll_after_seconds`], and `progress` phases.
-pub fn summary(op: Operation, progress: Vec<Value>) -> Value {
-    summary_at(op, progress, Utc::now())
+/// The Operation as a `202 Accepted` of an operation defined in `orbit-gateway-operations` shows it: the shared
+/// [`OperationRecord`] with full [`public_input`] and no `progress`.
+///
+/// # Errors
+///
+/// None today: every stored Operation fits the shared record. The `Result` keeps the caller's signature.
+pub fn accepted_record(op: Operation) -> ApiResult<OperationRecord> {
+    let input = public_input(&op);
+    Ok(operation_record(op, input, None, Utc::now()))
 }
 
-fn summary_at(op: Operation, progress: Vec<Value>, now: DateTime<Utc>) -> Value {
+/// The Operation as `operation:show` shows it (`gw:operation_show.rs:299-405`): the shared [`OperationRecord`] with
+/// compact scalar-only [`public_input`], [`poll_after_seconds`], and the stored `progress` phases.
+fn summary_at(op: Operation, progress: Vec<ProgressPhase>, now: DateTime<Utc>) -> OperationRecord {
     let input = compact_input(public_input(&op));
-    let poll = poll_after_seconds(op.status, op.created_at, now);
-    let mut v = json!(op);
-    v["input"] = input;
-    v["poll_after_seconds"] = json!(poll);
-    v["progress"] = json!(progress);
-    v
+    operation_record(op, input, Some(progress), now)
+}
+
+/// The shared wire record of `op` with its public `input` view. `input` and the stored `result` keep whatever JSON
+/// value the Operation's kind stores.
+fn operation_record(
+    op: Operation,
+    input: Value,
+    progress: Option<Vec<ProgressPhase>>,
+    now: DateTime<Utc>,
+) -> OperationRecord {
+    OperationRecord {
+        poll_after_seconds: poll_after_seconds(op.status, op.created_at, now),
+        id: op.id.to_string(),
+        node: op.node,
+        kind: op.kind,
+        input,
+        status: match op.status {
+            Status::Queued => OperationStatus::Queued,
+            Status::Running => OperationStatus::Running,
+            Status::Succeeded => OperationStatus::Succeeded,
+            Status::Failed => OperationStatus::Failed,
+            Status::Cancelled => OperationStatus::Cancelled,
+        },
+        result: op.result.unwrap_or(Value::Null),
+        error: op.error,
+        error_code: op.error_code,
+        created_at: timestamp(op.created_at),
+        finished_at: op.finished_at.map(timestamp),
+        progress,
+    }
+}
+
+/// A timestamp as the Gateway writes it everywhere else (chrono's serde form: RFC 3339, UTC, `Z`).
+fn timestamp(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
 }
 
 /// A list row: the [`OperationSummary`] (no input or result) plus [`poll_after_seconds`].
@@ -197,8 +241,13 @@ async fn list_page(q: ListQuery) -> ApiResult {
     Ok(page(items, next))
 }
 
-async fn show(Path(id): Path<String>) -> ApiResult {
-    Ok(data(record(&id).await?))
+async fn show(Path(id): Path<String>) -> ApiResult<Response> {
+    let record = record(&id).await?;
+    Ok(defined_answer(
+        &operation_show::OPERATION,
+        200,
+        data(record).0,
+    ))
 }
 
 async fn cancel(state: Inject<crate::AppState>, Path(id): Path<String>) -> ApiResult<Response> {
@@ -226,14 +275,14 @@ async fn cancel(state: Inject<crate::AppState>, Path(id): Path<String>) -> ApiRe
 }
 
 /// The Operation as `operation:show` shows it, with its compact input, backoff, and progress.
-async fn record(id: &str) -> ApiResult<Value> {
+async fn record(id: &str) -> ApiResult<OperationRecord> {
     let op = find(id).await?;
     let progress = crate::operations::progress::list(op.id).await?;
-    Ok(summary(op, progress))
+    Ok(summary_at(op, progress, Utc::now()))
 }
 
 async fn find(id: &str) -> ApiResult<Operation> {
-    let not_found = || ApiError::not_found(format!("operation {id} not found"));
+    let not_found = || ApiError::refusal(&NOT_FOUND, format!("operation {id} not found"));
     let uuid: Uuid = id.parse().map_err(|_| not_found())?;
     db::get_operation(uuid).await?.ok_or_else(not_found)
 }
@@ -337,6 +386,42 @@ mod tests {
         assert_eq!(public_input(&db_destroy), json!({"slug": "pg"}));
     }
 
+    /// The shared record keeps the Gateway's timestamp form and public, redacted input, and answers the body every other
+    /// `202 Accepted` answers ([`view`]) for any stored input and result, an array result included.
+    #[test]
+    fn the_shared_record_answers_the_accepted_view_for_every_stored_shape() {
+        let now = Utc::now();
+        let mut op = sample(
+            crate::operations::conn::HOLD,
+            json!({"held_id": 1, "consumer": "phone", "consumer_identity": "Bearer secret12345678"}),
+            now,
+            Status::Succeeded,
+        );
+        op.result = Some(json!({"instance_id": 1}));
+        let record = accepted_record(op.clone()).unwrap();
+        assert_eq!(json!(record.created_at), json!(op.created_at));
+        assert_eq!(json!(record.finished_at), json!(op.finished_at));
+        assert_eq!(record.input, json!({"held_id": 1, "consumer": "phone"}));
+        assert_eq!(record.poll_after_seconds, None);
+        assert_eq!(record.progress, None);
+        assert_eq!(json!(record), view(op.clone()));
+
+        for (input, result) in [
+            (
+                json!({"kind": "instance.destroy"}),
+                Some(json!([{"name": "drain", "seconds": 0.5}])),
+            ),
+            (json!("Bearer secret12345678"), Some(json!("ok"))),
+            (json!({}), None),
+        ] {
+            op.input = input;
+            op.result = result;
+            let record = json!(accepted_record(op.clone()).unwrap());
+            assert_eq!(record, view(op.clone()));
+            assert!(!record.to_string().contains("secret12345678"), "{record}");
+        }
+    }
+
     #[laravel::test(app = crate::testing::testing)]
     async fn operation_show_returns_compact_summary_and_growing_backoff(app: Application) {
         let s = state(&app).await;
@@ -395,6 +480,174 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["poll_after_seconds"], Value::Null);
+    }
+
+    /// The body `operation:show` answered before the shared contract: the stored Operation with its compact public
+    /// input, backoff and stored phases.
+    fn previous_show(op: &Operation, progress: Value) -> Value {
+        let mut v = json!(op);
+        v["input"] = compact_input(public_input(op));
+        v["poll_after_seconds"] = json!(poll_after_seconds(op.status, op.created_at, Utc::now()));
+        v["progress"] = progress;
+        v
+    }
+
+    /// Every Operation the Gateway stored answers the body it answered before the shared contract, through the shared
+    /// type: an object, an array (a teardown report) or a scalar input or result, and a phase state the contract does not
+    /// list, keep their stored value, still redacted.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn operation_show_answers_every_stored_shape_as_before(app: Application) {
+        let s = state(&app).await;
+        let show = async |op: &Operation| {
+            let (status, body) = call(
+                &s,
+                Method::GET,
+                &format!("/api/v1/operations/{}", op.id),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["data"].clone()
+        };
+
+        let mut fits = sample(
+            "instance.deploy",
+            json!({"instance_id": 1, "note": "Bearer secret12345678"}),
+            Utc::now(),
+            Status::Running,
+        );
+        db::insert_operation(&fits).await.unwrap();
+        let order = format!("{}.0", fits.id);
+        for (phase, state) in [("checkout", "done"), ("steps", "paused")] {
+            let report = orbit_proto::Progress {
+                order: order.clone(),
+                phase: phase.into(),
+                state: state.into(),
+                seconds: None,
+                detail: None,
+            };
+            assert!(
+                crate::operations::progress::record("n1", &report)
+                    .await
+                    .unwrap(),
+                "a new sender's {state} phase is kept"
+            );
+        }
+        let phases = json!([
+            {"phase": "checkout", "state": "done", "seconds": null},
+            {"phase": "steps", "state": "paused", "seconds": null},
+        ]);
+        let shown = show(&fits).await;
+        assert_eq!(shown, previous_show(&fits, phases.clone()));
+        assert_eq!(shown["input"]["note"], "Bearer [REDACTED]");
+
+        fits.status = Status::Succeeded;
+        fits.finished_at = Some(Utc::now());
+        fits.result = Some(json!({"release": 3}));
+        db::finish_operation(&fits).await.unwrap();
+        assert_eq!(show(&fits).await, previous_show(&fits, phases));
+
+        let mut teardown = sample(
+            "node.action",
+            json!({"kind": "instance.destroy"}),
+            Utc::now(),
+            Status::Running,
+        );
+        db::insert_operation(&teardown).await.unwrap();
+        teardown.status = Status::Succeeded;
+        teardown.finished_at = Some(Utc::now());
+        teardown.result = Some(json!([{"name": "drain", "seconds": 0.5}]));
+        db::finish_operation(&teardown).await.unwrap();
+        assert_eq!(show(&teardown).await, previous_show(&teardown, json!([])));
+
+        let scalar = sample(
+            "node.action",
+            json!("Bearer secret12345678"),
+            Utc::now(),
+            Status::Running,
+        );
+        db::insert_operation(&scalar).await.unwrap();
+        let shown = show(&scalar).await;
+        assert_eq!(shown, previous_show(&scalar, json!([])));
+        assert_eq!(shown["input"], "Bearer [REDACTED]");
+    }
+
+    /// `contracts/gateway-operations/tests/operation-show-node-action.json`: `operation:show` answers of `node.action`
+    /// Operations whose stored input or result is not an object, read by the contract crate, Conn and the TypeScript
+    /// bridge.
+    const NODE_ACTION_ANSWERS: &str = include_str!(
+        "../../../../contracts/gateway-operations/tests/operation-show-node-action.json"
+    );
+
+    /// The Gateway answers each shared `node.action` fixture byte for byte from a stored Operation (an array teardown
+    /// report, a scalar input, a phase state the contract does not list), and the shared definition reads it.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn operation_show_answers_the_shared_node_action_fixtures(app: Application) {
+        let s = state(&app).await;
+        let fixtures: Value = serde_json::from_str(NODE_ACTION_ANSWERS).unwrap();
+        let stored_inputs = [
+            ("teardown", json!({"kind": "instance.destroy"})),
+            ("scalar_input", json!("Bearer secret12345678")),
+        ];
+        for (case, stored_input) in stored_inputs {
+            let expected = &fixtures[case]["answer"];
+            let shown = &expected["data"];
+            let at = |field: &str| {
+                shown[field]
+                    .as_str()
+                    .unwrap()
+                    .parse::<DateTime<Utc>>()
+                    .unwrap()
+            };
+            let mut op = sample(
+                "node.action",
+                stored_input,
+                at("created_at"),
+                Status::Running,
+            );
+            op.id = shown["id"].as_str().unwrap().parse().unwrap();
+            db::insert_operation(&op).await.unwrap();
+            for phase in shown["progress"].as_array().unwrap() {
+                let report = orbit_proto::Progress {
+                    order: format!("{}.0", op.id),
+                    phase: phase["phase"].as_str().unwrap().into(),
+                    state: phase["state"].as_str().unwrap().into(),
+                    seconds: None,
+                    detail: None,
+                };
+                assert!(
+                    crate::operations::progress::record("n1", &report)
+                        .await
+                        .unwrap(),
+                    "{case}"
+                );
+            }
+            op.status = Status::Succeeded;
+            op.finished_at = Some(at("finished_at"));
+            op.result = Some(shown["result"].clone());
+            db::finish_operation(&op).await.unwrap();
+
+            let (status, body) = call(
+                &s,
+                Method::GET,
+                &format!("/api/v1/operations/{}", op.id),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            assert_eq!(&body, expected, "{case}: the shared fixture");
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let Ok(orbit_gateway_operations::Reply::Answer(read)) =
+                operation_show::decode(200, &bytes)
+            else {
+                panic!("{case}: the shared definition reads the answer");
+            };
+            assert_eq!(
+                (&read.input, &read.result),
+                (&shown["input"], &shown["result"]),
+                "{case}"
+            );
+        }
     }
 
     #[laravel::test(app = crate::testing::testing)]

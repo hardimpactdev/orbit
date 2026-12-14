@@ -1,0 +1,120 @@
+#!/bin/sh
+# Proves the TypeScript bridge contract matches docs/openapi.json, offline.
+#
+#   contracts/typescript/check.sh      # needs node 24 and `bun install --frozen-lockfile` here once
+#
+# 1. The export on disk is the export of docs/openapi.json (sha256 and bytes).
+# 2. tsc: the derived types accept the document's examples and reject the shapes tests/types.ts
+#    marks with @ts-expect-error, including calling the denied held session.
+# 3. node --test: calls go through the bridge's /api/send to https://gateway.orbit; the shared
+#    contracts/conn-session.json Operation answers decode; denied and unknown operations never
+#    send; incompatible answers are refused without echoing them.
+# 4. Negative, in temp copies (never in the checkout):
+#    a. any change to the document fails --check on the digest;
+#    b. retyping Operation.created_at to an integer, re-exported, fails tsc exactly on the two
+#       document examples in tests/types.ts (the shared conn.session_hold answers);
+#    c. an access_token in the Operation schema makes operation-show ineligible: the export refuses;
+#    d. a document without operation-show fails the export;
+#    e. operation-show without `"x-orbit-http-only": false` (absent, true, or not a boolean) fails
+#       the export;
+#    f. an export.mjs that lists conn-environment-session as eligible fails the export.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+doc="$here/../../docs/openapi.json"
+tsc="$here/node_modules/.bin/tsc"
+[ -x "$tsc" ] || { echo "check: run 'bun install --frozen-lockfile' in contracts/typescript first" >&2; exit 1; }
+work=$(mktemp -d "${TMPDIR:-/tmp}/ts-bridge-contract.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+say() { printf '== %s\n' "$*"; }
+fail() { printf 'check: %s\n' "$*" >&2; exit 1; }
+
+say "1. export is current"
+node "$here/export.mjs" --check
+
+say "2. type check"
+"$tsc" -p "$here"
+echo "   ok"
+
+say "3. runtime"
+node --test "$here/tests/bridge.test.mjs" >"$work/test.log" 2>&1 || { cat "$work/test.log"; fail "runtime tests failed"; }
+grep -E '^ℹ (pass|fail) ' "$work/test.log" | sed 's/^/   /'
+
+# copy <name>: the package without node_modules (linked) and a mutable copy of the document.
+copy() {
+  mkdir -p "$work/$1"
+  (cd "$here" && tar --exclude=node_modules -cf - .) | (cd "$work/$1" && tar -xf -)
+  ln -s "$here/node_modules" "$work/$1/node_modules"
+  cp "$doc" "$work/$1/openapi.json"
+}
+edit() { # edit <copy> <python body using `doc`>
+  python3 -I -c "
+import json, sys
+path = sys.argv[1]
+doc = json.load(open(path))
+$2
+open(path, 'w').write(json.dumps(doc, indent=2, ensure_ascii=True) + '\n')
+" "$work/$1/openapi.json"
+}
+exporter() { node "$work/$1/export.mjs" --document "$work/$1/openapi.json" --out "$work/$1/gateway-bridge.export.ts" "$@"; }
+
+say "4a. a changed document fails the digest check"
+copy a
+edit a 'doc["info"]["version"] = "0.1.1"'
+if exporter a --check >"$work/a.log" 2>&1; then fail "a changed document passed --check"; fi
+grep -q "is not the export of the document" "$work/a.log" || { cat "$work/a.log"; fail "4a failed for another reason"; }
+echo "   refused: $(grep -o 'pinned [0-9a-f]*, document [0-9a-f]*' "$work/a.log")"
+
+say "4b. a retyped field fails type checking on the document's examples"
+copy b
+edit b 'doc["components"]["schemas"]["Operation"]["properties"]["created_at"] = {"type": "integer"}'
+exporter b >/dev/null
+if (cd "$work/b" && "$tsc" -p .) >"$work/b.log" 2>&1; then fail "a retyped schema type checked"; fi
+lines=$(grep 'error TS' "$work/b.log" | sed -n 's/^\([^(]*\)(\([0-9]*\),[0-9]*): error TS1360: .*/\1:\2/p' | sort -u | tr '\n' ' ')
+expected="tests/types.ts:$(grep -n 'conn_session_hold_succeeded.value satisfies' "$here/tests/types.ts" | cut -d: -f1) tests/types.ts:$(grep -n 'conn_session_hold_failed.value satisfies' "$here/tests/types.ts" | cut -d: -f1) "
+[ "$lines" = "$expected" ] && [ "$(grep -c 'error TS' "$work/b.log")" = 2 ] ||
+  { cat "$work/b.log"; fail "4b expected exactly [${expected% }] to fail, got [${lines% }]"; }
+echo "   tsc refused exactly: ${lines% }"
+grep -m1 -A1 'error TS' "$work/b.log" | sed 's/^/     /'
+
+say "4c. a secret-shaped field makes operation-show ineligible"
+copy c
+edit c 'doc["components"]["schemas"]["Operation"]["properties"]["access_token"] = {"type": "string"}'
+if exporter c >"$work/c.log" 2>&1; then fail "an operation with access_token was exported"; fi
+grep -q "operation-show is not eligible for the scoped bridge: answer carries access_token" "$work/c.log" ||
+  { cat "$work/c.log"; fail "4c failed for another reason"; }
+echo "   refused: $(cat "$work/c.log")"
+
+say "4d. a document without operation-show fails the export"
+copy d
+edit d 'del doc["paths"]["/api/v1/operations/{id}"]'
+if exporter d >"$work/d.log" 2>&1; then fail "a document without operation-show exported"; fi
+grep -q "does not serve operation-show" "$work/d.log" || { cat "$work/d.log"; fail "4d failed for another reason"; }
+echo "   refused: $(cat "$work/d.log")"
+
+say "4e. operation-show must publish x-orbit-http-only false"
+show='doc["paths"]["/api/v1/operations/{id}"]["get"]'
+for case in 'absent:del '"$show"'["x-orbit-http-only"]' \
+            'marked:'"$show"'["x-orbit-http-only"] = True' \
+            'not a boolean:'"$show"'["x-orbit-http-only"] = "false"'; do
+  want=${case%%:*}
+  copy e
+  edit e "${case#*:}"
+  if exporter e >"$work/e.log" 2>&1; then fail "operation-show exported with x-orbit-http-only $want"; fi
+  grep -q "operation-show is not eligible for the scoped bridge: .*x-orbit-http-only.*" "$work/e.log" &&
+    grep -q "$want" "$work/e.log" || { cat "$work/e.log"; fail "4e ($want) failed for another reason"; }
+  echo "   refused: $(cat "$work/e.log")"
+  rm -rf "$work/e"
+done
+
+say "4f. listing the held session as eligible fails the export"
+copy f
+sed 's/^const ELIGIBLE = \["operation-show"\];$/const ELIGIBLE = ["operation-show", "conn-environment-session"];/' \
+  "$here/export.mjs" >"$work/f/export.mjs"
+grep -q '"conn-environment-session"\];$' "$work/f/export.mjs" || fail "4f could not list the session as eligible"
+if exporter f >"$work/f.log" 2>&1; then fail "conn-environment-session was exported as eligible"; fi
+grep -q "conn-environment-session is not eligible for the scoped bridge: marked x-orbit-http-only" "$work/f.log" ||
+  { cat "$work/f.log"; fail "4f failed for another reason"; }
+echo "   refused: $(cat "$work/f.log")"
+
+say "typescript bridge contract checks passed"

@@ -1,13 +1,16 @@
-//! The pin holds, every operation of the release 2214 list is generated or marked unsupported,
-//! and generated operations build requests and decode the Gateway's answers.
+//! The pin holds, every operation of the release 2214 list is generated, defined in Rust
+//! (`contract`) or marked unsupported, generated operations build requests and decode the
+//! Gateway's answers, and the Rust definitions Conn adopted decode the shared session fixture.
 
 use conn_gateway_api::ops::{
-    ConnEnvironmentSession, ConnEnvironmentSessionSuccess, ConnEnvironmentUnregister, ConnMe,
-    ConnMeProfile, ConnProfileCreate, ConnProfileList, ConnProfileSettingsPatch,
-    ConnProfileSettingsShow, OPERATION_IDS, OperationShow, RealtimeAuth, RealtimeShow,
-    UNSUPPORTED_OPERATION_IDS,
+    CONTRACT_OPERATION_IDS, ConnEnvironmentUnregister, ConnMe, ConnMeProfile, ConnProfileCreate,
+    ConnProfileList, ConnProfileSettingsPatch, ConnProfileSettingsShow, OPERATION_IDS,
+    OperationCancel, RealtimeAuth, RealtimeShow, UNSUPPORTED_OPERATION_IDS,
 };
 use conn_gateway_api::{AuthKind, DecodeError, GatewayOperation, Method, OPENAPI_SHA256, types};
+use orbit_gateway_operations::{
+    ErrorCode, OperationStatus, Reply, conn_environment_session as session, operation_show as show,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -15,7 +18,8 @@ use sha2::{Digest, Sha256};
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 /// The 46 operations `operations.txt` listed at release 2214 (nckrtl/conn#227). None may leave
-/// without a decision: each is generated or marked unsupported with its reason.
+/// without a decision: each is generated, read with its Rust definition (`contract`), or marked
+/// unsupported with its reason.
 const RELEASE_2214: [&str; 46] = [
     "conn-environment-cleanup",
     "conn-environment-list",
@@ -129,17 +133,38 @@ fn digest_matches_orbits_document() {
 #[test]
 fn every_release_2214_operation_is_generated_or_unsupported() {
     let mut decided: Vec<&str> = OPERATION_IDS.to_vec();
+    decided.extend(CONTRACT_OPERATION_IDS);
     decided.extend(UNSUPPORTED_OPERATION_IDS.iter().map(|(id, _)| *id));
     decided.sort_unstable();
     assert_eq!(
         decided, RELEASE_2214,
-        "no operation is dropped or added silently"
+        "no operation is dropped, added or listed twice silently"
     );
     assert_eq!(
-        (OPERATION_IDS.len(), UNSUPPORTED_OPERATION_IDS.len()),
-        (16, 30),
-        "generated and unsupported"
+        (
+            OPERATION_IDS.len(),
+            CONTRACT_OPERATION_IDS.len(),
+            UNSUPPORTED_OPERATION_IDS.len()
+        ),
+        (14, 2, 30),
+        "generated, Rust contract and unsupported"
     );
+    assert_eq!(
+        CONTRACT_OPERATION_IDS,
+        [
+            session::OPERATION.operation_id,
+            show::OPERATION.operation_id
+        ],
+        "the held-session read's two operations are the Rust definitions"
+    );
+    for id in CONTRACT_OPERATION_IDS {
+        assert!(
+            orbit_gateway_operations::OPERATIONS
+                .iter()
+                .any(|op| op.operation_id == *id),
+            "{id} is defined in orbit-gateway-operations"
+        );
+    }
     for (id, reason) in UNSUPPORTED_OPERATION_IDS {
         assert!(!reason.is_empty(), "{id} says why");
     }
@@ -163,29 +188,30 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
 
 #[test]
 fn builds_requests() {
-    let op = OperationShow {
-        id: "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81".to_owned(),
+    let op = OperationCancel {
+        operation: "9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81".to_owned(),
     };
-    assert_eq!(OperationShow::METHOD, Method::Get, "method");
+    assert_eq!(OperationCancel::METHOD, Method::Post, "method");
     assert_eq!(
-        OperationShow::PATH_TEMPLATE,
-        "/api/v1/operations/{id}",
+        OperationCancel::PATH_TEMPLATE,
+        "/api/v1/operations/{operation}/cancel",
         "template"
     );
     assert_eq!(
         op.path_and_query(),
-        "/api/v1/operations/9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81",
+        "/api/v1/operations/9d6b1e5c-4a3f-4a1b-9f0e-6d2c3f5a7b81/cancel",
         "path"
     );
-    assert!(op.body().is_none(), "a GET sends no body");
     assert_eq!(ConnMe.path(), "/api/v1/conn/me", "no parameters");
+    assert!(ConnMe.body().is_none(), "a GET sends no body");
 
-    let session = ConnEnvironmentSession {
+    let unregister = ConnEnvironmentUnregister {
         environment: "env 1/x".to_owned(),
+        body: None,
     };
     assert_eq!(
-        session.path(),
-        "/api/v1/conn/environments/env%201%2Fx/session",
+        unregister.path(),
+        "/api/v1/conn/environments/env%201%2Fx",
         "encoded"
     );
 
@@ -209,8 +235,7 @@ fn every_route_authenticates_the_wireguard_peer() {
     for auth in [
         ConnMe::AUTH,
         ConnMeProfile::AUTH,
-        ConnEnvironmentSession::AUTH,
-        OperationShow::AUTH,
+        OperationCancel::AUTH,
         RealtimeAuth::AUTH,
         RealtimeShow::AUTH,
     ] {
@@ -445,8 +470,8 @@ fn realtime_auth_asks_for_replay_and_decodes_the_grant() {
     );
 }
 
-/// `contracts/conn-session.json`: the held session and the `conn.session_hold` Operation decode and re-encode
-/// without losing a field, `error_code` included.
+/// `contracts/conn-session.json`: the held session and the `conn.session_hold` Operation decode with
+/// the Rust definitions and re-encode without losing a field, `error_code` and `progress` included.
 #[test]
 fn conn_environment_session_decodes_the_held_and_operation_contract() {
     let contract = contract("conn-session.json");
@@ -455,56 +480,94 @@ fn conn_environment_session_decodes_the_held_and_operation_contract() {
     };
     let answer = |case: &str| bytes(&contract[case]["answer"]);
 
-    match ConnEnvironmentSession::decode_success(status("held"), &answer("held")) {
-        Ok(ConnEnvironmentSessionSuccess::Status200(held)) => assert_eq!(
-            serde_json::to_value(held).expect("re-encodes"),
-            contract["held"]["answer"],
-            "held keeps every field"
-        ),
-        other => panic!("CONTRACT conn-environment-session held: {other:?}"),
-    }
-    match ConnEnvironmentSession::decode_success(status("pending"), &answer("pending")) {
-        Ok(ConnEnvironmentSessionSuccess::Status202(pending)) => assert_eq!(
-            serde_json::to_value(pending).expect("re-encodes"),
-            contract["pending"]["answer"],
-            "pending keeps every field"
-        ),
-        other => panic!("CONTRACT conn-environment-session pending: {other:?}"),
+    for case in ["held", "pending"] {
+        match session::Answer::decode(status(case), &answer(case)) {
+            Ok(Reply::Answer(decoded)) => {
+                assert_eq!(decoded.status(), status(case), "{case} status");
+                assert_eq!(
+                    decoded.to_body(),
+                    contract[case]["answer"],
+                    "{case} keeps every field"
+                );
+            }
+            other => panic!("CONTRACT conn-environment-session {case}: {other:?}"),
+        }
     }
     for case in ["succeeded", "failed"] {
-        let shown = OperationShow::decode_success(status(case), &answer(case))
-            .unwrap_or_else(|error| panic!("CONTRACT operation-show {case}: {error}"));
-        assert!(shown.data.progress.is_empty(), "{case}: no phases reported");
-        // The generated type leaves an empty optional `progress` out when it encodes.
-        let mut expected = contract[case]["answer"].clone();
-        expected["data"]
-            .as_object_mut()
-            .expect("data")
-            .remove("progress");
+        let shown = match show::decode(status(case), &answer(case)) {
+            Ok(Reply::Answer(shown)) => shown,
+            other => panic!("CONTRACT operation-show {case}: {other:?}"),
+        };
         assert_eq!(
-            serde_json::to_value(&shown).expect("re-encodes"),
-            expected,
+            shown.progress.as_deref(),
+            Some(&[][..]),
+            "{case}: no phases reported"
+        );
+        assert_eq!(
+            json!({ "data": shown }),
+            contract[case]["answer"],
             "{case} keeps every field"
         );
     }
-    let failed = OperationShow::decode_success(status("failed"), &answer("failed"))
-        .expect("CONTRACT operation-show failed");
+    let Ok(Reply::Answer(failed)) = show::decode(status("failed"), &answer("failed")) else {
+        panic!("CONTRACT operation-show failed");
+    };
+    assert_eq!(failed.status, OperationStatus::Failed, "failed");
     assert_eq!(
-        failed.data.error_code.as_deref(),
+        failed.error_code.as_deref(),
         Some("conn.environment_asleep"),
         "a failed Operation carries its code"
     );
 }
 
-/// Every documented failure of `conn-environment-session` and `conn-environment-unregister` decodes as
-/// `ErrorResponse` with the fixture's code; an undocumented status is refused. `contracts/check-gateway-api.sh`
-/// step 5d expects exactly this test to fail, on `session_failed`, when the document drops the session's 502.
+/// Every documented failure of `conn-environment-session` decodes with its Rust definition as the
+/// listed code, and `conn-environment-unregister`'s with the generated `ErrorResponse`; an
+/// undocumented status is refused. This checks the Rust decoder, not the document:
+/// `tests/contract.rs` compares the document with the definition. A definition without the
+/// session's 502 fails here with `CONTRACT conn-environment-session session_failed: undocumented
+/// status 502`.
 #[test]
 fn conn_environment_session_decodes_every_documented_failure() {
     let contract = contract("conn-session.json");
-    let decoded = |case: &str, error: Result<types::ErrorResponse, DecodeError>| {
-        let error = error
-            .unwrap_or_else(|error| panic!("CONTRACT conn-environment-session {case}: {error}"));
+    let status = |case: &str| {
+        u16::try_from(contract[case]["status"].as_u64().expect("status")).expect("u16")
+    };
+    let cases: [(&str, ErrorCode); 4] = [
+        ("session_pending", session::SESSION_PENDING),
+        ("environment_unavailable", session::ENVIRONMENT_UNAVAILABLE),
+        ("admin_session_expired", session::ADMIN_SESSION_EXPIRED),
+        ("session_failed", session::SESSION_FAILED),
+    ];
+    for (case, expected) in cases {
+        let answer = &contract[case]["answer"];
+        match session::Answer::decode(status(case), &bytes(answer)) {
+            Ok(Reply::Refusal(code, body)) => {
+                assert_eq!(*code, expected, "{case}");
+                assert_eq!(
+                    (code.status, code.code),
+                    (
+                        status(case),
+                        answer["error"]["code"].as_str().expect("code")
+                    ),
+                    "{case}: the fixture's status and code"
+                );
+                assert_eq!(body.error.code, code.code, "{case}");
+            }
+            Ok(Reply::Answer(answer)) => {
+                panic!(
+                    "CONTRACT conn-environment-session {case}: a success {}",
+                    answer.status()
+                )
+            }
+            Err(error) => panic!("CONTRACT conn-environment-session {case}: {error}"),
+        }
+    }
+    for case in ["unregister_session_pending", "unregister_revoke_failed"] {
+        let error = ConnEnvironmentUnregister::decode_error(
+            status(case),
+            &bytes(&contract[case]["answer"]),
+        )
+        .unwrap_or_else(|error| panic!("CONTRACT conn-environment-unregister {case}: {error}"));
         assert_eq!(
             error.error.code,
             contract[case]["answer"]["error"]["code"]
@@ -512,47 +575,17 @@ fn conn_environment_session_decodes_every_documented_failure() {
                 .expect("code"),
             "{case}"
         );
-    };
-    let status = |case: &str| {
-        u16::try_from(contract[case]["status"].as_u64().expect("status")).expect("u16")
-    };
-    for case in [
-        "session_pending",
-        "environment_unavailable",
-        "admin_session_expired",
-        "session_failed",
-    ] {
-        decoded(
-            case,
-            ConnEnvironmentSession::decode_error(status(case), &bytes(&contract[case]["answer"])),
-        );
-    }
-    for case in ["unregister_session_pending", "unregister_revoke_failed"] {
-        decoded(
-            case,
-            ConnEnvironmentUnregister::decode_error(
-                status(case),
-                &bytes(&contract[case]["answer"]),
-            ),
-        );
     }
     let failed = bytes(&contract["session_failed"]["answer"]);
     for status in [500, 503] {
         assert!(
             matches!(
-                ConnEnvironmentSession::decode_error(status, &failed),
-                Err(DecodeError::UnexpectedStatus(s)) if s == status
+                session::Answer::decode(status, &failed),
+                Err(orbit_gateway_operations::DecodeError::UndocumentedStatus(s)) if s == status
             ),
             "{status} is not documented"
         );
     }
-    assert!(
-        matches!(
-            ConnEnvironmentSession::decode_success(409, &failed),
-            Err(DecodeError::UnexpectedStatus(409))
-        ),
-        "an error status is not a success"
-    );
 }
 
 #[test]

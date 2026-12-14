@@ -1,0 +1,17 @@
+{
+  "name": "@orbit/gateway-bridge-contract",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Typed Orbit Gateway calls through Conn's scoped orbit.gateway Desktop bridge, derived from docs/openapi.json.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "export": "node export.mjs",
+    "check": "sh check.sh"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

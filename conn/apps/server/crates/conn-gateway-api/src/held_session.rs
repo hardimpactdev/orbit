@@ -3,12 +3,20 @@
 //! The machine does no I/O and keeps no clock. A transport asks it what to do next, does that,
 //! and reports back with the current monotonic [`Instant`]:
 //!
-//! 1. `GET /api/v1/conn/environments/{environment}/session` ([`ConnEnvironmentSession`]).
+//! 1. `GET /api/v1/conn/environments/{environment}/session` ([`session::OPERATION`]).
 //! 2. `200`: a held session. It is checked and returned.
 //! 3. `202`: a `conn.session_hold` Operation. The machine follows that Operation by its UUID
-//!    ([`OperationShow`]) until it ends. On success it reads the session again (step 1).
+//!    ([`show::OPERATION`]) until it ends. On success it reads the session again (step 1).
 //! 4. `409 conn.session_pending`: wait [`PENDING_INTERVAL`], then read again (step 1).
 //! 5. Anything else ends the read with a [`HoldError`].
+//!
+//! Both operations, their answers by status, their error codes and their wire types are the
+//! Rust definitions in `contracts/gateway-operations` (`orbit-gateway-operations`), the same
+//! values the Gateway answers from and its OpenAPI document is exported from. Nothing here is
+//! generated. A documented status whose code the definition does not list (the Gateway's
+//! middleware can answer `403 peer.identity_unknown` on any route) still ends the read by its
+//! status, with the checked code, exactly as a listed one does; only the definition's own
+//! `409 conn.session_pending` is retried.
 //!
 //! One deadline covers the whole read, requests and waits included: [`MAX_DEADLINE`] or the
 //! caller's shorter limit. Nothing resets it, and no count of Operations caps the read. Each
@@ -28,9 +36,12 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use crate::ops::{ConnEnvironmentSession, ConnEnvironmentSessionSuccess, OperationShow};
-use crate::types::{ConnHeldSession, ErrorResponse, Operation, OperationStatus};
-use crate::{AuthKind, DecodeError, GatewayOperation, Method};
+use orbit_gateway_operations::{
+    self as contract, DecodeError, OperationRecord, OperationStatus, Reply,
+    conn_environment_session as session, operation_show as show,
+};
+
+use crate::{AuthKind, Method, encode_component};
 
 /// The longest a read may take, requests and waits included.
 pub const MAX_DEADLINE: Duration = Duration::from_secs(60);
@@ -41,8 +52,18 @@ pub const PENDING_INTERVAL: Duration = Duration::from_secs(2);
 pub const MAX_POLL_AFTER: Duration = Duration::from_secs(15);
 /// The Operation kind that issues a held session.
 pub const HOLD_KIND: &str = "conn.session_hold";
+/// The phase states a hold Operation may report. `operation:show` passes on any state a node
+/// reports; this read ends on any other one, as it ends on an unknown Operation status.
+pub const HOLD_PHASE_STATES: [&str; 6] = [
+    "running",
+    "done",
+    "skipped",
+    "failed",
+    "interrupted",
+    "cancelled",
+];
 /// The one conflict code the machine retries.
-pub const SESSION_PENDING: &str = "conn.session_pending";
+pub const SESSION_PENDING: &str = session::SESSION_PENDING.code;
 
 /// The environment whose held session is read, and what the caller already knows about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +74,7 @@ pub struct HoldTarget {
 
 impl HoldTarget {
     /// A target for `environment_id`. `None` when the id is empty or holds whitespace or
-    /// control characters. The generated operation percent-encodes it in the path.
+    /// control characters. The request percent-encodes it in the path.
     pub fn new(environment_id: impl Into<String>) -> Option<Self> {
         let environment_id = environment_id.into();
         let usable = !environment_id.is_empty()
@@ -174,7 +195,7 @@ impl fmt::Display for ErrorCode {
 /// up after `timeout`: the time left of the read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayRequest {
-    /// The generated operation's `operationId`.
+    /// The operation's `operationId`.
     pub operation_id: &'static str,
     pub method: Method,
     pub auth: AuthKind,
@@ -184,15 +205,54 @@ pub struct GatewayRequest {
 }
 
 impl GatewayRequest {
-    fn of<O: GatewayOperation>(operation: &O, timeout: Duration) -> Self {
+    /// A request for `operation`, its one path parameter set to `value`.
+    fn of(operation: &'static contract::Operation, value: &str, timeout: Duration) -> Self {
         Self {
-            operation_id: O::ID,
-            method: O::METHOD,
-            auth: O::AUTH,
-            path_and_query: operation.path_and_query(),
+            operation_id: operation.operation_id,
+            method: method(operation.method),
+            auth: auth(operation.auth),
+            path_and_query: path(operation, value),
             timeout,
         }
     }
+}
+
+/// The method as this crate names it.
+const fn method(method: contract::Method) -> Method {
+    match method {
+        contract::Method::Get => Method::Get,
+        contract::Method::Post => Method::Post,
+        contract::Method::Put => Method::Put,
+        contract::Method::Patch => Method::Patch,
+        contract::Method::Delete => Method::Delete,
+    }
+}
+
+/// How the transport identifies the caller. Every access the definitions name admits a
+/// registered WireGuard peer by its address; the grant checks are the Gateway's. None of them
+/// takes a bearer.
+const fn auth(auth: contract::Auth) -> AuthKind {
+    match auth.access {
+        contract::Access::Public
+        | contract::Access::WireGuardPeer
+        | contract::Access::ServingNodeGrant => AuthKind::WireGuardPeer,
+    }
+}
+
+/// The operation's path with its one path parameter percent-encoded in place.
+fn path(operation: &contract::Operation, value: &str) -> String {
+    let encoded = encode_component(value);
+    let mut path = operation.path.to_owned();
+    for parameter in operation.parameters {
+        let location = match parameter {
+            contract::Parameter::Component { location, .. } => *location,
+            contract::Parameter::Path { .. } => contract::Location::Path,
+        };
+        if location == contract::Location::Path {
+            path = path.replace(&format!("{{{}}}", parameter.name()), &encoded);
+        }
+    }
+    path
 }
 
 /// What the transport does next.
@@ -245,7 +305,8 @@ pub enum Malformed {
     ErrorCode,
     /// The Operation's `id` is not a UUID.
     OperationId,
-    /// An Operation's `input` or `result` field has the wrong type.
+    /// An Operation's `input` or `result` is not an object, one of their fields has the wrong
+    /// type, or a phase reports a state not in [`HOLD_PHASE_STATES`].
     OperationField,
     /// A `202` named an Operation this read already followed to success.
     OperationRepeated,
@@ -454,7 +515,7 @@ impl HeldSessionFlow {
     }
 
     /// The answer to the last [`Step::Send`]: its status and body. The body is decoded with the
-    /// generated decoders and dropped; it never reaches an error.
+    /// operations' Rust definitions and dropped; it never reaches an error.
     pub fn on_response(&mut self, now: Instant, status: u16, body: &[u8]) -> Step {
         match std::mem::replace(&mut self.state, State::Done) {
             State::Reading => self.session_answer(now, status, body),
@@ -479,10 +540,11 @@ impl HeldSessionFlow {
             return self.fail(HoldError::TimedOut { operation_id: None });
         }
         self.state = State::Reading;
-        let operation = ConnEnvironmentSession {
-            environment: self.target.environment_id.clone(),
-        };
-        Step::Send(GatewayRequest::of(&operation, remaining))
+        Step::Send(GatewayRequest::of(
+            &session::OPERATION,
+            &self.target.environment_id,
+            remaining,
+        ))
     }
 
     fn read_operation(&mut self, now: Instant, followed: Followed) -> Step {
@@ -492,11 +554,9 @@ impl HeldSessionFlow {
                 operation_id: Some(followed.id),
             });
         }
-        let operation = OperationShow {
-            id: followed.id.as_str().to_owned(),
-        };
+        let request = GatewayRequest::of(&show::OPERATION, followed.id.as_str(), remaining);
         self.state = State::Following(followed);
-        Step::Send(GatewayRequest::of(&operation, remaining))
+        Step::Send(request)
     }
 
     /// Waits `wait` and then goes to `next`, or times out when no time would be left after it.
@@ -513,49 +573,45 @@ impl HeldSessionFlow {
     }
 
     fn session_answer(&mut self, now: Instant, status: u16, body: &[u8]) -> Step {
-        if ConnEnvironmentSession::SUCCESS_STATUSES.contains(&status) {
-            return match ConnEnvironmentSession::decode_success(status, body) {
-                Ok(ConnEnvironmentSessionSuccess::Status200(held)) => {
-                    let result = self.held(status, held.data);
-                    self.state = State::Done;
-                    Step::Done(result)
-                }
-                Ok(ConnEnvironmentSessionSuccess::Status202(pending)) => {
-                    self.started(now, status, pending.0.data)
-                }
-                Err(error) => self.fail(decode_failure(Stage::Session, error)),
-            };
+        let stage = Stage::Session;
+        let refusal = match session::Answer::decode(status, body) {
+            Ok(Reply::Answer(session::Answer::Held(held))) => {
+                let result = self.held(status, held);
+                self.state = State::Done;
+                return Step::Done(result);
+            }
+            Ok(Reply::Answer(session::Answer::Pending(pending))) => {
+                return self.started(now, status, *pending);
+            }
+            Ok(Reply::Refusal(code, _)) => Refusal::Listed(code),
+            Err(error) => match refused(stage, error) {
+                Ok(refusal) => refusal,
+                Err(error) => return self.fail(error),
+            },
+        };
+        // Only the definition's own `409 conn.session_pending` is read again.
+        if matches!(refusal, Refusal::Listed(code) if *code == session::SESSION_PENDING) {
+            return self.wait(now, PENDING_INTERVAL, State::Pausing);
         }
-        let error = match refusal(Stage::Session, status, body, |status, body| {
-            ConnEnvironmentSession::decode_error(status, body)
-        }) {
+        let code = match refusal.code(stage, status) {
             Ok(code) => code,
             Err(error) => return self.fail(error),
         };
-        match status {
-            409 if error.as_str() == SESSION_PENDING => {
-                self.wait(now, PENDING_INTERVAL, State::Pausing)
-            }
-            403 => self.fail(HoldError::Denied {
-                stage: Stage::Session,
-                code: error,
-            }),
-            404 => self.fail(HoldError::NotFound {
-                stage: Stage::Session,
-                code: error,
-            }),
-            409 => self.fail(HoldError::Conflict { code: error }),
-            502 => self.fail(HoldError::UpstreamFailed { code: error }),
-            _ => self.fail(HoldError::Refused {
-                stage: Stage::Session,
+        self.fail(match status {
+            403 => HoldError::Denied { stage, code },
+            404 => HoldError::NotFound { stage, code },
+            409 => HoldError::Conflict { code },
+            502 => HoldError::UpstreamFailed { code },
+            _ => HoldError::Refused {
+                stage,
                 status,
-                code: error,
-            }),
-        }
+                code,
+            },
+        })
     }
 
     /// A `202`: the Gateway started (or is running) a hold Operation.
-    fn started(&mut self, now: Instant, status: u16, operation: Operation) -> Step {
+    fn started(&mut self, now: Instant, status: u16, operation: OperationRecord) -> Step {
         let Some(id) = OperationId::parse(&operation.id) else {
             return self.fail(malformed(Stage::Operation, status, Malformed::OperationId));
         };
@@ -597,27 +653,32 @@ impl HeldSessionFlow {
         status: u16,
         body: &[u8],
     ) -> Step {
-        if !OperationShow::SUCCESS_STATUSES.contains(&status) {
-            let code = match refusal(Stage::Operation, status, body, |status, body| {
-                OperationShow::decode_error(status, body)
-            }) {
-                Ok(code) => code,
+        let stage = Stage::Operation;
+        let answer = match show::decode(status, body) {
+            Ok(Reply::Answer(operation)) => Ok(operation),
+            Ok(Reply::Refusal(code, _)) => Err(Refusal::Listed(code)),
+            Err(error) => match refused(stage, error) {
+                Ok(refusal) => Err(refusal),
                 Err(error) => return self.fail(error),
-            };
-            let stage = Stage::Operation;
-            return self.fail(match status {
-                403 => HoldError::Denied { stage, code },
-                404 => HoldError::NotFound { stage, code },
-                _ => HoldError::Refused {
-                    stage,
-                    status,
-                    code,
-                },
-            });
-        }
-        let operation = match OperationShow::decode_success(status, body) {
-            Ok(shown) => shown.0.data,
-            Err(error) => return self.fail(decode_failure(Stage::Operation, error)),
+            },
+        };
+        let operation = match answer {
+            Ok(operation) => operation,
+            Err(refusal) => {
+                let code = match refusal.code(stage, status) {
+                    Ok(code) => code,
+                    Err(error) => return self.fail(error),
+                };
+                return self.fail(match status {
+                    403 => HoldError::Denied { stage, code },
+                    404 => HoldError::NotFound { stage, code },
+                    _ => HoldError::Refused {
+                        stage,
+                        status,
+                        code,
+                    },
+                });
+            }
         };
         if operation.id != followed.id.as_str() {
             return self.fail(HoldError::Mismatch {
@@ -654,16 +715,29 @@ impl HeldSessionFlow {
         now: Instant,
         status: u16,
         followed: Followed,
-        operation: &Operation,
+        operation: &OperationRecord,
     ) -> Step {
+        // Whatever the status, a hold's result is an object or null and its phases are known.
+        let phases = operation.progress.as_deref().unwrap_or_default();
+        if !(operation.result.is_null() || operation.result.is_object())
+            || phases
+                .iter()
+                .any(|phase| !HOLD_PHASE_STATES.contains(&phase.state.as_str()))
+        {
+            return self.fail(malformed(
+                Stage::Operation,
+                status,
+                Malformed::OperationField,
+            ));
+        }
         match operation.status {
             OperationStatus::Queued | OperationStatus::Running => {
                 let wait = poll_delay(operation.poll_after_seconds);
                 self.wait(now, wait, State::Polling(followed))
             }
             OperationStatus::Succeeded => {
-                if let Some(result) = &operation.result {
-                    match destination(result) {
+                if !operation.result.is_null() {
+                    match destination(&operation.result) {
                         Ok((instance_id, consumer)) => {
                             if conflicts(instance_id.as_ref(), followed.instance_id.as_ref()) {
                                 return self.fail(HoldError::Mismatch {
@@ -700,8 +774,8 @@ impl HeldSessionFlow {
         }
     }
 
-    fn held(&self, status: u16, held: ConnHeldSession) -> Result<HeldSession, HoldError> {
-        let ConnHeldSession {
+    fn held(&self, status: u16, held: contract::HeldSession) -> Result<HeldSession, HoldError> {
+        let contract::HeldSession {
             access_token,
             environment_id,
             expires_at,
@@ -746,11 +820,45 @@ fn malformed(stage: Stage, status: u16, reason: Malformed) -> HoldError {
     }
 }
 
-/// A decode failure without serde's message.
+/// A refusal at a documented error status. Its body, `message` and `details` are dropped.
+#[derive(Debug, Clone)]
+enum Refusal {
+    /// A code the definition lists for the status, such as [`session::SESSION_PENDING`].
+    Listed(&'static contract::ErrorCode),
+    /// A well-formed code the definition does not list for the status. It ends the read by its
+    /// status like a listed one, and is never retried.
+    Unlisted(ErrorCode),
+}
+
+impl Refusal {
+    /// The code to keep. A listed code is well-formed by definition.
+    fn code(self, stage: Stage, status: u16) -> Result<ErrorCode, HoldError> {
+        match self {
+            Self::Listed(code) => {
+                ErrorCode::parse(code.code).ok_or(malformed(stage, status, Malformed::ErrorCode))
+            }
+            Self::Unlisted(code) => Ok(code),
+        }
+    }
+}
+
+/// A decode error: a refusal with an unlisted but well-formed code, or the failure that ends
+/// the read. An ill-formed code is [`Malformed::ErrorCode`] and is dropped.
+fn refused(stage: Stage, error: DecodeError) -> Result<Refusal, HoldError> {
+    match error {
+        DecodeError::UndocumentedCode(status, code) => ErrorCode::parse(&code)
+            .map(Refusal::Unlisted)
+            .ok_or(malformed(stage, status, Malformed::ErrorCode)),
+        other => Err(decode_failure(stage, other)),
+    }
+}
+
+/// A decode failure without serde's message, the body or the code.
 fn decode_failure(stage: Stage, error: DecodeError) -> HoldError {
     match error {
-        DecodeError::UnexpectedStatus(status) => HoldError::UnexpectedStatus { stage, status },
-        DecodeError::Json { status, error } => {
+        DecodeError::UndocumentedStatus(status) => HoldError::UnexpectedStatus { stage, status },
+        DecodeError::UndocumentedCode(status, _) => malformed(stage, status, Malformed::ErrorCode),
+        DecodeError::Body(status, error) => {
             use serde_json::error::Category;
             let category = match error.classify() {
                 Category::Syntax => JsonCategory::Syntax,
@@ -771,21 +879,10 @@ fn decode_failure(stage: Stage, error: DecodeError) -> HoldError {
     }
 }
 
-/// The validated code of a documented error answer. Its `message` is dropped.
-fn refusal(
-    stage: Stage,
-    status: u16,
-    body: &[u8],
-    decode: impl FnOnce(u16, &[u8]) -> Result<ErrorResponse, DecodeError>,
-) -> Result<ErrorCode, HoldError> {
-    let answer = decode(status, body).map_err(|error| decode_failure(stage, error))?;
-    ErrorCode::parse(&answer.error.code).ok_or(malformed(stage, status, Malformed::ErrorCode))
-}
-
-/// `instance_id` and `consumer` from an Operation's input or result, when present.
-fn destination(
-    fields: &serde_json::Map<String, serde_json::Value>,
-) -> Result<(Option<i64>, Option<String>), Malformed> {
+/// `instance_id` and `consumer` from an Operation's input or result object, when present. Anything
+/// but an object is malformed.
+fn destination(fields: &serde_json::Value) -> Result<(Option<i64>, Option<String>), Malformed> {
+    let fields = fields.as_object().ok_or(Malformed::OperationField)?;
     let instance_id = match fields.get("instance_id") {
         None | Some(serde_json::Value::Null) => None,
         Some(value) => Some(value.as_i64().ok_or(Malformed::OperationField)?),
@@ -803,9 +900,8 @@ fn conflicts<T: PartialEq>(seen: Option<&T>, known: Option<&T>) -> bool {
 }
 
 /// `poll_after_seconds` from 1 to 15, else [`PENDING_INTERVAL`].
-fn poll_delay(poll_after_seconds: Option<i64>) -> Duration {
+fn poll_delay(poll_after_seconds: Option<u64>) -> Duration {
     poll_after_seconds
-        .and_then(|seconds| u64::try_from(seconds).ok())
         .map(Duration::from_secs)
         .filter(|wait| !wait.is_zero() && *wait <= MAX_POLL_AFTER)
         .unwrap_or(PENDING_INTERVAL)

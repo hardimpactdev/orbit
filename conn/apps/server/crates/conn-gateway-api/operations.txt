@@ -2,6 +2,12 @@
 # The generator writes types and ops only for the plain ids, so a change to a route Conn does not
 # use never breaks Conn's build. One id per line; `#` starts a comment.
 #
+# `contract <id>` names an operation Conn reads with its Rust definition in
+# contracts/gateway-operations (orbit-gateway-operations), the one the Gateway answers from and
+# exports to docs/openapi.json. Nothing is generated for it. The generator fails when the
+# document does not serve it at the definition's method and path, and tests/contract.rs checks
+# the published statuses and shapes against the definition.
+#
 # `unsupported <id>  # reason` keeps an id the 46-operation list of release 2214 had, which Orbit's
 # document (docs/openapi.json) does not serve. Nothing is generated for it, the generator fails
 # once the document serves it again, and the reason says whether Conn code still calls it.
@@ -9,7 +15,6 @@
 
 # Served by docs/openapi.json, same method and path as in release 2214:
 conn-environment-register
-conn-environment-session
 conn-environment-unregister
 conn-me
 conn-me-profile
@@ -24,8 +29,12 @@ realtime-show    # /api/v1/realtime
 task-insights    # /api/v1/task-insights
 
 # Served by docs/openapi.json at another path or parameter than in release 2214:
-operation-show   # GET /api/v1/operations/{id} (a UUID); was {operation}, an integer
 realtime-auth    # POST /api/v1/realtime/auth; was /api/v1/broadcasting/auth
+
+# Defined in Rust in contracts/gateway-operations and served by docs/openapi.json. The held-session
+# read (src/held_session.rs) uses these definitions:
+contract conn-environment-session # GET /api/v1/conn/environments/{environment}/session, as in release 2214
+contract operation-show           # GET /api/v1/operations/{id} (a UUID); was {operation}, an integer
 
 # Not served by docs/openapi.json. Conn code still calls these: real gaps.
 unsupported conn-managed-ack        # GAP: conn-server managed/gateway.rs posts /conn/managed/ack

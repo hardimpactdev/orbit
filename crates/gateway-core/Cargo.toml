@@ -10,6 +10,7 @@ orbit-command = { path = "../command" }
 orbit-extension = { path = "../extension" }
 orbit-proto = { path = "../proto" }
 orbit-redact = { path = "../redact" }
+orbit-gateway-operations.workspace = true
 anyhow.workspace = true
 async-nats.workspace = true
 axum.workspace = true

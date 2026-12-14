@@ -5,8 +5,8 @@
 
 use chrono::Utc;
 use futures::StreamExt;
+use orbit_gateway_operations::ProgressPhase;
 use orbit_proto::{Progress, subject};
-use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
@@ -48,6 +48,7 @@ pub async fn record(node: &str, p: &Progress) -> Result<bool> {
         return Ok(false);
     };
     let fits = |s: &str| (1..=96).contains(&s.len()) && !s.bytes().any(|b| b.is_ascii_control());
+    // A state the shared contract does not name yet is kept too: `operation:show` answers it as reported.
     if !fits(&p.phase) || !fits(&p.state) {
         return Ok(false);
     }
@@ -73,25 +74,27 @@ pub async fn record(node: &str, p: &Progress) -> Result<bool> {
     .await
 }
 
-/// The Operation's phases in the order they started: `{phase, state, seconds}`.
-pub async fn list(id: Uuid) -> Result<Vec<Value>> {
+/// The Operation's phases in the order they started, with the state each last reported.
+pub async fn list(id: Uuid) -> Result<Vec<ProgressPhase>> {
     sql("SELECT phase, state, seconds FROM operation_progress WHERE operation_id = ?1 ORDER BY position")?
         .bind(id.to_string())
         .select()
         .await?
         .iter()
         .map(|r| {
-            Ok(json!({
-                "phase": r.try_get::<String>(0)?,
-                "state": r.try_get::<String>(1)?,
-                "seconds": r.try_get::<Option<f64>>(2)?,
-            }))
+            Ok(ProgressPhase {
+                phase: r.try_get(0)?,
+                state: r.try_get(1)?,
+                seconds: r.try_get(2)?,
+            })
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::db::Status;
     use crate::operations;
@@ -141,11 +144,11 @@ mod tests {
         );
         let phases = list(op.id).await.unwrap();
         assert_eq!(
-            phases,
-            [
-                json!({"phase": "container", "state": "done", "seconds": 1.5}),
-                json!({"phase": "checkout", "state": "running", "seconds": 1.5}),
-            ]
+            json!(phases),
+            json!([
+                {"phase": "container", "state": "done", "seconds": 1.5},
+                {"phase": "checkout", "state": "running", "seconds": 1.5},
+            ])
         );
     }
 
@@ -180,7 +183,7 @@ mod tests {
                 .await
                 .unwrap()
                 .into_iter()
-                .map(|p| (p["phase"].clone(), p["state"].clone()))
+                .map(|p| (json!(p.phase), json!(p.state)))
                 .collect();
             assert_eq!(
                 states,

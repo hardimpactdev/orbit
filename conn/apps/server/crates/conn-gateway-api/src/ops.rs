@@ -3,11 +3,10 @@
 //! One struct per Gateway operation in `operations.txt`.
 
 /// sha256 of the Gateway document this code comes from (`openapi.source`).
-pub const OPENAPI_SHA256: &str = "5b43ef58903e68c1580653b7a02ddaa7eeab1ffb607aeb48d409f0a0fbd14ee5";
+pub const OPENAPI_SHA256: &str = "ee96d5f4507905c7531bad85741c7c0505380b9cc3852215e022024eb7a3df32";
 /// The `operationId` of every generated operation.
 pub const OPERATION_IDS: &[&str] = &[
     "conn-environment-register",
-    "conn-environment-session",
     "conn-environment-unregister",
     "conn-me",
     "conn-me-profile",
@@ -17,11 +16,15 @@ pub const OPERATION_IDS: &[&str] = &[
     "conn-profile-settings-show",
     "instance-wake",
     "operation-cancel",
-    "operation-show",
     "project-list",
     "realtime-auth",
     "realtime-show",
     "task-insights",
+];
+/// Operations Conn reads with their Rust definitions in `orbit-gateway-operations` (`contract` in operations.txt). Nothing is generated for them.
+pub const CONTRACT_OPERATION_IDS: &[&str] = &[
+    "conn-environment-session",
+    "operation-show",
 ];
 /// Operations Conn used that the Gateway document does not serve: `(operationId, why)`. Nothing is generated for them.
 pub const UNSUPPORTED_OPERATION_IDS: &[(&str, &str)] = &[
@@ -110,64 +113,6 @@ impl crate::GatewayOperation for ConnEnvironmentRegister {
     ) -> Result<Self::Success, crate::DecodeError> {
         match status {
             200 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`GET /api/v1/conn/environments/{environment}/session`: Read a held Conn Server session
-#[derive(Debug, Clone)]
-pub struct ConnEnvironmentSession {
-    /// Conn Server environment identifier recorded on an Instance.
-    pub environment: String,
-}
-/// A 2xx answer of [`ConnEnvironmentSession`], by status.
-#[derive(Debug, Clone)]
-pub enum ConnEnvironmentSessionSuccess {
-    Status200(Box<crate::types::ConnEnvironmentSessionResponse200>),
-    Status202(Box<crate::types::ConnEnvironmentSessionResponse202>),
-}
-impl crate::GatewayOperation for ConnEnvironmentSession {
-    const ID: &'static str = "conn-environment-session";
-    const METHOD: crate::Method = crate::Method::Get;
-    const PATH_TEMPLATE: &'static str = "/api/v1/conn/environments/{environment}/session";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[200, 202];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409, 502];
-    type Body = crate::NoBody;
-    type Success = ConnEnvironmentSessionSuccess;
-    type Error = crate::types::ErrorResponse;
-    fn path(&self) -> String {
-        format!(
-            "/api/v1/conn/environments/{}/session", crate ::encode_component(& self
-            .environment)
-        )
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        None
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            200 => {
-                crate::decode_json(status, body)
-                    .map(|value| ConnEnvironmentSessionSuccess::Status200(
-                        Box::new(value),
-                    ))
-            }
-            202 => {
-                crate::decode_json(status, body)
-                    .map(|value| ConnEnvironmentSessionSuccess::Status202(
-                        Box::new(value),
-                    ))
-            }
             _ => Err(crate::DecodeError::UnexpectedStatus(status)),
         }
     }
@@ -524,44 +469,6 @@ impl crate::GatewayOperation for OperationCancel {
     ) -> Result<Self::Success, crate::DecodeError> {
         match status {
             202 => crate::decode_json(status, body),
-            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
-        }
-    }
-}
-///`GET /api/v1/operations/{id}`: Show an Operation
-#[derive(Debug, Clone)]
-pub struct OperationShow {
-    /// Operation UUID.
-    pub id: String,
-}
-impl crate::GatewayOperation for OperationShow {
-    const ID: &'static str = "operation-show";
-    const METHOD: crate::Method = crate::Method::Get;
-    const PATH_TEMPLATE: &'static str = "/api/v1/operations/{id}";
-    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
-    const SUCCESS_STATUSES: &'static [u16] = &[200];
-    const ERROR_STATUSES: &'static [u16] = &[403, 404];
-    type Body = crate::NoBody;
-    type Success = crate::types::OperationShowResponse;
-    type Error = crate::types::ErrorResponse;
-    fn path(&self) -> String {
-        format!("/api/v1/operations/{}", crate ::encode_component(& self.id))
-    }
-    fn query(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
-    }
-    fn body(&self) -> Option<&Self::Body> {
-        None
-    }
-    fn decode_success(
-        status: u16,
-        body: &[u8],
-    ) -> Result<Self::Success, crate::DecodeError> {
-        match status {
-            200 => crate::decode_json(status, body),
             _ => Err(crate::DecodeError::UnexpectedStatus(status)),
         }
     }

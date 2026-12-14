@@ -149,6 +149,37 @@ impl<'a> Api<'a> {
         self.route.delete(uri, handler)
     }
 
+    /// Registers an operation defined in `orbit-gateway-operations`: its name, method and route come from `defined`,
+    /// so the Gateway answers the route the shared contract describes. Whether it is an MCP tool stays the Gateway's
+    /// choice ([`Api::http_only`]); the Gateway's tests check that choice against `defined.auth`.
+    ///
+    /// # Panics
+    ///
+    /// When this registry's prefix and the definition's route do not make the definition's full path.
+    #[track_caller]
+    pub fn defined<H: Handler<T>, T: 'static>(
+        &mut self,
+        defined: &'static orbit_gateway_operations::Operation,
+        handler: H,
+    ) -> &mut Route {
+        let uri = defined.route();
+        assert_eq!(
+            format!("{}{uri}", self.prefix),
+            defined.path,
+            "{} is registered under its defined path",
+            defined.name
+        );
+        let (name, method) = (defined.name, http_method(defined.method));
+        self.record(name, method, uri);
+        match defined.method {
+            orbit_gateway_operations::Method::Get => self.route.get(uri, handler),
+            orbit_gateway_operations::Method::Post => self.route.post(uri, handler),
+            orbit_gateway_operations::Method::Put => self.route.put(uri, handler),
+            orbit_gateway_operations::Method::Patch => self.route.patch(uri, handler),
+            orbit_gateway_operations::Method::Delete => self.route.delete(uri, handler),
+        }
+    }
+
     /// Keeps the operation `name` off MCP: it stays an HTTP route, with no tool.
     ///
     /// # Panics
@@ -236,5 +267,16 @@ impl<'a> Api<'a> {
             audit: true,
             tool_input: None,
         });
+    }
+}
+
+/// The HTTP method of a defined operation.
+fn http_method(method: orbit_gateway_operations::Method) -> Method {
+    match method {
+        orbit_gateway_operations::Method::Get => Method::GET,
+        orbit_gateway_operations::Method::Post => Method::POST,
+        orbit_gateway_operations::Method::Put => Method::PUT,
+        orbit_gateway_operations::Method::Patch => Method::PATCH,
+        orbit_gateway_operations::Method::Delete => Method::DELETE,
     }
 }

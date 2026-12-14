@@ -311,7 +311,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual((checker.get("working-directory"), checker["env"]), (".", {"CI": "true"}))
         self.assertIn("contracts/check-gateway-api.sh --no-negative", checker["run"])
         self.assertIn("pipefail", checker["run"])
-        self.assertIn("for dir in . conn conn/apps/server; do", api["Install the pinned toolchains"]["run"])
+        # contracts/ too: step 0 builds the exporter there with that workspace's pin.
+        self.assertIn("for dir in . contracts conn conn/apps/server; do", api["Install the pinned toolchains"]["run"])
         self.assertIn("monorepo/check.py api-drift", api["Operations against docs/openapi.json (report)"]["run"])
         self.assertNotIn("--manifest-path crates/conn-gateway-api", (WORKFLOWS / "conn-checks.yml").read_text())
         steps = {step.get("name"): step for step in jobs["contracts"]["steps"]}
@@ -320,6 +321,14 @@ class WorkflowTests(unittest.TestCase):
                       steps["Install the pinned toolchains"]["run"])
         for name in ("fmt", "clippy", "test"):
             self.assertEqual(steps[name]["working-directory"], "contracts", name)
+        # The exporter's offline shape proofs: after the tests, the locked crates fetched first.
+        names = list(steps)
+        shape = steps["Exporter shape proofs (contracts/gateway-openapi/check-shape.sh)"]
+        self.assertLess(names.index("test"), names.index(shape["name"]))
+        self.assertEqual((shape["working-directory"], shape["env"]), ("contracts", {"CI": "true"}))
+        self.assertLess(shape["run"].index("cargo fetch --locked"), shape["run"].index("gateway-openapi/check-shape.sh"))
+        self.assertIn("pipefail", shape["run"])
+        self.assertTrue((ROOT / "contracts/gateway-openapi/check-shape.sh").exists())
         self.assertIn("contracts/check_boundaries.py", steps["Cargo dependency boundaries"]["run"])
         self.assertIn("contracts/test_check_boundaries.py", steps["Boundary check unit tests"]["run"])
         self.assertIn("contracts", jobs["checks"]["needs"])
@@ -332,6 +341,28 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue((ROOT / script).exists(), script)
         self.assertEqual(self.jobs["conn-checks"]["with"]["contracts"],
                          "${{ needs.plan.outputs.conn_contracts == 'true' }}")
+
+    def test_the_typescript_contract_runs_in_the_panels_lane(self):
+        document = load("conn-checks.yml")
+        self.assertIn("typescript", document["on"]["workflow_call"]["inputs"])
+        panels = document["jobs"]["panels"]
+        self.assertIn("inputs.typescript", panels["if"])
+        steps = {step.get("name"): step for step in panels["steps"]}
+        step = steps["TypeScript bridge contract"]
+        self.assertEqual(step["if"], "inputs.typescript")
+        self.assertIn("monorepo/check.py typescript", step["run"])
+        self.assertIn('CONN_BUN="$(command -v bun)"', step["run"])
+        # The lane's pinned Bun and Node 24, installed before the step.
+        order = [s.get("name") for s in panels["steps"]]
+        bun = next(s for s in panels["steps"] if str(s.get("uses", "")).startswith("oven-sh/setup-bun@"))
+        node = next(s for s in panels["steps"] if str(s.get("uses", "")).startswith("actions/setup-node@"))
+        self.assertEqual(bun["with"]["bun-version-file"], "conn/apps/gpui/panels/tasks/package.json")
+        self.assertEqual(str(node["with"]["node-version"]), "24")
+        self.assertLess(max(panels["steps"].index(node), panels["steps"].index(bun)),
+                        order.index("TypeScript bridge contract"))
+        self.assertIn("inputs.typescript", document["jobs"]["checks"]["steps"][0]["env"]["WANT_PANELS"])
+        self.assertEqual(self.jobs["conn-checks"]["with"]["typescript"],
+                         "${{ needs.plan.outputs.conn_typescript == 'true' }}")
 
     def test_overlay_browser_tests_are_required_on_ubuntu_only(self):
         steps = {s.get("name"): s for s in load("conn-checks.yml")["jobs"]["panels"]["steps"]}

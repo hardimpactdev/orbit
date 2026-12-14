@@ -63,5 +63,30 @@ class Boundaries(unittest.TestCase):
         self.assertIn("orbit reaches into conn", found[1])
 
 
+    def test_contracts_share_crates_and_orbit_and_conn_both_use_them(self):
+        exporter = package("orbit-gateway-openapi", "contracts/gateway-openapi/Cargo.toml",
+                           [path_dep("orbit-gateway-operations", "contracts/gateway-operations")])
+        gateway = package("orbit-gateway", "crates/gateway/Cargo.toml",
+                          [path_dep("orbit-gateway-operations", "contracts/gateway-operations")])
+        api = package("conn-gateway-api", "conn/apps/server/crates/conn-gateway-api/Cargo.toml",
+                      [path_dep("orbit-gateway-operations", "contracts/gateway-operations")])
+        self.assertEqual(self.check(exporter, gateway, api), [])
+
+    def test_no_product_uses_the_exporter_or_its_feature(self):
+        gateway = package("orbit-gateway", "crates/gateway/Cargo.toml",
+                          [path_dep("orbit-gateway-openapi", "contracts/gateway-openapi")])
+        found = self.check(gateway)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("orbit-gateway-openapi is export-only", found[0])
+        operations = dict(package("orbit-gateway-operations", "contracts/gateway-operations/Cargo.toml"), id="ops")
+        resolve = {"nodes": [{"id": "ops", "features": ["default", "schema"]}]}
+        found = cb.violations(ROOT, "Cargo.toml", {"packages": [operations], "resolve": resolve})
+        self.assertEqual(found, ["Cargo.toml: orbit-gateway-operations resolves its export-only feature `schema`"])
+        # The contracts workspace builds the exporter with it.
+        self.assertEqual(cb.violations(ROOT, "contracts/Cargo.toml", {"packages": [operations], "resolve": resolve}), [])
+        resolve["nodes"][0]["features"] = []
+        self.assertEqual(cb.violations(ROOT, "conn/Cargo.toml", {"packages": [operations], "resolve": resolve}), [])
+
+
 if __name__ == "__main__":
     unittest.main()
