@@ -15,6 +15,8 @@
 #    holds the derived operation, which no definition owns any more.
 # 4. Retyping conn:me's BoundProfile.settings_version (i64 -> String) fails --check on exactly
 #    ConnMe's settings_version type; the hand-written PUT /conn/me/profile answer stays as it is.
+# 5. Retyping the kernel security flag changes only the derived component shared by Node and
+#    NodeMaintenanceReceipt. Neither hand-written parent changes.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -123,6 +125,16 @@ if export_ 4 --check; then fail "a retyped settings_version passed --check"; fi
 got=$(drift 4)
 want="~/components/schemas/ConnMe/properties/profile/properties/settings_version/type"
 [ "$got" = "$want" ] || { cat "$work/4.out"; fail "4 expected drift [$want], got [$got]"; }
+echo "   --check refused: $got"
+
+say "5. the Node and receipt kernel field has one wire type"
+copy 5
+edit "$work/5/contracts/gateway-operations/src/kernel.rs" \
+  's = s.replace("pub security_update_available: Option<bool>,", "pub security_update_available: Option<i64>,", 1)'
+if export_ 5 --check; then fail "a retyped security_update_available passed --check"; fi
+got=$(drift 5)
+want="~/components/schemas/KernelObservation/properties/security_update_available/type/0"
+[ "$got" = "$want" ] || { cat "$work/5.out"; fail "5 expected drift [$want], got [$got]"; }
 echo "   --check refused: $got"
 
 say "gateway-openapi shape checks passed"

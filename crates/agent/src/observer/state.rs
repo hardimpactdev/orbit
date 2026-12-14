@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use hmac::{Hmac, Mac};
 use orbit_proto::{
     HEARTBEAT_INTERVAL_SECS,
-    state::{NodeState, RoleState, STATE_INTERVAL_SECS},
+    state::{KernelObservation, NodeState, RoleState, STATE_INTERVAL_SECS},
 };
 use sha2::{Digest, Sha256};
 
@@ -36,6 +36,7 @@ use orbit_agent_tools::agent_install::runtime;
 
 const STATE_INTERVAL: Duration = Duration::from_secs(STATE_INTERVAL_SECS);
 const HEARTBEAT: Duration = Duration::from_secs(HEARTBEAT_INTERVAL_SECS);
+const REBOOT_MARKER: &str = "/var/run/reboot-required";
 /// How long after a read whose state was published the same state is published again: the last heartbeat tick before
 /// [`STATE_INTERVAL`] passes.
 const KEEPALIVE: Duration = STATE_INTERVAL.saturating_sub(HEARTBEAT);
@@ -94,8 +95,9 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         fleet_root_ca_sha256: Some(fleet_root_ca::observed_sha256(&Files::system(), &s.prefix)),
         reboot_required: crate::host_maintenance::reboot_required(
             std::env::consts::OS,
-            Path::new("/var/run/reboot-required"),
+            Path::new(REBOOT_MARKER),
         ),
+        kernel: super::kernel::observe(),
         node: node.into(),
         observed_at,
         roles,
@@ -204,6 +206,8 @@ impl Sender {
 /// A digest of the state that can trigger publication. Metrics are sampled when a publish is due.
 fn content(state: &NodeState) -> String {
     let body = serde_json::to_vec(&(
+        state.reboot_required,
+        state.kernel.as_ref().map(KernelObservation::facts),
         &state.roles,
         &state.tools,
         &state.settings,
@@ -232,6 +236,7 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
     };
     let mut paths = vec![
         super::packages::DPKG_STATUS.to_string(),
+        REBOOT_MARKER.to_owned(),
         s.role_settings_path(),
         s.runtimes_path(),
         "/etc/apt/sources.list.d".to_owned(),
@@ -394,6 +399,35 @@ mod tests {
         fs::write(format!("{}/gateway", s.role_marks()), b"edited").unwrap();
         assert_ne!(before, stamp(&s));
         fs::remove_dir_all(&s.state).unwrap();
+    }
+
+    #[test]
+    fn kernel_and_reboot_changes_publish_without_timestamp_churn() {
+        let mut sender = Sender::default();
+        let now = Instant::now();
+        let mut state: NodeState = serde_json::from_value(serde_json::json!({
+            "node": "n1", "observed_at": "2026-12-14T01:00:00Z",
+            "roles": {}, "tools": {}, "settings": "",
+            "kernel": {"running_release": "6.8.0-85-generic", "security_update_available": false}
+        }))
+        .unwrap();
+        sender.sent(&state, now);
+        let kernel = state.kernel.as_mut().unwrap();
+        kernel.observed_at = Some("2026-12-14T01:00:05Z".into());
+        kernel.security_checked_at = kernel.observed_at.clone();
+        assert!(!sender.due(&state, now));
+
+        state.reboot_required = true;
+        assert!(sender.due(&state, now));
+        sender.sent(&state, now);
+        state.kernel.as_mut().unwrap().security_update_available = None;
+        assert!(sender.due(&state, now));
+        sender.sent(&state, now);
+        let kernel = state.kernel.take();
+        assert!(sender.due(&state, now));
+        sender.sent(&state, now);
+        state.kernel = kernel;
+        assert!(sender.due(&state, now));
     }
 
     #[test]

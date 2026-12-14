@@ -80,10 +80,56 @@ Every maintenance run persists a structured receipt in the Gateway database, rea
 - `os_status` (`succeeded`, `failed`, or `skipped`)
 - `items`: per-Tool entries with `manager`, `package`, `old_version`, `new_version`, `status` (`updated`, `unchanged`, `blocked_by_constraint`, `skipped_pinned`, `skipped_core`, `skipped_removing`, or `failed`), and `error_code`
 - `doctor_status` (`succeeded`, `failed`, or `skipped`)
+- `kernel` when the post-pass report includes a [kernel observation](#kernel-status)
 - `reboot_required` (`true`, `false`, or `null` if the agent could not confirm it)
 - `errors`: phase-scoped failure codes (`prepare`, `os`, `doctor`, or `interrupted`)
 
 If the Gateway stops while a maintenance Operation is running, startup recovery closes the open receipt as `failed` with `phase: "interrupted"` and `code: "operation.interrupted"`.
+
+## Kernel status
+
+Use [`node:show`](/api/node/show) to check which kernel is running and whether Ubuntu offers a newer security image. [`node:list`](/api/node/list) and [`doctor`](/api/node/doctor) return the same `kernel` object. The corresponding MCP tools are `node-show`, `node-list` and `doctor`. Reading the status starts no Operation, installs no packages and never reboots the node.
+
+```bash
+curl -s https://gateway.example/api/v1/nodes/web-1 | jq '.data | {kernel, reboot_required}'
+```
+
+For example, the node below still runs release `6.8.0-85-generic`. It has already installed `6.8.0-86-generic`, and the security archive offers a newer package than the installed one.
+
+```json
+{
+  "kernel": {
+    "running_release": "6.8.0-85-generic",
+    "installed_release": "6.8.0-86-generic",
+    "installed_version": "6.8.0-86.87",
+    "security_update_available": true,
+    "security_update_version": "6.8.0-87.88",
+    "observed_at": "2026-03-08T12:00:00Z",
+    "security_checked_at": "2026-03-08T11:55:00Z"
+  },
+  "reboot_required": false
+}
+```
+
+| Field in `kernel` | Meaning |
+| --- | --- |
+| `running_release` | Release reported by the running Linux kernel. |
+| `installed_release` | Release of the newest fully installed image for the applicable kernel series and flavour. |
+| `installed_version` | Ubuntu package version of that image. |
+| `security_update_available` | `true` if a newer applicable security image exists, `false` if a check found none newer than the installed package, or `null` if unknown. |
+| `security_update_version` | Target image package version when an update is available, otherwise `null`. |
+| `observed_at` | UTC time of the local observation, in RFC 3339 format. |
+| `security_checked_at` | UTC time of the security comparison, in RFC 3339 format. A cached result can predate the local observation. |
+
+### When the result is unknown
+
+Treat a missing or `null` observation as unknown. The Gateway returns `kernel: null` for operator nodes, non-Linux nodes and agents that omit the observation. It also returns `null` if the state report is missing or at least 75 seconds old. Each field can also be `null`. For example, a container can report the host’s running release without an installed image package of its own.
+
+The agent compares package versions using the local Ubuntu security index. It checks signed generic images for Ubuntu 24.04 (`6.8.0`) and 26.04 (`7.0.0`). The agent can reuse a comparison for up to 15 minutes. It rejects an index at its expiry or 48 hours after publication, whichever comes first.
+
+If the image is unsupported, the installed package is unknown or the index is expired or unverifiable, the security result and target version are both `null`. A difference between the running and installed releases alone says nothing about security update availability or the OS reboot flag.
+
+Clients can ignore unfamiliar fields. A [maintenance receipt](/api/node/maintenance-receipts) preserves the observation from that pass. Read the node again for current status.
 
 ## Reboot detection
 
@@ -91,7 +137,7 @@ Orbit never triggers automatic reboots after maintenance. On Linux nodes, `orbit
 
 The `reboot_required` boolean is surfaced in:
 
-- Node status responses ([`node:list`](/api/node/list) and [`node:show`](/api/node/show))
+- Node status responses ([`node:list`](/api/node/list), [`node:show`](/api/node/show) and [`doctor`](/api/node/doctor))
 - Maintenance receipts ([`node:maintenance:receipts`](/api/node/maintenance-receipts))
 - The Orbit Panel in Conn
 

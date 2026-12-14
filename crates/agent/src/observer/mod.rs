@@ -2,6 +2,7 @@
 //! asks for through a call (`tool.scan`) or an action (`tool.manager_list`).
 
 pub(crate) mod conn;
+mod kernel;
 pub mod packages;
 pub mod state;
 

@@ -42,5 +42,52 @@ cases:
               - {path: data.online, equals: true}
               - {path: data.health, type: string}
               - {path: data.drift, type: object}
+              - {path: data.kernel.running_release, type: string, min_len: 1}
+              - {path: data.kernel.security_update_available, in: [true, false, null]}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: kernel-over-http-and-mcp
+    batch: enrolled-nodes
+    covers: [kernel, mcp]
+    summary: The same Linux release appears on all three read tools and the HTTP node record.
+    act:
+      - api:
+          method: GET
+          path: nodes/app-dev
+          save: {data.kernel.running_release: release}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.kernel.running_release, type: string, min_len: 1}
+      - mcp:
+          tool: node-list
+          arguments: {}
+          is_error: false
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.0.name, equals: app-dev}
+              - {path: data.0.kernel.running_release, equals: "${release}"}
+      - mcp:
+          tool: node-show
+          arguments: {node: app-dev}
+          is_error: false
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.kernel.running_release, equals: "${release}"}
+      - mcp:
+          tool: doctor
+          arguments: {node: app-dev}
+          is_error: false
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.kernel.running_release, equals: "${release}"}
     expect:
       - unchanged: {since: act, what: [operations]}
