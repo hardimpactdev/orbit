@@ -33,7 +33,7 @@ schemas their wire types derive: `ConnHeldSession`, `ConnMe`, `Operation`, `Oper
 | Orbit, `gateway-operations` (`orbit-gateway-operations`) | The definitions: method, path, parameters, access, answers by status, error codes, fixed headers and the wire types. No HTTP client or server. Orbit owns this crate, like the rest of the Gateway API. |
 | Orbit, `gateway-openapi` (`orbit-gateway-openapi`) | The exporter. It writes the operations' path items and their wire types' component schemas into `docs/openapi.json` and leaves every other byte alone. No consumer depends on it. |
 | Orbit's Gateway (`crates/gateway`, `crates/gateway-core`, `crates/gateway-instances`, `crates/ext-conn`) | Registers the four routes at the definitions' method and path and builds their answers from the same types. It still serves `docs/openapi.json` as checked in. |
-| Conn, `conn-gateway-api` | Reads the held session and `operation-show` with the definitions in `src/held_session.rs`, and `src/contract.rs` gives `conn-orbit` the wake's and `conn-me`'s method, path and access. Nothing is generated for the four (`contract` lines in `operations.txt`). The generator still writes the other 12 operations, and the 30 `unsupported` lines keep release 2214's 46-id list whole. `tests/contract.rs` checks the published document against every definition. |
+| Conn, `conn-gateway-api` | Reads the held session and `operation-show` with the definitions in `src/held_session.rs`, and `src/contract.rs` gives `conn-orbit` the wake's and `conn-me`'s method, path and access. Nothing is generated for the four (`contract` lines in `operations.txt`). The generator still writes the other generated operations, and the `unsupported` lines keep release 2214's ids decided (`tests/release-2214.txt` is that frozen list; the active coverage is the [Gateway inventory](gateway-inventory/README.md)). `tests/contract.rs` checks the published document against every definition. |
 | Conn, `typescript/` | Exports `operation-show` for web panels from the published document. It does not read Rust. Its allowlist names `operation-show` alone: `conn-me` and the wake also publish `"x-orbit-http-only": false` but stay out, and its exporter refuses any write. |
 
 These are the inputs to a publication: the definitions and wire types in `gateway-operations`,
@@ -105,9 +105,13 @@ fixture here, `conn-gateway-api` or a Conn client that decodes these routes. Not
 from a Gateway.
 
 ```sh
-contracts/check-gateway-api.sh                 # Beast/Shark: dev/cargo.sh -j2, with the negative proofs
-CI=true contracts/check-gateway-api.sh --no-negative   # hosted CI: plain cargo, steps 0-4
+contracts/check-gateway-api.sh                 # Beast/Shark: dev/cargo.sh -j2, with every negative proof
+# hosted CI: plain cargo, steps 0-4, then 5j-5o on the catalogue step 1 exported
+CI=true contracts/check-gateway-api.sh --no-negative --keep-routes "$RUNNER_TEMP/routes.json"
+CI=true contracts/check-gateway-negative.sh --routes "$RUNNER_TEMP/routes.json"
 ```
+
+Both scripts source `check-gateway-lib.sh` (the cargo command and the shared assertions).
 
 Each crate builds from its own directory, so its `rust-toolchain.toml` and `Cargo.lock` apply.
 The Gateway uses Orbit's toolchain. The exporter (`contracts/`), `conn-orbit` and
@@ -122,9 +126,26 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
    give the same bytes, those bytes must equal `docs/openapi.json`, and the exporter's `--check`
    on them must pass.
 1. Serves `GET /api/v1/openapi.json` from the candidate Gateway (an Orbit test with
-   `ORBIT_OPENAPI_EXPORT`) and keeps the body and its `X-Orbit-OpenAPI-SHA256` header.
+   `ORBIT_OPENAPI_EXPORT`) and keeps the body and its `X-Orbit-OpenAPI-SHA256` header. The same
+   test run exports the real router's catalogue (`ORBIT_ROUTE_EXPORT`, the test
+   `api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency`): every registered route with its
+   access, audit, idempotency and MCP tool, extensions and test probes marked. `--keep-routes FILE`
+   copies it out for `check-gateway-negative.sh`.
 2. Checks that the served bytes equal the fresh export and `docs/openapi.json`. The header, the
    export's sha256, `conn-gateway-api`'s pin and the TypeScript export's pin must be one digest.
+   Then it joins the catalogue, the document, the inventory and Conn's callers:
+   `python3 -I gateway_inventory.py check --catalogue <catalogue> --require-callers` must exit 0
+   (see [the Gateway inventory](gateway-inventory/README.md)). Every documented operation is
+   registered, every registered one is documented or marked, and every Gateway call in Conn's
+   sources is a documented operation or an evidence-backed gap. The counts it prints come from the
+   tree; the script fixes none. The caller counts are a source scan, not traffic: served ids with a
+   call in shipped Conn code and in Orbit's own clients (a nested fleet's local Gateway apart),
+   ids that only an allowlist arm or a generated client declares, and test-only code, each kept
+   apart. Every call to no served operation is printed with its status, file and owner:
+   retirement candidates (the release 2214 GAP ids and `managed/attention`), deferred iPhone push
+   calls, the Desktop toolbar's repair and the test-only panels read. A served id with no in-tree
+   client is reported as reached from outside the tree (an operator's HTTP or MCP client, a panel),
+   never as unused.
 3. Orbit's handlers and replay provisioning answer the fixtures. The routes the Gateway
    registers from the definitions are the published ones, and the document's examples are
    `conn-session.json`'s answers. The shared Operation record answers the accepted view for every
@@ -156,9 +177,13 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
    `conn-orbit`'s hand-written clients, its wake and its held-session read decode the fixtures. The
    iPhone app's Gateway mock answers `conn-session.json` (the one comparison test of
    `conn/apps/ios/scripts/thread-inventory-gateway.test.mjs`, on the `node` on `PATH`). The step
-   prints how many ids are generated (12), defined in Rust (4) and unsupported (30), checks
-   that they still add up to release 2214's 46 and that the `contract` ids are the four above. It also lists the 5 unsupported ids that Conn
-   still calls (GAP).
+   prints how many ids are generated, defined in Rust and unsupported, checks that the `contract`
+   ids are the four above, and counts and lists the historical GAP ids: release 2214 ids that
+   are unsupported and that Conn code still calls (7 at this tree, counted from `operations.txt`;
+   it was 5 before `conn-thread-record` and `conn-pairing-show` were found). Release
+   2214's 46 ids are a frozen regression fixture (`conn-gateway-api`'s `tests/release-2214.txt`,
+   checked by `every_release_2214_operation_is_generated_or_unsupported`), not the active
+   coverage, which is step 2's join.
 5. Negative proofs, in temp copies. The copy holds `docs/openapi.json`, the fixtures,
    `gateway-operations` and the crate. The step fails if `gateway-operations` starts inheriting
    from `contracts/Cargo.toml`, which neither the copy nor CI's sparse checkouts include.
@@ -192,17 +217,71 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
    In b, d to f, h and i, a compile error, any other failing test or a missing diagnostic fails the
    step.
 
+   Steps j to o are `check-gateway-negative.sh --routes <catalogue>`, which the full run calls
+   with its own catalogue. Each mutation is a temp copy: of the `conn/` workspace's crates and
+   manifests, the server crates they reach by path, `contracts/` and the document (about 8 MB, no
+   dependencies or targets), or for m of the caller gate's scanned roots. A previous revision is
+   read with `git archive`, never checked out. Every negative build (5a to 5f, 5h, 5i and j to o)
+   goes to its own folder under `target/gateway-negative/` (`CHECK_GATEWAY_NEGATIVE_TARGET` moves
+   it; a folder inside the checkout that Git does not ignore is refused), never to the checkout's
+   targets: cargo hashes a path crate by its place in its workspace, so a copy built in the
+   checkout's target would be taken for the checkout's crate. Nothing in the checkout is edited,
+   and the run fails if it leaves build output that `git status` would show.
+   - j. `conn-me.json`'s bound answer without the required `profile.updated_at`.
+     `conn-gateway-api` fails exactly the four tests that read it (the GET and PUT decodes, the
+     broken-answer check and the published schema), and `conn-orbit`'s
+     `me_and_bind_decode_the_shared_conn_me_contract` fails where `OrbitProfileClient` reads the
+     PUT: `InvalidResponse { path: "/me/profile" }`.
+   - k. The running wake answered `200` instead of `202` in `instance-wake.json`. Exactly
+     `instance_wake_decodes_the_running_operation_and_its_refusals` (`UndocumentedStatus(200)`)
+     and `conn-orbit`'s `wake_reads_the_shared_instance_wake_answers` fail. The production
+     `wake_instance` still takes a `200` by design (an undocumented 2xx is read as before), so the
+     definition is what refuses it.
+   - l. A copy of the real exported catalogue joins; the same copy without `GET /api/v1/conn/me`,
+     which `conn-orbit` calls, exits 1 with exactly
+     `FAIL documented but not registered: GET /api/v1/conn/me (conn-me)`.
+   - m. A copy of the caller gate's inputs passes `gateway-inventory/callers.py check --root`;
+     with a new `OrbitFleetClient::hibernate_instance` that posts to the unserved
+     `/api/v1/instances/{instance}/hibernate`, it exits 1 with exactly
+     `FAIL undocumented Gateway call: POST /api/v1/instances/{}/hibernate at conn/crates/conn-orbit/src/fleet.rs:<line>`.
+   - n. The held session's `url` renamed on the wire (`server_url`) in the copy's Rust definition.
+     The copy's exporter writes its document, `conn-gateway-api` is pinned to it and regenerated,
+     and `conn-orbit`'s held-session read, built on that, refuses the Gateway's recorded answer
+     (untouched `conn-session.json`): exactly `held_session::tests::pending_accepted_completed_then_ready`,
+     with `conn.session_malformed`. Conn's callers read the four migrated operations with the
+     definitions, never a generated type, and the held-session read has no legacy fallback, so this
+     is the regeneration that reaches a production caller.
+   - o. Every answer object in `conn-me.json`, `conn-session.json` and `instance-wake.json` (and
+     each bound profile) gains an unknown field. `ConnMe`, `ConnHeldSession` and `Operation` are
+     open (no `additionalProperties: false`), and the consumers still read every answer: this
+     tree's `conn-orbit` and the previous ones, built from `git archive` with their own pin:
+     `7f3878be` (the supported code before this change: `conn-me`, the wake and the held session)
+     and `662a67c4` (the held session's first Rust definition). Without those two commits in the
+     clone the step fails (`--list-previous` names them); `--skip-previous` runs this tree only and prints that the cross-version run is still
+     owed.
+
+   In j, k and n, a compile error, any other failing test or a missing diagnostic fails the
+   step. In l and m, any exit but 1, a traceback or another `FAIL` line fails it. In o, any
+   failure fails it.
+
 ## In CI
 
 `.github/workflows/conn-checks.yml` runs these jobs on GitHub-hosted runners when the planner
 (`tools/ci-plan/surfaces.py`) selects them:
 
-- **Gateway API contract** for `../docs/openapi.json`, a fixture here, `check-gateway-api.sh`,
-  `gateway-operations` or `conn-gateway-api`: `CI=true contracts/check-gateway-api.sh
-  --no-negative` from the repository root, with Orbit's, the contracts workspace's and Conn's
-  pinned toolchains and Node installed, then `python3 monorepo/check.py api-drift`. Step 0 runs
-  the exporter offline, so the contracts workspace's locked crates must be on the runner first.
-  The workflow fetches them, and the script also runs `cargo fetch --locked` unless
+- **Gateway API contract** for `../docs/openapi.json`, a fixture here, the gate scripts
+  (`check-gateway-*.sh`), the inventory, the router's catalogue export test (in the test-only
+  `crates/gateway/src/api/tests/`), `gateway-operations`, `conn-gateway-api`, or one of
+  `conn-orbit`'s readers that 5j, 5k, 5n and 5o build and run (`fleet.rs`, `gateway.rs`,
+  `held_session.rs` and `held_session/`, `profile.rs`, `realtime.rs`): `CI=true contracts/check-gateway-api.sh
+  --no-negative --keep-routes "$RUNNER_TEMP/routes.json"` from the repository root, with Orbit's,
+  the contracts workspace's and Conn's pinned toolchains and Node installed, then, as its own
+  step, `contracts/check-gateway-negative.sh --routes "$RUNNER_TEMP/routes.json"` (5j to 5o),
+  then `python3 monorepo/check.py api-drift --catalogue "$RUNNER_TEMP/routes.json"`. Before the
+  negative step the job fetches just 5o's two previous consumers (`--depth=1`, by the revisions
+  `check-gateway-negative.sh --list-previous` prints), not the whole history. The job makes sure
+  PyYAML is installed, which the inventory needs for Swamp's cases. Step 0 runs the exporter offline, so the contracts workspace's locked
+  crates must be on the runner first. The script runs `cargo fetch --locked` unless
   `CARGO_NET_OFFLINE=true`. Steps 5a to 5f, 5h and 5i run only in the full local script.
 - **TypeScript bridge contract** for `typescript/`, `../docs/openapi.json` or
   `conn-session.json`: `python3 monorepo/check.py typescript` in the panels lane. It runs only

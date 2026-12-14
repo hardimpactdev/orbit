@@ -86,7 +86,13 @@ NATS_CRATE = "async-nats"
 # Schema inputs: Orbit's API document, the shared fixtures both products decode, and the checker
 # that proves them from served bytes to generated client (contracts/check-gateway-api.sh).
 SCHEMAS = ("docs/openapi.json",)
-GATEWAY_API_INPUTS = ("contracts/*.json", "contracts/check-gateway-api.sh")
+# With the gate scripts (contracts/check-gateway-{api,negative,lib}.sh) and the Gateway inventory,
+# whose join of the real router's catalogue and negative proofs l and m run in the API job.
+GATEWAY_INVENTORY_TOOLS = ("contracts/gateway_inventory.py", "contracts/test_gateway_inventory.py",
+                           "contracts/gateway-inventory/**")
+GATEWAY_API_INPUTS = ("contracts/*.json", "contracts/check-gateway-*.sh", *GATEWAY_INVENTORY_TOOLS)
+# The Orbit test that exports the real router's catalogue for that join (ORBIT_ROUTE_EXPORT).
+CATALOGUE_EXPORT = "crates/gateway/src/api/tests/route_inventory_tests.rs"
 # contracts/ is its own Cargo workspace of wire crates (consumed by path from Conn's workspaces),
 # with the dependency boundary check between all the workspaces.
 CONTRACTS = CargoWorkspace("contracts", "contracts")
@@ -97,7 +103,7 @@ TYPESCRIPT = "contracts/typescript/"
 # The contracts workspace's standalone prose: no build, test or checker reads it (Cargo packages a
 # crate's PROVENANCE.md but no source includes it). It selects no Conn check and is no Orbit
 # package's test or release input (plan.py), so a contract crate's provenance releases nothing.
-CONTRACTS_INERT = ("contracts/README.md", "contracts/*/PROVENANCE.md")
+CONTRACTS_INERT = ("contracts/README.md", "contracts/*/PROVENANCE.md", "contracts/gateway-inventory/*.md")
 # The crates the document's derived slots come from: the definitions (gateway-operations) and the
 # offline exporter (gateway-openapi) that writes them into docs/openapi.json. A change to either
 # can change what the document must hold, so it runs every check of the document's consumers, not
@@ -116,6 +122,104 @@ TYPESCRIPT_INPUTS = ("docs/openapi.json", "contracts/conn-session.json")
 # input is the Gateway document that `openapi.source` names: that also seeds the crate.
 GATEWAY_API = "conn/apps/server/crates/conn-gateway-api"
 GATEWAY_API_DOCUMENT = "docs/openapi.json"
+
+# The static Gateway inventory: cheap Python, no build, so it runs on every change that can move a
+# documented operation, a registered route or a Gateway call (tooling's "Gateway inventory" step).
+# - contracts/gateway-inventory/callers.py scans `roots` in its callers.json for Gateway calls (Rust,
+#   Swift, TypeScript, scripts, panel manifests), every Conn Rust file for a classified non-call's
+#   symbol, and the files its rows name;
+# - contracts/gateway_inventory.py joins docs/openapi.json, the registering `crates/*/src` calls, the
+#   Rust definitions, Conn's operation lists and release 2214's fixture, the TypeScript allowlist,
+#   the Swamp proofs and the shared fixtures;
+# - tools/ci-plan/gate_names.py: every test name and anchor the gate scripts expect, in GATE_TEST_FILES.
+# monorepo/test_check.py traces what the three open and checks each file is one of these inputs.
+CALLERS_DATA = "contracts/gateway-inventory/callers.json"
+CALLER_ROOTS = ("conn/crates", "conn/apps/server", "conn/apps/gpui/crates", "conn/apps/gpui/panels",
+                "conn/apps/ios", "conn/tools", "apps/macos/Sources", "crates/agent/src")
+INVENTORY_INPUTS = (
+    "docs/openapi.json", "crates/*/src/**", "contracts/gateway-operations/src/**", "contracts/*.json",
+    "contracts/gateway-operations/tests/*.json", "contracts/typescript/export.mjs", "swamp/proof/**",
+    "conn/apps/server/crates/conn-gateway-api/operations.txt",
+    "conn/apps/server/crates/conn-gateway-api/tests/release-2214.txt",
+    "contracts/check-gateway-*.sh", *GATEWAY_INVENTORY_TOOLS,
+)
+# The files the caller scan opens below its roots (callers.py SUFFIXES and SKIP_DIRS; monorepo/test_check.py
+# keeps them equal): code and scripts, extensionless scripts, and panel manifests, never prose or assets.
+CALLER_SUFFIXES = {".rs", ".swift", ".ts", ".tsx", ".mjs", ".js", ".sh", ".py", ".json", ""}
+CALLER_SKIP_DIRS = {"node_modules", "target", "dist", ".git", "Generated", "build", ".build"}
+_CALLER_ROOTS: dict[Path, tuple[str, ...]] = {}
+# The files that define the tests and source anchors contracts/check-gateway-api.sh and
+# check-gateway-negative.sh run by name: `tools/ci-plan/gate_names.py files` for this tree, which its
+# check compares with this list. Committed, so a change that renames or removes a name in one of them
+# selects that check by its path alone.
+GATE_TEST_FILES = (
+    "conn/apps/ios/scripts/thread-inventory-gateway.test.mjs",
+    "conn/apps/server/crates/conn-gateway-api/src/held_session.rs",
+    "conn/apps/server/crates/conn-gateway-api/tests/contract.rs",
+    "conn/apps/server/crates/conn-gateway-api/tests/held_session.rs",
+    "conn/apps/server/crates/conn-gateway-api/tests/pin.rs",
+    "conn/crates/conn-orbit/src/fleet.rs",
+    "conn/crates/conn-orbit/src/gateway.rs",
+    "conn/crates/conn-orbit/src/held_session/tests.rs",
+    "conn/crates/conn-orbit/src/profile.rs",
+    "conn/crates/conn-orbit/src/realtime.rs",
+    "contracts/gateway-operations/src/wire.rs",
+    "contracts/gateway-operations/tests/session_contract.rs",
+    "contracts/gateway-operations/tests/write_extension_contract.rs",
+    "crates/gateway-core/src/api/operations.rs",
+    "crates/gateway-core/src/realtime/replay.rs",
+    "crates/gateway/src/api/conn_client_tests.rs",
+    "crates/gateway/src/api/conn_profiles_tests.rs",
+    "crates/gateway/src/api/gateway.rs",
+    "crates/gateway/src/api/realtime.rs",
+    "crates/gateway/src/api/tests/route_inventory_tests.rs",
+    "crates/gateway/src/api/wake_and_me_tests.rs",
+)
+# conn-orbit's production readers that the API job's negative proofs (contracts/check-gateway-negative.sh
+# j, k, n and o) build and run in copies, and the tests they run: the conn-me and profile client
+# (profile.rs, j), the fleet client and its wake (fleet.rs, k), the held-session machine with no legacy
+# fallback and its tests (held_session.rs and held_session/, n and o), the realtime grant read the
+# proofs also run (realtime.rs) and the transport all of them read through (gateway.rs). A change to
+# one, even one that only adds a fallback and renames nothing, runs those proofs (the API job), not
+# only the name check. The rest of conn-orbit selects its own checks alone. monorepo/test_check.py
+# checks this list against the script's tests and conn-orbit's real module files.
+NEGATIVE_PROOF_READERS = tuple(f"conn/crates/conn-orbit/src/{name}" for name in (
+    "fleet.rs", "gateway.rs", "held_session.rs", "held_session/", "profile.rs", "realtime.rs"))
+
+
+def negative_proof_reader(path: str) -> bool:
+    return any(path == reader or (reader.endswith("/") and path.startswith(reader))
+               for reader in NEGATIVE_PROOF_READERS)
+
+
+
+def caller_roots(root: Path) -> tuple[str, ...]:
+    """The folders the caller scan reads: its callers.json's, else the last known list."""
+    key = Path(root).resolve()
+    if key not in _CALLER_ROOTS:
+        try:
+            roots = json.loads((key / CALLERS_DATA).read_text())["roots"]
+            _CALLER_ROOTS[key] = tuple(r for r in roots if isinstance(r, str)) or CALLER_ROOTS
+        except (OSError, ValueError, KeyError, TypeError):
+            _CALLER_ROOTS[key] = CALLER_ROOTS
+    return _CALLER_ROOTS[key]
+
+
+def gateway_inventory_input(path: str, root: Path) -> bool:
+    """Whether the static inventory, the caller scan or the gate name check reads `path` (or would,
+    for a new file there). Inventory prose is read by none of them."""
+    if any(match(path, pattern) for pattern in CONTRACTS_INERT):
+        return False
+    if path in GATE_TEST_FILES or any(match(path, pattern) for pattern in INVENTORY_INPUTS):
+        return True
+    if any(part in CALLER_SKIP_DIRS for part in PurePosixPath(path).parts):
+        return False
+    if path.startswith("conn/") and path.endswith(".rs"):
+        return True  # a classified non-call's symbol is looked for in every Conn Rust file
+    name = PurePosixPath(path)
+    scanned = name.suffix in CALLER_SUFFIXES and (name.suffix != ".json" or name.name == "conn-panel.json")
+    return scanned and any(under(path, folder) for folder in caller_roots(root))
+
 
 BUNDLED_PANELS = "conn/apps/gpui/panels/bundled-panels.txt"
 # Conn Desktop's project actions, read at the opened root: Conn's own and the combined repository's.
@@ -203,44 +307,133 @@ INCLUDE = re.compile(
     r'\binclude_(?:str|bytes)!\s*\(\s*'
     r'(?:(concat!\s*\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*))?"([^"\\]+)"'
 )
+# Files a test reads at run time from a path fixed at compile time, relative to CARGO_MANIFEST_DIR:
+# `concat!(env!("CARGO_MANIFEST_DIR"), "/../x")`, `Path::new(env!("CARGO_MANIFEST_DIR")).join("../x")`
+# and `format!("{ROOT}/../x")` after `const ROOT: &str = env!("CARGO_MANIFEST_DIR")`. A path with a
+# placeholder in it is not literal and is not followed.
+MANIFEST_READS = (
+    re.compile(r'concat!\s*\(\s*env!\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*"([^"\\{}]+)"\s*,?\s*\)'),
+    re.compile(r'env!\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*\)?\s*\.join\(\s*"([^"\\{}]+)"\s*\)'),
+)
+ROOT_CONST = re.compile(r'\bconst\s+ROOT\s*:\s*&str\s*=\s*env!\(\s*"CARGO_MANIFEST_DIR"\s*\)')
+ROOT_READ = re.compile(r'"\{ROOT\}(/[^"\\{}]+)"')
 SKIP_DIRS = {"target", "node_modules", ".refs", ".git", "dist"}
 _INCLUDES: dict[Path, dict[str, set[str]]] = {}
+_TEST_READS: dict[Path, dict[str, set[str]]] = {}
+
+
+def test_path(path: str) -> bool:
+    """A test, fixture or example file by its path (Cargo's test targets and Orbit's test modules)."""
+    parts = PurePosixPath(path).parts
+    return any(
+        p in {"tests", "testdata", "fixtures", "benches", "examples"}
+        or p.endswith(("_tests", "_tests.rs", "_fixtures"))
+        or p == "tests.rs"
+        for p in parts
+    )
+
+
+TEST_MODULE = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+LEXEME = re.compile(r'//[^\n]*|/\*.*?\*/|r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"|'
+                    r"b?'(?:\\.|[^'\\])'|[{}]", re.S)
+
+
+def inline_test_spans(text):
+    """`(start, end)` offsets of each inline `#[cfg(test)] mod name { ... }` body.
+
+    Braces inside comments, strings and char literals do not count. A module whose braces do
+    not balance yields no span, so its includes stay release inputs (conservative)."""
+    spans = []
+    for module in TEST_MODULE.finditer(text):
+        depth = 1
+        for lexeme in LEXEME.finditer(text, module.end()):
+            token = lexeme[0]
+            if token == "{":
+                depth += 1
+            elif token == "}":
+                depth -= 1
+                if depth == 0:
+                    spans.append((module.end(), lexeme.start()))
+                    break
+    return spans
+
+
+def _index(root: Path) -> None:
+    key = Path(root).resolve()
+    if key in _INCLUDES:
+        return
+    index: dict[str, set[str]] = defaultdict(set)
+    reads: dict[str, set[str]] = defaultdict(set)  # target -> sources that read it from tests
+    built: dict[str, set[str]] = defaultdict(set)  # target -> sources whose build includes it
+    for folder, dirs, files in (walk for top in ("conn", CONTRACTS.dir) for walk in os.walk(key / top)):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for file in files:
+            if not file.endswith(".rs"):
+                continue
+            source = Path(folder) / file
+            relative = source.relative_to(key).as_posix()
+            try:
+                text = source.read_text()
+            except (OSError, UnicodeDecodeError):
+                continue
+            manifest = None
+
+            def base():
+                nonlocal manifest
+                if manifest is None:
+                    found = next((parent for parent in source.parents if (parent / "Cargo.toml").exists()), None)
+                    manifest = found.relative_to(key).as_posix() if found is not None else ""
+                return manifest or None
+
+            found: list[tuple[int, str]] = []
+            for match in INCLUDE.finditer(text):
+                if match[1]:
+                    if base() is None:
+                        continue
+                    found.append((match.start(), posixpath.normpath(posixpath.join(base(), match[2].lstrip("/")))))
+                else:
+                    found.append((match.start(), posixpath.normpath(posixpath.join(posixpath.dirname(relative),
+                                                                                    match[2]))))
+            runtime = [m for pattern in MANIFEST_READS for m in pattern.finditer(text)]
+            if ROOT_CONST.search(text):
+                runtime += list(ROOT_READ.finditer(text))
+            for match in runtime:
+                if base() is not None:
+                    found.append((match.start(), posixpath.normpath(posixpath.join(base(), match[1].lstrip("/")))))
+            if not found:
+                continue
+            spans = None
+            for start, target in found:
+                index[target].add(relative)
+                if test_path(relative):
+                    reads[target].add(relative)
+                    continue
+                if spans is None:
+                    spans = inline_test_spans(text)
+                (reads if any(a <= start < b for a, b in spans) else built)[target].add(relative)
+    _INCLUDES[key] = dict(index)
+    # A source that also includes the file outside its tests is a build input, not a test reader.
+    _TEST_READS[key] = {target: sources - built.get(target, set()) for target, sources in reads.items()}
 
 
 def included_by(root: Path) -> dict[str, set[str]]:
-    """Every path a Conn or contracts Rust source includes at compile time -> the including files.
+    """Every path a Conn or contracts Rust source reads at a path fixed at compile time -> the reading files.
 
+    `include_str!`/`include_bytes!`, and a test's read relative to CARGO_MANIFEST_DIR (MANIFEST_READS).
     A file such as a panel's conn-panel.json can be a panel's own file and a Rust crate's input
     at once; its crate must build and test when it changes, is renamed or is deleted (the include
     still names the old path). The contract crates include Orbit's docs/openapi.json and the
-    shared fixtures (the exporter's tests prove the checked-in document is its output)."""
-    key = Path(root).resolve()
-    if key not in _INCLUDES:
-        index: dict[str, set[str]] = defaultdict(set)
-        for folder, dirs, files in (walk for top in ("conn", CONTRACTS.dir) for walk in os.walk(key / top)):
-            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-            for file in files:
-                if not file.endswith(".rs"):
-                    continue
-                source = Path(folder) / file
-                relative = source.relative_to(key).as_posix()
-                try:
-                    text = source.read_text()
-                except (OSError, UnicodeDecodeError):
-                    continue
-                for match in INCLUDE.finditer(text):
-                    if match[1]:
-                        manifest = next((parent for parent in source.parents
-                                         if (parent / "Cargo.toml").exists()), None)
-                        if manifest is None:
-                            continue
-                        base = manifest.relative_to(key).as_posix()
-                        target = posixpath.normpath(posixpath.join(base, match[2].lstrip("/")))
-                    else:
-                        target = posixpath.normpath(posixpath.join(posixpath.dirname(relative), match[2]))
-                    index[target].add(relative)
-        _INCLUDES[key] = dict(index)
-    return _INCLUDES[key]
+    shared fixtures (the exporter's tests prove the checked-in document is its output), and Conn's
+    clients read the same fixtures in their tests (conn-orbit, Desktop's conn-app)."""
+    _index(root)
+    return _INCLUDES[Path(root).resolve()]
+
+
+def test_readers(root: Path) -> dict[str, set[str]]:
+    """Of included_by, the sources that read each path only in tests (a test file or an inline
+    `#[cfg(test)]` module): their own package's check, not their dependents'."""
+    _index(root)
+    return _TEST_READS[Path(root).resolve()]
 
 
 # ---------------------------------------------------------------- Cargo graphs
@@ -338,6 +531,8 @@ class Selection:
     conn_docs: bool = False
     ios: bool = False  # bindings on Linux, core and DesignKit-free Swift on hosted macOS
     tooling: bool = False  # ci-plan and monorepo tests, verify-import, actionlint
+    # The static Gateway inventory, caller scan and gate test names (Python, no build), in tooling.
+    gateway_inventory: bool = False
     release_tools: bool = False  # Conn Server's release-tool Node suite (in tooling unless the server checks run)
     macos_ipc: bool = False  # Orbit's macOS app: OrbitCore IPC tests and the onboarding state
     static_php: bool = False  # static PHP definition, pins and script tests (in tooling)
@@ -365,11 +560,18 @@ class Selection:
             "conn_ios": self.ios,
             "conn_release_tools": self.release_tools and not self.server,
             "static_php": self.static_php,
+            "gateway_inventory": self.gateway_inventory,
+            # The tooling job's own checks (actionlint, the ci-plan and monorepo tests, verify-import),
+            # which run whenever the job did before the inventory step joined it.
+            "tooling_checks": self.tooling_checks(),
         }
+
+    def tooling_checks(self) -> bool:
+        return self.tooling or self.static_php or (self.release_tools and not self.server)
 
     def jobs(self) -> set[str]:
         jobs = set()
-        if self.tooling or self.static_php or (self.release_tools and not self.server):
+        if self.tooling_checks() or self.gateway_inventory:
             jobs.add("tooling")
         if self.macos_ipc:
             jobs.add("macos-ipc")
@@ -399,7 +601,7 @@ def everything(root: Path, reason: str, *, clean: bool = False) -> Selection:
         orbit_paths=set(), core={""}, gpui=True, server=True, server_release=True,
         gateway_api=True, contracts=True, typescript=True, decode_check=False, panels=set(panel_folders(root)), bundle=True,
         panel_starter=True, overlay=True, conn_docs=True, ios=True, tooling=True,
-        macos_ipc=True, static_php=True, full=[reason], clean=clean,
+        macos_ipc=True, static_php=True, gateway_inventory=True, full=[reason], clean=clean,
     )
 
 
@@ -421,11 +623,16 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
 
     result = Selection()
     seeds: set[str] = set()  # package folders
+    own: set[str] = set()  # package folders whose own tests read a changed file: their check, not their dependents'
     whole: set[str] = set()  # workspace keys
     bundled = None
     surfaced: list[str] = []  # paths that matched a rule which must select a check
 
     for path in sorted(paths):
+        if gateway_inventory_input(path, root):
+            # Read by the static inventory, the caller scan or the gate name check: those run too,
+            # whatever else the path selects (no other rule sees a renamed test or a new call).
+            result.gateway_inventory = True
         if path not in TRUSTED_PROSE and any(
                 path == p or (p.endswith("/") and path.startswith(p)) for p in TRUSTED_PREFIXES):
             result.full.append(f"CI definition or selector changed: {path}")
@@ -454,15 +661,20 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             result.contracts = True
         if not under(path, "conn"):
             result.orbit_paths.add(path)
-            api_input = any(path == s or (s.endswith("/") and path.startswith(s)) for s in SCHEMAS) \
-                or any(match(path, pattern) for pattern in GATEWAY_API_INPUTS)
+            inert = any(match(path, pattern) for pattern in CONTRACTS_INERT)
+            api_input = not inert and (
+                any(path == s or (s.endswith("/") and path.startswith(s)) for s in SCHEMAS)
+                or any(match(path, pattern) for pattern in GATEWAY_API_INPUTS))
+            if path == CATALOGUE_EXPORT:
+                # The router's catalogue export: the API job joins what it writes.
+                api_input = True
+                surfaced.append(path)
             if api_input:
                 result.gateway_api = True
                 if path == GATEWAY_API_DOCUMENT:
                     # The generator's input: what conn-gateway-api's users build from.
                     seeds.add(GATEWAY_API)
                     surfaced.append(path)
-            inert = any(match(path, pattern) for pattern in CONTRACTS_INERT)
             if path.startswith(DOCUMENT_SOURCES) and not inert:
                 result.contracts = result.gateway_api = result.typescript = True
                 surfaced.append(path)
@@ -480,6 +692,18 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
                                     if (found := graph().package_of(key, source)) is not None), None)
                     if package is not None:
                         seeds.add(package)
+            # A Conn crate that reads this file (a shared fixture, the document): conn-orbit's and
+            # Desktop's tests read contracts/*.json across the workspace boundary. A read from tests
+            # runs that package's own check; a build input seeds it, so its dependents follow.
+            tests_only = test_readers(root).get(path, set())
+            for source in sorted(s for s in included_by(root).get(path, ()) if under(s, "conn")):
+                ws = next((w for w in CONN_WORKSPACES if under(source, w.dir)), None)
+                package = graph().package_of(ws.key, source) if ws is not None else None
+                if package is None:
+                    result.full.append(f"read by {source}, outside every Conn package: {path}")
+                    continue
+                (own if source in tests_only else seeds).add(package)
+                surfaced.append(path)
             if not api_input and under(path, CONTRACTS.dir) and not path.startswith(TYPESCRIPT) \
                     and not inert:
                 # The contracts workspace, its crates and the boundary check. A contract crate
@@ -529,6 +753,10 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             hit = True
         if path.startswith(GATEWAY_API + "/"):
             result.gateway_api = True
+        if negative_proof_reader(path):
+            # conn-orbit's readers that the negative proofs build and run: their own check runs too.
+            result.gateway_api = True
+            surfaced.append(path)
         if path in SERVER_RELEASE_WORKFLOWS:
             hit = True
         if path.startswith(RELEASE_TOOLS):
@@ -598,6 +826,14 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         reference.orbit_paths, reference.unknown = result.orbit_paths, result.unknown
         return reference
 
+    if own:
+        g = graph()
+        core = g.members["conn-core"]
+        result.core |= {core[f] for f in own if f in core}
+        result.gpui |= bool(own & set(g.members["conn-desktop"]))
+        result.server |= bool(own & set(g.members["conn-server"]))
+        result.gateway_api |= bool(own & set(g.members["conn-gateway-api"]))
+        result.decode_check |= bool(own & set(g.members["conn-decode-check"]))
     if seeds or whole:
         g = graph()
         # A whole workspace seeds its own members; the path packages it borrows from another

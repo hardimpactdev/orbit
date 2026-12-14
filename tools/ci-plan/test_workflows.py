@@ -124,8 +124,10 @@ class WorkflowTests(unittest.TestCase):
         from test_publishing import evaluate
         tooling = self.jobs["tooling"]
         checkout = tooling["steps"][0]["with"]
-        self.assertEqual(checkout.get("fetch-depth"), 0)  # every file the suite reads, workflows included
+        # Every file the suite reads, workflows included; the suite is one of the tooling checks, which
+        # fetch the whole history (test_tooling_fetches_the_history_only_for_its_own_checks).
         self.assertNotIn("sparse-checkout", checkout)
+        self.assertTrue(surfaces.Selection(release_tools=True).conn_jobs()["tooling_checks"])
         steps = {s.get("name"): s for s in tooling["steps"]}
         node, suite = steps["Setup Node for the Conn Server release tools"], steps["Conn Server release tools"]
         self.assertEqual(node["with"]["node-version"], load("conn-server-checks.yml")["env"]["NODE_VERSION"])
@@ -137,6 +139,63 @@ class WorkflowTests(unittest.TestCase):
         for step in (node, suite):
             for value, runs in (("true", True), ("false", False), ("", False)):
                 self.assertEqual(evaluate(step["if"], {"needs.plan.outputs.conn_release_tools": value}), runs)
+
+    def test_tooling_runs_the_static_gateway_inventory_apart_from_its_own_checks(self):
+        from test_publishing import evaluate
+        tooling = self.jobs["tooling"]
+        steps = {s.get("name"): s for s in tooling["steps"]}
+        # Its own checks run when they did before; the inventory only when planned.
+        for name in ("Install actionlint", "Lint every workflow", "Monorepo checks"):
+            for value, runs in (("true", True), ("false", False), ("", False)):
+                self.assertEqual(evaluate(steps[name]["if"], {"needs.plan.outputs.tooling_checks": value}), runs, name)
+        yaml_step = steps["Ensure PyYAML is available for the Gateway inventory"]
+        inventory = steps["Gateway inventory, callers and gate test names (static)"]
+        names = list(steps)
+        self.assertLess(names.index(yaml_step["name"]), names.index(inventory["name"]))
+        for step in (yaml_step, inventory):
+            for value, runs in (("true", True), ("false", False), ("", False)):
+                self.assertEqual(evaluate(step["if"], {"needs.plan.outputs.gateway_inventory": value}), runs)
+        run = inventory["run"]
+        for command in ("python3 -I contracts/gateway-inventory/callers.py check",
+                        "python3 -I contracts/gateway_inventory.py check --require-callers",
+                        "python3 -I tools/ci-plan/gate_names.py check",
+                        "python3 -m unittest contracts/test_gateway_inventory.py contracts/gateway-inventory/test_callers.py"):
+            self.assertIn(command, run)
+        self.assertIn("pipefail", run)
+        # Static: no build, no catalogue (the API job joins the real one), no network.
+        for word in ("cargo", "--catalogue", "curl", "check-gateway"):
+            self.assertNotIn(word, run)
+        for script in ("contracts/gateway-inventory/callers.py", "contracts/gateway_inventory.py",
+                       "tools/ci-plan/gate_names.py", "contracts/test_gateway_inventory.py",
+                       "contracts/gateway-inventory/test_callers.py"):
+            self.assertTrue((ROOT / script).exists(), script)
+        for output in ("gateway_inventory", "tooling_checks"):
+            self.assertEqual(self.ci["jobs"]["plan"]["outputs"][output], f"${{{{ steps.plan.outputs.{output} }}}}")
+        # The job runs exactly when either is planned: `selected` names tooling for both.
+        for inventory_on, checks_on in ((True, False), (False, True), (True, True)):
+            selection = surfaces.Selection(gateway_inventory=inventory_on, tooling=checks_on)
+            self.assertIn("tooling", selection.jobs())
+            self.assertEqual(selection.conn_jobs()["gateway_inventory"], inventory_on)
+            self.assertEqual(selection.conn_jobs()["tooling_checks"], checks_on)
+        self.assertNotIn("tooling", surfaces.Selection().jobs())
+
+    def test_tooling_fetches_the_history_only_for_its_own_checks(self):
+        # verify-import needs every commit; the static inventory alone reads the tree, so a shallow clone.
+        from test_publishing import TOKEN
+        checkout = next(s for s in self.jobs["tooling"]["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+        expression = str(checkout["with"]["fetch-depth"])
+        self.assertTrue(expression.startswith("${{") and expression.endswith("}}"), expression)
+        self.assertIn("needs.plan.outputs.tooling_checks", expression)
+
+        def depth(value):  # GitHub's `&&`/`||` return an operand, and `0` is falsy, as in Python
+            text = TOKEN.sub(lambda m: repr({"needs.plan.outputs.tooling_checks": value}.get(m[0], "")),
+                             expression[3:-2].strip())
+            return eval(text.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}}, {})  # noqa: S307
+
+        for value, expected in (("true", 0), ("false", 1), ("", 1)):
+            self.assertEqual(depth(value), expected, value)
+        self.assertIn("python3 monorepo/check.py verify-import", next(
+            s for s in self.jobs["tooling"]["steps"] if s.get("name") == "Monorepo checks")["run"])
 
     def test_conn_jobs_call_their_workflows_with_declared_inputs(self):
         for job, workflow in [("conn-gpui", "conn-gpui-checks.yml"), ("conn-server-checks", "conn-server-checks.yml"),

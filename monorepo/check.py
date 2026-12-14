@@ -5,7 +5,8 @@
     python3 monorepo/check.py run   [--diff A..B | --paths P... | --worktree] [--report out.json]
     python3 monorepo/check.py workspaces      # `cargo metadata --locked` in every Cargo workspace, lockfiles unchanged
     python3 monorepo/check.py verify-import   # the Conn snapshot, its Orbit parent and the history's roots, offline
-    python3 monorepo/check.py api-drift       # conn-gateway-api's operations and pin against Orbit's docs/openapi.json
+    python3 monorepo/check.py api-drift [--catalogue F]   # conn-gateway-api's operations and pin against Orbit's
+                                              # docs/openapi.json, then the Gateway inventory's counts (F: the router export)
     python3 monorepo/check.py prose P...      # links in exempt standalone prose (what a prose-only change runs)
     python3 monorepo/check.py typescript      # contracts/typescript/check.sh with its pinned Bun and Node 24
 
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -307,6 +309,17 @@ def plan(paths: list[str]) -> tuple[list[Step], dict]:
             Step("conn-ios", "full app build and tests with DesignKit", "conn/apps/ios", ["true"],
                  needs="the maintainer's Mac with DesignKit (never claimed here)", kind="platform"),
         ]
+    if sel.gateway_inventory:
+        # CI's tooling step: the static inventory, the caller scan and the gate scripts' test names. No
+        # build and no catalogue; the API steps above join the real router's.
+        steps += [
+            Step("gateway-inventory", "callers", ".", [sys.executable, "-I", "contracts/gateway-inventory/callers.py", "check"]),
+            Step("gateway-inventory", "inventory (no catalogue)", ".",
+                 [sys.executable, "-I", "contracts/gateway_inventory.py", "check", "--require-callers"]),
+            Step("gateway-inventory", "gate test names", ".", [sys.executable, "-I", "tools/ci-plan/gate_names.py", "check"]),
+            Step("gateway-inventory", "unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_gateway_inventory.py",
+                                                          "contracts/gateway-inventory/test_callers.py"]),
+        ]
     if sel.tooling:
         steps += [
             Step("tooling", "ci-plan unit tests", ".", ["python3", "-m", "unittest", "discover", "-s", "tools/ci-plan"]),
@@ -507,7 +520,17 @@ def shared_operation_ids() -> set[str]:
             for m in OPERATION_ID.findall(path.read_text())}
 
 
-def cmd_api_drift() -> int:
+INVENTORY = "contracts/gateway_inventory.py"
+
+
+def load_inventory_module():
+    spec = importlib.util.spec_from_file_location("gateway_inventory", ROOT / INVENTORY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def cmd_api_drift(catalogue: Path | None = None) -> int:
     """conn-gateway-api's operation list and pin against the document Orbit's Gateway serves.
 
     Generated and `contract` ids must be served, `unsupported` ids must not be, and the pin must be
@@ -557,6 +580,18 @@ def cmd_api_drift() -> int:
     problems += [f"unsupported but served: {o} {orbit[o]}" for o in unsupported if o in orbit]
     if not pinned or pinned.group(1) != digest:
         problems.append("conn-gateway-api's pin is not the sha256 of the document")
+    # The joined inventory of every Gateway operation (contracts/gateway_inventory.py): counts here, the full JSON from
+    # its `report`. Without a catalogue it checks the document against the registering source; with the one the
+    # Gateway's route export test wrote, against the real router too.
+    inventory = load_inventory_module()
+    try:
+        joined, inventory_problems = inventory.build(ROOT, document, catalogue, False)
+    except inventory.InputError as error:
+        print(f"   ERROR inventory: {error}")
+        return 2
+    for line in inventory.summary_lines(joined):
+        print(line)
+    problems += [f"inventory: {p}" for p in inventory_problems]
     for problem in problems:
         print(f"   FAIL {problem}")
     return 1 if problems else 0
@@ -646,7 +681,9 @@ def main() -> int:
                            help="task checks: fail a missing tool, an empty selection or no executed step")
     sub.add_parser("workspaces")
     sub.add_parser("verify-import")
-    sub.add_parser("api-drift")
+    ad = sub.add_parser("api-drift")
+    ad.add_argument("--catalogue", type=Path,
+                    help="the route catalogue the Gateway's export test wrote ($ORBIT_ROUTE_EXPORT), to join the real router")
     pr = sub.add_parser("prose", help="links in exempt standalone prose (a prose-only change's check)")
     pr.add_argument("paths", nargs="*")
     bv = sub.add_parser("bun-version")
@@ -661,7 +698,7 @@ def main() -> int:
     if args.cmd == "verify-import":
         return cmd_verify_import()
     if args.cmd == "api-drift":
-        return cmd_api_drift()
+        return cmd_api_drift(args.catalogue)
     if args.cmd == "bun-version":
         if len(set(args.pin)) != 1:
             print(f"bun pins differ: {', '.join(args.pin)}; the lane installs one Bun")

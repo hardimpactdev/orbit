@@ -9,6 +9,7 @@ nckrtl/conn#227. The generator checks the pinned document. For a Gateway change,
 | `openapi.source` | The Gateway document: Orbit's `docs/openapi.json` in this monorepo (path relative to this crate), and its pinned sha256. |
 | `operations.txt` | The operations Conn calls, by `operationId`. Plain ids are generated. `contract` lines name the ones Conn reads with their Rust definitions; nothing is generated for them. `unsupported` lines keep the ones the document no longer serves, with the reason. |
 | `CONTRACT.md` | How the 46 operations of release 2214 map onto Orbit's document (12 generated, 4 Rust contract, 30 unsupported), and what Conn code really calls. |
+| `tests/release-2214.txt` | The 46 ids of release 2214 with the method and path each had then: a frozen regression fixture, never counted as coverage. `tests/pin.rs` checks that `operations.txt` decides each one, and `contracts/gateway_inventory.py` joins it as history. |
 | `src/types.rs` | Generated serde types (typify) for every schema those operations use. |
 | `src/ops.rs` | Generated: one struct per operation, implementing `GatewayOperation`, and `UNSUPPORTED_OPERATION_IDS`. |
 | `src/contract.rs` | Hand-written: the Rust-defined operations re-exported from `orbit-gateway-operations`, with their method, auth and filled-in path, for a client's own transport. `conn-orbit` sends `instance-wake` and `conn-me` with it. |

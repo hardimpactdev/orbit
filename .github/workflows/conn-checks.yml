@@ -128,8 +128,17 @@ jobs:
             rustup toolchain install "$channel" --profile minimal --no-self-update
             (cd "$dir" && rustup show active-toolchain)
           done
-      # The hosted half of the check: steps 1-4. The negative proofs (step 5) stay in the full
-      # local run (contracts/check-gateway-api.sh without --no-negative).
+      # The inventory (2b, api-drift) reads Swamp's cases with the proof runner's YAML loader.
+      - name: Ensure PyYAML is available
+        if: inputs.gateway_api
+        run: |
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+      # Steps 0-4 and the 2b join of the router's catalogue, which it keeps for the next step.
+      # Negative proofs 5a-5f, 5h and 5i stay in the full local run (contracts/check-gateway-api.sh
+      # without --no-negative); 5g runs in the contracts job.
       - name: Gateway API contract, served document to generated client
         if: inputs.gateway_api
         working-directory: .
@@ -137,13 +146,52 @@ jobs:
           CI: "true"
         run: |
           set -o pipefail
-          contracts/check-gateway-api.sh --no-negative | tee -a "$GITHUB_STEP_SUMMARY"
+          contracts/check-gateway-api.sh --no-negative --keep-routes "$RUNNER_TEMP/routes.json" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+      # Proof o builds two previous consumers from `git archive`: fetch only those two commits, not
+      # the whole history (the checkout above holds no credentials, so the token is passed for
+      # this fetch alone, as ci.yml's plan job does).
+      - name: Fetch the previous consumers (negative proof o)
+        if: inputs.gateway_api
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t revs < <(contracts/check-gateway-negative.sh --list-previous)
+          missing=()
+          for rev in "${revs[@]}"; do
+            git cat-file -e "$rev^{commit}" 2>/dev/null || missing+=("$rev")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            echo "::add-mask::$auth"
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git fetch --no-tags --depth=1 origin "${missing[@]}"
+          fi
+          for rev in "${revs[@]}"; do
+            git cat-file -e "$rev^{commit}"
+            echo "previous consumer $rev: $(git log -1 --format=%s "$rev")"
+          done
+      # Negative proofs 5j-5o on that catalogue and Conn's real callers, in temp copies: a missing
+      # required field, a wrong success status, a removed live route, a new unserved call, a
+      # definition change carried through export and regeneration, and an optional addition the
+      # previous consumers still read. The copies build under target/gateway-negative/, never in
+      # the step above's targets, so a copy's crate is never taken for the checkout's.
+      - name: Gateway API negative proofs (real catalogue and callers)
+        if: inputs.gateway_api
+        working-directory: .
+        env:
+          CI: "true"
+        run: |
+          set -o pipefail
+          contracts/check-gateway-negative.sh --routes "$RUNNER_TEMP/routes.json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Operations against docs/openapi.json (report)
         if: inputs.gateway_api
         working-directory: .
         run: |
           set -o pipefail
-          python3 -I monorepo/check.py api-drift | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I monorepo/check.py api-drift --catalogue "$RUNNER_TEMP/routes.json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: decode-check
         if: inputs.decode_check
         run: cargo test --locked --manifest-path fixtures/decode-check/Cargo.toml

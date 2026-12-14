@@ -2,7 +2,10 @@
 # Proves Orbit's Gateway and Conn's Gateway clients agree on the document and the shared fixtures.
 #
 #   contracts/check-gateway-api.sh                 # every step below
-#   contracts/check-gateway-api.sh --no-negative   # steps 0-4: what hosted CI's API job runs
+#   contracts/check-gateway-api.sh --no-negative --keep-routes FILE
+#                                                  # steps 0-4, keeping the router catalogue: hosted
+#                                                  # CI's API job, which then runs
+#                                                  # contracts/check-gateway-negative.sh --routes FILE (5j-5o)
 #
 # 0. Export, offline, before any Gateway build: orbit-gateway-openapi (contracts/gateway-openapi)
 #    writes docs/openapi.json's derived slots from the Rust definitions in
@@ -15,11 +18,19 @@
 #    exporter on them changes nothing.
 # 1. Serve: the Orbit Gateway test `served_openapi_is_the_checked_in_document` serves
 #    GET /api/v1/openapi.json from the candidate build and writes the body and its
-#    X-Orbit-OpenAPI-SHA256 header to a temp file.
+#    X-Orbit-OpenAPI-SHA256 header to a temp file. In the same test run,
+#    `registered_routes_export_with_admission_and_idempotency` writes the real router's catalogue
+#    (every registered route with its access, audit, idempotency and MCP tool, extensions and test
+#    probes included) to another (ORBIT_ROUTE_EXPORT); `--keep-routes FILE` copies it out.
 # 2. Compare: the served bytes equal the fresh export and docs/openapi.json, and the header, the
 #    export's sha256, conn-gateway-api's pin (openapi.source) and the TypeScript bridge export's
 #    pin (contracts/typescript/gateway-bridge.export.ts) are one digest. The TypeScript check
 #    itself runs in CI's panels lane (`monorepo/check.py typescript`), not here.
+#    2b. Join: contracts/gateway_inventory.py joins that catalogue, the document, the authored
+#    inventory (contracts/gateway-inventory/) and Conn's real callers (callers.py, required): every
+#    documented operation registered and every registered one documented or marked, each with its
+#    owner, access, audit, idempotency and MCP or HTTP-only status, and every Gateway call in
+#    Conn's sources a documented operation or an evidence-backed gap. Counts come from the tree.
 # 3. Orbit's side of the fixtures in contracts/: its handlers answer conn-me.json,
 #    conn-profiles.json and conn-session.json (host and Instance Conn Servers), the routes it
 #    registers from the Rust definitions are the published ones, the document's examples are
@@ -32,8 +43,9 @@
 #    definitions, and orbit-gateway-operations reads the synthetic
 #    contracts/gateway-operations/tests/instance-wake.json and conn-me.json with them.
 # 4. Conn's side: conn-gateway-api generated from the served copy (`--document`) is exactly the
-#    checked-in src/ (12 generated ids; the 4 `contract` ids come from the Rust definitions, the
-#    30 `unsupported` ones keep release 2214's 46-id list); tests/contract.rs checks the published
+#    checked-in src/ (the 4 `contract` ids come from the Rust definitions; release 2214's ids are
+#    a frozen regression fixture, tests/release-2214.txt, not the active coverage, which is 2b's);
+#    tests/contract.rs checks the published
 #    conn-environment-session, operation-show, instance-wake and conn-me against their Rust
 #    definitions and wire types; tests/pin.rs decodes every fixture, conn-me.json and
 #    instance-wake.json through the Rust definitions; the shared held-session machine
@@ -71,6 +83,12 @@
 #       so the untouched fixture still decodes and only the schema check catches the drift.
 #    Each of b, d-f, h and i: a compile error, any other failing test or a missing diagnostic fails
 #    it.
+#    j-o. contracts/check-gateway-negative.sh on this run's catalogue: a required field omitted
+#    from conn-me.json, a 200 for the wake's 202, a live route removed from a copy of the real
+#    catalogue, a new unserved call in a production client, the held session's field renamed at
+#    its Rust definition and carried through export and regeneration into the production read,
+#    and an optional field added on open shapes read by this tree's and the previous consumers.
+#    See that script for each case's exact expectation.
 #
 # Nothing is fetched from a Gateway. Step 0 fetches the contracts workspace's crates (unless
 # CARGO_NET_OFFLINE=true); other builds may download crates unless CARGO_NET_OFFLINE=true. Step 5g
@@ -83,67 +101,33 @@
 # dev/cargo.sh at -j2, which queues on the host's build slots. CHECK_GATEWAY_API_CARGO=<command>
 # overrides either.
 set -euo pipefail
-
-repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-crate_rel=conn/apps/server/crates/conn-gateway-api
-crate="$repo/$crate_rel"
+# shellcheck source=contracts/check-gateway-lib.sh
+. "$(dirname "${BASH_SOURCE[0]}")/check-gateway-lib.sh"
 target="${CONN_GATEWAY_API_TARGET:-$repo/target/conn-gateway-api}"
 conn_target="${CONN_ROOT_TARGET:-$repo/target/conn-root}"
 contracts_target="${CONTRACTS_TARGET:-$repo/contracts/target}"
 ts_export="$repo/contracts/typescript/gateway-bridge.export.ts"
 
 negative=1
-for arg in "$@"; do
-  case "$arg" in
+keep_routes=
+while [ $# -gt 0 ]; do
+  case "$1" in
     --no-negative) negative=0 ;;
-    *) echo "usage: $0 [--no-negative]" >&2; exit 2 ;;
+    --keep-routes) [ $# -ge 2 ] || { echo "usage: $0 [--no-negative] [--keep-routes FILE]" >&2; exit 2; }
+      keep_routes=$2; shift ;;
+    *) echo "usage: $0 [--no-negative] [--keep-routes FILE]" >&2; exit 2 ;;
   esac
+  shift
 done
-
-if [ -n "${CHECK_GATEWAY_API_CARGO:-}" ]; then
-  cargo_cmd=("$CHECK_GATEWAY_API_CARGO")
-  jobs=()
-elif [ "${CI:-}" = "true" ]; then
-  cargo_cmd=(cargo)
-  jobs=()
-else
-  cargo_cmd=("$repo/dev/cargo.sh")
-  jobs=(-j2)
-fi
-export CARGO_INCREMENTAL=0
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/check-gateway-api.XXXXXX")
 trap '[ -n "${KEEP_WORK:-}" ] || rm -rf "$work"' EXIT
 
-say() { printf '== %s\n' "$*"; }
-fail() { printf 'check-gateway-api: %s\n' "$*" >&2; exit 1; }
-sha() { sha256sum "$1" | cut -d' ' -f1; }
 pin() { sed -n 's/^sha256 = "\(.*\)"$/\1/p' "$1/openapi.source"; }
-# run_in <dir> <cargo args...>: cargo from <dir>, so <dir>'s rust-toolchain.toml and Cargo.lock apply.
-run_in() {
-  local dir=$1
-  shift
-  (cd "$dir" && "${cargo_cmd[@]}" "$@")
-}
 gen() { # gen <crate dir> <target> [generator args...]
   local dir=$1 tgt=$2
   shift 2
   CARGO_TARGET_DIR="$tgt" run_in "$dir" run --locked -q "${jobs[@]}" --features gen -- "$@"
-}
-crate_tests() { # crate_tests <crate dir> <target> [cargo test args...]
-  local dir=$1 tgt=$2
-  shift 2
-  CARGO_TARGET_DIR="$tgt" run_in "$dir" test --locked "${jobs[@]}" "$@"
-}
-# expect_ran <log> <test names...>: each named test ran and passed, so a renamed test cannot
-# silently match nothing.
-expect_ran() {
-  local log=$1 name
-  shift
-  for name in "$@"; do
-    grep -Eq "^test (.*::)?$name \.\.\. ok$" "$log" || { cat "$log"; fail "$name did not run and pass"; }
-    echo "   ok  $name"
-  done
 }
 
 toolchain() { (cd "$1" && rustup show active-toolchain 2>/dev/null | cut -d' ' -f1) || echo "?"; }
@@ -242,11 +226,25 @@ orbit_tests=(
   api::wake_and_me_tests::instance_wake_refuses_the_same_callers_over_http_and_mcp
   api::wake_and_me_tests::instance_wake_lifecycle_refusals_match_over_http_and_mcp
   api::wake_and_me_tests::conn_me_answers_and_refuses_alike_over_http_and_mcp
+  api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency
 )
-ORBIT_OPENAPI_EXPORT="$served" run_in "$repo" test --locked "${jobs[@]}" -p orbit-gateway --bins -- \
-  --exact "${orbit_tests[@]}" >"$work/orbit.log" 2>&1 || { cat "$work/orbit.log"; fail "Orbit's contract tests failed"; }
+# The same build exports the real router's catalogue (every registered route, extensions and test
+# probes included) for the join below.
+routes="$work/routes.json"
+ORBIT_OPENAPI_EXPORT="$served" ORBIT_ROUTE_EXPORT="$routes" run_in "$repo" test --locked "${jobs[@]}" \
+  -p orbit-gateway --bins -- --exact "${orbit_tests[@]}" >"$work/orbit.log" 2>&1 ||
+  { cat "$work/orbit.log"; fail "Orbit's contract tests failed"; }
 [ -s "$served" ] || fail "the export test wrote no document"
-expect_ran "$work/orbit.log" served_openapi_is_the_checked_in_document
+expect_ran "$work/orbit.log" served_openapi_is_the_checked_in_document registered_routes_export_with_admission_and_idempotency
+[ -s "$routes" ] || fail "the route export test wrote no catalogue"
+python3 -I - "$routes" <<'EOF2' || fail "$routes is not the router's catalogue"
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["schema"] == "orbit-gateway-routes/1", doc.get("schema")
+assert doc["routes"] and all(r["method"] and r["path"].startswith("/") for r in doc["routes"])
+print("   catalogue: %d registered routes" % len(doc["routes"]))
+EOF2
+[ -z "$keep_routes" ] || cp "$routes" "$keep_routes"
 
 say "2. compare bytes and digests"
 cmp "$served" "$fresh" || fail "the Gateway does not serve the exporter's output"
@@ -262,6 +260,15 @@ for value in "$header" "$(sha "$served")" "$(sha "$repo/docs/openapi.json")" "$p
   [ "$value" = "$digest" ] ||
     fail "the served document, the export, docs/openapi.json, conn-gateway-api's pin and the TypeScript export's pin differ"
 done
+
+say "2b. join the router's catalogue, the document, the inventory and Conn's real callers"
+# Every documented operation is registered and every registered one is documented or marked, with
+# its access, audit and idempotency; every Gateway call in Conn's sources is a documented operation
+# or an evidence-backed gap (contracts/gateway-inventory/). The counts come from the tree, not from
+# this script.
+python3 -I "$repo/contracts/gateway_inventory.py" check --catalogue "$routes" --require-callers \
+  >"$work/inventory.log" 2>&1 || { cat "$work/inventory.log"; fail "the Gateway inventory does not join"; }
+sed 's/^/   /' "$work/inventory.log"
 
 say "3. Orbit answers the shared fixtures"
 expect_ran "$work/orbit.log" "${orbit_tests[@]:1}"
@@ -360,13 +367,13 @@ echo "   operations.txt: $generated generated, $defined defined in Rust (contrac
 contract_ids=$(sed -n 's/^contract \([^ ]*\).*/\1/p' "$crate/operations.txt" | sort | tr '\n' ' ')
 [ "$contract_ids" = "conn-environment-session conn-me instance-wake operation-show " ] ||
   fail "operations.txt reads [${contract_ids% }] with the Rust definitions, not the four migrated operations"
-# Release 2214's 46 ids stay decided (every_release_2214_operation_is_generated_or_unsupported
-# checks which); a line that is neither kind would fall out of this sum.
-[ $((generated + defined + unsupported)) = 46 ] ||
-  fail "operations.txt decides $((generated + defined + unsupported)) ids, not release 2214's 46"
-echo "   unsupported (not generated, mapped in CONTRACT.md):" \
-  "$(grep -c '^unsupported ' "$crate/operations.txt") ids, of them still called by Conn code:"
-sed -n 's/^unsupported \([^ ]*\) *# GAP: \(.*\)$/     GAP \1: \2/p' "$crate/operations.txt"
+# Release 2214's ids are a frozen regression fixture (tests/release-2214.txt), which
+# every_release_2214_operation_is_generated_or_unsupported checks above; the active coverage is
+# step 2b's inventory, so no count is fixed here. The release 2214 ids that Conn code still calls
+# (GAP; each owner and call site is in 2b's caller lines):
+gaps=$(sed -n 's/^unsupported \([^ ]*\) *# GAP: \(.*\)$/     GAP \1: \2/p' "$crate/operations.txt")
+echo "   historical GAP (release 2214 ids Conn code still calls, not coverage): $(grep -c . <<<"$gaps")"
+printf '%s\n' "$gaps"
 
 conn_orbit_tests=(
   profile::tests::me_and_bind_decode_the_shared_conn_me_contract
@@ -404,7 +411,11 @@ grep -qxF "ok 1 - $ios_name" "$work/ios-gateway.log" && grep -qx '# pass 1' "$wo
   { cat "$work/ios-gateway.log"; fail "$ios_name did not run and pass alone"; }
 echo "   ok  $ios_name"
 
-[ "$negative" = 1 ] || { say "negative proofs skipped (--no-negative)"; say "gateway API contract checks passed"; exit 0; }
+[ "$negative" = 1 ] || {
+  say "negative proofs skipped (--no-negative): 5j-5o run on their own with contracts/check-gateway-negative.sh --routes <--keep-routes FILE>"
+  say "gateway API contract checks passed"
+  exit 0
+}
 
 # copy() mirrors CI's sparse checkouts of conn-gateway-api: contracts/gateway-operations alone,
 # without contracts/Cargo.toml. That holds while the crate inherits nothing from that workspace.
@@ -428,33 +439,12 @@ copy() { # copy <name> -> the copied crate dir
     (cd "$root/conn/apps/server/crates" && tar -xmf -)
   printf '%s\n' "$root/$crate_rel"
 }
-# exactly_failed <step> <log> <expected failing tests, sorted, space-separated> <diagnostics...>:
-# the crate's tests failed on exactly those tests, each binary that failed failed only on them,
-# nothing failed to build, and each diagnostic was printed.
-exactly_failed() {
-  local step=$1 log=$2 expected=$3 message got count
-  shift 3
-  # Cargo reports a failed test as `error: test failed, ...` (or, with --no-fail-fast, `error: N
-  # target(s) failed:`); every other error line is a build or infrastructure failure.
-  if grep -E '^error(\[E[0-9]+\])?:|could not compile' "$log" |
-    grep -Evq '^error: (test failed, to rerun pass|[0-9]+ targets? failed:)'; then
-    cat "$log"; fail "$step failed on a build or infrastructure error, not on the contract"
-  fi
-  got=$(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$log" | sort | tr '\n' ' ')
-  [ "$got" = "$expected " ] || { cat "$log"; fail "$step expected exactly [$expected] to fail, got [${got% }]"; }
-  count=$(sed -n 's/^test result: FAILED\. [0-9]* passed; \([0-9]*\) failed;.*/\1/p' "$log" | awk '{ n += $1 } END { print n + 0 }')
-  [ "$count" = "$(wc -w <<<"$expected")" ] ||
-    { cat "$log"; fail "$step: the test binaries reported $count failures, not the named ones"; }
-  for message in "$@"; do
-    grep -qF "$message" "$log" || { cat "$log"; fail "$step failed without the expected diagnostic: $message"; }
-  done
-  echo "   failed exactly: $expected"
-  for message in "$@"; do echo "   diagnostic:     $message"; done
-}
 repin() { sed -i "s/^sha256 = .*/sha256 = \"$(sha "$1/../../../../../docs/openapi.json")\"/" "$1/openapi.source"; }
 # One target per copy: the generator finds its crate through CARGO_MANIFEST_DIR, which a binary
-# built for another copy would point elsewhere.
-negative_target="$target-negative"
+# built for another copy would point elsewhere. All under the ignored negative root, apart from
+# the checkout's own targets.
+negative_targets
+negative_target="$negative_root/conn-gateway-api"
 
 # only_digest_changed <step> <copy>: nothing is generated for a `contract` id, so the copy's
 # regenerated src/ differs from the checkout's only in the pinned digest.
@@ -565,16 +555,6 @@ fi
 exactly_failed 5d "$work/5d.log" published_conn_environment_session_matches_its_rust_definition \
   'CONTRACT conn-environment-session: published statuses [200, 202, 403, 404, 409], Rust definition [200, 202, 403, 404, 409, 502]'
 
-# edit_rs <file> <old> <new>: replace exactly one occurrence, or fail.
-edit_rs() {
-  python3 -I - "$@" <<'EOF2' || fail "the edit of $1 did not apply exactly once"
-import sys
-path, old, new = sys.argv[1:4]
-src = open(path).read()
-assert src.count(old) == 1, src.count(old)
-open(path, "w").write(src.replace(old, new))
-EOF2
-}
 
 say "5e. the decoder's 502 policy broken, the held-session read no longer ends as UpstreamFailed"
 policy=$(copy policy)
@@ -663,5 +643,8 @@ if crate_tests "$retyped" "$negative_target-retyped" --no-fail-fast >"$work/5i.l
 fi
 exactly_failed 5i "$work/5i.log" published_conn_me_schema_matches_the_rust_wire_type \
   'CONTRACT ConnMe.profile.settings_version: published as string, Rust takes another type'
+
+say "5j-5o. the real catalogue and Conn's real callers (contracts/check-gateway-negative.sh)"
+"$repo/contracts/check-gateway-negative.sh" --routes "$routes"
 
 say "gateway API contract checks passed"

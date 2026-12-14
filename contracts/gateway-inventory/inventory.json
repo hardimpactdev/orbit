@@ -1,0 +1,42 @@
+{
+  "schema": "orbit-gateway-inventory-data/1",
+  "about": "Facts about Gateway operations that no other file owns. Never a method or a path of a served route: contracts/gateway_inventory.py reads those from docs/openapi.json and the router catalogue, and checks every entry here against them.",
+  "open_admission": {
+    "gateway-health": "the health probe answers before any peer is known",
+    "gateway-agent-asset-download": "the query string carries a short-lived download grant that the handler checks",
+    "github-app-callback": "GitHub's browser redirect; the handler verifies its own state",
+    "github-app-register": "GitHub's manifest redirect; the handler verifies its own state",
+    "github-webhook": "GitHub's webhook; the handler verifies the signature"
+  },
+  "non_api": {
+    "gateway-health": "the health probe at /health, outside /api/v1",
+    "mcp-tools": "the MCP endpoint at /mcp, outside /api/v1; its tools are the API operations"
+  },
+  "test_probes": {
+    "probe": "crates/ext-probe registers probe:ping and probe:caller only in test builds, to prove the extension switch; never documented"
+  },
+  "parameter_aliases": [
+    {"documented": "consumer_node_id", "registered": "consumer", "ids": ["node-access-add", "node-access-remove"]},
+    {"documented": "database_connection", "registered": "database", "ids": ["database-destroy", "database-import", "database-query", "database-show", "database-tables", "database-test-pool-cleanup", "database-test-pool-lease", "database-test-pool-release", "database-test-pool-show", "database-update", "database-user-create", "database-user-list", "instance-database-add", "instance-database-remove"]},
+    {"documented": "database_server", "registered": "server", "ids": ["database-server-destroy", "database-server-show", "database-server-update"]},
+    {"documented": "serving_node_id", "registered": "node", "ids": ["node-access-add", "node-access-remove"]},
+    {"documented": "websocket_app", "registered": "app", "ids": ["instance-websocket-add", "instance-websocket-remove", "websocket-app-destroy", "websocket-app-rotate", "websocket-app-show"]}
+  ],
+  "fixtures": {
+    "contracts/conn-me.json": ["conn-me", "conn-me-profile"],
+    "contracts/conn-profiles.json": ["conn-profile-create", "conn-profile-list", "conn-profile-settings-patch", "conn-profile-settings-show"],
+    "contracts/conn-session.json": ["conn-environment-session", "conn-environment-unregister", "operation-show"],
+    "contracts/realtime-auth.json": ["realtime-auth"],
+    "contracts/gateway-operations/tests/instance-wake.json": ["instance-wake"],
+    "contracts/gateway-operations/tests/operation-show-node-action.json": ["operation-show"]
+  },
+  "retirement": {
+    "conn-managed-ack": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/managed/gateway.rs"},
+    "conn-managed-authority": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/managed/gateway.rs"},
+    "conn-managed-introspect": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/managed/gateway.rs"},
+    "conn-managed-realtime": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/managed/gateway.rs"},
+    "conn-pairing-create": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/orbit_link.rs"},
+    "conn-pairing-show": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/orbit_link.rs"},
+    "conn-thread-record": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/thread_push.rs"}
+  }
+}

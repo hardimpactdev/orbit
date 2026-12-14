@@ -84,39 +84,9 @@ def root_release_config(document):
     return release, workspace.get("package"), workspace.get("lints")
 
 
-def test_path(path):
-    parts = PurePosixPath(path).parts
-    return any(
-        p in {"tests", "testdata", "fixtures", "benches", "examples"}
-        or p.endswith(("_tests", "_tests.rs", "_fixtures"))
-        or p == "tests.rs"
-        for p in parts
-    )
-
-
-TEST_MODULE = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
-LEXEME = re.compile(r'//[^\n]*|/\*.*?\*/|r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"|'
-                    r"b?'(?:\\.|[^'\\])'|[{}]", re.S)
-
-
-def inline_test_spans(text):
-    """`(start, end)` offsets of each inline `#[cfg(test)] mod name { ... }` body.
-
-    Braces inside comments, strings and char literals do not count. A module whose braces do
-    not balance yields no span, so its includes stay release inputs (conservative)."""
-    spans = []
-    for module in TEST_MODULE.finditer(text):
-        depth = 1
-        for lexeme in LEXEME.finditer(text, module.end()):
-            token = lexeme[0]
-            if token == "{":
-                depth += 1
-            elif token == "}":
-                depth -= 1
-                if depth == 0:
-                    spans.append((module.end(), lexeme.start()))
-                    break
-    return spans
+# Shared with the selector, which tells a test-only reader of a fixture from a build input the same way.
+test_path = surfaces.test_path
+inline_test_spans = surfaces.inline_test_spans
 
 
 class Workspace:

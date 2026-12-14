@@ -10,6 +10,10 @@ use serde_json::{Value, json};
 
 use crate::{bootstrap::testing::FakeBootstrap, db};
 
+// The real router's catalogue for the Gateway inventory (`contracts/gateway_inventory.py`): registered
+// here, inside this test-only module, so it changes no release input of the Gateway.
+mod route_inventory_tests;
+
 /// A test application whose node.add gives up at once.
 fn zero_timeout() -> Application {
     crate::app::testing_with(|s| s.node_add_timeout = TimeDelta::zero())
