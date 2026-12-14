@@ -85,7 +85,7 @@ final class CoreStore {
         if let position {
             saved.insert(Bookmark(environment: environment, thread: thread, position: position), at: 0)
         }
-        if let data = try? JSONEncoder().encode(saved.prefix(96)) {
+        if let data = try? JSONEncoder().encode(Array(saved.prefix(96))) {
             UserDefaults.standard.set(data, forKey: Self.bookmarkKey)
         }
     }
