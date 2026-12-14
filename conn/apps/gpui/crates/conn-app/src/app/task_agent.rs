@@ -39,9 +39,12 @@ impl ConnApp {
             Some(view) => view.chat,
             None => {
                 let tokens = self.tokens.clone();
+                let owner = cx.entity();
+                let slots = self.regions.task_badges.clone();
                 cx.new(|cx| {
                     let mut chat = ChatView::new(tokens, None, window, cx);
                     chat.set_read_only(true, cx);
+                    chat.bind_badges(&owner, slots, cx);
                     chat
                 })
             }

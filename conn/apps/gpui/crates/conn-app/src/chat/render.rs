@@ -790,8 +790,11 @@ impl Render for ChatView {
         self.log_first_paint();
         #[cfg(test)]
         crate::render_stats::rendered(|c| &mut c.chat);
-        // The goal tray, drawn in this frame's layout, adds its turning glyph again.
+        // Only the goal tray and cards visible in this frame add their glyphs back.
         if let Some(slots) = &self.goal_turning {
+            slots.begin();
+        }
+        if let Some(slots) = &self.agent_turning {
             slots.begin();
         }
         self.sweep_thumb_loads(cx);
@@ -999,6 +1002,7 @@ impl Render for ChatView {
         // The lane floats over the timeline's bottom edge; the timeline pads its last row by the
         // measured height so the final message still scrolls fully above the card.
         let measured_height = Rc::clone(&self.composer_height);
+        let agent_slots = self.agent_turning.clone();
         let mut composer_lane = div()
             .absolute()
             .bottom_0()
@@ -1009,6 +1013,9 @@ impl Render for ChatView {
             .child(
                 gpui_kit::canvas(
                     move |bounds, window, _| {
+                        if let Some(slots) = &agent_slots {
+                            slots.cover(bounds);
+                        }
                         let height = f32::from(bounds.size.height);
                         if (measured_height.get() - height).abs() > 0.5 {
                             measured_height.set(height);
@@ -1085,7 +1092,7 @@ impl Render for ChatView {
                         .justify_center()
                         .px(px(CHAT_LANE_PADDING_X_PX))
                         .pt(px(12.0))
-                        .child(banner),
+                        .child(conn_ui::overlay::cover(banner)),
                 )
             })
     }

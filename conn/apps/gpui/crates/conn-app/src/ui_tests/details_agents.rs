@@ -7,7 +7,7 @@ use conn_state::{SubagentModel, TurnItemStatus};
 
 const PARENT: &str = "thread-selected";
 const LOCAL_CHILD: &str = "thread-child-local";
-const REMOTE_TITLE: &str = "Set up executor v2 + Orbit MCP for conn machine";
+pub(super) const REMOTE_TITLE: &str = "Set up executor v2 + Orbit MCP for conn machine";
 const LOCAL_TITLE: &str = "Inspect sidebar card hover styles";
 
 /// `2026-11-26T09:15:30.000Z` for a Unix time in seconds.
@@ -330,6 +330,11 @@ fn a_follow_up_shows_a_finished_remote_child_running_again(cx: &mut TestAppConte
     });
     click_row(cx, window, "Toggle thread details panel", MouseButton::Left);
     let all = labels(cx, window);
+    assert!(
+        all.contains(&format!("Working: {REMOTE_TITLE}"))
+            && !all.iter().any(|label| label == "Working: First pass"),
+        "only the follow-up carries the current badge"
+    );
     assert!(
         all.contains(&format!("Open thread {REMOTE_TITLE}")),
         "the follow-up is listed running: {all:?}"
@@ -820,4 +825,177 @@ fn render_remote_subagent_icon_screenshot() {
         .expect("a screenshot")
         .save(path)
         .expect("a saved PNG");
+}
+
+/// The same remote task in both surfaces. No child shell is required for a timeline badge.
+fn check_agent_badges(cx: &mut TestAppContext, details: bool) {
+    let (window, app) = mount_app(cx);
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(shell(false), cx)));
+    let owner = if details {
+        format!("Open thread {REMOTE_TITLE}")
+    } else {
+        format!("Open {REMOTE_TITLE}")
+    };
+    for (state, glyph) in [
+        (
+            TurnItemStatus::Running,
+            Some("superhero/circle-dashed-dot.svg"),
+        ),
+        (TurnItemStatus::Waiting, Some("superhero/clock.svg")),
+        (TurnItemStatus::Failed, Some("superhero/error-circle.svg")),
+        (TurnItemStatus::Completed, None),
+    ] {
+        let mut thread = parent_thread(true, false);
+        if let TimelineEntry::Subagent { status, .. } = &mut thread.entries[0] {
+            *status = state;
+        }
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_thread_for_test(PARENT.into(), thread, cx);
+            })
+        });
+        if details && state == TurnItemStatus::Running {
+            click_row(cx, window, "Toggle thread details panel", MouseButton::Left);
+        }
+        if details && state == TurnItemStatus::Failed {
+            click_row(cx, window, "Previous agents", MouseButton::Left);
+        }
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let row = window.find_by_label(&owner);
+            let badges: Vec<_> = window
+                .find_all("agent-status")
+                .into_iter()
+                .filter(|badge| badge.path().starts_with(row.path()))
+                .collect();
+            assert_eq!(
+                badges.len(),
+                usize::from(glyph.is_some()),
+                "{owner}: {state:?}"
+            );
+            if let Some(glyph) = glyph {
+                let badge = &badges[0];
+                assert_eq!(badge.bounds().size, size(px(13.), px(13.)));
+                let icon = window
+                    .find_all(glyph)
+                    .into_iter()
+                    .find(|icon| icon.path().starts_with(badge.path()))
+                    .expect("the thread-list glyph replaces the solid dot");
+                assert_eq!(icon.bounds().size, size(px(10.), px(10.)));
+            }
+        })
+        .expect("a frame");
+    }
+}
+
+#[gpui_kit::test]
+fn details_agent_badges_replace_dots(cx: &mut TestAppContext) {
+    check_agent_badges(cx, true);
+}
+
+#[gpui_kit::test]
+fn transcript_agent_badges_replace_dots(cx: &mut TestAppContext) {
+    check_agent_badges(cx, false);
+}
+
+/// Deferred content paints after the host. Its badge has to reach the host in the same frame
+/// and leave again the instant the card closes.
+#[gpui_kit::test]
+fn agent_badges_register_with_the_window_and_leave_on_close(cx: &mut TestAppContext) {
+    use crate::turning::testing::{Recorded, Recorder};
+    let (window, app) = mount_app(cx);
+    let layers = std::rc::Rc::new(std::cell::RefCell::new(Recorded::default()));
+    cx.update(|cx| {
+        let host = app.read(cx).turning_for_test();
+        host.update(cx, |host, _| {
+            host.set_layers_for_test(Box::new(Recorder(layers.clone())))
+        });
+        app.update(cx, |app, cx| {
+            app.set_shell(shell(false), cx);
+            app.set_thread_for_test(PARENT.into(), parent_thread(true, false), cx);
+        });
+    });
+    let glyph = |cx: &mut TestAppContext, label: String| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let row = w.find_by_label(&label);
+            let bounds = w
+                .find_all("superhero/circle-dashed-dot.svg")
+                .into_iter()
+                .find(|icon| icon.path().starts_with(row.path()))
+                .unwrap()
+                .bounds();
+            assert!(
+                layers
+                    .borrow()
+                    .slots
+                    .iter()
+                    .any(|slot| slot.bounds == bounds),
+                "{label}"
+            );
+            bounds
+        })
+        .unwrap()
+    };
+    glyph(cx, format!("Open {REMOTE_TITLE}"));
+    click_row(cx, window, "Toggle thread details panel", MouseButton::Left);
+    let details = glyph(cx, format!("Open thread {REMOTE_TITLE}"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.open_thread_menu(PARENT.to_owned(), details.origin, cx);
+        });
+    });
+    glyph(cx, format!("Open thread {REMOTE_TITLE}"));
+    assert!(layers.borrow().hidden, "the menu covers the popover badge");
+    cx.update(|cx| app.update(cx, |app, cx| app.close_thread_menu_for_test(cx)));
+    click_row(cx, window, "Toggle thread details panel", MouseButton::Left);
+    glyph(cx, format!("Open {REMOTE_TITLE}"));
+    assert!(
+        !layers
+            .borrow()
+            .slots
+            .iter()
+            .any(|slot| slot.bounds == details)
+    );
+}
+
+/// Only the linked shell changes. Both badges must update even though the parent still says
+/// "running", including while the details card is open.
+#[gpui_kit::test]
+fn agent_badges_follow_the_linked_child_question_and_answer(cx: &mut TestAppContext) {
+    let (window, app) = mount(cx, true, false);
+    click_row(cx, window, "Toggle thread details panel", MouseButton::Left);
+    for (question, glyph) in [
+        (true, "superhero/help.svg"),
+        (false, "superhero/circle-dashed-dot.svg"),
+    ] {
+        let mut mini = linked_mini_shell("/work/mini", "Mini diagnostics");
+        mini.threads[0].status = conn_contract::OrchestrationV2ShellThreadStatus::Running;
+        if question {
+            mini.threads[0].pending_runtime_request = Some(
+                from_json(json!({
+                    "id":"ask", "kind":"user_input", "createdAt":iso(now_secs()), "blocking":true,
+                }))
+                .unwrap(),
+            );
+        }
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.add_linked_shell_for_test("mini", "nick", mini, cx)
+            })
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            for prefix in ["Open ", "Open thread "] {
+                let row = w.find_by_label(&format!("{prefix}{REMOTE_TITLE}"));
+                assert!(
+                    w.find_all(glyph)
+                        .iter()
+                        .any(|icon| icon.path().starts_with(row.path())),
+                    "{prefix}: {glyph}"
+                );
+            }
+        })
+        .unwrap();
+    }
 }
