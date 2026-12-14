@@ -1484,3 +1484,57 @@ fn offline_paging_needs_no_prompt_boundary() {
     let latest = navigate(&rt, &mut state, &mut ctrl, seek(None, "offline"));
     assert!(!latest.has_newer && !latest.history_failed);
 }
+
+#[test]
+fn an_empty_final_newer_read_clears_history_without_reporting_failure() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut state, mut ctrl, served) = windowed_pump(&rt, dir.path());
+    // The device is already at the last item when an edge is rechecked.
+    state
+        .engine
+        .as_mut()
+        .expect("engine")
+        .thread_mut(LONG)
+        .expect("held")
+        .has_newer_history = true;
+    let tail = navigate(&rt, &mut state, &mut ctrl, History::Newer);
+    assert!(!tail.has_newer);
+    assert!(!tail.history_failed);
+    assert_eq!(drawn_turns(&tail).last(), Some(&(TURNS - 1)));
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn stream_between_latest_read_and_pump_completion_rejoins_the_live_tail() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut state, mut ctrl, _) = windowed_pump(&rt, dir.path());
+    assert!(navigate(&rt, &mut state, &mut ctrl, seek(Some(12), "history")).has_newer);
+    let _ = state.handle_control(PumpControl::LoadHistory(LONG.into(), seek(None, "latest")));
+    let reply = rt
+        .block_on(tokio::time::timeout(Duration::from_secs(10), ctrl.recv()))
+        .expect("read in time")
+        .expect("reply");
+    assert!(matches!(reply, PumpControl::FinishHistory { .. }));
+    let turns = Turns::new(TURNS + 1);
+    let seq = turns.template["snapshotSequence"]
+        .as_i64()
+        .expect("sequence");
+    let row = &turns.rows[TURNS * 5];
+    state.handle_event(thread(LONG, turn_item_event(row, seq + 1)));
+    for n in 2..=250 {
+        state.handle_event(thread(LONG, delta("stream", seq + n, n as usize)));
+    }
+    let _ = state.handle_control(reply);
+    let tail = published(&mut state);
+    assert!(!tail.has_newer && !tail.history_failed);
+    assert_eq!(drawn_turns(&tail).last(), Some(&TURNS));
+    assert_eq!(tail.history_request_id.as_deref(), Some("latest"));
+    assert_eq!(stream_text_len(&tail), Some(250));
+    state.handle_event(thread(LONG, delta("stream", seq + 251, 251)));
+    state.flush_due_at(Instant::now() + Duration::from_secs(6));
+    assert_eq!(stream_text_len(&state.published[LONG]), Some(251));
+}

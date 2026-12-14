@@ -1306,14 +1306,11 @@ impl ThreadState {
         }
 
         self.turn_checkpoints.clear();
-        self.places.clear();
+        self.clear_entry_details();
         for checkpoint in &projection.checkpoints {
             self.record_checkpoint(checkpoint);
         }
 
-        self.approval_requests.clear();
-        self.approval_details.clear();
-        self.feed_details.clear();
         self.schedule_calls.clear();
         self.pending_requests = projection
             .runtime_requests
@@ -1322,7 +1319,6 @@ impl ThreadState {
                 PendingRequest::from_runtime_request(request).map(|p| (request.id.clone(), p))
             })
             .collect();
-        self.entry_timings.clear();
 
         // Index canonical message & subagent bodies so snapshots compacted with
         // `acceptDedupedBodies: true` (`textOmitted` / `promptOmitted` / `resultOmitted`)
@@ -1353,8 +1349,6 @@ impl ThreadState {
             .iter()
             .map(|s| (s.id.clone(), SubagentRecord::from_subagent(s)))
             .collect();
-        self.subagent_of_entry.clear();
-        self.ordinals.clear();
         let own_thread = self.thread_id.clone();
         let mut entries = Vec::with_capacity(capacity);
         let mut entry_index: HashMap<String, usize> = HashMap::with_capacity(capacity);

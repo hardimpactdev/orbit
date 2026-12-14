@@ -252,7 +252,14 @@ async fn server_seek_retry_edges_and_legacy_fallback() {
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
-    let t = Transcript::new();
+    let mut t = Transcript::new();
+    let mut run = t.snapshot["projection"]["runs"][0].clone();
+    run["status"] = json!("completed");
+    run["id"] = json!("run-55");
+    let mut last = run.clone();
+    last["ordinal"] = json!(58);
+    last["id"] = json!("run-57");
+    t.snapshot["projection"]["runs"] = json!([run, last]);
     let mut legacy = t.page(380..400, false);
     legacy.has_newer = None;
     let mut inherited = t.page(50..70, true);
@@ -276,6 +283,11 @@ async fn server_seek_retry_edges_and_legacy_fallback() {
             "afterItemId=item-119",
             "200 OK",
             json!(t.page(120..140, true)),
+        ),
+        (
+            "aroundItemId=item-375",
+            "200 OK",
+            json!(t.page(360..400, false)),
         ),
         ("aroundItemId=item-60", "200 OK", json!(inherited)),
         ("afterItemId=item-69", "200 OK", json!(legacy)),
@@ -333,19 +345,24 @@ async fn server_seek_retry_edges_and_legacy_fallback() {
     let reply = answer(e.newer(id)).await;
     assert_eq!(e.finish_newer(id, reply), 20);
     assert_eq!(t.check(&e), 80..140);
+    assert!(e.thread(id).expect("held").run_status("run-55").is_none());
+    // An HTTP page can overlap the cached tail before we reach its device edge.
+    let reply = answer(e.seek(id, "item-375")).await;
+    assert!(e.finish_seek(id, reply));
+    assert!(e.thread(id).expect("held").run_status("run-55").is_some());
     let reply = answer(e.seek(id, "item-60")).await;
     assert!(e.finish_seek(id, reply));
     assert_eq!(t.check(&e), 50..70);
     let reply = answer(e.newer(id)).await;
-    assert_eq!(e.finish_newer(id, reply), 20);
+    assert_eq!(e.finish_newer(id, reply), 40);
     assert_eq!(
         t.check(&e),
-        380..400,
+        360..400,
         "legacy server returned unrelated rows"
     );
     let reply = answer(e.seek(id, "removed")).await;
     assert!(e.finish_seek(id, reply));
-    assert_eq!(t.check(&e), 380..400, "deleted anchor");
+    assert_eq!(t.check(&e), 360..400, "deleted anchor");
     server.await.unwrap_or_else(|e| panic!("{e}"));
     let reply = answer(e.seek(id, "item-110")).await;
     assert!(e.finish_seek(id, reply));
@@ -369,4 +386,198 @@ async fn legacy_oversized_snapshot_can_page_back_on_device() {
         e.thread(id).and_then(ThreadState::older_item_id),
         Some("item-225")
     );
+}
+
+#[tokio::test]
+async fn reloaded_pages_restore_only_their_runs_checkpoints_and_delegated_results() {
+    let mut t = Transcript::new();
+    let id = &t.id;
+    let mut e = engine(Path::new(db::IN_MEMORY), Settings::default()).await;
+    open(&mut e, id).await;
+    let projection = &mut t.snapshot["projection"];
+    let mut run = projection["runs"][0].clone();
+    run["status"] = json!("completed");
+    run["completedAt"] = json!("2026-11-13T09:03:59.027Z");
+    projection["runs"] = Value::Array(
+        (0..58)
+            .map(|n| {
+                run["id"] = json!(format!("run-{n}"));
+                run["ordinal"] = json!(n + 1);
+                run["userMessageId"] = if n == 55 {
+                    json!("wake")
+                } else {
+                    json!(format!("prompt-{n}"))
+                };
+                run.clone()
+            })
+            .collect(),
+    );
+    projection["checkpoints"] = json!([{
+        "id":"cp", "threadId":id, "scopeId":"scope", "runId":"run-55", "nodeId":"node",
+        "parentCheckpointId":null, "ordinalWithinScope":1, "appRunOrdinal":56,
+        "ref":"refs/conn/cp", "status":"ready", "capturedAt":"2026-11-13T09:04:00.000Z",
+        "files":[{"path":"README.md","kind":"modified","additions":1,"deletions":0}]
+    }]);
+    let message = &mut projection["messages"][0];
+    message["id"] = json!("wake");
+    message["createdBy"] = json!("agent");
+    message["creationSource"] = json!("server");
+    message["text"] = json!("Delegated task node:delegated-task:test [completed]:\nVerified");
+    let mut snapshot = t.snapshot.clone();
+    let mut rows = json!(t.page(0..400, false).items);
+    let receipt = &mut rows[386]["item"];
+    receipt["type"] = json!("notification");
+    receipt["source"] = json!({"kind":"delegated_task","taskIds":["node:delegated-task:test"]});
+    receipt["outcome"] = json!("completed");
+    receipt["summary"] = json!("Delegated task finished");
+    receipt.as_object_mut().expect("item").remove("messageId");
+    snapshot["projection"]["visibleTurnItems"] = rows;
+    e.handle(id, from_json(snapshot).expect("snapshot"));
+    let check = |e: &Engine| {
+        let s = e.thread(id).expect("held");
+        assert_eq!(
+            s.checkpoint_for_run("run-55")
+                .expect("checkpoint")
+                .app_run_ordinal,
+            Some(56)
+        );
+        assert!(s.run_status("run-55").is_some());
+        assert!(s.run_timings["run-55"].completed_at_ms.is_some());
+        assert_eq!(
+            s.delegated_results("item-386").expect("receipt")[0].body,
+            "Verified"
+        );
+    };
+    check(&e);
+    for direct in [true, false] {
+        let reply = answer(e.seek(id, "item-10")).await;
+        assert!(e.finish_seek(id, reply));
+        let s = e.thread(id).expect("held");
+        assert!(s.checkpoint_for_run("run-55").is_none());
+        assert!(s.run_timings.len() < 12);
+        if direct {
+            let reply = answer(e.latest(id)).await;
+            assert!(e.finish_seek(id, reply));
+        } else {
+            while let Some(pending) = e.newer(id) {
+                let reply = answer(Some(pending)).await;
+                assert!(e.finish_newer(id, reply) > 0);
+                assert!(e.thread(id).expect("held").run_timings.len() <= 35);
+            }
+        }
+        check(&e);
+    }
+}
+
+#[tokio::test]
+async fn latest_and_final_newer_join_live_events_after_the_device_read() {
+    let t = Transcript::new();
+    let id = &t.id;
+    for latest in [true, false] {
+        let mut e = engine(Path::new(db::IN_MEMORY), Settings::default()).await;
+        open(&mut e, id).await;
+        t.snapshot(&mut e, 0..100);
+        let reply = answer(e.seek(id, "item-10")).await;
+        assert!(e.finish_seek(id, reply));
+        let reply = answer(if latest { e.latest(id) } else { e.newer(id) }).await;
+        t.send(&mut e, 100);
+        assert!(t.check(&e).end < 100);
+        if latest {
+            assert!(e.finish_seek(id, reply));
+        } else {
+            assert!(e.finish_newer(id, reply) > 0);
+        }
+        assert!(!e.thread(id).expect("held").has_newer_history);
+        assert_eq!(t.check(&e).end, 101);
+        t.send(&mut e, 101);
+        assert_eq!(t.check(&e).end, 102);
+    }
+}
+
+#[tokio::test]
+async fn frozen_resume_cursor_does_not_keep_the_reader_in_history() {
+    let t = Transcript::new();
+    let id = &t.id;
+    let mut e = engine(Path::new(db::IN_MEMORY), Settings::default()).await;
+    open(&mut e, id).await;
+    t.snapshot(&mut e, 0..100);
+    let reply = answer(e.seek(id, "item-10")).await;
+    assert!(e.finish_seek(id, reply));
+    e.mark_stale(id);
+    t.send(&mut e, 100);
+    let reply = answer(e.latest(id)).await;
+    assert_eq!(e.cursor(id), Some(9_000_000));
+    assert!(e.finish_seek(id, reply));
+    assert_eq!(t.check(&e).end, 101);
+    assert!(e.newer(id).is_none());
+}
+
+#[tokio::test]
+async fn newer_with_a_gap_keeps_live_rows_out_and_replays_edits_once() {
+    let t = Transcript::new();
+    let id = &t.id;
+    let mut e = engine(Path::new(db::IN_MEMORY), Settings::default()).await;
+    open(&mut e, id).await;
+    t.snapshot(&mut e, 0..250);
+    let reply = answer(e.seek(id, "item-10")).await;
+    assert!(e.finish_seek(id, reply));
+    let reply = answer(e.newer(id)).await;
+    for n in [12, 72] {
+        let delta = json!({"kind":"event", "sequence":9_000_001+n,
+            "event":{"type":"assistant.delta","payload":{"itemId":format!("item-{n}"),"delta":"!"}}});
+        e.handle(id, from_json(delta).expect("delta"));
+    }
+    t.send(&mut e, 250);
+    assert!(e.finish_newer(id, reply) > 0);
+    assert!(t.check(&e).end < 250);
+    let state = e.thread(id).expect("held");
+    assert!(state.has_newer_history);
+    for n in [12, 72] {
+        assert!(
+            matches!(&state.entries[n], conn_state::TimelineEntry::Assistant { markdown, .. }
+            if markdown == &format!("Reply {n}!")),
+            "{:?}",
+            state.entries[n]
+        );
+    }
+    let reply = answer(e.latest(id)).await;
+    for mut item in stream("thread_permission_stream.json") {
+        if matches!(item["sequence"].as_i64(), Some(22 | 23)) {
+            item["sequence"] = json!(9_001_000 + item["sequence"].as_i64().expect("sequence"));
+            item["event"]["threadId"] = json!(id);
+            item["event"]["payload"]["threadId"] = json!(id);
+            e.handle(id, from_json(item).expect("approval"));
+        }
+    }
+    assert!(e.finish_seek(id, reply));
+    let state = e.thread(id).expect("held");
+    assert!(!state.has_newer_history);
+    assert_eq!(state.pending_approvals().len(), 1);
+    assert!(state.entries.iter().any(|entry| entry.id() == "item-250"));
+}
+
+#[tokio::test]
+async fn an_overflowing_replay_requests_one_snapshot_instead_of_joining_a_gap() {
+    let t = Transcript::new();
+    let id = &t.id;
+    let mut e = engine(Path::new(db::IN_MEMORY), Settings::default()).await;
+    open(&mut e, id).await;
+    t.snapshot(&mut e, 0..100);
+    let reply = answer(e.seek(id, "item-10")).await;
+    assert!(e.finish_seek(id, reply));
+    let before = t.check(&e);
+    let reply = answer(e.latest(id)).await;
+    for n in 100..400 {
+        t.send(&mut e, n);
+    }
+    assert!(!e.finish_seek(id, reply));
+    assert_eq!(t.check(&e), before);
+    assert!(e.resetting.contains(id));
+    assert!(e.latest(id).is_none());
+    assert!(e.newer(id).is_none());
+    t.snapshot(&mut e, 325..400);
+    assert_eq!(t.check(&e), 325..400);
+    assert!(!e.thread(id).expect("held").has_newer_history);
+    t.send(&mut e, 400);
+    assert_eq!(t.check(&e).end, 401);
 }

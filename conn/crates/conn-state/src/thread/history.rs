@@ -1,5 +1,8 @@
 //! Pagination boundaries belong to the rows, not their current vector indices.
-use super::{HashSet, ThreadState, TimelineEntry, is_tracked_run_working};
+use super::{
+    Checkpoint, ConversationMessage, HashSet, Run, ThreadState, TimelineEntry,
+    is_tracked_run_working,
+};
 use conn_contract::OrchestrationV2ThreadHistoryPage as Page;
 
 /// Keep the visible page and a neighbor on either side. Live events arrive
@@ -63,6 +66,36 @@ impl ThreadState {
             .map(TimelineEntry::id)
     }
 
+    /// Fill gaps in the control records before merging a device page. A newer
+    /// stream update already in memory wins over the copy read from disk.
+    pub fn restore_history_controls(
+        &mut self,
+        runs: &[Run],
+        checkpoints: &[Checkpoint],
+        messages: &[ConversationMessage],
+    ) {
+        for run in runs {
+            if !self.runs.contains_key(&run.id) {
+                self.record_run(run);
+                self.record_run_timing(run);
+            }
+        }
+        for checkpoint in checkpoints {
+            if checkpoint
+                .run_id
+                .as_ref()
+                .is_some_and(|id| !self.turn_checkpoints.contains_key(id))
+            {
+                self.record_checkpoint(checkpoint);
+            }
+        }
+        for message in messages {
+            if !self.messages.contains_key(&message.id) {
+                self.record_message(message);
+            }
+        }
+    }
+
     /// Adds one page before the window, returning the number inserted before eviction.
     pub fn prepend_history_page(&mut self, page: Page) -> usize {
         self.merge_history(page, Direction::Older)
@@ -77,8 +110,20 @@ impl ThreadState {
     pub fn replace_history_page(&mut self, page: Page) -> usize {
         self.entries.clear();
         self.history = History::default();
-        self.prune_entries();
+        // Clear row details now, but prune run-level metadata only once
+        // the replacement rows identify the runs that are still in view.
+        self.clear_entry_details();
         self.merge_history(page, Direction::Replace)
+    }
+
+    pub(super) fn clear_entry_details(&mut self) {
+        self.ordinals.clear();
+        self.places.clear();
+        self.entry_timings.clear();
+        self.approval_details.clear();
+        self.approval_requests.clear();
+        self.feed_details.clear();
+        self.subagent_of_entry.clear();
     }
 
     /// Older servers can ignore the bounded snapshot capability. The device

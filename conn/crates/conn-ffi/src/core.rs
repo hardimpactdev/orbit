@@ -123,7 +123,12 @@ impl History {
     ) -> bool {
         match self {
             Self::Older => engine.finish_older(id, window) > 0,
-            Self::Newer => engine.finish_newer(id, window) > 0,
+            Self::Newer => {
+                engine.finish_newer(id, window) > 0
+                    || engine
+                        .thread(id)
+                        .is_some_and(|state| !state.has_newer_history)
+            }
             Self::Seek { .. } => engine.finish_seek(id, window),
         }
     }
@@ -2319,6 +2324,9 @@ impl PumpState {
                         | OrchestrationV2ThreadStreamItem::Synchronized(_)
                 );
                 let is_snapshot = matches!(item, OrchestrationV2ThreadStreamItem::Snapshot(_));
+                if is_snapshot {
+                    self.history_failed.remove(&thread_id);
+                }
                 if is_snapshot && let Some(sends) = self.outbox.get_mut(&thread_id) {
                     for send in sends.iter_mut().filter(|send| send.acked) {
                         send.superseded = true;

@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS attachment_images (
 /// Window bounds: whole turns, until 5 user turns or 40 rows, never past 75 rows or 1 MiB.
 const MIN_ROWS: usize = 40;
 const MIN_TURNS: usize = 5;
-const MAX_ROWS: usize = 75;
+pub(crate) const MAX_ROWS: usize = 75;
 const MAX_BYTES: usize = 1024 * 1024;
 
 /// What the device holds for one thread.
@@ -77,6 +77,9 @@ pub(crate) struct Span {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Read {
+    /// Build a complete projection, including live controls outside the timeline.
+    Open,
+    /// Jump to the same tail on an existing subscription.
     Latest,
     Before(f64),
     Older(String),
@@ -91,6 +94,8 @@ pub struct Window {
     pub(crate) boundary: Option<f64>,
     pub(crate) newer: bool,
     pub(crate) latest: bool,
+    /// The worker lost a write, so this window cannot establish continuity.
+    pub(crate) incomplete: bool,
     pub(crate) record: Value,
     pub(crate) timeline: Vec<Row>,
     pub(crate) control: Vec<Row>,
@@ -605,7 +610,7 @@ pub(crate) async fn read_window(
         pool,
         env,
         thread,
-        &before.map_or(Read::Latest, Read::Before),
+        &before.map_or(Read::Open, Read::Before),
         indexed,
     )
     .await
@@ -632,7 +637,7 @@ pub(crate) async fn read_page(
         return Ok(None);
     };
     let boundary = match read {
-        Read::Latest => None,
+        Read::Open | Read::Latest => None,
         Read::Before(ord) => Some(*ord),
         Read::Older(id) | Read::Newer(id) | Read::Around(id) => {
             let ord = sqlx::query_scalar::<_, f64>(
@@ -714,15 +719,77 @@ pub(crate) async fn read_page(
         }
     }
 
-    let mut runs: Vec<String> = timeline.iter().filter_map(|row| row.run.clone()).collect();
+    let control = read_controls(pool, env, thread, read, indexed, &timeline).await?;
+    Ok(Some(Window {
+        record,
+        timeline,
+        control,
+        more_local,
+        older,
+        newer,
+        boundary,
+        latest: matches!(read, Read::Open | Read::Latest),
+        incomplete: false,
+        request: 0,
+        cursor: head.get(2),
+        page: None,
+        store: None,
+    }))
+}
+
+/// Read just the control records needed by these rows. An HTTP page
+/// that overlaps the device's timeline needs the same cached metadata.
+pub(crate) async fn read_controls(
+    pool: &SqlitePool,
+    env: &str,
+    thread: &str,
+    read: &Read,
+    indexed: bool,
+    timeline: &[Row],
+) -> Result<Vec<Row>, sqlx::Error> {
+    let mut runs: Vec<String> = timeline
+        .iter()
+        .filter(|row| row.kind == rows::OWN)
+        .filter_map(|row| row.run.clone())
+        .collect();
     runs.sort();
     runs.dedup();
-    let message_ids: Vec<&str> = timeline
+    let mut message_ids: Vec<_> = timeline
         .iter()
-        .filter_map(|row| row.body["messageId"].as_str())
+        .filter_map(|row| row.body["messageId"].as_str().map(str::to_owned))
         .collect();
+    // Legacy delegated notifications carry a receipt. The full result is
+    // keyed by the original turn-item id or by the run's user message.
+    let mut receipts = Vec::new();
+    for row in timeline {
+        if row.body["source"]["kind"] == "delegated_task"
+            && row.body["detail"]
+                .as_str()
+                .is_none_or(|text| text.trim().is_empty())
+        {
+            if let Some(id) = row.id.strip_prefix("turn-item:") {
+                message_ids.push(id.to_owned());
+            }
+            if let Some(run) = &row.run {
+                receipts.push(run);
+            }
+        }
+    }
+    if !receipts.is_empty() {
+        let wakes = sqlx::query_scalar::<_, String>(
+            "SELECT json_extract(body, '$.userMessageId') FROM rows
+             WHERE env = ? AND thread = ? AND kind = 'runs'
+             AND id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(env)
+        .bind(thread)
+        .bind(serde_json::to_string(&receipts).unwrap_or_default())
+        .fetch_all(pool)
+        .await?;
+        message_ids.extend(wakes);
+    }
     let cohort = serde_json::to_string(&runs).unwrap_or_default();
-    let control = if matches!(read, Read::Latest) {
+    let control = if matches!(read, Read::Open) {
         let attempts: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM rows WHERE env = ? AND thread = ? AND kind = 'attempts'
              AND run IN (SELECT value FROM json_each(?))",
@@ -732,7 +799,7 @@ pub(crate) async fn read_page(
         .bind(&cohort)
         .fetch_all(pool)
         .await?;
-        let mut scope = runs.clone();
+        let mut scope = runs;
         scope.extend(attempts);
         let always = serde_json::to_string(&rows::ALWAYS).unwrap_or_default();
         sqlx::query(if indexed {
@@ -748,35 +815,30 @@ pub(crate) async fn read_page(
         .fetch_all(pool)
         .await?
     } else {
-        // An older page needs only its subagent records, as a server history page.
+        // Follow only this page's dependencies. In particular, a long run
+        // does not pull every message in the run into every page. Force
+        // the run index to avoid walking all checkpoints by kind.
         sqlx::query(
-            "SELECT kind, id, ord, run, live, body FROM rows
-             WHERE env = ? AND thread = ? AND kind = 'subagents' AND run IN (SELECT value FROM json_each(?))",
+            "SELECT kind, id, ord, run, live, body FROM rows INDEXED BY rows_by_run
+             WHERE env = ?1 AND thread = ?2 AND kind IN ('checkpoints', 'subagents')
+               AND run IN (SELECT value FROM json_each(?3))
+             UNION ALL SELECT kind, id, ord, run, live, body FROM rows
+             WHERE env = ?1 AND thread = ?2 AND kind = 'runs' AND id IN (SELECT value FROM json_each(?3))
+             UNION ALL SELECT kind, id, ord, run, live, body FROM rows
+             WHERE env = ?1 AND thread = ?2 AND kind = 'messages' AND id IN (SELECT value FROM json_each(?4))",
         )
         .bind(env)
         .bind(thread)
         .bind(&cohort)
+        .bind(serde_json::to_string(&message_ids).unwrap_or_default())
         .fetch_all(pool)
         .await?
     };
-    Ok(Some(Window {
-        record,
-        timeline,
-        control: control
-            .iter()
-            .filter_map(stored_row)
-            .map(|(row, _)| row)
-            .collect(),
-        more_local,
-        older,
-        newer,
-        boundary,
-        latest: matches!(read, Read::Latest),
-        request: 0,
-        cursor: head.get(2),
-        page: None,
-        store: None,
-    }))
+    Ok(control
+        .iter()
+        .filter_map(stored_row)
+        .map(|(row, _)| row)
+        .collect())
 }
 
 fn stored_row(row: &sqlx::sqlite::SqliteRow) -> Option<(Row, usize)> {
