@@ -1,0 +1,52 @@
+# The 46 Gateway operations conn-gateway-api listed at release 2214 (nckrtl/conn#227, pin sha256
+# cfb7b3e7…), with the method and path each had then. A regression fixture: frozen, never extended,
+# and never counted as coverage of today's Gateway. tests/pin.rs checks that operations.txt decides each
+# id; contracts/gateway_inventory.py joins it as history. CONTRACT.md maps each id onto Orbit's document.
+#
+# <operationId> <method> <path at release 2214>
+conn-environment-cleanup       POST   /api/v1/conn/environments/{environment}/sessions/cleanup
+conn-environment-list          GET    /api/v1/conn/environments
+conn-environment-register      POST   /api/v1/conn/environments
+conn-environment-renew         POST   /api/v1/conn/environments/{environment}/renew
+conn-environment-session       GET    /api/v1/conn/environments/{environment}/session
+conn-environment-unregister    DELETE /api/v1/conn/environments/{environment}
+conn-instance-create           POST   /api/v1/conn/projects/{project}/instances
+conn-instance-destroy          POST   /api/v1/conn/instances/{instance_id}/destroy
+conn-instance-name-check       GET    /api/v1/conn/projects/{project}/instances/check
+conn-instance-work             GET    /api/v1/conn/instances/{instance_id}/work
+conn-managed-ack               POST   /api/v1/conn/managed/ack
+conn-managed-authority         POST   /api/v1/conn/managed/authority
+conn-managed-broadcasting-auth POST   /api/v1/conn/managed/broadcasting/auth
+conn-managed-introspect        POST   /api/v1/conn/managed/introspect
+conn-managed-realtime          POST   /api/v1/conn/managed/realtime
+conn-managed-token-create      POST   /api/v1/conn/environments/{environment}/managed-tokens
+conn-me                        GET    /api/v1/conn/me
+conn-me-profile                PUT    /api/v1/conn/me/profile
+conn-pairing-create            POST   /api/v1/conn/environments/{environment}/pairings
+conn-pairing-list              GET    /api/v1/conn/environments/{environment}/pairings
+conn-pairing-revoke            POST   /api/v1/conn/environments/{environment}/pairings/revoke
+conn-pairing-show              GET    /api/v1/conn/environments/{environment}/pairings/{pairing}
+conn-profile-create            POST   /api/v1/conn/profiles
+conn-profile-list              GET    /api/v1/conn/profiles
+conn-profile-settings-patch    PATCH  /api/v1/conn/profiles/{profile}/settings
+conn-profile-settings-show     GET    /api/v1/conn/profiles/{profile}/settings
+conn-profile-settings-update   PUT    /api/v1/conn/profiles/{profile}/settings
+conn-project-branches          GET    /api/v1/conn/projects/{project}/branches
+conn-project-list              GET    /api/v1/conn/projects
+conn-realtime-show             GET    /api/v1/conn/realtime
+conn-reservation-create        POST   /api/v1/conn/projects/{project}/reservations
+conn-reservation-finalize      POST   /api/v1/conn/reservations/{reservation}/finalize
+conn-reservation-release       DELETE /api/v1/conn/reservations/{reservation}
+conn-reservation-show          GET    /api/v1/conn/reservations/{reservation}
+conn-task-list                 GET    /api/v1/conn/tasks
+conn-task-show                 GET    /api/v1/conn/tasks/{task}
+conn-thread-list               GET    /api/v1/conn/threads
+conn-thread-record             POST   /api/v1/conn/environments/{environment}/threads
+instance-complete              POST   /api/v1/instances/{instance}/complete
+instance-wake                  POST   /api/v1/instances/{instance}/wake
+operation-cancel               POST   /api/v1/operations/{operation}/cancel
+operation-show                 GET    /api/v1/operations/{operation}
+project-list                   GET    /api/v1/projects
+realtime-auth                  POST   /api/v1/broadcasting/auth
+realtime-show                  GET    /api/v1/realtime
+task-insights                  GET    /api/v1/task-insights

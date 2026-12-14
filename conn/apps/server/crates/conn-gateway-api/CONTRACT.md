@@ -2,14 +2,17 @@
 
 `operations.txt` had 46 operations at release 2214 (pin sha256 `cfb7b3e7…`, fetched from a live
 Gateway). The crate now generates from Orbit's `docs/openapi.json` in this monorepo, the document
-the Gateway embeds and serves. This file maps each of the 46 ids. `tests/pin.rs` fails when an
-id leaves without a decision.
+the Gateway embeds and serves. This file maps each of the 46 ids. `tests/release-2214.txt` keeps
+the 46 ids with their release 2214 method and path as a frozen regression fixture, apart from
+today's coverage, and `tests/pin.rs` fails when an id leaves without a decision. The Gateway's
+current operations, with their callers, are in the
+[Gateway inventory](../../../../../contracts/gateway-inventory/README.md).
 
 Summary: 12 generated, 4 Rust contract, 30 unsupported (46). Of the served 16, 14 keep their
 release 2214 route and 2 moved. The 4 Rust contract operations, `conn-environment-session`,
 `operation-show`, `instance-wake` and `conn-me`, are read with their definitions in
-`contracts/gateway-operations`, not generated (`contract` in `operations.txt`). Of the unsupported, 5 are still called by Conn code
-(marked GAP); 25 have no caller. No endpoint was added to Orbit's document for Conn, and no
+`contracts/gateway-operations`, not generated (`contract` in `operations.txt`). Of the unsupported, 7 are still called by Conn code
+(marked GAP); 23 have no caller. No endpoint was added to Orbit's document for Conn, and no
 permission changed. Every served route authenticates the WireGuard peer, as before.
 
 | operationId | Release 2214 route | Orbit route | Auth | Decision |
@@ -35,7 +38,7 @@ permission changed. Every served route authenticates the WireGuard peer, as befo
 | `conn-pairing-create` | `POST /api/v1/conn/environments/{environment}/pairings` | none | peer | unsupported: GAP: conn-server orbit_link.rs posts /conn/environments/{id}/pairings |
 | `conn-pairing-list` | `GET /api/v1/conn/environments/{environment}/pairings` | none | peer | unsupported: no caller |
 | `conn-pairing-revoke` | `POST /api/v1/conn/environments/{environment}/pairings/revoke` | none | peer | unsupported: no caller |
-| `conn-pairing-show` | `GET /api/v1/conn/environments/{environment}/pairings/{pairing}` | none | peer | unsupported: no caller |
+| `conn-pairing-show` | `GET /api/v1/conn/environments/{environment}/pairings/{pairing}` | none | peer | unsupported: GAP: conn-server orbit_link.rs gets /conn/environments/{id}/pairings/{pairing} after a 202 |
 | `conn-profile-create` | `POST /api/v1/conn/profiles` | same | peer → peer | generated |
 | `conn-profile-list` | `GET /api/v1/conn/profiles` | same | peer → peer | generated |
 | `conn-profile-settings-patch` | `PATCH /api/v1/conn/profiles/{profile}/settings` | same | peer → peer | generated |
@@ -51,7 +54,7 @@ permission changed. Every served route authenticates the WireGuard peer, as befo
 | `conn-task-list` | `GET /api/v1/conn/tasks` | none | peer | unsupported: no caller; conn-orbit lists tasks with core GET /api/v1/tasks |
 | `conn-task-show` | `GET /api/v1/conn/tasks/{task}` | none | peer | unsupported: no caller; conn-orbit reads core GET /api/v1/tasks/{task} |
 | `conn-thread-list` | `GET /api/v1/conn/threads` | none | peer | unsupported: no caller |
-| `conn-thread-record` | `POST /api/v1/conn/environments/{environment}/threads` | none | peer | unsupported: no caller |
+| `conn-thread-record` | `POST /api/v1/conn/environments/{environment}/threads` | none | peer | unsupported: GAP: conn-server thread_push.rs posts /conn/environments/{id}/threads |
 | `instance-complete` | `POST /api/v1/instances/{instance}/complete` | none | peer | unsupported: no caller |
 | `instance-wake` | `POST /api/v1/instances/{instance}/wake` | same | peer → peer | Rust contract |
 | `operation-cancel` | `POST /api/v1/operations/{operation}/cancel` | same | peer → peer | generated |
@@ -134,7 +137,8 @@ No route was added to Orbit's document for either release.
 | --- | --- | --- |
 | `crates/conn-orbit` (desktop and iPhone; `gateway.rs` allowlist) | `GET /conn/me`, `PUT /conn/me/profile`, `GET`/`POST /conn/profiles`, `GET`/`PATCH /conn/profiles/{id}/settings`, `GET /conn/environments/{id}/session`; below `/api/v1`: `GET /projects`, `/nodes`, `/instances`, `/tasks`, `/tasks/{id}`, `/task-insights`, `/realtime`, `/operations/{uuid}`; `POST /instances`, `/instances/{id}/wake`, `/realtime/auth` | all served (`node-list`, `instance-list`, `instance-create`, `task-list` and `task-show` are not in `operations.txt`; `conn-orbit` decodes them by hand) |
 | `crates/conn-orbit/src/panels.rs` | `GET /conn/panels` | not served; the allowlist refuses the call, and the client treats 404 as no panels |
-| `apps/server/crates/conn-server/src/orbit_link.rs` | `GET /api/v1/nodes`, `/api/v1/instances`, `/api/v1/conn/environments/{id}/session`, `/api/v1/operations/{id}`; `POST /api/v1/conn/environments/{id}/pairings` | all served except pairings: **GAP** |
+| `apps/server/crates/conn-server/src/orbit_link.rs` | `GET /api/v1/nodes`, `/api/v1/instances`, `/api/v1/conn/environments/{id}/session`, `/api/v1/operations/{id}`; `POST /api/v1/conn/environments/{id}/pairings`, then, after a `202`, `GET /api/v1/conn/environments/{id}/pairings/{pairing}` | all served except the two pairing routes: **GAP** |
+| `apps/server/crates/conn-server/src/thread_push.rs` | `POST /api/v1/conn/environments/{id}/threads` (`conn:thread:record`) | not served: **GAP** |
 | `apps/server/crates/conn-server/src/managed/gateway.rs` | `POST /api/v1/conn/managed/{authority,introspect,ack,realtime,attention}` (managed bearer) | none served: **GAP** (`attention` was never in `operations.txt`) |
 | `apps/server/orbit/t3-orbit-register` | `POST /api/v1/conn/environments` | served |
 

@@ -58,6 +58,8 @@ jobs:
       conn_ios: ${{ steps.plan.outputs.conn_ios }}
       static_php: ${{ steps.plan.outputs.static_php }}
       conn_release_tools: ${{ steps.plan.outputs.conn_release_tools }}
+      gateway_inventory: ${{ steps.plan.outputs.gateway_inventory }}
+      tooling_checks: ${{ steps.plan.outputs.tooling_checks }}
       rust: ${{ steps.plan.outputs.rust }}
       packages: ${{ steps.plan.outputs.packages }}
       macos_agent: ${{ steps.plan.outputs.macos_agent }}
@@ -308,10 +310,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # verify-import compares the history's root commits with the import snapshot's Orbit base.
-          fetch-depth: 0
+          # verify-import (in the tooling checks) compares the history's root commits with the import
+          # snapshot's Orbit base, so it needs the whole history. The static Gateway inventory alone
+          # reads only the tree. GitHub's `0` is falsy, so the shallow case is the `&&` branch.
+          fetch-depth: ${{ needs.plan.outputs.tooling_checks != 'true' && 1 || 0 }}
           persist-credentials: false
       - name: Install actionlint
+        if: needs.plan.outputs.tooling_checks == 'true'
         working-directory: ${{ runner.temp }}
         run: |
           archive=actionlint_1.7.12_linux_amd64.tar.gz
@@ -321,8 +326,10 @@ jobs:
           tar -xzf "$archive" actionlint
           echo "$PWD" >> "$GITHUB_PATH"
       - name: Lint every workflow
+        if: needs.plan.outputs.tooling_checks == 'true'
         run: actionlint -color
       - name: Monorepo checks
+        if: needs.plan.outputs.tooling_checks == 'true'
         run: |
           python3 -m unittest monorepo/test_check.py monorepo/test_task_check.py
           python3 monorepo/check.py verify-import
@@ -344,6 +351,27 @@ jobs:
         if: needs.plan.outputs.conn_release_tools == 'true'
         working-directory: conn/apps/server
         run: node --test tools/release/*.test.mjs
+      # The static Gateway inventory, without a build: every Gateway call in Conn's and Orbit's clients
+      # (Rust, Swift, TypeScript, scripts, panel manifests) is a documented operation or an evidence-backed
+      # gap; every documented operation is registered in source, defined once and proved by Swamp; and
+      # every test and source anchor the API gate scripts run by name still exists (gate_names.py; its
+      # tests run in the plan job with the rest of tools/ci-plan). The join of the real router's
+      # catalogue and the negative proofs run in conn-checks.yml's API job.
+      - name: Ensure PyYAML is available for the Gateway inventory
+        if: needs.plan.outputs.gateway_inventory == 'true'
+        run: |
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+      - name: Gateway inventory, callers and gate test names (static)
+        if: needs.plan.outputs.gateway_inventory == 'true'
+        run: |
+          set -o pipefail
+          python3 -I contracts/gateway-inventory/callers.py check
+          python3 -I contracts/gateway_inventory.py check --require-callers | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I tools/ci-plan/gate_names.py check | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -m unittest contracts/test_gateway_inventory.py contracts/gateway-inventory/test_callers.py
 
   conn-gpui:
     name: Conn core and GPUI

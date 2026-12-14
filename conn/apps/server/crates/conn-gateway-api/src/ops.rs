@@ -62,7 +62,10 @@ pub const UNSUPPORTED_OPERATION_IDS: &[(&str, &str)] = &[
     ),
     ("conn-pairing-list", "no caller"),
     ("conn-pairing-revoke", "no caller"),
-    ("conn-pairing-show", "no caller"),
+    (
+        "conn-pairing-show",
+        "GAP: conn-server orbit_link.rs gets /conn/environments/{id}/pairings/{pairing} after a 202",
+    ),
     (
         "conn-profile-settings-update",
         "no caller; conn-orbit writes settings with PATCH (conn-profile-settings-patch)",
@@ -77,7 +80,10 @@ pub const UNSUPPORTED_OPERATION_IDS: &[(&str, &str)] = &[
     ("conn-task-list", "no caller; conn-orbit lists tasks with core GET /api/v1/tasks"),
     ("conn-task-show", "no caller; conn-orbit reads core GET /api/v1/tasks/{task}"),
     ("conn-thread-list", "no caller"),
-    ("conn-thread-record", "no caller"),
+    (
+        "conn-thread-record",
+        "GAP: conn-server thread_push.rs posts /conn/environments/{id}/threads",
+    ),
     ("instance-complete", "no caller"),
 ];
 ///`POST /api/v1/conn/environments`: Register the calling node's host Conn Server

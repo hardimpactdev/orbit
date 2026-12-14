@@ -7,11 +7,13 @@ import os
 import subprocess
 import sys
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check  # noqa: E402
 from check import ROOT, surfaces  # noqa: E402
+import gate_names  # noqa: E402  (tools/ci-plan, on sys.path through check)
 
 GRAPHS = surfaces.load_graphs(ROOT)
 SHARED_OPERATIONS = "contracts/gateway-operations"
@@ -21,6 +23,20 @@ TYPESCRIPT = "contracts/typescript"
 
 def select(*paths):
     return surfaces.select(set(paths), ROOT, GRAPHS)
+
+
+def load_module(rel):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(Path(rel).stem, ROOT / rel)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def heavy(result):
+    """The check jobs beyond the light Gateway inventory, which tooling runs for its own inputs alone
+    (GatewayInventorySelection tests it): tooling counts only when its own checks are selected."""
+    return result.jobs() - (set() if result.tooling_checks() else {"tooling"})
 
 
 def selected(*paths):
@@ -263,7 +279,9 @@ class ProseOnlyChanges(unittest.TestCase):
         # Beside a step that cannot run here, prose does not make a strict run pass.
         if not check.IS_MAC:
             for extra in ([], ["AGENTS.md"]):
-                run = self.cli("run", "--strict", "--paths", "conn/apps/ios/README.md", "apps/macos/Sources/x.swift", *extra)
+                # The app's tests: macOS only (its sources also run the Gateway caller scan, which runs here).
+                run = self.cli("run", "--strict", "--paths", "conn/apps/ios/README.md",
+                               "apps/macos/Tests/OrbitCoreTests/x.swift", *extra)
                 self.assertEqual(run.returncode, 1, run.stdout)
                 self.assertIn("no check step ran", run.stdout)
 
@@ -309,11 +327,29 @@ class ProseOnlyChanges(unittest.TestCase):
                 self.assertEqual(check.cmd_prose(["conn/apps/ios/docs/features.md"]), 1)
 
 
+class StubInventory:
+    """Stands in for contracts/gateway_inventory.py in api-drift's synthetic roots."""
+
+    class InputError(Exception):
+        pass
+
+    def __init__(self, lines=(), problems=(), error=None):
+        self.lines, self.problems, self.error = list(lines), list(problems), error
+
+    def build(self, root, document, catalogue, require_callers):
+        if self.error:
+            raise self.InputError(self.error)
+        return {}, self.problems
+
+    def summary_lines(self, inventory):
+        return self.lines
+
+
 class ApiDrift(unittest.TestCase):
     """api-drift reads operations.txt's three kinds: generated, `contract` (defined in
     contracts/gateway-operations) and `unsupported`."""
 
-    def drift(self, listed, served, defined=("operation-show",), pin=True):
+    def drift(self, listed, served, defined=("operation-show",), pin=True, inventory=None):
         import contextlib
         import hashlib
         import io
@@ -335,9 +371,22 @@ class ApiDrift(unittest.TestCase):
             (src / "ops.rs").write_text("".join(f'const X: Operation = Operation {{ operation_id: "{o}" }};\n'
                                                 for o in defined))
             out = io.StringIO()
-            with patch.object(check, "ROOT", root), contextlib.redirect_stdout(out):
+            with patch.object(check, "ROOT", root), contextlib.redirect_stdout(out), \
+                    patch.object(check, "load_inventory_module", lambda: inventory or StubInventory()):
                 code = check.cmd_api_drift()
         return code, out.getvalue()
+
+    def test_the_inventory_prints_its_counts_and_fails_on_its_problems(self):
+        listed = "a\n"
+        code, out = self.drift(listed, ["a"], inventory=StubInventory(lines=["inventory: 1 documented"]))
+        self.assertEqual(code, 0, out)
+        self.assertIn("inventory: 1 documented", out)
+        code, out = self.drift(listed, ["a"], inventory=StubInventory(problems=["documented but not registered: GET /a (a)"]))
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL inventory: documented but not registered: GET /a (a)", out)
+        code, out = self.drift(listed, ["a"], inventory=StubInventory(error="cannot read x"))
+        self.assertEqual(code, 2, out)
+        self.assertIn("ERROR inventory: cannot read x", out)
 
     def test_contract_ids_are_counted_apart_and_must_be_served_and_defined(self):
         listed = ("a\ncontract operation-show # GET /operation-show\n"
@@ -380,6 +429,8 @@ class ApiDrift(unittest.TestCase):
         self.assertIn("CONTRACT instance-wake: POST /api/v1/instances/{instance}/wake", out.getvalue())
         self.assertIn("CONTRACT conn-me: GET /api/v1/conn/me", out.getvalue())
         self.assertNotIn("contract but not", out.getvalue())
+        self.assertIn("inventory: 285 documented operations over 205 paths", out.getvalue())
+        self.assertIn("historical (release 2214, not coverage): 46 ids, 30 unsupported, 7 GAP", out.getvalue())
 
 
 class TypeScriptLane(unittest.TestCase):
@@ -449,7 +500,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 continue
             with self.subTest(path):
                 result = select(path)
-                self.assertEqual(result.jobs(), users)
+                self.assertEqual(heavy(result), users)
                 self.assertTrue(result.contracts and result.gateway_api and result.typescript
                                 and result.server and result.gpui and result.ios)
                 self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core)
@@ -466,7 +517,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertTrue(conn.gateway_api and conn.typescript)
         self.assertEqual(orbit.releases, [])
         orbit, conn = check.selection([provenance])
-        self.assertEqual((orbit.packages, orbit.releases, conn.jobs()), ([], [], set()))
+        self.assertEqual((orbit.packages, orbit.releases, heavy(conn)), ([], [], set()))
         self.assertEqual(check.ci_plan.orbit_jobs(orbit), {"swamp"})
 
     def test_the_exporter_runs_its_consumers_checks_and_releases_nothing(self):
@@ -486,7 +537,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         for path in sources:
             with self.subTest(path):
                 result = select(path)
-                self.assertEqual(result.jobs(), {"conn-checks"})
+                self.assertEqual(heavy(result), {"conn-checks"})
                 self.assertTrue(result.contracts and result.gateway_api and result.typescript)
                 self.assertFalse(result.server or result.server_release or result.core or result.gpui
                                  or result.ios or result.full or result.unknown)
@@ -502,7 +553,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                                  ("[]", False, False))
                 self.assertFalse(conn.server_release)
         orbit, conn = check.selection([provenance])
-        self.assertEqual((orbit.packages, orbit.releases, conn.jobs()), ([], [], set()))
+        self.assertEqual((orbit.packages, orbit.releases, heavy(conn)), ([], [], set()))
         self.assertIn("docs/openapi.json", surfaces.included_by(ROOT))
         self.assertIn(f"{EXPORTER}/tests/assemble.rs", surfaces.included_by(ROOT)["docs/openapi.json"])
         for path in ("docs/openapi.json", "contracts/conn-session.json"):
@@ -550,7 +601,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         for path in files:
             with self.subTest(path):
                 result = select(path)
-                self.assertEqual(result.jobs(), {"conn-checks"})
+                self.assertEqual(heavy(result), {"conn-checks"})
                 self.assertTrue(result.typescript)
                 self.assertFalse(result.contracts or result.gateway_api or result.panels or result.bundle
                                  or result.full or result.unknown)
@@ -580,7 +631,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
             for doc in docs:
                 with self.subTest(change, doc=doc):
                     mixed = select(change, doc)
-                    self.assertEqual(mixed.jobs(), alone.jobs() | select(doc).jobs())
+                    self.assertEqual(heavy(mixed), heavy(alone) | heavy(select(doc)))
                     self.assertEqual((mixed.core, mixed.typescript, mixed.contracts, mixed.gateway_api),
                                      (alone.core, alone.typescript, alone.contracts, alone.gateway_api))
                     self.assertFalse(mixed.full)
@@ -591,26 +642,30 @@ class SelectorOnRealGraphs(unittest.TestCase):
         # contracts workspace and the boundary check, and releases nothing.
         result = select("contracts/target-notices/src/lib.rs")
         self.assertTrue(result.contracts and result.server and result.server_release)
-        self.assertEqual(result.jobs(), {"conn-checks", "conn-server-checks", "conn-server-ci"})
+        self.assertEqual(heavy(result), {"conn-checks", "conn-server-checks", "conn-server-ci"})
         self.assertFalse(result.gpui or result.core or result.gateway_api)
-        # Fixtures and the API checker run the Gateway API contract only.
+        # Fixtures and the API checker run the Gateway API contract; a fixture conn-orbit's tests
+        # read (its production clients' contract tests) runs conn-orbit's own check too, not its users'.
         for path in ("contracts/conn-profiles.json", "contracts/realtime-auth.json", "contracts/check-gateway-api.sh"):
             with self.subTest(path):
                 result = select(path)
                 self.assertTrue(result.gateway_api)
-                self.assertFalse(result.contracts or result.server)
-                self.assertEqual(result.jobs(), {"conn-checks"})
-        # A fixture a contract crate's tests read adds the contracts job, still in conn-checks alone.
+                self.assertFalse(result.contracts or result.server or result.ios or result.gpui)
+                fixture = path.endswith(".json")
+                self.assertEqual(result.core, {"conn-orbit"} if fixture else set())
+                self.assertEqual(heavy(result), {"conn-checks", "conn-gpui"} if fixture else {"conn-checks"})
+        # A fixture a contract crate's tests read adds the contracts job.
         result = select("contracts/conn-me.json")
         self.assertTrue(result.gateway_api and result.contracts)
-        self.assertFalse(result.server)
-        self.assertEqual(result.jobs(), {"conn-checks"})
+        self.assertFalse(result.server or result.ios)
+        self.assertEqual(result.core, {"conn-orbit"})
+        self.assertEqual(heavy(result), {"conn-checks", "conn-gpui"})
         # The boundary check and its tests run the contracts job only.
         for path in ("contracts/check_boundaries.py", "contracts/test_check_boundaries.py", "contracts/Cargo.lock"):
             with self.subTest(path):
                 result = select(path)
                 self.assertTrue(result.contracts)
-                self.assertEqual(result.jobs(), {"conn-checks"})
+                self.assertEqual(heavy(result), {"conn-checks"})
         # Any workspace manifest or lockfile runs the boundary check.
         for path in ("Cargo.lock", "conn/Cargo.toml", "conn/apps/server/Cargo.lock", "conn/apps/gpui/Cargo.toml"):
             with self.subTest(path):
@@ -658,7 +713,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         for path in sorted(files):
             with self.subTest(path):
                 result = select(path)
-                self.assertEqual(result.jobs(), users)
+                self.assertEqual(heavy(result), users)
                 self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core)
                 self.assertTrue(result.gateway_api and result.server and result.gpui and result.ios)
                 self.assertFalse(result.full or result.unknown)
@@ -667,7 +722,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         orbit, _ = check.selection(sorted(files))
         self.assertEqual((orbit.packages, orbit.releases), ([], []))
         result = select(surfaces.GATEWAY_API_DOCUMENT)
-        self.assertEqual(result.jobs(), users)
+        self.assertEqual(heavy(result), users)
         self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core)
         # Orbit's API document releases the Gateway alone, as before: the agent deploys independently.
         orbit, _ = check.selection([surfaces.GATEWAY_API_DOCUMENT])
@@ -683,7 +738,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                                  or narrow.gateway_api or narrow.full, doc)
                 self.assertEqual(check.selection([doc])[0].releases, [])
                 mixed = select(f"{api}/src/bin/gen.rs", doc)
-                self.assertEqual(mixed.jobs(), users | narrow.jobs())
+                self.assertEqual(heavy(mixed), users | heavy(narrow))
                 self.assertEqual(mixed.core, select(f"{api}/src/bin/gen.rs").core)
                 self.assertFalse(mixed.full)
                 self.assertEqual(check.selection([f"{api}/src/bin/gen.rs", doc])[0].releases, [])
@@ -781,7 +836,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertTrue({"conn-client", "conn-ffi"} <= result.core)
         self.assertTrue(result.gpui and result.server)
         result = select("conn/apps/server/fixtures/decode-check/src/main.rs")
-        self.assertEqual(result.jobs(), {"conn-checks"})
+        self.assertEqual(heavy(result), {"conn-checks"})
 
     def test_nats_wire_users_are_the_async_nats_dependents(self):
         names = {GRAPHS.members[ws].get(folder) for folder in GRAPHS.nats_users for ws in surfaces.PRIMARY}
@@ -828,11 +883,11 @@ class SelectorOnRealGraphs(unittest.TestCase):
         result = select(*paths)
         self.assertFalse(result.full)
         # Desktop crates include some panel manifests at compile time, so those add its checks.
-        self.assertEqual(result.jobs(), {"conn-checks", "conn-gpui"})
+        self.assertEqual(heavy(result), {"conn-checks", "conn-gpui"})
         self.assertTrue(set(surfaces.panel_folders(ROOT)) <= result.panels)
         included = set(surfaces.included_by(ROOT))
         self.assertTrue(paths & included)
-        self.assertEqual(select(*(paths - included)).jobs(), {"conn-checks"})
+        self.assertEqual(heavy(select(*(paths - included))), {"conn-checks"})
 
     def test_server_checkout_selects_the_server_checks(self):
         """Every file conn-server-checks.yml checks out selects it (was conn-server-checks-paths)."""
@@ -874,7 +929,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertEqual(select(path).jobs(), set())
         for path in tracked_ios:
             with self.subTest(path):
-                self.assertEqual(select(path).jobs(), set() if path in prose else {"conn-ios"})
+                self.assertEqual(heavy(select(path)), set() if path in prose else {"conn-ios"})
         result = select("conn/crates/conn-ffi/src/lib.rs")
         self.assertTrue({"conn-gpui", "conn-ios"} <= result.jobs())
         # conn-ffi builds from conn-ws, so a server wire change checks the Swift bindings too.
@@ -903,7 +958,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         ts = next(p for p in tracked() if p.startswith("conn/apps/gpui/panels/api/") and p.endswith(".ts"))
         result = select(ts)
         self.assertFalse(result.gpui)
-        self.assertEqual(result.jobs(), {"conn-checks"})
+        self.assertEqual(heavy(result), {"conn-checks"})
 
     def test_overlay_runner_and_suite_select_the_required_browser_run(self):
         for path in ("conn/apps/gpui/crates/conn-panel-browser/run-overlay-browser-tests.sh",
@@ -983,8 +1038,11 @@ class SelectorOnRealGraphs(unittest.TestCase):
         import tempfile
         paths = ["conn/apps/server/tools/release/sign-macos.test.mjs", "conn/apps/server/tools/release/workflows.test.mjs"]
         steps, _ = check.plan(paths)
-        self.assertEqual([(s.group, s.label) for s in steps], [("conn-server-release-tools", "release tools")])
-        (suite,) = steps
+        # The suite, and the Gateway caller scan, which reads every script below conn/apps/server.
+        self.assertEqual([(s.group, s.label) for s in steps if s.group != "gateway-inventory"],
+                         [("conn-server-release-tools", "release tools")])
+        self.assertEqual({s.group for s in steps}, {"conn-server-release-tools", "gateway-inventory"})
+        (suite,) = [s for s in steps if s.group == "conn-server-release-tools"]
         tests = sorted(p.name for p in (ROOT / "conn/apps/server/tools/release").glob("*.test.mjs"))
         self.assertEqual(suite.argv, ["node", "--test", *(f"tools/release/{t}" for t in tests)])
         self.assertIn("tools/release/workflows.test.mjs", suite.argv)
@@ -1009,19 +1067,27 @@ class SelectorOnRealGraphs(unittest.TestCase):
             steps, _ = check.plan(list(paths))
             return {(s.group, s.label) for s in steps}, steps
         found, steps = labels("apps/macos/Sources/OrbitCore/Models.swift")
-        self.assertEqual(found, {("orbit-macos", "OrbitCore IPC tests and onboarding state")})
+        # The app's sources hold Gateway callers: the light caller scan runs beside its own check.
+        self.assertEqual({f for f in found if f[0] != "gateway-inventory"},
+                         {("orbit-macos", "OrbitCore IPC tests and onboarding state")})
+        self.assertIn(("gateway-inventory", "callers"), found)
         self.assertEqual(steps[0].argv, ["apps/macos/scripts/test-ipc.sh"])
         self.assertEqual(steps[0].kind, "platform")
-        self.assertEqual(select("apps/macos/Sources/OrbitCore/Models.swift").jobs(), {"macos-ipc"})
+        self.assertEqual(heavy(select("apps/macos/Sources/OrbitCore/Models.swift")), {"macos-ipc"})
         found, _ = labels("tools/static-php/test_build.py")
         self.assertEqual(found, {("static-php", "pins name their definition"), ("static-php", "build and proof script tests")})
         found, steps = labels("crates/core-yaml/src/bin/nightly/main.rs")
-        self.assertEqual(found, {("orbit-core-yaml-nightly", "clippy"), ("orbit-core-yaml-nightly", "test")})
+        # Every crates/*/src file is the static Gateway inventory's (it looks for route registrations):
+        # that light step, in tooling, and no other job.
+        self.assertEqual({f for f in found if f[0] != "gateway-inventory"},
+                         {("orbit-core-yaml-nightly", "clippy"), ("orbit-core-yaml-nightly", "test")})
+        steps = [s for s in steps if s.group != "gateway-inventory"]
         self.assertTrue(all("--features" in s.argv and "core-yaml-nightly" in s.argv and "run" not in s.argv for s in steps))
         orbit, selection = check.ci_plan.plan_paths(ROOT, {"crates/core-yaml/src/bin/nightly/main.rs"})
         out = check.ci_plan.outputs(orbit, selection)
-        self.assertEqual((json.loads(out["selected"]), out["releases"], out["nats_packages"], out["macos_agent"]),
-                         (["rust"], "[]", "", False))
+        self.assertEqual((json.loads(out["selected"]), out["releases"], out["nats_packages"], out["macos_agent"],
+                          out["tooling_checks"], out["gateway_inventory"]),
+                         (["rust", "tooling"], "[]", "", False, False, True))
         # The library stays conservative (its dependents and both binaries) and runs the updater's check.
         orbit, selection = check.ci_plan.plan_paths(ROOT, {"crates/core-yaml/src/lib.rs"})
         out = check.ci_plan.outputs(orbit, selection)
@@ -1030,7 +1096,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         # Mixed: each check once.
         found, _ = labels("apps/macos/Tests/OrbitCoreTests/ModelsTests.swift", "tools/static-php/build.py",
                           "crates/core-yaml/src/bin/nightly/tests.rs")
-        self.assertEqual({g for g, _ in found}, {"orbit-macos", "static-php", "orbit-core-yaml-nightly"})
+        self.assertEqual({g for g, _ in found}, {"orbit-macos", "static-php", "orbit-core-yaml-nightly", "gateway-inventory"})
 
     def test_the_root_t3_json_offers_conns_actions_in_conn(self):
         """Conn Desktop reads t3.json only at the opened root. The combined repository's root offers Conn's two
@@ -1106,6 +1172,236 @@ class SelectorOnRealGraphs(unittest.TestCase):
             with self.subTest(paths=paths):
                 orbit, _ = check.selection(paths)
                 self.assertEqual(orbit.releases, [])
+
+
+class GatewayInventorySelection(unittest.TestCase):
+    """The light Gateway inventory (tooling) runs on everything it, the caller scan and the gate's name
+    check read; the API job on the inventory's tools and the gate scripts; a fixture's Rust readers
+    in Conn run their own checks. On the real tree and graphs."""
+
+    def test_fixture_only_changes_select_their_runtime_readers(self):
+        # contracts/conn-session.json: conn-orbit's held-session tests and Desktop's conn-app tests
+        # read it at run time from CARGO_MANIFEST_DIR; the iPhone mock's test runs in the API job.
+        result = select("contracts/conn-session.json")
+        self.assertEqual(result.core, {"conn-orbit"})
+        self.assertTrue(result.gpui and result.gateway_api and result.contracts and result.typescript)
+        self.assertFalse(result.ios or result.server or result.full or result.unknown)
+        self.assertEqual(result.jobs(), {"conn-checks", "conn-gpui", "tooling"})
+        steps, info = selected("contracts/conn-session.json")
+        self.assertIn(("conn-core", "test"), steps)
+        self.assertEqual(info["conn_core"], ["conn-orbit"])
+        self.assertIn(("conn-desktop", "test"), steps)
+        self.assertEqual(info["orbit_releases"], [])
+        # Every file outside conn/ that a Conn crate includes or reads at a fixed path selects that
+        # crate's check: its own tests for a test read, its users for a build input.
+        readers = surfaces.included_by(ROOT)
+        tests_only = surfaces.test_readers(ROOT)
+        crossing = {target: {s for s in sources if s.startswith("conn/")} for target, sources in readers.items()
+                    if not target.startswith("conn/") and (ROOT / target).is_file()}
+        crossing = {t: s for t, s in crossing.items() if s}
+        self.assertTrue({"contracts/conn-session.json", "contracts/conn-me.json", "contracts/conn-profiles.json",
+                         "contracts/realtime-auth.json", "contracts/gateway-operations/tests/instance-wake.json"}
+                        <= set(crossing), sorted(crossing))
+        for target, sources in sorted(crossing.items()):
+            result = select(target)
+            for source in sorted(sources):
+                with self.subTest(target, source=source):
+                    ws = next(w for w in surfaces.CONN_WORKSPACES if surfaces.under(source, w.dir))
+                    package = GRAPHS.package_of(ws.key, source)
+                    self.assertIsNotNone(package, source)
+                    name = GRAPHS.members["conn-core"].get(package)
+                    if name:
+                        self.assertIn(name, result.core)
+                    elif package in GRAPHS.members["conn-desktop"]:
+                        self.assertTrue(result.gpui)
+                    elif package in GRAPHS.members["conn-server"]:
+                        self.assertTrue(result.server)
+                    else:
+                        self.assertTrue(result.gateway_api, package)
+                    self.assertFalse(result.full)
+            if all(s in tests_only.get(target, ()) for s in sources) and target.startswith("contracts/"):
+                with self.subTest(target, release=True):
+                    self.assertEqual(check.selection([target])[0].releases, [])
+
+    def test_the_caller_scan_mirror_and_every_scanned_file(self):
+        caller_mod = load_module("contracts/gateway-inventory/callers.py")
+        self.assertEqual(surfaces.CALLER_SUFFIXES, caller_mod.SUFFIXES)
+        self.assertEqual(surfaces.CALLER_SKIP_DIRS, caller_mod.SKIP_DIRS)
+        data = json.loads((ROOT / surfaces.CALLERS_DATA).read_text())
+        self.assertEqual(tuple(data["roots"]), surfaces.CALLER_ROOTS)
+        self.assertEqual(surfaces.caller_roots(ROOT), surfaces.CALLER_ROOTS)
+        # Every file the scan opens now, every file a row or classification names, and its data.
+        sites = {site["file"] for site in caller_mod.scan(ROOT, data)}
+        named = set(caller_mod.inputs(ROOT))
+        self.assertTrue(sites and named)
+        for path in sorted(sites | named):
+            with self.subTest(path):
+                self.assertTrue(surfaces.gateway_inventory_input(path, ROOT), path)
+        # And every tracked file the scan would open (a call added to any of them is found).
+        for path in sorted(tracked()):
+            parts = PurePosixPath(path)
+            if not any(surfaces.under(path, r) for r in data["roots"]) or \
+                    any(p in caller_mod.SKIP_DIRS for p in parts.parts) or parts.suffix not in caller_mod.SUFFIXES or \
+                    (parts.suffix == ".json" and parts.name != "conn-panel.json"):
+                continue
+            with self.subTest(path):
+                self.assertTrue(surfaces.gateway_inventory_input(path, ROOT), path)
+
+    def test_every_file_the_inventory_opens_selects_it(self):
+        # Trace what contracts/gateway_inventory.py and the joined caller scan open on this tree.
+        import builtins
+        import pathlib
+        opened = set()
+        real_open, real_read = builtins.open, pathlib.Path.read_text
+
+        def record(path):
+            try:
+                rel = Path(path).resolve().relative_to(ROOT).as_posix()
+            except (ValueError, TypeError, OSError):
+                return
+            if (ROOT / rel).is_file():
+                opened.add(rel)
+
+        def traced_open(file, *args, **kwargs):
+            record(file)
+            return real_open(file, *args, **kwargs)
+
+        def traced_read(self, *args, **kwargs):
+            record(self)
+            return real_read(self, *args, **kwargs)
+
+        inventory = load_module("contracts/gateway_inventory.py")
+        with patch.object(builtins, "open", traced_open), patch.object(pathlib.Path, "read_text", traced_read):
+            joined, problems = inventory.build(ROOT, ROOT / "docs/openapi.json", None, True)
+        self.assertEqual(problems, [])
+        self.assertTrue({"docs/openapi.json", "contracts/gateway-inventory/inventory.json",
+                         "conn/apps/server/crates/conn-gateway-api/tests/release-2214.txt",
+                         "conn/apps/server/crates/conn-gateway-api/operations.txt",
+                         "contracts/typescript/export.mjs", "contracts/gateway-inventory/callers.json"} <= opened)
+        self.assertTrue(any(p.startswith("swamp/proof/") for p in opened))
+        self.assertTrue(any(p.startswith("crates/ext-") for p in opened))
+        missed = sorted(p for p in opened if not surfaces.gateway_inventory_input(p, ROOT))
+        self.assertEqual(missed, [])
+
+    def test_inventory_and_gate_changes_reach_the_api_job_and_release_nothing(self):
+        api = "conn/apps/server/crates/conn-gateway-api"
+        for path in ("contracts/gateway_inventory.py", "contracts/test_gateway_inventory.py",
+                     "contracts/gateway-inventory/inventory.json", "contracts/gateway-inventory/callers.json",
+                     "contracts/gateway-inventory/callers.py", "contracts/gateway-inventory/test_callers.py",
+                     "contracts/check-gateway-api.sh", "contracts/check-gateway-negative.sh",
+                     "contracts/check-gateway-lib.sh", surfaces.CATALOGUE_EXPORT, f"{api}/tests/release-2214.txt"):
+            with self.subTest(path):
+                self.assertTrue((ROOT / path).is_file(), path)
+                result = select(path)
+                self.assertTrue(result.gateway_api and result.gateway_inventory)
+                self.assertFalse(result.full or result.unknown)
+                orbit, _ = check.selection([path])
+                self.assertEqual(orbit.releases, [])
+        # The router's export test runs with Orbit's Gateway tests too (a test file: no release).
+        orbit, _ = check.selection([surfaces.CATALOGUE_EXPORT])
+        self.assertIn("orbit-gateway", orbit.packages)
+        # It is registered inside the test-only module api/tests.rs, so its registration releases nothing
+        # either; the production module that holds `mod tests;` still releases the Gateway as before.
+        self.assertTrue(surfaces.CATALOGUE_EXPORT.startswith("crates/gateway/src/api/tests/"))
+        self.assertRegex((ROOT / "crates/gateway/src/api/tests.rs").read_text(), r"(?m)^mod route_inventory_tests;$")
+        self.assertNotIn("route_inventory_tests", (ROOT / "crates/gateway/src/api/mod.rs").read_text())
+        registration, _ = check.selection(["crates/gateway/src/api/tests.rs", surfaces.CATALOGUE_EXPORT])
+        self.assertEqual(registration.releases, [])
+        self.assertIn("orbit-gateway", registration.packages)
+        self.assertNotEqual(check.selection(["crates/gateway/src/api/mod.rs"])[0].releases, [])
+        # Steps: the API contract and the light inventory, not the tooling job's own checks.
+        steps, _ = selected("contracts/gateway-inventory/callers.json")
+        groups = {g for g, _ in steps}
+        self.assertTrue({"api-contract", "gateway-inventory"} <= groups)
+        self.assertNotIn("tooling", groups)
+        self.assertIn(("gateway-inventory", "gate test names"), steps)
+
+    def test_a_renamed_gate_test_in_the_hub_or_conn_orbit_selects_the_name_check_by_path(self):
+        problems, files = gate_names.problems_and_files(ROOT)
+        self.assertEqual(problems, [])
+        self.assertEqual(files, set(surfaces.GATE_TEST_FILES))
+        for path in ("crates/gateway/src/api/gateway.rs", "crates/gateway/src/api/tests/route_inventory_tests.rs",
+                     "crates/gateway-core/src/api/operations.rs", "conn/crates/conn-orbit/src/fleet.rs",
+                     "conn/crates/conn-orbit/src/held_session/tests.rs",
+                     "conn/apps/server/crates/conn-gateway-api/tests/pin.rs",
+                     "conn/apps/ios/scripts/thread-inventory-gateway.test.mjs"):
+            with self.subTest(path):
+                self.assertIn(path, surfaces.GATE_TEST_FILES)
+                result = select(path)
+                self.assertTrue(result.gateway_inventory)
+                self.assertIn("tooling", result.jobs())
+                self.assertFalse(result.full)
+
+    def test_conn_orbit_negative_proof_readers_run_the_negative_proofs(self):
+        orbit = "conn/crates/conn-orbit"
+        negative = (ROOT / "contracts/check-gateway-negative.sh").read_text()
+        # The conn-orbit tests the proofs run (conn_orbit_fixture_tests), resolved to the files that define
+        # them, and the production source the proofs edit (m's fleet.rs).
+        tests = gate_names.ARRAY.search(negative[negative.index("conn_orbit_fixture_tests=("):])[2].split()
+        self.assertIn("held_session::tests::pending_accepted_completed_then_ready", tests)
+        defining = set()
+        for name in tests:
+            files = gate_names.resolve(ROOT, name)
+            self.assertEqual(len(files), 1, name)
+            defining |= set(files)
+        anchors = {target for target, _ in gate_names.expected(ROOT)["anchors"] if target.startswith(orbit + "/")}
+        self.assertEqual(anchors, {f"{orbit}/src/fleet.rs"})
+        # The production readers those tests drive: the clients the script names, the held-session
+        # machine and the transport every one of them sends through.
+        readers = set()
+        for symbol in ("pub struct OrbitProfileClient", "pub struct OrbitFleetClient", "pub async fn wake_instance",
+                       "pub struct OrbitHeldSession", "pub async fn read_held_session<",
+                       "pub trait GatewayTransport"):
+            hits = [p.relative_to(ROOT).as_posix() for p in (ROOT / orbit / "src").rglob("*.rs")
+                    if symbol in p.read_text()]
+            self.assertEqual(len(hits), 1, (symbol, hits))
+            readers |= set(hits)
+        expected = defining | anchors | readers
+        listed = {p.relative_to(ROOT).as_posix() for p in (ROOT / orbit / "src").rglob("*.rs")
+                  if surfaces.negative_proof_reader(p.relative_to(ROOT).as_posix())}
+        self.assertEqual(listed, expected)
+        self.assertEqual(listed, {f"{orbit}/src/{f}" for f in ("fleet.rs", "gateway.rs", "held_session.rs",
+                                                                "held_session/tests.rs", "profile.rs", "realtime.rs")})
+        # Each is a module of conn-orbit's library on the real module tree and Cargo graph.
+        lib = (ROOT / orbit / "src/lib.rs").read_text()
+        for stem in ("fleet", "gateway", "held_session", "profile", "realtime"):
+            self.assertIn(f"pub mod {stem};", lib)
+        self.assertRegex((ROOT / orbit / "src/held_session.rs").read_text(), r"(?m)^mod tests;$")
+        for path in sorted(listed):
+            self.assertEqual(GRAPHS.package_of("conn-core", path), orbit, path)
+        # A change to any of them (or a new held-session module) runs the API job, whose negative proofs
+        # build and run them, with conn-orbit's own check, and releases nothing.
+        for path in (*sorted(listed), f"{orbit}/src/held_session/flow.rs"):
+            with self.subTest(path):
+                result = select(path)
+                self.assertTrue(result.gateway_api, path)
+                self.assertIn("conn-checks", result.jobs())
+                self.assertTrue(result.core)
+                self.assertFalse(result.full or result.unknown)
+                self.assertEqual(check.selection([path])[0].releases, [])
+        steps, _ = selected(f"{orbit}/src/held_session.rs")
+        self.assertIn(("api-contract", "contracts/check-gateway-api.sh (served document to generated client, negatives)"),
+                      steps)
+        # Focused: the rest of conn-orbit runs its own checks, not the API job.
+        for path in (f"{orbit}/src/board.rs", f"{orbit}/src/tasks.rs", f"{orbit}/src/lib.rs"):
+            with self.subTest(path):
+                result = select(path)
+                self.assertFalse(result.gateway_api, path)
+                self.assertTrue(result.core)
+
+    def test_inventory_prose_stays_scoped(self):
+        for doc in ("contracts/gateway-inventory/README.md", "contracts/gateway-inventory/callers.md",
+                    "contracts/README.md", "monorepo/README.md"):
+            with self.subTest(doc):
+                self.assertTrue((ROOT / doc).is_file(), doc)
+                result = select(doc)
+                self.assertEqual(result.jobs(), set())
+                self.assertFalse(result.full or result.gateway_inventory)
+                self.assertEqual(check.selection([doc])[0].releases, [])
+                for change in ("contracts/gateway-inventory/callers.json", "contracts/conn-session.json"):
+                    alone, mixed = select(change), select(change, doc)
+                    self.assertEqual((mixed.jobs(), mixed.core, mixed.gateway_api, mixed.gateway_inventory),
+                                     (alone.jobs(), alone.core, alone.gateway_api, alone.gateway_inventory))
 
 
 class LocalSteps(unittest.TestCase):

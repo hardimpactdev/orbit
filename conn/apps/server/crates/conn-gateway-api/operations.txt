@@ -11,7 +11,8 @@
 # `unsupported <id>  # reason` keeps an id the 46-operation list of release 2214 had, which Orbit's
 # document (docs/openapi.json) does not serve. Nothing is generated for it, the generator fails
 # once the document serves it again, and the reason says whether Conn code still calls it.
-# CONTRACT.md maps all 46 ids.
+# CONTRACT.md maps all 46 ids; tests/release-2214.txt keeps that list, with each id's release 2214
+# method and path, as a regression fixture apart from today's coverage.
 
 # Served by docs/openapi.json, same method and path as in release 2214:
 conn-environment-register
@@ -43,6 +44,8 @@ unsupported conn-managed-authority  # GAP: conn-server managed/gateway.rs posts 
 unsupported conn-managed-introspect # GAP: conn-server managed/gateway.rs posts /conn/managed/introspect
 unsupported conn-managed-realtime   # GAP: conn-server managed/gateway.rs posts /conn/managed/realtime
 unsupported conn-pairing-create     # GAP: conn-server orbit_link.rs posts /conn/environments/{id}/pairings
+unsupported conn-pairing-show       # GAP: conn-server orbit_link.rs gets /conn/environments/{id}/pairings/{pairing} after a 202
+unsupported conn-thread-record      # GAP: conn-server thread_push.rs posts /conn/environments/{id}/threads
 
 # Not served by docs/openapi.json. No Conn code calls these (the conn-orbit allowlist refuses them):
 unsupported conn-environment-cleanup      # no caller; Gateway-side session cleanup
@@ -56,7 +59,6 @@ unsupported conn-managed-broadcasting-auth # no caller
 unsupported conn-managed-token-create     # no caller
 unsupported conn-pairing-list             # no caller
 unsupported conn-pairing-revoke           # no caller
-unsupported conn-pairing-show             # no caller
 unsupported conn-profile-settings-update  # no caller; conn-orbit writes settings with PATCH (conn-profile-settings-patch)
 unsupported conn-project-branches         # no caller; conn-orbit only names it in doc comments
 unsupported conn-project-list             # no caller; conn-orbit lists projects with core project-list
@@ -68,5 +70,4 @@ unsupported conn-reservation-show         # no caller
 unsupported conn-task-list                # no caller; conn-orbit lists tasks with core GET /api/v1/tasks
 unsupported conn-task-show                # no caller; conn-orbit reads core GET /api/v1/tasks/{task}
 unsupported conn-thread-list              # no caller
-unsupported conn-thread-record            # no caller
 unsupported instance-complete             # no caller

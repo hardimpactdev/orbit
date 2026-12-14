@@ -19,57 +19,29 @@ use sha2::{Digest, Sha256};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
-/// The 46 operations `operations.txt` listed at release 2214 (nckrtl/conn#227). None may leave
-/// without a decision: each is generated, read with its Rust definition (`contract`), or marked
-/// unsupported with its reason.
-const RELEASE_2214: [&str; 46] = [
-    "conn-environment-cleanup",
-    "conn-environment-list",
-    "conn-environment-register",
-    "conn-environment-renew",
-    "conn-environment-session",
-    "conn-environment-unregister",
-    "conn-instance-create",
-    "conn-instance-destroy",
-    "conn-instance-name-check",
-    "conn-instance-work",
-    "conn-managed-ack",
-    "conn-managed-authority",
-    "conn-managed-broadcasting-auth",
-    "conn-managed-introspect",
-    "conn-managed-realtime",
-    "conn-managed-token-create",
-    "conn-me",
-    "conn-me-profile",
-    "conn-pairing-create",
-    "conn-pairing-list",
-    "conn-pairing-revoke",
-    "conn-pairing-show",
-    "conn-profile-create",
-    "conn-profile-list",
-    "conn-profile-settings-patch",
-    "conn-profile-settings-show",
-    "conn-profile-settings-update",
-    "conn-project-branches",
-    "conn-project-list",
-    "conn-realtime-show",
-    "conn-reservation-create",
-    "conn-reservation-finalize",
-    "conn-reservation-release",
-    "conn-reservation-show",
-    "conn-task-list",
-    "conn-task-show",
-    "conn-thread-list",
-    "conn-thread-record",
-    "instance-complete",
-    "instance-wake",
-    "operation-cancel",
-    "operation-show",
-    "project-list",
-    "realtime-auth",
-    "realtime-show",
-    "task-insights",
-];
+/// The 46 operations `operations.txt` listed at release 2214 (nckrtl/conn#227), with the method
+/// and path each had then: a frozen regression fixture, apart from today's coverage. None may
+/// leave without a decision: each is generated, read with its Rust definition (`contract`), or
+/// marked unsupported with its reason.
+const RELEASE_2214: &str = include_str!("release-2214.txt");
+
+/// `(id, method, path)` for each fixture line; `#` starts a comment.
+fn release_2214() -> Vec<(&'static str, &'static str, &'static str)> {
+    RELEASE_2214
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or_default())
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(
+                words.len(),
+                3,
+                "release-2214.txt: <id> <method> <path>: {line:?}"
+            );
+            (words[0], words[1], words[2])
+        })
+        .collect()
+}
 
 fn read(name: &str) -> String {
     std::fs::read_to_string(format!("{ROOT}/{name}")).expect("crate file")
@@ -138,8 +110,22 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
     decided.extend(CONTRACT_OPERATION_IDS);
     decided.extend(UNSUPPORTED_OPERATION_IDS.iter().map(|(id, _)| *id));
     decided.sort_unstable();
+    let release = release_2214();
+    let ids: Vec<&str> = release.iter().map(|(id, _, _)| *id).collect();
+    assert_eq!(ids.len(), 46, "release 2214 listed 46 operations");
+    assert!(
+        ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "release-2214.txt is sorted, each id once"
+    );
+    for (id, method, path) in &release {
+        assert!(
+            ["GET", "POST", "PUT", "PATCH", "DELETE"].contains(method)
+                && path.starts_with("/api/v1/"),
+            "{id}: {method} {path}"
+        );
+    }
     assert_eq!(
-        decided, RELEASE_2214,
+        decided, ids,
         "no operation is dropped, added or listed twice silently"
     );
     assert_eq!(
@@ -185,6 +171,8 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
             "conn-managed-introspect",
             "conn-managed-realtime",
             "conn-pairing-create",
+            "conn-pairing-show",
+            "conn-thread-record",
         ],
         "Conn code still calls these; CONTRACT.md lists them"
     );

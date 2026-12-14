@@ -1,0 +1,866 @@
+#!/usr/bin/env python3
+"""Every HTTP call Conn and Orbit's own clients make to the Orbit Gateway, checked against source.
+
+`callers.json` names each call site: the file, what the scanner sees there (method and path shape),
+the Gateway call or calls it makes, who owns it and its support status. This script scans the
+source for Gateway calls and fails when the two disagree:
+
+- a call in source that no row covers (a new literal, a new relative join, a new allowlist arm, a
+  call through a helper the inventory does not know);
+- a row whose call is no longer in its file, or whose file now has more such sites than it names
+  (one, unless the row gives a `count`);
+- a row whose calls no longer match what the source derives (the toolbar's action words);
+- a `supported` row whose route the Gateway document does not serve, or a gap the document now
+  serves;
+- a gap without an owner and a concrete reason;
+- a boundary that guards dynamic calls (the conn-orbit allowlist, the tasks panel's bridge) that
+  changed shape;
+- a classified non-call (the native attention sender, the test-only panels helper) that became a
+  call.
+
+`validate(root, document)` is the join the inventory (`contracts/gateway_inventory.py`) calls. Run
+on its own, the script builds that document from `docs/openapi.json`, release 2214's ids
+(`conn-gateway-api/tests/release-2214.txt`), operations.txt and inventory.json. See callers.md.
+Standard library only, safe under `python3 -I`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DATA = Path("contracts/gateway-inventory/callers.json")
+OPENAPI = Path("docs/openapi.json")
+OPERATIONS = Path("conn/apps/server/crates/conn-gateway-api/operations.txt")
+HISTORICAL = Path("conn/apps/server/crates/conn-gateway-api/tests/release-2214.txt")
+INVENTORY = Path("contracts/gateway-inventory/inventory.json")
+
+METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+STATUSES = {
+    # A call that runs in a shipped client and that the Gateway serves.
+    "supported",
+    # A shipped call that the Gateway does not serve, kept until its owner retires it.
+    "retirement-candidate",
+    # A shipped call kept on purpose for a later phase; not served.
+    "deferred",
+    # A shipped call that reaches the wrong route and must be repaired.
+    "repair",
+    # Code that would reach the Gateway but never runs in a shipped client.
+    "test-only",
+    "fixture",
+    # A capability that forwards a caller-chosen request below /api/v1 (no fixed route).
+    "proxy-capability",
+    # The base or join of a client whose calls are rows of their own (allowlist arms, call sites).
+    "transport",
+    # Text that names a Gateway URL without calling it.
+    "not-a-call",
+}
+GAP_STATUSES = {"retirement-candidate", "deferred", "repair", "test-only"}
+CALL_STATUSES = {"supported"} | GAP_STATUSES
+SCOPES = {"hub", "local"}
+SUFFIXES = {".rs", ".swift", ".ts", ".tsx", ".mjs", ".js", ".sh", ".py", ".json", ""}
+CAPABILITY = re.compile(r'CAPABILITY_ORBIT_GATEWAY|"orbit\.gateway"')
+SKIP_DIRS = {"node_modules", "target", "dist", ".git", "Generated", "build", ".build"}
+
+
+# ─── Source scan ────────────────────────────────────────────────────────────
+
+STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`|\'(?:[^\'\\\n]|\\.)*\'')
+METHOD_WORD = re.compile(
+    r'"(GET|POST|PUT|PATCH|DELETE)"|Method::(GET|POST|PUT|PATCH|DELETE)\b'
+    r'|GatewayMethod::(Get|Post|Put|Patch|Delete)\b'
+)
+GATEWAY_REQUEST = re.compile(r"GatewayRequest::(get|post|put|patch|delete)\(\s*")
+CONTRACT_REQUEST = re.compile(r"contract_request\(\s*&(\w+)::OPERATION|(HeldSessionFlow)::new\(")
+ARM_FUNCTIONS = {"is_allowed_conn_method": "/api/v1/conn", "is_root_call": "/api/v1"}
+RUST_KEYWORDS = {"match", "if", "while", "for", "return", "in", "move", "fn"}
+ARM_METHOD = r"(?:Get|Post|Put|Patch|Delete)"
+ARM = re.compile(r"\(\s*(" + ARM_METHOD + r"(?:\s*\|\s*" + ARM_METHOD + r")*)"
+                 r"\s*,\s*Some\(\[([^\]]*)\]\)\s*,?\s*\)")
+# A function declaration, for the function a site is in: Rust, Swift, JS/TS, and a JS arrow const.
+DECLARATION = re.compile(r"\b(?:fn|func|function)\s+(\w+)"
+                         r"|\b(?:const|let)\s+(\w+)\s*=\s*(?:async\s*)?\([^)]*\)\s*(?::[^=]*)?=>")
+# Test-only code: `#[cfg(test)]` or `#[cfg(all(test, ...))]`, not `any(test, feature)`, which ships.
+TEST_CFG = re.compile(r"#\[cfg\((?:test\)|all\(test\b)")
+# `#[cfg(test)] mod x;`: a test module in a file of its own.
+TEST_MODULE = re.compile(r"#\[cfg\((?:test|all\(test\b[^\]]*)\)\]\s*((?:#\[[^\]]*\]\s*)*)"
+                         r"(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+# Swift: one `.appending(path:)`, `.appending(component:)` or `.appendingPathComponent()` of a chain.
+SWIFT_JOIN = re.compile(r'\s*\.appending(?:PathComponent)?\(\s*(?:\w+:\s*)?(?:"([^"]*)"|[^)]*)\)')
+
+
+def is_test_path(rel: str) -> bool:
+    parts = rel.split("/")
+    name = parts[-1]
+    return (
+        "tests" in parts[:-1]
+        or "fixtures" in parts[:-1]
+        or "ConnTests" in parts
+        or "ConnUITests" in parts
+        or "ui_tests" in parts
+        or name.endswith(("_tests.rs", "_test.rs", "Tests.swift"))
+        or ".test." in name
+        or name.startswith("test_")
+    )
+
+
+def code_lines(text: str, rel: str, test_file: bool | None = None) -> list[tuple[int, str, bool]]:
+    """(line number, code without comments, in test code) for each code line.
+
+    Test code is a test path (or a file a `#[cfg(test)] mod x;` names, `test_file`), or in Rust an
+    item under `#[cfg(test)]`: a block item until the `}` at its own indentation (rustfmt's
+    layout), a one-line item (`mod x;`) for its line.
+    """
+    if test_file is None:
+        test_file = is_test_path(rel)
+    shell = rel.endswith((".sh", ".py")) or "." not in rel.split("/")[-1]
+    out: list[tuple[int, str, bool]] = []
+    pending = False
+    test_close: str | None = None
+    in_block = False
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if test_close is not None:
+            if raw.rstrip() == test_close:
+                test_close = None
+            out.append((number, raw, True))
+            continue
+        if in_block:
+            in_block = "*/" not in line
+            continue
+        if line.startswith("/*") and "*/" not in line:
+            in_block = True
+            continue
+        if line.startswith(("//", "*", "/*")) or (shell and line.startswith("#")):
+            continue
+        code = strip_trailing_comment(raw, shell)
+        in_test = test_file
+        if rel.endswith(".rs"):
+            if TEST_CFG.match(line):
+                pending = True
+            elif pending and line and not line.startswith("#["):
+                pending = False
+                in_test = True
+                if code.rstrip().endswith("{"):
+                    test_close = raw[: len(raw) - len(raw.lstrip())] + "}"
+        out.append((number, code, in_test))
+    return out
+
+
+def strip_trailing_comment(line: str, shell: bool) -> str:
+    marker = " #" if shell else "//"
+    cut, pos = len(line), 0
+    while True:
+        at = line.find(marker, pos)
+        if at < 0:
+            break
+        # Only outside a string: an even number of double quotes before it.
+        if line[:at].count('"') % 2 == 0 and not line[:at].rstrip().endswith(":"):
+            cut = at
+            break
+        pos = at + 1
+    return line[:cut]
+
+
+def shape(path: str) -> str:
+    """The path with every templated segment as `{}` and no query or fragment."""
+    path = re.split(r"[?#\s,…'\"]", path, maxsplit=1)[0]
+    segments = []
+    for segment in path.split("/"):
+        hole = re.search(r"[{$]|\\\(", segment)
+        if hole and hole.start() > 0 and not re.search(r"[{}$]|\\\(", segment[: hole.start()]):
+            # `v1{path}` or `managed{path}`: a literal prefix joined to a caller-chosen rest.
+            segments += [segment[: hole.start()], "{}"]
+        elif hole or "}" in segment:
+            segments.append("{}")
+        else:
+            segments.append(segment)
+    joined = "/".join(segments)
+    return joined[:-1] if joined.endswith("/") and len(joined) > 1 else joined
+
+
+def method_near(lines: list[tuple[int, str, bool]], index: int) -> str:
+    """The HTTP method written on the call's line, else the nearest above, else below (3 lines)."""
+    order = [index] + [index - d for d in (1, 2, 3)] + [index + d for d in (1, 2, 3)]
+    for i in order:
+        if 0 <= i < len(lines):
+            found = METHOD_WORD.search(lines[i][1])
+            if found:
+                return next(g for g in found.groups() if g).upper()
+    return "?"
+
+
+def curl_method(lines: list[tuple[int, str, bool]], index: int) -> str | None:
+    """The method of the `curl` command (with its `\\` continuations) the line belongs to: `-X` or
+    `--request`, else POST when it sends data, else GET. None when the command is not curl."""
+    start = end = index
+    while start > 0 and lines[start - 1][1].rstrip().endswith("\\"):
+        start -= 1
+    while end + 1 < len(lines) and lines[end][1].rstrip().endswith("\\"):
+        end += 1
+    command = " ".join(code for _, code, _ in lines[start : end + 1])
+    at = command.rfind("curl ")
+    if at < 0:
+        return None
+    command = command[at:]
+    found = re.search(r"\s(?:-X\s*|--request[\s=])['\"]?([A-Za-z]+)", command)
+    if found:
+        return found.group(1).upper()
+    if re.search(r"\s(?:-d|--data(?:-\w+)?|--json|-F|--form)(?=[\s=@'\"])", command):
+        return "POST"
+    return "GET"
+
+
+def swift_method(lines: list[tuple[int, str, bool]], index: int) -> str | None:
+    """The method of the `URLRequest` built on the site's line or the next two: its
+    `.httpMethod = "X"` before the next request, `?` when it is not a literal, else GET (the
+    default). None when no request is built there."""
+    for j in range(index, min(index + 3, len(lines))):
+        if "URLRequest(" in lines[j][1]:
+            break
+    else:
+        return None
+    for k in range(j, min(j + 8, len(lines))):
+        code = lines[k][1]
+        if k > j and ("URLRequest(" in code or re.search(r"\bfunc\s", code)):
+            break
+        found = re.search(r"\.httpMethod\s*=\s*(\S+)", code)
+        if found:
+            literal = re.match(r'"([A-Za-z]+)"', found.group(1))
+            method = literal.group(1).upper() if literal else "?"
+            return method if method in METHODS else "?"
+    return "GET"
+
+
+def statement(lines: list[tuple[int, str, bool]], index: int) -> str:
+    text = ""
+    for _, code, _ in lines[index : index + 6]:
+        text += code
+        if ";" in code or ".await" in code:
+            break
+    return text
+
+
+def following(lines: list[tuple[int, str, bool]], index: int) -> str:
+    """The next two code lines, for an argument written on its own line."""
+    return "".join(code for _, code, _ in lines[index + 1 : index + 3])
+
+
+def literal_after(text: str) -> str | None:
+    """The path a call's first argument names: a literal, or a `format!` literal."""
+    text = text.lstrip()
+    text = re.sub(r"^(?:&?format!\(|&)\s*", "", text)
+    found = STRING.match(text)
+    return found.group(0)[1:-1] if found else None
+
+
+def callee_before(code: str, at: int) -> str | None:
+    """The function whose first or second argument starts at `at`, such as `get` in
+    `get(bridge, `/x`)`; None when the text there is not a call argument."""
+    found = re.search(r"([\w.]+)\(\s*(?:[\w.]+\s*,\s*)?$", code[:at])
+    return found.group(1) if found else None
+
+
+def enclosing(lines: list[tuple[int, str, bool]]) -> list[str | None]:
+    """For each line, the function most recently declared at or above it."""
+    names: list[str | None] = []
+    current = None
+    for _, code, _ in lines:
+        for found in DECLARATION.finditer(code):
+            current = found.group(1) or found.group(2)
+        names.append(current)
+    return names
+
+
+def site_method(lines, index: int, rel: str, column: int, methods: list[dict]) -> str:
+    """The HTTP method of a literal at `column` of a line: a callee `methods` maps, the Swift
+    request or curl command it is in, else a method word nearby (`?` when none)."""
+    code = lines[index][1]
+    for entry in methods:
+        if re.fullmatch(entry["file"], rel) and \
+                re.search(re.escape(entry["call"]) + r"\(\s*(?:&?format!\(\s*)?$", code[:column]):
+            return entry["method"]
+    if rel.endswith(".swift"):
+        found = swift_method(lines, index)
+        if found:
+            return found
+    if rel.endswith(".sh") or "." not in rel.split("/")[-1]:
+        found = curl_method(lines, index)
+        if found:
+            return found
+    return method_near(lines, index)
+
+
+def scan_text(text: str, rel: str, extractors: list[dict], methods: list[dict] | None = None,
+              test_file: bool | None = None) -> list[dict]:
+    """Every Gateway call this file's code makes or allows, as scanner sites."""
+    lines = code_lines(text, rel, test_file)
+    names = enclosing(lines)
+    methods = methods or []
+    sites: list[dict] = []
+
+    def add(index: int, kind: str, method: str, path: str, via: str | None = None) -> None:
+        number, _, test = lines[index]
+        site = {"file": rel, "line": number, "kind": kind, "method": method,
+                "shape": shape(path), "test": test, "fn": names[index]}
+        if via is not None:
+            site["via"] = via
+        sites.append(site)
+
+    for index, (_, code, _) in enumerate(lines):
+        for literal in STRING.finditer(code):
+            body = literal.group(0)[1:-1]
+            at = body.find("/api/v1")
+            if at < 0:
+                at = body.find("api/v1/")
+                if at < 0:
+                    continue
+                body = "/" + body[at:]
+                at = 0
+            add(index, "literal", site_method(lines, index, rel, literal.start(), methods),
+                body[at:] or "/api/v1")
+        for call in GATEWAY_REQUEST.finditer(code):
+            path = literal_after(code[call.end():] + following(lines, index))
+            prefix = "/api/v1" if ".at_root()" in statement(lines, index) else "/api/v1/conn"
+            add(index, "gateway-request", call.group(1).upper(),
+                prefix + (path if path is not None else "/{dynamic}"))
+        for _ in CAPABILITY.finditer(code):
+            add(index, "capability", "*", "orbit.gateway")
+        for call in CONTRACT_REQUEST.finditer(code):
+            add(index, "contract-request", "*", f"contract:{call.group(1) or call.group(2)}")
+        for extractor in extractors:
+            if not re.fullmatch(extractor["file"], rel):
+                continue
+            for call in re.finditer(extractor["pattern"], code):
+                add(index, "relative", *relative(extractor, call, code, lines, index, rel))
+    if rel.endswith("conn-orbit/src/gateway.rs"):
+        sites += allowlist_arms(text, rel)
+    return sites
+
+
+def relative(extractor: dict, call: re.Match, code: str, lines, index: int, rel: str):
+    """(method, path, helper) of one relative join an extractor found."""
+    groups = call.groupdict()
+    path = groups.get("path")
+    rest = code[call.end():] + following(lines, index)
+    if extractor.get("join") == "swift-url":
+        # `base.appending(component: "me").appending(path: "x/\(id)")`: each join, in order.
+        parts, at = [], 0
+        while join := SWIFT_JOIN.match(rest, at):
+            parts.append(join.group(1) if join.group(1) is not None else "{}")
+            at = join.end()
+        path = "/" + "/".join(parts) if parts else None
+    elif path is None:
+        path = literal_after(rest)
+    helper = None
+    if "helpers" in extractor:
+        # A path handed to a function: the function decides the method. An unknown one is `?`.
+        helper = callee_before(code, call.start()) or "(no call)"
+        method = extractor["helpers"].get(helper, "?")
+    else:
+        method = (groups.get("method") or extractor.get("method") or
+                  site_method(lines, index, rel, call.start(), [])).upper()
+    return method, extractor["prefix"] + (path if path is not None else "/{dynamic}"), helper
+
+
+def function_body(text: str, name: str, impl: str | None = None) -> tuple[str, int] | None:
+    """(body, first line) of `fn name` (inside `impl <impl>` when given), to its closing brace."""
+    start = 0
+    if impl:
+        found = re.search(r"\bimpl(?:<[^>]*>)?\s+" + re.escape(impl) + r"\b[^{]*\{", text)
+        if not found:
+            return None
+        start = found.end()
+    found = re.compile(r"\bfn\s+" + re.escape(name) + r"\b").search(text, start)
+    if not found:
+        return None
+    open_at = text.find("{", found.end())
+    depth = 0
+    for at in range(open_at, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[at], 0)
+        if depth == 0:
+            return text[found.start() : at + 1], text[: found.start()].count("\n") + 1
+    return None
+
+
+def allowlist_arms(text: str, rel: str) -> list[dict]:
+    """Each method and path shape conn-orbit's allowlist accepts, from its match arms."""
+    sites = []
+    for function, prefix in ARM_FUNCTIONS.items():
+        found = function_body(text, function)
+        if not found:
+            sites.append({"file": rel, "line": 0, "kind": "allowlist", "method": "?",
+                          "shape": f"missing allowlist function {function}", "test": False,
+                          "fn": function})
+            continue
+        body, start = found
+        for match in ARM.finditer(body):
+            methods = [m.strip().upper() for m in match.group(1).split("|")]
+            choices = []
+            for part in match.group(2).split(","):
+                part = part.strip()
+                if part.startswith('"'):
+                    choices.append([p.strip().strip('"') for p in part.split("|")])
+                else:
+                    choices.append(["{}"])
+            paths = [prefix]
+            for options in choices:
+                paths = [p + "/" + o for p in paths for o in options]
+            line = start + body[: match.start()].count("\n")
+            for method in methods:
+                for path in paths:
+                    sites.append({"file": rel, "line": line, "kind": "allowlist", "method": method,
+                                  "shape": path, "test": False, "fn": function})
+    return sites
+
+
+def allowlist_problems(text: str, rel: str, helpers: dict) -> list[str]:
+    """The allowlist's arms are its only calls: anything else in its functions that could admit a
+    request (an unknown helper, a method outside a parsed arm) fails instead of passing unseen."""
+    problems = []
+    for function in ARM_FUNCTIONS:
+        found = function_body(text, function)
+        if not found:
+            continue
+        body, start = found
+        arms = [m.span() for m in ARM.finditer(body)]
+        for call in re.finditer(r"(?<![.\w])([a-z_]\w*!?)\s*\(", body):
+            name = call.group(1)
+            if name not in RUST_KEYWORDS and name != function and not body[: call.start()].rstrip().endswith("fn") \
+                    and name not in helpers:
+                problems.append(f"allowlist {function} calls {name} at {rel}:"
+                                f"{start + body[: call.start()].count(chr(10))}, which callers.json "
+                                f"does not list: write its calls as match arms or list the helper")
+        for word in re.finditer(r"\b" + ARM_METHOD + r"\b", body):
+            if body[max(0, word.start() - 20) : word.start()].endswith("GatewayMethod::") or \
+                    "use GatewayMethod" in body[max(0, word.start() - 30) : word.start()]:
+                continue
+            if not any(a <= word.start() < b for a, b in arms):
+                problems.append(f"allowlist {function} admits {word.group(0)} outside a "
+                                f"(method, Some([...])) arm at {rel}:"
+                                f"{start + body[: word.start()].count(chr(10))}")
+    return problems
+
+
+def test_modules(root: Path, roots: list[str]) -> set[str]:
+    """Files that a `#[cfg(test)] mod x;` declares: test code, though their names do not say so."""
+    found: set[str] = set()
+    for base in roots:
+        top = root / base
+        if not top.exists():
+            continue
+        for path in top.rglob("*.rs"):
+            if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            if "cfg(" not in text:
+                continue
+            for match in TEST_MODULE.finditer(text):
+                attribute = re.search(r'#\[path\s*=\s*"([^"]+)"\]', match.group(1))
+                if attribute:
+                    found.add((path.parent / attribute.group(1)).relative_to(root).as_posix())
+                    continue
+                here = path.parent if path.name in ("mod.rs", "lib.rs", "main.rs") \
+                    else path.parent / path.stem
+                name = match.group(2)
+                for candidate in (here / f"{name}.rs", here / name / "mod.rs"):
+                    found.add(candidate.relative_to(root).as_posix())
+    return found
+
+
+def in_scope(rel: str, entries: list[dict]) -> bool:
+    return any(rel == e["path"] or rel.startswith(e["path"].rstrip("/") + "/") for e in entries)
+
+
+def scan(root: Path, data: dict) -> list[dict]:
+    ignored = {entry["file"] for entry in data["ignored_files"]}
+    dev = data.get("dev_scope", [])
+    tests = test_modules(root, data["roots"])
+    sites = []
+    for base in data["roots"]:
+        top = root / base
+        if not top.exists():
+            continue
+        for path in sorted(top.rglob("*")):
+            if not path.is_file() or path.suffix not in SUFFIXES:
+                continue
+            if path.suffix == ".json" and path.name != "conn-panel.json":
+                continue
+            rel = path.relative_to(root).as_posix()
+            if any(part in SKIP_DIRS for part in path.relative_to(root).parts) or rel in ignored \
+                    or in_scope(rel, dev):
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            if "api/v1" not in text and "GatewayRequest::" not in text and \
+                    not CAPABILITY.search(text) and \
+                    not any(re.fullmatch(e["file"], rel) for e in data["extractors"]):
+                continue
+            sites += scan_text(text, rel, data["extractors"], data.get("methods", []),
+                               True if rel in tests else None)
+    return sites
+
+
+# ─── The document ───────────────────────────────────────────────────────────
+
+def document_from(root: Path) -> dict:
+    """A document of the shape `gateway_inventory.py` passes, for a run of this script alone.
+
+    Served operations from `docs/openapi.json`; release 2214's ids from `tests/release-2214.txt`
+    with operations.txt's decision (`gap` for a `GAP:` reason) and inventory.json's retirement.
+    """
+    openapi = json.loads((root / OPENAPI).read_text(encoding="utf-8"))
+    operations = [
+        {"id": op.get("operationId"), "method": method.upper(), "path": path,
+         "path_shape": shape(path), "support": "served"}
+        for path, item in openapi["paths"].items()
+        for method, op in item.items() if method.upper() in METHODS
+    ]
+    decisions = {}
+    for line in (root / OPERATIONS).read_text(encoding="utf-8").splitlines():
+        words = line.split("#", 1)[0].split()
+        if words:
+            reason = line.split("#", 1)[1].strip() if "#" in line else ""
+            decisions[words[-1]] = (words[0] if len(words) == 2 else "generated", reason)
+    inventory = root / INVENTORY
+    retire = json.loads(inventory.read_text(encoding="utf-8")).get("retirement", {}) \
+        if inventory.exists() else {}
+    historical = []
+    for line in (root / HISTORICAL).read_text(encoding="utf-8").splitlines():
+        words = line.split("#", 1)[0].split()
+        if len(words) == 3:
+            kind, reason = decisions.get(words[0], (None, ""))
+            historical.append({"id": words[0], "method": words[1], "path": words[2],
+                               "support": kind, "gap": kind == "unsupported"
+                               and reason.startswith("GAP:"), "retirement": retire.get(words[0])})
+    return {"schema": "orbit-gateway-inventory/1", "operations": operations,
+            "historical": historical}
+
+
+def lookup(document: dict, method: str, path: str) -> tuple[dict | None, dict | None]:
+    """(served operation, release 2214 entry) of a call. Methods must be equal, and a literal
+    segment only matches a literal segment, so `GET /api/v1/instances/resolve` is not
+    `instance-show`. Parameter names never matter."""
+    want = shape(path)
+    served = next((op for op in document["operations"]
+                   if op["method"] == method and op.get("path_shape", shape(op["path"])) == want), None)
+    old = next((h for h in document["historical"]
+                if h["method"] == method and shape(h["path"]) == want), None)
+    return served, old
+
+
+# ─── Validation ─────────────────────────────────────────────────────────────
+
+def load(root: Path) -> dict:
+    return json.loads((root / DATA).read_text(encoding="utf-8"))
+
+
+def row_problems(row: dict) -> list[str]:
+    where = f"{row.get('consumer')} {row.get('file')}"
+    problems = []
+    if row.get("status") not in STATUSES:
+        problems.append(f"bad status {row.get('status')!r} for {where}")
+    if row.get("scope", "hub") not in SCOPES:
+        problems.append(f"bad scope {row.get('scope')!r} for {where}")
+    for key in ("consumer", "file", "site", "owner"):
+        if not row.get(key):
+            problems.append(f"row without {key}: {where}")
+    calls = row.get("calls")
+    if row.get("status") in CALL_STATUSES and calls == []:
+        problems.append(f"a {row['status']} row must name its calls: {where}")
+    if row.get("status") not in CALL_STATUSES and calls:
+        problems.append(f"a {row['status']} row makes no call, but names {calls}: {where}")
+    for call in calls or []:
+        if call.get("method") not in METHODS or not str(call.get("path", "")).startswith("/api/v1"):
+            problems.append(f"bad call {call} for {where}")
+    if row.get("retirement") and row.get("status") not in GAP_STATUSES:
+        problems.append(f"only a gap has a retirement: {where}")
+    return problems
+
+
+def word_problems(root: Path, row: dict) -> list[str]:
+    """A row whose last `{}` is filled by a function's words (`site.words`): its calls must be
+    exactly one per word that function returns, and every arm must return a literal."""
+    spec = row["site"].get("words")
+    if not spec:
+        return []
+    path = root / row["file"]
+    found = function_body(path.read_text(encoding="utf-8"), spec["fn"], spec.get("impl")) \
+        if path.exists() else None
+    where = f"{spec.get('impl', '')}::{spec['fn']}".lstrip(":")
+    if not found:
+        return [f"{where} not found in {row['file']}: the row derives its calls from it"]
+    body, start = found
+    problems, words = [], []
+    for arm in re.finditer(r"=>\s*([^,\n}]+)", body):
+        value = arm.group(1).strip()
+        if re.fullmatch(r'"[^"]*"', value):
+            words.append(value[1:-1])
+        else:
+            problems.append(f"{where} has an arm that is not a literal word at {row['file']}:"
+                            f"{start + body[: arm.start()].count(chr(10))}: {value}")
+    head, _, tail = row["site"]["shape"].rpartition("{}")
+    derived = {(row["site"]["method"], head + w + tail) for w in words}
+    named = {(c["method"], shape(c["path"])) for c in row.get("calls") or []}
+    for method, path in sorted(derived - named):
+        problems.append(f"{where} in {row['file']} sends {method} {path}, which its row "
+                        f"({row['consumer']}) does not name: add the call")
+    for method, path in sorted(named - derived):
+        problems.append(f"{row['consumer']} names {method} {path}, which {where} in "
+                        f"{row['file']} no longer sends")
+    return problems
+
+
+def boundary_problems(root: Path, data: dict) -> list[str]:
+    """Each guard on a dynamic path still has its shape: its pattern occurs `count` times in the
+    file's code (comments and test code left out)."""
+    problems = []
+    for entry in data.get("boundaries", []):
+        path = root / entry["file"]
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        code = "\n".join(c for _, c, test in code_lines(text, entry["file"]) if not test)
+        found = len(re.findall(entry["pattern"], code))
+        if found != entry["count"]:
+            problems.append(f"boundary changed: {entry['what']} ({entry['file']}) matches "
+                            f"{found} times, not {entry['count']}; review the calls it lets "
+                            f"through and update callers.json")
+    gateway = next((r["file"] for r in data["rows"] if r["site"]["kind"] == "allowlist"), None)
+    if gateway and (root / gateway).exists():
+        problems += allowlist_problems((root / gateway).read_text(encoding="utf-8"), gateway,
+                                       data.get("allowlist_helpers", {}))
+    return problems
+
+
+def inventory(root: Path, document: dict) -> tuple[list[dict], list[dict], list[str]]:
+    """(one record per call, one record per classified non-call, problems no row owns)."""
+    root = Path(root)
+    data = load(root)
+    sites = scan(root, data)
+    claimed: set[int] = set()
+    calls_out: list[dict] = []
+    other: list[dict] = []
+    loose: list[str] = []
+    seen: dict[tuple, str] = {}
+
+    for row in data["rows"]:
+        problems = row_problems(row) + word_problems(root, row)
+        site = row["site"]
+        key = (row["file"], site["kind"], site["method"], site["shape"], site.get("fn"))
+        if key in seen:
+            problems.append(f"two rows name the site {site['method']} {site['shape']} in "
+                            f"{row['file']} ({seen[key]}, {row['consumer']}): merge them")
+        seen[key] = row["consumer"]
+        matches = [i for i, s in enumerate(sites)
+                   if s["file"] == row["file"] and s["method"] == site["method"]
+                   and s["shape"] == site["shape"] and s["kind"] == site["kind"] and not s["test"]
+                   and ("fn" not in site or s["fn"] == site["fn"])]
+        expected = site.get("count", 1)
+        if not matches:
+            problems.append(f"stale caller row: {site['method']} {site['shape']} "
+                            f"({row['consumer']}) not found in {row['file']}"
+                            + (f" fn {site['fn']}" if "fn" in site else ""))
+        elif len(matches) != expected:
+            problems.append(f"{row['file']} has {len(matches)} {site['kind']} sites "
+                            f"{site['method']} {site['shape']} (lines "
+                            f"{', '.join(str(sites[i]['line']) for i in matches)}), its row "
+                            f"names {expected}: document the new one")
+        claimed.update(matches)
+        lines = sorted({sites[i]["line"] for i in matches})
+        base = {
+            "client": row["consumer"], "consumer": row["consumer"],
+            "source": f"{row['file']}:{lines[0]}" if lines else row["file"],
+            "kind": site["kind"], "status": row["status"], "scope": row.get("scope", "hub"),
+            "contract_owner": row["owner"], "fixture": row.get("fixture"), "note": row.get("note"),
+        }
+        if row["status"] not in CALL_STATUSES:
+            other.append({**base, "id": None, "method": None, "path": None,
+                          "retirement": row.get("retirement"), "problems": problems})
+            continue
+        for number, call in enumerate(row.get("calls") or
+                                      [{"method": site["method"], "path": site["shape"]}]):
+            served, old = lookup(document, call["method"], call["path"])
+            # The row's own problems once, on its first call; each call adds its own.
+            mine = list(problems) if number == 0 else []
+            status = row["status"]
+            name = f"{call['method']} {call['path']}"
+            if status == "supported" and not served:
+                mine.append(f"not served: {name} ({row['consumer']}) is marked supported")
+            if status in GAP_STATUSES and served:
+                mine.append(f"now served: {name} is {served['id']}; mark it supported")
+            retirement = row.get("retirement")
+            if status in GAP_STATUSES and not served:
+                if old and "unsupported" in (old.get("support"), old.get("kind")):
+                    # A release 2214 id: inventory.json owns its retirement, operations.txt its GAP.
+                    if retirement:
+                        mine.append(f"{name} is {old['id']}: its retirement belongs in "
+                                    f"inventory.json, not callers.json")
+                    retirement = old.get("retirement")
+                elif not retirement or not retirement.get("owner") or \
+                        len(retirement.get("reason", "")) < 20:
+                    mine.append(f"gap without a retirement owner and a concrete reason: {name} "
+                                f"({row['consumer']})")
+            known = served or old or {}
+            calls_out.append({**base, "id": known.get("id"), "method": call["method"],
+                              "path": known.get("path", call["path"]),
+                              "retirement": retirement, "problems": mine})
+
+    for i, s in enumerate(sites):
+        if i not in claimed and not s["test"]:
+            via = f" via {s['via']}" if s.get("via") and s["method"] == "?" else ""
+            loose.append(f"undocumented Gateway call: {s['method']} {s['shape']}{via} "
+                         f"at {s['file']}:{s['line']}")
+    loose += boundary_problems(root, data)
+    for check in data["non_callers"]:
+        record = non_caller(root, check)
+        other.append(record)
+    return calls_out, other, loose
+
+
+def validate(root: Path, document: dict) -> list[dict]:
+    """The join `gateway_inventory.py` calls: one record per call, then one record (id None) per
+    problem that belongs to no call, such as an undocumented call site."""
+    calls, other, loose = inventory(root, document)
+    records = list(calls)
+    for record in other:
+        for problem in record["problems"]:
+            records.append({**record, "problems": [problem]})
+    for problem in loose:
+        found = re.search(r" at (\S+:\d+)", problem)
+        source = found.group(1).rstrip(",:") if found else None
+        records.append({"id": None, "method": None, "path": None, "client": None,
+                        "consumer": None, "source": source, "status": None,
+                        "problems": [problem]})
+    return records
+
+
+def non_caller(root: Path, check: dict) -> dict:
+    """A classified non-call stays one: its source still holds, and its symbol runs only in tests."""
+    path = root / check["file"]
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    problems = []
+    if not re.search(check["holds"], text, re.S):
+        problems.append(f"classification broken: {check['what']} ({check['file']}) no longer "
+                        f"holds; add a caller row")
+    symbol = check.get("only_in_tests")
+    if symbol:
+        for other in sorted((root / "conn").rglob("*.rs")):
+            if any(part in SKIP_DIRS for part in other.parts):
+                continue
+            rel = other.relative_to(root).as_posix()
+            content = other.read_text(encoding="utf-8", errors="replace")
+            if symbol not in content:
+                continue
+            for number, code, test in code_lines(content, rel):
+                if re.search(r"\b" + re.escape(symbol) + r"\(", code) and not test \
+                        and not re.search(r"\bfn " + re.escape(symbol) + r"\(", code):
+                    problems.append(f"classification broken: {check['what']} is called outside "
+                                    f"tests at {rel}:{number}; add a caller row")
+    return {"id": None, "method": None, "path": None, "client": check["what"],
+            "consumer": check["what"], "source": check["file"], "kind": "classified",
+            "status": check["status"], "retirement": check.get("retirement"),
+            "note": check.get("note"), "problems": problems}
+
+
+# ─── CLI ────────────────────────────────────────────────────────────────────
+
+def is_conn(record: dict) -> bool:
+    return record["source"].startswith("conn/")
+
+
+def counts(calls: list[dict], other: list[dict]) -> dict:
+    by_status: dict[str, int] = {}
+    for r in calls:
+        by_status[r["status"]] = by_status.get(r["status"], 0) + 1
+    shipped = [r for r in calls if r["kind"] != "allowlist"]
+    runs = [r for r in shipped if r["status"] != "test-only"]
+    served = [r for r in runs if r["status"] == "supported"]
+    return {
+        "call_records": len(calls),
+        "by_status": dict(sorted(by_status.items())),
+        # The allowlist arms are permissions, not calls: each names a call the uses below make.
+        "allowlist_arms": sum(r["kind"] == "allowlist" for r in calls),
+        "use_records": len(shipped),
+        "use_records_in_shipped_code": len(runs),
+        "use_records_test_only": len(shipped) - len(runs),
+        "served_ids_called": len({r["id"] for r in served}),
+        "served_ids_called_by": {
+            "conn": len({r["id"] for r in served if is_conn(r)}),
+            "orbit": len({r["id"] for r in served if not is_conn(r)}),
+            "orbit_local": len({r["id"] for r in served if not is_conn(r) and r["scope"] == "local"}),
+        },
+        "historical_gap_ids_called": sorted({r["id"] for r in shipped
+                                             if r["status"] in GAP_STATUSES and r["id"]}),
+        "calls_without_id": sorted({f"{r['method']} {r['path']}" for r in shipped if not r["id"]}),
+        "classified_non_calls": len(other),
+    }
+
+
+def dev_scope(root: Path, data: dict) -> list[dict]:
+    """The dev and test tools the scan leaves out, with how many of their files name `/api/v1`."""
+    out = []
+    for entry in data.get("dev_scope", []):
+        top = root / entry["path"]
+        files = [top] if top.is_file() else sorted(p for p in top.rglob("*") if p.is_file()) \
+            if top.exists() else []
+        named = 0
+        for path in files:
+            if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
+                continue
+            try:
+                named += "api/v1" in path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+        out.append({**entry, "files_naming_api_v1": named})
+    return out
+
+
+def inputs(root: Path) -> list[str]:
+    """The files a check reads besides the scan: enough for a sparse copy that still passes."""
+    data = load(root)
+    named = {row["file"] for row in data["rows"]} | {c["file"] for c in data["non_callers"]} | \
+        {b["file"] for b in data.get("boundaries", [])}
+    return sorted(named | {DATA.as_posix(), OPENAPI.as_posix(), OPERATIONS.as_posix(),
+                           HISTORICAL.as_posix(), INVENTORY.as_posix()})
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("command", choices=("check", "report", "files"))
+    parser.add_argument("--root", type=Path, default=HERE.parent.parent)
+    parser.add_argument("--json", help="report: write the records here (- for stdout)")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "files":
+            print("\n".join(inputs(args.root)))
+            return 0
+        calls, other, loose = inventory(args.root, document_from(args.root))
+    except (OSError, ValueError, KeyError) as error:
+        print(f"callers: cannot read inputs: {error}", file=sys.stderr)
+        return 2
+    problems = [p for r in calls + other for p in r["problems"]] + loose
+    summary = counts(calls, other)
+    if args.command == "report":
+        out = json.dumps({"counts": summary, "calls": calls, "classified": other,
+                          "dev_scope": dev_scope(args.root, load(args.root))}, indent=2) + "\n"
+        if args.json in (None, "-"):
+            sys.stdout.write(out)
+        else:
+            Path(args.json).write_text(out, encoding="utf-8")
+    else:
+        print("callers: " + json.dumps(summary, sort_keys=True))
+    for problem in problems:
+        print(f"FAIL {problem}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
