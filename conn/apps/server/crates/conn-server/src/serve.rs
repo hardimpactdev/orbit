@@ -378,7 +378,7 @@ pub async fn serve_with_instances(
     config.idle_session = session_idle;
     config.host = Some(host.clone());
     config.turn_observer = Some(host.clone());
-    // Keep native rollback rows current without sending them to the retired index.
+    // Refresh titles on preexisting native outbox rows without creating new jobs or sending them.
     config.thread_push = !inert && provision.is_none();
     config.checkpoints = !inert;
     config.recover_runs = !inert;

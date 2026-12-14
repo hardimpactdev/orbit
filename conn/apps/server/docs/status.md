@@ -535,22 +535,27 @@ is written.
   wait on that field. Proof: `cargo test` (the attention tests in conn-contract, conn-support,
   conn-engine and conn-server), with a fake sender; no live Gateway yet.
 
-## Host title uploads paused (2026-12-14)
+## Host title uploads retired (2026-12-14)
 
 Hub retired the general thread index. The current Gateway has no receiver for
 `POST /api/v1/conn/environments/{environment}/threads` (release 2214 called it
-`conn-thread-record`). The server starts no drain task, so it neither retries old rows
-nor discards them when registration is absent. Project filing uses thread metadata.
+`conn-thread-record`). The server starts no drain task (`spawn` stops before either
+registration branch), so it sends nothing and neither retries nor discards existing rows
+when registration is absent. Project filing uses thread metadata, and normal thread titles
+stay current in the local thread shell.
 
-Native hosts still keep one SQLite row per eligible thread after its first run.
-A rename replaces the title and resets that row's retry state. This preserves the latest
-title for rollback and grows the table as new threads run, even on unregistered hosts.
-Managed and inert servers still write no rows.
+`conn-engine` (`thread_push::record`) no longer inserts new rows into `thread_push_outbox`
+on first turns, renames, or any other thread lifecycle path on native, managed, or inert
+hosts. The `thread_push_outbox` schema and any genuinely preexisting pending rows remain
+intact across upgrades without deletion or retry. On native hosts, an eligible title change
+updates only `title` on an already-pending row for that thread, preserving its `thread_id`,
+`attempts`, and `next_attempt_ms`.
 
-Rolling back restores the old startup drain. Registered hosts can send the backlog to
-their configured Gateway, including rows written before registration. Unregistered hosts
-discard due rows. Confirm the receiver and review the backlog before rollback.
-The `thread_push` tests use disposable state and a recording sender for rollback.
+Rolling back to an older sender resumes draining only those preexisting pending rows.
+Registered hosts send them with their latest eligible titles; unregistered hosts discard
+due rows. Confirm the receiver and review any preexisting rows before rollback. The
+`thread_push` tests cover the lifecycle, preexisting rows, and rollback with disposable
+state and a recording sender.
 
 ## Shared held-session read (2026-12-13)
 

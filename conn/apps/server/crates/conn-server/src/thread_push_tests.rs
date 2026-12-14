@@ -51,20 +51,51 @@ async fn dispatch(engine: &SqliteEngine, command: Value) {
         .unwrap();
 }
 
-/// Creates the thread and starts its first turn. The run's commit writes the outbox row.
-async fn start_turn(engine: &SqliteEngine, thread: &str) {
-    let signal = engine.thread_push_signal().unwrap();
+async fn wait_shell<F>(
+    shell: &mut conn_engine::Subscription<
+        conn_contract::ShellStreamItem,
+        conn_contract::GetShellSnapshotError,
+    >,
+    label: &str,
+    mut predicate: F,
+) -> Value
+where
+    F: FnMut(&Value) -> bool,
+{
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let item = shell.recv().await.unwrap().ok().unwrap();
+            let event = serde_json::to_value(item).unwrap();
+            if predicate(&event) {
+                return event;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for shell event: {label}"))
+}
+
+async fn create_thread(engine: &SqliteEngine, thread: &str, title: &str) {
     dispatch(
         engine,
         json!({
             "type": "thread.create", "commandId": format!("{thread}:create"), "threadId": thread,
-            "projectId": SqliteEngine::project_id_for(ROOT), "title": "Fix the build",
+            "projectId": SqliteEngine::project_id_for(ROOT), "title": title,
             "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-4-5"},
             "runtimeMode": "full-access", "interactionMode": "default",
             "branch": null, "worktreePath": null, "createdBy": "user", "creationSource": "web",
         }),
     )
     .await;
+}
+
+/// Creates the thread and starts its first turn, waiting until the shell records `latestRunId`.
+async fn start_turn(engine: &SqliteEngine, thread: &str, title: &str) {
+    let mut shell = engine
+        .subscribe_shell(from_json(json!({})).unwrap())
+        .await
+        .unwrap();
+    create_thread(engine, thread, title).await;
     dispatch(
         engine,
         json!({
@@ -75,9 +106,58 @@ async fn start_turn(engine: &SqliteEngine, thread: &str) {
         }),
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(5), signal.notified())
-        .await
-        .expect("the first run's commit writes a thread push row");
+    wait_shell(&mut shell, "first run completed on shell", |event| {
+        event["kind"] == "thread.updated"
+            && event["thread"]["id"] == thread
+            && event["thread"]["latestRunId"].is_string()
+            && event["thread"]["status"] == "completed"
+    })
+    .await;
+}
+
+/// Seeds a genuinely preexisting pending row into `engine.sqlite`, simulating state left by an
+/// older server release before upgrade.
+fn seed_preexisting_row(
+    dir: &TempDir,
+    thread_id: &str,
+    title: &str,
+    next_attempt_ms: u64,
+    attempts: u32,
+) {
+    let conn = rusqlite::Connection::open(dir.0.join("engine.sqlite")).unwrap();
+    conn.execute(
+        "INSERT INTO thread_push_outbox (thread_id, title, next_attempt_ms, attempts)
+         VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![
+            thread_id,
+            title,
+            next_attempt_ms as i64,
+            i64::from(attempts)
+        ],
+    )
+    .unwrap();
+}
+
+/// Reads exact outbox rows `(thread_id, title, next_attempt_ms, attempts)` from `engine.sqlite`.
+fn raw_outbox(dir: &TempDir) -> Vec<(String, String, u64, u32)> {
+    let conn = rusqlite::Connection::open(dir.0.join("engine.sqlite")).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT thread_id, title, next_attempt_ms, attempts
+             FROM thread_push_outbox ORDER BY thread_id",
+        )
+        .unwrap();
+    stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            u64::try_from(row.get::<_, i64>(2)?).unwrap(),
+            u32::try_from(row.get::<_, i64>(3)?).unwrap(),
+        ))
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
 }
 
 /// A sender that records each thread and answers from a script, then with success.
@@ -125,11 +205,17 @@ fn thread(id: &str, title: &str) -> NewThread {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_first_turn_reaches_the_gateway_once() {
+async fn a_first_turn_does_not_enqueue_and_preexisting_row_reaches_gateway_once() {
     let dir = TempDir::new();
     let clock = Arc::new(ManualClock::at(T0));
     let engine = open(&dir, &clock);
-    start_turn(&engine, "t1").await;
+    start_turn(&engine, "t1", "Fix the build").await;
+    assert!(
+        raw_outbox(&dir).is_empty(),
+        "first turn must not create a retired outbox row"
+    );
+
+    seed_preexisting_row(&dir, "t1", "Fix the build", T0, 0);
     let sender = FakeSender::answering(vec![]);
     let pass = drain_once(&engine, sender.as_ref(), &registered(true), "env-1")
         .await
@@ -148,7 +234,8 @@ async fn a_failed_push_is_retried_until_the_gateway_answers() {
     let dir = TempDir::new();
     let clock = Arc::new(ManualClock::at(T0));
     let engine = open(&dir, &clock);
-    start_turn(&engine, "t1").await;
+    start_turn(&engine, "t1", "Fix the build").await;
+    seed_preexisting_row(&dir, "t1", "Fix the build", T0, 0);
     let sender = FakeSender::answering(vec![transient(), transient(), transient(), transient()]);
     let mut waits = vec![];
     for _ in 0..4 {
@@ -180,7 +267,8 @@ async fn a_push_survives_a_restart() {
     let dir = TempDir::new();
     let clock = Arc::new(ManualClock::at(T0));
     let engine = open(&dir, &clock);
-    start_turn(&engine, "t1").await;
+    start_turn(&engine, "t1", "Fix the build").await;
+    seed_preexisting_row(&dir, "t1", "Fix the build", T0, 0);
     let failing = FakeSender::answering(vec![transient()]);
     drain_once(&engine, failing.as_ref(), &registered(true), "env-1")
         .await
@@ -202,7 +290,8 @@ async fn a_final_refusal_drops_the_thread() {
     let dir = TempDir::new();
     let clock = Arc::new(ManualClock::at(T0));
     let engine = open(&dir, &clock);
-    start_turn(&engine, "t1").await;
+    start_turn(&engine, "t1", "Fix the build").await;
+    seed_preexisting_row(&dir, "t1", "Fix the build", T0, 0);
     let sender = FakeSender::answering(vec![Err(classify(422))]);
     let pass = drain_once(&engine, sender.as_ref(), &registered(true), "env-1")
         .await
@@ -215,7 +304,8 @@ async fn a_server_orbit_has_not_registered_calls_nothing() {
     let dir = TempDir::new();
     let clock = Arc::new(ManualClock::at(T0));
     let engine = open(&dir, &clock);
-    start_turn(&engine, "t1").await;
+    start_turn(&engine, "t1", "Fix the build").await;
+    seed_preexisting_row(&dir, "t1", "Fix the build", T0, 0);
     let sender = FakeSender::answering(vec![]);
     let pass = drain_once(&engine, sender.as_ref(), &registered(false), "env-1")
         .await
@@ -225,15 +315,14 @@ async fn a_server_orbit_has_not_registered_calls_nothing() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_new_title_is_pushed_again() {
+async fn rename_refreshes_preexisting_row_without_resetting_schedule_or_re_enqueueing() {
     let dir = TempDir::new();
     let clock = Arc::new(ManualClock::at(T0));
     let engine = open(&dir, &clock);
-    start_turn(&engine, "t1").await;
-    let sender = FakeSender::answering(vec![]);
-    drain_once(&engine, sender.as_ref(), &registered(true), "env-1")
-        .await
-        .unwrap();
+    start_turn(&engine, "t1", "Fix the build").await;
+    let scheduled_at = T0 + 5_000;
+    seed_preexisting_row(&dir, "t1", "Fix the build", scheduled_at, 2);
+
     dispatch(
         &engine,
         json!({
@@ -242,74 +331,359 @@ async fn a_new_title_is_pushed_again() {
         }),
     )
     .await;
-    drain_once(&engine, sender.as_ref(), &registered(true), "env-1")
+    assert_eq!(
+        raw_outbox(&dir),
+        vec![("t1".into(), "Speed up the build".into(), scheduled_at, 2)],
+        "rename must update only title while keeping attempts and next_attempt_ms"
+    );
+
+    // Not due yet because the retry schedule was preserved.
+    let sender = FakeSender::answering(vec![]);
+    let early = drain_once(&engine, sender.as_ref(), &registered(true), "env-1")
         .await
         .unwrap();
-    assert_eq!(
-        sender.sent(),
-        [
-            thread("t1", "Fix the build"),
-            thread("t1", "Speed up the build")
-        ]
-    );
+    assert_eq!((early.sent, early.next_due), (0, Some(scheduled_at)));
+    assert!(sender.sent().is_empty());
+
+    clock.advance(Duration::from_millis(5_000));
+    let pass = drain_once(&engine, sender.as_ref(), &registered(true), "env-1")
+        .await
+        .unwrap();
+    assert_eq!((pass.sent, pass.next_due), (1, None));
+    assert_eq!(sender.sent(), [thread("t1", "Speed up the build")]);
+
+    // After delivery, another rename must never insert a new retired row.
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.metadata.update", "commandId": "t1:rename-2", "threadId": "t1",
+            "title": "After delivery",
+        }),
+    )
+    .await;
+    assert!(raw_outbox(&dir).is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn retired_index_keeps_retries_and_latest_titles_across_restart() {
+async fn retired_index_lifecycle_preserves_preexisting_schedules_and_creates_zero_new_jobs() {
     let dir = TempDir::new();
     let clock = Arc::new(ManualClock::at(T0));
     let engine = open(&dir, &clock);
-    start_turn(&engine, "old").await;
-    let failing = FakeSender::answering(vec![transient()]);
-    drain_once(&engine, failing.as_ref(), &registered(true), "env-1")
-        .await
-        .unwrap();
+    start_turn(&engine, "old-1", "Old One").await;
+    start_turn(&engine, "old-2", "Old Two").await;
+    assert!(
+        raw_outbox(&dir).is_empty(),
+        "new first turns must not insert retired outbox rows"
+    );
     engine.shutdown().await;
     drop(engine);
-    clock.advance(Duration::from_secs(2));
+
+    // Seed two genuinely preexisting pending rows with distinct retry schedules.
+    let due1 = T0 + 5_000;
+    let due2 = T0 + 30_000;
+    seed_preexisting_row(&dir, "old-1", "Old One", due1, 2);
+    seed_preexisting_row(&dir, "old-2", "Old Two", due2, 4);
+
+    // Advance past both schedules so any active worker would fire immediately.
+    clock.advance(Duration::from_secs(60));
 
     let sender = FakeSender::answering(vec![]);
+    let auth = AuthStore::in_memory();
+    let auth_check = registered_by(auth.clone());
     let engine = Arc::new(open(&dir, &clock));
-    for connected in [false, true] {
-        assert!(
-            spawn(
-                engine.clone(),
-                sender.clone(),
-                registered(connected),
-                "env-1".into()
-            )
-            .is_none()
-        );
-    }
+
+    // Unregistered -> registered -> unregistered -> registered: worker stays dormant before
+    // either registration branch and never inspects or discards preexisting rows.
+    assert!(!auth_check().unwrap());
+    assert!(
+        spawn(
+            engine.clone(),
+            sender.clone(),
+            auth_check.clone(),
+            "env-1".into()
+        )
+        .is_none()
+    );
+    let first_reg = auth
+        .issue_session(SessionRequest {
+            scopes: vec!["orchestration:read".into()],
+            label: Some(REGISTRATION_LABEL.into()),
+            subject: None,
+            ttl_ms: SESSION_TTL_MS,
+        })
+        .unwrap();
+    assert!(auth_check().unwrap());
+    assert!(
+        spawn(
+            engine.clone(),
+            sender.clone(),
+            auth_check.clone(),
+            "env-1".into()
+        )
+        .is_none()
+    );
+    auth.revoke_session(None, &first_reg.principal.session_id)
+        .unwrap()
+        .unwrap();
+    assert!(!auth_check().unwrap());
+    assert!(
+        spawn(
+            engine.clone(),
+            sender.clone(),
+            auth_check.clone(),
+            "env-1".into()
+        )
+        .is_none()
+    );
+    auth.issue_session(SessionRequest {
+        scopes: vec!["orchestration:read".into()],
+        label: Some(REGISTRATION_LABEL.into()),
+        subject: None,
+        ttl_ms: SESSION_TTL_MS,
+    })
+    .unwrap();
+    assert!(auth_check().unwrap());
+    assert!(
+        spawn(
+            engine.clone(),
+            sender.clone(),
+            auth_check.clone(),
+            "env-1".into()
+        )
+        .is_none()
+    );
+    let never_called_reg: Registered =
+        Arc::new(|| panic!("dormant spawn must stop before calling the registration check"));
+    assert!(
+        spawn(
+            engine.clone(),
+            sender.clone(),
+            never_called_reg,
+            "env-1".into()
+        )
+        .is_none()
+    );
+
     let mut shell = engine
         .subscribe_shell(from_json(json!({})).unwrap())
         .await
         .unwrap();
-    start_turn(&engine, "new").await;
+
+    // Update preexisting threads: title refreshes on eligible changes while preserving schedule.
     dispatch(
         &engine,
         json!({
-            "type": "thread.metadata.update", "commandId": "new:rename", "threadId": "new",
-            "title": "Renamed",
+            "type": "thread.metadata.update", "commandId": "old-1:rename", "threadId": "old-1",
+            "title": "Old One Latest",
         }),
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let item = shell.recv().await.unwrap().ok().unwrap();
-            let event = serde_json::to_value(item).unwrap();
-            if event["kind"] == "thread.updated" && event["thread"]["title"] == "Renamed" {
-                break;
-            }
-        }
+    wait_shell(&mut shell, "old-1 rename on shell", |event| {
+        event["kind"] == "thread.updated"
+            && event["thread"]["id"] == "old-1"
+            && event["thread"]["title"] == "Old One Latest"
     })
-    .await
-    .expect("rename reaches a shell subscriber");
+    .await;
+
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.archive", "commandId": "old-2:archive", "threadId": "old-2",
+        }),
+    )
+    .await;
+    wait_shell(&mut shell, "old-2 archive on shell", |event| {
+        event["kind"] == "thread.updated"
+            && event["location"] == "archive"
+            && event["thread"]["id"] == "old-2"
+    })
+    .await;
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.metadata.update", "commandId": "old-2:rename-archived",
+            "threadId": "old-2", "title": "Old Two Latest",
+        }),
+    )
+    .await;
+    // While archived, preexisting outbox row keeps its prior eligible title and schedule.
+    assert_eq!(
+        raw_outbox(&dir),
+        vec![
+            ("old-1".into(), "Old One Latest".into(), due1, 2),
+            ("old-2".into(), "Old Two".into(), due2, 4),
+        ]
+    );
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.unarchive", "commandId": "old-2:unarchive", "threadId": "old-2",
+        }),
+    )
+    .await;
+    wait_shell(&mut shell, "old-2 unarchive on shell", |event| {
+        event["kind"] == "thread.updated"
+            && event["location"] == "active"
+            && event["thread"]["id"] == "old-2"
+            && event["thread"]["title"] == "Old Two Latest"
+    })
+    .await;
+
+    // New thread lifecycle: create, first turn, rename, archive, unarchive, delete.
+    start_turn(&engine, "new-1", "New One").await;
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.metadata.update", "commandId": "new-1:rename", "threadId": "new-1",
+            "title": "New One Latest",
+        }),
+    )
+    .await;
+    wait_shell(&mut shell, "new-1 rename on shell", |event| {
+        event["kind"] == "thread.updated"
+            && event["thread"]["id"] == "new-1"
+            && event["thread"]["title"] == "New One Latest"
+    })
+    .await;
+
+    start_turn(&engine, "new-2", "New Two").await;
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.metadata.update", "commandId": "new-2:rename", "threadId": "new-2",
+            "title": "New Two Latest",
+        }),
+    )
+    .await;
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.archive", "commandId": "new-2:archive", "threadId": "new-2",
+        }),
+    )
+    .await;
+    wait_shell(&mut shell, "new-2 archive on shell", |event| {
+        event["kind"] == "thread.updated"
+            && event["location"] == "archive"
+            && event["thread"]["id"] == "new-2"
+    })
+    .await;
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.unarchive", "commandId": "new-2:unarchive", "threadId": "new-2",
+        }),
+    )
+    .await;
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.delete", "commandId": "new-2:delete", "threadId": "new-2",
+        }),
+    )
+    .await;
+    wait_shell(&mut shell, "new-2 delete on shell", |event| {
+        event["kind"] == "thread.removed" && event["threadId"] == "new-2"
+    })
+    .await;
+
     drop(shell);
     engine.shutdown().await;
     drop(engine);
 
+    // Restart and reconnect: zero new rows, unchanged preexisting schedules, latest local titles.
     let engine = Arc::new(open(&dir, &clock));
+    assert!(
+        spawn(
+            engine.clone(),
+            sender.clone(),
+            registered(false),
+            "env-1".into()
+        )
+        .is_none()
+    );
+    assert!(
+        spawn(
+            engine.clone(),
+            sender.clone(),
+            auth_check.clone(),
+            "env-1".into()
+        )
+        .is_none()
+    );
+
+    assert_eq!(
+        raw_outbox(&dir),
+        vec![
+            ("old-1".into(), "Old One Latest".into(), due1, 2),
+            ("old-2".into(), "Old Two Latest".into(), due2, 4),
+        ]
+    );
+    let mut reconnected = engine
+        .subscribe_shell(from_json(json!({})).unwrap())
+        .await
+        .unwrap();
+    let snapshot = serde_json::to_value(reconnected.recv().await.unwrap().ok().unwrap()).unwrap();
+    let threads = snapshot["snapshot"]["threads"].as_array().unwrap();
+    let title_of = |id: &str| {
+        threads
+            .iter()
+            .find(|row| row["id"] == id)
+            .and_then(|row| row["title"].as_str())
+            .map(str::to_owned)
+    };
+    assert_eq!(title_of("old-1").as_deref(), Some("Old One Latest"));
+    assert_eq!(title_of("old-2").as_deref(), Some("Old Two Latest"));
+    assert_eq!(title_of("new-1").as_deref(), Some("New One Latest"));
+    assert_eq!(title_of("new-2"), None);
+    assert!(
+        sender.sent().is_empty(),
+        "zero outbound calls while dormant"
+    );
+
+    // Simulate rollback on disposable state with a recording sender (synthetic fixtures only):
+    // only the two preexisting pending rows are drained, with their latest eligible titles.
+    let pass = drain_once(&engine, sender.as_ref(), &auth_check, "env-1")
+        .await
+        .unwrap();
+    assert_eq!((pass.sent, pass.next_due), (2, None));
+    assert_eq!(
+        sender.sent(),
+        [
+            thread("old-1", "Old One Latest"),
+            thread("old-2", "Old Two Latest"),
+        ]
+    );
+    assert!(raw_outbox(&dir).is_empty());
+
+    // Subsequent renames still create zero new jobs.
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.metadata.update", "commandId": "new-1:rename-after-rollback",
+            "threadId": "new-1", "title": "New One Final",
+        }),
+    )
+    .await;
+    assert!(raw_outbox(&dir).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn non_native_host_with_thread_push_off_creates_no_jobs_and_leaves_preexisting_rows() {
+    let dir = TempDir::new();
+    let clock = Arc::new(ManualClock::at(T0));
+    let mut config = EngineConfig::new(dir.0.join("engine.sqlite"));
+    config.projects = vec![ProjectConfig {
+        title: "Project".into(),
+        workspace_root: ROOT.into(),
+    }];
+    config.providers = vec![Arc::new(conn_engine::fake::FakeProvider::new(
+        "claudeAgent",
+    ))];
+    config.clock = clock.clone();
+    config.thread_push = false;
+    let engine = Arc::new(SqliteEngine::open(config).unwrap());
+    let sender = FakeSender::answering(vec![]);
     assert!(
         spawn(
             engine.clone(),
@@ -319,36 +693,33 @@ async fn retired_index_keeps_retries_and_latest_titles_across_restart() {
         )
         .is_none()
     );
-    let rows = engine
-        .thread_push_due(engine.now_millis(), 10)
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 2);
-    assert_eq!((rows[0].thread_id.as_str(), rows[0].attempts), ("old", 1));
+
+    start_turn(&engine, "m1", "Managed One").await;
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.metadata.update", "commandId": "m1:rename", "threadId": "m1",
+            "title": "Managed Renamed",
+        }),
+    )
+    .await;
+    assert!(raw_outbox(&dir).is_empty());
+
+    let scheduled_at = T0 + 9_000;
+    seed_preexisting_row(&dir, "m1", "Preexisting", scheduled_at, 3);
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.metadata.update", "commandId": "m1:rename-2", "threadId": "m1",
+            "title": "Managed Renamed Again",
+        }),
+    )
+    .await;
     assert_eq!(
-        (rows[1].thread_id.as_str(), rows[1].title.as_str()),
-        ("new", "Renamed")
-    );
-    let mut reconnected = engine
-        .subscribe_shell(from_json(json!({})).unwrap())
-        .await
-        .unwrap();
-    let snapshot = serde_json::to_value(reconnected.recv().await.unwrap().ok().unwrap()).unwrap();
-    assert!(
-        snapshot["snapshot"]["threads"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["title"] == "Renamed")
+        raw_outbox(&dir),
+        vec![("m1".into(), "Preexisting".into(), scheduled_at, 3)]
     );
     assert!(sender.sent().is_empty());
-
-    // Simulate the old binary on this disposable database with a recording sender.
-    let pass = drain_once(&engine, sender.as_ref(), &registered(true), "env-1")
-        .await
-        .unwrap();
-    assert_eq!(pass.sent, 2);
-    assert_eq!(sender.sent()[1], thread("new", "Renamed"));
 }
 
 #[test]

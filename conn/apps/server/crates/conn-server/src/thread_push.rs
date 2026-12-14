@@ -1,11 +1,11 @@
-//! Legacy host title delivery. Hub retired its general thread index. Keep the local outbox
-//! current for rollback, but never start its worker, even after registration or restart.
-//! Project filing and ordinary thread events use separate paths.
-//! The following describes the old sender retained for compatibility tests.
+//! Legacy host title delivery. Hub retired its general thread index. The engine never inserts
+//! new rows into `thread_push_outbox`; on native hosts it only refreshes `title` on pending
+//! rows (preserving `thread_id`, `attempts`, and `next_attempt_ms`). Never start this worker,
+//! even after registration or restart. Filing and local events use separate paths.
+//! The following describes the old sender retained for rollback and compatibility tests.
 //!
-//! - The engine writes one row per thread to `thread_push_outbox` in the commit that starts the
-//!   thread's first run, and again when its title changes (`conn-engine/src/thread_push.rs`).
-//!   The turn never waits: this module drains the table on its own task.
+//! - Preexisting pending rows live in `thread_push_outbox` (`conn-engine/src/thread_push.rs`).
+//!   When enabled in an older release, this module drained the table on its own task.
 //! - A failed send is retried until the Gateway answers 2xx: after 1 s, 5 s, 30 s, then every
 //!   5 minutes. The table is SQLite, so rows survive a restart and a Gateway outage. A repeat
 //!   call is safe; the Gateway updates the thread.
@@ -367,7 +367,7 @@ mod regression_tests {
             )
             .await
             .expect("create thread");
-        let signal = engine.thread_push_signal().expect("signal");
+        // First turn on a new thread must not insert a retired outbox row.
         engine
             .dispatch(
                 conn_contract::from_json(serde_json::json!({
@@ -385,9 +385,24 @@ mod regression_tests {
             )
             .await
             .expect("dispatch message");
-        tokio::time::timeout(Duration::from_secs(5), signal.notified())
-            .await
-            .expect("first run writes thread push outbox row");
+        assert!(
+            engine
+                .thread_push_due(u64::MAX >> 2, 10)
+                .await
+                .expect("read empty outbox")
+                .is_empty(),
+            "new thread turn must not insert an outbox row"
+        );
+
+        // Seed a genuinely preexisting pending row, as left by an older server release.
+        let conn = rusqlite::Connection::open(dir.join("engine.sqlite")).expect("open sqlite");
+        conn.execute(
+            "INSERT INTO thread_push_outbox (thread_id, title, next_attempt_ms, attempts)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params!["t-1", "Keep me", 1_795_000_000_000_i64, 2_i64],
+        )
+        .expect("seed preexisting outbox row");
+        drop(conn);
 
         let panicking: Registered = Arc::new(|| panic!("simulated blocking pool failure"));
         let err = drain_once(&engine, &NeverCalledSender, &panicking, "env-1")
@@ -449,6 +464,7 @@ mod regression_tests {
             .expect("read outbox final");
         assert_eq!(remaining_final.len(), 1);
         assert_eq!(remaining_final[0].thread_id, "t-1");
+        assert_eq!(remaining_final[0].attempts, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

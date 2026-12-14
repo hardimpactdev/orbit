@@ -107,8 +107,8 @@ pub struct EngineConfig {
     /// Write attention events for iOS push to the outbox (`attention.rs`). Off by default:
     /// with it off, nothing is written. The server's sender drains them.
     pub attention: bool,
-    /// Write the threads the Orbit Gateway should hear of to the outbox (`thread_push.rs`). Off
-    /// by default: with it off, nothing is written. The server's sender drains them.
+    /// Refresh titles on already-pending `thread_push_outbox` rows (`thread_push.rs`). Off by
+    /// default: with it off, nothing is updated. Never inserts new rows.
     pub thread_push: bool,
     /// Effects wait in the outbox until [`SqliteEngine::start_effects`]: a server whose host
     /// services start after the engine sets it, so an effect a restart replays finds them
@@ -942,7 +942,7 @@ impl SqliteEngine {
             .await
     }
 
-    /// Raised after each commit that wrote a thread push row; `None` when they are off
+    /// Raised after each commit that updated a preexisting thread push row; `None` when off
     /// ([`EngineConfig::thread_push`]).
     pub fn thread_push_signal(&self) -> Option<Arc<tokio::sync::Notify>> {
         self.inner.thread_push.clone()

@@ -546,7 +546,6 @@ impl Tx<'_> {
                             &thread_id,
                             before.as_ref(),
                             &row,
-                            self.now_ms,
                         )?;
                     }
                 }
