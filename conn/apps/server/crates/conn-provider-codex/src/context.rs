@@ -113,6 +113,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn device_guidance_requires_the_capability_and_fits_the_tools_entry() {
+        for device in [false, true] {
+            let context = additional_context(
+                "gpt-6-astra",
+                None,
+                ToolAvailability {
+                    browser: true,
+                    device,
+                },
+            );
+            let tools = &context["conn_tools"];
+            assert_eq!(tools["kind"], "application");
+            let text = tools["value"].as_str().unwrap();
+            assert!(text.len() <= 4000);
+            assert!(text.contains("preview_run"));
+            for phrase in [
+                "device_open",
+                "`id` as `deviceId`",
+                "stale",
+                "two delivered inputs",
+                "main thread",
+            ] {
+                assert_eq!(text.contains(phrase), device, "{phrase}");
+            }
+        }
+    }
+
     /// The composed context sends agents to `conn_environment_links` and an `environmentId`,
     /// with the line Claude gets, and never to Orbit's session tools, which a model cannot call.
     #[test]

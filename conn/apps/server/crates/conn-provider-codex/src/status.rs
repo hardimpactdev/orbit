@@ -141,6 +141,9 @@ fn resolved_environment(config: &CodexConfig, host: &[(String, String)]) -> Vec<
     for (name, value) in config.instance_env.iter() {
         set(&mut env, name, value);
     }
+    if let Some(path) = config.search_path(get(host, "PATH"), get(host, "HOME")) {
+        set(&mut env, "PATH", &path);
+    }
     set(&mut env, "MISE_OFFLINE", "1");
     env
 }

@@ -2622,13 +2622,15 @@ impl Session for CodexSession {
                     &model,
                 )
                 .await?;
-            if input
+            params["threadSource"] = if input
                 .thread_id
                 .as_str()
                 .starts_with("thread:delegated-task:")
             {
-                params["threadSource"] = json!("subagent");
-            }
+                json!("subagent")
+            } else {
+                json!("user")
+            };
             let result = inner
                 .server
                 .request("thread/start", params)
@@ -4817,6 +4819,9 @@ done
         assert_eq!(resumes.len(), 1, "{resumes:?}");
         assert_eq!(resumes[0]["config"]["model_reasoning_effort"], "high");
         assert_eq!(resumes[0]["excludeTurns"], true);
+        for params in forks.iter().chain(&resumes) {
+            assert!(params.get("threadSource").is_none());
+        }
         let starts = sent("thread/start");
         assert!(
             starts[0]["config"].get("model_reasoning_effort").is_none(),

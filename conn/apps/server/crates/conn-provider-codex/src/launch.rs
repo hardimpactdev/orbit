@@ -41,6 +41,8 @@ pub const CHILD_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_
 pub struct CodexConfig {
     /// `binaryPath`. Default `codex`, resolved on PATH.
     pub binary: PathBuf,
+    /// A managed runtime uses its own search path (`setupMode: "managed"`).
+    pub managed: bool,
     /// `homePath`: a custom `CODEX_HOME`. `None` keeps the inherited one.
     pub home_path: Option<PathBuf>,
     /// `launchArgs`, split like a shell.
@@ -77,6 +79,7 @@ impl Default for CodexConfig {
     fn default() -> Self {
         Self {
             binary: PathBuf::from("codex"),
+            managed: false,
             home_path: None,
             launch_args: String::new(),
             instance_env: InstanceEnv::default(),
@@ -101,6 +104,7 @@ impl CodexConfig {
     #[must_use]
     pub fn with_instance(mut self, entry: Option<&Value>) -> Self {
         let envelope = InstanceEnvelope::parse(entry, true);
+        self.managed = envelope.config["setupMode"] == "managed";
         self.binary = envelope.config_str("binaryPath").map_or_else(
             || PathBuf::from("codex"),
             |b| PathBuf::from(instance::expand_home(&b)),
@@ -131,11 +135,50 @@ impl CodexConfig {
             .or_else(|| std::env::var(LAUNCH_ARGS_ENV).ok())
     }
 
+    /// As in T3's unmanaged driver, look in the vendor install folder last. An empty PATH
+    /// entry means the current directory, while an absent PATH leaves lookup to the OS.
+    pub(crate) fn search_path(
+        &self,
+        host_path: Option<&str>,
+        host_home: Option<&str>,
+    ) -> Option<String> {
+        let path = self.instance_env.get("PATH").or(host_path)?;
+        if self.managed {
+            return Some(path.to_owned());
+        }
+        let home = self
+            .instance_env
+            .get("HOME")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(home) = home.or_else(|| host_home.map(str::trim).filter(|s| !s.is_empty())) else {
+            return Some(path.to_owned());
+        };
+        let bin = format!("{home}/.local/bin");
+        if path
+            .split(':')
+            .any(|dir| dir.trim_end_matches(['/', '\\']) == bin)
+        {
+            Some(path.to_owned())
+        } else {
+            Some(format!("{path}:{bin}"))
+        }
+    }
+
+    fn cli_path(&self) -> Option<String> {
+        let path = conn_support::login_env::var_os("PATH");
+        let home = std::env::var("HOME").ok();
+        self.search_path(
+            path.as_ref().map(|p| p.to_string_lossy()).as_deref(),
+            home.as_deref(),
+        )
+    }
+
     /// The configured binary when it exists: a path is checked as is, a bare name on `PATH`.
     pub fn find_binary(&self) -> Option<PathBuf> {
         find_executable(
             &self.binary,
-            conn_support::login_env::var_os("PATH").as_deref(),
+            self.cli_path().as_deref().map(std::ffi::OsStr::new),
         )
     }
 
@@ -226,6 +269,12 @@ pub fn launch_spec(
         env_set.push((ORIGINATOR_ENV.to_owned(), CLIENT_NAME.to_owned()));
     }
     env_set.extend(config.instance_env.iter().cloned());
+    if !config.managed
+        && let Some(path) = config.cli_path()
+    {
+        env_set.retain(|(name, _)| name != "PATH");
+        env_set.push(("PATH".into(), path));
+    }
     if let Some(home) = &config.home_path {
         env_set.push((
             "CODEX_HOME".to_owned(),
@@ -305,18 +354,17 @@ fn mcp_server_config(server: &McpServer) -> Vec<(String, Value)> {
     if name != "conn" {
         return vec![(format!("mcp_servers.{name}"), entry(json!({})))];
     }
+    let mut direct = entry(json!({
+        "enabled_tools": DIRECT_ONLY_TOOLS,
+        "omit_tools_from": ["code_mode", "deferred"],
+    }));
+    direct["http_headers"]["t3-direct-tools"] = json!("1");
     vec![
         (
             format!("mcp_servers.{name}"),
             entry(json!({ "disabled_tools": DIRECT_ONLY_TOOLS })),
         ),
-        (
-            format!("mcp_servers.{name}-direct"),
-            entry(json!({
-                "enabled_tools": DIRECT_ONLY_TOOLS,
-                "omit_tools_from": ["code_mode", "deferred"],
-            })),
-        ),
+        (format!("mcp_servers.{name}-direct"), direct),
     ]
 }
 
@@ -727,6 +775,93 @@ mod tests {
     }
 
     #[test]
+    fn unmanaged_path_follows_instance_home_and_keeps_user_entries_first() {
+        let default = CodexConfig::default();
+        assert_eq!(default.search_path(None, Some("/home")), None);
+        assert_eq!(
+            default.search_path(Some("/bin"), None).as_deref(),
+            Some("/bin")
+        );
+        assert_eq!(
+            default
+                .search_path(Some("/login:/bin"), Some("/home/ada"))
+                .as_deref(),
+            Some("/login:/bin:/home/ada/.local/bin")
+        );
+        for (setup, path, expected) in [
+            ("existing", "/bin", "/bin:/work/.local/bin"),
+            ("existing", "", ":/work/.local/bin"),
+            (
+                "existing",
+                "/work/.local/bin//:/bin",
+                "/work/.local/bin//:/bin",
+            ),
+            ("managed", "/bin", "/bin"),
+        ] {
+            let config = CodexConfig::default().with_instance(Some(&json!({
+                "config":{"setupMode":setup,"binaryPath":"/custom/codex","homePath":"/codex-home"},
+                "environment":[
+                    {"name":"HOME","value":" /work "},
+                    {"name":"PATH","value":"/ignored"},
+                    {"name":"PATH","value":path},
+                ]
+            })));
+            let spec = launch_spec(&config, None, false);
+            assert_eq!(spec.program, Path::new("/custom/codex"));
+            assert_eq!(
+                spec.env_set
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "PATH")
+                    .unwrap()
+                    .1,
+                expected,
+                "{setup} {path:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lookup_and_probe_find_a_bare_cli_in_the_instance_home() {
+        use conn_provider::Provider;
+
+        let dir = std::env::temp_dir().join(format!("codex-path-{}", conn_support::uuid_v4()));
+        let bin = dir.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("codex");
+        // Fail initialize so the probe also has to find the CLI for --version.
+        conn_support::test_util::executable(
+            &stub,
+            r#"#!/bin/sh
+echo "$1 $PATH" >> "$HOME/launches"
+if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 1; fi
+"#,
+        )
+        .unwrap();
+        let entry = json!({"environment":[
+            {"name":"HOME","value":dir},
+            {"name":"PATH","value":"/missing"},
+        ]});
+        let config = CodexConfig::default().with_instance(Some(&entry));
+        assert_eq!(config.find_binary(), Some(stub));
+        let provider = crate::CodexProvider::new("codex".into(), config);
+        provider.refresh_status(None).await;
+        let launches = std::fs::read_to_string(dir.join("launches")).unwrap();
+        let path = format!("/missing:{}", bin.display());
+        assert_eq!(launches, format!("app-server {path}\n--version {path}\n"));
+        let mut managed = entry;
+        managed["config"] = json!({"setupMode":"managed"});
+        assert_eq!(
+            CodexConfig::default()
+                .with_instance(Some(&managed))
+                .find_binary(),
+            None
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_instance_entry_shapes_the_launch() {
         let home = std::env::var("HOME").unwrap_or_default();
         let entry = json!({
@@ -796,7 +931,12 @@ mod tests {
             url: "http://127.0.0.1:3773/mcp".into(),
             headers: vec![("Authorization".into(), "Bearer abc".into())],
         };
-        let config = &thread_params(Some("t1"), None, &ThreadModel::default(), &[server])["config"];
+        let other = McpServer {
+            name: "other".into(),
+            ..server.clone()
+        };
+        let config =
+            &thread_params(Some("t1"), None, &ThreadModel::default(), &[server, other])["config"];
         let main = &config["mcp_servers.conn"];
         let direct = &config["mcp_servers.conn-direct"];
         assert_eq!(
@@ -807,7 +947,19 @@ mod tests {
             direct["enabled_tools"],
             json!(["conn_thread_wait", "delegate_task"])
         );
-        assert_eq!(direct["http_headers"]["Authorization"], "Bearer abc");
+        assert_eq!(main["http_headers"], json!({"Authorization":"Bearer abc"}));
+        assert_eq!(
+            config["mcp_servers.other"]["http_headers"],
+            main["http_headers"]
+        );
+        assert!(config.get("mcp_servers.other-direct").is_none());
+        assert_eq!(
+            direct["http_headers"],
+            json!({"Authorization":"Bearer abc", "t3-direct-tools":"1"})
+        );
+        assert_eq!(direct["omit_tools_from"], json!(["code_mode", "deferred"]));
+        assert_eq!(direct["url"], main["url"]);
+        assert_eq!(direct["tool_timeout_sec"], 3900);
         assert_eq!(main["tool_timeout_sec"], MCP_TOOL_TIMEOUT_SECS);
     }
 
@@ -911,6 +1063,9 @@ mod tests {
             ..CodexConfig::default()
         };
         let spec = launch_spec(&config, None, false);
+        let path = conn_support::login_env::var_os("PATH").unwrap();
+        let home = std::env::var("HOME").unwrap();
+        let expected_path = format!("{}:{home}/.local/bin", path.to_string_lossy());
         assert_eq!(spec.program, PathBuf::from("codex"));
         assert_eq!(
             spec.args,
@@ -932,6 +1087,7 @@ mod tests {
                     "T3 Code".into()
                 ),
                 ("OPENAI_BASE_URL".into(), "http://router".into()),
+                ("PATH".into(), expected_path.clone()),
             ]
         );
         assert_eq!(
@@ -942,7 +1098,10 @@ mod tests {
         let from_env = launch_spec(&config, Some("--disable bar"), true);
         assert_eq!(
             from_env.env_set,
-            [("OPENAI_BASE_URL".into(), "http://router".into())],
+            [
+                ("OPENAI_BASE_URL".into(), "http://router".into()),
+                ("PATH".into(), expected_path)
+            ],
             "a host originator wins, as the TS spread lets it"
         );
         assert_eq!(&from_env.args[3..], ["--disable", "bar"]);
