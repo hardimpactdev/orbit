@@ -333,3 +333,145 @@ async fn locator_and_chooser_uploads_reject_relative_paths_before_touching_the_d
     preview.shutdown().await;
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn cancelled_profile_save_does_not_corrupt_overlapping_save() {
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Waker},
+        time::Duration,
+    };
+
+    struct CleanupDir(std::path::PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root_guard = CleanupDir(std::env::temp_dir().join(format!(
+        "conn-preview-cancel-profiles-{}",
+        conn_support::uuid_v4()
+    )));
+    let root = root_guard.0.clone();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+
+    let pad_a: String = std::iter::repeat_n('A', 2000).collect();
+    let big_profiles: Vec<_> = (0..200)
+        .map(|i| {
+            json!({
+                "id": format!("alpha-{i}"),
+                "name": format!("Profile alpha {i} {pad_a}"),
+                "kind": "persistent"
+            })
+        })
+        .collect();
+    let small_profiles = vec![json!({
+        "id": "beta-0",
+        "name": "Profile beta",
+        "kind": "persistent"
+    })];
+
+    rt.block_on(async {
+        let preview = Preview::new(root.clone());
+        // Pre-initialize `profiles_loaded` so `report_profiles` reaches `spawn_blocking` on its
+        // first poll without yielding earlier.
+        preview
+            .report_profiles(
+                0,
+                vec![json!({"id":"seed","name":"Seed","kind":"persistent"})],
+                "seed".into(),
+                None,
+            )
+            .await
+            .expect("seed save");
+
+        let mut cx = Context::from_waker(Waker::noop());
+        for round in 0..48 {
+            // Client 1 starts a large profile save and is cancelled once `spawn_blocking` is in
+            // flight, releasing `profiles_save` while the blocking `write_private` keeps running.
+            let mut cancelled =
+                Box::pin(preview.report_profiles(1, big_profiles.clone(), "alpha-0".into(), None));
+            let poll = Pin::as_mut(&mut cancelled).poll(&mut cx);
+            assert!(
+                poll.is_pending(),
+                "round {round}: expected cancelled report_profiles to pause on spawn_blocking"
+            );
+            drop(cancelled);
+
+            // Disconnect client 1 so client 2's rebuild is tiny and enters `write_private` while
+            // client 1's detached blocking save is still writing.
+            preview.disconnect_client(1);
+
+            preview
+                .report_profiles(2, small_profiles.clone(), "beta-0".into(), None)
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: overlapping save failed: {}", e.0));
+        }
+    });
+
+    // Wait deterministically for all detached `spawn_blocking` tasks from cancelled futures.
+    rt.shutdown_timeout(Duration::from_secs(10));
+
+    let browser_dir = root.join("server-browser");
+    let file = browser_dir.join("reported-profiles.json");
+    let raw = std::fs::read(&file).expect("read reported-profiles.json");
+    let parsed: serde_json::Value = serde_json::from_slice(&raw)
+        .expect("saved reported-profiles.json must be whole valid JSON");
+    assert!(
+        parsed["profiles"]
+            .as_array()
+            .is_some_and(|profiles| !profiles.is_empty()),
+        "saved profiles catalog must be non-empty"
+    );
+    assert!(
+        parsed["defaultProfileId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "saved defaultProfileId must be present"
+    );
+
+    let mut entries: Vec<_> = std::fs::read_dir(&browser_dir)
+        .expect("read server-browser dir")
+        .filter_map(|e| e.ok().map(|e| e.file_name()))
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec![std::ffi::OsString::from("reported-profiles.json")],
+        "no leftover temp files in server-browser"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "reported-profiles.json must remain 0600");
+    }
+
+    // Verify a restarted Preview reads the saved file cleanly.
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build second runtime");
+    rt2.block_on(async {
+        let restarted = Preview::new(root.clone());
+        let status = restarted
+            .invoke("t", "a", "status", json!({}))
+            .await
+            .expect("restarted preview status");
+        assert!(
+            status["profiles"].as_array().is_some_and(|p| p.len() > 2),
+            "restarted preview must load saved profiles"
+        );
+    });
+    rt2.shutdown_timeout(Duration::from_secs(5));
+    drop(root_guard);
+}
