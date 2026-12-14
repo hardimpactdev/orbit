@@ -125,7 +125,7 @@ pub(crate) struct Store {
     starts: StartLedger,
     /// Set when attention events are on (`attention.rs`); raised after a commit that wrote one.
     pub(crate) attention: Option<std::sync::Arc<tokio::sync::Notify>>,
-    /// Set when thread pushes are on (`thread_push.rs`); raised after a commit that wrote a row.
+    /// Set when preexisting outbox title refreshes are on (`thread_push.rs`); raised after a commit that updated a pending row.
     pub(crate) thread_push: Option<std::sync::Arc<tokio::sync::Notify>>,
     /// Raised after a commit that wrote outbox rows (`outbox.rs`): the effect worker wakes.
     pub(crate) effects_wake: std::sync::Arc<tokio::sync::Notify>,
