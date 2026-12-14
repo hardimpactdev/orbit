@@ -14,7 +14,8 @@ import { sealedRunEnv } from "../sealed-env.mjs";
 const args = process.argv.slice(2);
 const objectOptions = args[0] === "--object-options";
 if (objectOptions) args.shift();
-if (args.length !== 7 || args.includes("--help")) {
+const selfTest = !objectOptions && args.length === 1 && args[0] === "--self-test";
+if (!selfTest && args.length !== 7) {
   console.log(`Run from conn/apps/server on Linux x86_64 with Node 24+, git, tar and a real conn-server.
 Supply two different stable codex-package-x86_64-unknown-linux-musl.tar.gz files.
 Use the core.yaml version and SHA-256 for the control and the official release asset
@@ -27,14 +28,11 @@ Both must send high. Each turn must complete exactly once in either mode.
 Exit 0 means success. Exit 1 reports observed effort mismatches after both releases.
 Exit 2 means setup or another proof check failed and the comparison is incomplete.
 
-Start with private mounts, process tree and loopback only. Drop privileges before Node.
-sudo -n unshare --net --mount --pid --fork --mount-proc sh -ec '
-  ip link set lo up
-  if test -d /etc/codex; then mount -t tmpfs tmpfs /etc/codex; fi
-  exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups env -i HOME=/nonexistent PATH=/usr/bin:/bin "$@"
-' proof "$(command -v node)" tools/upkeep/codex-proof.mjs SERVER \\
+Run on a Linux x86_64 Orbit feature instance with sudo and a static server.
+tools/upkeep/codex-proof.sh --self-test
+tools/upkeep/codex-proof.sh [--object-options] SERVER \\
   CONTROL_VERSION SHA256 ARCHIVE CANDIDATE_VERSION SHA256 ARCHIVE`);
-  process.exit(args.includes("--help") ? 0 : 2);
+  process.exit(args.length === 1 && args[0] === "--help" ? 0 : 2);
 }
 
 const station = resolve(args[0]);
@@ -68,15 +66,32 @@ async function sha256(file) {
   return hash.digest("hex");
 }
 
+function extract(archive, dir, options) {
+  // GNU tar normally strips a leading slash. Preserve it for listing only.
+  // These releases need no links. Reject them before extracting any entries.
+  const list = run("/bin/tar", ["-tzvPf", archive, "--numeric-owner", "--quoting-style=escape"], options);
+  for (const line of list.split("\n")) {
+    const name = line.split(/\s+/).slice(5).join(" ");
+    assert.ok(/^[-d]/.test(line) && name && !name.startsWith("/") && !name.split("/").includes(".."),
+      "unsafe archive entry");
+  }
+  fs.mkdirSync(dir);
+  run("/bin/tar", ["-xzf", archive, "-C", dir, "--no-same-owner"], options);
+  for (const part of ["codex-package.json", "bin/codex", "bin/codex-code-mode-host"]) {
+    const path = join(dir, part);
+    const stat = fs.lstatSync(path, { throwIfNoEntry: false });
+    assert.ok(stat?.isFile() && fs.realpathSync(path) === path, `missing or unsafe ${part}`);
+    if (part.startsWith("bin/")) assert.ok(stat.mode & 0o111, `not executable ${part}`);
+  }
+}
+
 async function unpack(label, [version, digest, archive]) {
   assert.match(version, /^\d+\.\d+\.\d+$/);
   assert.match(digest, /^[a-f0-9]{64}$/);
   const dir = join(root, version);
-  const options = { cwd: dir, env: profile(dir) };
-  const copy = join(dir, "package.tar.gz");
-  fs.copyFileSync(archive, copy);
-  assert.equal(await sha256(copy), digest, "archive SHA-256");
-  run("tar", ["-xzf", copy, "--no-same-owner"], options);
+  const options = { cwd: root, env: profile(join(root, label)) };
+  assert.equal(await sha256(archive), digest, "archive SHA-256");
+  extract(resolve(archive), dir, options);
   const manifest = JSON.parse(fs.readFileSync(join(dir, "codex-package.json")));
   assert.equal(manifest.target, "x86_64-unknown-linux-musl");
   assert.equal(manifest.version, version);
@@ -101,6 +116,7 @@ async function childIdentity(pid) {
   const servers = children.filter((child) =>
     fs.readFileSync(`/proc/${child}/cmdline`, "utf8").split("\0")[1] === "app-server");
   assert.equal(servers.length, 1, "one Station app-server child");
+  checkPrivileges(servers[0]);
   const exe = `/proc/${servers[0]}/exe`;
   return { exe, path: fs.readlinkSync(exe), digest: await sha256(exe) };
 }
@@ -154,23 +170,35 @@ async function launch(origin, options, state, omit) {
     modelSelection: selection, runtimeMode: "approval-required", interactionMode: "default",
     workspaceStrategy: { type: "root" },
   });
+  assert.ok(typeof runId === "string" && runId, "launched run ID");
   const result = await tool("conn_thread_wait", { threadId, runId, timeoutMs: 20000 });
   await mcp.close();
   assert.equal(result.status, "completed", "Station run");
-  return threadId;
+  return { threadId, runId };
 }
 
-async function checkCompletion(state, threadId) {
+function checkOutcomes(events, runId) {
+  const run = events.filter((event) => event.runId === runId);
+  const replies = run.filter((e) => e.type === "message.updated" && e.payload.role === "assistant" && !e.streaming);
+  assert.deepEqual(replies.map((e) => e.payload.text), [answer], "one synthetic assistant answer");
+  for (const [kind, active] of [
+    ["provider-turn", ["pending", "running"]],
+    ["run", ["preparing", "queued", "starting", "running", "waiting"]],
+  ]) {
+    const updates = run.filter((e) => e.type === `${kind}.updated` || e.type === `${kind}.created`);
+    const ids = new Set(updates.map((e) => e.payload.id));
+    assert.ok(ids.size === 1 && (kind === "run" ? ids.has(runId) : Boolean(updates[0].payload.id)), `one ${kind}`);
+    const terminal = updates.map((e) => e.payload.status).filter((status) => !active.includes(status));
+    assert.deepEqual(terminal, ["completed"], `one completed ${kind} outcome`);
+  }
+}
+
+async function checkCompletion(state, { threadId, runId }) {
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(join(state, "engine.sqlite"), { readOnly: true });
   try {
-    const events = db.prepare("SELECT type, event FROM events WHERE thread_id = ? AND streaming = 0").all(threadId)
-      .map(({ type, event }) => ({ ...JSON.parse(event).payload, type }));
-    assert.deepEqual(events.filter((e) => e.type === "message.updated" && e.role === "assistant")
-      .map((e) => e.text), [answer], "one synthetic assistant answer");
-    for (const type of ["provider-turn.updated", "run.updated"]) {
-      assert.equal(events.filter((e) => e.type === type && e.status === "completed").length, 1, type);
-    }
+    const rows = db.prepare("SELECT event, streaming FROM events WHERE thread_id = ? ORDER BY seq").all(threadId);
+    checkOutcomes(rows.map(({ event, streaming }) => ({ ...JSON.parse(event), streaming })), runId);
   } finally {
     db.close();
   }
@@ -182,7 +210,7 @@ async function scenario(pkg, other, phase, stationHash) {
   const state = join(dir, "state");
   const options = { env, cwd: join(dir, "project") };
   for (const path of [env.CODEX_HOME, state, options.cwd]) fs.mkdirSync(path);
-  run("git", ["init", "-q", "-b", "main"], options);
+  run("/bin/git", ["init", "-q", "-b", "main"], options);
   let request;
   let received = false;
   let server;
@@ -237,10 +265,10 @@ env_key = "PROOF_KEY"
   server = spawn(station, ["serve", "--state-dir", state, "--host", host, "--port", String(port), "--no-browser"],
     { ...options, stdio: "ignore" });
   const exited = once(server, "exit");
-  let threadId;
+  let launched;
   try {
     assert.equal(await sha256(`/proc/${server.pid}/exe`), stationHash, "Station binary changed");
-    threadId = await launch(`http://${host}:${port}`, options, state, phase === "omitted");
+    launched = await launch(`http://${host}:${port}`, options, state, phase === "omitted");
   } finally {
     server.kill("SIGTERM");
     const force = setTimeout(() => server.kill("SIGKILL"), 5000);
@@ -251,7 +279,7 @@ env_key = "PROOF_KEY"
     assert.equal(code, 0, "graceful Station shutdown");
   }
   assert.ok(request, "missing HTTP request");
-  await checkCompletion(state, threadId);
+  await checkCompletion(state, launched);
   assert.equal(request.model, model, "model");
   const observed = ["none", "minimal", "low", "medium", "high", "xhigh"].includes(request.effort)
     ? request.effort : "missing or unknown";
@@ -275,13 +303,72 @@ env_key = "PROOF_KEY"
   return assertion;
 }
 
+function checkPrivileges(pid) {
+  const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+  assert.match(status, /^NoNewPrivs:\s+1$/m, "no-new-privs");
+  assert.match(status, /^CapEff:\s+0+$/m, "no effective capabilities");
+  assert.match(status, /^CapBnd:\s+0+$/m, "empty capability bounding set");
+  assert.match(status, /^Uid:\s+60001\s+60001\s+60001\s+60001$/m, "unprivileged uid");
+}
+
+function negativeFixtures() {
+  const cwd = join(root, "fixture");
+  const options = { cwd, env: profile(root) };
+  const archive = join(root, "fixture.tar.gz");
+  const binary = join(cwd, "bin/codex");
+  const helper = join(cwd, "bin/codex-code-mode-host");
+  fs.mkdirSync(join(cwd, "bin"), { recursive: true });
+  fs.writeFileSync(join(cwd, "codex-package.json"), "{}");
+  fs.writeFileSync(binary, "", { mode: 0o700 });
+  function rejectPackage(name, reason) {
+    run("/bin/tar", ["-czf", archive, "."], options);
+    assert.throws(() => extract(archive, join(root, name), options), reason);
+  }
+  rejectPackage("missing", /missing or unsafe bin\/codex-code-mode-host/);
+  fs.writeFileSync(helper, "", { mode: 0o600 });
+  rejectPackage("mode", /not executable bin\/codex-code-mode-host/);
+  fs.chmodSync(helper, 0o700);
+  fs.unlinkSync(binary);
+  fs.symlinkSync("/bin/sh", binary);
+  rejectPackage("escape", /unsafe archive entry/);
+  fs.unlinkSync(binary);
+  fs.mkdirSync(binary);
+  rejectPackage("directory", /missing or unsafe bin\/codex/);
+  console.log("Rejected missing and non-executable helper, external symlink and directory entrypoint");
+
+  const runId = "run-1";
+  const update = (kind, status) => ({
+    runId, type: `${kind}.updated`, payload: { id: kind === "run" ? runId : "turn-1", status },
+  });
+  const events = [
+    { runId, type: "message.updated", payload: { role: "assistant", text: answer } },
+    update("provider-turn", "completed"), update("run", "completed"),
+  ];
+  checkOutcomes(events, runId);
+  for (const kind of ["provider-turn", "run"]) {
+    const reason = new RegExp(`one completed ${kind} outcome`);
+    for (const status of ["failed", "interrupted", "cancelled", "completed"]) {
+      assert.throws(() => checkOutcomes([update(kind, status), ...events], runId), reason);
+    }
+    const wrongRun = events.map((e) => e.type === `${kind}.updated` ? { ...e, runId: "other" } : e);
+    assert.throws(() => checkOutcomes(wrongRun, runId), new RegExp(`one ${kind}`));
+  }
+  console.log("Rejected wrong run IDs and duplicate terminal outcomes including failed then completed");
+}
+
 async function main() {
   assert.equal(process.platform, "linux");
   assert.equal(process.arch, "x64");
   assert.equal(process.pid, 1, "start in a private PID namespace");
-  assert.notEqual(process.getuid(), 0, "drop privileges first");
+  checkPrivileges("self");
+  assert.throws(() => process.setuid(0), { code: "EPERM" });
+  assert.match(process.env.PROOF_CANARY ?? "", /^\/tmp\/conn-proof-stage\.\w+\/canary$/, "use codex-proof.sh");
+  for (const path of [process.env.PROOF_CANARY, "/etc", "/srv", "/home", "/run", "/usr", "/bin/sudo"]) {
+    assert.throws(() => fs.lstatSync(path), { code: "ENOENT" }, "host path visible");
+  }
   assert.deepEqual(Object.keys(networkInterfaces()), ["lo"], "isolate network first");
-  assert.ok(!fs.existsSync("/etc/codex") || !fs.readdirSync("/etc/codex").length, "mask /etc/codex first");
+  console.log("Isolation verified, external canary inaccessible, uid=60001, no-new-privs, setuid(0) denied, loopback only");
+  if (selfTest) return negativeFixtures();
   assert.notEqual(args[1], args[4], "need distinct releases");
   const control = await unpack("control", args.slice(1, 4));
   const candidate = await unpack("candidate", args.slice(4));
@@ -303,7 +390,8 @@ async function main() {
   }
   if (mismatches.length) {
     console.error(`Effort mismatches (${mismatches.length}) ${mismatches.join(", ")}`);
-    process.exitCode = 1;
+    // The launcher reserves 1 for a measured mismatch. Setup tools can also return 1.
+    process.exitCode = 10;
   }
 }
 
