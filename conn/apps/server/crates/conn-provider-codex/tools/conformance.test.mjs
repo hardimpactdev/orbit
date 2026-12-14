@@ -7,7 +7,8 @@ import { test } from "node:test";
 import { reportConformance } from "./conformance.mjs";
 
 const start = { kind: "start", pid: 1, argv: ["app-server"], env: {} };
-const frame = (model) => ({ kind: "in", pid: 1, frame: { method: "turn/start", params: { model } } });
+const request = (method, params) => ({ kind: "in", pid: 1, frame: { method, params } });
+const frame = (model) => request("turn/start", { model });
 const match = [start, frame("one")];
 
 function capture(t, name, { ok = true, ts = match, rust = match, title = false } = {}) {
@@ -64,6 +65,87 @@ test("a frame difference stays visible alongside a missing requested capture", (
   assert.match(mixed, diff);
   rmSync(join(different.dir, "rust/results.json"));
   assert.match(check([different], 2, 1), diff);
+});
+
+function mcpFrames(name, wait, marker = true) {
+  const pair = [wait, "delegate_task"];
+  const server = { http_headers: { Authorization: "fixture-private" }, tool_timeout_sec: 3900 };
+  const config = {
+    [`mcp_servers.${name}`]: { ...server, disabled_tools: pair },
+    [`mcp_servers.${name}-direct`]: {
+      ...server,
+      http_headers: { ...server.http_headers, ...(marker && { "t3-direct-tools": "1" }) },
+      enabled_tools: pair,
+      omit_tools_from: ["code_mode", "deferred"],
+    },
+  };
+  return [start, request("thread/start", { config })];
+}
+
+test("renamed MCP servers retain raw identity, context and nested differences", (t) => {
+  const ts = mcpFrames("t3-code", "t3_thread_wait");
+  const rust = mcpFrames("conn", "conn_thread_wait", false);
+  ts.push(request("turn/start", { additionalContext: { t3_code_tools: "tools" } }));
+  rust.push(request("turn/start", { additionalContext: { conn_tools: "tools" } }));
+  const scenario = capture(t, "device", { ts, rust });
+  const output = check([scenario], 1);
+  assert.doesNotMatch(output, /fixture-private/);
+  for (const key of ["t3-code", "conn", "t3-code-direct", "conn-direct"]) {
+    assert.ok(output.includes(`OPEN  frame thread/start config.mcp_servers.${key}:`));
+  }
+  assert.match(output, /disabled_tools\[0\]: ts="t3_thread_wait" rust="conn_thread_wait"/);
+  assert.match(output, /enabled_tools\[0\]: ts="t3_thread_wait" rust="conn_thread_wait"/);
+  assert.match(output, /http_headers\.t3-direct-tools: .*rust=<absent>/);
+  assert.match(output, /additionalContext\.t3_code_tools/);
+  assert.match(output, /additionalContext\.conn_tools/);
+  assert.match(output, /0 known, 9 open/);
+  const missing = capture(t, "mcp", { ts: null });
+  assert.match(check([scenario, missing], 2), /http_headers\.t3-direct-tools/);
+});
+
+test("changing, clearing, removing or expanding the direct pair is visible under the rename", (t) => {
+  const ts = mcpFrames("t3-code", "t3_thread_wait");
+  const rust = mcpFrames("conn", "conn_thread_wait");
+  const direct = rust[1].frame.params.config["mcp_servers.conn-direct"];
+  const report = () => check([capture(t, "mcp", { ts, rust })], 1);
+  assert.match(report(), /0 known, 6 open/);
+  direct.enabled_tools.push("unexpected");
+  assert.match(report(), /enabled_tools\[2\]: ts=<absent> rust="unexpected"/);
+  direct.enabled_tools = ["conn_thread_wait", "unexpected"];
+  assert.match(report(), /enabled_tools\[1\]: ts="delegate_task" rust="unexpected"/);
+  direct.enabled_tools = [];
+  const cleared = report();
+  assert.match(cleared, /enabled_tools\[1\]: ts="delegate_task" rust=<absent>/);
+  assert.match(cleared, /0 known, 7 open/);
+  delete direct.enabled_tools;
+  assert.match(report(), /enabled_tools\[1\]: ts="delegate_task" rust=<absent>/);
+  direct.permissions = { allow: true };
+  assert.match(report(), /\.permissions:/);
+});
+
+test("MCP header changes compare exactly without printing values or missing frame contents", (t) => {
+  const ts = mcpFrames("t3-code", "t3_thread_wait");
+  const rust = mcpFrames("conn", "conn_thread_wait");
+  rust[1].frame.params.config["mcp_servers.conn-direct"].http_headers.Authorization = "other-private";
+  const output = check([capture(t, "mcp", { ts, rust })], 1);
+  assert.match(output, /http_headers\.Authorization: ts=<redacted> rust=<redacted>/);
+  assert.doesNotMatch(output, /fixture-private|other-private/);
+  assert.doesNotMatch(check([capture(t, "device", { ts, rust: match })], 1), /fixture-private/);
+});
+
+test("only unmatched, corresponding MCP names get an extra comparison", (t) => {
+  const ts = mcpFrames("t3-code", "t3_thread_wait");
+  const rust = mcpFrames("conn", "t3_thread_wait");
+  const report = () => check([capture(t, "mcp", { ts, rust })], 1);
+  check([capture(t, "mcp", { ts, rust: ts })], 0);
+  assert.match(report(), /0 known, 4 open/);
+  const config = rust[1].frame.params.config;
+  config["mcp_servers.other-direct"] = { enabled_tools: [] };
+  delete config["mcp_servers.conn-direct"];
+  assert.match(report(), /0 known, 4 open/);
+  config["mcp_servers.t3-code-direct"] = ts[1].frame.params.config["mcp_servers.t3-code-direct"];
+  config["mcp_servers.conn-direct"] = { enabled_tools: [] };
+  assert.match(report(), /0 known, 4 open/);
 });
 
 test("a recording needs expected frames even when both captures match", (t) => {

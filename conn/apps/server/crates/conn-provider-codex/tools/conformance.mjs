@@ -1131,9 +1131,48 @@ const diffPaths = (a, b, path = "") => {
   return [{ path: path || "<root>", ts: a, rust: b }];
 };
 
+function* frameDiffs(scenario, x, y) {
+  yield* diffPaths(x.params ?? x.result, y.params ?? y.result);
+  if (!SCENARIOS[scenario.name]?.mcp || x.method !== "thread/start") return;
+
+  // Keep the raw name differences. Only compare the two fixture roles when
+  // neither entry already has a same-name counterpart.
+  const ts = x.params?.config ?? {};
+  const rust = y.params?.config ?? {};
+  for (const suffix of ["", "-direct"]) {
+    const a = `mcp_servers.t3-code${suffix}`;
+    const b = `mcp_servers.conn${suffix}`;
+    if (!Object.hasOwn(ts, a) || !Object.hasOwn(rust, b)) continue;
+    if (Object.hasOwn(ts, b) || Object.hasOwn(rust, a)) continue;
+    const path = `config.${a}/conn${suffix}`;
+    for (const d of diffPaths(ts[a], rust[b], path)) {
+      // A missing or shorter list must still show a missing delegate_task
+      // separately from the different names of the wait tool.
+      const { ts: left = [], rust: right = [] } = d;
+      if (d.path === `${path}.enabled_tools` && Array.isArray(left) && Array.isArray(right) && (left.length || right.length)) {
+        for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+          yield* diffPaths(left[i], right[i], `${d.path}[${i}]`);
+        }
+      } else {
+        yield d;
+      }
+    }
+  }
+}
+
 const short = (v) => {
   const s = JSON.stringify(v);
   return s === undefined ? "<absent>" : s.length > 160 ? `${s.slice(0, 157)}...` : s;
+};
+
+// Missing frames, configs and server objects can all include authorization headers.
+const shortMcp = (v, path) => {
+  if (v === undefined) return short(v);
+  if (!path || path === "<root>" || path === "config" || path === "config.mcp_servers") return "<redacted>";
+  if (!path.startsWith("config.mcp_servers.")) return short(v);
+  if (path.includes(".http_headers")) return "<redacted>";
+  if (/\.(enabled_tools|disabled_tools|omit_tools_from)\[\d+\]$/.test(path) && typeof v === "string") return short(v);
+  return typeof v === "number" || typeof v === "boolean" ? short(v) : "<redacted>";
 };
 
 /**
@@ -1287,7 +1326,7 @@ function compareScenario(scenario, incomplete) {
       const x = fa[i];
       const y = fb[j];
       if (x && y && label(x) === label(y)) {
-        for (const d of diffPaths(x.params ?? x.result, y.params ?? y.result)) {
+        for (const d of frameDiffs(scenario, x, y)) {
           add("frame", { process: p, method: label(x), index: i, ...d });
         }
         i += 1;
@@ -1398,8 +1437,10 @@ export function reportConformance(plan, rustStatus, log = console.log) {
     for (const d of r.diffs) {
       const tag = d.known ? "known" : "OPEN ";
       const where = d.kind === "frame" || d.kind === "result" ? `${d.method} ${d.path}` : d.kind === "env" || d.kind === "login-shell" ? d.key : (d.method ?? "");
-      const values =
-        d.kind === "rust-only-frame" || d.kind === "ts-only-frame" ? short(d.frame.params ?? d.frame.result ?? null) : `ts=${short(d.ts)} rust=${short(d.rust)}`;
+      const show = SCENARIOS[scenario.name]?.mcp && d.method === "thread/start" ? (v) => shortMcp(v, d.path) : short;
+      const values = d.kind === "rust-only-frame" || d.kind === "ts-only-frame"
+        ? show(d.frame.params ?? d.frame.result ?? null)
+        : `ts=${show(d.ts)} rust=${show(d.rust)}`;
       log(`   ${tag} ${d.kind} ${where}: ${values}${d.known ? ` (${d.known})` : ""}`);
     }
   }
