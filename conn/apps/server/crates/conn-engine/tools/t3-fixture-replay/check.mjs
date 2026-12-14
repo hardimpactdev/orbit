@@ -43,6 +43,7 @@ import {
 } from "../../../../tools/t3.mjs";
 import { sealedNodeEnv } from "../../../../tools/sealed-env.mjs";
 import { GUARD_IMPORT } from "../../../../tools/no-outside-fetch.mjs";
+import { claude401Difference } from "./claude-401.mjs";
 
 const MONOREPO = t3Root();
 const TESTKIT_DIR = t3ServerTestkitDir(MONOREPO);
@@ -77,6 +78,8 @@ const work = NodeFS.realpathSync(
 );
 const config = {
   work,
+  claude401: "claude_result_is_error/claudeAgent",
+  claude401Report: NodePath.join(work, "claude-401.json"),
   driverBinary: binary,
   codexStub: CODEX_STUB,
   claudeFakeHost: CLAUDE_FAKE_HOST,
@@ -102,6 +105,7 @@ import * as cp from "node:child_process";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, vi } from "vitest";
 import * as Effect from "effect/Effect";
+import { assertClaude401Frames, compareClaude401 } from "__CLAUDE_401_IMPORT__";
 
 import { materializeReplayTranscriptWorkspace } from "@t3tools/provider-testing/replayTranscript";
 import { ClaudeOrchestratorReplayHarness } from "__CLAUDE_TESTKIT_IMPORT__";
@@ -366,6 +370,11 @@ vi.mock("./ProviderReplayHarness.ts", async (importOriginal) => {
         }
       }
       if (raw.error) throw new Error("conn driver: " + raw.error + " [" + dir + "]");
+      if (scenario.name === CONFIG.claude401) {
+        if (code !== 0) throw new Error("Claude 401 driver exit " + code);
+        const host = JSON.parse(fs.readFileSync(path.join(dir, "host-result.json"), "utf8"));
+        assertClaude401Frames(host, scenario.transcript.entries, plan.instanceEnv);
+      }
       const storedEvents = decodeEvents(raw.storedEvents);
       const projections = new Map(
         Object.entries(raw.projections).map(([id, p]) => [id, decodeProjection(p)]),
@@ -434,6 +443,19 @@ describe("conn engine: T3 replay fixtures", () => {
           });
         }
         if (driver === "claudeAgent") {
+          if (input.fixtureName + "/" + driver === CONFIG.claude401) {
+            const assertOutput = (result: any, transcript: any) => {
+              const comparison = compareClaude401(result, (output: any) =>
+                input.driver.assertOutput(output, transcript),
+              );
+              fs.writeFileSync(CONFIG.claude401Report, JSON.stringify(comparison));
+            };
+            return runReplayFixture({
+              ...input,
+              driver: { ...input.driver, assertOutput },
+              harness: ClaudeOrchestratorReplayHarness,
+            });
+          }
           return runReplayFixture({ ...input, harness: ClaudeOrchestratorReplayHarness });
         }
         if (driver === "grok") {
@@ -469,6 +491,7 @@ NodeFS.writeFileSync(
   GUARD_IMPORT +
     TEST_SOURCE
       .replaceAll("__CONFIG__", JSON.stringify(NodePath.join(work, "config.json")))
+      .replace("__CLAUDE_401_IMPORT__", new URL("./claude-401.mjs", import.meta.url).href)
       .replace("__CLAUDE_TESTKIT_IMPORT__", CLAUDE_TESTKIT_IMPORT)
       .replace("__CODEX_TESTKIT_IMPORT__", CODEX_TESTKIT_IMPORT)
       .replace("__GROK_TESTKIT_IMPORT__", GROK_TESTKIT_IMPORT)
@@ -526,6 +549,10 @@ for (const file of report.testResults ?? []) {
   }
 }
 const variants = JSON.parse(NodeFS.readFileSync(NodePath.join(work, "variants.json"), "utf8"));
+if ((only === null || only === "*/claudeAgent" || only === config.claude401) && !variants.includes(config.claude401)) {
+  console.error(`MISSING COVERAGE: ${config.claude401}`);
+  process.exit(2);
+}
 
 const expected = new Map();
 for (const line of NodeFS.readFileSync(EXPECTED, "utf8").split("\n")) {
@@ -545,6 +572,12 @@ for (const variant of variants) {
   counts.total += 1;
   const result = results.get(variant) ?? { status: "missing", message: "no test result" };
   const passed = result.status === "passed";
+  if (passed && variant === config.claude401) {
+    const difference = claude401Difference(JSON.parse(NodeFS.readFileSync(config.claude401Report, "utf8")));
+    if (difference !== null) {
+      lines.push(`INTENTIONAL DIFF  ${variant} (Orbit owns provider accounts)\n  ${difference}`);
+    }
+  }
   if (passed) counts.passed += 1;
   byDriver.set(driver, counts);
   // `*/<driver>` lists every variant of a provider this server does not offer.
