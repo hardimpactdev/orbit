@@ -189,9 +189,15 @@ impl Provider for ClaudeProvider {
         input: &conn_provider::SelectionTransitionInput,
     ) -> conn_provider::SelectionTransitionPlan {
         let target = conn_contract::to_json(&input.target);
-        let update_required = lock(&self.status).as_ref().and_then(|entry| {
-            update_required_refusal(self.instance_id.as_str(), entry, &target["model"])
-        });
+        // Only a change of model is checked: an effort change keeps the thread's model.
+        let model_changes = conn_contract::to_json(&input.current)["model"] != target["model"];
+        let update_required = if model_changes {
+            lock(&self.status).as_ref().and_then(|entry| {
+                update_required_refusal(self.instance_id.as_str(), entry, &target["model"])
+            })
+        } else {
+            None
+        };
         if let Some(reason) = update_required {
             return conn_provider::SelectionTransitionPlan::Reject { reason };
         }
@@ -942,6 +948,24 @@ mod tests {
                 assert!(reason.contains(needle), "{needle}: {reason}");
             }
         }
+
+        // An effort-only change on a thread already on Opus 5.5 is not a model switch: it keeps
+        // the existing behavior, including the effort refusal.
+        let opus_medium = selection(OPUS, effort("medium"));
+        assert_eq!(
+            plan(&opus_medium, opus_high()),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        assert_eq!(
+            plan(&opus_medium, selection(OPUS, json!([]))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        let refused = plan(&opus_medium, selection(OPUS, effort("minimal")));
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("minimal") && !reason.contains("Update Claude Code")),
+            "{refused:?}"
+        );
 
         // A supported correction from the original selection still takes the next turn.
         assert_eq!(
