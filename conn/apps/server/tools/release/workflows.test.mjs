@@ -1,7 +1,9 @@
-// Pull request jobs run on GitHub-hosted runners only: node --test tools/release/workflows.test.mjs
+// Pull request jobs run on GitHub-hosted runners (with one reviewed exception for Orbit's
+// read-only ci.yml macos-agent check): node --test tools/release/workflows.test.mjs
 // Reads every workflow of the repository that holds this folder (Orbit's .github and the Conn
 // tree's own .github, or Conn's alone in nckrtl/conn). The signer's prerequisites (README.md)
-// depend on it: no self-hosted runner runs pull request code, same-repository ones included.
+// depend on it: no Conn workflow or release job runs on a self-hosted runner, and no other
+// pull request job may use one, same-repository ones included.
 import * as NodeAssert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -23,7 +25,7 @@ function workflowFolders() {
   }
 }
 
-test("workflows: every pull request job runs on a GitHub-hosted runner", () => {
+test("workflows: every pull request job runs on a GitHub-hosted runner (except the reviewed ci.yml macos-agent expression)", () => {
   const folders = workflowFolders();
   NodeAssert.ok(folders.length > 0, "no .github/workflows found above tools/release");
   let files = 0;
@@ -31,7 +33,8 @@ test("workflows: every pull request job runs on a GitHub-hosted runner", () => {
   for (const folder of folders) {
     for (const file of NodeFS.readdirSync(folder).filter((f) => /\.ya?ml$/.test(f))) {
       files++;
-      problems.push(...R.pullRequestRunnerProblems(NodePath.join(folder, file), NodeFS.readFileSync(NodePath.join(folder, file), "utf8")));
+      const full = NodePath.join(folder, file);
+      problems.push(...R.pullRequestRunnerProblems(rel(full), NodeFS.readFileSync(full, "utf8")));
     }
   }
   NodeAssert.ok(files > 0);
@@ -91,6 +94,47 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   // Allowed: hosted labels, the main-only self-hosted job, and workflows without pull requests.
   NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", workflow("  a:\n    runs-on: macos-15\n  b:\n    runs-on: [ubuntu-24.04]\n  c:\n    if: github.event_name != 'pull_request'\n    runs-on: [conn-mac-release]\n")), []);
   NodeAssert.deepEqual(R.pullRequestRunnerProblems("t", `on:\n  push:\n    tags: [x]\njobs:\n  a:\n    runs-on: [conn-mac-release]\n`), []);
+
+  // The reviewed orbit-mini-vm routing exception is never treated as a GitHub-hosted label or
+  // expression, and is scoped strictly to .github/workflows/ci.yml job macos-agent with the exact
+  // expression and without pull_request_target / workflow_call.
+  const reviewed = R.REVIEWED_PR_SELF_HOSTED_RUNS_ON;
+  NodeAssert.equal(R.hostedRunsOn("orbit-mini-vm"), false);
+  NodeAssert.equal(R.hostedRunsOn("[orbit-mini-vm]"), false);
+  NodeAssert.equal(R.hostedRunsOn(reviewed.runsOn), false);
+  const miniJob = (jobName = reviewed.job, expr = reviewed.runsOn) => workflow(`  ${jobName}:\n    runs-on: ${expr}\n`);
+  NodeAssert.deepEqual(R.pullRequestRunnerProblems(reviewed.workflow, miniJob()), []);
+  // Still reported as a self-hosted job.
+  NodeAssert.deepEqual(R.selfHostedJobs(miniJob()), [reviewed.job]);
+  // Refused: raw custom label or self-hosted array on ci.yml macos-agent.
+  for (const raw of ["orbit-mini-vm", "[orbit-mini-vm]", "[self-hosted, orbit-mini-vm]", "${{ vars.ORBIT_MINI_VM_RUNNER }}"]) {
+    NodeAssert.equal(R.pullRequestRunnerProblems(reviewed.workflow, miniJob(reviewed.job, raw)).length, 1, raw);
+  }
+  // Refused: exact expression copied to another job in ci.yml.
+  for (const otherJob of ["rust", "release-agent-darwin", "macos-ipc", "other"]) {
+    NodeAssert.equal(R.pullRequestRunnerProblems(reviewed.workflow, miniJob(otherJob)).length, 1, otherJob);
+  }
+  // Refused: exact expression copied to another workflow or a nested .github/workflows/ci.yml.
+  for (const otherWorkflow of ["t", ".github/workflows/other.yml", ".github/workflows/macos-ipc.yml", ".github/workflows/conn-gpui-checks.yml", "conn/.github/workflows/ci.yml"]) {
+    NodeAssert.equal(R.pullRequestRunnerProblems(otherWorkflow, miniJob()).length, 1, otherWorkflow);
+  }
+  // Refused: pull_request_target or workflow_call even on .github/workflows/ci.yml macos-agent.
+  for (const trigger of ["pull_request_target", "workflow_call"]) {
+    const badTrigger = `on:\n  ${trigger}:\njobs:\n  ${reviewed.job}:\n    runs-on: ${reviewed.runsOn}\n`;
+    NodeAssert.equal(R.pullRequestRunnerProblems(reviewed.workflow, badTrigger).length, 1, trigger);
+  }
+  // Refused: altered expressions on .github/workflows/ci.yml macos-agent.
+  for (const altered of [
+    reviewed.runsOn.replace("hardimpactdev/orbit", "other/orbit"),
+    reviewed.runsOn.replace("vars.ORBIT_MINI_VM_ENABLED == 'true' && ", ""),
+    reviewed.runsOn.replace("&& !endsWith(github.actor, '[bot]') ", ""),
+    reviewed.runsOn.replace("|| github.event.pull_request.author_association == 'COLLABORATOR'", "|| github.event.pull_request.author_association == 'CONTRIBUTOR'"),
+    reviewed.runsOn.replace("github.event_name == 'push'", "(github.event_name == 'push' || github.event_name == 'merge_group')"),
+    reviewed.runsOn.replace("'orbit-mini-vm'", "'other-vm'"),
+  ]) {
+    NodeAssert.notEqual(altered, reviewed.runsOn);
+    NodeAssert.equal(R.pullRequestRunnerProblems(reviewed.workflow, miniJob(reviewed.job, altered)).length, 1, altered);
+  }
 });
 
 /** Every workflow file above this folder, by its path from the repository that holds it. */
@@ -100,23 +144,33 @@ function workflowFiles() {
 const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../.."), file);
 
 /**
- * The only job allowed on a runner that is not GitHub-hosted: Orbit's nightly Core YAML job
- * (schedule and manual runs on main, an isolated task runner that is not the signing Mac,
- * contents: read only). The legacy nckrtl/conn publisher is not part of this tree (README.md,
- * "The legacy repository"), so no workflow here names the signing Mac's runner, and the GPUI
- * checks have no self-hosted job for any event.
+ * The only jobs allowed on a runner that is not GitHub-hosted:
+ * - Orbit's nightly Core YAML job (schedule and manual runs on main, an isolated task runner that
+ *   is not the signing Mac, contents: read only);
+ * - Orbit's ci.yml `macos-agent` job (read-only Rust check, opting into the dedicated isolated
+ *   `orbit-mini-vm` runner only under `REVIEWED_PR_SELF_HOSTED_RUNS_ON`, never the signing Mac).
+ * The legacy nckrtl/conn publisher is not part of this tree (README.md, "The legacy repository"),
+ * so no workflow here names the signing Mac's runner, and the GPUI checks have no self-hosted job
+ * for any event.
  */
-const SELF_HOSTED_ALLOWED = new Set(["core-yaml-nightly.yml upgrade"]);
+const SELF_HOSTED_ALLOWED = new Set([
+  ".github/workflows/core-yaml-nightly.yml upgrade",
+  ".github/workflows/ci.yml macos-agent",
+]);
 
 test("workflows: no self-hosted job outside the reviewed list; GPUI CI is hosted for every event", () => {
   const found = [];
   for (const file of workflowFiles()) {
     const text = NodeFS.readFileSync(file, "utf8");
-    for (const job of R.selfHostedJobs(text)) found.push(`${NodePath.basename(file)} ${job}`);
-    if (NodePath.basename(file) === "conn-gpui-checks.yml") NodeAssert.deepEqual(R.selfHostedJobs(text), [], rel(file));
-    NodeAssert.ok(!/conn-mac-release/.test(text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")), `${rel(file)} names the signing Mac's runner`);
+    const path = rel(file);
+    for (const job of R.selfHostedJobs(text)) found.push(`${path} ${job}`);
+    if (NodePath.basename(file) === "conn-gpui-checks.yml") NodeAssert.deepEqual(R.selfHostedJobs(text), [], path);
+    NodeAssert.ok(!/conn-mac-release/.test(text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")), `${path} names the signing Mac's runner`);
   }
   for (const job of found) NodeAssert.ok(SELF_HOSTED_ALLOWED.has(job), `self-hosted job not in the reviewed list: ${job}`);
+  if (workflowFiles().some((f) => rel(f) === ".github/workflows/ci.yml")) {
+    NodeAssert.ok(found.includes(".github/workflows/ci.yml macos-agent"), "ci.yml macos-agent must remain classified as non-hosted");
+  }
 });
 
 test("workflows: the release workflow's job names, environments and write separation", () => {

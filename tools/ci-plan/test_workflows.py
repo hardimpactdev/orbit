@@ -5,6 +5,9 @@ from conn/."""
 
 from pathlib import Path
 import re
+import stat
+import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -15,6 +18,97 @@ import surfaces
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
+
+# GitHub-hosted runner labels; Apple jobs use exactly xcode-27 (the GA macOS 27 arm64 image).
+# Custom self-hosted labels such as orbit-mini-vm are never added here.
+HOSTED_RUNNER_RE = re.compile(r"((ubuntu|macos)-\d+(\.\d+)?|xcode-27)$")
+RUST_HOSTED_RUNS_ON = "${{ github.event.repository.private && 'ubuntu-24.04-8core' || 'ubuntu-24.04' }}"
+# The single reviewed self-hosted routing expression for ci.yml's read-only macos-agent job.
+MACOS_AGENT_MINI_VM_RUNS_ON = (
+    "${{ vars.ORBIT_MINI_VM_ENABLED == 'true'"
+    " && github.repository == 'hardimpactdev/orbit'"
+    " && github.actor != ''"
+    " && !endsWith(github.actor, '[bot]')"
+    " && github.triggering_actor != ''"
+    " && !endsWith(github.triggering_actor, '[bot]')"
+    " && github.event.sender.type == 'User'"
+    " && ((github.event_name == 'push' && github.ref == 'refs/heads/main')"
+    " || (github.event_name == 'pull_request'"
+    " && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'"
+    " && github.event.pull_request.user.type == 'User'"
+    " && github.event.pull_request.user.login != ''"
+    " && !endsWith(github.event.pull_request.user.login, '[bot]')"
+    " && (github.event.pull_request.author_association == 'OWNER'"
+    " || github.event.pull_request.author_association == 'MEMBER'"
+    " || github.event.pull_request.author_association == 'COLLABORATOR')))"
+    " && 'orbit-mini-vm' || 'xcode-27' }}"
+)
+
+
+class _GHText(str):
+    """GitHub Actions string comparison is case-insensitive."""
+
+    def __eq__(self, other):
+        return str.lower(self) == str.lower(other) if isinstance(other, str) else False
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+
+_GH_EXPR_PART = re.compile(
+    r"'[^']*'"
+    r"|\b(?:needs\.[\w-]+\.(?:outputs\.[\w-]+|result)|github\.[\w.]+|vars\.\w+|runner\.\w+|env\.\w+|inputs\.\w+)\b"
+    r"|&&|\|\||!(?!=)"
+)
+
+
+def eval_github_expression(expression, context):
+    """Evaluate a GitHub Actions expression with case-insensitive string equality and endsWith."""
+    text = expression.strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+
+    def replace(match):
+        token = match.group(0)
+        if token.startswith("'"):
+            return f"_GHText({token})"
+        if token == "&&":
+            return " and "
+        if token == "||":
+            return " or "
+        if token == "!":
+            return " not "
+        return f"_GHText({context.get(token, '')!r})"
+
+    translated = _GH_EXPR_PART.sub(replace, text)
+    return eval(
+        translated,
+        {"__builtins__": {}},
+        {
+            "_GHText": _GHText,
+            "always": lambda: True,
+            "endsWith": lambda value, suffix: str(value).lower().endswith(str(suffix).lower()),
+        },
+    )  # noqa: S307 - evaluates the repo's own workflow expressions
+
+
+def runner_policy_problem(workflow_name, job_name, runner):
+    """Return None when `runner` satisfies the workflow runner policy, else an error message."""
+    if "self-hosted" in str(runner):
+        return f"{workflow_name} {job_name}: uses self-hosted label ({runner!r})"
+    if workflow_name == "ci.yml" and job_name == "rust":
+        if runner != RUST_HOSTED_RUNS_ON:
+            return f"ci.yml rust: expected hosted visibility expression, got {runner!r}"
+        return None
+    if workflow_name == "ci.yml" and job_name == "macos-agent":
+        if runner != MACOS_AGENT_MINI_VM_RUNS_ON:
+            return f"ci.yml macos-agent: expected exact reviewed Mini VM routing expression, got {runner!r}"
+        return None
+    if "vars." in str(runner):
+        return f"{workflow_name} {job_name}: vars.* is forbidden in runs-on ({runner!r})"
+    if not isinstance(runner, str) or HOSTED_RUNNER_RE.fullmatch(runner) is None:
+        return f"{workflow_name} {job_name}: {runner!r} is not an allowed GitHub-hosted runner"
+    return None
 
 
 def load(name):
@@ -210,8 +304,9 @@ class WorkflowTests(unittest.TestCase):
                 self.assertTrue(any(f".github/workflows/{workflow}" == p for p in surfaces.TRUSTED_PREFIXES))
 
     def test_hosted_runners_only_and_no_secrets(self):
-        # GitHub-hosted labels; Apple jobs use exactly xcode-27 (the GA macOS 27 arm64 image).
-        hosted = re.compile(r"((ubuntu|macos)-\d+(\.\d+)?|xcode-27)$")
+        # Every checked workflow stays secret-free and GitHub-hosted, except ci.yml's single
+        # reviewed macos-agent opt-in to the dedicated orbit-mini-vm runner.
+        self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-mini-vm"))
         for path in WORKFLOWS.glob("*.yml"):
             if path.name not in {"ci.yml", "conn-gpui-checks.yml", "conn-server-checks.yml",
                                  "conn-server-ci.yml", "conn-checks.yml", "conn-ios-checks.yml", "macos-ipc.yml"}:
@@ -223,30 +318,268 @@ class WorkflowTests(unittest.TestCase):
                     runner = job.get("runs-on")
                     if runner is None:
                         self.assertIn("uses", job)
-                    elif path.name == "ci.yml" and name == "rust":
-                        # Two GitHub-hosted labels, chosen by repository visibility. No variable
-                        # can route pull request or merge group code to another runner.
-                        self.assertEqual(runner, "${{ github.event.repository.private && "
-                                                 "'ubuntu-24.04-8core' || 'ubuntu-24.04' }}")
                     else:
-                        self.assertRegex(runner, hosted)
-                    self.assertNotIn("vars.", str(runner))
-                    self.assertNotIn("self-hosted", str(runner))
+                        self.assertIsNone(runner_policy_problem(path.name, name, runner))
+
+    def test_runner_policy_rejects_copied_or_altered_mini_vm_expressions(self):
+        self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-mini-vm"))
+        self.assertIsNone(runner_policy_problem("ci.yml", "macos-agent", MACOS_AGENT_MINI_VM_RUNS_ON))
+        # Copying the exact expression to any other job or workflow is refused.
+        for wf, job in (
+            ("ci.yml", "rust"),
+            ("ci.yml", "nats"),
+            ("ci.yml", "release-agent-darwin"),
+            ("ci.yml", "plan"),
+            ("ci.yml", "verdict"),
+            ("ci.yml", "required"),
+            ("ci.yml", "publish"),
+            ("macos-ipc.yml", "swift"),
+            ("conn-gpui-checks.yml", "macos"),
+            ("conn-ios-checks.yml", "apple"),
+            ("conn-server-release.yml", "macos"),
+            ("conn-checks.yml", "api"),
+        ):
+            with self.subTest(workflow=wf, job=job):
+                self.assertIsNotNone(runner_policy_problem(wf, job, MACOS_AGENT_MINI_VM_RUNS_ON))
+        # Raw custom label, self-hosted arrays, arbitrary vars.*, or any altered expression fail.
+        for bad in (
+            "orbit-mini-vm",
+            ["orbit-mini-vm"],
+            ["self-hosted", "orbit-mini-vm"],
+            "${{ vars.ORBIT_MINI_VM_RUNNER }}",
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("vars.ORBIT_MINI_VM_ENABLED == 'true' && ", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("hardimpactdev/orbit", "other-org/orbit"),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& !endsWith(github.actor, '[bot]') ", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("|| github.event.pull_request.author_association == 'COLLABORATOR'",
+                                                "|| github.event.pull_request.author_association == 'CONTRIBUTOR'"),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("github.event_name == 'push'",
+                                                "(github.event_name == 'push' || github.event_name == 'merge_group')"),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("github.event_name == 'push'",
+                                                "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')"),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("'orbit-mini-vm'", "'self-hosted'"),
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNotNone(runner_policy_problem("ci.yml", "macos-agent", bad))
+
+    def test_macos_agent_mini_vm_routing_positive_and_negative(self):
+        expr = self.jobs["macos-agent"]["runs-on"]
+        self.assertEqual(expr, MACOS_AGENT_MINI_VM_RUNS_ON)
+        # Python and Conn release-lib policy constants stay identical.
+        release_lib = (ROOT / "conn/apps/server/tools/release/release-lib.mjs").read_text()
+        self.assertIn(f'"{MACOS_AGENT_MINI_VM_RUNS_ON}"', release_lib)
+
+        pr_base = {
+            "vars.ORBIT_MINI_VM_ENABLED": "true",
+            "github.repository": "hardimpactdev/orbit",
+            "github.event_name": "pull_request",
+            "github.actor": "nckrtl",
+            "github.triggering_actor": "nckrtl",
+            "github.event.sender.type": "User",
+            "github.event.pull_request.head.repo.full_name": "hardimpactdev/orbit",
+            "github.event.pull_request.user.type": "User",
+            "github.event.pull_request.user.login": "nckrtl",
+            "github.event.pull_request.author_association": "OWNER",
+        }
+        push_base = {
+            "vars.ORBIT_MINI_VM_ENABLED": "true",
+            "github.repository": "hardimpactdev/orbit",
+            "github.event_name": "push",
+            "github.ref": "refs/heads/main",
+            "github.actor": "nckrtl",
+            "github.triggering_actor": "nckrtl",
+            "github.event.sender.type": "User",
+        }
+
+        # Positive cases -> orbit-mini-vm
+        for association in ("OWNER", "MEMBER", "COLLABORATOR"):
+            ctx = pr_base | {"github.event.pull_request.author_association": association}
+            self.assertEqual(str(eval_github_expression(expr, ctx)), "orbit-mini-vm", association)
+        self.assertEqual(str(eval_github_expression(expr, push_base)), "orbit-mini-vm")
+
+        # Negative cases -> xcode-27
+        negatives = [
+            ("flag missing (PR)", {k: v for k, v in pr_base.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
+            ("flag empty (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": ""}),
+            ("flag false (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
+            ("flag 1 (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": "1"}),
+            ("flag false (push)", push_base | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
+            ("flag missing (push)", {k: v for k, v in push_base.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
+            ("alternate repo (PR)", pr_base | {
+                "github.repository": "other-org/orbit",
+                "github.event.pull_request.head.repo.full_name": "other-org/orbit",
+            }),
+            ("alternate repo (push)", push_base | {"github.repository": "other-org/orbit"}),
+            ("fork repo name", pr_base | {"github.event.pull_request.head.repo.full_name": "outsider/orbit"}),
+            ("deleted fork / missing head repo", {
+                k: v for k, v in pr_base.items() if k != "github.event.pull_request.head.repo.full_name"
+            }),
+            ("outsider CONTRIBUTOR", pr_base | {"github.event.pull_request.author_association": "CONTRIBUTOR"}),
+            ("outsider FIRST_TIME_CONTRIBUTOR", pr_base | {
+                "github.event.pull_request.author_association": "FIRST_TIME_CONTRIBUTOR"
+            }),
+            ("outsider FIRST_TIMER", pr_base | {"github.event.pull_request.author_association": "FIRST_TIMER"}),
+            ("outsider MANNEQUIN", pr_base | {"github.event.pull_request.author_association": "MANNEQUIN"}),
+            ("outsider NONE", pr_base | {"github.event.pull_request.author_association": "NONE"}),
+            ("missing author_association", {
+                k: v for k, v in pr_base.items() if k != "github.event.pull_request.author_association"
+            }),
+            ("dependabot PR", pr_base | {
+                "github.actor": "dependabot[bot]",
+                "github.triggering_actor": "dependabot[bot]",
+                "github.event.sender.type": "Bot",
+                "github.event.pull_request.user.type": "Bot",
+                "github.event.pull_request.user.login": "dependabot[bot]",
+                "github.event.pull_request.author_association": "NONE",
+            }),
+            ("human re-running dependabot PR", pr_base | {
+                "github.event.pull_request.user.type": "Bot",
+                "github.event.pull_request.user.login": "dependabot[bot]",
+            }),
+            ("PR author user.type Bot without [bot] suffix", pr_base | {
+                "github.event.pull_request.user.type": "Bot",
+                "github.event.pull_request.user.login": "automation-app",
+            }),
+            ("PR author login [bot] with User type", pr_base | {
+                "github.event.pull_request.user.login": "Dependabot[BOT]",
+            }),
+            ("bot actor on human PR", pr_base | {"github.actor": "github-actions[bot]"}),
+            ("bot triggering_actor on human PR", pr_base | {"github.triggering_actor": "dependabot[bot]"}),
+            ("bot sender.type on human PR", pr_base | {"github.event.sender.type": "Bot"}),
+            ("dependabot push to main", push_base | {
+                "github.actor": "dependabot[bot]",
+                "github.triggering_actor": "dependabot[bot]",
+                "github.event.sender.type": "Bot",
+            }),
+            ("bot actor push to main", push_base | {"github.actor": "github-actions[bot]"}),
+            ("bot triggering_actor push to main", push_base | {"github.triggering_actor": "github-actions[bot]"}),
+            ("bot sender.type push to main", push_base | {"github.event.sender.type": "Bot"}),
+            ("merge_group", push_base | {
+                "github.event_name": "merge_group",
+                "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+            }),
+            ("workflow_dispatch on main", push_base | {"github.event_name": "workflow_dispatch"}),
+            ("pull_request_target", pr_base | {"github.event_name": "pull_request_target"}),
+            ("schedule", push_base | {"github.event_name": "schedule"}),
+            ("push to feature branch", push_base | {"github.ref": "refs/heads/feature"}),
+            ("push tag", push_base | {"github.ref": "refs/tags/v1.0.0"}),
+            ("missing actor", {k: v for k, v in pr_base.items() if k != "github.actor"}),
+            ("missing triggering_actor", {k: v for k, v in pr_base.items() if k != "github.triggering_actor"}),
+            ("missing sender.type", {k: v for k, v in push_base.items() if k != "github.event.sender.type"}),
+            ("missing user.type", {k: v for k, v in pr_base.items() if k != "github.event.pull_request.user.type"}),
+            ("missing user.login", {k: v for k, v in pr_base.items() if k != "github.event.pull_request.user.login"}),
+            ("missing ref on push", {k: v for k, v in push_base.items() if k != "github.ref"}),
+            ("empty metadata", {}),
+        ]
+        for label, ctx in negatives:
+            with self.subTest(label):
+                self.assertEqual(str(eval_github_expression(expr, ctx)), "xcode-27", label)
+
+    def test_macos_agent_job_invariants_clt_toolchain_isolation_and_nonzero_tests(self):
+        job = self.jobs["macos-agent"]
+        self.assertNotIn("permissions", job)
+        steps = job["steps"]
+        by_name = {s.get("name"): s for s in steps if s.get("name")}
+
+        # Checkout persists no credentials and cleans the workspace.
+        checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        self.assertIs(checkout["with"]["clean"], True)
+
+        # First step enforces macOS 27 + SDK 27 and works with standalone CLT (no hard xcodebuild dep).
+        env_step = steps[0]
+        self.assertEqual(env_step["name"], "macOS 27 with its SDK")
+        self.assertEqual(env_step.get("working-directory"), ".")
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+
+            def write_stub(name, body):
+                p = bin_dir / name
+                p.write_text(f"#!/usr/bin/env bash\n{body}\n")
+                p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+            for label, os_ver, sdk_ver, xcodebuild_body, expect_rc in (
+                ("standalone CLT on macOS 27", "27.0", "27.0", "exit 1", 0),
+                ("full Xcode on macOS 27", "27.1", "27.0", "echo 'Xcode 27.0'", 0),
+                ("wrong macOS major", "26.4", "27.0", "exit 1", 1),
+                ("wrong SDK major", "27.0", "26.4", "exit 1", 1),
+            ):
+                write_stub("sw_vers", f'if [[ "$1" == "-productVersion" ]]; then echo "{os_ver}"; else echo "27A1"; fi')
+                write_stub("xcrun", f'echo "{sdk_ver}"')
+                write_stub("xcode-select", 'echo "/Library/Developer/CommandLineTools"')
+                write_stub("xcodebuild", xcodebuild_body)
+                env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+                proc = subprocess.run(["bash", "-c", env_step["run"]], env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, expect_rc, (label, proc.stdout, proc.stderr))
+
+        # VM isolation limits Cargo parallelism to 2, isolates target/tmp under RUNNER_TEMP, and cleans up.
+        iso = by_name["Isolate Mini VM work and temp directories"]
+        self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
+        self.assertIn("CARGO_BUILD_JOBS=2", iso["run"])
+        self.assertIn("CARGO_TARGET_DIR=", iso["run"])
+        self.assertIn("TMPDIR=", iso["run"])
+        self.assertIn("ORBIT_MINI_VM_WORK_DIR=", iso["run"])
+        cleanup = by_name["Clean up Mini VM work and temp directories"]
+        self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_MINI_VM_WORK_DIR != ''")
+        self.assertIn('rm -rf "$ORBIT_MINI_VM_WORK_DIR"', cleanup["run"])
+        for runner_env, expect_iso in (("self-hosted", True), ("github-hosted", False), ("", True)):
+            self.assertEqual(bool(eval_github_expression(iso["if"], {"runner.environment": runner_env})), expect_iso)
+            self.assertEqual(
+                bool(eval_github_expression(cleanup["if"], {
+                    "runner.environment": runner_env,
+                    "env.ORBIT_MINI_VM_WORK_DIR": "/tmp/orbit-mini-vm-1",
+                })),
+                expect_iso,
+            )
+            self.assertFalse(bool(eval_github_expression(cleanup["if"], {
+                "runner.environment": runner_env,
+                "env.ORBIT_MINI_VM_WORK_DIR": "",
+            })))
+
+        # Repo-pinned Rust 1.100.1 verified against rust-toolchain.toml.
+        pin = re.search(r'channel = "([^"]+)"', (ROOT / "rust-toolchain.toml").read_text())[1]
+        self.assertEqual(pin, "1.100.1")
+        rust_step = by_name["Verify pinned Rust toolchain"]
+        self.assertIn("rust-toolchain.toml", rust_step["run"])
+        self.assertIn("rustup show active-toolchain", rust_step["run"])
+        self.assertIn('rustc ${expected} ', rust_step["run"])
+
+        # Both locked commands are present and nonzero macos:: passing tests are enforced.
+        self.assertTrue(any(s.get("run") == "cargo check --locked --package orbit-agent" for s in steps))
+        test_step = by_name["macOS security unit tests"]
+        self.assertIn("cargo test --locked --package orbit-agent --bin orbit-agent macos::", test_step["run"])
+        self.assertIn("(( passed > 0 ))", test_step["run"])
+        awk_match = re.search(r"passed=\"\$\((awk .*?)\)\"", test_step["run"])
+        self.assertIsNotNone(awk_match)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "log"
+            for sample, expected_count in (
+                ("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out\n", "0"),
+                ("test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out\n", "14"),
+                ("test result: \x1b[32mok\x1b[0m. 5 passed; 0 failed; 0 ignored\n", "5"),
+            ):
+                log.write_text(sample)
+                proc = subprocess.run(["bash", "-c", f'log="$1"; {awk_match.group(1)}', "_", str(log)],
+                                      capture_output=True, text=True, check=True)
+                self.assertEqual(proc.stdout.strip(), expected_count)
 
     def test_apple_jobs_run_on_macos_27_and_target_27(self):
         """Only the latest Apple releases: every GitHub-hosted Apple job runs on xcode-27 (GitHub's GA
-        macOS 27 arm64 image), checks that it got macOS 27 with the macOS 27 SDK, and keeps compiled
+        macOS 27 arm64 image) — with ci.yml's macos-agent opting into orbit-mini-vm only under its
+        reviewed expression — checks that it got macOS 27 with the macOS 27 SDK, and keeps compiled
         caches to 27. The apps' minimums are 27.0."""
-        hosted = re.compile(r"((ubuntu|macos)-\d+(\.\d+)?|xcode-27)$")
-        for label in ("xcode-26", "xcode-27-large", "xcode-latest", "xcode-27 "):
-            self.assertIsNone(hosted.fullmatch(label), label)
+        for label in ("xcode-26", "xcode-27-large", "xcode-latest", "xcode-27 ", "orbit-mini-vm"):
+            self.assertIsNone(HOSTED_RUNNER_RE.fullmatch(label), label)
         apple = []
         for path in sorted(WORKFLOWS.glob("*.yml")):
             for name, job in (load(path.name).get("jobs") or {}).items():
                 runner = str(job.get("runs-on", ""))
                 with self.subTest(f"{path.name} {name}"):
                     self.assertFalse(runner.startswith("macos-"), "Apple jobs run on xcode-27")
-                    if runner != "xcode-27":
+                    is_macos_agent = path.name == "ci.yml" and name == "macos-agent"
+                    if is_macos_agent:
+                        self.assertEqual(runner, MACOS_AGENT_MINI_VM_RUNS_ON)
+                    elif runner != "xcode-27":
                         continue
                     apple.append(f"{path.name} {name}")
                     first = job["steps"][0]
@@ -267,7 +600,7 @@ class WorkflowTests(unittest.TestCase):
                                  "conn-ios-checks.yml apple", "conn-server-release.yml macos",
                                  "conn-server-release.yml verify-signed", "macos-ipc.yml swift"])
         self.assertEqual(yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"],
-                         ["ubuntu-26.04", "xcode-27"])
+                         ["ubuntu-26.04", "xcode-27", "orbit-mini-vm"])
         ios = ROOT / "conn/apps/ios"
         self.assertEqual(yaml.safe_load((ios / "project.yml").read_text())["options"]["deploymentTarget"]["iOS"], "27.0")
         self.assertEqual(re.findall(r"IPHONEOS_DEPLOYMENT_TARGET = ([\d.]+);", (ios / "Conn.xcodeproj/project.pbxproj").read_text()),
@@ -299,7 +632,29 @@ class WorkflowTests(unittest.TestCase):
             for step in job.get("steps", []):
                 if step.get("uses", "").startswith("Swatinem/rust-cache@"):
                     with self.subTest(job=job_name):
-                        self.assertEqual(step.get("if"), "needs.plan.outputs.clean != 'true'")
+                        if job_name == "macos-agent":
+                            self.assertEqual(
+                                step.get("if"),
+                                "needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'",
+                            )
+                            for clean, runner_env, expect in (
+                                ("false", "github-hosted", True),
+                                ("", "github-hosted", True),
+                                ("true", "github-hosted", False),
+                                ("false", "self-hosted", False),
+                                ("true", "self-hosted", False),
+                                ("false", "", False),
+                            ):
+                                self.assertEqual(
+                                    bool(eval_github_expression(step["if"], {
+                                        "needs.plan.outputs.clean": clean,
+                                        "runner.environment": runner_env,
+                                    })),
+                                    expect,
+                                    (clean, runner_env),
+                                )
+                        else:
+                            self.assertEqual(step.get("if"), "needs.plan.outputs.clean != 'true'")
             if "uses" in job and "cold" in ((load(job["uses"].rsplit("/", 1)[1])["on"]["workflow_call"] or {}).get("inputs") or {}):
                 with self.subTest(job=job_name):
                     self.assertEqual(job["with"]["cold"], "${{ needs.plan.outputs.clean == 'true' }}")

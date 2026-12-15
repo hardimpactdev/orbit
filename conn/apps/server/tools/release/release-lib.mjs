@@ -932,11 +932,34 @@ export const HOSTED_EXPRESSIONS = [
   "${{ github.event.repository.private && 'ubuntu-24.04-8core' || 'ubuntu-24.04' }}",
 ];
 
+/**
+ * The single reviewed non-hosted `runs-on` exception for a workflow with a `pull_request` trigger:
+ * `.github/workflows/ci.yml`'s read-only Rust `macos-agent` check may route to the dedicated
+ * `orbit-mini-vm` runner only under this exact expression (enabled on `hardimpactdev/orbit` for
+ * trusted human same-repo PRs or human pushes to `main`, falling back to `xcode-27` otherwise).
+ * Never treated as GitHub-hosted: `hostedRunsOn` stays false and `selfHostedJobs` still reports it.
+ */
+export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze({
+  workflow: ".github/workflows/ci.yml",
+  job: "macos-agent",
+  runsOn:
+    "${{ vars.ORBIT_MINI_VM_ENABLED == 'true' && github.repository == 'hardimpactdev/orbit' && github.actor != '' && !endsWith(github.actor, '[bot]') && github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && github.event.sender.type == 'User' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'User' && github.event.pull_request.user.login != '' && !endsWith(github.event.pull_request.user.login, '[bot]') && (github.event.pull_request.author_association == 'OWNER' || github.event.pull_request.author_association == 'MEMBER' || github.event.pull_request.author_association == 'COLLABORATOR'))) && 'orbit-mini-vm' || 'xcode-27' }}",
+});
+
 /** A job that calls a reusable workflow in the same repository's `.github/workflows`. */
 const LOCAL_REUSABLE = /^\.\/\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/;
 
 /** A job condition that keeps it off every pull request event. */
 const NOT_ON_PULL_REQUESTS = /^github\.event_name != 'pull_request'(\s*&&|$)/;
+
+function reviewedPullRequestSelfHostedRunsOn(name, job, runsOn, onText) {
+  return (
+    name === REVIEWED_PR_SELF_HOSTED_RUNS_ON.workflow &&
+    job === REVIEWED_PR_SELF_HOSTED_RUNS_ON.job &&
+    runsOn === REVIEWED_PR_SELF_HOSTED_RUNS_ON.runsOn &&
+    !/\b(pull_request_target|workflow_call)\b/.test(onText)
+  );
+}
 
 /** The top-level `key:` block of a workflow, or null. */
 function workflowSection(lines, key) {
@@ -982,16 +1005,19 @@ export function hostedRunsOn(runsOn) {
 
 /**
  * Problems of one workflow file: every job that a `pull_request` or `pull_request_target` event
- * can start must run on a GitHub-hosted runner, same-repository pull requests included. A
- * reusable workflow (`workflow_call`) counts as one a pull request can start. A job that calls a
- * reusable workflow of this repository's `.github/workflows` is checked through that file; any
- * other `uses:` is refused. A job whose `if:` starts with `github.event_name != 'pull_request'`
- * is exempt. Fails closed on anything it cannot read.
+ * can start must run on a GitHub-hosted runner, same-repository pull requests included, except the
+ * single reviewed `.github/workflows/ci.yml` `macos-agent` routing expression
+ * (`REVIEWED_PR_SELF_HOSTED_RUNS_ON`, which is never counted as GitHub-hosted). A reusable
+ * workflow (`workflow_call`) counts as one a pull request can start. A job that calls a reusable
+ * workflow of this repository's `.github/workflows` is checked through that file; any other
+ * `uses:` is refused. A job whose `if:` starts with `github.event_name != 'pull_request'` is
+ * exempt. Fails closed on anything it cannot read.
  */
 export function pullRequestRunnerProblems(name, text) {
   const on = workflowSection(text.split("\n"), "on");
   if (on === null) return [`${name}: no on: section`];
-  if (!/\b(pull_request(_target)?|workflow_call)\b/.test(on.join("\n").replace(/#.*$/gm, ""))) return [];
+  const onText = on.join("\n").replace(/#.*$/gm, "");
+  if (!/\b(pull_request(_target)?|workflow_call)\b/.test(onText)) return [];
   const jobs = workflowJobs(text);
   if (jobs === null) return [`${name}: no jobs: section`];
   const problems = [];
@@ -999,7 +1025,9 @@ export function pullRequestRunnerProblems(name, text) {
     if (condition !== undefined && NOT_ON_PULL_REQUESTS.test(condition)) continue;
     if (runsOn === undefined && uses !== undefined && LOCAL_REUSABLE.test(uses)) continue;
     if (runsOn === undefined) { problems.push(`${name}: job ${job} has no runs-on a pull request could use`); continue; }
-    if (!hostedRunsOn(runsOn)) problems.push(`${name}: job ${job} runs pull request code on ${runsOn}, not a GitHub-hosted runner`);
+    if (!hostedRunsOn(runsOn) && !reviewedPullRequestSelfHostedRunsOn(name, job, runsOn, onText)) {
+      problems.push(`${name}: job ${job} runs pull request code on ${runsOn}, not a GitHub-hosted runner`);
+    }
   }
   return problems;
 }
