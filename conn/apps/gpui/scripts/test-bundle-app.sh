@@ -77,6 +77,7 @@ setup() {
   cat > "$repo/stubs/cargo" <<'STUB'
 #!/usr/bin/env bash
 echo "$PWD|$*" >> "$STUB_CARGO_LOG"
+[[ -z "${STUB_CARGO_ENV_LOG:-}" ]] || echo "$*|CONN_WEB_OFFICIAL_RELEASE=${CONN_WEB_OFFICIAL_RELEASE-<unset>}" >> "$STUB_CARGO_ENV_LOG"
 profile=debug
 [[ " $* " == *" --release "* ]] && profile=release
 target_base="${CARGO_TARGET_DIR:-$PWD/target}"
@@ -386,10 +387,12 @@ run_bundle() {
   local repo="$1" profile="$2" creates="$3" bun_version="${4:-$PINNED_BUN}"
   env -u CARGO_TARGET_DIR -u CONN_BUN -u CONN_BUNDLE_ID -u CONN_INSTALL_APPLICATIONS \
     PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
+    STUB_CARGO_ENV_LOG="$repo/cargo-env.log" \
     STUB_BUN_LOG="$repo/bun.log" STUB_BUN_VERSION="$bun_version" \
     STUB_CODESIGN_LOG="$repo/codesign.log" STUB_SECURITY_LOG="$repo/security.log" \
     STUB_PLUTIL_LOG="$repo/plutil.log" STUB_DITTO_LOG="$repo/ditto.log" \
     STUB_CARGO_CREATES="$creates" CONN_DEV_SIGNING_IDENTITY=- \
+    CONN_WEB_OFFICIAL_RELEASE=1 \
     "$repo/apps/gpui/scripts/bundle-app.sh" "$profile" > "$repo/out.log" 2>&1
 }
 
@@ -397,7 +400,9 @@ run_unsigned() {
   local repo="$1"
   shift
   env -u CARGO_TARGET_DIR -u CONN_BUN -u CONN_BUNDLE_ID -u CONN_INSTALL_APPLICATIONS \
+    -u CONN_WEB_OFFICIAL_RELEASE \
     PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
+    STUB_CARGO_ENV_LOG="$repo/cargo-env.log" \
     STUB_BUN_LOG="$repo/bun.log" STUB_BUN_VERSION="$PINNED_BUN" \
     STUB_CODESIGN_LOG="$repo/codesign.log" STUB_SECURITY_LOG="$repo/security.log" \
     STUB_PLUTIL_LOG="$repo/plutil.log" STUB_DITTO_LOG="$repo/ditto.log" \
@@ -437,6 +442,10 @@ for profile in debug release; do
   fi
   verify_plist_keys "$repo/apps/gpui/target/$profile/Conn GPUI.app/Contents/Info.plist" "0.1.0" "" \
     || fail "$profile: default mode Info.plist version/OrbitSourceCommit changed"
+  # Even if caller env had CONN_WEB_OFFICIAL_RELEASE=1, dev/default mode must explicitly unset it.
+  if ! grep -qxF "${want_args}|CONN_WEB_OFFICIAL_RELEASE=<unset>" "$repo/cargo-env.log"; then
+    fail "$profile: default mode leaked CONN_WEB_OFFICIAL_RELEASE: $(cat "$repo/cargo-env.log" 2>/dev/null)"
+  fi
 
   # Both fixture panels land where conn-app looks, Contents/Resources/panels/<manifest id>.
   for pair in one:panel-one two:panel-two; do
@@ -497,6 +506,8 @@ else
 $repo/apps/gpui|build --locked --release -p conn-web --bin conn-cef-helper"
   [[ "$(cat "$repo/cargo.log" 2>/dev/null)" == "$want_cargo" ]] \
     || fail "unsigned-happy: unexpected cargo invocation: $(cat "$repo/cargo.log" 2>/dev/null)"
+  grep -qxF "build --locked --release -p conn-web --bin conn-cef-helper|CONN_WEB_OFFICIAL_RELEASE=1" "$repo/cargo-env.log" \
+    || fail "unsigned-happy: conn-cef-helper must build with CONN_WEB_OFFICIAL_RELEASE=1, got: $(cat "$repo/cargo-env.log" 2>/dev/null)"
   [[ ! -s "$repo/codesign.log" ]] \
     || fail "unsigned-happy: codesign must never run in unsigned mode: $(cat "$repo/codesign.log")"
   [[ ! -s "$repo/security.log" ]] \
@@ -622,6 +633,8 @@ expect_fail "refuse-bad-cef-sha-upper" "64-character lowercase hex SHA-256" --un
 expect_fail "refuse-bad-cef-bytes-zero" "positive integer byte size" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-version "$SAMPLE_CEF_VERSION" --cef-archive-sha256 "$SAMPLE_CEF_SHA256" --cef-archive-bytes "0"
 expect_fail "refuse-bad-cef-bytes-leading-zero" "positive integer byte size" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-version "$SAMPLE_CEF_VERSION" --cef-archive-sha256 "$SAMPLE_CEF_SHA256" --cef-archive-bytes "0123"
 expect_fail "refuse-bad-cef-bytes-alpha" "positive integer byte size" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-version "$SAMPLE_CEF_VERSION" --cef-archive-sha256 "$SAMPLE_CEF_SHA256" --cef-archive-bytes "12mb"
+expect_fail "refuse-bad-cef-bytes-below-min" "between 140000000 and 268435456" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-version "$SAMPLE_CEF_VERSION" --cef-archive-sha256 "$SAMPLE_CEF_SHA256" --cef-archive-bytes "139999999"
+expect_fail "refuse-bad-cef-bytes-above-max" "between 140000000 and 268435456" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-version "$SAMPLE_CEF_VERSION" --cef-archive-sha256 "$SAMPLE_CEF_SHA256" --cef-archive-bytes "268435457"
 expect_fail "refuse-missing-version" "requires --version" --unsigned-release --commit "$SAMPLE_COMMIT"
 expect_fail "refuse-missing-commit" "requires --commit" --unsigned-release --version "$SAMPLE_VERSION"
 expect_fail "refuse-bad-version-prefix" "must be a valid semantic version" --unsigned-release --version "v0.4.2" --commit "$SAMPLE_COMMIT"

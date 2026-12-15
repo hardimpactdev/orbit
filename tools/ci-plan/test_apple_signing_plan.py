@@ -359,6 +359,25 @@ class SelectionTests(unittest.TestCase):
             },
         )
 
+        # Changing only conn/apps/gpui/Cargo.toml's workspace version (without changing chromium-pin.json)
+        # triggers ONLY apple_sign_commander (never apple_deliver_chromium), deterministically.
+        gpui_toml = (ROOT / "conn/apps/gpui/Cargo.toml").read_text(encoding="utf-8")
+        older_gpui_toml = gpui_toml.replace('version = "0.1.0"', 'version = "0.0.9"', 1)
+        self.assertNotEqual(older_gpui_toml, gpui_toml)
+        with mock.patch.object(rs, "git_show", return_value=older_gpui_toml):
+            selected, uncertainties = asp.select_targets(ROOT, ["conn/apps/gpui/Cargo.toml"], base="HEAD")
+        self.assertEqual(uncertainties, [])
+        self.assertEqual(
+            selected,
+            {
+                "apple_sign_station": False,
+                "apple_sign_technician": False,
+                "apple_sign_commander": True,
+                "apple_deliver_polar": False,
+                "apple_deliver_chromium": False,
+            },
+        )
+
         for path, expected in (
             (
                 "conn/apps/server/crates/conn-server/src/main.rs",
@@ -382,16 +401,6 @@ class SelectionTests(unittest.TestCase):
             ),
             (
                 "conn/apps/gpui/crates/conn-app/src/main.rs",
-                {
-                    "apple_sign_station": False,
-                    "apple_sign_technician": False,
-                    "apple_sign_commander": True,
-                    "apple_deliver_polar": False,
-                    "apple_deliver_chromium": False,
-                },
-            ),
-            (
-                "conn/apps/gpui/Cargo.toml",
                 {
                     "apple_sign_station": False,
                     "apple_sign_technician": False,
@@ -441,7 +450,87 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
+                "conn/apps/ios/scripts/ios_release.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": True,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/ios/scripts/ios_guest_build.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": True,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/gpui/scripts/mini_sign_chromium_runtime.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": True,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/gpui/scripts/bundle-app.sh",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": True,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/gpui/scripts/chromium_runtime.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/gpui/scripts/test_mini_sign_chromium_runtime.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/gpui/scripts/test-bundle-app.sh",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
                 "conn/apps/ios/scripts/check_project.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/ios/scripts/test_ios_release.py",
                 {
                     "apple_sign_station": False,
                     "apple_sign_technician": False,
@@ -474,6 +563,28 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(path=path):
                 selected, _ = asp.select_targets(ROOT, [path], base="HEAD")
                 self.assertEqual(selected, expected)
+
+
+        for path, expected in (
+            ("conn/apps/ios/scripts/ios_release.py", {"conn-ios", "macos-agent", "nats", "rust", "tooling"}),
+            ("conn/apps/ios/scripts/ios_guest_build.py", {"conn-ios", "macos-agent", "nats", "rust", "tooling"}),
+            ("conn/apps/gpui/scripts/mini_sign_chromium_runtime.py", {"conn-gpui", "macos-agent", "nats", "rust"}),
+        ):
+            with self.subTest(embedded_agent_script=path):
+                import plan
+                orbit, sel = plan.plan_paths(ROOT, {path}, base="HEAD")
+                out = plan.outputs(orbit, sel)
+                self.assertEqual(sel.unknown, [])
+                self.assertTrue(out["agent_changed"])
+                self.assertTrue(out["macos_agent"])
+                self.assertFalse(out["gateway_changed"])
+                self.assertEqual(orbit.releases, ["orbit-agent"])
+                self.assertIn("orbit-agent", orbit.packages)
+                self.assertEqual(set(json.loads(out["selected"])), expected)
+                rs_out = rs.select(ROOT, [path], base="HEAD")
+                self.assertEqual(rs_out["uncertainties"], [])
+                self.assertEqual(set(rs_out["artifacts"]), {rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN})
+                self.assertEqual(rs_out["current_releases"], [rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN])
 
 
 if __name__ == "__main__":

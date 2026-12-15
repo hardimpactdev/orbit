@@ -226,6 +226,16 @@ BUNDLED_PANELS = "conn/apps/gpui/panels/bundled-panels.txt"
 # Independent pinned Chromium (CEF) runtime descriptor; drives the Required checks authorization
 # marker when the pin changes (separate GitHub release asset, never packed per-app).
 CHROMIUM_PIN = "conn/apps/gpui/scripts/chromium-pin.json"
+# GPUI packaging and Chromium runtime scripts + their offline regression suites (run on Linux in
+# conn-gpui-checks.yml's `scripts` job alongside any GPUI macOS check).
+GPUI_SCRIPTS = (
+    "conn/apps/gpui/scripts/bundle-app.sh",
+    "conn/apps/gpui/scripts/test-bundle-app.sh",
+    "conn/apps/gpui/scripts/chromium_runtime.py",
+    "conn/apps/gpui/scripts/test_chromium_runtime.py",
+    "conn/apps/gpui/scripts/mini_sign_chromium_runtime.py",
+    "conn/apps/gpui/scripts/test_mini_sign_chromium_runtime.py",
+)
 # Conn Desktop's project actions, read at the opened root: Conn's own and the combined repository's.
 PROJECT_ACTION_FILES = ("t3.json", "conn/t3.json")
 # The agent's launcher for main's release planner: tools/ci-plan/test_planner_reuse.py reads its module list.
@@ -328,6 +338,7 @@ ROOT_READ = re.compile(r'"\{ROOT\}(/[^"\\{}]+)"')
 SKIP_DIRS = {"target", "node_modules", ".refs", ".git", "dist"}
 _INCLUDES: dict[Path, dict[str, set[str]]] = {}
 _TEST_READS: dict[Path, dict[str, set[str]]] = {}
+_ORBIT_INCLUDES: dict[Path, dict[str, set[str]]] = {}
 
 
 def test_path(path: str) -> bool:
@@ -444,6 +455,50 @@ def test_readers(root: Path) -> dict[str, set[str]]:
     return _TEST_READS[Path(root).resolve()]
 
 
+def orbit_included_by(root: Path) -> dict[str, set[str]]:
+    """Every path an Orbit Rust source under `crates/` includes via `include_str!`/`include_bytes!` ->
+    the including files. Lets `select()` pass embedded `conn/` inputs (such as `ios_release.py`,
+    `ios_guest_build.py`, and `mini_sign_chromium_runtime.py`) to `plan.py`."""
+    key = Path(root).resolve()
+    cached = _ORBIT_INCLUDES.get(key)
+    if cached is not None:
+        return cached
+    index: dict[str, set[str]] = defaultdict(set)
+    crates_dir = key / "crates"
+    if crates_dir.is_dir():
+        for folder, dirs, files in os.walk(crates_dir):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+            for file in files:
+                if not file.endswith(".rs"):
+                    continue
+                source = Path(folder) / file
+                relative = source.relative_to(key).as_posix()
+                try:
+                    text = source.read_text()
+                except (OSError, UnicodeDecodeError):
+                    continue
+                manifest = None
+
+                def base():
+                    nonlocal manifest
+                    if manifest is None:
+                        found = next((parent for parent in source.parents if (parent / "Cargo.toml").exists()), None)
+                        manifest = found.relative_to(key).as_posix() if found is not None else ""
+                    return manifest or None
+
+                for m in INCLUDE.finditer(text):
+                    if m[1]:
+                        if base() is None:
+                            continue
+                        target = posixpath.normpath(posixpath.join(base(), m[2].lstrip("/")))
+                    else:
+                        target = posixpath.normpath(posixpath.join(posixpath.dirname(relative), m[2]))
+                    index[target].add(relative)
+    result = dict(index)
+    _ORBIT_INCLUDES[key] = result
+    return result
+
+
 # ---------------------------------------------------------------- Cargo graphs
 
 
@@ -526,6 +581,7 @@ class Selection:
     orbit_paths: set[str] = field(default_factory=set)  # handed to plan.py
     core: set[str] = field(default_factory=set)  # conn/ workspace members; "" = whole workspace
     gpui: bool = False  # Desktop workspace on macOS (whole workspace)
+    gpui_scripts: bool = False  # GPUI packaging & Chromium Python suites (offline on Linux)
     server: bool = False  # tools/check.sh groups rust and flows
     server_release: bool = False  # the production musl build
     gateway_api: bool = False  # contracts/check-gateway-api.sh: served document to generated client
@@ -554,6 +610,7 @@ class Selection:
             "conn_core": bool(self.core),
             "conn_core_packages": core,
             "conn_gpui_macos": self.gpui,
+            "conn_gpui_scripts": self.gpui_scripts or self.gpui,
             "conn_server": self.server,
             "conn_server_release": self.server_release,
             "conn_gateway_api": self.gateway_api,
@@ -583,7 +640,7 @@ class Selection:
             jobs.add("tooling")
         if self.macos_ipc:
             jobs.add("macos-ipc")
-        if self.core or self.gpui:
+        if self.core or self.gpui or self.gpui_scripts:
             jobs.add("conn-gpui")
         if self.server:
             jobs.add("conn-server-checks")
@@ -606,7 +663,7 @@ def panel_folders(root: Path) -> list[str]:
 def everything(root: Path, reason: str, *, clean: bool = False) -> Selection:
     """Every check: the reference that a selection is compared with."""
     return Selection(
-        orbit_paths=set(), core={""}, gpui=True, server=True, server_release=True,
+        orbit_paths=set(), core={""}, gpui=True, gpui_scripts=True, server=True, server_release=True,
         gateway_api=True, contracts=True, typescript=True, decode_check=False, panels=set(panel_folders(root)), bundle=True,
         panel_starter=True, overlay=True, conn_docs=True, ios=True, tooling=True,
         macos_ipc=True, static_php=True, gateway_inventory=True, full=[reason], clean=clean,
@@ -619,7 +676,8 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
     if len(paths) > LARGE_DIFF:
         # An import: whatever the paths are, CI definitions among them or not, it runs cold.
         result = everything(root, f"{len(paths)} changed paths (over {LARGE_DIFF})", clean=True)
-        result.orbit_paths = {p for p in paths if not under(p, "conn")}
+        orbit_inc = orbit_included_by(root)
+        result.orbit_paths = {p for p in paths if not under(p, "conn") or p in orbit_inc}
         return result
     loaded = graphs if isinstance(graphs, Graphs) else None
 
@@ -731,6 +789,10 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
 
         # ------------------------------------------------ conn/
         hit = False
+        # An Orbit crate under crates/ that includes this conn/ path at compile time (e.g.
+        # embedded signing/release scripts in orbit-agent) must see it in plan.py too.
+        if path in orbit_included_by(root):
+            result.orbit_paths.add(path)
         # A Rust crate that includes this path at compile time builds and tests again, whatever
         # other rule (a panel's, an inert one) the path also matches.
         for source in sorted(included_by(root).get(path, ())):
@@ -790,10 +852,16 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if path == "conn/apps/gpui/scripts/stage-panels.sh":
             result.panels.update(bundled if bundled is not None else panel_folders(root))
             result.bundle = True
+            result.gpui_scripts = True
+            hit = True
+        if path in GPUI_SCRIPTS:
+            result.gpui_scripts = True
+            surfaced.append(path)
             hit = True
         if path == CHROMIUM_PIN:
-            result.gpui = True
+            result.gpui_scripts = True
             result.tooling = True
+            surfaced.append(path)
             hit = True
         if path.startswith("conn/tools/panel-starter/"):
             result.panel_starter = True

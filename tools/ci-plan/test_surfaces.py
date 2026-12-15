@@ -717,6 +717,55 @@ class SelectorTests(unittest.TestCase):
         jobs = everything(self.root, "").jobs()
         self.assertEqual(jobs, set(surfaces.CHECK_JOBS) - {"rust", "nats", "macos-agent", "docs", "swamp"})
 
+    def test_orbit_embedded_conn_scripts_reach_orbit_paths_and_gpui_scripts_stay_known(self):
+        agent_dir = self.root / "crates/agent/src/macos"
+        agent_dir.mkdir(parents=True)
+        (self.root / "crates/agent/Cargo.toml").write_text('[package]\nname = "orbit-agent"\n')
+        (agent_dir / "polar_release.rs").write_text(
+            'const R: &[u8] = include_bytes!("../../../../conn/apps/ios/scripts/ios_release.py");\n'
+            'const G: &[u8] = include_bytes!("../../../../conn/apps/ios/scripts/ios_guest_build.py");\n'
+        )
+        (agent_dir / "app_sign.rs").write_text(
+            'const M: &[u8] = include_bytes!("../../../../conn/apps/gpui/scripts/mini_sign_chromium_runtime.py");\n'
+        )
+        surfaces._ORBIT_INCLUDES.clear()
+        self.addCleanup(surfaces._ORBIT_INCLUDES.clear)
+
+        for path in ("conn/apps/ios/scripts/ios_release.py", "conn/apps/ios/scripts/ios_guest_build.py"):
+            with self.subTest(path=path):
+                result = self.select(path)
+                self.assertEqual(result.orbit_paths, {path})
+                self.assertTrue(result.ios)
+                self.assertEqual(result.unknown, [])
+
+        mini = self.select("conn/apps/gpui/scripts/mini_sign_chromium_runtime.py")
+        self.assertEqual(mini.orbit_paths, {"conn/apps/gpui/scripts/mini_sign_chromium_runtime.py"})
+        self.assertTrue(mini.gpui_scripts and mini.conn_jobs()["conn_gpui_scripts"])
+        self.assertFalse(mini.gpui or mini.full)
+        self.assertEqual(mini.jobs(), {"conn-gpui"})
+        self.assertEqual(mini.unknown, [])
+
+        # Unembedded GPUI scripts select only conn-gpui scripts (no orbit_paths, no unknown, no macOS build).
+        for path in (
+            "conn/apps/gpui/scripts/bundle-app.sh",
+            "conn/apps/gpui/scripts/test-bundle-app.sh",
+            "conn/apps/gpui/scripts/chromium_runtime.py",
+            "conn/apps/gpui/scripts/test_chromium_runtime.py",
+            "conn/apps/gpui/scripts/test_mini_sign_chromium_runtime.py",
+        ):
+            with self.subTest(gpui_script=path):
+                result = self.select(path)
+                self.assertEqual(result.orbit_paths, set())
+                self.assertTrue(result.gpui_scripts and result.conn_jobs()["conn_gpui_scripts"])
+                self.assertFalse(result.gpui or result.full)
+                self.assertEqual(result.jobs(), {"conn-gpui"})
+                self.assertEqual(result.unknown, [])
+
+        # Unembedded iOS script stays out of orbit_paths.
+        other_ios = self.select("conn/apps/ios/scripts/check_project.py")
+        self.assertEqual(other_ios.orbit_paths, set())
+        self.assertTrue(other_ios.ios)
+
     def test_glob_star_does_not_cross_folders(self):
         self.assertTrue(surfaces.match("conn/README.md", "conn/*.md"))
         self.assertFalse(surfaces.match("conn/crates/a/README.md", "conn/*.md"))

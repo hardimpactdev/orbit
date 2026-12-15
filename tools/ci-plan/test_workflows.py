@@ -442,6 +442,7 @@ class WorkflowTests(unittest.TestCase):
             ("ci.yml", "publish"),
             ("macos-ipc.yml", "swift"),
             ("conn-gpui-checks.yml", "core"),
+            ("conn-gpui-checks.yml", "scripts"),
             ("conn-gpui-checks.yml", "checks"),
             ("conn-ios-checks.yml", "bindings"),
             ("conn-ios-checks.yml", "checks"),
@@ -2129,6 +2130,53 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("apple_deliver_chromium", self.jobs["apple-signing-inputs"]["if"])
         self.assertNotIn("apple_deliver_chromium", self.jobs["publish"]["if"])
 
+    def test_gpui_ci_runs_chromium_python_suites_and_bundle_app_offline_without_official_flag(self):
+        """GPUI CI runs both Chromium Python test suites and test-bundle-app.sh offline on Linux
+        whenever GPUI scripts or GPUI macOS checks run, and never sets CONN_WEB_OFFICIAL_RELEASE
+        (which is restricted to official unsigned release builds in apple-signing-inputs.yml and
+        bundle-app.sh --unsigned-release)."""
+        gpui_wf = load("conn-gpui-checks.yml")
+        gpui_text = (WORKFLOWS / "conn-gpui-checks.yml").read_text()
+        self.assertNotIn("CONN_WEB_OFFICIAL_RELEASE", gpui_text)
+        self.assertIn("scripts", gpui_wf["on"]["workflow_call"]["inputs"])
+        self.assertEqual(
+            self.jobs["plan"]["outputs"]["conn_gpui_scripts"],
+            "${{ steps.plan.outputs.conn_gpui_scripts }}",
+        )
+        self.assertEqual(
+            self.jobs["conn-gpui"]["with"]["scripts"],
+            "${{ needs.plan.outputs.conn_gpui_scripts == 'true' }}",
+        )
+
+        scripts_job = gpui_wf["jobs"]["scripts"]
+        self.assertEqual(scripts_job["runs-on"], "ubuntu-24.04")
+        self.assertEqual(
+            scripts_job["if"],
+            "github.event_name == 'workflow_dispatch' || inputs.scripts || inputs.macos",
+        )
+        steps = {s.get("name"): s for s in scripts_job["steps"]}
+        self.assertIn("Chromium runtime and Mini signing script tests", steps)
+        py_run = steps["Chromium runtime and Mini signing script tests"]["run"]
+        self.assertIn("python3 -I -m unittest discover -s conn/apps/gpui/scripts -p 'test_chromium_runtime.py'", py_run)
+        self.assertIn("python3 -I -m unittest discover -s conn/apps/gpui/scripts -p 'test_mini_sign_chromium_runtime.py'", py_run)
+        self.assertIn("Bundle assembly script tests", steps)
+        self.assertIn("conn/apps/gpui/scripts/test-bundle-app.sh", steps["Bundle assembly script tests"]["run"])
+        self.assertIn("scripts", gpui_wf["jobs"]["checks"]["needs"])
+        checks_env = gpui_wf["jobs"]["checks"]["steps"][0]["env"]
+        self.assertEqual(checks_env["SCRIPTS"], "${{ needs.scripts.result }}")
+        self.assertEqual(
+            checks_env["WANT_SCRIPTS"],
+            "${{ github.event_name == 'workflow_dispatch' || inputs.scripts || inputs.macos }}",
+        )
+
+        # Official unsigned release build in apple-signing-inputs.yml sets CONN_WEB_OFFICIAL_RELEASE=1.
+        asi_wf = load("apple-signing-inputs.yml")
+        build_step = next(
+            s for s in asi_wf["jobs"]["build-commander"]["steps"]
+            if s.get("name") == "Build release conn-app"
+        )
+        self.assertEqual((build_step.get("env") or {}).get("CONN_WEB_OFFICIAL_RELEASE"), "1")
+
     def test_rerun_same_attempt_guards_and_full_rerun_artifact_immutability(self):
         """Partial reruns fail closed with explicit actionable output ('Re-run all jobs') across
         publish, attest-*, and verify-*, while full reruns succeed cleanly using immutable
@@ -2585,7 +2633,12 @@ class WorkflowTests(unittest.TestCase):
                 if pin_status == "pinned" and mutate != "pinned_missing_cef_keys":
                     plist_obj["OrbitCefVersion"] = sample_cef_version
                     plist_obj["OrbitCefArchiveSha256"] = "0" * 64 if mutate == "pinned_wrong_cef_sha" else sample_cef_sha
-                    plist_obj["OrbitCefArchiveBytes"] = str(sample_cef_bytes) if mutate == "pinned_bytes_as_string" else sample_cef_bytes
+                    if mutate == "pinned_bytes_as_string":
+                        plist_obj["OrbitCefArchiveBytes"] = str(sample_cef_bytes)
+                    elif mutate == "pinned_bytes_below_min":
+                        plist_obj["OrbitCefArchiveBytes"] = 139_999_999
+                    else:
+                        plist_obj["OrbitCefArchiveBytes"] = sample_cef_bytes
                 elif pin_status == "unpinned-bootstrap" and mutate == "unpinned_stray_cef_key":
                     plist_obj["OrbitCefVersion"] = sample_cef_version
                 plist_bytes = plistlib.dumps(plist_obj)
@@ -2624,7 +2677,10 @@ class WorkflowTests(unittest.TestCase):
                     "CEF_PIN_STATUS": "bogus" if mutate == "unknown_pin_status" else pin_status,
                     "CEF_VERSION": sample_cef_version if pin_status == "pinned" else "",
                     "CEF_ARCHIVE_SHA256": sample_cef_sha if pin_status == "pinned" else "",
-                    "CEF_ARCHIVE_BYTES": str(sample_cef_bytes) if pin_status == "pinned" else "",
+                    "CEF_ARCHIVE_BYTES": (
+                        "139999999" if mutate == "pinned_bytes_below_min"
+                        else (str(sample_cef_bytes) if pin_status == "pinned" else "")
+                    ),
                     "GH_TOKEN": "stub",
                 }
                 proc = subprocess.run(["bash", "-c", cmd_verify], cwd=work, env=env, capture_output=True, text=True)
@@ -2646,6 +2702,7 @@ class WorkflowTests(unittest.TestCase):
             ("pinned_missing_cef_keys", "pinned"),
             ("pinned_wrong_cef_sha", "pinned"),
             ("pinned_bytes_as_string", "pinned"),
+            ("pinned_bytes_below_min", "pinned"),
             ("unpinned_stray_cef_key", "unpinned-bootstrap"),
             ("unknown_pin_status", "pinned"),
         ):
@@ -2736,6 +2793,7 @@ class WorkflowTests(unittest.TestCase):
             ("bad digest prefix", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": sample_cef_sha}]}, 0),
             ("digest equals upstream tarball", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": f"sha256:{json.loads(pin_file.read_text())['upstream_sha256']}"}]}, 0),
             ("zero size", 200, good_release | {"assets": [good_release["assets"][0] | {"size": 0}]}, 0),
+            ("below min size", 200, good_release | {"assets": [good_release["assets"][0] | {"size": 139_999_999}]}, 0),
             ("oversized asset", 200, good_release | {"assets": [good_release["assets"][0] | {"size": 256 * 1024 * 1024 + 1}]}, 0),
         ):
             with self.subTest(cef_lookup_negative=label):

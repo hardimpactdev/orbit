@@ -795,7 +795,7 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
     unknown = set(selection.unknown)
     older = Base(root, base) if base else None
     try:
-        orbit = _orbit(root, paths, result, current, base, unknown)
+        orbit = _orbit(root, sorted(selection.orbit_paths), result, current, base, unknown)
         _conn(root, paths, result, graph, older, generated_unchanged, unknown)
     finally:
         if older is not None:
@@ -873,7 +873,7 @@ def _orbit(root, paths, result, current, base, unknown):
     survives without core.yaml."""
     workspace = plan.metadata(root)
     folders = sorted(workspace.paths.values(), key=len, reverse=True)
-    orbit_paths = [p for p in paths if not surfaces.under(p, "conn")]
+    orbit_paths = list(paths)
     attributed = defaultdict(set)
     releases = set()
     per_path = len(orbit_paths) <= PER_PATH_LIMIT

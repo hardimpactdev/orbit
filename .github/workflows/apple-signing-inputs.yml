@@ -841,6 +841,8 @@ jobs:
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
       - name: Build release conn-app
+        env:
+          CONN_WEB_OFFICIAL_RELEASE: "1"
         run: cargo build --locked --release -p conn-app --bin conn-app
 
       - name: Resolve pinned Chromium release metadata
@@ -936,8 +938,11 @@ jobs:
           if digest_match.group(1) == pin["upstream_sha256"]:
               raise SystemExit(f"Fixed Chromium release {tag}: asset {asset_name} digest must not match unsigned upstream tarball sha256")
           size = asset.get("size")
-          if isinstance(size, bool) or not isinstance(size, int) or size <= 0 or size > 256 * 1024 * 1024:
-              raise SystemExit(f"Fixed Chromium release {tag}: asset {asset_name} invalid byte size ({size!r})")
+          if isinstance(size, bool) or not isinstance(size, int) or size < 140_000_000 or size > 256 * 1024 * 1024:
+              raise SystemExit(
+                  f"Fixed Chromium release {tag}: asset {asset_name} byte size {size!r} "
+                  f"outside allowed range [140000000, {256 * 1024 * 1024}]"
+              )
 
           emit("pinned", cef_version, digest_match.group(1), str(size))
           PY
@@ -1233,6 +1238,8 @@ jobs:
                       or isinstance(val_bytes, bool)
                       or not isinstance(val_bytes, int)
                       or val_bytes != int(cef_archive_bytes)
+                      or val_bytes < 140_000_000
+                      or val_bytes > 256 * 1024 * 1024
                   ):
                       raise SystemExit(f"{zip_name}: Info.plist OrbitCef* metadata mismatch")
               elif cef_pin_status == "unpinned-bootstrap":

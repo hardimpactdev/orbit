@@ -53,6 +53,7 @@ jobs:
       conn_core: ${{ steps.plan.outputs.conn_core }}
       conn_core_packages: ${{ steps.plan.outputs.conn_core_packages }}
       conn_gpui_macos: ${{ steps.plan.outputs.conn_gpui_macos }}
+      conn_gpui_scripts: ${{ steps.plan.outputs.conn_gpui_scripts }}
       conn_gateway_api: ${{ steps.plan.outputs.conn_gateway_api }}
       conn_contracts: ${{ steps.plan.outputs.conn_contracts }}
       conn_typescript: ${{ steps.plan.outputs.conn_typescript }}
@@ -570,6 +571,7 @@ jobs:
       core: ${{ needs.plan.outputs.conn_core == 'true' }}
       core_packages: ${{ needs.plan.outputs.conn_core_packages }}
       macos: ${{ needs.plan.outputs.conn_gpui_macos == 'true' }}
+      scripts: ${{ needs.plan.outputs.conn_gpui_scripts == 'true' }}
       cold: ${{ needs.plan.outputs.clean == 'true' }}
 
   conn-server-checks:

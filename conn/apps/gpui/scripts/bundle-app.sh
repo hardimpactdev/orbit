@@ -175,6 +175,9 @@ if [[ "$UNSIGNED" == "1" ]]; then
     if [[ ! "$CEF_ARCHIVE_BYTES" =~ $POS_INT_PATTERN ]]; then
       die "--cef-archive-bytes '$CEF_ARCHIVE_BYTES' must be a positive integer byte size"
     fi
+    if (( CEF_ARCHIVE_BYTES < 140000000 || CEF_ARCHIVE_BYTES > 268435456 )); then
+      die "--cef-archive-bytes '$CEF_ARCHIVE_BYTES' must be between 140000000 and 268435456 bytes"
+    fi
     CEF_PIN_PRESENT=1
   fi
   if [[ -n "$OUT_DIR" ]]; then
@@ -316,7 +319,7 @@ if [[ "$UNSIGNED" == "1" ]]; then
     cargo build --locked --release
     -p conn-web --bin conn-cef-helper
   )
-  (cd "$ROOT" && "${CEF_HELPER_BUILD[@]}") || {
+  (cd "$ROOT" && CONN_WEB_OFFICIAL_RELEASE=1 "${CEF_HELPER_BUILD[@]}") || {
     echo "failed to build release CEF helper (conn-cef-helper): ${CEF_HELPER_BUILD[*]}" >&2
     exit 1
   }
@@ -408,6 +411,9 @@ if [[ "$UNSIGNED" == "1" ]]; then
   fi
   exit 0
 fi
+
+# Dev/local signed mode must never compile with the official release marker.
+unset CONN_WEB_OFFICIAL_RELEASE
 
 # Build every prerequisite before touching the bundle, so a failed build leaves a working app.
 PANEL_CACHE="$ROOT/target/$PROFILE/bundled-panels"
