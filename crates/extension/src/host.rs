@@ -731,6 +731,13 @@ pub trait Host: Transactions {
         id: i64,
         image: String,
     ) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    /// Reconciles an existing node-owned Docker Process against the owning extension's typed spec,
+    /// returning `None` when the stored spec already matches and no node action is needed.
+    fn process_reconcile_docker(
+        &self,
+        id: i64,
+        process: DockerProcess,
+    ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
     /// Destroys a node-owned Process using the core Process family.
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// The runtime state of a node-owned Docker Process, read directly from the node.

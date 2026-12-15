@@ -126,6 +126,7 @@ impl Workload {
                 files,
                 host_network: true,
                 host_inspection: None,
+                healthcheck_command: None,
             }),
         }
     }
