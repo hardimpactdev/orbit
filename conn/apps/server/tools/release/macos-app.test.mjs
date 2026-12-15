@@ -20,6 +20,11 @@ const V = "0.7.7";
 const SHA = "a".repeat(40);
 const REPO = "hardimpactdev/orbit";
 const N = R.names(V);
+const SDK_MJS_REL = "Contents/Resources/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs";
+const SDK_MJS_BYTES = Buffer.from(
+  "#!/usr/bin/env node\n// (c) Anthropic PBC.\nexport function query() { return null; }\n",
+  "utf8",
+);
 
 // Minimal thin arm64 Mach-O header (MH_MAGIC_64 + CPU_TYPE_ARM64), matching app_sign.rs.
 const ARM64_MACHO = Buffer.concat([Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]), Buffer.alloc(56)]);
@@ -98,8 +103,13 @@ function setupFixture(t, {
   writeFile(NodePath.join(sdk, "package-lock.json"), '{"lockfileVersion":3}\n', 0o644);
   writeFile(NodePath.join(sdk, ".npmrc"), "omit=optional\n", 0o644);
   const pkg = NodePath.join(sdk, "node_modules/@anthropic-ai/claude-agent-sdk");
-  writeFile(NodePath.join(pkg, "package.json"), '{"name":"@anthropic-ai/claude-agent-sdk","version":"0.3.321","main":"sdk.mjs"}\n', 0o644);
-  writeFile(NodePath.join(pkg, "sdk.mjs"), "export function query() { return null; }\n", 0o644);
+  writeFile(
+    NodePath.join(pkg, "package.json"),
+    '{"name":"@anthropic-ai/claude-agent-sdk","version":"0.3.321","type":"module","main":"sdk.mjs"}\n',
+    0o644,
+  );
+  writeFile(NodePath.join(pkg, "sdk.mjs"), SDK_MJS_BYTES, 0o644);
+  writeFile(NodePath.join(pkg, "bridge.mjs"), "// (c) Anthropic PBC.\nexport function bridge() {}\n", 0o644);
   writeFile(NodePath.join(pkg, "sdk-tools.d.ts"), "export type Tool = unknown;\n", 0o644);
   sdkMutate?.({ fromDir, sdk, pkg, iconFile, outDir });
 
@@ -290,15 +300,18 @@ test("macos-app.sh --unsigned: normalizes spurious +x on SDK resources, writable
       iconMode: 0o660,
       sdkMutate: ({ sdk, pkg, outDir }) => {
         // Reproduce real-world incompatibilities:
-        // 1) +x on non-executable SDK resources (npm tarball 0755 on sdk.mjs / index.mjs / package.json)
-        NodeFS.chmodSync(NodePath.join(pkg, "sdk.mjs"), 0o755);
+        // 1) non-executable @anthropic-ai/claude-agent-sdk/sdk.mjs with #!/usr/bin/env node header
+        //    (real package is 0644; also test normalizing non-exec 0660 under umask 0077)
+        NodeFS.chmodSync(NodePath.join(pkg, "sdk.mjs"), umaskCmd === "0077" ? 0o660 : 0o644);
+        // 2) spurious +x on plain non-shebang SDK resources (bridge.mjs / index.mjs / package.json)
+        NodeFS.chmodSync(NodePath.join(pkg, "bridge.mjs"), 0o755);
         NodeFS.chmodSync(NodePath.join(sdk, "index.mjs"), 0o755);
         NodeFS.chmodSync(NodePath.join(pkg, "package.json"), 0o775);
-        // 2) setgid + group-writable directory and unreadable-by-other file
+        // 3) setgid + group-writable directory and unreadable-by-other file
         NodeFS.chmodSync(sdk, 0o2770);
         NodeFS.chmodSync(NodePath.join(sdk, "drivers/claude.mjs"), 0o660);
         NodeFS.chmodSync(NodePath.join(pkg, "sdk-tools.d.ts"), 0o600);
-        // 3) setgid on $out itself (e.g. shared group workspace)
+        // 4) setgid on $out itself (e.g. shared group workspace)
         NodeFS.mkdirSync(outDir, { recursive: true });
         NodeFS.chmodSync(outDir, 0o2775);
       },
@@ -332,10 +345,25 @@ test("macos-app.sh --unsigned: normalizes spurious +x on SDK resources, writable
 
     // Every app_sign.rs requirement passes on the exact manifest-bound ZIP without repacking.
     const { members } = assertAppSignCompliant(zipPath, { version: V, commit: SHA });
+    // Permitted non-executable sdk.mjs preserves its exact bytes (including #!/usr/bin/env node) at mode 0644.
+    const stagedSdkMjs = NodeFS.readFileSync(NodePath.join(appDir, SDK_MJS_REL));
+    NodeAssert.deepEqual(stagedSdkMjs, SDK_MJS_BYTES);
+    const zipSdkMjs = members.find((m) => m.path === `${R.BUNDLE_NAME}/${SDK_MJS_REL}`);
+    NodeAssert.ok(zipSdkMjs, "sdk.mjs missing from unsigned ZIP");
+    NodeAssert.equal(zipSdkMjs.mode, 0o644);
+    NodeAssert.deepEqual(zipSdkMjs.data, SDK_MJS_BYTES);
     const manifest = JSON.parse(NodeFS.readFileSync(manifestPath, "utf8"));
     NodeAssert.equal(manifest.bundle.identifier, R.BUNDLE_ID);
     NodeAssert.equal(manifest.bundle.shortVersion, V);
     NodeAssert.equal(manifest.bundle.commit, SHA);
+    const manifestSdkMjs = manifest.entries.find((e) => e.path === `${R.BUNDLE_NAME}/${SDK_MJS_REL}`);
+    NodeAssert.deepEqual(manifestSdkMjs, {
+      path: `${R.BUNDLE_NAME}/${SDK_MJS_REL}`,
+      type: "file",
+      mode: 0o644,
+      size: SDK_MJS_BYTES.length,
+      sha256: R.sha256(SDK_MJS_BYTES),
+    });
 
     // Simulated signing of that exact ZIP (adding _CodeSignature + signature bytes on conn-server)
     // matches the manifest with zero mode drift.
@@ -360,12 +388,26 @@ test("macos-app.sh --unsigned: refuses real executable content instead of stripp
   const cases = [
     ["Mach-O with +x", ({ pkg }) => writeFile(NodePath.join(pkg, "claude"), ARM64_MACHO, 0o755), /Mach-O/],
     ["Mach-O without +x", ({ pkg }) => writeFile(NodePath.join(pkg, "claude"), ARM64_MACHO, 0o644), /Mach-O/],
+    ["Mach-O at sdk.mjs path", ({ pkg }) => writeFile(NodePath.join(pkg, "sdk.mjs"), ARM64_MACHO, 0o644), /Mach-O/],
     ["Fat Mach-O", ({ pkg }) => writeFile(NodePath.join(pkg, "universal"), FAT_MACHO, 0o755), /Mach-O/],
     ["ELF binary with +x", ({ pkg }) => writeFile(NodePath.join(pkg, "rg"), ELF_BIN, 0o755), /ELF/],
     ["PE binary", ({ pkg }) => writeFile(NodePath.join(pkg, "tool.bin"), PE_BIN, 0o755), /PE/],
     ["dylib", ({ pkg }) => writeFile(NodePath.join(pkg, "libnative.dylib"), "placeholder", 0o644), /shared library/],
     ["so", ({ pkg }) => writeFile(NodePath.join(pkg, "native.so"), "placeholder", 0o644), /shared library/],
     ["node addon", ({ pkg }) => writeFile(NodePath.join(pkg, "addon.node"), "placeholder", 0o644), /shared library/],
+    ["sdk.mjs with +x (0755)", ({ pkg }) => NodeFS.chmodSync(NodePath.join(pkg, "sdk.mjs"), 0o755), /executable script.*mode 755/],
+    ["sdk.mjs with user +x (0744)", ({ pkg }) => NodeFS.chmodSync(NodePath.join(pkg, "sdk.mjs"), 0o744), /executable script.*mode 744/],
+    ["sdk.mjs with group +x (0654)", ({ pkg }) => NodeFS.chmodSync(NodePath.join(pkg, "sdk.mjs"), 0o654), /executable script.*mode 654/],
+    ["sdk.mjs with other +x (0645)", ({ pkg }) => NodeFS.chmodSync(NodePath.join(pkg, "sdk.mjs"), 0o645), /executable script.*mode 645/],
+    ["sdk.mjs with wrong shebang (sh)", ({ pkg }) => writeFile(NodePath.join(pkg, "sdk.mjs"), "#!/bin/sh\necho hi\n", 0o644), /executable script.*header/],
+    ["sdk.mjs with wrong shebang (bash)", ({ pkg }) => writeFile(NodePath.join(pkg, "sdk.mjs"), "#!/usr/bin/env bash\necho hi\n", 0o644), /executable script.*header/],
+    ["sdk.mjs with node shebang args", ({ pkg }) => writeFile(NodePath.join(pkg, "sdk.mjs"), "#!/usr/bin/env node --eval 1\nexport {};\n", 0o644), /executable script.*header/],
+    ["sdk.mjs with CRLF node shebang", ({ pkg }) => writeFile(NodePath.join(pkg, "sdk.mjs"), "#!/usr/bin/env node\r\nexport {};\n", 0o644), /executable script.*header/],
+    ["sdk.mjs with bare node shebang (no LF)", ({ pkg }) => writeFile(NodePath.join(pkg, "sdk.mjs"), "#!/usr/bin/env node", 0o644), /executable script.*header/],
+    ["non-exec node shebang at unexpected sdk-host/index.mjs", ({ sdk }) => writeFile(NodePath.join(sdk, "index.mjs"), "#!/usr/bin/env node\n// entry\n", 0o644), /executable script/],
+    ["non-exec node shebang at unexpected sibling bridge.mjs", ({ pkg }) => writeFile(NodePath.join(pkg, "bridge.mjs"), "#!/usr/bin/env node\nexport {};\n", 0o644), /executable script/],
+    ["non-exec node shebang at unexpected package", ({ sdk }) => writeFile(NodePath.join(sdk, "node_modules/other-pkg/sdk.mjs"), "#!/usr/bin/env node\nexport {};\n", 0o644), /executable script/],
+    ["non-exec node shebang at wrong-case SDK.MJS", ({ pkg }) => { NodeFS.rmSync(NodePath.join(pkg, "sdk.mjs")); writeFile(NodePath.join(pkg, "SDK.MJS"), SDK_MJS_BYTES, 0o644); }, /executable script/],
     ["shebang shell script", ({ sdk }) => writeFile(NodePath.join(sdk, "build-sea.sh"), "#!/usr/bin/env bash\necho hi\n", 0o755), /executable script/],
     ["shebang node CLI script", ({ pkg }) => writeFile(NodePath.join(pkg, "cli.js"), "#!/usr/bin/env node\nconsole.log(1)\n", 0o755), /executable script/],
     ["shebang script even without +x", ({ pkg }) => writeFile(NodePath.join(pkg, "run.sh"), "#!/bin/sh\necho hi\n", 0o644), /executable script/],

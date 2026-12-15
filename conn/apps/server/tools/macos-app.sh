@@ -153,6 +153,12 @@ FORBIDDEN_NATIVE_SUFFIXES = (".dylib", ".so", ".node", ".exe", ".dll")
 FORBIDDEN_EXEC_SCRIPT_SUFFIXES = (
     ".sh", ".bash", ".zsh", ".csh", ".ksh", ".command", ".tool", ".py", ".rb", ".pl", ".bat", ".cmd",
 )
+# Lockfile-verified @anthropic-ai/claude-agent-sdk ships sdk.mjs at mode 0644 with a
+# `#!/usr/bin/env node` header as an imported ES module (no npm bin). Permit only that
+# exact non-executable path with that exact header, preserving its bytes verbatim.
+ALLOWED_NON_EXEC_SHEBANG_MODULES = {
+    "Contents/Resources/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs": b"#!/usr/bin/env node\n",
+}
 REQUIRED_FILES = (
     "Contents/Info.plist",
     "Contents/MacOS/conn-server",
@@ -257,7 +263,13 @@ def walk(dir_bytes, rel_prefix):
                     if any(lower.endswith(ext) for ext in FORBIDDEN_NATIVE_SUFFIXES):
                         fail(f"unexpected native binary or shared library outside signing policy: {rel}")
                     if hdr[:2] == b"#!":
-                        fail(f"unexpected executable script (#!) outside signing policy: {rel}")
+                        allowed_hdr = ALLOWED_NON_EXEC_SHEBANG_MODULES.get(rel)
+                        if allowed_hdr is None:
+                            fail(f"unexpected executable script (#!) outside signing policy: {rel}")
+                        if mode & 0o111:
+                            fail(f"unexpected executable script (#! with mode {mode:o}) outside signing policy: {rel}")
+                        if not hdr.startswith(allowed_hdr):
+                            fail(f"unexpected executable script (#! header) outside signing policy: {rel}")
                     if (mode & 0o111) and any(lower.endswith(ext) for ext in FORBIDDEN_EXEC_SCRIPT_SUFFIXES):
                         fail(f"unexpected executable script outside signing policy: {rel}")
                     non_exec_files.append(full_bytes)
