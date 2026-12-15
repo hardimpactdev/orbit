@@ -876,6 +876,7 @@ fn offer(
         &operation,
         &secrets,
         Some(&ctx.roles),
+        &ctx.running,
     )?;
     let ticket = Ticket {
         port,
@@ -1020,6 +1021,33 @@ fn claim(ctx: &Context, p: &Plan, cleanup: bool) -> Result<Claim, ActionError> {
         return Err(invalid());
     }
     Ok(guard)
+}
+
+/// Opens a source relay as an Offer does, admitting streams to the Incus socket at `incus`.
+#[cfg(test)]
+pub(in crate::executor) fn test_relay(
+    running: &crate::executor::bus::Running,
+    incus: std::path::PathBuf,
+    listener: std::net::TcpListener,
+    peer: Ipv4Addr,
+    id: uuid::Uuid,
+    operation: &str,
+    secrets: &BTreeMap<String, String>,
+) -> Result<(String, u16), ActionError> {
+    relay::TEST_INCUS.with(|p| *p.borrow_mut() = Some(incus));
+    let opened = relay::open(listener, peer, id, operation, secrets, None, running);
+    relay::TEST_INCUS.with(|p| *p.borrow_mut() = None);
+    opened
+}
+
+/// Stops a source relay as a Finish (`Some(operation)`) or a Cleanup (`None`) does.
+#[cfg(test)]
+pub(in crate::executor) fn test_close(
+    ctx: &Context,
+    id: uuid::Uuid,
+    operation: Option<&str>,
+) -> Result<(), ActionError> {
+    relay::close(&ctx.roles, id, operation)
 }
 
 #[cfg(test)]

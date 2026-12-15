@@ -42,6 +42,8 @@ pub(super) mod publish;
 mod release;
 mod replica;
 pub(super) use replica::run as replicate;
+#[cfg(test)]
+pub(in crate::executor) use replica::{test_close, test_relay};
 pub mod render;
 mod source;
 mod step_command;
