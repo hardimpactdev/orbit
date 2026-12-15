@@ -55,7 +55,8 @@ use super::APPROVED_STATION_PROOF;
 use crate::AppState;
 use crate::github::release::{
     ArtifactDownloadError, DownloadedArtifactZip, ProductDiscovery, SigningInspection,
-    SigningProduct, SigningVerificationError, VerifiedCiSigningInput,
+    SigningProduct, SigningSettledWatermarks, SigningVerificationError, SigningWatermark,
+    VerifiedCiSigningInput,
 };
 
 /// Audit command recorded in `activities` for every automatic macOS signing reconciliation outcome.
@@ -166,6 +167,166 @@ pub(crate) fn is_recoverable_environment_error(code: Option<&str>) -> bool {
         code,
         Some(error_code::SESSION_UNAVAILABLE | error_code::IDENTITY_UNAVAILABLE)
     )
+}
+
+/// True ONLY for transient transport, storage, or timeout errors that can occur strictly BEFORE a
+/// keyed signing `Operation` is admitted into `operation_idempotency_keys` (such as NATS object
+/// upload failure, out-bucket preparation failure, or pre-admission transfer timeout).
+///
+/// Callers MUST verify `idb::find(caller_scope, action::MACOS_APP_SIGN, key).is_none()` before
+/// retrying so post-admission or ambiguous failures NEVER re-dispatch.
+#[must_use]
+pub(crate) fn is_retryable_pre_admission_error(err: &SignError) -> bool {
+    matches!(
+        err,
+        SignError::TransferFailed {
+            code: error_code::INPUT_UNAVAILABLE
+                | error_code::OUTPUT_UNAVAILABLE
+                | error_code::OUTPUT_FAILED,
+            ..
+        } | SignError::TimedOut(_)
+    )
+}
+
+#[must_use]
+fn is_retryable_pre_admission_code(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some(
+            error_code::INPUT_UNAVAILABLE
+                | error_code::OUTPUT_UNAVAILABLE
+                | error_code::OUTPUT_FAILED
+                | "operation.timed_out"
+        )
+    )
+}
+
+/// Queries SQLite `activities` + `operations` for each product's newest settled `(source_commit,
+/// run_id, run_attempt)` watermark so `inspect_signing_inputs_since` stops scanning settled
+/// history on every wake while still inspecting strictly newer runs/attempts on the watermark
+/// commit itself.
+pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<SigningSettledWatermarks> {
+    let caller_scope = hub_caller(gateway)
+        .await
+        .ok()
+        .map(|caller| caller.idempotency_scope);
+    Ok(SigningSettledWatermarks {
+        agent_station: latest_settled_watermark(
+            caller_scope.as_deref(),
+            SigningProduct::AgentStation,
+        )
+        .await?,
+        darwin_technician: latest_settled_watermark(
+            caller_scope.as_deref(),
+            SigningProduct::DarwinTechnician,
+        )
+        .await?,
+    })
+}
+
+async fn latest_settled_watermark(
+    caller_scope: Option<&str>,
+    product: SigningProduct,
+) -> db::Result<Option<SigningWatermark>> {
+    let rows = db::sql(
+        "SELECT json_extract(properties, '$.source_commit'),
+                json_extract(properties, '$.run_id'),
+                json_extract(properties, '$.run_attempt'),
+                json_extract(properties, '$.outcome'),
+                json_extract(properties, '$.idempotency_key'),
+                operation_id,
+                error_code,
+                coalesce(json_extract(properties, '$.recovery_exhausted'), 0)
+         FROM activities
+         WHERE command = ?1
+           AND target_type = 'macos_signing'
+           AND json_extract(properties, '$.product') = ?2
+           AND json_extract(properties, '$.outcome') IN ('signed', 'replayed', 'conflict', 'failed')
+           AND json_extract(properties, '$.source_commit') IS NOT NULL
+           AND json_extract(properties, '$.run_id') IS NOT NULL
+           AND json_extract(properties, '$.run_attempt') IS NOT NULL
+         ORDER BY id DESC
+         LIMIT 10",
+    )?
+    .bind(AUDIT_COMMAND)
+    .bind(product.id())
+    .select()
+    .await?;
+
+    for row in rows {
+        let source_commit: Option<String> = row.try_get(0)?;
+        let run_id: Option<i64> = row.try_get(1)?;
+        let run_attempt: Option<i64> = row.try_get(2)?;
+        let outcome: Option<String> = row.try_get(3)?;
+        let recorded_key: Option<String> = row.try_get(4)?;
+        let operation_id: Option<String> = row.try_get(5)?;
+        let err_code: Option<String> = row.try_get(6)?;
+        let recovery_exhausted: i64 = row.try_get(7)?;
+
+        let (Some(source_commit), Some(run_id), Some(run_attempt), Some(outcome)) =
+            (source_commit, run_id, run_attempt, outcome)
+        else {
+            continue;
+        };
+        if !is_valid_source_commit(&source_commit) || run_id <= 0 {
+            continue;
+        }
+        let Ok(run_attempt) = u32::try_from(run_attempt) else {
+            continue;
+        };
+        if run_attempt == 0 {
+            continue;
+        }
+
+        match outcome.as_str() {
+            "signed" | "replayed" => {
+                let (Some(scope), Some(key)) = (caller_scope, recorded_key.as_deref()) else {
+                    continue;
+                };
+                let Some(rec) = idb::find(scope, action::MACOS_APP_SIGN, key).await? else {
+                    continue;
+                };
+                let Some(op) = db::get_operation(rec.operation_id).await? else {
+                    continue;
+                };
+                if op.status == Status::Succeeded {
+                    return Ok(Some(SigningWatermark {
+                        source_commit,
+                        run_id,
+                        run_attempt,
+                    }));
+                }
+            }
+            "failed"
+                if operation_id.is_none()
+                    && recovery_exhausted == 0
+                    && is_retryable_pre_admission_code(err_code.as_deref()) =>
+            {
+                // Pre-admission transient failures without a keyed Operation are recoverable, not
+                // settled watermarks.
+                if let (Some(scope), Some(key)) = (caller_scope, recorded_key.as_deref())
+                    && idb::find(scope, action::MACOS_APP_SIGN, key)
+                        .await?
+                        .is_some()
+                {
+                    return Ok(Some(SigningWatermark {
+                        source_commit,
+                        run_id,
+                        run_attempt,
+                    }));
+                }
+            }
+            "conflict" | "failed" => {
+                return Ok(Some(SigningWatermark {
+                    source_commit,
+                    run_id,
+                    run_attempt,
+                }));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 /// Derives the Hub-private retained signing storage root adjacent to `ORBIT_DB`.
@@ -1260,7 +1421,7 @@ enum PreDownloadSlotState {
     InProgress,
     /// Prior slot(s) failed with a recoverable environmental refusal and cooldown has elapsed;
     /// ready to spend the next recovery slot after verifying fleet readiness and byte match.
-    ReadyForRecovery,
+    ReadyForRecovery { next_attempt: u32 },
     /// Prior slot failed with a recoverable environmental refusal and cooldown has not elapsed yet.
     CoolingDown {
         last_attempt: u32,
@@ -1370,7 +1531,7 @@ async fn peek_slot_state(
         });
     }
 
-    Ok(PreDownloadSlotState::ReadyForRecovery)
+    Ok(PreDownloadSlotState::ReadyForRecovery { next_attempt })
 }
 
 async fn resolve_signing_slot(
@@ -1543,7 +1704,13 @@ where
     }
 
     // Inspect existing slots BEFORE downloading or spending a fresh one-use signing key.
-    match peek_slot_state(&hub.idempotency_scope, candidate, recovery).await? {
+    let active_pre_admission_key = match peek_slot_state(
+        &hub.idempotency_scope,
+        candidate,
+        recovery,
+    )
+    .await?
+    {
         PreDownloadSlotState::InProgress => return Ok(CandidateOutcome::WaitForMiniSigning),
         PreDownloadSlotState::CoolingDown {
             last_attempt,
@@ -1588,7 +1755,23 @@ where
             .await?;
             return Ok(CandidateOutcome::Done);
         }
-        PreDownloadSlotState::Fresh | PreDownloadSlotState::ReadyForRecovery => {
+        slot @ (PreDownloadSlotState::Fresh | PreDownloadSlotState::ReadyForRecovery { .. }) => {
+            let expected_key = match slot {
+                PreDownloadSlotState::Fresh => primary_key.clone(),
+                PreDownloadSlotState::ReadyForRecovery { next_attempt } => {
+                    slot_idempotency_key(candidate.product, &candidate.source_commit, next_attempt)
+                }
+                _ => unreachable!(),
+            };
+            if let Some(deadline) = pending_pre_admission_retry_cooldown(
+                &hub.idempotency_scope,
+                candidate,
+                &expected_key,
+            )
+            .await?
+            {
+                return Ok(CandidateOutcome::RetryAfter(deadline));
+            }
             // Capture `mini`'s presence snapshot before readiness checks so `WaitForMiniPresence`
             // has zero race window if `mini` changes state concurrently.
             let presence = snapshot_mini_presence(gateway);
@@ -1647,12 +1830,14 @@ where
                     return Ok(CandidateOutcome::Done);
                 }
             }
+            expected_key
         }
         PreDownloadSlotState::VerifyExisting => {
             // Existing succeeded or terminally failed slot: download and verify locally so
             // replays and changed-bytes conflict checks work even if `mini` is offline.
+            primary_key.clone()
         }
-    }
+    };
 
     let storage_root = match retention_storage_root(database_path) {
         Ok(root) => root,
@@ -1681,6 +1866,19 @@ where
     .await
     .map_err(|err| laravel::Error::msg(format!("prepare private signing dirs: {err}")))?;
     if let Err(err) = prep_result {
+        if let Some(outcome) = handle_pre_admission_retryable(
+            &hub.idempotency_scope,
+            candidate,
+            &active_pre_admission_key,
+            None,
+            None,
+            &err,
+            recovery,
+        )
+        .await?
+        {
+            return Ok(outcome);
+        }
         record_sign_error(candidate, &primary_key, None, None, &err).await?;
         return Ok(CandidateOutcome::Done);
     }
@@ -1935,6 +2133,19 @@ where
             }
         }
         Err(err) => {
+            if let Some(outcome) = handle_pre_admission_retryable(
+                &hub.idempotency_scope,
+                candidate,
+                &key,
+                Some((&input_sha256, input_bytes)),
+                release_version.as_deref(),
+                &err,
+                recovery,
+            )
+            .await?
+            {
+                return Ok(outcome);
+            }
             record_sign_error(
                 candidate,
                 &key,
@@ -1948,6 +2159,211 @@ where
     }
 }
 
+async fn pending_pre_admission_retry_cooldown(
+    caller_scope: &str,
+    candidate: &VerifiedCiSigningInput,
+    key: &str,
+) -> db::Result<Option<Instant>> {
+    if idb::find(caller_scope, action::MACOS_APP_SIGN, key)
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let target_id = format!("{}:{}", candidate.product.id(), candidate.source_commit);
+    let next_retry_raw: Option<String> = db::sql(
+        "SELECT json_extract(properties, '$.next_retry_at')
+         FROM activities
+         WHERE command = ?1
+           AND target_type = 'macos_signing'
+           AND target_id = ?2
+           AND json_extract(properties, '$.run_id') = ?3
+           AND json_extract(properties, '$.run_attempt') = ?4
+           AND json_extract(properties, '$.artifact_id') = ?5
+           AND json_extract(properties, '$.artifact_digest_sha256') = ?6
+           AND json_extract(properties, '$.idempotency_key') = ?7
+           AND json_extract(properties, '$.outcome') = 'recoverable'
+           AND coalesce(json_extract(properties, '$.pre_admission'), 0) = 1
+         ORDER BY id DESC
+         LIMIT 1",
+    )?
+    .bind(AUDIT_COMMAND)
+    .bind(&target_id)
+    .bind(candidate.run_id)
+    .bind(i64::from(candidate.run_attempt))
+    .bind(candidate.artifact_id)
+    .bind(candidate.artifact_digest_sha256.as_str())
+    .bind(key)
+    .scalar()
+    .await?;
+
+    let Some(next_retry_raw) = next_retry_raw else {
+        return Ok(None);
+    };
+    let Ok(next_retry_at) = DateTime::parse_from_rfc3339(&next_retry_raw) else {
+        return Ok(None);
+    };
+    let next_retry_at = next_retry_at.with_timezone(&Utc);
+    let now = Utc::now();
+    if now < next_retry_at {
+        let remaining = (next_retry_at - now)
+            .to_std()
+            .unwrap_or(Duration::from_millis(1));
+        return Ok(Some(Instant::now() + remaining));
+    }
+    Ok(None)
+}
+
+async fn handle_pre_admission_retryable(
+    caller_scope: &str,
+    candidate: &VerifiedCiSigningInput,
+    key: &str,
+    input: Option<(&Sha256Hex, u64)>,
+    release_version: Option<&str>,
+    err: &SignError,
+    recovery: RecoveryPolicy,
+) -> db::Result<Option<CandidateOutcome>> {
+    if !is_retryable_pre_admission_error(err) {
+        return Ok(None);
+    }
+    // Never retry if a keyed Operation was already admitted into SQLite — post-admission or
+    // ambiguous failures (including timeouts or lost replies) MUST stay strictly terminal.
+    if idb::find(caller_scope, action::MACOS_APP_SIGN, key)
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
+
+    let target_id = format!("{}:{}", candidate.product.id(), candidate.source_commit);
+    let prior_attempts: i64 = db::sql(
+        "SELECT count(*)
+         FROM activities
+         WHERE command = ?1
+           AND target_type = 'macos_signing'
+           AND target_id = ?2
+           AND json_extract(properties, '$.run_id') = ?3
+           AND json_extract(properties, '$.run_attempt') = ?4
+           AND json_extract(properties, '$.artifact_id') = ?5
+           AND json_extract(properties, '$.artifact_digest_sha256') = ?6
+           AND json_extract(properties, '$.idempotency_key') = ?7
+           AND json_extract(properties, '$.outcome') = 'recoverable'
+           AND coalesce(json_extract(properties, '$.pre_admission'), 0) = 1",
+    )?
+    .bind(AUDIT_COMMAND)
+    .bind(&target_id)
+    .bind(candidate.run_id)
+    .bind(i64::from(candidate.run_attempt))
+    .bind(candidate.artifact_id)
+    .bind(candidate.artifact_digest_sha256.as_str())
+    .bind(key)
+    .scalar()
+    .await?
+    .unwrap_or(0);
+
+    let retry_number = u32::try_from(prior_attempts.max(0))
+        .unwrap_or(u32::MAX)
+        .saturating_add(1);
+    let msg = orbit_redact::redact_credentials(&err.to_string());
+
+    if retry_number <= recovery.max_recovery_attempts {
+        let delay = recovery.delay_for_retry(retry_number);
+        let next_retry_at = Utc::now() + chrono_duration(delay);
+        tracing::warn!(
+            product = candidate.product.id(),
+            commit = %candidate.source_commit,
+            run_id = candidate.run_id,
+            run_attempt = candidate.run_attempt,
+            artifact_id = candidate.artifact_id,
+            idempotency_key = key,
+            error_code = err.code(),
+            attempt = retry_number,
+            max_recovery_attempts = recovery.max_recovery_attempts,
+            next_retry_at = %next_retry_at.to_rfc3339(),
+            %msg,
+            "pre-admission transient signing failure before keyed Operation; scheduling bounded retry with identical key"
+        );
+        let mut props =
+            ci_evidence_properties(candidate, key, "recoverable", input, release_version);
+        if let Some(map) = props.as_object_mut() {
+            map.insert("pre_admission".into(), Value::Bool(true));
+            map.insert("attempt".into(), Value::Number(retry_number.into()));
+            map.insert(
+                "max_recovery_attempts".into(),
+                Value::Number(recovery.max_recovery_attempts.into()),
+            );
+            map.insert(
+                "next_retry_at".into(),
+                Value::String(next_retry_at.to_rfc3339()),
+            );
+        }
+        activities::insert(&NewActivity {
+            request_id: Uuid::new_v4().to_string(),
+            command: AUDIT_COMMAND.into(),
+            method: "SYSTEM".into(),
+            path: AUDIT_PATH.into(),
+            status: "failed",
+            http_status: Some(err.http_status().as_u16()),
+            error_code: Some(err.code().to_owned()),
+            message: Some(msg),
+            caller_node: None,
+            caller_ip: None,
+            target_node: Some(SIGNING_HOST.into()),
+            target_type: Some("macos_signing".into()),
+            target_id: Some(target_id),
+            operation_id: None,
+            duration_ms: 0,
+            properties: props,
+            created_at: Utc::now(),
+        })
+        .await?;
+        return Ok(Some(CandidateOutcome::RetryAfter(Instant::now() + delay)));
+    }
+
+    tracing::error!(
+        product = candidate.product.id(),
+        commit = %candidate.source_commit,
+        run_id = candidate.run_id,
+        run_attempt = candidate.run_attempt,
+        artifact_id = candidate.artifact_id,
+        idempotency_key = key,
+        error_code = err.code(),
+        max_recovery_attempts = recovery.max_recovery_attempts,
+        %msg,
+        "pre-admission transient signing retry budget exhausted"
+    );
+    let mut props = ci_evidence_properties(candidate, key, "failed", input, release_version);
+    if let Some(map) = props.as_object_mut() {
+        map.insert("pre_admission".into(), Value::Bool(true));
+        map.insert("recovery_exhausted".into(), Value::Bool(true));
+        map.insert(
+            "max_recovery_attempts".into(),
+            Value::Number(recovery.max_recovery_attempts.into()),
+        );
+    }
+    activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status: "failed",
+        http_status: Some(err.http_status().as_u16()),
+        error_code: Some(err.code().to_owned()),
+        message: Some(msg),
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(SIGNING_HOST.into()),
+        target_type: Some("macos_signing".into()),
+        target_id: Some(target_id),
+        operation_id: None,
+        duration_ms: 0,
+        properties: props,
+        created_at: Utc::now(),
+    })
+    .await?;
+    Ok(Some(CandidateOutcome::Done))
+}
+
 async fn already_handled_exact_artifact(
     caller_scope: &str,
     candidate: &VerifiedCiSigningInput,
@@ -1955,7 +2371,10 @@ async fn already_handled_exact_artifact(
     let target_id = format!("{}:{}", candidate.product.id(), candidate.source_commit);
     let row = db::sql(
         "SELECT json_extract(properties, '$.outcome'),
-                json_extract(properties, '$.idempotency_key')
+                json_extract(properties, '$.idempotency_key'),
+                operation_id,
+                error_code,
+                coalesce(json_extract(properties, '$.recovery_exhausted'), 0)
          FROM activities
          WHERE command = ?1
            AND target_type = 'macos_signing'
@@ -1982,6 +2401,9 @@ async fn already_handled_exact_artifact(
     };
     let outcome: Option<String> = row.try_get(0)?;
     let recorded_key: Option<String> = row.try_get(1)?;
+    let operation_id: Option<String> = row.try_get(2)?;
+    let err_code: Option<String> = row.try_get(3)?;
+    let recovery_exhausted: i64 = row.try_get(4)?;
     let Some(outcome) = outcome else {
         return Ok(false);
     };
@@ -1998,6 +2420,24 @@ async fn already_handled_exact_artifact(
         };
         return Ok(op.status == Status::Succeeded);
     }
+
+    // Do NOT treat a pre-admission transient failure (no keyed Operation recorded yet and retry
+    // budget not exhausted) as permanently handled.
+    if outcome == "failed"
+        && operation_id.is_none()
+        && recovery_exhausted == 0
+        && is_retryable_pre_admission_code(err_code.as_deref())
+    {
+        if let Some(key) = recorded_key.as_deref()
+            && idb::find(caller_scope, action::MACOS_APP_SIGN, key)
+                .await?
+                .is_some()
+        {
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
     Ok(true)
 }
 

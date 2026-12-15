@@ -15,8 +15,9 @@
 //!   with non-expired status, immutable `sha256:` digest, exact `workflow_run` binding, and
 //!   timestamps bounded within `verify_job.started_at..=verify_job.completed_at`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -374,6 +375,92 @@ struct WorkflowArtifact {
     workflow_run: Option<ArtifactWorkflowRun>,
 }
 
+/// Bounded memoization capacity for immutable completed `(run_id, run_attempt)` runs recording
+/// per-product signing intent `(agent_station, darwin_technician)` so repeated wakes skip
+/// unrelated completed commits without extra GitHub API calls while ALWAYS re-reading any
+/// candidate needed for dispatch fresh from GitHub.
+const MAX_RUN_INTENT_CACHE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RunIntentAttemptKey {
+    api: String,
+    repository: String,
+    head_sha: String,
+    run_id: i64,
+    run_attempt: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunIntentFlags {
+    station: bool,
+    technician: bool,
+}
+
+#[derive(Default)]
+struct RunIntentAttemptCache {
+    order: VecDeque<RunIntentAttemptKey>,
+    entries: HashMap<RunIntentAttemptKey, RunIntentFlags>,
+}
+
+impl RunIntentAttemptCache {
+    fn get(&self, key: &RunIntentAttemptKey) -> Option<RunIntentFlags> {
+        self.entries.get(key).copied()
+    }
+
+    fn insert(&mut self, key: RunIntentAttemptKey, flags: RunIntentFlags) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = flags;
+            return;
+        }
+        if self.entries.len() >= MAX_RUN_INTENT_CACHE_ENTRIES
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.entries.remove(&evicted);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, flags);
+    }
+}
+
+static RUN_INTENT_CACHE: LazyLock<Mutex<RunIntentAttemptCache>> =
+    LazyLock::new(|| Mutex::new(RunIntentAttemptCache::default()));
+
+#[derive(Debug, Clone, Copy)]
+struct ListedRunSummary {
+    run_number: i64,
+    run_id: i64,
+    run_attempt: u32,
+    completed: bool,
+    run_count: usize,
+}
+
+/// Durable settled watermark for one product on `refs/heads/main`, allowing `inspect_signing_inputs_since`
+/// to stop walking older commits once it reaches known settled history while still detecting newer
+/// runs or attempts on the settled commit itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningWatermark {
+    pub source_commit: String,
+    pub run_id: i64,
+    pub run_attempt: u32,
+}
+
+/// Optional per-product settled watermarks supplied from Hub SQLite state so wakes do not re-scan
+/// 20 commits x 5 GitHub calls on every tick.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SigningSettledWatermarks {
+    pub agent_station: Option<SigningWatermark>,
+    pub darwin_technician: Option<SigningWatermark>,
+}
+
+impl SigningSettledWatermarks {
+    fn for_product(&self, product: SigningProduct) -> Option<&SigningWatermark> {
+        match product {
+            SigningProduct::AgentStation => self.agent_station.as_ref(),
+            SigningProduct::DarwinTechnician => self.darwin_technician.as_ref(),
+        }
+    }
+}
+
 impl Settings {
     /// Inspects current protected `refs/heads/main` first-parent history on `hardimpactdev/orbit`
     /// for the latest verified immutable CI signing inputs for Agent Station and Darwin Technician.
@@ -382,6 +469,20 @@ impl Settings {
     /// - `contents: read` + `checks: read` for `refs/heads/main` first-parent history and check runs
     /// - `actions: read` for `.github/workflows/ci.yml` runs, attempts, jobs, and artifacts
     pub async fn inspect_signing_inputs(&self, api: &str) -> Result<SigningInspection> {
+        self.inspect_signing_inputs_since(api, &SigningSettledWatermarks::default())
+            .await
+    }
+
+    /// Like [`Self::inspect_signing_inputs`], stopping each product's scan once it reaches its
+    /// settled [`SigningWatermark`] on `refs/heads/main` (unless a strictly newer run or attempt
+    /// exists on the watermark commit itself) and skipping immutable completed no-intent attempts
+    /// via bounded memoization, while always performing a fresh authoritative re-read on any
+    /// candidate returned for dispatch.
+    pub async fn inspect_signing_inputs_since(
+        &self,
+        api: &str,
+        watermarks: &SigningSettledWatermarks,
+    ) -> Result<SigningInspection> {
         if !self.matches_repository(APPROVED_REPOSITORY) {
             return Err(GitHubError::Invalid("signing repository"));
         }
@@ -394,7 +495,7 @@ impl Settings {
             contents_checks_token: &contents_checks_token,
             actions_token: &actions_token,
         };
-        source.inspect(Utc::now()).await
+        source.inspect(watermarks, Utc::now()).await
     }
 
     /// Downloads one verified GitHub Actions artifact ZIP into a private temporary file in
@@ -465,30 +566,111 @@ struct SigningSource<'a> {
 }
 
 impl SigningSource<'_> {
-    async fn inspect(&self, now: DateTime<Utc>) -> Result<SigningInspection> {
+    async fn inspect(
+        &self,
+        watermarks: &SigningSettledWatermarks,
+        now: DateTime<Utc>,
+    ) -> Result<SigningInspection> {
         let commits = self.first_parent_main_commits().await?;
         let branch_head = commits.first().ok_or(GitHubError::Unavailable)?.clone();
 
-        // Single bulk read of recent `ci.yml` main pushes so unbuilt commits cost zero per-commit calls.
+        // Single bulk read of recent `ci.yml` main pushes so unbuilt commits and already-settled
+        // watermarks cost zero per-commit API calls.
         let recent_runs = self.list_main_push_runs().await?;
-        let mut commits_with_runs: HashSet<String> = HashSet::new();
+        let mut latest_listed_by_commit: HashMap<String, ListedRunSummary> = HashMap::new();
         for run in &recent_runs {
             let sha = run.head_sha.to_ascii_lowercase();
-            if valid_sha(&sha) {
-                commits_with_runs.insert(sha);
+            if !valid_sha(&sha) || !is_canonical_ci_main_push(run, &sha) {
+                continue;
             }
+            let completed = run.status == "completed";
+            latest_listed_by_commit
+                .entry(sha)
+                .and_modify(|cur| {
+                    cur.run_count = cur.run_count.saturating_add(1);
+                    if (run.run_number, run.id, run.run_attempt)
+                        > (cur.run_number, cur.run_id, cur.run_attempt)
+                    {
+                        cur.run_number = run.run_number;
+                        cur.run_id = run.id;
+                        cur.run_attempt = run.run_attempt;
+                        cur.completed = completed;
+                    }
+                })
+                .or_insert(ListedRunSummary {
+                    run_number: run.run_number,
+                    run_id: run.id,
+                    run_attempt: run.run_attempt,
+                    completed,
+                    run_count: 1,
+                });
         }
 
         let mut station: Option<ProductDiscovery> = None;
         let mut technician: Option<ProductDiscovery> = None;
+        let mut station_done = false;
+        let mut technician_done = false;
+        let repo_path = self.settings.repository.path();
 
         for sha in &commits {
-            if station.is_some() && technician.is_some() {
+            if (station.is_some() || station_done) && (technician.is_some() || technician_done) {
                 break;
             }
-            if !commits_with_runs.contains(sha) {
+
+            let listed_summary = latest_listed_by_commit.get(sha).copied();
+            let check_watermark = |product: SigningProduct, done: &mut bool| -> bool {
+                if *done {
+                    return false;
+                }
+                if let Some(wm) = watermarks.for_product(product)
+                    && wm.source_commit == *sha
+                {
+                    // Stop walking older commits past this settled watermark in all cases.
+                    *done = true;
+                    // Only inspect this settled commit itself if bulk `recent_runs` reveals a
+                    // strictly newer run or attempt (e.g. rerun / conflict check).
+                    return listed_summary.is_some_and(|listed| {
+                        (listed.run_id, listed.run_attempt) > (wm.run_id, wm.run_attempt)
+                    });
+                }
+                true
+            };
+
+            let need_station = station.is_none()
+                && check_watermark(SigningProduct::AgentStation, &mut station_done);
+            let need_technician = technician.is_none()
+                && check_watermark(SigningProduct::DarwinTechnician, &mut technician_done);
+
+            if !need_station && !need_technician {
                 continue;
             }
+            let Some(listed) = listed_summary else {
+                continue;
+            };
+
+            // Bounded memoization strictly for unambiguous completed `(run_id, run_attempt)` runs
+            // already proven to have no active signing intent for any product we still need.
+            // Any new run or attempt misses the cache automatically, and any commit with active
+            // signing intent for a needed product ALWAYS undergoes a fresh authoritative re-read
+            // below before returning a candidate for dispatch.
+            let cache_key = RunIntentAttemptKey {
+                api: self.api.to_owned(),
+                repository: repo_path.clone(),
+                head_sha: sha.clone(),
+                run_id: listed.run_id,
+                run_attempt: listed.run_attempt,
+            };
+            if listed.run_count == 1
+                && listed.completed
+                && let Some(cached) = RUN_INTENT_CACHE
+                    .lock()
+                    .ok()
+                    .and_then(|cache| cache.get(&cache_key))
+                && !((need_station && cached.station) || (need_technician && cached.technician))
+            {
+                continue;
+            }
+
             let runs_for_commit = self.list_commit_main_push_runs(sha).await?;
             let valid_runs: Vec<WorkflowRun> = runs_for_commit
                 .into_iter()
@@ -503,10 +685,10 @@ impl SigningSource<'_> {
                 Err(err) => {
                     // Fail closed per product if any run for this commit showed signing activity.
                     let (saw_station, saw_tech) = self.runs_signing_activity(&valid_runs).await?;
-                    if saw_station && station.is_none() {
+                    if saw_station && need_station {
                         station = Some(ProductDiscovery::Rejected(err.clone()));
                     }
-                    if saw_tech && technician.is_none() {
+                    if saw_tech && need_technician {
                         technician = Some(ProductDiscovery::Rejected(err));
                     }
                     continue;
@@ -525,10 +707,10 @@ impl SigningSource<'_> {
                     let (saw_station, saw_tech) = self
                         .run_signing_activity(latest_run.id, latest_run.run_attempt)
                         .await?;
-                    if saw_station && station.is_none() {
+                    if saw_station && need_station {
                         station = Some(ProductDiscovery::Rejected(err.clone()));
                     }
-                    if saw_tech && technician.is_none() {
+                    if saw_tech && need_technician {
                         technician = Some(ProductDiscovery::Rejected(err));
                     }
                     continue;
@@ -540,11 +722,32 @@ impl SigningSource<'_> {
                 .await?;
             let artifacts = self.list_run_artifacts(latest_attempt.id).await?;
 
-            let station_intent = station.is_none()
-                && has_product_signing_intent(SigningProduct::AgentStation, &jobs, &artifacts);
-            let technician_intent = technician.is_none()
-                && has_product_signing_intent(SigningProduct::DarwinTechnician, &jobs, &artifacts);
+            let any_station_intent =
+                has_product_signing_intent(SigningProduct::AgentStation, &jobs, &artifacts);
+            let any_technician_intent =
+                has_product_signing_intent(SigningProduct::DarwinTechnician, &jobs, &artifacts);
 
+            if valid_runs.len() == 1
+                && latest_attempt.status == "completed"
+                && let Ok(mut cache) = RUN_INTENT_CACHE.lock()
+            {
+                cache.insert(
+                    RunIntentAttemptKey {
+                        api: self.api.to_owned(),
+                        repository: repo_path.clone(),
+                        head_sha: sha.clone(),
+                        run_id: latest_attempt.id,
+                        run_attempt: latest_attempt.run_attempt,
+                    },
+                    RunIntentFlags {
+                        station: any_station_intent,
+                        technician: any_technician_intent,
+                    },
+                );
+            }
+
+            let station_intent = need_station && any_station_intent;
+            let technician_intent = need_technician && any_technician_intent;
             if !station_intent && !technician_intent {
                 continue;
             }
@@ -1008,9 +1211,10 @@ fn has_product_signing_intent(
         return true;
     }
     jobs.iter().any(|job| {
-        job.name == contract.attest_job
+        (job.name == contract.attest_job
             || job.name == contract.verify_job
-            || (contract.build_job_implies_signing_intent && job.name == contract.build_job)
+            || (contract.build_job_implies_signing_intent && job.name == contract.build_job))
+            && !(job.status == "completed" && job.conclusion.as_deref() == Some("skipped"))
     })
 }
 
@@ -1993,7 +2197,10 @@ mod tests {
             contents_checks_token: "cc-token",
             actions_token: "actions-token",
         };
-        let inspection = source.inspect(Utc::now()).await.unwrap();
+        let inspection = source
+            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .await
+            .unwrap();
         assert_eq!(inspection.branch_head, COMMIT_A);
         let ProductDiscovery::Candidate(station) = inspection.agent_station else {
             panic!("expected station candidate: {:?}", inspection.agent_station);
@@ -2548,7 +2755,10 @@ mod tests {
             contents_checks_token: "cc-token",
             actions_token: "actions-token",
         };
-        let inspection = source.inspect(Utc::now()).await.unwrap();
+        let inspection = source
+            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .await
+            .unwrap();
         // Attempt 1 succeeded in the list, but authoritative attempt 2 failed -> Station rejected!
         assert!(matches!(
             inspection.agent_station,
@@ -2557,5 +2767,797 @@ mod tests {
         // Historical COMMIT_B only had `Build orbit-agent for macOS` + `release-orbit-agent-darwin-arm64`
         // without any signing jobs/verified artifacts -> ignored cleanly as None!
         assert_eq!(inspection.darwin_technician, ProductDiscovery::None);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn ignores_skipped_inactive_target_jobs_and_discovers_older_active_product(
+        _app: laravel::Application,
+    ) {
+        let mut skipped_station_build = make_job(
+            21,
+            8001,
+            1,
+            COMMIT_A,
+            AGENT_STATION_CONTRACT.build_job,
+            "xcode-27",
+            10,
+            10,
+            &[],
+        );
+        skipped_station_build["conclusion"] = json!("skipped");
+        let mut skipped_station_attest = make_job(
+            22,
+            8001,
+            1,
+            COMMIT_A,
+            AGENT_STATION_CONTRACT.attest_job,
+            "ubuntu-24.04",
+            10,
+            10,
+            &[],
+        );
+        skipped_station_attest["conclusion"] = json!("skipped");
+        let mut skipped_station_verify = make_job(
+            23,
+            8001,
+            1,
+            COMMIT_A,
+            AGENT_STATION_CONTRACT.verify_job,
+            "ubuntu-24.04",
+            10,
+            10,
+            &[],
+        );
+        skipped_station_verify["conclusion"] = json!("skipped");
+
+        // Newer COMMIT_A built & verified Darwin Technician, while GitHub emitted completed/skipped
+        // Station signing jobs because Station did not change on COMMIT_A.
+        let run_a = make_run(8001, 70, 1, COMMIT_A);
+        let jobs_a = vec![
+            make_job(
+                10,
+                8001,
+                1,
+                COMMIT_A,
+                CHECKS_VERDICT_JOB_NAME,
+                "ubuntu-24.04",
+                0,
+                10,
+                &[],
+            ),
+            make_job(
+                11,
+                8001,
+                1,
+                COMMIT_A,
+                DARWIN_TECHNICIAN_CONTRACT.build_job,
+                "xcode-27",
+                10,
+                30,
+                &[],
+            ),
+            make_job(
+                12,
+                8001,
+                1,
+                COMMIT_A,
+                DARWIN_TECHNICIAN_CONTRACT.attest_job,
+                "ubuntu-24.04",
+                30,
+                40,
+                &[],
+            ),
+            make_job(
+                13,
+                8001,
+                1,
+                COMMIT_A,
+                DARWIN_TECHNICIAN_CONTRACT.verify_job,
+                "ubuntu-24.04",
+                40,
+                50,
+                DARWIN_TECHNICIAN_CONTRACT.verify_steps,
+            ),
+            skipped_station_build,
+            skipped_station_attest,
+            skipped_station_verify,
+            make_job(
+                19,
+                8001,
+                1,
+                COMMIT_A,
+                REQUIRED_CHECKS_JOB_NAME,
+                "ubuntu-24.04",
+                50,
+                60,
+                &[],
+            ),
+        ];
+        let artifacts_a = vec![make_artifact(
+            9101,
+            8001,
+            COMMIT_A,
+            &DARWIN_TECHNICIAN_CONTRACT.verified_artifact_name(8001, 1),
+            2048,
+            &sample_digest(0xaa),
+            45,
+            46,
+        )];
+
+        // Older COMMIT_B built & verified Agent Station, with skipped Darwin Technician jobs.
+        let mut skipped_tech_verify = make_job(
+            35,
+            8000,
+            1,
+            COMMIT_B,
+            DARWIN_TECHNICIAN_CONTRACT.verify_job,
+            "ubuntu-24.04",
+            10,
+            10,
+            &[],
+        );
+        skipped_tech_verify["conclusion"] = json!("skipped");
+        let run_b = make_run(8000, 69, 1, COMMIT_B);
+        let jobs_b = vec![
+            make_job(
+                30,
+                8000,
+                1,
+                COMMIT_B,
+                CHECKS_VERDICT_JOB_NAME,
+                "ubuntu-24.04",
+                0,
+                10,
+                &[],
+            ),
+            make_job(
+                31,
+                8000,
+                1,
+                COMMIT_B,
+                AGENT_STATION_CONTRACT.build_job,
+                "xcode-27",
+                10,
+                30,
+                &[],
+            ),
+            make_job(
+                32,
+                8000,
+                1,
+                COMMIT_B,
+                AGENT_STATION_CONTRACT.attest_job,
+                "ubuntu-24.04",
+                30,
+                40,
+                &[],
+            ),
+            make_job(
+                33,
+                8000,
+                1,
+                COMMIT_B,
+                AGENT_STATION_CONTRACT.verify_job,
+                "ubuntu-24.04",
+                40,
+                50,
+                AGENT_STATION_CONTRACT.verify_steps,
+            ),
+            skipped_tech_verify,
+            make_job(
+                39,
+                8000,
+                1,
+                COMMIT_B,
+                REQUIRED_CHECKS_JOB_NAME,
+                "ubuntu-24.04",
+                50,
+                60,
+                &[],
+            ),
+        ];
+        let artifacts_b = vec![make_artifact(
+            9100,
+            8000,
+            COMMIT_B,
+            &AGENT_STATION_CONTRACT.verified_artifact_name(8000, 1),
+            4096,
+            &sample_digest(0xbb),
+            45,
+            46,
+        )];
+
+        let routes = Router::new()
+            .route(
+                "/repos/hardimpactdev/orbit/commits",
+                get(async || {
+                    Json(json!([
+                        {"sha": COMMIT_A, "parents": [{"sha": COMMIT_B}]},
+                        {"sha": COMMIT_B, "parents": []}
+                    ]))
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/workflows/ci.yml/runs",
+                get({
+                    let ra = run_a.clone();
+                    let rb = run_b.clone();
+                    move |Query(q): Query<HashMap<String, String>>| {
+                        let ra = ra.clone();
+                        let rb = rb.clone();
+                        async move {
+                            match q.get("head_sha").map(String::as_str) {
+                                Some(COMMIT_A) => {
+                                    Json(json!({"total_count": 1, "workflow_runs": [ra]}))
+                                }
+                                Some(COMMIT_B) => {
+                                    Json(json!({"total_count": 1, "workflow_runs": [rb]}))
+                                }
+                                _ => Json(json!({"total_count": 2, "workflow_runs": [ra, rb]})),
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8001",
+                get({
+                    let r = run_a.clone();
+                    move || async move { Json(r.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8001/attempts/1",
+                get({
+                    let r = run_a.clone();
+                    move || async move { Json(r.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8001/attempts/1/jobs",
+                get({
+                    let j = jobs_a.clone();
+                    move || async move { Json(json!({"total_count": j.len(), "jobs": j.clone()})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8001/artifacts",
+                get({
+                    let a = artifacts_a.clone();
+                    move || async move {
+                        Json(json!({"total_count": a.len(), "artifacts": a.clone()}))
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8000",
+                get({
+                    let r = run_b.clone();
+                    move || async move { Json(r.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8000/attempts/1",
+                get({
+                    let r = run_b.clone();
+                    move || async move { Json(r.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8000/attempts/1/jobs",
+                get({
+                    let j = jobs_b.clone();
+                    move || async move { Json(json!({"total_count": j.len(), "jobs": j.clone()})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/8000/artifacts",
+                get({
+                    let a = artifacts_b.clone();
+                    move || async move {
+                        Json(json!({"total_count": a.len(), "artifacts": a.clone()}))
+                    }
+                }),
+            )
+            .route(
+                &format!("/repos/hardimpactdev/orbit/commits/{COMMIT_A}/check-runs"),
+                get(async || {
+                    Json(json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "name": REQUIRED_CHECKS_JOB_NAME,
+                            "app": {"slug": "github-actions"},
+                            "head_sha": COMMIT_A,
+                            "status": "completed",
+                            "conclusion": "success"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                &format!("/repos/hardimpactdev/orbit/commits/{COMMIT_B}/check-runs"),
+                get(async || {
+                    Json(json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "name": REQUIRED_CHECKS_JOB_NAME,
+                            "app": {"slug": "github-actions"},
+                            "head_sha": COMMIT_B,
+                            "status": "completed",
+                            "conclusion": "success"
+                        }]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let settings = Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
+        let source = SigningSource {
+            settings: &settings,
+            api: &api,
+            contents_checks_token: "cc-token",
+            actions_token: "actions-token",
+        };
+        let inspection = source
+            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .await
+            .unwrap();
+
+        // Skipped Station jobs on newer COMMIT_A MUST NOT hide active Station on older COMMIT_B!
+        match inspection.darwin_technician {
+            ProductDiscovery::Candidate(tech) => {
+                assert_eq!(tech.source_commit, COMMIT_A);
+                assert_eq!(tech.run_id, 8001);
+                assert_eq!(tech.artifact_id, 9101);
+            }
+            other => panic!("expected Technician candidate from COMMIT_A, got {other:?}"),
+        }
+        match inspection.agent_station {
+            ProductDiscovery::Candidate(station) => {
+                assert_eq!(station.source_commit, COMMIT_B);
+                assert_eq!(station.run_id, 8000);
+                assert_eq!(station.artifact_id, 9100);
+            }
+            other => panic!("expected Station candidate from older COMMIT_B, got {other:?}"),
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn watermarks_and_intent_memoization_bound_api_calls_and_re_read_candidates_fresh(
+        _app: laravel::Application,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+        const COMMIT_C: &str = "3333333333333333333333333333333333333333";
+        let per_commit_calls = Arc::new(AtomicUsize::new(0));
+        let tech_attempt = Arc::new(AtomicU32::new(1));
+
+        // History: COMMIT_C (unrelated docs push, no signing intent) -> COMMIT_A (Technician only)
+        // -> COMMIT_B (Station only).
+        let run_c = make_run(9003, 83, 1, COMMIT_C);
+        let jobs_c = vec![
+            make_job(
+                1,
+                9003,
+                1,
+                COMMIT_C,
+                CHECKS_VERDICT_JOB_NAME,
+                "ubuntu-24.04",
+                0,
+                5,
+                &[],
+            ),
+            make_job(
+                2,
+                9003,
+                1,
+                COMMIT_C,
+                REQUIRED_CHECKS_JOB_NAME,
+                "ubuntu-24.04",
+                5,
+                10,
+                &[],
+            ),
+        ];
+
+        let make_tech_jobs = |attempt: u32| {
+            vec![
+                make_job(
+                    10,
+                    9002,
+                    attempt,
+                    COMMIT_A,
+                    CHECKS_VERDICT_JOB_NAME,
+                    "ubuntu-24.04",
+                    0,
+                    10,
+                    &[],
+                ),
+                make_job(
+                    11,
+                    9002,
+                    attempt,
+                    COMMIT_A,
+                    DARWIN_TECHNICIAN_CONTRACT.build_job,
+                    "xcode-27",
+                    10,
+                    30,
+                    &[],
+                ),
+                make_job(
+                    12,
+                    9002,
+                    attempt,
+                    COMMIT_A,
+                    DARWIN_TECHNICIAN_CONTRACT.attest_job,
+                    "ubuntu-24.04",
+                    30,
+                    40,
+                    &[],
+                ),
+                make_job(
+                    13,
+                    9002,
+                    attempt,
+                    COMMIT_A,
+                    DARWIN_TECHNICIAN_CONTRACT.verify_job,
+                    "ubuntu-24.04",
+                    40,
+                    50,
+                    DARWIN_TECHNICIAN_CONTRACT.verify_steps,
+                ),
+                make_job(
+                    19,
+                    9002,
+                    attempt,
+                    COMMIT_A,
+                    REQUIRED_CHECKS_JOB_NAME,
+                    "ubuntu-24.04",
+                    50,
+                    60,
+                    &[],
+                ),
+            ]
+        };
+
+        let run_b = make_run(9001, 81, 1, COMMIT_B);
+        let jobs_b = vec![
+            make_job(
+                30,
+                9001,
+                1,
+                COMMIT_B,
+                CHECKS_VERDICT_JOB_NAME,
+                "ubuntu-24.04",
+                0,
+                10,
+                &[],
+            ),
+            make_job(
+                31,
+                9001,
+                1,
+                COMMIT_B,
+                AGENT_STATION_CONTRACT.build_job,
+                "xcode-27",
+                10,
+                30,
+                &[],
+            ),
+            make_job(
+                32,
+                9001,
+                1,
+                COMMIT_B,
+                AGENT_STATION_CONTRACT.attest_job,
+                "ubuntu-24.04",
+                30,
+                40,
+                &[],
+            ),
+            make_job(
+                33,
+                9001,
+                1,
+                COMMIT_B,
+                AGENT_STATION_CONTRACT.verify_job,
+                "ubuntu-24.04",
+                40,
+                50,
+                AGENT_STATION_CONTRACT.verify_steps,
+            ),
+            make_job(
+                39,
+                9001,
+                1,
+                COMMIT_B,
+                REQUIRED_CHECKS_JOB_NAME,
+                "ubuntu-24.04",
+                50,
+                60,
+                &[],
+            ),
+        ];
+        let artifacts_b = vec![make_artifact(
+            9901,
+            9001,
+            COMMIT_B,
+            &AGENT_STATION_CONTRACT.verified_artifact_name(9001, 1),
+            4096,
+            &sample_digest(0xdd),
+            45,
+            46,
+        )];
+
+        let calls_runs = Arc::clone(&per_commit_calls);
+        let calls_9003 = Arc::clone(&per_commit_calls);
+        let calls_9002 = Arc::clone(&per_commit_calls);
+        let calls_9001 = Arc::clone(&per_commit_calls);
+        let ta_list = Arc::clone(&tech_attempt);
+        let ta_run = Arc::clone(&tech_attempt);
+        let ta_att = Arc::clone(&tech_attempt);
+        let ta_jobs = Arc::clone(&tech_attempt);
+        let ta_arts = Arc::clone(&tech_attempt);
+
+        let routes = Router::new()
+            .route(
+                "/repos/hardimpactdev/orbit/commits",
+                get(async || {
+                    Json(json!([
+                        {"sha": COMMIT_C, "parents": [{"sha": COMMIT_A}]},
+                        {"sha": COMMIT_A, "parents": [{"sha": COMMIT_B}]},
+                        {"sha": COMMIT_B, "parents": []}
+                    ]))
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/workflows/ci.yml/runs",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let rc = run_c.clone();
+                    let ra = make_run(9002, 82, ta_list.load(Ordering::SeqCst), COMMIT_A);
+                    let rb = run_b.clone();
+                    let calls = Arc::clone(&calls_runs);
+                    async move {
+                        if let Some(sha) = q.get("head_sha").map(String::as_str) {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            return match sha {
+                                COMMIT_C => Json(json!({"total_count": 1, "workflow_runs": [rc]})),
+                                COMMIT_A => Json(json!({"total_count": 1, "workflow_runs": [ra]})),
+                                COMMIT_B => Json(json!({"total_count": 1, "workflow_runs": [rb]})),
+                                _ => Json(json!({"total_count": 0, "workflow_runs": []})),
+                            };
+                        }
+                        Json(json!({"total_count": 3, "workflow_runs": [rc, ra, rb]}))
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9003",
+                get({
+                    let rc = make_run(9003, 83, 1, COMMIT_C);
+                    let calls = Arc::clone(&calls_9003);
+                    move || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let rc = rc.clone();
+                        async move { Json(rc) }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9003/attempts/1",
+                get({
+                    let rc = make_run(9003, 83, 1, COMMIT_C);
+                    move || async move { Json(rc.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9003/attempts/1/jobs",
+                get({
+                    let jc = jobs_c.clone();
+                    move || async move { Json(json!({"total_count": jc.len(), "jobs": jc.clone()})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9003/artifacts",
+                get(async || Json(json!({"total_count": 0, "artifacts": []}))),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9002",
+                get(move || {
+                    calls_9002.fetch_add(1, Ordering::SeqCst);
+                    let ra = make_run(9002, 82, ta_run.load(Ordering::SeqCst), COMMIT_A);
+                    async move { Json(ra) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9002/attempts/{attempt}",
+                get(move || {
+                    let ra = make_run(9002, 82, ta_att.load(Ordering::SeqCst), COMMIT_A);
+                    async move { Json(ra) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9002/attempts/{attempt}/jobs",
+                get(move || {
+                    let jobs = make_tech_jobs(ta_jobs.load(Ordering::SeqCst));
+                    async move { Json(json!({"total_count": jobs.len(), "jobs": jobs})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9002/artifacts",
+                get(move || {
+                    let attempt = ta_arts.load(Ordering::SeqCst);
+                    let art = make_artifact(
+                        9900 + i64::from(attempt),
+                        9002,
+                        COMMIT_A,
+                        &DARWIN_TECHNICIAN_CONTRACT.verified_artifact_name(9002, attempt),
+                        2048,
+                        &sample_digest(0xe0 + attempt as u8),
+                        45,
+                        46,
+                    );
+                    async move { Json(json!({"total_count": 1, "artifacts": [art]})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9001",
+                get({
+                    let rb = make_run(9001, 81, 1, COMMIT_B);
+                    let calls = Arc::clone(&calls_9001);
+                    move || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let rb = rb.clone();
+                        async move { Json(rb) }
+                    }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9001/attempts/1",
+                get({
+                    let rb = make_run(9001, 81, 1, COMMIT_B);
+                    move || async move { Json(rb.clone()) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9001/attempts/1/jobs",
+                get({
+                    let jb = jobs_b.clone();
+                    move || async move { Json(json!({"total_count": jb.len(), "jobs": jb.clone()})) }
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/orbit/actions/runs/9001/artifacts",
+                get({
+                    let ab = artifacts_b.clone();
+                    move || async move {
+                        Json(json!({"total_count": ab.len(), "artifacts": ab.clone()}))
+                    }
+                }),
+            )
+            .route(
+                &format!("/repos/hardimpactdev/orbit/commits/{COMMIT_A}/check-runs"),
+                get(async || {
+                    Json(json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "name": REQUIRED_CHECKS_JOB_NAME,
+                            "app": {"slug": "github-actions"},
+                            "head_sha": COMMIT_A,
+                            "status": "completed",
+                            "conclusion": "success"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                &format!("/repos/hardimpactdev/orbit/commits/{COMMIT_B}/check-runs"),
+                get(async || {
+                    Json(json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "name": REQUIRED_CHECKS_JOB_NAME,
+                            "app": {"slug": "github-actions"},
+                            "head_sha": COMMIT_B,
+                            "status": "completed",
+                            "conclusion": "success"
+                        }]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let settings = Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
+        let source = SigningSource {
+            settings: &settings,
+            api: &api,
+            contents_checks_token: "cc-token",
+            actions_token: "actions-token",
+        };
+
+        // 1. Initial scan with no watermarks inspects C, A, B and discovers both candidates.
+        let first = source
+            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            matches!(first.darwin_technician, ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_A)
+        );
+        assert!(
+            matches!(first.agent_station, ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_B)
+        );
+        assert!(per_commit_calls.load(Ordering::SeqCst) >= 6);
+
+        // 2. Steady-state wake with settled watermarks on A (Technician) and B (Station):
+        //    C is memoized as no-intent, A & B stop at settled watermarks -> ZERO per-commit calls!
+        per_commit_calls.store(0, Ordering::SeqCst);
+        let watermarks = SigningSettledWatermarks {
+            agent_station: Some(SigningWatermark {
+                source_commit: COMMIT_B.into(),
+                run_id: 9001,
+                run_attempt: 1,
+            }),
+            darwin_technician: Some(SigningWatermark {
+                source_commit: COMMIT_A.into(),
+                run_id: 9002,
+                run_attempt: 1,
+            }),
+        };
+        let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
+        assert_eq!(steady.agent_station, ProductDiscovery::None);
+        assert_eq!(steady.darwin_technician, ProductDiscovery::None);
+        assert_eq!(
+            per_commit_calls.load(Ordering::SeqCst),
+            0,
+            "steady-state wake with settled watermarks + memoized no-intent head must make zero per-commit calls"
+        );
+
+        // 3. Unsettled Station (watermark None) + settled Technician on A:
+        //    C (no intent) and A (Technician-only, Station=false) are both skipped from cache,
+        //    while Station candidate on B is STILL freshly re-read from GitHub before dispatch!
+        per_commit_calls.store(0, Ordering::SeqCst);
+        let partial_wm = SigningSettledWatermarks {
+            agent_station: None,
+            darwin_technician: watermarks.darwin_technician.clone(),
+        };
+        let partial = source.inspect(&partial_wm, Utc::now()).await.unwrap();
+        assert_eq!(partial.darwin_technician, ProductDiscovery::None);
+        assert!(
+            matches!(partial.agent_station, ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_B)
+        );
+        assert_eq!(
+            per_commit_calls.load(Ordering::SeqCst),
+            2,
+            "only the unsettled candidate B should be re-read fresh (head_sha list + authoritative run)"
+        );
+
+        // 4. Strictly newer run_attempt=2 on settled watermark commit A STILL triggers fresh read!
+        per_commit_calls.store(0, Ordering::SeqCst);
+        tech_attempt.store(2, Ordering::SeqCst);
+        let rerun = source.inspect(&watermarks, Utc::now()).await.unwrap();
+        assert_eq!(rerun.agent_station, ProductDiscovery::None);
+        match rerun.darwin_technician {
+            ProductDiscovery::Candidate(cand) => {
+                assert_eq!(cand.source_commit, COMMIT_A);
+                assert_eq!(cand.run_id, 9002);
+                assert_eq!(cand.run_attempt, 2);
+                assert_eq!(cand.artifact_id, 9902);
+            }
+            other => {
+                panic!("expected fresh Technician rerun candidate on attempt 2, got {other:?}")
+            }
+        }
+        assert_eq!(
+            per_commit_calls.load(Ordering::SeqCst),
+            2,
+            "only watermark commit A with newer attempt=2 should be inspected"
+        );
     }
 }

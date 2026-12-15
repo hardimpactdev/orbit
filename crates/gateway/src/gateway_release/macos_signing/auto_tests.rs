@@ -271,6 +271,9 @@ fn make_signing_agent(calls: Arc<AtomicUsize>, signed_tarball: Arc<Vec<u8>>) -> 
                 };
                 Ok(serde_json::to_value(receipt).expect("serialize binary receipt"))
             }
+            SignOrder::Chromium(_) => {
+                panic!("unexpected Chromium order in Station/Technician test")
+            }
         }
     });
     *slot.lock().expect("agent slot lock") = Some(Arc::clone(&agent));
@@ -1919,4 +1922,323 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         }),
         "exhausted recovery budget must record truthful terminal failure: {rows:?}"
     );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admission_timeout_stays_terminal(
+    app: Application,
+) {
+    record_serving().await;
+    let (_dir, db_path) = private_test_db_dir();
+
+    // 1. Gateway with no NATS object store attached: staging `put_verified_for_node` fails with
+    //    `SignError::TransferFailed { code: INPUT_UNAVAILABLE }` strictly BEFORE any keyed
+    //    Operation is admitted in SQLite.
+    let gateway_no_store = (*state(&app).await).clone();
+    register_mini(
+        &gateway_no_store,
+        true,
+        Some(COMMIT_1),
+        Some(BINARY_DIGEST_1),
+        None,
+        None,
+    )
+    .await;
+
+    let station_zip = make_station_outer_zip("0.8.5", COMMIT_1, 6001, 1, UNSIGNED_STATION_ZIP);
+    let cand = verified_candidate(
+        SigningProduct::AgentStation,
+        COMMIT_1,
+        6001,
+        1,
+        9701,
+        &station_zip,
+    );
+    let inspection = SigningInspection {
+        branch_head: COMMIT_1.into(),
+        main_commits: vec![COMMIT_1.into()],
+        agent_station: ProductDiscovery::Candidate(cand.clone()),
+        darwin_technician: ProductDiscovery::None,
+    };
+    const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
+    let policy = RecoveryPolicy {
+        max_recovery_attempts: 3,
+        schedule: TEST_SCHEDULE,
+        cap: Duration::from_secs(60),
+    };
+
+    let fast_stage_timeout = SigningTimeouts {
+        transfer: Duration::from_millis(50),
+        operation: Duration::from_secs(10),
+        cleanup: Duration::from_millis(50),
+    };
+    let outcome = reconcile_with_policy(
+        &gateway_no_store,
+        &db_path,
+        None,
+        &inspection,
+        fast_stage_timeout,
+        policy,
+        || async { Ok(true) },
+        |_, dir| {
+            let bytes = station_zip.clone();
+            let dir = dir.to_path_buf();
+            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome, ReconcileOutcome::RetryAfter { .. }),
+        "pre-admission object-store failure must return RetryAfter, got {outcome:?}"
+    );
+
+    let hub = hub_caller(&gateway_no_store).await.unwrap();
+    let primary_key = idempotency_key(SigningProduct::AgentStation, COMMIT_1);
+    assert!(
+        idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &primary_key)
+            .await
+            .unwrap()
+            .is_none(),
+        "pre-admission failure must not have admitted a keyed Operation"
+    );
+    assert_eq!(
+        settled_watermarks(&gateway_no_store)
+            .await
+            .unwrap()
+            .agent_station,
+        None,
+        "pre-admission recoverable failure must not advance settled watermark"
+    );
+
+    // 2. Immediate re-tick during pre-admission cooldown honors RetryAfter WITHOUT re-downloading.
+    let during_cooldown = reconcile_with_policy(
+        &gateway_no_store,
+        &db_path,
+        None,
+        &inspection,
+        fast_timeouts(),
+        policy,
+        || async { Ok(true) },
+        |_, _| async { panic!("must not re-download during pre-admission backoff cooldown") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        during_cooldown,
+        ReconcileOutcome::RetryAfter { .. }
+    ));
+
+    // 3. Even if a legacy pre-admission `failed` audit row (operation_id IS NULL,
+    //    error_code = output_unavailable) exists with no keyed Operation, `already_handled_exact_artifact`
+    //    must NOT permanently lock out recovery.
+    let past_retry = (Utc::now() - TimeDelta::seconds(120)).to_rfc3339();
+    db::sql(
+        "UPDATE activities
+         SET properties = json_set(properties, '$.next_retry_at', ?1)
+         WHERE command = ?2",
+    )
+    .unwrap()
+    .bind(&past_retry)
+    .bind(AUDIT_COMMAND)
+    .update()
+    .await
+    .unwrap();
+    record_audit_if_new(
+        &cand,
+        &primary_key,
+        "failed",
+        "failed",
+        Some(error_code::OUTPUT_UNAVAILABLE),
+        Some("transient ensure_out_bucket failure"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !already_handled_exact_artifact(&hub.idempotency_scope, &cand)
+            .await
+            .unwrap(),
+        "pre-admission transient failed audit without keyed Operation must remain recoverable"
+    );
+
+    // 4. Once NATS/object store recovers, retry succeeds using the EXACT SAME primary key (no :r1).
+    let mini_calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&mini_calls);
+    let slot: Arc<Mutex<Option<Arc<Agent>>>> = Arc::new(Mutex::new(None));
+    let slot_cb = Arc::clone(&slot);
+    let agent = Agent::new_with_node(move |node, kind, params| {
+        assert_eq!(node, SIGNING_HOST);
+        assert_eq!(kind, action::MACOS_APP_SIGN);
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        let order: SignOrder = serde_json::from_value(params.clone()).expect("valid SignOrder");
+        let SignOrder::App(app_order) = order else {
+            panic!("expected Station AppSignOrder");
+        };
+        if app_order.source_commit == COMMIT_2 {
+            // Simulate a post-admission ambiguous signing timeout / failure on COMMIT_2.
+            return Err(orbit_proto::ActionError::coded(
+                "operation.timed_out",
+                "codesign reply lost after dispatch",
+            ));
+        }
+        let agent = slot_cb
+            .lock()
+            .expect("agent slot")
+            .clone()
+            .expect("agent installed");
+        let out_bucket = object::out_bucket("orbit", node);
+        agent.put_object(
+            &out_bucket,
+            app_order.output_object.as_str(),
+            SIGNED_STATION_ZIP.to_vec(),
+        );
+        let receipt = AppSignReceipt {
+            bundle: app_order.bundle,
+            bundle_id: app_order.expected_bundle_id,
+            team_id: TRUSTED_TEAM_ID.into(),
+            signed_helpers: Vec::new(),
+            sha256: sha256_hex(SIGNED_STATION_ZIP),
+            bytes: SIGNED_STATION_ZIP.len() as u64,
+            output: OutputObjectRef {
+                bucket: out_bucket,
+                object: app_order.output_object,
+            },
+        };
+        Ok(serde_json::to_value(receipt).expect("serialize receipt"))
+    });
+    *slot.lock().expect("agent slot") = Some(Arc::clone(&agent));
+
+    let mut gateway = gateway_no_store.clone();
+    gateway.bus = Arc::new(
+        Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(Arc::clone(&agent)),
+    );
+    let seal_key = agent.seal_key(SIGNING_HOST);
+    db::sql("UPDATE nodes SET seal_key = ?1 WHERE name = ?2")
+        .unwrap()
+        .bind(&seal_key)
+        .bind(SIGNING_HOST)
+        .update()
+        .await
+        .unwrap();
+    let mut beat = crate::presence::test_beat(SIGNING_HOST);
+    beat.version = "0.1.0".into();
+    beat.seal_key = seal_key;
+    beat.runtime_version = Some(COMMIT_1.into());
+    beat.sha256 = Some(BINARY_DIGEST_1.into());
+    gateway.presence.test_put(beat, Utc::now());
+
+    let recovered = reconcile_with_policy(
+        &gateway,
+        &db_path,
+        None,
+        &inspection,
+        fast_timeouts(),
+        policy,
+        || async { Ok(true) },
+        |_, dir| {
+            let bytes = station_zip.clone();
+            let dir = dir.to_path_buf();
+            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered, ReconcileOutcome::Idle);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+    // Identical primary key succeeded; `:r1` was NEVER created!
+    let primary_rec = idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &primary_key)
+        .await
+        .unwrap()
+        .expect("primary key must be recorded after recovery");
+    assert_eq!(
+        db::get_operation(primary_rec.operation_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Succeeded
+    );
+    let r1_key = slot_idempotency_key(SigningProduct::AgentStation, COMMIT_1, 1);
+    assert!(
+        idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &r1_key)
+            .await
+            .unwrap()
+            .is_none(),
+        "pre-admission retry must preserve identical primary key and never allocate :r1"
+    );
+
+    // Settled watermark now records COMMIT_1 (run 6001, attempt 1).
+    let wm = settled_watermarks(&gateway)
+        .await
+        .unwrap()
+        .agent_station
+        .expect("settled Station watermark expected after signing");
+    assert_eq!(wm.source_commit, COMMIT_1);
+    assert_eq!(wm.run_id, 6001);
+    assert_eq!(wm.run_attempt, 1);
+
+    // 5. Post-admission ambiguous failure (`operation.timed_out` after keyed Operation admitted) on
+    //    COMMIT_2 MUST be strictly terminal and NEVER re-dispatch!
+    let zip_2 = make_station_outer_zip("0.8.6", COMMIT_2, 6002, 1, UNSIGNED_STATION_ZIP);
+    let cand_2 = verified_candidate(
+        SigningProduct::AgentStation,
+        COMMIT_2,
+        6002,
+        1,
+        9702,
+        &zip_2,
+    );
+    let insp_2 = SigningInspection {
+        branch_head: COMMIT_2.into(),
+        main_commits: vec![COMMIT_2.into(), COMMIT_1.into()],
+        agent_station: ProductDiscovery::Candidate(cand_2.clone()),
+        darwin_technician: ProductDiscovery::None,
+    };
+    let post_outcome = reconcile_with_policy(
+        &gateway,
+        &db_path,
+        None,
+        &insp_2,
+        fast_timeouts(),
+        policy,
+        || async { Ok(true) },
+        |_, dir| {
+            let bytes = zip_2.clone();
+            let dir = dir.to_path_buf();
+            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        post_outcome,
+        ReconcileOutcome::Idle,
+        "post-admission operation.timed_out must be terminal (Idle), never RetryAfter"
+    );
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        already_handled_exact_artifact(&hub.idempotency_scope, &cand_2)
+            .await
+            .unwrap(),
+        "post-admission operation.timed_out must be treated as permanently handled"
+    );
+
+    // Subsequent wake MUST NOT re-download or re-dispatch COMMIT_2!
+    let repeat_post = reconcile_with_policy(
+        &gateway,
+        &db_path,
+        None,
+        &insp_2,
+        fast_timeouts(),
+        policy,
+        || async { Ok(true) },
+        |_, _| async { panic!("must never re-download or re-dispatch post-admission failure") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(repeat_post, ReconcileOutcome::Idle);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 2);
 }

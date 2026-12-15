@@ -548,11 +548,16 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     .await
             },
             async |target_agent_sha, gate| {
+                let watermarks = macos_auto::settled_watermarks(&gateway)
+                    .await
+                    .unwrap_or_default();
                 let inspection = github::retry_webhook_read(
                     || async {
                         time::timeout(
                             CHECK_TIMEOUT,
-                            release.source.inspect_signing_inputs(&gateway.github_api),
+                            release
+                                .source
+                                .inspect_signing_inputs_since(&gateway.github_api, &watermarks),
                         )
                         .await
                         .unwrap_or(Err(github::GitHubError::Unavailable))
