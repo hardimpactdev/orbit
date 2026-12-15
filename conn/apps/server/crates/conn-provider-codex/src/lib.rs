@@ -264,6 +264,32 @@ impl Provider for CodexProvider {
         })
     }
 
+    /// Codex carries the selection per turn. An explicit effort the target model's current
+    /// `reasoningEffort` select does not list is refused before the thread keeps it; a model
+    /// the catalog does not list, or one without a nonempty select, is not checked.
+    fn plan_selection_transition(
+        &self,
+        input: &conn_provider::SelectionTransitionInput,
+    ) -> conn_provider::SelectionTransitionPlan {
+        let Some(effort) = launch::selection_option(&input.target, "reasoningEffort") else {
+            return conn_provider::SelectionTransitionPlan::ApplyOnNextTurn;
+        };
+        let model = launch::selection_model(&input.target);
+        let choices = listed_efforts(&crate::lock(&self.status), &model);
+        match choices {
+            Some(choices) if !choices.contains(&effort) => {
+                conn_provider::SelectionTransitionPlan::Reject {
+                    reason: format!(
+                        "Codex model {model} does not offer reasoning effort {effort}. \
+                         Available: {}.",
+                        choices.join(", ")
+                    ),
+                }
+            }
+            _ => conn_provider::SelectionTransitionPlan::ApplyOnNextTurn,
+        }
+    }
+
     fn generate_text(
         &self,
         request: conn_provider::TextGenerationRequest,
@@ -302,6 +328,23 @@ impl Provider for CodexProvider {
             self.probe(defer).await
         })
     }
+}
+
+/// The option ids of `model`'s `reasoningEffort` select in the instance's entry, or `None`
+/// when the model is not listed or has no nonempty select.
+fn listed_efforts(entry: &Value, model: &str) -> Option<Vec<String>> {
+    let choices: Vec<String> = entry["models"]
+        .as_array()?
+        .iter()
+        .find(|m| m["slug"] == model)?["capabilities"]["optionDescriptors"]
+        .as_array()?
+        .iter()
+        .find(|d| d["id"] == "reasoningEffort" && d["type"] == "select")?["options"]
+        .as_array()?
+        .iter()
+        .filter_map(|o| o["id"].as_str().map(str::to_owned))
+        .collect();
+    (!choices.is_empty()).then_some(choices)
 }
 
 /// T3's pending entry for these settings (`makePendingCodexProvider`, the catalog applied,
@@ -507,6 +550,134 @@ mod tests {
         let models = cached_models(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(models, [("a".into(), "A".into()), ("b".into(), "B".into())]);
+    }
+
+    /// Seeds the instance's `ServerProvider` entry offline with these models, each
+    /// `(slug, effort descriptor)`; `None` lists the model without one.
+    fn seed_models(provider: &CodexProvider, models: &[(&str, Option<Value>)]) {
+        let models: Vec<Value> = models
+            .iter()
+            .map(|(slug, descriptor)| {
+                let descriptors: Vec<Value> = descriptor.iter().cloned().collect();
+                json!({"slug": slug, "name": slug, "isCustom": false,
+                    "capabilities": {"optionDescriptors": descriptors}})
+            })
+            .collect();
+        let mut status = crate::lock(&provider.status);
+        status["status"] = json!("ready");
+        status["models"] = Value::Array(models);
+    }
+
+    /// A `reasoningEffort` select listing `efforts`, the first current.
+    fn effort_select(efforts: &[&str]) -> Value {
+        let options: Vec<Value> = efforts
+            .iter()
+            .map(|e| json!({"id": e, "label": e}))
+            .collect();
+        json!({"id": "reasoningEffort", "label": "Reasoning", "type": "select",
+            "options": options, "currentValue": efforts.first()})
+    }
+
+    fn selection(value: Value) -> conn_contract::ModelSelection {
+        from_json(value).unwrap()
+    }
+
+    fn plan(
+        provider: &CodexProvider,
+        current: &Value,
+        target: &Value,
+    ) -> conn_provider::SelectionTransitionPlan {
+        provider.plan_selection_transition(&conn_provider::SelectionTransitionInput {
+            current: selection(current.clone()),
+            target: selection(target.clone()),
+            session_capabilities: capabilities(),
+        })
+    }
+
+    fn at(instance: &str, model: &str, options: Value) -> Value {
+        json!({"instanceId": instance, "model": model, "options": options})
+    }
+
+    fn effort(value: &str) -> Value {
+        json!([{"id": "reasoningEffort", "value": value}])
+    }
+
+    /// An effort change on an existing thread is checked against the target model's latest
+    /// listed efforts, custom ones included: an unlisted explicit effort is refused with the
+    /// model, the effort and the choices, and a listed correction applies on the next turn.
+    #[test]
+    fn rejects_unsupported_effort_on_existing_codex_thread() {
+        use conn_provider::SelectionTransitionPlan::{ApplyOnNextTurn, Reject};
+        let instance = "codex_personal";
+        let entry = json!({"driver": "codex"});
+        let provider =
+            CodexProvider::for_instance(instance.into(), CodexConfig::default(), Some(&entry));
+        let model = "custom-astra-pro";
+        seed_models(
+            &provider,
+            &[
+                (model, Some(effort_select(&["low", "high", "persistent"]))),
+                ("control-luna", Some(effort_select(&["low", "high"]))),
+            ],
+        );
+        let low = at(instance, model, effort("low"));
+        let high = at(instance, model, effort("high"));
+        assert_eq!(plan(&provider, &low, &high), ApplyOnNextTurn);
+
+        // The catalog changes on the same provider: `high` is gone.
+        seed_models(
+            &provider,
+            &[
+                (model, Some(effort_select(&["low", "persistent"]))),
+                ("control-luna", Some(effort_select(&["low", "high"]))),
+            ],
+        );
+        let refused = plan(&provider, &low, &high);
+        let Reject { reason } = &refused else {
+            panic!("expected Reject, got {refused:?}");
+        };
+        for part in [model, "high", "low", "persistent"] {
+            assert!(reason.contains(part), "{part} missing from {reason:?}");
+        }
+        // A listed custom effort corrects it from the kept selection.
+        let persistent = at(instance, model, effort("persistent"));
+        assert_eq!(plan(&provider, &low, &persistent), ApplyOnNextTurn);
+
+        // Control: another model of the instance still offers `high`.
+        let control = at(instance, "control-luna", effort("high"));
+        assert_eq!(plan(&provider, &low, &control), ApplyOnNextTurn);
+
+        // Omitted effort and unrelated options stay on the existing path.
+        let omitted = json!({"instanceId": instance, "model": model});
+        assert_eq!(plan(&provider, &high, &omitted), ApplyOnNextTurn);
+        let unrelated = at(instance, model, json!([{"id": "fastMode", "value": true}]));
+        assert_eq!(plan(&provider, &high, &unrelated), ApplyOnNextTurn);
+        let with_unrelated = at(
+            instance,
+            model,
+            json!([{"id": "fastMode", "value": true}, {"id": "reasoningEffort", "value": "high"}]),
+        );
+        assert!(matches!(
+            plan(&provider, &low, &with_unrelated),
+            Reject { .. }
+        ));
+
+        // An unlisted model, or one without a usable list, is not checked.
+        let unlisted = at(instance, "not-listed", effort("high"));
+        assert_eq!(plan(&provider, &low, &unlisted), ApplyOnNextTurn);
+        let text = json!({"id": "reasoningEffort", "label": "Reasoning", "type": "text"});
+        seed_models(
+            &provider,
+            &[
+                ("missing", None),
+                ("empty", Some(effort_select(&[]))),
+                ("text", Some(text)),
+            ],
+        );
+        for model in ["missing", "empty", "text"] {
+            let target = at(instance, model, effort("high"));
+            assert_eq!(plan(&provider, &low, &target), ApplyOnNextTurn, "{model}");
+        }
     }
 
     /// T3 lists an enabled instance whose binary is missing, with an error entry.
