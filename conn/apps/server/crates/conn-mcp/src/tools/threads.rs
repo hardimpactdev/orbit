@@ -1122,6 +1122,9 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
         ("queue", _) | (_, Some(_)) => json!({"type": "queue_after_active"}),
         _ => json!({"type": "start_immediately"}),
     };
+    if mode == "queue" && !fresh {
+        check_first_claude_effort(cx, &projection, &command_id, args).await?;
+    }
     let sender = cx.caller_thread_id().map(str::to_owned);
     let mut command = json!({
         "type": "message.dispatch",
@@ -1191,6 +1194,92 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
         result["taskId"] = json!(task);
     }
     Ok(result)
+}
+
+/// Claude's ranked effort levels. Other effort IDs (custom IDs, prompt values, Ultracode) are
+/// not checked here.
+const CLAUDE_RANKED_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Refuses the first queued send on an idle Claude thread whose saved ranked effort its model
+/// no longer offers in the Station's current listing, the one `orchestrator_capabilities`
+/// reads. An idle launch saves the selection before the first prompt, and the choices can
+/// change in between. A send this command identity already made replays as before; a
+/// delegated child, a maintenance command, a thread with messages or runs, another driver, an
+/// unlisted model, and an effort descriptor that is not a populated select are left alone. The
+/// refusal comes before dispatch, so it records nothing and the same request ID can retry.
+async fn check_first_claude_effort(
+    cx: &Cx<'_>,
+    projection: &Value,
+    command_id: &str,
+    args: &Args,
+) -> Result<(), ToolError> {
+    let thread = &projection["thread"];
+    let empty = |key: &str| projection[key].as_array().is_none_or(Vec::is_empty);
+    let text = str_arg(args, "message").unwrap_or_default().trim();
+    if thread["delegatedFrom"].is_object()
+        || !empty("messages")
+        || !empty("runs")
+        || text.eq_ignore_ascii_case("/compact")
+        || text.eq_ignore_ascii_case("/logout")
+    {
+        return Ok(());
+    }
+    let selection = &thread["modelSelection"];
+    let (Some(instance), Some(model)) = (
+        selection["instanceId"].as_str(),
+        selection["model"].as_str(),
+    ) else {
+        return Ok(());
+    };
+    let saved = match &selection["options"] {
+        Value::Array(options) => options
+            .iter()
+            .find(|o| o["id"] == "effort")
+            .and_then(|o| o["value"].as_str()),
+        Value::Object(options) => options.get("effort").and_then(Value::as_str),
+        _ => None,
+    };
+    let Some(effort) = saved
+        .map(str::trim)
+        .filter(|e| CLAUDE_RANKED_EFFORTS.contains(e))
+    else {
+        return Ok(());
+    };
+    let providers = (cx.config().providers)();
+    let choices = providers
+        .iter()
+        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
+        .filter(|p| p["driver"] == "claudeAgent")
+        .and_then(|p| p["models"].as_array())
+        .and_then(|models| models.iter().find(|m| m["slug"] == model))
+        .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())
+        .and_then(|d| d.iter().find(|d| d["id"] == "effort"))
+        .filter(|d| d["type"] == "select")
+        .and_then(|d| d["options"].as_array())
+        .filter(|choices| !choices.is_empty());
+    let Some(choices) = choices else {
+        return Ok(());
+    };
+    let offered: Vec<&str> = choices.iter().filter_map(|c| c["id"].as_str()).collect();
+    if offered.contains(&effort) {
+        return Ok(());
+    }
+    // Only a fresh send is checked: one this identity made replays its recorded outcome.
+    if cx
+        .engine()
+        .has_receipt(command_id)
+        .await
+        .map_err(internal)?
+    {
+        return Ok(());
+    }
+    Err(fail(
+        "invalid_request",
+        format!(
+            "Model {model} on Claude instance {instance} no longer offers effort \"{effort}\". It offers: {}. Change the thread's effort with conn_thread_configure, then retry this send with the same clientRequestId. orchestrator_capabilities lists each model's current options.",
+            offered.join(", ")
+        ),
+    ))
 }
 
 /// When a wait is over.
