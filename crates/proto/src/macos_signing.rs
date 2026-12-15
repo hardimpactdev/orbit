@@ -1,18 +1,28 @@
 //! Shared protocol types, constants, and policy for the `macos.app_sign` action.
 //!
-//! Supports two closed release signing targets on `mini` over the shared JetStream object channels:
+//! Supports three closed release signing target families on `mini` over the shared JetStream
+//! object channels:
 //!
 //! 1. **macOS `.app` bundles** ([`AppSignOrder`] -> [`AppSignReceipt`]): an unsigned `.app` ZIP
-//!    naming a closed [`ApprovedBundle`], its expected [`ApprovedHelper`] set, input digest/size,
+//!    naming a closed [`ApprovedBundle`], its exact [`ApprovedHelper`] set, input digest/size,
 //!    release metadata, and out-bucket key.
 //! 2. **Standalone arm64 executables** ([`BinarySignOrder`] -> [`BinarySignReceipt`]): a bounded
 //!    single-file `tar.gz` naming a closed [`ApprovedBinary`] (Darwin Technician `orbit-agent`),
 //!    its expected signing identifier, immutable source commit SHA, input digest/size, and
 //!    out-bucket key (no invented `Info.plist`).
+//! 3. **Standalone Chromium (CEF) runtime frameworks** ([`ChromiumSignOrder`] ->
+//!    [`ChromiumSignReceipt`]): the pinned upstream CEF `macosarm64_minimal.tar.bz2` staged by
+//!    the Hub, signed via the embedded trusted `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py`
+//!    (`python3 -I` via root-owned `/Library/Developer/CommandLineTools/usr/bin/python3` 3.9.6
+//!    with `--cef-archive`, `--output-zip`, and optional `--receipt-json`), and returned as a
+//!    single verified signed ZIP rooted at
+//!    `conn-cef-156.0.26+g8ea0c73+chromium-156.0.8078.88-macosarm64/` containing only
+//!    `Chromium Embedded Framework.framework/` and `notices/{LICENSE.txt,CREDITS.html,README.txt}`,
+//!    independent of Conn/Orbit changes.
 //!
-//! Both targets enforce team `9SVJ4SYB9B` Developer ID Application signing (hardened runtime +
-//! secure timestamp, zero entitlements), strict designated requirements, fresh re-extraction, and
-//! original-vs-stripped thin arm64 Mach-O verification.
+//! All targets enforce team `9SVJ4SYB9B` Developer ID Application signing (hardened runtime +
+//! secure timestamp, macOS Library Validation kept enabled everywhere), strict designated
+//! requirements, fresh re-extraction, and original-vs-stripped thin arm64 Mach-O verification.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -33,6 +43,14 @@ pub const DEVELOPER_ID_CA_OID: &str = "1.2.840.113635.100.6.2.6";
 
 /// Apple Developer ID Application leaf certificate OID.
 pub const DEVELOPER_ID_APPLICATION_OID: &str = "1.2.840.113635.100.6.1.13";
+
+/// The sole approved source repository for signed release artifacts and official CEF distribution.
+pub const APPROVED_SIGNING_REPOSITORY: &str = "hardimpactdev/orbit";
+
+/// The sole hardened-runtime entitlement permitted in the closed signing policy — restricted
+/// exclusively to [`ApprovedHelper::ConnCefRenderer`] for arm64 V8 `MAP_JIT`. Every other signed
+/// target gets zero entitlements, and macOS Library Validation is never disabled.
+pub const ALLOW_JIT_ENTITLEMENT: &str = "com.apple.security.cs.allow-jit";
 
 /// Maximum compressed ZIP size accepted for input or produced for output (512 MiB).
 pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -69,7 +87,126 @@ pub const BINARY_RECEIPT_FIELDS: &[&str] = &[
     "output",
 ];
 
-/// Maximum time allowed to download the input ZIP or upload the signed ZIP via NATS object channels.
+/// Pinned upstream CEF build version matching `conn-web::CEF_VERSION` and `cef = "=156.4.0"`.
+pub const CEF_VERSION: &str = "156.0.26+g8ea0c73+chromium-156.0.8078.88";
+
+/// Pinned upstream CEF platform identifier for Apple Silicon macOS.
+pub const CEF_PLATFORM: &str = "macosarm64";
+
+/// Exact pinned upstream minimal CEF tarball filename.
+pub const CEF_UPSTREAM_ARCHIVE_FILE: &str =
+    "cef_binary_156.0.26+g8ea0c73+chromium-156.0.8078.88_macosarm64_minimal.tar.bz2";
+
+/// Official Spotify CEF CDN URL for [`CEF_UPSTREAM_ARCHIVE_FILE`] (`+` percent-encoded as `%2B`).
+pub const CEF_UPSTREAM_URL: &str = "https://cef-builds.spotifycdn.com/cef_binary_156.0.26%2Bg8ea0c73%2Bchromium-156.0.8078.88_macosarm64_minimal.tar.bz2";
+
+/// Exact pinned SHA-1 digest of [`CEF_UPSTREAM_ARCHIVE_FILE`] (lowercase hex).
+pub const CEF_UPSTREAM_SHA1: &str = "ca4fafe7a9c52d9f28200bb8713971a9662b891c";
+
+/// Exact pinned SHA-256 digest of [`CEF_UPSTREAM_ARCHIVE_FILE`] (lowercase hex).
+pub const CEF_UPSTREAM_SHA256: &str =
+    "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6";
+
+/// Exact pinned byte size of [`CEF_UPSTREAM_ARCHIVE_FILE`].
+pub const CEF_UPSTREAM_BYTES: u64 = 134_979_837;
+
+/// Official GitHub Release tag under `hardimpactdev/orbit` publishing the signed CEF runtime ZIP
+/// for [`CEF_VERSION`] (independent of Conn/Orbit commits).
+pub const CEF_RELEASE_TAG: &str = "cef-156.0.26-g8ea0c73";
+
+/// Official GitHub Release asset filename for the signed CEF runtime ZIP for [`CEF_VERSION`] and
+/// [`CEF_PLATFORM`].
+pub const CEF_ASSET_NAME: &str = "conn-cef-macos-arm64.zip";
+
+/// Static official GitHub Release download URL derived from [`APPROVED_SIGNING_REPOSITORY`],
+/// [`CEF_RELEASE_TAG`], and [`CEF_ASSET_NAME`].
+pub const CEF_SIGNED_RELEASE_URL: &str = "https://github.com/hardimpactdev/orbit/releases/download/cef-156.0.26-g8ea0c73/conn-cef-macos-arm64.zip";
+
+/// Exact top-level directory root inside the signed CEF runtime ZIP.
+///
+/// Contains strictly `Chromium Embedded Framework.framework/` and
+/// `notices/{LICENSE.txt,CREDITS.html,README.txt}` — no `Conn Web.bundle`, no helper executables,
+/// and no product release metadata.
+pub const CEF_PACKAGE_ROOT_NAME: &str =
+    "conn-cef-156.0.26+g8ea0c73+chromium-156.0.8078.88-macosarm64";
+
+/// Exact framework directory name inside [`CEF_PACKAGE_ROOT_NAME`].
+pub const CEF_FRAMEWORK_NAME: &str = "Chromium Embedded Framework.framework";
+
+/// Exact upstream redistribution notice files packaged alongside [`CEF_FRAMEWORK_NAME`] inside
+/// [`CEF_PACKAGE_ROOT_NAME`].
+pub const CEF_REDISTRIBUTION_NOTICES: &[&str] = &[
+    "notices/LICENSE.txt",
+    "notices/CREDITS.html",
+    "notices/README.txt",
+];
+
+/// Exact `CFBundleIdentifier` and outer CodeDirectory identifier for [`CEF_FRAMEWORK_NAME`].
+pub const CEF_FRAMEWORK_IDENTIFIER: &str = "org.cef.framework";
+
+/// Exact signed native Mach-O CodeDirectory identifiers inside [`CEF_FRAMEWORK_NAME`] in
+/// deterministic inside-out signing order (all signed with zero entitlements and library
+/// validation enabled).
+pub const CEF_FRAMEWORK_NATIVE_IDENTIFIERS: &[&str] = &[
+    "org.cef.framework.libcef_sandbox",
+    "org.cef.framework.libvk_swiftshader",
+    "org.cef.framework.libvulkan",
+    "org.cef.framework",
+];
+
+/// Maximum compressed `.tar.bz2` size accepted for pinned CEF upstream input (256 MiB).
+pub const MAX_CEF_UPSTREAM_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Minimum compressed signed CEF runtime ZIP size enforced by the Mini signing script (140 MB).
+pub const MIN_CEF_SIGNED_ZIP_BYTES: u64 = 140_000_000;
+
+/// Maximum compressed signed CEF runtime ZIP size accepted for output (256 MiB).
+pub const MAX_CEF_SIGNED_ZIP_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum total uncompressed size allowed for the extracted CEF runtime tree (512 MiB).
+pub const MAX_CEF_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum number of archive entries allowed in the signed CEF runtime ZIP.
+pub const MAX_CEF_ARCHIVE_ENTRIES: usize = 2_048;
+
+/// Repository path of the trusted embedded Mini signing script executed under `python3 -I`.
+pub const CEF_SIGN_SCRIPT_REL_PATH: &str = "conn/apps/gpui/scripts/mini_sign_chromium_runtime.py";
+
+/// Root-owned Apple Command Line Tools Python 3 interpreter required on `mini` (`python3 -I`).
+pub const CEF_PYTHON_EXECUTABLE: &str = "/Library/Developer/CommandLineTools/usr/bin/python3";
+
+/// Exact expected version string of [`CEF_PYTHON_EXECUTABLE`] on `mini`.
+pub const CEF_PYTHON_EXPECTED_VERSION: &str = "3.9.6";
+
+/// Exact JSON field names permitted on [`ChromiumSignReceipt`].
+pub const CHROMIUM_RECEIPT_FIELDS: &[&str] = &[
+    "chromium",
+    "cef_version",
+    "platform",
+    "package_root_name",
+    "framework_name",
+    "identifier",
+    "team_id",
+    "signed_identifiers",
+    "upstream_sha256",
+    "sha256",
+    "bytes",
+    "output",
+];
+
+/// `Contents/Info.plist` string key on signed Commander release builds pinning [`CEF_VERSION`].
+pub const ORBIT_CEF_VERSION_PLIST_KEY: &str = "OrbitCefVersion";
+
+/// `Contents/Info.plist` string key on signed Commander release builds pinning the SHA-256 hex
+/// digest of the official signed CEF runtime ZIP.
+pub const ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY: &str = "OrbitCefArchiveSha256";
+
+/// `Contents/Info.plist` integer key on signed Commander release builds pinning the exact byte
+/// count of the official signed CEF runtime ZIP.
+pub const ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY: &str = "OrbitCefArchiveBytes";
+
+/// Maximum time allowed to download the input archive or upload the signed archive via NATS
+/// object channels.
 pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Maximum end-to-end budget for one `macos.app_sign` order.
@@ -97,7 +234,7 @@ pub mod error_code {
     pub const SIGN_FAILED: &str = "macos_signing.sign_failed";
     /// Re-extraction or strict signature/requirement/entitlement/diff verification failed.
     pub const VERIFY_FAILED: &str = "macos_signing.verify_failed";
-    /// Uploading the verified signed ZIP to the node's out-bucket failed.
+    /// Uploading the verified signed archive to the node's out-bucket failed.
     pub const OUTPUT_FAILED: &str = "macos_signing.output_failed";
 }
 
@@ -168,19 +305,43 @@ impl<'de> Deserialize<'de> for ObjectKey {
     }
 }
 
+/// `Contents/Info.plist` keys pinning official signed Chromium (CEF) runtime distribution on
+/// signed Commander release builds (never used for dev builds).
+///
+/// The GitHub Release download URL is derived statically from compile-time [`CEF_VERSION`] and
+/// architecture ([`CEF_PLATFORM`]) via [`cef_signed_release_url`], never from an untrusted plist
+/// URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CefDistributionPlistKeys {
+    /// String key naming the exact pinned CEF version (`OrbitCefVersion`).
+    pub version: &'static str,
+    /// String key naming the exact signed CEF runtime ZIP SHA-256 (`OrbitCefArchiveSha256`).
+    pub archive_sha256: &'static str,
+    /// Integer key naming the exact signed CEF runtime ZIP byte length (`OrbitCefArchiveBytes`).
+    pub archive_bytes: &'static str,
+}
+
+/// Exact `Contents/Info.plist` CEF runtime pin keys required for official signed Commander builds.
+pub const COMMANDER_CEF_PLIST_KEYS: CefDistributionPlistKeys = CefDistributionPlistKeys {
+    version: ORBIT_CEF_VERSION_PLIST_KEY,
+    archive_sha256: ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY,
+    archive_bytes: ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
+};
+
 /// Closed set of approved macOS `.app` bundles in the `macos.app_sign` schema.
 ///
-/// Only [`Self::Station`] is currently operable for release signing. [`Self::ConnGpui`] is kept in
-/// the shared schema to preserve unsigned packaging preparation, while release signing execution is
-/// explicitly refused pending owner decision because Commander's on-demand CEF framework is
-/// incompatible with hardened runtime under the current no-entitlements policy.
+/// Only [`Self::Station`] is currently operable for `.app` release signing. [`Self::ConnGpui`]
+/// retains its exact planned packaging inventory (including the four flat helpers under
+/// `Contents/MacOS/` and signed CEF distribution plist keys) while `.app` release signing
+/// execution stays explicitly refused until real Mac proof passes. Standalone Chromium (CEF)
+/// runtime signing is gated separately via [`ApprovedChromium`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedBundle {
-    /// Station (`Conn Server.app`, `com.nckrtl.conn-server`) — sole operable release signing target.
+    /// Station (`Conn Server.app`, `com.nckrtl.conn-server`) — operable `.app` signing target.
     Station,
-    /// Conn GPUI release bundle (`Conn GPUI.app`, `com.nckrtl.conn`) — schema retained for
-    /// unsigned preparation; release signing execution is explicitly refused pending owner decision.
+    /// Conn GPUI release bundle (`Conn GPUI.app`, `com.nckrtl.conn`) — planned packaging inventory
+    /// retained; release signing execution stays refused until real Mac proof passes.
     ConnGpui,
 }
 
@@ -188,10 +349,16 @@ pub enum ApprovedBundle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedHelper {
-    /// Conn declarative browser panel helper (`Contents/MacOS/conn-browser-panel`).
+    /// Conn declarative browser panel helper (`Contents/MacOS/conn-browser-panel`, 0 entitlements).
     ConnBrowserPanel,
-    /// Conn database helper (`Contents/MacOS/conn-database-helper`).
+    /// Conn database helper (`Contents/MacOS/conn-database-helper`, 0 entitlements).
     ConnDatabaseHelper,
+    /// Standalone `conn-web` CEF non-renderer helper (`Contents/MacOS/conn-cef-helper`, identical
+    /// pre-sign bytes to [`Self::ConnCefRenderer`], 0 entitlements).
+    ConnCefHelper,
+    /// Standalone `conn-web` CEF renderer helper (`Contents/MacOS/conn-cef-renderer`, identical
+    /// pre-sign bytes to [`Self::ConnCefHelper`], ONLY `com.apple.security.cs.allow-jit=true`).
+    ConnCefRenderer,
 }
 
 impl ApprovedHelper {
@@ -201,6 +368,8 @@ impl ApprovedHelper {
         match self {
             Self::ConnBrowserPanel => "Contents/MacOS/conn-browser-panel",
             Self::ConnDatabaseHelper => "Contents/MacOS/conn-database-helper",
+            Self::ConnCefHelper => "Contents/MacOS/conn-cef-helper",
+            Self::ConnCefRenderer => "Contents/MacOS/conn-cef-renderer",
         }
     }
 
@@ -210,6 +379,20 @@ impl ApprovedHelper {
         match self {
             Self::ConnBrowserPanel => "com.nckrtl.conn.browser-panel",
             Self::ConnDatabaseHelper => "com.nckrtl.conn.database-helper",
+            Self::ConnCefHelper => "com.nckrtl.conn.cef-helper",
+            Self::ConnCefRenderer => "com.nckrtl.conn.cef-renderer",
+        }
+    }
+
+    /// Exact hardened-runtime entitlement keys permitted for this helper.
+    ///
+    /// Only [`Self::ConnCefRenderer`] receives [`ALLOW_JIT_ENTITLEMENT`]; every other helper gets
+    /// zero entitlements, and macOS Library Validation stays enabled everywhere.
+    #[must_use]
+    pub const fn allowed_entitlements(self) -> &'static [&'static str] {
+        match self {
+            Self::ConnBrowserPanel | Self::ConnDatabaseHelper | Self::ConnCefHelper => &[],
+            Self::ConnCefRenderer => &[ALLOW_JIT_ENTITLEMENT],
         }
     }
 
@@ -266,7 +449,7 @@ impl ApprovedBundle {
         }
     }
 
-    /// Nested helpers permitted inside this bundle. Any helper not in this list is rejected.
+    /// Exact nested helpers permitted and required inside this bundle.
     #[must_use]
     pub const fn permitted_helpers(self) -> &'static [ApprovedHelper] {
         match self {
@@ -274,15 +457,55 @@ impl ApprovedBundle {
             Self::ConnGpui => &[
                 ApprovedHelper::ConnBrowserPanel,
                 ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
             ],
         }
     }
 
-    /// Whether release signing execution is currently enabled for this bundle.
+    /// Exact nested helper set required on every signing order for this bundle.
+    #[must_use]
+    pub const fn required_helpers(self) -> &'static [ApprovedHelper] {
+        self.permitted_helpers()
+    }
+
+    /// Pairs of flat helper executables that must have identical pre-sign bytes (sourced from a
+    /// single standalone `conn-web` binary before per-helper signing).
+    #[must_use]
+    pub const fn identical_presign_helper_pairs(
+        self,
+    ) -> &'static [(ApprovedHelper, ApprovedHelper)] {
+        match self {
+            Self::Station => &[],
+            Self::ConnGpui => &[(
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+            )],
+        }
+    }
+
+    /// Exact hardened-runtime entitlements permitted on the outer `.app` bundle (always zero;
+    /// library validation stays enabled).
+    #[must_use]
+    pub const fn allowed_entitlements(self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// `Contents/Info.plist` keys pinning official signed CEF runtime distribution, if applicable
+    /// to this bundle.
+    #[must_use]
+    pub const fn cef_distribution_plist_keys(self) -> Option<CefDistributionPlistKeys> {
+        match self {
+            Self::Station => None,
+            Self::ConnGpui => Some(COMMANDER_CEF_PLIST_KEYS),
+        }
+    }
+
+    /// Whether `.app` release signing execution is currently enabled for this bundle.
     ///
-    /// Agent Station ([`Self::Station`]) is the sole operable release signing target. Commander
-    /// ([`Self::ConnGpui`]) is explicitly refused pending owner decision due to on-demand CEF
-    /// framework incompatibility with hardened runtime under the no-entitlements policy.
+    /// Agent Station ([`Self::Station`]) is the sole operable `.app` release signing target.
+    /// Commander ([`Self::ConnGpui`]) stays explicitly refused until real Mac proof passes,
+    /// independent of standalone Chromium runtime signing ([`ApprovedChromium`]).
     #[must_use]
     pub const fn is_release_signing_enabled(self) -> bool {
         matches!(self, Self::Station)
@@ -320,6 +543,12 @@ impl ApprovedBinary {
         }
     }
 
+    /// Exact hardened-runtime entitlements permitted for this binary (always zero).
+    #[must_use]
+    pub const fn allowed_entitlements(self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Whether release signing execution is currently enabled for this standalone binary.
     #[must_use]
     pub const fn is_release_signing_enabled(self) -> bool {
@@ -332,6 +561,186 @@ impl ApprovedBinary {
     #[must_use]
     pub fn designated_requirement(self) -> String {
         designated_requirement_for(self.identifier())
+    }
+}
+
+/// Closed set of approved standalone macOS Chromium (CEF) runtime frameworks for signing on
+/// `mini`, independent of Conn/Orbit application releases and separate from Commander `.app`
+/// activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovedChromium {
+    /// Pinned Apple Silicon minimal CEF framework (`Chromium Embedded Framework.framework`,
+    /// `org.cef.framework`, `macosarm64`, zero entitlements, library validation enabled).
+    CefFrameworkArm64,
+}
+
+impl ApprovedChromium {
+    /// Exact pinned upstream CEF version string.
+    #[must_use]
+    pub const fn cef_version(self) -> &'static str {
+        match self {
+            Self::CefFrameworkArm64 => CEF_VERSION,
+        }
+    }
+
+    /// Exact pinned upstream CEF platform identifier (`macosarm64`).
+    #[must_use]
+    pub const fn platform(self) -> &'static str {
+        match self {
+            Self::CefFrameworkArm64 => CEF_PLATFORM,
+        }
+    }
+
+    /// Exact pinned upstream minimal tarball filename.
+    #[must_use]
+    pub const fn upstream_archive_file(self) -> &'static str {
+        match self {
+            Self::CefFrameworkArm64 => CEF_UPSTREAM_ARCHIVE_FILE,
+        }
+    }
+
+    /// Exact pinned upstream Spotify CDN download URL.
+    #[must_use]
+    pub const fn upstream_url(self) -> &'static str {
+        match self {
+            Self::CefFrameworkArm64 => CEF_UPSTREAM_URL,
+        }
+    }
+
+    /// Exact pinned upstream tarball SHA-1 digest.
+    #[must_use]
+    pub const fn upstream_sha1(self) -> &'static str {
+        match self {
+            Self::CefFrameworkArm64 => CEF_UPSTREAM_SHA1,
+        }
+    }
+
+    /// Exact pinned upstream tarball SHA-256 digest.
+    #[must_use]
+    pub const fn upstream_sha256(self) -> &'static str {
+        match self {
+            Self::CefFrameworkArm64 => CEF_UPSTREAM_SHA256,
+        }
+    }
+
+    /// Exact pinned upstream tarball byte length.
+    #[must_use]
+    pub const fn upstream_bytes(self) -> u64 {
+        match self {
+            Self::CefFrameworkArm64 => CEF_UPSTREAM_BYTES,
+        }
+    }
+
+    /// Exact top-level root directory name inside the signed ZIP
+    /// (`conn-cef-156.0.26+g8ea0c73+chromium-156.0.8078.88-macosarm64`).
+    #[must_use]
+    pub const fn package_root_name(self) -> &'static str {
+        match self {
+            Self::CefFrameworkArm64 => CEF_PACKAGE_ROOT_NAME,
+        }
+    }
+
+    /// Exact framework directory name inside [`Self::package_root_name`]
+    /// (`Chromium Embedded Framework.framework`).
+    #[must_use]
+    pub const fn framework_name(self) -> &'static str {
+        match self {
+            Self::CefFrameworkArm64 => CEF_FRAMEWORK_NAME,
+        }
+    }
+
+    /// Exact upstream redistribution notice paths packaged inside [`Self::package_root_name`].
+    #[must_use]
+    pub const fn redistribution_notices(self) -> &'static [&'static str] {
+        match self {
+            Self::CefFrameworkArm64 => CEF_REDISTRIBUTION_NOTICES,
+        }
+    }
+
+    /// Exact outer framework CodeDirectory identifier (`org.cef.framework`).
+    #[must_use]
+    pub const fn identifier(self) -> &'static str {
+        match self {
+            Self::CefFrameworkArm64 => CEF_FRAMEWORK_IDENTIFIER,
+        }
+    }
+
+    /// Exact signed native Mach-O identifiers inside the framework in deterministic inside-out
+    /// signing order.
+    #[must_use]
+    pub const fn signed_identifiers(self) -> &'static [&'static str] {
+        match self {
+            Self::CefFrameworkArm64 => CEF_FRAMEWORK_NATIVE_IDENTIFIERS,
+        }
+    }
+
+    /// Official GitHub Release tag publishing the signed CEF runtime ZIP.
+    #[must_use]
+    pub const fn release_tag(self) -> &'static str {
+        match self {
+            Self::CefFrameworkArm64 => CEF_RELEASE_TAG,
+        }
+    }
+
+    /// Official GitHub Release asset name for the signed CEF runtime ZIP.
+    #[must_use]
+    pub const fn asset_name(self) -> &'static str {
+        match self {
+            Self::CefFrameworkArm64 => CEF_ASSET_NAME,
+        }
+    }
+
+    /// Static official GitHub Release download URL for the signed CEF runtime ZIP.
+    #[must_use]
+    pub const fn signed_release_url(self) -> &'static str {
+        match self {
+            Self::CefFrameworkArm64 => CEF_SIGNED_RELEASE_URL,
+        }
+    }
+
+    /// Exact hardened-runtime entitlements permitted on the framework and its dylibs (always zero;
+    /// library validation stays enabled).
+    #[must_use]
+    pub const fn allowed_entitlements(self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Whether standalone Chromium runtime signing execution is enabled (independent of Commander
+    /// `.app` signing gate).
+    #[must_use]
+    pub const fn is_release_signing_enabled(self) -> bool {
+        match self {
+            Self::CefFrameworkArm64 => true,
+        }
+    }
+
+    /// Strict Apple Developer ID designated requirement for the outer framework bundle.
+    #[must_use]
+    pub fn designated_requirement(self) -> String {
+        designated_requirement_for(self.identifier())
+    }
+}
+
+/// Derives the official GitHub Release download URL for the signed standalone CEF runtime ZIP
+/// statically from the approved repository, compile-time [`CEF_VERSION`], and architecture
+/// ([`CEF_PLATFORM`]).
+///
+/// Returns `None` for any unapproved repository, CEF version, or platform so callers never
+/// construct download URLs from untrusted metadata.
+#[must_use]
+pub fn cef_signed_release_url(
+    repository: &str,
+    cef_version: &str,
+    platform: &str,
+) -> Option<String> {
+    if repository == APPROVED_SIGNING_REPOSITORY
+        && cef_version == CEF_VERSION
+        && platform == CEF_PLATFORM
+    {
+        Some(CEF_SIGNED_RELEASE_URL.to_owned())
+    } else {
+        None
     }
 }
 
@@ -388,19 +797,19 @@ pub fn designated_requirement_for(identifier: &str) -> String {
     )
 }
 
-/// Immutable input ZIP reference staged by the Gateway in `<prefix>-in-<node>`.
+/// Immutable input archive reference staged by the Gateway in `<prefix>-in-<node>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputArchive {
     /// Object key in the node's in-bucket.
     pub object: ObjectKey,
-    /// Immutable SHA-256 digest of the unsigned input ZIP.
+    /// Immutable SHA-256 digest of the unsigned input archive.
     pub sha256: Sha256Hex,
-    /// Exact byte size of the unsigned input ZIP (`1..=MAX_ARCHIVE_BYTES`).
+    /// Exact byte size of the unsigned input archive.
     pub bytes: u64,
 }
 
-/// Server-approved order payload for [`crate::action::MACOS_APP_SIGN`].
+/// Server-approved order payload for [`crate::action::MACOS_APP_SIGN`] targeting a macOS `.app`.
 ///
 /// Rejects unknown fields so callers cannot inject paths, credentials, or signing flags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,7 +817,7 @@ pub struct InputArchive {
 pub struct AppSignOrder {
     /// Approved macOS app bundle to sign (one app per order).
     pub bundle: ApprovedBundle,
-    /// Approved nested helpers expected in the bundle and signed inside-out before the bundle.
+    /// Exact approved nested helpers expected in the bundle and signed inside-out before the bundle.
     #[serde(default)]
     pub helpers: Vec<ApprovedHelper>,
     /// Expected `CFBundleIdentifier`; must match `bundle.bundle_id()`.
@@ -464,11 +873,19 @@ impl AppSignOrder {
                 return Err(format!("duplicate helper {helper:?} in order"));
             }
         }
+        let required: BTreeSet<ApprovedHelper> =
+            self.bundle.required_helpers().iter().copied().collect();
+        if seen != required {
+            return Err(format!(
+                "helpers {seen:?} must match exact required helper set {required:?} for bundle {:?}",
+                self.bundle
+            ));
+        }
         Ok(())
     }
 }
 
-/// Location of the verified signed ZIP in the signing node's JetStream out-bucket.
+/// Location of the verified signed archive in the signing node's JetStream out-bucket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputObjectRef {
     /// JetStream object store bucket (`<prefix>-out-<node>`).
@@ -477,7 +894,8 @@ pub struct OutputObjectRef {
     pub object: ObjectKey,
 }
 
-/// Small typed receipt returned by [`crate::action::MACOS_APP_SIGN`] after verification and upload.
+/// Small typed receipt returned by [`crate::action::MACOS_APP_SIGN`] after verification and upload
+/// of a signed macOS `.app` ZIP.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSignReceipt {
     /// Approved app bundle that was signed.
@@ -641,18 +1059,275 @@ impl BinarySignReceipt {
     }
 }
 
+/// Server-approved order payload for signing one pinned standalone macOS Chromium (CEF) runtime
+/// framework `.tar.bz2` -> signed `.zip` over [`crate::action::MACOS_APP_SIGN`].
+///
+/// Rejects unknown fields so callers cannot inject URLs, scripts, entitlements, helper lists, or
+/// signing flags. On `mini`, the agent runs only its trusted embedded script from
+/// `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py` under `python3 -I` via root-owned
+/// [`CEF_PYTHON_EXECUTABLE`] (`3.9.6`) as `primary_user`, keeping library validation enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChromiumSignOrder {
+    /// Approved standalone Chromium (CEF) runtime framework target (one framework per order).
+    pub chromium: ApprovedChromium,
+    /// Exact pinned upstream CEF version; must match `chromium.cef_version()`.
+    pub cef_version: String,
+    /// Exact pinned upstream CEF platform (`"macosarm64"`); must match `chromium.platform()`.
+    pub platform: String,
+    /// Expected framework code-signing identifier (`"org.cef.framework"`); must match
+    /// `chromium.identifier()`.
+    pub expected_identifier: String,
+    /// Immutable 40-character lowercase Git commit SHA recording audit provenance of the Hub
+    /// request (idempotency and retention are keyed by `cef_version` + `platform`).
+    pub source_commit: String,
+    /// Immutable pinned upstream `.tar.bz2` archive reference in the node's in-bucket.
+    pub input: InputArchive,
+    /// Hub-chosen output object key in the node's out-bucket for the single verified signed ZIP.
+    pub output_object: ObjectKey,
+}
+
+impl ChromiumSignOrder {
+    /// Validates static policy invariants against the compiled-in pinned upstream CEF archive
+    /// digest and byte size before downloading or executing any tool.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic when the order violates the closed Chromium policy,
+    /// pinned upstream digest/length, or commit format.
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_with_upstream(
+            self.chromium.upstream_sha256(),
+            self.chromium.upstream_bytes(),
+        )
+    }
+
+    /// Validates static Chromium policy invariants against an explicit expected upstream archive
+    /// SHA-256 and byte length (used internally by [`Self::validate`] with the compiled-in pin,
+    /// and by deterministic in-process tests with synthetic `.tar.bz2` fixtures).
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic on any static policy, metadata, or digest/size
+    /// violation.
+    pub fn validate_with_upstream(
+        &self,
+        expected_upstream_sha256: &str,
+        expected_upstream_bytes: u64,
+    ) -> Result<(), String> {
+        if self.cef_version != self.chromium.cef_version() {
+            return Err(format!(
+                "cef_version {:?} does not match pinned {:?}",
+                self.cef_version,
+                self.chromium.cef_version()
+            ));
+        }
+        if self.platform != self.chromium.platform() {
+            return Err(format!(
+                "platform {:?} does not match pinned {:?}",
+                self.platform,
+                self.chromium.platform()
+            ));
+        }
+        let want_id = self.chromium.identifier();
+        if self.expected_identifier != want_id {
+            return Err(format!(
+                "expected_identifier does not match approved chromium target {:?} ({want_id})",
+                self.chromium
+            ));
+        }
+        if !is_valid_source_commit(&self.source_commit) {
+            return Err(
+                "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
+            );
+        }
+        if expected_upstream_bytes == 0 || expected_upstream_bytes > MAX_CEF_UPSTREAM_BYTES {
+            return Err(format!(
+                "expected upstream bytes {expected_upstream_bytes} must be within 1..={MAX_CEF_UPSTREAM_BYTES}"
+            ));
+        }
+        if self.input.bytes == 0 || self.input.bytes > MAX_CEF_UPSTREAM_BYTES {
+            return Err(format!(
+                "input.bytes {} must be within 1..={MAX_CEF_UPSTREAM_BYTES}",
+                self.input.bytes
+            ));
+        }
+        if self.input.bytes != expected_upstream_bytes {
+            return Err(format!(
+                "input.bytes {} does not match pinned upstream size {expected_upstream_bytes}",
+                self.input.bytes
+            ));
+        }
+        if self.input.sha256.as_str() != expected_upstream_sha256 {
+            return Err(format!(
+                "input.sha256 {} does not match pinned upstream SHA-256 {expected_upstream_sha256}",
+                self.input.sha256
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Small typed receipt returned by [`crate::action::MACOS_APP_SIGN`] after verifying and uploading
+/// a signed standalone Chromium (CEF) runtime framework ZIP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChromiumSignReceipt {
+    /// Approved standalone Chromium runtime framework target that was signed.
+    pub chromium: ApprovedChromium,
+    /// Verified pinned CEF version string.
+    pub cef_version: String,
+    /// Verified pinned CEF platform (`"macosarm64"`).
+    pub platform: String,
+    /// Verified top-level ZIP root directory
+    /// (`"conn-cef-156.0.26+g8ea0c73+chromium-156.0.8078.88-macosarm64"`).
+    pub package_root_name: String,
+    /// Verified framework directory name (`"Chromium Embedded Framework.framework"`).
+    pub framework_name: String,
+    /// Verified outer signed CodeDirectory identifier (`"org.cef.framework"`).
+    pub identifier: String,
+    /// Verified Apple Developer ID TeamIdentifier (`"9SVJ4SYB9B"`).
+    pub team_id: String,
+    /// Verified signed native Mach-O identifiers inside the framework, in deterministic inside-out
+    /// signing order.
+    pub signed_identifiers: Vec<String>,
+    /// Verified pinned upstream `.tar.bz2` SHA-256 digest (lowercase hex).
+    pub upstream_sha256: Sha256Hex,
+    /// Final signed framework ZIP SHA-256 digest (lowercase hex).
+    pub sha256: Sha256Hex,
+    /// Final signed framework ZIP size in bytes.
+    pub bytes: u64,
+    /// Out-bucket reference where the final signed framework ZIP was stored.
+    pub output: OutputObjectRef,
+}
+
+impl ChromiumSignReceipt {
+    /// Verifies this receipt matches the Hub-approved [`ChromiumSignOrder`], compiled-in pinned
+    /// upstream digest, static target policy, trusted team ID, bounds, and expected out-bucket.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic when any receipt field violates the sent order or
+    /// static signing policy.
+    pub fn validate_against(
+        &self,
+        order: &ChromiumSignOrder,
+        expected_out_bucket: &str,
+    ) -> Result<(), String> {
+        self.validate_against_with_upstream(
+            order,
+            expected_out_bucket,
+            order.chromium.upstream_sha256(),
+        )
+    }
+
+    /// Verifies this receipt against `order` and an explicit expected upstream SHA-256 (used
+    /// internally by [`Self::validate_against`] with the compiled-in pin, and by deterministic
+    /// in-process tests with synthetic `.tar.bz2` fixtures).
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic on any receipt mismatch.
+    pub fn validate_against_with_upstream(
+        &self,
+        order: &ChromiumSignOrder,
+        expected_out_bucket: &str,
+        expected_upstream_sha256: &str,
+    ) -> Result<(), String> {
+        if self.chromium != order.chromium {
+            return Err(format!(
+                "receipt chromium {:?} does not match approved {:?}",
+                self.chromium, order.chromium
+            ));
+        }
+        if self.cef_version != order.chromium.cef_version() {
+            return Err(format!(
+                "receipt cef_version {:?} does not match pinned {:?}",
+                self.cef_version,
+                order.chromium.cef_version()
+            ));
+        }
+        if self.platform != order.chromium.platform() {
+            return Err(format!(
+                "receipt platform {:?} does not match pinned {:?}",
+                self.platform,
+                order.chromium.platform()
+            ));
+        }
+        if self.package_root_name != order.chromium.package_root_name() {
+            return Err(format!(
+                "receipt package_root_name {:?} does not match expected {:?}",
+                self.package_root_name,
+                order.chromium.package_root_name()
+            ));
+        }
+        if self.framework_name != order.chromium.framework_name() {
+            return Err(format!(
+                "receipt framework_name {:?} does not match expected {:?}",
+                self.framework_name,
+                order.chromium.framework_name()
+            ));
+        }
+        if self.identifier != order.chromium.identifier() {
+            return Err(format!(
+                "receipt identifier {:?} does not match expected {:?}",
+                self.identifier,
+                order.chromium.identifier()
+            ));
+        }
+        if self.team_id != TRUSTED_TEAM_ID {
+            return Err(format!(
+                "receipt team_id {:?} does not match trusted team {TRUSTED_TEAM_ID:?}",
+                self.team_id
+            ));
+        }
+        let expected_ids: Vec<&str> = order.chromium.signed_identifiers().to_vec();
+        let got_ids: Vec<&str> = self.signed_identifiers.iter().map(String::as_str).collect();
+        if got_ids != expected_ids {
+            return Err(format!(
+                "receipt signed_identifiers {got_ids:?} do not match expected {expected_ids:?}"
+            ));
+        }
+        if self.upstream_sha256 != order.input.sha256
+            || self.upstream_sha256.as_str() != expected_upstream_sha256
+        {
+            return Err(format!(
+                "receipt upstream_sha256 {} does not match pinned upstream SHA-256 {expected_upstream_sha256}",
+                self.upstream_sha256
+            ));
+        }
+        if self.bytes == 0 || self.bytes > MAX_CEF_SIGNED_ZIP_BYTES {
+            return Err(format!(
+                "receipt bytes {} must be within 1..={MAX_CEF_SIGNED_ZIP_BYTES}",
+                self.bytes
+            ));
+        }
+        if self.output.bucket != expected_out_bucket {
+            return Err(format!(
+                "receipt output bucket {:?} does not match expected {expected_out_bucket:?}",
+                self.output.bucket
+            ));
+        }
+        if self.output.object != order.output_object {
+            return Err(format!(
+                "receipt output object {:?} does not match Hub-assigned {:?}",
+                self.output.object.as_str(),
+                order.output_object.as_str()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Closed union of sealed signing orders carried by [`crate::action::MACOS_APP_SIGN`].
 ///
-/// - [`SignOrder::App`] preserves the exact existing flat [`AppSignOrder`] wire format
-///   (keyed by `"bundle"`, zero wire changes for Station).
-/// - [`SignOrder::Binary`] carries a flat [`BinarySignOrder`] (keyed by `"binary"`), rejecting
-///   `.app` bundle fields and unknown fields.
+/// - [`SignOrder::App`] preserves the exact existing flat [`AppSignOrder`] wire format (keyed by
+///   `"bundle"`, zero wire changes for Station).
+/// - [`SignOrder::Binary`] carries a flat [`BinarySignOrder`] (keyed by `"binary"`).
+/// - [`SignOrder::Chromium`] carries a flat [`ChromiumSignOrder`] (keyed by `"chromium"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignOrder {
     /// macOS `.app` bundle ZIP signing order.
     App(AppSignOrder),
     /// Standalone arm64 macOS executable `tar.gz` signing order.
     Binary(BinarySignOrder),
+    /// Standalone arm64 macOS Chromium (CEF) runtime framework `.tar.bz2` -> `.zip` signing order.
+    Chromium(ChromiumSignOrder),
 }
 
 impl SignOrder {
@@ -664,6 +1339,7 @@ impl SignOrder {
         match self {
             Self::App(order) => order.validate(),
             Self::Binary(order) => order.validate(),
+            Self::Chromium(order) => order.validate(),
         }
     }
 }
@@ -673,6 +1349,7 @@ impl Serialize for SignOrder {
         match self {
             Self::App(order) => order.serialize(serializer),
             Self::Binary(order) => order.serialize(serializer),
+            Self::Chromium(order) => order.serialize(serializer),
         }
     }
 }
@@ -685,18 +1362,22 @@ impl<'de> Deserialize<'de> for SignOrder {
         };
         let has_bundle = map.contains_key("bundle");
         let has_binary = map.contains_key("binary");
-        match (has_bundle, has_binary) {
-            (true, false) => serde_json::from_value(value)
+        let has_chromium = map.contains_key("chromium");
+        match (has_bundle, has_binary, has_chromium) {
+            (true, false, false) => serde_json::from_value(value)
                 .map(Self::App)
                 .map_err(de::Error::custom),
-            (false, true) => serde_json::from_value(value)
+            (false, true, false) => serde_json::from_value(value)
                 .map(Self::Binary)
                 .map_err(de::Error::custom),
-            (true, true) => Err(de::Error::custom(
-                "signing order cannot specify both bundle and binary",
+            (false, false, true) => serde_json::from_value(value)
+                .map(Self::Chromium)
+                .map_err(de::Error::custom),
+            (false, false, false) => Err(de::Error::custom(
+                "signing order must specify one of bundle, binary, or chromium",
             )),
-            (false, false) => Err(de::Error::custom(
-                "signing order must specify either approved bundle or approved binary",
+            _ => Err(de::Error::custom(
+                "signing order must specify exactly one of bundle, binary, or chromium",
             )),
         }
     }
@@ -709,6 +1390,8 @@ pub enum SignReceipt {
     App(AppSignReceipt),
     /// Receipt for a signed standalone arm64 executable `tar.gz`.
     Binary(BinarySignReceipt),
+    /// Receipt for a signed standalone arm64 Chromium (CEF) runtime framework ZIP.
+    Chromium(ChromiumSignReceipt),
 }
 
 impl Serialize for SignReceipt {
@@ -716,6 +1399,7 @@ impl Serialize for SignReceipt {
         match self {
             Self::App(receipt) => receipt.serialize(serializer),
             Self::Binary(receipt) => receipt.serialize(serializer),
+            Self::Chromium(receipt) => receipt.serialize(serializer),
         }
     }
 }
@@ -728,18 +1412,22 @@ impl<'de> Deserialize<'de> for SignReceipt {
         };
         let has_bundle = map.contains_key("bundle");
         let has_binary = map.contains_key("binary");
-        match (has_bundle, has_binary) {
-            (true, false) => serde_json::from_value(value)
+        let has_chromium = map.contains_key("chromium");
+        match (has_bundle, has_binary, has_chromium) {
+            (true, false, false) => serde_json::from_value(value)
                 .map(Self::App)
                 .map_err(de::Error::custom),
-            (false, true) => serde_json::from_value(value)
+            (false, true, false) => serde_json::from_value(value)
                 .map(Self::Binary)
                 .map_err(de::Error::custom),
-            (true, true) => Err(de::Error::custom(
-                "signing receipt cannot specify both bundle and binary",
+            (false, false, true) => serde_json::from_value(value)
+                .map(Self::Chromium)
+                .map_err(de::Error::custom),
+            (false, false, false) => Err(de::Error::custom(
+                "signing receipt must specify one of bundle, binary, or chromium",
             )),
-            (false, false) => Err(de::Error::custom(
-                "signing receipt must specify either bundle or binary",
+            _ => Err(de::Error::custom(
+                "signing receipt must specify exactly one of bundle, binary, or chromium",
             )),
         }
     }
@@ -770,8 +1458,17 @@ mod tests {
         }
     }
 
+    fn commander_helpers() -> Vec<ApprovedHelper> {
+        vec![
+            ApprovedHelper::ConnBrowserPanel,
+            ApprovedHelper::ConnDatabaseHelper,
+            ApprovedHelper::ConnCefHelper,
+            ApprovedHelper::ConnCefRenderer,
+        ]
+    }
+
     #[test]
-    fn station_designated_requirement_matches_release_lib_contract() {
+    fn station_and_commander_packaging_inventory_match_contract() {
         assert_eq!(
             ApprovedBundle::Station.designated_requirement(),
             r#"anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
@@ -786,6 +1483,84 @@ mod tests {
         );
         assert!(ApprovedBundle::Station.is_release_signing_enabled());
         assert!(!ApprovedBundle::ConnGpui.is_release_signing_enabled());
+        assert!(
+            ApprovedBundle::Station
+                .cef_distribution_plist_keys()
+                .is_none()
+        );
+
+        // Planned Commander packaging inventory: exact 4 flat helpers, only ConnCefRenderer gets
+        // allow-jit, zero entitlements everywhere else, library validation never disabled.
+        assert_eq!(
+            ApprovedBundle::ConnGpui.required_helpers(),
+            &[
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+            ]
+        );
+        assert_eq!(
+            ApprovedBundle::ConnGpui.identical_presign_helper_pairs(),
+            &[(
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+            )]
+        );
+        assert_eq!(
+            ApprovedHelper::ConnCefHelper.relative_path(),
+            "Contents/MacOS/conn-cef-helper"
+        );
+        assert_eq!(
+            ApprovedHelper::ConnCefHelper.identifier(),
+            "com.nckrtl.conn.cef-helper"
+        );
+        assert_eq!(
+            ApprovedHelper::ConnCefRenderer.relative_path(),
+            "Contents/MacOS/conn-cef-renderer"
+        );
+        assert_eq!(
+            ApprovedHelper::ConnCefRenderer.identifier(),
+            "com.nckrtl.conn.cef-renderer"
+        );
+        assert!(
+            ApprovedHelper::ConnBrowserPanel
+                .allowed_entitlements()
+                .is_empty()
+        );
+        assert!(
+            ApprovedHelper::ConnDatabaseHelper
+                .allowed_entitlements()
+                .is_empty()
+        );
+        assert!(
+            ApprovedHelper::ConnCefHelper
+                .allowed_entitlements()
+                .is_empty()
+        );
+        assert_eq!(
+            ApprovedHelper::ConnCefRenderer.allowed_entitlements(),
+            &[ALLOW_JIT_ENTITLEMENT]
+        );
+        assert!(ApprovedBundle::ConnGpui.allowed_entitlements().is_empty());
+        assert!(ApprovedBundle::Station.allowed_entitlements().is_empty());
+        assert!(
+            ApprovedBinary::DarwinTechnician
+                .allowed_entitlements()
+                .is_empty()
+        );
+        assert!(
+            ApprovedChromium::CefFrameworkArm64
+                .allowed_entitlements()
+                .is_empty()
+        );
+
+        let plist_keys = ApprovedBundle::ConnGpui
+            .cef_distribution_plist_keys()
+            .expect("Commander pins official signed CEF distribution keys");
+        assert_eq!(plist_keys.version, "OrbitCefVersion");
+        assert_eq!(plist_keys.archive_sha256, "OrbitCefArchiveSha256");
+        assert_eq!(plist_keys.archive_bytes, "OrbitCefArchiveBytes");
     }
 
     #[test]
@@ -798,19 +1573,17 @@ mod tests {
 
         let conn = AppSignOrder {
             bundle: ApprovedBundle::ConnGpui,
-            helpers: vec![
-                ApprovedHelper::ConnBrowserPanel,
-                ApprovedHelper::ConnDatabaseHelper,
-            ],
+            helpers: commander_helpers(),
             expected_bundle_id: "com.nckrtl.conn".into(),
             release_version: "0.2.0-rc.1".into(),
             ..station_order()
         };
-        conn.validate().expect("conn_gpui order valid");
+        conn.validate()
+            .expect("conn_gpui order valid with exact 4 helpers");
     }
 
     #[test]
-    fn rejects_mismatched_bundle_id_bad_release_metadata_disallowed_helpers_duplicates_and_bad_sizes()
+    fn rejects_mismatched_bundle_id_bad_release_metadata_incomplete_or_duplicate_helpers_and_bad_sizes()
      {
         let mut wrong_id = station_order();
         wrong_id.expected_bundle_id = "com.nckrtl.conn".into();
@@ -837,11 +1610,43 @@ mod tests {
         bad_helper.helpers = vec![ApprovedHelper::ConnBrowserPanel];
         assert!(bad_helper.validate().is_err());
 
+        // Commander MUST carry the exact 4-helper set; missing any helper is rejected.
+        for incomplete in [
+            vec![],
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+            ],
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+            ],
+            vec![
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+            ],
+        ] {
+            let order = AppSignOrder {
+                bundle: ApprovedBundle::ConnGpui,
+                helpers: incomplete.clone(),
+                expected_bundle_id: "com.nckrtl.conn".into(),
+                ..station_order()
+            };
+            assert!(
+                order.validate().is_err(),
+                "incomplete Commander helpers {incomplete:?} must be rejected"
+            );
+        }
+
         let dup_helper = AppSignOrder {
             bundle: ApprovedBundle::ConnGpui,
             helpers: vec![
                 ApprovedHelper::ConnBrowserPanel,
-                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+                ApprovedHelper::ConnCefHelper,
+                ApprovedHelper::ConnCefRenderer,
+                ApprovedHelper::ConnCefRenderer,
             ],
             expected_bundle_id: "com.nckrtl.conn".into(),
             ..station_order()
@@ -953,6 +1758,22 @@ mod tests {
         }
     }
 
+    fn chromium_order() -> ChromiumSignOrder {
+        ChromiumSignOrder {
+            chromium: ApprovedChromium::CefFrameworkArm64,
+            cef_version: CEF_VERSION.into(),
+            platform: CEF_PLATFORM.into(),
+            expected_identifier: CEF_FRAMEWORK_IDENTIFIER.into(),
+            source_commit: SAMPLE_COMMIT.into(),
+            input: InputArchive {
+                object: ObjectKey::parse("sign-in-00000003").expect("valid key"),
+                sha256: Sha256Hex::parse(CEF_UPSTREAM_SHA256).expect("pinned sha"),
+                bytes: CEF_UPSTREAM_BYTES,
+            },
+            output_object: ObjectKey::parse("sign-out-0000003").expect("valid key"),
+        }
+    }
+
     #[test]
     fn darwin_technician_policy_and_designated_requirement_match_contract() {
         assert_eq!(
@@ -971,7 +1792,72 @@ mod tests {
     }
 
     #[test]
-    fn sign_order_preserves_station_wire_and_round_trips_darwin_technician() {
+    fn chromium_policy_constants_and_static_release_url_match_contract() {
+        let target = ApprovedChromium::CefFrameworkArm64;
+        assert_eq!(target.cef_version(), CEF_VERSION);
+        assert_eq!(target.platform(), CEF_PLATFORM);
+        assert_eq!(target.upstream_sha256(), CEF_UPSTREAM_SHA256);
+        assert_eq!(target.upstream_bytes(), CEF_UPSTREAM_BYTES);
+        assert_eq!(target.release_tag(), "cef-156.0.26-g8ea0c73");
+        assert_eq!(target.asset_name(), "conn-cef-macos-arm64.zip");
+        assert_eq!(
+            target.signed_release_url(),
+            "https://github.com/hardimpactdev/orbit/releases/download/cef-156.0.26-g8ea0c73/conn-cef-macos-arm64.zip"
+        );
+        assert_eq!(
+            target.package_root_name(),
+            "conn-cef-156.0.26+g8ea0c73+chromium-156.0.8078.88-macosarm64"
+        );
+        assert_eq!(target.framework_name(), CEF_FRAMEWORK_NAME);
+        assert_eq!(
+            target.redistribution_notices(),
+            &[
+                "notices/LICENSE.txt",
+                "notices/CREDITS.html",
+                "notices/README.txt"
+            ]
+        );
+        assert_eq!(
+            CEF_SIGN_SCRIPT_REL_PATH,
+            "conn/apps/gpui/scripts/mini_sign_chromium_runtime.py"
+        );
+        assert_eq!(MAX_CEF_SIGNED_ZIP_BYTES, 256 * 1024 * 1024);
+        assert_eq!(MAX_CEF_EXTRACTED_BYTES, 512 * 1024 * 1024);
+        assert_eq!(MAX_CEF_ARCHIVE_ENTRIES, 2_048);
+        assert_eq!(target.identifier(), CEF_FRAMEWORK_IDENTIFIER);
+        assert_eq!(
+            target.signed_identifiers(),
+            CEF_FRAMEWORK_NATIVE_IDENTIFIERS
+        );
+        assert!(target.is_release_signing_enabled());
+        assert!(
+            !ApprovedBundle::ConnGpui.is_release_signing_enabled(),
+            "standalone Chromium policy must stay separate from Commander .app activation"
+        );
+        assert_eq!(
+            target.designated_requirement(),
+            r#"anchor apple generic and identifier "org.cef.framework" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
+        );
+        assert_eq!(
+            cef_signed_release_url(APPROVED_SIGNING_REPOSITORY, CEF_VERSION, CEF_PLATFORM),
+            Some(CEF_SIGNED_RELEASE_URL.to_owned())
+        );
+        assert_eq!(
+            cef_signed_release_url("evil/orbit", CEF_VERSION, CEF_PLATFORM),
+            None
+        );
+        assert_eq!(
+            cef_signed_release_url(APPROVED_SIGNING_REPOSITORY, "156.0.99", CEF_PLATFORM),
+            None
+        );
+        assert_eq!(
+            cef_signed_release_url(APPROVED_SIGNING_REPOSITORY, CEF_VERSION, "macosx64"),
+            None
+        );
+    }
+
+    #[test]
+    fn sign_order_preserves_station_binary_and_round_trips_chromium() {
         let station = station_order();
         let flat_station = serde_json::to_value(&station).expect("serialize app order");
         let wrapped_station =
@@ -994,14 +1880,29 @@ mod tests {
             json!("dev.hardimpact.orbit-agent")
         );
         assert!(wire.get("bundle").is_none());
+        assert!(wire.get("chromium").is_none());
         assert!(wire.get("release_version").is_none());
         let decoded_binary: SignOrder =
             serde_json::from_value(wire).expect("deserialize binary order");
         assert_eq!(decoded_binary, SignOrder::Binary(binary));
+
+        let chromium = chromium_order();
+        chromium.validate().expect("chromium order valid");
+        let wire = serde_json::to_value(SignOrder::Chromium(chromium.clone()))
+            .expect("serialize chromium order");
+        assert_eq!(wire["chromium"], json!("cef_framework_arm64"));
+        assert_eq!(wire["cef_version"], json!(CEF_VERSION));
+        assert_eq!(wire["platform"], json!(CEF_PLATFORM));
+        assert_eq!(wire["expected_identifier"], json!(CEF_FRAMEWORK_IDENTIFIER));
+        assert!(wire.get("bundle").is_none());
+        assert!(wire.get("binary").is_none());
+        let decoded_chromium: SignOrder =
+            serde_json::from_value(wire).expect("deserialize chromium order");
+        assert_eq!(decoded_chromium, SignOrder::Chromium(chromium));
     }
 
     #[test]
-    fn rejects_invalid_binary_orders_mixed_orders_and_out_of_scope_targets() {
+    fn rejects_invalid_binary_and_chromium_orders_mixed_orders_and_out_of_scope_targets() {
         let mut wrong_id = darwin_technician_order();
         wrong_id.expected_identifier = "com.nckrtl.conn-server".into();
         assert!(wrong_id.validate().is_err());
@@ -1015,6 +1916,10 @@ mod tests {
             let mut order = darwin_technician_order();
             order.source_commit = bad_commit.into();
             assert!(order.validate().is_err(), "bad commit {bad_commit:?}");
+
+            let mut c_order = chromium_order();
+            c_order.source_commit = bad_commit.into();
+            assert!(c_order.validate().is_err(), "bad commit {bad_commit:?}");
         }
 
         let mut zero_bytes = darwin_technician_order();
@@ -1024,6 +1929,27 @@ mod tests {
         let mut too_large = darwin_technician_order();
         too_large.input.bytes = MAX_BINARY_ARCHIVE_BYTES + 1;
         assert!(too_large.validate().is_err());
+
+        // Chromium order rejects wrong version, platform, identifier, digest, and byte count.
+        let mut bad_ver = chromium_order();
+        bad_ver.cef_version = "156.0.99".into();
+        assert!(bad_ver.validate().is_err());
+
+        let mut bad_plat = chromium_order();
+        bad_plat.platform = "macosx64".into();
+        assert!(bad_plat.validate().is_err());
+
+        let mut bad_ident = chromium_order();
+        bad_ident.expected_identifier = "com.nckrtl.conn.web".into();
+        assert!(bad_ident.validate().is_err());
+
+        let mut bad_sha = chromium_order();
+        bad_sha.input.sha256 = Sha256Hex::parse(SAMPLE_SHA).expect("sha");
+        assert!(bad_sha.validate().is_err());
+
+        let mut bad_len = chromium_order();
+        bad_len.input.bytes = CEF_UPSTREAM_BYTES - 1;
+        assert!(bad_len.validate().is_err());
 
         for out_of_scope in ["orbit_app", "station", "orbit-agent", "commander"] {
             let wire = json!({
@@ -1043,30 +1969,68 @@ mod tests {
             );
         }
 
-        // Unknown / .app-only fields rejected on BinarySignOrder.
+        for out_of_scope in ["cef_x64", "conn_web", "commander", "chromium"] {
+            let wire = json!({
+                "chromium": out_of_scope,
+                "cef_version": CEF_VERSION,
+                "platform": CEF_PLATFORM,
+                "expected_identifier": CEF_FRAMEWORK_IDENTIFIER,
+                "source_commit": SAMPLE_COMMIT,
+                "input": {
+                    "object": "sign-in-00000003",
+                    "sha256": CEF_UPSTREAM_SHA256,
+                    "bytes": CEF_UPSTREAM_BYTES
+                },
+                "output_object": "sign-out-0000003"
+            });
+            assert!(
+                serde_json::from_value::<SignOrder>(wire).is_err(),
+                "chromium {out_of_scope} must be rejected"
+            );
+        }
+
+        // Unknown / injected fields rejected on BinarySignOrder and ChromiumSignOrder.
         for (field, val) in [
             ("helpers", json!([])),
             ("release_version", json!("1.2.3")),
             ("plist", json!("<plist/>")),
+            ("script", json!("import os; os.system('id')")),
+            ("upstream_url", json!("https://evil.test/cef.tar.bz2")),
             ("signing_flags", json!("--entitlements /tmp/evil.plist")),
         ] {
-            let mut wire = serde_json::to_value(darwin_technician_order()).expect("serialize");
-            wire[field] = val;
+            let mut bin_wire = serde_json::to_value(darwin_technician_order()).expect("serialize");
+            bin_wire[field] = val.clone();
             assert!(
-                serde_json::from_value::<SignOrder>(wire).is_err(),
-                "extra field {field} must be rejected"
+                serde_json::from_value::<SignOrder>(bin_wire).is_err(),
+                "extra field {field} must be rejected on BinarySignOrder"
+            );
+
+            let mut cef_wire = serde_json::to_value(chromium_order()).expect("serialize");
+            cef_wire[field] = val;
+            assert!(
+                serde_json::from_value::<SignOrder>(cef_wire).is_err(),
+                "extra field {field} must be rejected on ChromiumSignOrder"
             );
         }
 
-        // Mixed bundle + binary rejected; neither rejected.
-        let mut mixed = serde_json::to_value(darwin_technician_order()).expect("serialize");
-        mixed["bundle"] = json!("station");
-        assert!(serde_json::from_value::<SignOrder>(mixed).is_err());
+        // Mixed discriminators rejected; missing discriminator rejected.
+        let mut mixed_ab = serde_json::to_value(darwin_technician_order()).expect("serialize");
+        mixed_ab["bundle"] = json!("station");
+        assert!(serde_json::from_value::<SignOrder>(mixed_ab).is_err());
+
+        let mut mixed_bc = serde_json::to_value(chromium_order()).expect("serialize");
+        mixed_bc["binary"] = json!("darwin_technician");
+        assert!(serde_json::from_value::<SignOrder>(mixed_bc).is_err());
+
+        let mut mixed_ac = serde_json::to_value(chromium_order()).expect("serialize");
+        mixed_ac["bundle"] = json!("station");
+        assert!(serde_json::from_value::<SignOrder>(mixed_ac).is_err());
+
         assert!(serde_json::from_value::<SignOrder>(json!({})).is_err());
     }
 
     #[test]
-    fn binary_receipt_round_trips_and_validates_against_order() {
+    fn binary_and_chromium_receipts_round_trip_and_validate_against_orders() {
         let order = darwin_technician_order();
         let bin_sha = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         let receipt = BinarySignReceipt {
@@ -1086,7 +2050,7 @@ mod tests {
         };
         receipt
             .validate_against(&order, "orbit-out-mini")
-            .expect("valid receipt");
+            .expect("valid binary receipt");
 
         let wire = serde_json::to_value(SignReceipt::Binary(receipt.clone())).expect("serialize");
         let obj = wire.as_object().expect("receipt object");
@@ -1104,7 +2068,7 @@ mod tests {
             serde_json::from_value(future_wire).expect("future receipt field ignored");
         assert_eq!(decoded_future, receipt);
 
-        // Tampered fields fail validate_against.
+        // Tampered binary receipt fields fail validate_against.
         let mut wrong_team = receipt.clone();
         wrong_team.team_id = "XXXXXXXXXX".into();
         assert!(
@@ -1132,5 +2096,86 @@ mod tests {
         let mut zero_bin = receipt;
         zero_bin.binary_bytes = 0;
         assert!(zero_bin.validate_against(&order, "orbit-out-mini").is_err());
+
+        // Chromium receipt round-trip, field set, and tamper validation.
+        let cef_order = chromium_order();
+        let cef_receipt = ChromiumSignReceipt {
+            chromium: ApprovedChromium::CefFrameworkArm64,
+            cef_version: CEF_VERSION.into(),
+            platform: CEF_PLATFORM.into(),
+            package_root_name: CEF_PACKAGE_ROOT_NAME.into(),
+            framework_name: CEF_FRAMEWORK_NAME.into(),
+            identifier: CEF_FRAMEWORK_IDENTIFIER.into(),
+            team_id: TRUSTED_TEAM_ID.into(),
+            signed_identifiers: CEF_FRAMEWORK_NATIVE_IDENTIFIERS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            upstream_sha256: Sha256Hex::parse(CEF_UPSTREAM_SHA256).expect("upstream sha"),
+            sha256: Sha256Hex::parse(SAMPLE_SHA).expect("signed zip sha"),
+            bytes: 148_000_000,
+            output: OutputObjectRef {
+                bucket: "orbit-out-mini".into(),
+                object: cef_order.output_object.clone(),
+            },
+        };
+        cef_receipt
+            .validate_against(&cef_order, "orbit-out-mini")
+            .expect("valid chromium receipt");
+
+        let cef_wire =
+            serde_json::to_value(SignReceipt::Chromium(cef_receipt.clone())).expect("serialize");
+        let cef_keys: BTreeSet<&str> = cef_wire
+            .as_object()
+            .expect("receipt object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_cef_keys: BTreeSet<&str> = CHROMIUM_RECEIPT_FIELDS.iter().copied().collect();
+        assert_eq!(cef_keys, expected_cef_keys);
+
+        let decoded_cef: SignReceipt =
+            serde_json::from_value(cef_wire).expect("deserialize chromium union");
+        assert_eq!(decoded_cef, SignReceipt::Chromium(cef_receipt.clone()));
+
+        let mut bad_ids = cef_receipt.clone();
+        bad_ids.signed_identifiers.pop();
+        assert!(
+            bad_ids
+                .validate_against(&cef_order, "orbit-out-mini")
+                .is_err()
+        );
+
+        let mut bad_upstream = cef_receipt.clone();
+        bad_upstream.upstream_sha256 = Sha256Hex::parse(SAMPLE_SHA).expect("sha");
+        assert!(
+            bad_upstream
+                .validate_against(&cef_order, "orbit-out-mini")
+                .is_err()
+        );
+
+        let mut bad_cef_team = cef_receipt.clone();
+        bad_cef_team.team_id = "EVILTEAM00".into();
+        assert!(
+            bad_cef_team
+                .validate_against(&cef_order, "orbit-out-mini")
+                .is_err()
+        );
+
+        let mut bad_cef_root = cef_receipt.clone();
+        bad_cef_root.package_root_name = "Conn Web.bundle".into();
+        assert!(
+            bad_cef_root
+                .validate_against(&cef_order, "orbit-out-mini")
+                .is_err()
+        );
+
+        let mut bad_cef_bytes = cef_receipt;
+        bad_cef_bytes.bytes = MAX_CEF_SIGNED_ZIP_BYTES + 1;
+        assert!(
+            bad_cef_bytes
+                .validate_against(&cef_order, "orbit-out-mini")
+                .is_err()
+        );
     }
 }

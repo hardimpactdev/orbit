@@ -184,8 +184,8 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
         r#"anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
     );
 
-    // Commander schema is retained for unsigned preparation, but release signing execution is
-    // explicitly refused pending owner decision (no weakened entitlements or library validation).
+    // Commander schema and packaging inventory are retained for unsigned preparation, but release
+    // signing execution stays explicitly refused until real-Mac CEF proof passes.
     let commander = ReleaseTarget::Commander.policy();
     assert_eq!(commander.id, "commander");
     assert_eq!(commander.repository, "hardimpactdev/orbit");
@@ -197,6 +197,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert_eq!(commander.bundle_id(), "com.nckrtl.conn");
     assert_eq!(commander.executable_name(), "conn-app");
     assert_eq!(commander.source_commit_plist_key(), "OrbitSourceCommit");
+    assert!(commander.allowed_entitlements().is_empty());
     assert!(!commander.is_release_signing_enabled());
     assert!(!ReleaseTarget::Commander.is_release_signing_enabled());
     assert_eq!(
@@ -204,7 +205,51 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
         &[
             ApprovedHelper::ConnBrowserPanel,
             ApprovedHelper::ConnDatabaseHelper,
+            ApprovedHelper::ConnCefHelper,
+            ApprovedHelper::ConnCefRenderer,
         ]
+    );
+    assert_eq!(
+        commander.identical_presign_helper_pairs(),
+        &[(
+            ApprovedHelper::ConnCefHelper,
+            ApprovedHelper::ConnCefRenderer
+        )]
+    );
+    assert_eq!(
+        commander.cef_distribution_plist_keys(),
+        Some(COMMANDER_CEF_PLIST_KEYS)
+    );
+    assert_eq!(COMMANDER_CEF_PLIST_KEYS.version, "OrbitCefVersion");
+    assert_eq!(
+        COMMANDER_CEF_PLIST_KEYS.archive_sha256,
+        "OrbitCefArchiveSha256"
+    );
+    assert_eq!(
+        COMMANDER_CEF_PLIST_KEYS.archive_bytes,
+        "OrbitCefArchiveBytes"
+    );
+    assert!(station.cef_distribution_plist_keys().is_none());
+    assert!(station.identical_presign_helper_pairs().is_empty());
+    assert!(station.allowed_entitlements().is_empty());
+    assert!(
+        ApprovedHelper::ConnBrowserPanel
+            .allowed_entitlements()
+            .is_empty()
+    );
+    assert!(
+        ApprovedHelper::ConnDatabaseHelper
+            .allowed_entitlements()
+            .is_empty()
+    );
+    assert!(
+        ApprovedHelper::ConnCefHelper
+            .allowed_entitlements()
+            .is_empty()
+    );
+    assert_eq!(
+        ApprovedHelper::ConnCefRenderer.allowed_entitlements(),
+        &[ALLOW_JIT_ENTITLEMENT]
     );
     commander
         .verify_requirements()
@@ -1317,6 +1362,19 @@ async fn interruption_and_cancellation_preserve_codes_on_failure_and_replay_with
 const UNSIGNED_TAR_GZ: &[u8] = b"\x1f\x8b\x08\x00unsigned-orbit-agent-darwin-arm64-tar-gz";
 const SIGNED_TAR_GZ: &[u8] = b"\x1f\x8b\x08\x00signed-orbit-agent-darwin-arm64-tar-gz-verified";
 const SIGNED_AGENT_BIN: &[u8] = b"\xcf\xfa\xed\xfesigned-orbit-agent-macho-fixture";
+const UNSIGNED_CEF_TAR_BZ2: &[u8] =
+    b"BZh91AY&SYunsigned-cef-macosarm64-minimal-tar-bz2-fixture-bytes";
+const SIGNED_CEF_ZIP: &[u8] = b"PK\x03\x04signed-conn-cef-macos-arm64-zip-fixture-verified";
+
+fn approved_chromium_fixture(commit: &str, bytes: &[u8]) -> ApprovedChromiumRelease {
+    ApprovedChromiumRelease::with_test_upstream(commit, sha256_hex(bytes), bytes.len() as u64)
+        .expect("valid test Chromium release")
+}
+
+fn sample_chromium_request(commit: &str, key: &str) -> SignArtifactRequest {
+    SignArtifactRequest::new(approved_chromium_fixture(commit, UNSIGNED_CEF_TAR_BZ2), key)
+        .expect("valid chromium request")
+}
 
 fn approved_technician(bytes: &[u8]) -> ApprovedBinaryRelease {
     ApprovedBinaryRelease::new(
@@ -1349,7 +1407,14 @@ fn make_unified_agent(
         assert_eq!(kind, action::MACOS_APP_SIGN, "unexpected action kind");
         let order: SignOrder =
             serde_json::from_value(params.clone()).expect("Hub sent valid SignOrder");
-        order.validate().expect("Hub SignOrder validates");
+        match &order {
+            SignOrder::Chromium(cef) => cef
+                .validate_with_upstream(cef.input.sha256.as_str(), cef.input.bytes)
+                .expect("Hub ChromiumSignOrder validates"),
+            SignOrder::App(_) | SignOrder::Binary(_) => {
+                order.validate().expect("Hub SignOrder validates");
+            }
+        }
         let agent = slot_for_cb
             .lock()
             .expect("agent slot")
@@ -1421,6 +1486,42 @@ fn happy_unified_mini_handler(
                     },
                 };
                 Ok(serde_json::to_value(receipt).expect("serialize binary receipt"))
+            }
+            SignOrder::Chromium(cef) => {
+                let input_bytes = agent
+                    .get_object(&in_bucket, cef.input.object.as_str())
+                    .expect("Hub staged unsigned CEF tar.bz2 in mini in-bucket");
+                assert_eq!(input_bytes.len() as u64, cef.input.bytes);
+                assert_eq!(sha256_hex(&input_bytes), cef.input.sha256);
+
+                agent.put_object(
+                    &out_bucket,
+                    cef.output_object.as_str(),
+                    SIGNED_CEF_ZIP.to_vec(),
+                );
+                let receipt = ChromiumSignReceipt {
+                    chromium: cef.chromium,
+                    cef_version: cef.cef_version.clone(),
+                    platform: cef.platform.clone(),
+                    package_root_name: cef.chromium.package_root_name().into(),
+                    framework_name: cef.chromium.framework_name().into(),
+                    identifier: cef.expected_identifier.clone(),
+                    team_id: TRUSTED_TEAM_ID.into(),
+                    signed_identifiers: cef
+                        .chromium
+                        .signed_identifiers()
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect(),
+                    upstream_sha256: cef.input.sha256.clone(),
+                    sha256: sha256_hex(SIGNED_CEF_ZIP),
+                    bytes: SIGNED_CEF_ZIP.len() as u64,
+                    output: OutputObjectRef {
+                        bucket: out_bucket,
+                        object: cef.output_object.clone(),
+                    },
+                };
+                Ok(serde_json::to_value(receipt).expect("serialize chromium receipt"))
             }
         }
     }
@@ -2255,6 +2356,8 @@ fn retained_persistence_refuses_overwriting_changed_bytes_and_allows_identical_e
             target: RetainedTarget::DarwinTechnician,
             repository: APPROVED_REPOSITORY.into(),
             release_version: None,
+            cef_version: None,
+            platform: None,
             source_commit: SAMPLE_COMMIT.into(),
             input_sha256: sha256_hex(UNSIGNED_TAR_GZ),
             input_bytes: UNSIGNED_TAR_GZ.len() as u64,
@@ -2578,6 +2681,8 @@ async fn crash_recovery_refuses_forged_bindings_restore_missing_tampered_and_amb
         target: RetainedTarget::DarwinTechnician,
         repository: APPROVED_REPOSITORY.into(),
         release_version: None,
+        cef_version: None,
+        platform: None,
         source_commit: SAMPLE_COMMIT.into(),
         input_sha256: sha256_hex(UNSIGNED_TAR_GZ),
         input_bytes: UNSIGNED_TAR_GZ.len() as u64,
@@ -2717,4 +2822,462 @@ async fn crash_recovery_refuses_forged_bindings_restore_missing_tampered_and_amb
         1,
         "none of the refusal cases may ever re-dispatch to mini"
     );
+}
+
+#[test]
+fn chromium_static_policy_and_binding_validation_stay_closed_and_independent_of_commander() {
+    let policy = ChromiumTarget::CefFrameworkArm64.policy();
+    assert_eq!(policy.id, "chromium-cef-arm64");
+    assert_eq!(policy.repository, APPROVED_REPOSITORY);
+    assert_eq!(policy.signing_node, APPROVED_SIGNING_NODE);
+    assert_eq!(policy.team_id, APPROVED_TEAM_ID);
+    assert_eq!(policy.certificate_class, APPROVED_CERTIFICATE_CLASS);
+    assert_eq!(policy.chromium, ApprovedChromium::CefFrameworkArm64);
+    assert_eq!(policy.cef_version(), CEF_VERSION);
+    assert_eq!(policy.platform(), CEF_PLATFORM);
+    assert_eq!(policy.upstream_archive_file(), CEF_UPSTREAM_ARCHIVE_FILE);
+    assert_eq!(policy.upstream_url(), CEF_UPSTREAM_URL);
+    assert_eq!(policy.upstream_sha1(), CEF_UPSTREAM_SHA1);
+    assert_eq!(policy.upstream_sha256(), CEF_UPSTREAM_SHA256);
+    assert_eq!(policy.upstream_bytes(), CEF_UPSTREAM_BYTES);
+    assert_eq!(policy.package_root_name(), CEF_PACKAGE_ROOT_NAME);
+    assert_eq!(policy.framework_name(), CEF_FRAMEWORK_NAME);
+    assert_eq!(policy.redistribution_notices(), CEF_REDISTRIBUTION_NOTICES);
+    assert_eq!(policy.identifier(), CEF_FRAMEWORK_IDENTIFIER);
+    assert_eq!(
+        policy.signed_identifiers(),
+        CEF_FRAMEWORK_NATIVE_IDENTIFIERS
+    );
+    assert_eq!(policy.release_tag(), CEF_RELEASE_TAG);
+    assert_eq!(policy.asset_name(), CEF_ASSET_NAME);
+    assert_eq!(policy.signed_release_url(), CEF_SIGNED_RELEASE_URL);
+    assert!(policy.allowed_entitlements().is_empty());
+    assert!(policy.is_release_signing_enabled());
+    assert!(ChromiumTarget::CefFrameworkArm64.is_release_signing_enabled());
+    policy
+        .verify_requirements()
+        .expect("static Chromium CEF policy invariants hold");
+
+    // Commander release signing remains disabled independently of standalone Chromium activation.
+    assert!(!ReleaseTarget::Commander.is_release_signing_enabled());
+    let commander_err = ApprovedRelease::new(
+        ReleaseTarget::Commander,
+        APPROVED_REPOSITORY,
+        "0.7.8",
+        SAMPLE_COMMIT,
+        sha256_hex(UNSIGNED_ZIP),
+    )
+    .unwrap_err();
+    assert_eq!(commander_err.code(), error_code::POLICY_VIOLATION);
+
+    let pinned_a = ApprovedChromiumRelease::new(SAMPLE_COMMIT).expect("valid pinned Chromium");
+    let pinned_b = ApprovedChromiumRelease::new(OTHER_COMMIT).expect("valid pinned Chromium");
+    assert_eq!(pinned_a.repository(), APPROVED_REPOSITORY);
+    assert_eq!(pinned_a.cef_version(), CEF_VERSION);
+    assert_eq!(pinned_a.platform(), CEF_PLATFORM);
+    assert_eq!(pinned_a.release_tag(), CEF_RELEASE_TAG);
+    assert_eq!(pinned_a.asset_name(), CEF_ASSET_NAME);
+    assert_eq!(pinned_a.signed_release_url(), CEF_SIGNED_RELEASE_URL);
+    assert_eq!(
+        pinned_a.expected_input_sha256().as_str(),
+        CEF_UPSTREAM_SHA256
+    );
+    assert_eq!(pinned_a.expected_input_bytes(), CEF_UPSTREAM_BYTES);
+
+    let key_a = pinned_a.canonical_idempotency_key();
+    let key_b = pinned_b.canonical_idempotency_key();
+    assert_eq!(
+        key_a, key_b,
+        "Chromium idempotency key is commit-independent"
+    );
+    assert!(
+        idb::is_valid_key(&key_a),
+        "canonical Chromium idempotency key {key_a:?} must satisfy Orbit key rules"
+    );
+
+    // Fingerprint is strictly keyed by CEF version + platform + pinned upstream digest/size,
+    // independent of Conn/Orbit source_commit.
+    let fp_a = artifact_fingerprint(
+        &ApprovedArtifact::Chromium(pinned_a),
+        CEF_UPSTREAM_SHA256,
+        CEF_UPSTREAM_BYTES,
+    );
+    let fp_b = artifact_fingerprint(
+        &ApprovedArtifact::Chromium(pinned_b),
+        CEF_UPSTREAM_SHA256,
+        CEF_UPSTREAM_BYTES,
+    );
+    assert_eq!(fp_a, fp_b);
+
+    let bad_commit = ApprovedChromiumRelease::new("not-a-sha").unwrap_err();
+    assert_eq!(bad_commit.code(), error_code::VALIDATION_FAILED);
+    assert_eq!(bad_commit.http_status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let zero_bytes =
+        ApprovedChromiumRelease::with_test_upstream(SAMPLE_COMMIT, sha256_hex(b"x"), 0)
+            .unwrap_err();
+    assert_eq!(zero_bytes.code(), error_code::VALIDATION_FAILED);
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn chromium_retained_signing_verifies_tar_bz2_to_zip_and_replays_across_commits(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("chromium-retained-store");
+
+    let key =
+        approved_chromium_fixture(SAMPLE_COMMIT, UNSIGNED_CEF_TAR_BZ2).canonical_idempotency_key();
+    let first = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_chromium_request(SAMPLE_COMMIT, &key),
+        UNSIGNED_CEF_TAR_BZ2,
+        &store,
+    )
+    .await
+    .expect("initial Chromium signing succeeds and retains verified ZIP");
+
+    assert_eq!(first.outcome, RetainedOutcome::Signed);
+    assert_eq!(first.signed.archive, SIGNED_CEF_ZIP);
+    assert_eq!(first.signed.sha256(), &sha256_hex(SIGNED_CEF_ZIP));
+    assert_eq!(first.signed.bytes(), SIGNED_CEF_ZIP.len() as u64);
+    assert_eq!(first.signed.team_id(), TRUSTED_TEAM_ID);
+    assert_eq!(first.signed.identifier(), CEF_FRAMEWORK_IDENTIFIER);
+    assert!(first.signed.app_receipt().is_none());
+    assert!(first.signed.binary_receipt().is_none());
+    let receipt = first
+        .signed
+        .chromium_receipt()
+        .expect("ChromiumSignReceipt");
+    assert_eq!(receipt.chromium, ApprovedChromium::CefFrameworkArm64);
+    assert_eq!(receipt.cef_version, CEF_VERSION);
+    assert_eq!(receipt.platform, CEF_PLATFORM);
+    assert_eq!(receipt.package_root_name, CEF_PACKAGE_ROOT_NAME);
+    assert_eq!(receipt.framework_name, CEF_FRAMEWORK_NAME);
+    assert_eq!(receipt.signed_identifiers, CEF_FRAMEWORK_NATIVE_IDENTIFIERS);
+    assert_eq!(receipt.upstream_sha256, sha256_hex(UNSIGNED_CEF_TAR_BZ2));
+
+    // Verified ZIP + checksum + authenticated binding (with cef_version & platform) persisted
+    // with owner-only permissions; NATS in/out objects cleaned up.
+    assert!(first.retained.artifact.ends_with("signed.zip"));
+    assert_eq!(
+        std::fs::read(&first.retained.artifact).expect("read retained zip"),
+        SIGNED_CEF_ZIP
+    );
+    let binding_json: Value =
+        serde_json::from_slice(&std::fs::read(&first.retained.binding).expect("read binding.json"))
+            .expect("parse binding.json");
+    assert_eq!(binding_json["policy"], json!("chromium-cef-arm64"));
+    assert_eq!(binding_json["target"], json!("chromium-cef-arm64"));
+    assert_eq!(binding_json["cef_version"], json!(CEF_VERSION));
+    assert_eq!(binding_json["platform"], json!(CEF_PLATFORM));
+    assert_eq!(binding_json["artifact_filename"], json!("signed.zip"));
+    assert_eq!(agent.runs().len(), 1);
+    assert_eq!(
+        agent.stored_object_count(),
+        0,
+        "in-bucket and out-bucket objects cleaned up"
+    );
+
+    // Replaying the same pinned CEF version + platform under a DIFFERENT Conn/Orbit source_commit
+    // returns the verified retained ZIP with ZERO re-dispatch to mini.
+    let replayed = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_chromium_request(OTHER_COMMIT, &key),
+        UNSIGNED_CEF_TAR_BZ2,
+        &store,
+    )
+    .await
+    .expect("commit-independent Chromium replay succeeds from verified retained ZIP");
+
+    assert_eq!(replayed.outcome, RetainedOutcome::Replayed);
+    assert_eq!(replayed.signed.operation.id, first.signed.operation.id);
+    assert_eq!(replayed.signed.archive, SIGNED_CEF_ZIP);
+    assert_eq!(replayed.retained, first.retained);
+    assert_eq!(
+        agent.runs().len(),
+        1,
+        "replay must never re-dispatch to mini"
+    );
+
+    // Ephemeral signing succeeds once, then replay returns 410 ChromiumArtifactNotRetained.
+    let eph_key = "cef-ephemeral-1";
+    let eph = sign_artifact_bytes(
+        &s,
+        &caller,
+        sample_chromium_request(SAMPLE_COMMIT, eph_key),
+        UNSIGNED_CEF_TAR_BZ2,
+    )
+    .await
+    .expect("ephemeral Chromium signing succeeds");
+    assert_eq!(eph.archive, SIGNED_CEF_ZIP);
+    let gone = sign_artifact_bytes(
+        &s,
+        &caller,
+        sample_chromium_request(OTHER_COMMIT, eph_key),
+        UNSIGNED_CEF_TAR_BZ2,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(gone.code(), error_code::ARTIFACT_NOT_RETAINED);
+    assert_eq!(gone.http_status(), StatusCode::GONE);
+    assert!(matches!(
+        gone,
+        SignError::ChromiumArtifactNotRetained {
+            receipt: Some(_),
+            ..
+        }
+    ));
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn chromium_signing_rejects_bad_input_magic_size_digest_bad_receipt_and_bad_output(
+    app: Application,
+) {
+    #[derive(Clone, Copy)]
+    enum FaultMode {
+        NonZipOutput,
+        ExtraReceiptField,
+    }
+    let mode = Arc::new(Mutex::new(FaultMode::NonZipOutput));
+    let mode_for_cb = Arc::clone(&mode);
+    let agent = make_unified_agent(move |agent, node, order| {
+        let SignOrder::Chromium(cef) = order else {
+            panic!("expected Chromium order");
+        };
+        let out_bucket = object::out_bucket("orbit", node);
+        match *mode_for_cb.lock().expect("mode lock") {
+            FaultMode::NonZipOutput => {
+                agent.put_object(
+                    &out_bucket,
+                    cef.output_object.as_str(),
+                    SIGNED_TAR_GZ.to_vec(),
+                );
+                let receipt = ChromiumSignReceipt {
+                    chromium: cef.chromium,
+                    cef_version: cef.cef_version.clone(),
+                    platform: cef.platform.clone(),
+                    package_root_name: cef.chromium.package_root_name().into(),
+                    framework_name: cef.chromium.framework_name().into(),
+                    identifier: cef.expected_identifier.clone(),
+                    team_id: TRUSTED_TEAM_ID.into(),
+                    signed_identifiers: cef
+                        .chromium
+                        .signed_identifiers()
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect(),
+                    upstream_sha256: cef.input.sha256.clone(),
+                    sha256: sha256_hex(SIGNED_TAR_GZ),
+                    bytes: SIGNED_TAR_GZ.len() as u64,
+                    output: OutputObjectRef {
+                        bucket: out_bucket,
+                        object: cef.output_object.clone(),
+                    },
+                };
+                Ok(serde_json::to_value(receipt).expect("serialize"))
+            }
+            FaultMode::ExtraReceiptField => {
+                agent.put_object(
+                    &out_bucket,
+                    cef.output_object.as_str(),
+                    SIGNED_CEF_ZIP.to_vec(),
+                );
+                let mut wire = serde_json::to_value(ChromiumSignReceipt {
+                    chromium: cef.chromium,
+                    cef_version: cef.cef_version.clone(),
+                    platform: cef.platform.clone(),
+                    package_root_name: cef.chromium.package_root_name().into(),
+                    framework_name: cef.chromium.framework_name().into(),
+                    identifier: cef.expected_identifier.clone(),
+                    team_id: TRUSTED_TEAM_ID.into(),
+                    signed_identifiers: cef
+                        .chromium
+                        .signed_identifiers()
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect(),
+                    upstream_sha256: cef.input.sha256.clone(),
+                    sha256: sha256_hex(SIGNED_CEF_ZIP),
+                    bytes: SIGNED_CEF_ZIP.len() as u64,
+                    output: OutputObjectRef {
+                        bucket: out_bucket,
+                        object: cef.output_object.clone(),
+                    },
+                })
+                .expect("serialize");
+                wire["conn_app_sha256"] = json!("unexpected-conn-app-coupling");
+                Ok(wire)
+            }
+        }
+    });
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("chromium-refusal-store");
+
+    // 1. Non-bzip2 input (ZIP bytes) rejected before dispatch.
+    let zip_req = SignArtifactRequest::new(
+        approved_chromium_fixture(SAMPLE_COMMIT, UNSIGNED_ZIP),
+        "cef-bad-magic-1",
+    )
+    .expect("req");
+    let err = sign_artifact_retained_bytes(&s, &caller, zip_req, UNSIGNED_ZIP, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+    assert_eq!(err.http_status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Wrong byte length (truncated bzip2 stream) rejected before dispatch.
+    let err = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_chromium_request(SAMPLE_COMMIT, "cef-bad-len-1"),
+        &UNSIGNED_CEF_TAR_BZ2[..UNSIGNED_CEF_TAR_BZ2.len() - 1],
+        &store,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+    assert_eq!(err.http_status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 3. Same length + valid BZh magic, wrong SHA-256 rejected before dispatch.
+    let mut wrong_bytes = UNSIGNED_CEF_TAR_BZ2.to_vec();
+    *wrong_bytes.last_mut().expect("non-empty") ^= 0x01;
+    let err = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_chromium_request(SAMPLE_COMMIT, "cef-bad-sha-1"),
+        &wrong_bytes,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::INPUT_MISMATCH);
+    assert_eq!(err.http_status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(agent.runs().len(), 0, "no bad input may reach mini");
+
+    // 4. Mini returns non-ZIP output bytes (tar.gz) -> fails closed with OUTPUT_MISMATCH.
+    *mode.lock().expect("mode lock") = FaultMode::NonZipOutput;
+    let err = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_chromium_request(SAMPLE_COMMIT, "cef-bad-out-magic-1"),
+        UNSIGNED_CEF_TAR_BZ2,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    assert_eq!(agent.runs().len(), 1);
+    assert_eq!(agent.stored_object_count(), 0);
+
+    // 5. Mini returns Chromium receipt with unknown extra key -> fails closed with BAD_RECEIPT.
+    *mode.lock().expect("mode lock") = FaultMode::ExtraReceiptField;
+    let err = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_chromium_request(SAMPLE_COMMIT, "cef-bad-receipt-extra-1"),
+        UNSIGNED_CEF_TAR_BZ2,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::BAD_RECEIPT);
+    assert_eq!(agent.runs().len(), 2);
+    assert_eq!(agent.stored_object_count(), 0);
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn chromium_interrupted_retained_crash_recovery_reconciles_across_commits_without_resigning(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("chromium-crash-store");
+
+    let key = "cef-crash-recover-1";
+    let initial = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_chromium_request(SAMPLE_COMMIT, key),
+        UNSIGNED_CEF_TAR_BZ2,
+        &store,
+    )
+    .await
+    .expect("initial Chromium signing succeeds");
+    let op_id = initial.signed.operation.id;
+
+    // Simulate Gateway restart right after retained ZIP persisted and pending commitment wrote,
+    // before final `Status::Succeeded` update committed.
+    let mut pending_result = initial
+        .signed
+        .operation
+        .result
+        .clone()
+        .expect("settled result");
+    if let Some(obj) = pending_result.as_object_mut() {
+        obj.remove("retained");
+        obj.insert("retained_pending".into(), Value::Bool(true));
+    }
+    db::sql(
+        "UPDATE operations
+         SET status = 'failed', result = ?1, error_code = ?2, error = ?3
+         WHERE id = ?4",
+    )
+    .expect("prepare interrupted update")
+    .bind(pending_result.to_string())
+    .bind(operations::interrupt::CODE)
+    .bind(operations::interrupt::ERROR)
+    .bind(op_id.to_string())
+    .update()
+    .await
+    .expect("apply interrupted");
+
+    // Replay from a different Conn/Orbit commit reconciles truthfully using stored audit commit
+    // and verified retained ZIP on disk without re-dispatching to mini.
+    let recovered = sign_artifact_retained_bytes(
+        &s,
+        &caller,
+        sample_chromium_request(OTHER_COMMIT, key),
+        UNSIGNED_CEF_TAR_BZ2,
+        &store,
+    )
+    .await
+    .expect("interrupted Chromium retained signing recovers cleanly across commits");
+
+    assert_eq!(recovered.outcome, RetainedOutcome::Replayed);
+    assert_eq!(recovered.signed.operation.id, op_id);
+    assert_eq!(recovered.signed.operation.status, Status::Succeeded);
+    assert_eq!(recovered.signed.archive, SIGNED_CEF_ZIP);
+    assert_eq!(
+        recovered
+            .signed
+            .operation
+            .result
+            .as_ref()
+            .and_then(|v| v.get("source_commit"))
+            .and_then(Value::as_str),
+        Some(SAMPLE_COMMIT),
+        "reconciled Operation preserves the original stored audit source_commit"
+    );
+    assert_eq!(agent.runs().len(), 1, "recovery must not re-sign on mini");
 }

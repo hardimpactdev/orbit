@@ -21,7 +21,9 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use data_encoding::HEXLOWER;
-use orbit_proto::macos_signing::{BINARY_RECEIPT_FIELDS, Sha256Hex, SignReceipt};
+use orbit_proto::macos_signing::{
+    BINARY_RECEIPT_FIELDS, CHROMIUM_RECEIPT_FIELDS, Sha256Hex, SignReceipt,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -49,6 +51,7 @@ pub(super) enum RetainedTarget {
     AgentStation,
     Commander,
     DarwinTechnician,
+    ChromiumCefArm64,
 }
 
 /// Paths to the immutable owner-only files persisted in the Hub private storage root for one
@@ -80,6 +83,10 @@ pub(super) struct RetainedBinding {
     pub(super) target: RetainedTarget,
     pub(super) repository: String,
     pub(super) release_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cef_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) platform: Option<String>,
     pub(super) source_commit: String,
     pub(super) input_sha256: Sha256Hex,
     pub(super) input_bytes: u64,
@@ -92,6 +99,7 @@ impl RetainedBinding {
         match &self.receipt {
             SignReceipt::App(r) => &r.sha256,
             SignReceipt::Binary(r) => &r.sha256,
+            SignReceipt::Chromium(r) => &r.sha256,
         }
     }
 
@@ -99,6 +107,7 @@ impl RetainedBinding {
         match &self.receipt {
             SignReceipt::App(r) => r.bytes,
             SignReceipt::Binary(r) => r.bytes,
+            SignReceipt::Chromium(r) => r.bytes,
         }
     }
 
@@ -150,6 +159,23 @@ impl RetainedBinding {
                     && a.bytes == b.bytes
                     && a.output == b.output
             }
+            (SignReceipt::Chromium(a), SignReceipt::Chromium(b)) => {
+                a.chromium == b.chromium
+                    && a.cef_version == b.cef_version
+                    && a.platform == b.platform
+                    && a.package_root_name == b.package_root_name
+                    && a.framework_name == b.framework_name
+                    && a.identifier == b.identifier
+                    && a.team_id == b.team_id
+                    && a.signed_identifiers == b.signed_identifiers
+                    && constant_time_eq(
+                        a.upstream_sha256.as_str().as_bytes(),
+                        b.upstream_sha256.as_str().as_bytes(),
+                    )
+                    && constant_time_eq(a.sha256.as_str().as_bytes(), b.sha256.as_str().as_bytes())
+                    && a.bytes == b.bytes
+                    && a.output == b.output
+            }
             _ => false,
         };
 
@@ -165,6 +191,8 @@ impl RetainedBinding {
             && self.target == other.target
             && self.repository == other.repository
             && self.release_version == other.release_version
+            && self.cef_version == other.cef_version
+            && self.platform == other.platform
             && self.source_commit == other.source_commit
             && constant_time_eq(
                 self.input_sha256.as_str().as_bytes(),
@@ -255,14 +283,14 @@ pub(super) fn persist_retained(
     let expected_bytes = binding.receipt_bytes();
     if archive.is_empty()
         || archive.len() as u64 != expected_bytes
-        || archive.len() as u64 > format.max_bytes()
+        || archive.len() as u64 > format.max_output_bytes()
     {
         return Err(format!(
             "signed archive byte length {} does not match receipt bytes {expected_bytes}",
             archive.len(),
         ));
     }
-    if !format.matches_magic(archive) {
+    if !format.matches_output_magic(archive) {
         return Err(format.invalid_output_message().into());
     }
     let actual_sha = HEXLOWER.encode(&Sha256::digest(archive));
@@ -468,7 +496,7 @@ fn verify_retained_dir(
 
     // 3. Read and cryptographically verify the signed artifact bytes.
     let want_bytes = expected.receipt_bytes();
-    if want_bytes == 0 || want_bytes > format.max_bytes() {
+    if want_bytes == 0 || want_bytes > format.max_output_bytes() {
         return Err(VerifyError::Tampered(format!(
             "settled receipt byte count {want_bytes} is out of bounds"
         )));
@@ -499,7 +527,7 @@ fn verify_retained_dir(
             archive.len(),
         )));
     }
-    if !format.matches_magic(&archive) {
+    if !format.matches_output_magic(&archive) {
         return Err(VerifyError::Tampered(
             format.invalid_output_message().into(),
         ));
@@ -537,6 +565,7 @@ fn validate_binding_receipt_keys(
     let allowed = match expected_receipt {
         SignReceipt::App(_) => ALLOWED_APP_RECEIPT_KEYS,
         SignReceipt::Binary(_) => BINARY_RECEIPT_FIELDS,
+        SignReceipt::Chromium(_) => CHROMIUM_RECEIPT_FIELDS,
     };
     for key in receipt_map.keys() {
         if !allowed.contains(&key.as_str()) {
