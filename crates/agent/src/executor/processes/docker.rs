@@ -54,6 +54,11 @@ const CHANGE_SECONDS: u64 = 180;
 const CONTROL_SECONDS: u64 = 60;
 /// How long a one-shot logs read may take.
 const LOGS_SECONDS: u64 = 30;
+/// Health window after the 5-second stability check for a replacement candidate with an
+/// Orbit-provided `startup.healthcheck_command`, an observed Docker `HEALTHCHECK`, and no
+/// explicit Process `health_check`. Allows an early first probe plus two 30-second Docker
+/// probe intervals (t35 and t65) to finish with timeout margin.
+const STARTUP_DOCKER_HEALTH_SECONDS: u64 = 75;
 
 /// A docker Process as `process.create` and `process.update` name it.
 #[derive(Debug, Clone, Deserialize)]
@@ -621,6 +626,7 @@ pub fn create(
             health_check: Some(health_check.clone()),
             previous_health_check: None,
             docker_health: None,
+            docker_health_window: DockerHealthWindow::Standard,
         };
         let timing = Timing {
             settle: Duration::ZERO,
@@ -755,12 +761,22 @@ pub fn update(
         return Ok(finish("applied", staged.as_ref().map(|s| s.path.as_str())));
     }
     let parked = std::cell::Cell::new(Some(parked));
+    let docker_health_window = if input
+        .startup
+        .as_ref()
+        .is_some_and(|startup| startup.healthcheck_command.is_some())
+    {
+        DockerHealthWindow::StartupOverride
+    } else {
+        DockerHealthWindow::Standard
+    };
     let mut targets: Vec<Box<dyn Checked + '_>> = vec![Box::new(Container {
         engine,
         name: name.clone(),
         health_check: input.health_check.clone(),
         previous_health_check: input.previous_health_check.clone(),
         docker_health: None,
+        docker_health_window,
     })];
     let verified = check::verify(&mut targets, wait, timing, || {
         let parked = parked
@@ -978,6 +994,16 @@ fn newest_first(pieces: Vec<Piece>, max_bytes: usize) -> String {
     out
 }
 
+/// Which Docker `HEALTHCHECK` deadline applies to a [`Container`].
+#[derive(Clone, Copy)]
+enum DockerHealthWindow {
+    /// Standard 30-second Docker `HEALTHCHECK` deadline ([`check::DEFAULT_HEALTH_SECONDS`]).
+    Standard,
+    /// Bounded 75-second deadline for a replacement candidate with an Orbit-provided
+    /// `startup.healthcheck_command` and no explicit Process `health_check`.
+    StartupOverride,
+}
+
 /// A docker Process in the shared check: its replace started it, so a restart does nothing. When the container has a
 /// Docker `HEALTHCHECK`, its status must read `healthy`, besides the Process's own `health_check`.
 struct Container<'a> {
@@ -987,6 +1013,7 @@ struct Container<'a> {
     previous_health_check: Option<HealthCheck>,
     /// Docker's health status at the last read; `None` for a container without a `HEALTHCHECK`.
     docker_health: Option<String>,
+    docker_health_window: DockerHealthWindow,
 }
 
 impl Checked for Container<'_> {
@@ -1029,15 +1056,18 @@ impl Checked for Container<'_> {
             .health_check
             .as_ref()
             .map(|c| c.timeout_seconds.unwrap_or(check::DEFAULT_HEALTH_SECONDS));
-        let docker = self
-            .docker_health
-            .as_ref()
-            .map(|_| check::DEFAULT_HEALTH_SECONDS);
+        let docker = self.docker_health.as_ref().map(|_| {
+            match (self.docker_health_window, self.health_check.is_some()) {
+                (DockerHealthWindow::StartupOverride, false) => STARTUP_DOCKER_HEALTH_SECONDS,
+                _ => check::DEFAULT_HEALTH_SECONDS,
+            }
+        });
         Duration::from_secs(own.into_iter().chain(docker).max().unwrap_or(0))
     }
     fn after_revert(&mut self) {
         self.health_check = self.previous_health_check.take();
         self.docker_health = None;
+        self.docker_health_window = DockerHealthWindow::Standard;
     }
 }
 
@@ -1078,6 +1108,12 @@ mod tests {
         log: RefCell<Vec<String>>,
         /// Docker's `HEALTHCHECK` status of the container, read by read.
         health: RefCell<Vec<&'static str>>,
+        /// Docker's `HEALTHCHECK` status applied to the restored container after `restore`.
+        restored_health: RefCell<Vec<&'static str>>,
+        /// Optional fake clock paired with `healthy_at` for deterministic time-based `HEALTHCHECK` tests.
+        clock: RefCell<Option<Rc<Counted>>>,
+        /// When set with `clock`, `read` reports `"starting"` until `elapsed >= healthy_at`, then `"healthy"`.
+        healthy_at: Cell<Option<Duration>>,
         /// Containers parked beside the Process's own, with its marks.
         stray: RefCell<Vec<String>>,
         /// The container's `orbit.process.spec` label, mirroring `orbit_docker::drift`'s label comparison.
@@ -1108,8 +1144,9 @@ mod tests {
         }
         fn restore(self: Box<Self>) -> Result<(), String> {
             self.0.log.borrow_mut().push("restore".into());
-            // The previous image has no `HEALTHCHECK`.
-            self.0.health.borrow_mut().clear();
+            // The restored container uses `restored_health` (empty by default: no `HEALTHCHECK`).
+            self.0.healthy_at.set(None);
+            *self.0.health.borrow_mut() = self.0.restored_health.borrow().clone();
             let back = self.0.parked.borrow_mut().take();
             *self.0.container.borrow_mut() = back;
             let back_spec = self.0.parked_spec.borrow_mut().take();
@@ -1136,12 +1173,23 @@ mod tests {
                 f.started_at = w.reads.get().to_string();
             }
             if let Some(f) = &mut found {
-                let mut health = w.health.borrow_mut();
-                f.health = match health.len() {
-                    0 => None,
-                    1 => Some(health[0].to_owned()),
-                    _ => Some(health.remove(0).to_owned()),
-                };
+                if let (Some(at), Some(clock)) = (w.healthy_at.get(), w.clock.borrow().as_ref()) {
+                    f.health = Some(
+                        if clock.elapsed() >= at {
+                            "healthy"
+                        } else {
+                            "starting"
+                        }
+                        .to_owned(),
+                    );
+                } else {
+                    let mut health = w.health.borrow_mut();
+                    f.health = match health.len() {
+                        0 => None,
+                        1 => Some(health[0].to_owned()),
+                        _ => Some(health.remove(0).to_owned()),
+                    };
+                }
             }
             Ok(found)
         }
@@ -2344,6 +2392,213 @@ mod tests {
         // Negative: invalid startup.healthcheck_command is refused by validation.
         legacy.startup.as_mut().unwrap().healthcheck_command = Some(vec![]);
         assert_eq!(legacy.validate().unwrap_err().code(), "process.invalid");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_healthcheck_allows_delayed_t35_and_t65_docker_probes() {
+        let (dir, prefix, env) = scratch();
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        let legacy: DockerInput = serde_json::from_value(json!({
+            "process_id": 2963,
+            "name": "metrics-cadvisor-fixture",
+            "runtime": "docker",
+            "image": OLD,
+            "start": true,
+            "startup": {
+                "command": ["--listen_ip=10.44.0.3", "--port=19102"],
+                "files": {},
+                "host_network": true,
+                "host_inspection": "cgroups"
+            }
+        }))
+        .unwrap();
+        let mut fixed = legacy.clone();
+        fixed.startup.as_mut().unwrap().healthcheck_command = Some(vec![
+            "wget".into(),
+            "-q".into(),
+            "-O".into(),
+            "/dev/null".into(),
+            "http://10.44.0.3:19102/healthz".into(),
+        ]);
+
+        // Fast healthy (t5), delayed healthy just after t35 and t65 Docker probes, and exact
+        // boundary t80 (5 s settle + 75 s window) all commit without restoring, and repeat
+        // updates are unchanged.
+        for healthy_second in [5, 36, 66, 80] {
+            let world = Rc::new(World::default());
+            let engine = Fake(world.clone());
+            create(&engine, &place, &legacy).unwrap();
+            let clock = Rc::new(Counted::default());
+            *world.clock.borrow_mut() = Some(clock.clone());
+            world
+                .healthy_at
+                .set(Some(Duration::from_secs(healthy_second)));
+
+            let applied = update(&engine, &place, &fixed, &*clock, Timing::DEFAULT).unwrap();
+            assert_eq!(applied["outcome"], "applied", "t={healthy_second}s");
+            assert_eq!(clock.elapsed(), Duration::from_secs(healthy_second));
+            assert!(world.log.borrow().ends_with(&["commit".to_string()]));
+            assert!(
+                !world.log.borrow().iter().any(|entry| entry == "restore"),
+                "healthy at t={healthy_second}s must not restore: {:?}",
+                world.log.borrow()
+            );
+
+            let repeat_clock = Rc::new(Counted::default());
+            *world.clock.borrow_mut() = Some(repeat_clock.clone());
+            let repeat = update(&engine, &place, &fixed, &*repeat_clock, Timing::DEFAULT).unwrap();
+            assert_eq!(repeat["outcome"], "unchanged");
+            assert_eq!(repeat_clock.elapsed(), Duration::ZERO);
+        }
+
+        // Permanently unhealthy candidate still rolls back on the bounded 5 s + 75 s clock and
+        // restores the previous container.
+        for stuck in [vec!["starting"], vec!["starting", "unhealthy"]] {
+            let world = Rc::new(World::default());
+            let engine = Fake(world.clone());
+            create(&engine, &place, &legacy).unwrap();
+            *world.health.borrow_mut() = stuck.clone();
+            let clock = Counted::default();
+            let err = update(&engine, &place, &fixed, &clock, Timing::DEFAULT).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "process.upgrade_rolled_back",
+                "{stuck:?}: {err}"
+            );
+            assert_eq!(
+                clock.elapsed(),
+                Duration::from_secs(5 + STARTUP_DOCKER_HEALTH_SECONDS + 5),
+                "5 s settle + 75 s candidate health window + 5 s rollback settle ({stuck:?})"
+            );
+            assert!(world.log.borrow().ends_with(&["restore".to_string()]));
+            assert!(!world.log.borrow().iter().any(|entry| entry == "commit"));
+            assert_eq!(world.container.borrow().as_ref().unwrap().image, OLD);
+        }
+
+        // Crashing/restarting candidate still fails during the 5 s stability check without waiting
+        // for the 75 s health window.
+        let mut crashing = fixed.clone();
+        crashing.image = NEW.into();
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        create(&engine, &place, &legacy).unwrap();
+        world.broken.borrow_mut().push(NEW.into());
+        *world.health.borrow_mut() = vec!["starting"];
+        let clock = Counted::default();
+        let err = update(&engine, &place, &crashing, &clock, Timing::DEFAULT).unwrap_err();
+        assert_eq!(err.code(), "process.upgrade_rolled_back", "{err}");
+        assert!(err.to_string().contains("stopped or restarted"), "{err}");
+        assert_eq!(clock.elapsed(), Duration::from_secs(5 + 5));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ordinary_explicit_and_rollback_docker_health_deadlines_stay_unchanged() {
+        let (dir, prefix, env) = scratch();
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+
+        // 1. Ordinary Docker with an image-inherited HEALTHCHECK (no startup.healthcheck_command)
+        // keeps the 30 s deadline: t35 passes, t36 rolls back at 5 s + 30 s (+ 5 s rollback).
+        let mut ordinary = input(NEW);
+        ordinary.health_check = None;
+        {
+            let world = Rc::new(World::default());
+            let engine = Fake(world.clone());
+            create(&engine, &place, &input(OLD)).unwrap();
+            let clock = Rc::new(Counted::default());
+            *world.clock.borrow_mut() = Some(clock.clone());
+            world.healthy_at.set(Some(Duration::from_secs(35)));
+            let applied = update(&engine, &place, &ordinary, &*clock, Timing::DEFAULT).unwrap();
+            assert_eq!(applied["outcome"], "applied");
+            assert_eq!(clock.elapsed(), Duration::from_secs(35));
+        }
+        {
+            let world = Rc::new(World::default());
+            let engine = Fake(world.clone());
+            create(&engine, &place, &input(OLD)).unwrap();
+            let clock = Rc::new(Counted::default());
+            *world.clock.borrow_mut() = Some(clock.clone());
+            world.healthy_at.set(Some(Duration::from_secs(36)));
+            let err = update(&engine, &place, &ordinary, &*clock, Timing::DEFAULT).unwrap_err();
+            assert_eq!(err.code(), "process.upgrade_rolled_back", "{err}");
+            assert_eq!(
+                clock.elapsed(),
+                Duration::from_secs(5 + check::DEFAULT_HEALTH_SECONDS + 5),
+                "ordinary Docker must keep the 30 s health deadline"
+            );
+            assert_eq!(world.container.borrow().as_ref().unwrap().image, OLD);
+        }
+
+        // 2. Explicit Process health_check keeps the standard deadline even when
+        // startup.healthcheck_command is present.
+        let mut with_explicit = input(NEW);
+        with_explicit.startup = Some(orbit_proto::docker::DockerStartup {
+            command: None,
+            files: BTreeMap::new(),
+            host_network: false,
+            host_inspection: None,
+            healthcheck_command: Some(vec!["/bin/true".into()]),
+        });
+        with_explicit.health_check = Some(HealthCheck {
+            command: vec!["redis-cli".into(), "ping".into()],
+            timeout_seconds: Some(10),
+        });
+        {
+            let world = Rc::new(World::default());
+            let engine = Fake(world.clone());
+            create(&engine, &place, &input(OLD)).unwrap();
+            let clock = Rc::new(Counted::default());
+            *world.clock.borrow_mut() = Some(clock.clone());
+            world.healthy_at.set(Some(Duration::from_secs(36)));
+            let err =
+                update(&engine, &place, &with_explicit, &*clock, Timing::DEFAULT).unwrap_err();
+            assert_eq!(err.code(), "process.upgrade_rolled_back", "{err}");
+            assert_eq!(
+                clock.elapsed(),
+                Duration::from_secs(5 + check::DEFAULT_HEALTH_SECONDS + 5),
+                "explicit Process health_check must keep max(own, 30 s) deadline"
+            );
+        }
+
+        // 3. Rollback / after_revert verification resets to the standard 30 s Docker deadline
+        // rather than reusing the failed candidate's 75 s startup override window.
+        let mut candidate = input(NEW);
+        candidate.health_check = None;
+        candidate.startup = Some(orbit_proto::docker::DockerStartup {
+            command: None,
+            files: BTreeMap::new(),
+            host_network: false,
+            host_inspection: None,
+            healthcheck_command: Some(vec!["/bin/true".into()]),
+        });
+        {
+            let world = Rc::new(World::default());
+            let engine = Fake(world.clone());
+            create(&engine, &place, &input(OLD)).unwrap();
+            *world.health.borrow_mut() = vec!["starting", "unhealthy"];
+            *world.restored_health.borrow_mut() = vec!["unhealthy"];
+            let clock = Counted::default();
+            let err = update(&engine, &place, &candidate, &clock, Timing::DEFAULT).unwrap_err();
+            assert_eq!(err.code(), "process.rollback_failed", "{err}");
+            assert_eq!(
+                clock.elapsed(),
+                Duration::from_secs(
+                    (5 + STARTUP_DOCKER_HEALTH_SECONDS) + (5 + check::DEFAULT_HEALTH_SECONDS)
+                ),
+                "rollback verification must use the 30 s Docker deadline, not 75 s"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
