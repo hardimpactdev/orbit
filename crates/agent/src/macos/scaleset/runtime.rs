@@ -25,8 +25,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use orbit_proto::is_order_id;
-use zeroize::Zeroizing;
+use orbit_proto::{ActionError, ActionResult, action, is_order_id, rpc};
+use serde::Deserialize as _;
+use uuid::Uuid;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use super::host::{
     Host, HostLock, ProcessGroupState, ProcessSignal, RunnerProcessesState, SpawnSpec,
@@ -40,9 +42,10 @@ use super::state::{
 };
 use super::system::{RUNNER_PATH, SystemHost};
 use super::types::{
-    CancelOutcome, HOST_SLOT_COUNT, HostSlotSnapshot, JobAssignment, JobDirs, JobOutcome,
-    MAX_OUTPUT_TAIL_BYTES, RUNNER_UID, RUNNER_USER, ScalesetError, SlotId, SlotRecoveryOutcome,
-    SlotStatus, StartupRecoveryReport,
+    CancelOrderReply, CleanupDisposition, HOST_SLOT_COUNT, HostSlotSnapshot, JobAssignment,
+    JobDirs, JobOutcome, MAX_OUTPUT_TAIL_BYTES, MacosCleanupEvidence, RUNNER_UID, RUNNER_USER,
+    RunAssignment, ScalesetError, SlotId, SlotRecoveryOutcome, SlotStatus, StartupRecoveryReport,
+    TARGET_MISMATCH_CODE,
 };
 
 /// Grace period after `SIGTERM` before escalating to `SIGKILL` (capped by `cleanup / 4`).
@@ -787,7 +790,7 @@ impl<H: Host> NativeRunner<H> {
     /// Returns [`ScalesetError::InvalidInput`] for an invalid order ID,
     /// [`ScalesetError::HostLockContended`] if another controller holds the canonical host lock, or
     /// [`ScalesetError::StateError`] if durable fencing fails.
-    pub fn cancel_order(&self, order_id: &str) -> Result<CancelOutcome, ScalesetError> {
+    pub fn cancel_order(&self, order_id: &str) -> Result<CancelOrderReply, ScalesetError> {
         if !is_order_id(order_id) {
             return Err(ScalesetError::InvalidInput(
                 "invalid order_id for cancellation".into(),
@@ -799,7 +802,7 @@ impl<H: Host> NativeRunner<H> {
         let state = self.state.lock().expect("scaleset runtime lock poisoned");
         if let Some(handle) = state.active_cancels.get(order_id) {
             handle.trigger();
-            return Ok(CancelOutcome::Signaled);
+            return Ok(CancelOrderReply::Signaled);
         }
 
         match self
@@ -807,9 +810,9 @@ impl<H: Host> NativeRunner<H> {
             .load_order(order_id)
             .map_err(ScalesetError::StateError)?
         {
-            Some(LedgerRecord::Finished { .. }) => Ok(CancelOutcome::AlreadyFinished),
-            Some(LedgerRecord::Started { .. }) => Ok(CancelOutcome::Recovering),
-            Some(LedgerRecord::Fenced { .. }) => Ok(CancelOutcome::Fenced),
+            Some(LedgerRecord::Finished { .. }) => Ok(CancelOrderReply::Finished),
+            Some(LedgerRecord::Started { .. }) => Ok(CancelOrderReply::Recovering),
+            Some(LedgerRecord::Fenced { .. }) => Ok(CancelOrderReply::Fenced),
             None => {
                 self.store
                     .save_order(
@@ -820,7 +823,109 @@ impl<H: Host> NativeRunner<H> {
                         },
                     )
                     .map_err(ScalesetError::StateError)?;
-                Ok(CancelOutcome::Fenced)
+                Ok(CancelOrderReply::Fenced)
+            }
+        }
+    }
+
+    /// Handles an existing `operation.cancel` RPC call ([`rpc::CancelOrder`]) for a single order,
+    /// returning the shared [`CancelOrderReply`] (`signaled`, `fenced`, `finished`, or
+    /// `recovering`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a coded error string matching [`rpc::Handler::cancel_order`] (`validation.failed`
+    /// or `operation.cancel_failed`).
+    pub fn cancel_order_rpc(&self, call: rpc::CancelOrder) -> Result<CancelOrderReply, String> {
+        self.cancel_order(&call.id).map_err(|err| match err {
+            ScalesetError::InvalidInput(_) => "validation.failed: invalid order id".to_owned(),
+            other => format!("operation.cancel_failed: {other}"),
+        })
+    }
+
+    /// Executes one opened [`action::CI_SCALESET_RUN`] order payload through this runner,
+    /// immediately zeroizing `params` before execution begins.
+    ///
+    /// - Rejects [`RunAssignment::LinuxIncus`] immediately with [`TARGET_MISMATCH_CODE`] and no
+    ///   cleanup evidence without touching the host lock or slots.
+    /// - Borrows [`super::types::CommonAssignment`] from [`RunAssignment::MacosNative`], executes
+    ///   via [`Self::execute`], and maps outcomes into redacted [`ActionResult`] receipts carrying
+    ///   [`super::types::MacosRunResult`] on success or [`MacosCleanupEvidence`] on verified-clean
+    ///   failures (and `Value::Null` on failed/uncertain cleanup so quarantine stays active).
+    #[must_use]
+    pub fn execute_order_action(
+        &self,
+        order_id: &str,
+        action_id: Uuid,
+        params: &mut serde_json::Value,
+    ) -> ActionResult {
+        let parsed = RunAssignment::deserialize(&*params);
+        orbit_proto::seal::zeroize_value(params);
+        *params = serde_json::Value::Null;
+        let assignment = match parsed {
+            Ok(assignment) => assignment,
+            Err(err) => {
+                let msg = orbit_redact::redact_credentials(&format!(
+                    "invalid ci.scaleset_run parameters: {err}"
+                ));
+                return ActionResult::failure(
+                    action_id,
+                    ActionError::coded("ci.scaleset_input_invalid", msg),
+                );
+            }
+        };
+        let req = match assignment {
+            RunAssignment::MacosNative(req) => req,
+            RunAssignment::LinuxIncus(_) => {
+                return ActionResult::failure(
+                    action_id,
+                    ActionError::coded(
+                        TARGET_MISMATCH_CODE,
+                        "ci.scaleset_run target 'linux_incus' is not supported on a native macOS Technician",
+                    ),
+                );
+            }
+        };
+        let common = req.common();
+        let job = JobAssignment::from_common(order_id, common);
+        match self.execute(job) {
+            Ok(outcome) => {
+                let result = outcome.into_macos_result(common.run_id, common.runner_name);
+                match serde_json::to_value(result) {
+                    Ok(mut output) => {
+                        orbit_redact::redact_command_output(action::CI_SCALESET_RUN, &mut output);
+                        ActionResult::success(action_id, output)
+                    }
+                    Err(err) => ActionResult::failure(
+                        action_id,
+                        ActionError::from(orbit_redact::redact_credentials(&err.to_string())),
+                    ),
+                }
+            }
+            Err(err) => {
+                let disposition = err.cleanup_disposition();
+                let jit_secret = common.jit_config.expose();
+                let redacted = err.into_action_error().map_message(|text| {
+                    let mut needles = vec![jit_secret.to_owned()];
+                    let without_jit = orbit_redact::redact_values(&text, &needles);
+                    for needle in &mut needles {
+                        needle.zeroize();
+                    }
+                    orbit_redact::redact_credentials(&without_jit)
+                });
+                let evidence = disposition.and_then(|disposition| {
+                    serde_json::to_value(MacosCleanupEvidence {
+                        run_id: common.run_id.to_owned(),
+                        runner_name: common.runner_name.to_owned(),
+                        cleanup_verified: true,
+                        disposition,
+                    })
+                    .ok()
+                });
+                match evidence {
+                    Some(output) => ActionResult::failure_with_output(action_id, redacted, output),
+                    None => ActionResult::failure(action_id, redacted),
+                }
             }
         }
     }
@@ -1050,6 +1155,7 @@ impl<H: Host> NativeRunner<H> {
             Some(LedgerRecord::Fenced { .. }) => {
                 return Err(ScalesetError::Cancelled {
                     cleanup_verified: true,
+                    disposition: Some(CleanupDisposition::NotCreated),
                     quarantined_slot: None,
                     detail: "order was cancelled before execution started".into(),
                 });
@@ -1242,11 +1348,17 @@ impl<H: Host> NativeRunner<H> {
         match (reason, cleanup_ok) {
             (PreSpawnAbort::Cancelled, Ok(())) => Err(ScalesetError::Cancelled {
                 cleanup_verified: true,
+                disposition: Some(if maybe_dir.is_some() {
+                    CleanupDisposition::RemovedAndAbsent
+                } else {
+                    CleanupDisposition::NotCreated
+                }),
                 quarantined_slot: None,
                 detail: "cancelled before runner process spawned".into(),
             }),
             (PreSpawnAbort::Cancelled, Err(err)) => Err(ScalesetError::Cancelled {
                 cleanup_verified: false,
+                disposition: None,
                 quarantined_slot: Some(claim.slot),
                 detail: format!("cancelled before spawn; cleanup failed: {err}"),
             }),
@@ -1936,6 +2048,7 @@ impl<H: Host> NativeRunner<H> {
         Err(match failure {
             FailedRun::Cancelled(detail) => ScalesetError::Cancelled {
                 cleanup_verified,
+                disposition: cleanup_verified.then_some(CleanupDisposition::RemovedAndAbsent),
                 quarantined_slot,
                 detail: with_cleanup_detail(detail, cleanup_detail),
             },
@@ -2148,7 +2261,11 @@ fn build_spawn_spec(
 /// Redacts the exact JIT config value and all generic credential patterns, keeping the bounded
 /// tail of diagnostics.
 pub(crate) fn redact_runner_output(text: &str, jit_config: &str) -> String {
-    let without_jit = orbit_redact::redact_values(text, &[jit_config.to_owned()]);
+    let mut needles = vec![jit_config.to_owned()];
+    let without_jit = orbit_redact::redact_values(text, &needles);
+    for needle in &mut needles {
+        needle.zeroize();
+    }
     orbit_redact::redact_tail_bytes(&without_jit, MAX_OUTPUT_TAIL_BYTES)
 }
 

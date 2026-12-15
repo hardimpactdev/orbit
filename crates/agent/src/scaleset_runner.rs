@@ -45,8 +45,9 @@ use orbit_incus::{
     RootDisk,
 };
 use orbit_proto::scaleset::{
-    BOOTSTRAP_PATH, CleanupDisposition, CleanupEvidence, OWNER_KEY, OWNER_VALUE, RUN_ID_KEY,
-    RUNNER_GID, RUNNER_UID, RUNNER_WORKDIR, RunRequest, RunResult, valid_run_id,
+    BOOTSTRAP_PATH, CleanupDisposition, CleanupEvidence, MAX_OUTPUT_TAIL_BYTES, OWNER_KEY,
+    OWNER_VALUE, RUN_ID_KEY, RUNNER_GID, RUNNER_UID, RUNNER_WORKDIR, RunRequest, RunResult,
+    valid_run_id,
 };
 use orbit_proto::{ActionError, ActionResult, action, rpc};
 use serde::{Deserialize, Serialize};
@@ -59,7 +60,6 @@ pub const FINGERPRINT_KEY: &str = "user.orbit.ci-scaleset-fingerprint";
 
 const ACL_DESCRIPTION: &str = "Orbit CI: restricted egress proxy boundary";
 const PROFILE_DESCRIPTION: &str = "Orbit CI: restricted unprivileged runner profile";
-const OUTPUT_BYTES: usize = 16 * 1024;
 const PROFILE_TIMEOUT_MS: u64 = 60_000;
 const CREATE_TIMEOUT_SECS: u64 = 120;
 const BOOTSTRAP_TIMEOUT_SECS: u64 = 60;
@@ -210,10 +210,11 @@ impl RunFailure {
 }
 
 fn cleanup_evidence(request: &RunRequest, disposition: CleanupDisposition) -> CleanupEvidence {
+    let common = request.common();
     CleanupEvidence {
-        run_id: request.run_id.clone(),
+        run_id: common.run_id.to_owned(),
         container_name: request.container_name.clone(),
-        runner_name: request.runner_name.clone(),
+        runner_name: common.runner_name.to_owned(),
         image_alias: request.image_alias.clone(),
         image_fingerprint: request.image_fingerprint.clone(),
         cleanup_verified: true,
@@ -479,6 +480,7 @@ pub fn execute(
     request.validate().map_err(|msg| {
         RunFailure::unverified(ActionError::coded("ci.scaleset_input_invalid", msg))
     })?;
+    let common = request.common();
 
     let store = StateStore::open(&target.state_dir).map_err(RunFailure::unverified)?;
     store
@@ -520,7 +522,7 @@ pub fn execute(
             request.limits.processes.to_string(),
         ),
         (OWNER_KEY.into(), OWNER_VALUE.into()),
-        (RUN_ID_KEY.into(), request.run_id.clone()),
+        (RUN_ID_KEY.into(), common.run_id.to_owned()),
         (FINGERPRINT_KEY.into(), request.image_fingerprint.clone()),
     ]);
     if target.isolated {
@@ -531,10 +533,10 @@ pub fn execute(
     let now = Utc::now();
     let mut record = DurableRunRecord {
         version: 1,
-        run_id: request.run_id.clone(),
+        run_id: common.run_id.to_owned(),
         project: target.project.clone(),
         container_name: request.container_name.clone(),
-        runner_name: request.runner_name.clone(),
+        runner_name: common.runner_name.to_owned(),
         image_alias: request.image_alias.clone(),
         image_fingerprint: request.image_fingerprint.clone(),
         owner_key: OWNER_KEY.into(),
@@ -553,10 +555,10 @@ pub fn execute(
     let mut cleanup = CleanupGuard::armed(
         target,
         &request.container_name,
-        &request.run_id,
+        common.run_id,
         &request.image_alias,
         &request.image_fingerprint,
-        Duration::from_secs(request.cleanup_timeout_seconds),
+        common.timeouts.cleanup,
     );
 
     if let Err(err) = orbit_incus::instance_create(&CreateRequest {
@@ -715,7 +717,8 @@ fn start_bootstrap_and_run(
     if cancel.is_cancelled() {
         return Err(rpc::cancelled());
     }
-    let stdin_line = Zeroizing::new(format!("{}\n", request.jit_config.expose()));
+    let common = request.common();
+    let stdin_line = Zeroizing::new(format!("{}\n", common.jit_config.expose()));
     let argv = [BOOTSTRAP_PATH.to_owned()];
     let cmd = LocalCommand {
         argv: &argv,
@@ -723,9 +726,9 @@ fn start_bootstrap_and_run(
         gid: RUNNER_GID,
         cwd: RUNNER_WORKDIR,
         stdin: Some(stdin_line.as_bytes()),
-        max_output: OUTPUT_BYTES,
+        max_output: MAX_OUTPUT_TAIL_BYTES,
     };
-    let exec_deadline = Instant::now() + Duration::from_secs(request.timeout_seconds);
+    let exec_deadline = Instant::now() + common.timeouts.run;
     let executed = local.exec_read_stdout_cancellable(
         &target.project,
         &request.container_name,
@@ -746,7 +749,7 @@ fn start_bootstrap_and_run(
                 "ci.runner_timeout",
                 format!(
                     "CI runner exceeded its {}s execution budget",
-                    request.timeout_seconds
+                    common.timeouts.run.as_secs()
                 ),
             )
         } else {
@@ -764,7 +767,7 @@ fn start_bootstrap_and_run(
         }
         combined.push_str(&String::from_utf8_lossy(&executed.stderr));
     }
-    let redacted = redact_runner_output(&combined, request.jit_config.expose());
+    let redacted = redact_runner_output(&combined, common.jit_config.expose());
     combined.zeroize();
     Ok((executed.code, redacted))
 }
@@ -775,18 +778,18 @@ fn redact_runner_output(text: &str, jit_config: &str) -> String {
     for needle in &mut needles {
         needle.zeroize();
     }
-    orbit_redact::redact_tail_bytes(&without_jit, OUTPUT_BYTES)
+    orbit_redact::redact_tail_bytes(&without_jit, MAX_OUTPUT_TAIL_BYTES)
 }
 
 fn bounded_tail(reader: &mut dyn BufRead) -> io::Result<Vec<u8>> {
-    let mut output = Vec::with_capacity(OUTPUT_BYTES);
+    let mut output = Vec::with_capacity(MAX_OUTPUT_TAIL_BYTES);
     let mut chunk = [0_u8; 4096];
     loop {
         let count = reader.read(&mut chunk)?;
         if count == 0 {
             return Ok(output);
         }
-        let excess = (output.len() + count).saturating_sub(OUTPUT_BYTES);
+        let excess = (output.len() + count).saturating_sub(MAX_OUTPUT_TAIL_BYTES);
         if excess > 0 {
             output.drain(..excess);
         }

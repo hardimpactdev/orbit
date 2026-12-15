@@ -601,8 +601,9 @@ pub mod action {
     /// [`INSTANCE_SPLIT_WEB_DEPLOY`]: `quiesce_previous`, `rollback_prepare`,
     /// `activate_candidate`, and `abort_candidate`.
     pub const INSTANCE_SPLIT_WORKER_CUTOVER: &str = "instance.split_worker_cutover";
-    /// Runs one disposable unprivileged Incus CI Scale Set runner with a sealed one-use JIT config
-    /// ([`super::scaleset::RunRequest`]), then verifies identity-checked container cleanup.
+    /// Runs one bounded GitHub Actions Scale Set job with a sealed one-use JIT config
+    /// ([`super::scaleset::RunAssignment`]: Linux Incus [`super::scaleset::RunRequest`] or native
+    /// macOS [`super::scaleset::MacosRunRequest`]), then verifies cleanup.
     pub const CI_SCALESET_RUN: &str = "ci.scaleset_run";
     /// Signs one Gateway-approved macOS `.app` ZIP on `mini` via shared JetStream object channels
     /// ([`super::macos_signing::AppSignOrder`] -> [`super::macos_signing::AppSignReceipt`]).

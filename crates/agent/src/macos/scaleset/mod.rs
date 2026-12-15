@@ -52,11 +52,14 @@ pub use policy::{
 pub use runtime::NativeRunner;
 pub use system::{CANONICAL_HOST_LOCK_PATH, RUNNER_PATH, SystemHost};
 pub use types::{
-    CancelOutcome, DEFAULT_CLEANUP_TIMEOUT_SECONDS, DEFAULT_JOB_TIMEOUT_SECONDS, HOST_SLOT_COUNT,
-    HostSlotSnapshot, JIT_CONFIG_ENV_VAR, JobAssignment, JobDirs, JobOutcome, JobTimeouts,
-    MACOS_BOOTSTRAP_CONTRACT, MAX_CLEANUP_TIMEOUT_SECONDS, MAX_JIT_CONFIG_BYTES,
-    MAX_JOB_TIMEOUT_SECONDS, MAX_OUTPUT_TAIL_BYTES, MIN_CLEANUP_TIMEOUT_SECONDS,
-    MIN_JOB_TIMEOUT_SECONDS, ProtectedJitConfig, RUNNER_UID, RUNNER_USER, ScalesetError, SlotId,
-    SlotRecoveryOutcome, SlotStatus, StartupRecoveryReport, TimeoutBounds, valid_jit_config,
+    CancelOrderReply, CleanupAttestation, CleanupDisposition, CommonAssignment,
+    CommonCleanupEvidence, CommonRunResult, DEFAULT_CLEANUP_TIMEOUT_SECONDS,
+    DEFAULT_JOB_TIMEOUT_SECONDS, HOST_SLOT_COUNT, HostSlotSnapshot, JIT_CONFIG_ENV_VAR,
+    JobAssignment, JobDirs, JobOutcome, JobTimeouts, MACOS_BOOTSTRAP_CONTRACT,
+    MAX_CLEANUP_TIMEOUT_SECONDS, MAX_JIT_CONFIG_BYTES, MAX_JOB_TIMEOUT_SECONDS,
+    MAX_OUTPUT_TAIL_BYTES, MIN_CLEANUP_TIMEOUT_SECONDS, MIN_JOB_TIMEOUT_SECONDS,
+    MacosCleanupEvidence, MacosRunRequest, MacosRunResult, ProtectedJitConfig, RUNNER_UID,
+    RUNNER_USER, RunAssignment, RunOutcome, RunTarget, ScalesetError, SlotId, SlotRecoveryOutcome,
+    SlotStatus, StartupRecoveryReport, TARGET_MISMATCH_CODE, TimeoutBounds, valid_jit_config,
     valid_run_id, valid_runner_name,
 };

@@ -13,6 +13,16 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+pub use orbit_proto::rpc::CancelOrderReply;
+pub use orbit_proto::scaleset::{
+    CleanupAttestation, CleanupDisposition, CommonAssignment, CommonCleanupEvidence,
+    CommonRunResult, DEFAULT_CLEANUP_TIMEOUT_SECONDS, DEFAULT_JOB_TIMEOUT_SECONDS,
+    JIT_CONFIG_ENV_VAR, JobTimeouts, MAX_CLEANUP_TIMEOUT_SECONDS, MAX_JIT_CONFIG_BYTES,
+    MAX_JOB_TIMEOUT_SECONDS, MAX_OUTPUT_TAIL_BYTES, MIN_CLEANUP_TIMEOUT_SECONDS,
+    MIN_JOB_TIMEOUT_SECONDS, MacosCleanupEvidence, MacosRunRequest, MacosRunResult,
+    ProtectedJitConfig, RunAssignment, RunOutcome, RunTarget, TARGET_MISMATCH_CODE, TimeoutBounds,
+    valid_jit_config, valid_run_id, valid_runner_name,
+};
 use orbit_proto::{ActionError, is_order_id, rpc};
 
 /// Fixed host-wide native macOS Scale Set slot count across all projects, irrespective of VM count.
@@ -23,25 +33,6 @@ pub const RUNNER_USER: &str = "ci-runner";
 
 /// Required dedicated unprivileged macOS runner account UID.
 pub const RUNNER_UID: u32 = 503;
-
-/// Maximum encoded JIT configuration length accepted (64 KiB, matching `orbit_proto::scaleset`).
-pub const MAX_JIT_CONFIG_BYTES: usize = 64 * 1024;
-
-/// Bounded runner stdout/stderr tail retained in [`JobOutcome::output_tail`] (16 KiB).
-pub const MAX_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
-
-/// Production default execution timeout bounds in seconds (matching `origin/ci-scaleset-sabre`).
-pub const MIN_JOB_TIMEOUT_SECONDS: u64 = 5;
-pub const MAX_JOB_TIMEOUT_SECONDS: u64 = 900;
-pub const DEFAULT_JOB_TIMEOUT_SECONDS: u64 = 300;
-
-/// Production default cleanup timeout bounds in seconds (matching `origin/ci-scaleset-sabre`).
-pub const MIN_CLEANUP_TIMEOUT_SECONDS: u64 = 10;
-pub const MAX_CLEANUP_TIMEOUT_SECONDS: u64 = 120;
-pub const DEFAULT_CLEANUP_TIMEOUT_SECONDS: u64 = 60;
-
-/// Environment variable consumed by GitHub Actions Runner 2.339.0 `CommandSettings.cs`.
-pub const JIT_CONFIG_ENV_VAR: &str = "ACTIONS_RUNNER_INPUT_JITCONFIG";
 
 /// Reference protected root-owned macOS bootstrap script contract.
 ///
@@ -134,112 +125,11 @@ impl fmt::Display for SlotId {
     }
 }
 
-/// Protected borrowed view of a one-use GitHub Actions encoded JIT configuration.
-///
-/// Never exposes its value in [`fmt::Debug`], never implements [`fmt::Display`], and is not a
-/// serializable wire type.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ProtectedJitConfig<'a>(&'a str);
-
-impl fmt::Debug for ProtectedJitConfig<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ProtectedJitConfig([REDACTED])")
-    }
-}
-
-impl<'a> ProtectedJitConfig<'a> {
-    /// Validates and borrows a single-line encoded JIT configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the value is empty, exceeds [`MAX_JIT_CONFIG_BYTES`], or contains
-    /// whitespace or ASCII control characters (which would break single-line stdin handoff).
-    pub fn try_new(value: &'a str) -> Result<Self, &'static str> {
-        if !valid_jit_config(value) {
-            return Err(
-                "jit_config must be 1..=65536 printable non-whitespace ASCII bytes without control characters",
-            );
-        }
-        Ok(Self(value))
-    }
-
-    /// Exposes the secret solely for private anonymous stdin pipe handoff and output redaction.
-    #[must_use]
-    pub(crate) fn expose(&self) -> &'a str {
-        self.0
-    }
-}
-
-/// Execution and cleanup timeout budgets for a single job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JobTimeouts {
-    /// Maximum runtime of the runner process before forced process-group termination.
-    pub run: Duration,
-    /// Maximum time reserved for process-group teardown and verified directory cleanup.
-    pub cleanup: Duration,
-}
-
-impl JobTimeouts {
-    /// Constructs timeout budgets from whole seconds (matching `orbit_proto::scaleset`).
-    #[must_use]
-    pub const fn from_seconds(timeout_seconds: u64, cleanup_timeout_seconds: u64) -> Self {
-        Self {
-            run: Duration::from_secs(timeout_seconds),
-            cleanup: Duration::from_secs(cleanup_timeout_seconds),
-        }
-    }
-}
-
-impl Default for JobTimeouts {
-    fn default() -> Self {
-        Self::from_seconds(DEFAULT_JOB_TIMEOUT_SECONDS, DEFAULT_CLEANUP_TIMEOUT_SECONDS)
-    }
-}
-
-/// Admissible execution and cleanup timeout ranges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimeoutBounds {
-    pub min_run: Duration,
-    pub max_run: Duration,
-    pub min_cleanup: Duration,
-    pub max_cleanup: Duration,
-}
-
-impl Default for TimeoutBounds {
-    fn default() -> Self {
-        Self {
-            min_run: Duration::from_secs(MIN_JOB_TIMEOUT_SECONDS),
-            max_run: Duration::from_secs(MAX_JOB_TIMEOUT_SECONDS),
-            min_cleanup: Duration::from_secs(MIN_CLEANUP_TIMEOUT_SECONDS),
-            max_cleanup: Duration::from_secs(MAX_CLEANUP_TIMEOUT_SECONDS),
-        }
-    }
-}
-
-impl TimeoutBounds {
-    /// Validates `timeouts` against these bounds.
-    ///
-    /// # Errors
-    ///
-    /// Returns a concise static message when either timeout is zero or outside the allowed range.
-    pub fn validate(&self, timeouts: JobTimeouts) -> Result<(), &'static str> {
-        if timeouts.run.is_zero() || timeouts.run < self.min_run || timeouts.run > self.max_run {
-            return Err("timeout_seconds is outside the allowed execution budget");
-        }
-        if timeouts.cleanup.is_zero()
-            || timeouts.cleanup < self.min_cleanup
-            || timeouts.cleanup > self.max_cleanup
-        {
-            return Err("cleanup_timeout_seconds is outside the allowed cleanup budget");
-        }
-        Ok(())
-    }
-}
-
 /// Borrowed common assignment subset consumed by the native macOS Scale Set executor.
 ///
-/// Central integration constructs this from the shared wire order without duplicating wire types
-/// or inventing Incus container/image identity.
+/// Central integration constructs this from [`CommonAssignment`] borrowed from
+/// [`orbit_proto::scaleset::RunAssignment`] without duplicating wire types or inventing Incus
+/// container/image identity.
 #[derive(Debug, Clone, Copy)]
 pub struct JobAssignment<'a> {
     /// JetStream order identifier used as the cancellation key and replay-fence key.
@@ -254,7 +144,31 @@ pub struct JobAssignment<'a> {
     pub timeouts: JobTimeouts,
 }
 
-impl JobAssignment<'_> {
+impl<'a> JobAssignment<'a> {
+    /// Builds a [`JobAssignment`] by combining the JetStream `order_id` with a borrowed
+    /// platform-neutral [`CommonAssignment`].
+    #[must_use]
+    pub const fn from_common(order_id: &'a str, common: CommonAssignment<'a>) -> Self {
+        Self {
+            order_id,
+            run_id: common.run_id,
+            runner_name: common.runner_name,
+            jit_config: common.jit_config,
+            timeouts: common.timeouts,
+        }
+    }
+
+    /// Borrows this job's platform-neutral [`CommonAssignment`] projection.
+    #[must_use]
+    pub const fn common(&self) -> CommonAssignment<'a> {
+        CommonAssignment {
+            run_id: self.run_id,
+            runner_name: self.runner_name,
+            jit_config: self.jit_config,
+            timeouts: self.timeouts,
+        }
+    }
+
     /// Validates every borrowed assignment field before any host probe or slot acquisition.
     ///
     /// # Errors
@@ -264,16 +178,7 @@ impl JobAssignment<'_> {
         if !is_order_id(self.order_id) {
             return Err("order_id must be a valid JetStream order identifier");
         }
-        if !valid_run_id(self.run_id) {
-            return Err("run_id must be 1..=64 ASCII letters, digits, '-' or '_'");
-        }
-        if !valid_runner_name(self.runner_name) {
-            return Err("runner_name must be 1..=63 ASCII letters, digits, '-', '_' or '.'");
-        }
-        if !valid_jit_config(self.jit_config.expose()) {
-            return Err("jit_config is invalid");
-        }
-        bounds.validate(self.timeouts)
+        self.common().validate(bounds)
     }
 }
 
@@ -294,19 +199,19 @@ pub struct JobOutcome {
     pub output_tail: String,
 }
 
-/// Result of signalling cancellation for one exact order (`cancel_order`).
-///
-/// Maps directly onto `orbit_proto::rpc::CancelOrderReply`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CancelOutcome {
-    /// The order is currently running in a slot and its cancellation signal was raised.
-    Signaled,
-    /// The order had not started yet and was durably fenced so a later delivery will not run.
-    Fenced,
-    /// The order already reached a terminal state.
-    AlreadyFinished,
-    /// The order started in a previous process lifetime and is awaiting recovery/replay refusal.
-    Recovering,
+impl JobOutcome {
+    /// Converts this local slot execution outcome into the shared wire [`MacosRunResult`].
+    #[must_use]
+    pub fn into_macos_result(self, run_id: &str, runner_name: &str) -> MacosRunResult {
+        MacosRunResult {
+            run_id: run_id.to_owned(),
+            runner_name: runner_name.to_owned(),
+            slot: self.slot.label().to_owned(),
+            exit_code: self.exit_code,
+            cleanup_verified: self.cleanup_verified,
+            output_tail: self.output_tail,
+        }
+    }
 }
 
 /// Read-only view of one host-wide slot.
@@ -444,6 +349,7 @@ pub enum ScalesetError {
     /// Order was cancelled before or during execution.
     Cancelled {
         cleanup_verified: bool,
+        disposition: Option<CleanupDisposition>,
         quarantined_slot: Option<SlotId>,
         detail: String,
     },
@@ -569,6 +475,67 @@ impl ScalesetError {
         }
     }
 
+    /// Shared [`CleanupDisposition`] when this failure positively established absence of all
+    /// resources for this assignment (`NotCreated` or `RemovedAndAbsent`).
+    ///
+    /// Returns `None` whenever cleanup failed or is uncertain, a slot was quarantined, the order
+    /// was invalid, the host lock was contended, durable state failed, or an earlier/concurrent
+    /// run may still own resources (`ReplayRefused`). Callers must never emit
+    /// [`MacosCleanupEvidence`] when this returns `None`.
+    #[must_use]
+    pub const fn cleanup_disposition(&self) -> Option<CleanupDisposition> {
+        match self {
+            Self::Disabled
+            | Self::UntrustedHost
+            | Self::UnsupportedProductionBootstrap(_)
+            | Self::UnsupportedOs(_)
+            | Self::UnsupportedArch(_)
+            | Self::NotHeadless(_)
+            | Self::InvalidRunnerAccount(_)
+            | Self::UntrustedRunnerInstall(_)
+            | Self::SlotsFull { .. } => Some(CleanupDisposition::NotCreated),
+            Self::Cancelled {
+                cleanup_verified: true,
+                disposition,
+                ..
+            } => *disposition,
+            Self::TimedOut {
+                cleanup_verified: true,
+                ..
+            }
+            | Self::StartupFailed {
+                cleanup_verified: true,
+                ..
+            }
+            | Self::ExecutionFailed {
+                cleanup_verified: true,
+                ..
+            } => Some(CleanupDisposition::RemovedAndAbsent),
+            Self::InvalidInput(_)
+            | Self::HostLockContended(_)
+            | Self::RecoveryRefused(_)
+            | Self::ReplayRefused { .. }
+            | Self::StateError(_)
+            | Self::CleanupUnverified { .. }
+            | Self::Cancelled {
+                cleanup_verified: false,
+                ..
+            }
+            | Self::TimedOut {
+                cleanup_verified: false,
+                ..
+            }
+            | Self::StartupFailed {
+                cleanup_verified: false,
+                ..
+            }
+            | Self::ExecutionFailed {
+                cleanup_verified: false,
+                ..
+            } => None,
+        }
+    }
+
     /// Slot that was durably quarantined as a result of this failure, if any.
     #[must_use]
     pub const fn quarantined_slot(&self) -> Option<SlotId> {
@@ -677,6 +644,7 @@ impl fmt::Display for ScalesetError {
                 cleanup_verified: false,
                 quarantined_slot,
                 detail,
+                ..
             } => write!(
                 f,
                 "CI runner order cancelled but cleanup was not verified (slot={quarantined_slot:?}): {detail}"
@@ -748,32 +716,3 @@ impl fmt::Display for ScalesetError {
 }
 
 impl Error for ScalesetError {}
-
-/// Whether `value` is a syntactically safe single-line encoded JIT configuration.
-#[must_use]
-pub fn valid_jit_config(value: &str) -> bool {
-    (1..=MAX_JIT_CONFIG_BYTES).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
-}
-
-/// Whether `id` is a safe run identifier suitable for directory names and durable state.
-#[must_use]
-pub fn valid_run_id(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-/// Whether `name` is a valid GitHub Actions ephemeral runner name.
-#[must_use]
-pub fn valid_runner_name(name: &str) -> bool {
-    (1..=63).contains(&name.len())
-        && name
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
