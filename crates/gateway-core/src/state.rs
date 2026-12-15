@@ -397,6 +397,7 @@ pub struct Hooks {
     pub wake_fleet_rollout: Option<fn() -> BoxFuture<'static, ()>>,
     pub github_webhook: Option<NotifyGitHubWebhook>,
     pub github_webhook_changed: Option<fn() -> BoxFuture<'static, ()>>,
+    pub refresh_replicas: Option<fn(AppState, i64)>,
     pub wake_auto_deploy: Option<fn(i64, AutoDeployWakeReason) -> BoxFuture<'static, ()>>,
     pub converge_runtimes: Option<ConvergeRuntimes>,
 }

@@ -2794,3 +2794,5 @@ async fn a_promotion_keeps_each_copys_recorded_source_and_hold(app: Application)
     assert!(crate::operations::instances::seed_held(&s, id));
     assert!(!crate::operations::instances::seed_held(&s, staged));
 }
+
+mod replication;

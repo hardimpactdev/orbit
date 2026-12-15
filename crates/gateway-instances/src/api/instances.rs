@@ -2,7 +2,7 @@
 //!
 //! As in Orbit, a Project's first Instance is its `default` (the name `default`, or the Project's default branch name):
 //! its container comes from the Instance image and becomes the Project's seed. Every other Instance is a copy of the
-//! default's seed on the default's node. Creates, deploys and destroys run as Operations (202). A deploy moves the
+//! default's seed on its node or a verified replica. Creates, deploys and destroys run as Operations (202). A deploy moves the
 //! default to its branch's new commit and retakes the seed; clones are refused while it runs.
 
 pub mod attachments;
@@ -18,6 +18,7 @@ pub mod power;
 mod production;
 mod promote;
 mod rename;
+pub mod replicas;
 pub mod setup;
 pub use orbit_gateway_projects::api::projects::setup_steps;
 pub use orbit_gateway_projects::api::projects::teardown_steps;
@@ -82,6 +83,7 @@ pub fn routes(route: &mut super::Api<'_>) {
     transfer::routes(route);
     promote::routes(route);
     rename::routes(route);
+    replicas::routes(route);
     logs::routes(route);
 }
 
@@ -563,9 +565,10 @@ fn check_runner(
     Ok(())
 }
 
-/// Checks that a copy's default exists, is active with a seed, is not deploying, and lives on `node`.
-/// The default a create copies: none for the default itself or a staged default ([`ready_default`] otherwise).
+/// Resolve the original default even when the copy uses its local replica.
+/// A default or staged default has no source.
 async fn source_default(
+    state: &AppState,
     p: &Project,
     node: &str,
     name: &str,
@@ -574,7 +577,7 @@ async fn source_default(
     if stage_default {
         return Ok(None);
     }
-    ready_default(p, node, name).await
+    ready_default(state, p, node, name).await
 }
 
 /// A nested Instance's node: its settings name `nested_fleet`, and its newest fresh report shows them applied (the
@@ -609,7 +612,12 @@ fn nested_ready(state: &AppState, node: &db::Node) -> ApiResult<()> {
     }
 }
 
-async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<Instance>> {
+async fn ready_default(
+    state: &AppState,
+    p: &Project,
+    node: &str,
+    name: &str,
+) -> ApiResult<Option<Instance>> {
     if name == DEFAULT {
         return Ok(None);
     }
@@ -622,13 +630,17 @@ async fn ready_default(p: &Project, node: &str, name: &str) -> ApiResult<Option<
             ),
         )
     })?;
-    seed_ready(d, node).await.map(Some)
+    seed_ready(state, d, node).await.map(Some)
 }
 
 /// The Instance a retried create clones: the one its record names, whatever the Project's default is now (a promotion
 /// may have renamed it `default-<id>`), held to the same seed rules as [`ready_default`]. None for an Instance that
 /// clones nothing (a default, or a staged default).
-async fn retry_source(existing: &Instance, node: &str) -> ApiResult<Option<Instance>> {
+async fn retry_source(
+    state: &AppState,
+    existing: &Instance,
+    node: &str,
+) -> ApiResult<Option<Instance>> {
     let Some(src) = existing.source_instance_id else {
         return Ok(None);
     };
@@ -638,12 +650,11 @@ async fn retry_source(existing: &Instance, node: &str) -> ApiResult<Option<Insta
             format!("the Instance {src} this copy clones is gone"),
         )
     })?;
-    seed_ready(d, node).await.map(Some)
+    seed_ready(state, d, node).await.map(Some)
 }
 
-/// `d`'s seed is there and settled, and `d` is on `node`, so a copy may clone it now (`instance.default_seed_in_flight`,
-/// `instance.default_elsewhere`).
-async fn seed_ready(d: Instance, node: &str) -> ApiResult<Instance> {
+/// A seed is settled when the active default has a snapshot and no outstanding deployment.
+async fn settled_seed(d: &Instance) -> ApiResult<()> {
     let in_flight = |reason: &str, message: &str, more: Value| {
         let mut details =
             json!({"reason": reason, "instance_id": d.id, "seed_commit": d.seed_commit});
@@ -668,7 +679,7 @@ async fn seed_ready(d: Instance, node: &str) -> ApiResult<Instance> {
         ));
     }
     if let Some((reason, more)) =
-        crate::operations::auto_deploy::seed_wait(&d, &db::deployments::for_instance(d.id).await?)
+        crate::operations::auto_deploy::seed_wait(d, &db::deployments::for_instance(d.id).await?)
     {
         let message = if reason == "refresh_failed" {
             format!(
@@ -680,11 +691,13 @@ async fn seed_ready(d: Instance, node: &str) -> ApiResult<Instance> {
         };
         return Err(in_flight(reason, &message, more));
     }
+    Ok(())
+}
+
+async fn seed_ready(state: &AppState, d: Instance, node: &str) -> ApiResult<Instance> {
+    settled_seed(&d).await?;
     if d.node != node {
-        return Err(ApiError::conflict(
-            "instance.default_elsewhere",
-            format!("copies of the default run on its node {}", d.node),
-        ));
+        replicas::ready(state, &d, node).await?;
     }
     Ok(d)
 }
@@ -1025,7 +1038,7 @@ async fn create_instance(
                     if nested {
                         nested_ready(state, &node)?;
                     }
-                    let source = retry_source(&existing, &node.name).await?;
+                    let source = retry_source(state, &existing, &node.name).await?;
                     hold_seed(&mut input, source.as_ref());
                     if c.runner.is_none() {
                         check_development_processes(p.id).await?;
@@ -1073,7 +1086,7 @@ async fn create_instance(
                     if nested {
                         nested_ready(state, &node)?;
                     }
-                    let source = retry_source(&existing, &node.name).await?;
+                    let source = retry_source(state, &existing, &node.name).await?;
                     hold_seed(&mut input, source.as_ref());
                     if c.runner.is_none() {
                         check_development_processes(p.id).await?;
@@ -1100,7 +1113,7 @@ async fn create_instance(
         let default = if c.runner.is_some() {
             None
         } else {
-            let default = source_default(&p, &node.name, &name, c.stage_default).await?;
+            let default = source_default(state, &p, &node.name, &name, c.stage_default).await?;
             check_development_processes(p.id).await?;
             default
         };

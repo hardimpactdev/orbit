@@ -1,0 +1,103 @@
+command: instance:replica:set
+chart: instance/replica-set
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: refuse-local-and-production-destinations
+    batch: service-fleet
+    timeout: 900
+    covers: [refused, validation, conflict]
+    summary: Same-node, unknown and non-development destinations leave no replica or Operation.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+    act:
+      - api:
+          method: POST
+          path: "instances/${inst.id}/replicas"
+          body: {destination: app-dev, enabled: true}
+          expect: {status: 409, code: instance.replica_ineligible, request: none}
+      - api:
+          method: POST
+          path: "instances/${inst.id}/replicas"
+          body: {destination: app-prod, enabled: true}
+          expect: {status: 409, code: instance.replica_ineligible, request: none}
+      - api:
+          method: POST
+          path: "instances/${inst.id}/replicas"
+          body: {destination: no-such-node, enabled: true}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: "instances/${inst.id}/replicas"
+          expect:
+            status: 200
+            request: none
+            json: [{path: data, equals: []}]
+
+  - id: only-ready-replica-supplies-new-copies
+    batch: service-fleet
+    pending: "Requires a second same-Cluster app-dev node with a direct LAN path. The fan-out clone has one."
+    exclusive: true
+    timeout: 7200
+    covers: [main, succeeded, disabled]
+    summary: A feature on the second node requires opt-in and survives disable.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+    act:
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev-2, name: feature}
+          expect: {status: 409, code: instance.default_elsewhere, request: none}
+      - api:
+          method: POST
+          path: "instances/${inst.id}/replicas"
+          body: {destination: app-dev-2, enabled: true}
+          operation_seconds: 5400
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: GET
+          path: "instances/${inst.id}/replicas"
+          expect:
+            status: 200
+            request: none
+            json: [{path: data.0.readiness, equals: ready}]
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev-2, name: feature}
+          save: {data.input.instance_id: feature_id}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: "instances/${inst.id}/replicas"
+          body: {destination: app-dev-2, enabled: false}
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    expect:
+      - api:
+          method: GET
+          path: "instances/${feature_id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: active}
+              - {path: data.node, equals: app-dev-2}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev-2, name: another}
+          expect: {status: 409, code: instance.default_elsewhere, request: none}

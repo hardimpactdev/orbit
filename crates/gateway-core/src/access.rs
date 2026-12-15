@@ -596,7 +596,8 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         }
         "nodes/converge" | "nodes/{node}/roles" if method == Method::POST => Scope::Gateway,
         "nodes/{node}" | "nodes/{node}/roles/{role}" if *method == Method::DELETE => Scope::Gateway,
-        "instances/{instance}/transfer"
+        "instances/{instance}/replicas"
+        | "instances/{instance}/transfer"
         | "nodes/{node}/access/{consumer}"
         | "nodes/{node}/credentials"
         | "nodes/{node}/roles/{role}/relocate" => Scope::Gateway,

@@ -1,0 +1,58 @@
+sequenceDiagram
+  %% command: instance:replica:set
+  %% kind: instance.replica
+  autonumber
+  participant C as Operator<br/>HTTP or MCP
+  participant G as Gateway
+  participant D as SQLite
+  participant N as JetStream
+  participant S as Source agent<br/>Incus
+  participant T as Destination agent<br/>Incus
+  C->>G: POST /api/v1/instances/{instance}/replicas<br/>destination and enabled
+  G->>D: Resolve the development default and destination
+  alt Invalid request
+    G--xC: 403 forbidden, 404 not_found or 422 validation.failed
+    %%> Requires Gateway authority. An Idempotency-Key replay returns the same Operation, a different body returns 409 operation.idempotency_conflict.
+  else Disable a configured destination
+    G->>D: Fence the destination immediately and record the Operation
+    G-->>C: 202 Accepted
+    Note over D: Keep verified snapshots and all writable Instances
+  else Enable or retry
+    G->>D: Check active seeded default, Cluster, private LAN and both app-dev roles
+    alt Ineligible
+      G--xC: 409 instance.replica_ineligible or instance.default_seed_in_flight
+      %%> A nested destination must also have applied nested_fleet, else 409 instance.nested_fleet_unavailable.
+    else Already refreshing or ready
+      G-->>C: Replay the current Operation
+    else Eligible
+      G->>D: Record intent and a new generation for this Project and destination
+      G-->>C: 202 Accepted
+      Note over G,D: A successful default deployment starts this flow independently for each enabled destination
+      G->>N: Check the exact source seed and destination eligibility
+      N->>T: Verify a directly connected Ethernet route to the recorded source LAN address
+      %%> Use the route-selected private address for this transfer only. A recorded destination address must match. Neither Node changes Cluster settings.
+      %%> Refuse insufficient pool or memory capacity (instance.replica_capacity) and address conflicts.
+      N->>S: Identify the container snapshot and its attached inner snapshot when nested
+      loop Container and, for nested defaults, inner volume
+        G->>S: Offer the exact Incus snapshot via sealed order
+        S-->>G: Pinned server certificate and single-use secrets sealed to destination
+        G->>T: Pull into a new stopped generation via sealed order
+        S->>T: Verified LAN and pinned TLS
+        %%> Check the LAN route on both Nodes. Strip identity and credentials on a stopped source copy. No shared mounts, running source or destructive receive.
+        G->>S: Await migration and remove any temporary firewall grant
+        %%> Orbit grants the peer address only in enforce mode. On a shared host the external firewall must already allow the LAN connection.
+      end
+      G->>S: Check source identity again
+      G->>T: Verify and snapshot the complete generation
+      G->>D: Compare intent, source, Cluster, eligibility and version in one transaction
+      alt Complete and current
+        G->>D: Publish verified generation and succeed
+        opt Older retired generation and no copy in progress
+          G->>T: Remove only the retired generation after checking ownership and snapshot identities
+        end
+      else Offline, failed, incomplete or superseded
+        G->>D: Fail only this Operation and keep previous verified data
+        %%> instance.replica_stale, instance.replica_invalid, instance.replica_lan, instance.default_seed_unpaired, node or Incus error. Only the current enabled generation can become ready. Retry by enabling again.
+      end
+    end
+  end

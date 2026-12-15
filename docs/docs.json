@@ -240,6 +240,8 @@
               "api/instance/deploy-step-destroy",
               "api/instance/sleep",
               "api/instance/wake",
+              "api/instance/replica-set",
+              "api/instance/replica-list",
               "api/instance/transfer",
               "api/instance/promote",
               "api/instance/rename",

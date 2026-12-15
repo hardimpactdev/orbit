@@ -768,7 +768,7 @@ pub async fn production_on(project_id: i64, node: &str) -> Result<Option<i64>> {
 
 pub async fn set_seed(id: i64, snapshot: &str, commit: &str, now: DateTime<Utc>) -> Result<()> {
     sql(
-        "UPDATE instances SET seed_snapshot = ?2, seed_commit = ?3, updated_at = ?4 WHERE id = ?1",
+        "UPDATE instances SET seed_snapshot = ?2, seed_commit = ?3, seed_revision = seed_revision + 1, updated_at = ?4 WHERE id = ?1",
     )?
     .bind(id)
     .bind(snapshot)
