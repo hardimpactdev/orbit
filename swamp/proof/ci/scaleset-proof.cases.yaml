@@ -533,8 +533,8 @@ cases:
       crates/gateway/src/api/scaleset_tests.rs.
     covers:
       - "Private repository scope verifies GET /repos/{owner}/{repo}/installation, mints independent repository_ids-scoped administration: write and actions: read tokens, checks live private visibility, and exchanges repo registration-token via RemoteAuth with repo web URL"
-      - "Private repository scope enforces full-batch queue correlation, exact REST workflow/repository/actor/event/single-job/sole-label checks, pre-acquisition live visibility re-check, and sealed ci.scaleset_run dispatch"
-      - "Private repository scope requires full-batch JobCompleted succeeded plus GitHub REST job completion (completed/success) and verifies owned session, owned ephemeral runner absence, and owned Scale Set absence on teardown"
+      - "Private repository scope enforces full-batch queue correlation (both positive runnerRequestId and direct JobAssigned with explicit runnerRequestId 0 plus valid non-nil jobId UUID, rejecting negative IDs, missing fields, zero JobAvailable, unrelated zeros, and switched identities), exact REST workflow/repository/actor/event/single-job/sole-label checks, pre-dispatch live visibility re-check, zero acquirejobs calls on direct assignment, nullable runner_request_id persistence, and sealed ci.scaleset_run dispatch"
+      - "Private repository scope requires full-batch JobStarted/JobCompleted identity consistency and JobCompleted succeeded plus GitHub REST job completion (completed/success), and verifies owned session, owned ephemeral runner absence, and owned Scale Set absence on teardown"
     summary: Prove the positive pinned private repository single-job flow end to end against an isolated synthetic GitHub/Actions fixture with verified container and Hub teardown.
     act: []
     expect: []

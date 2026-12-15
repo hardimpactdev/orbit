@@ -648,6 +648,12 @@ impl ScaleSetClient {
         session: &mut ScaleSetSession,
         runner_request_id: i64,
     ) -> Result<(), ScaleSetError> {
+        if runner_request_id <= 0 {
+            return Err(ScaleSetError::CorrelationMismatch(format!(
+                "refusing acquirejobs for non-positive runnerRequestId (runnerRequestId={})",
+                runner_request_id_category(runner_request_id)
+            )));
+        }
         match self
             .acquire_job_once(scale_set_id, session, runner_request_id)
             .await
@@ -881,10 +887,102 @@ impl SessionCallError {
     }
 }
 
+/// Safe static category for an inner Scale Set job `messageType` (never echoes untrusted input).
+#[must_use]
+pub(crate) fn message_type_category(raw: &str) -> &'static str {
+    match raw {
+        "JobAvailable" => "JobAvailable",
+        "JobAssigned" => "JobAssigned",
+        "JobStarted" => "JobStarted",
+        "JobCompleted" => "JobCompleted",
+        "" => "missing",
+        _ => "unknown",
+    }
+}
+
+/// Safe static category for a numeric `runnerRequestId` (never echoes arbitrary upstream values).
+#[must_use]
+pub(crate) fn runner_request_id_category(id: i64) -> &'static str {
+    match id.cmp(&0) {
+        std::cmp::Ordering::Less => "negative",
+        std::cmp::Ordering::Equal => "zero",
+        std::cmp::Ordering::Greater => "positive",
+    }
+}
+
+/// Parses a canonical hyphenated non-nil UUID from a queue `jobId` string.
+#[must_use]
+pub(crate) fn parse_non_nil_queue_uuid(raw: &str) -> Option<Uuid> {
+    if raw.is_empty() || raw != raw.trim() {
+        return None;
+    }
+    let parsed = Uuid::parse_str(raw).ok()?;
+    if parsed.is_nil() {
+        return None;
+    }
+    if parsed.hyphenated().to_string().eq_ignore_ascii_case(raw) {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+/// Safe static category for a queue `jobId` string (never echoes untrusted raw values).
+#[must_use]
+pub(crate) fn queue_job_id_category(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "missing";
+    }
+    if raw != trimmed {
+        return "malformed";
+    }
+    match Uuid::parse_str(raw) {
+        Ok(uuid) if uuid.is_nil() => "nil_uuid",
+        Ok(uuid) if uuid.hyphenated().to_string().eq_ignore_ascii_case(raw) => "valid_uuid",
+        Ok(_) | Err(_) => "non_uuid",
+    }
+}
+
+fn message_type_json_category(item: &Value) -> &'static str {
+    match item.get("messageType") {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::String(s)) => message_type_category(s),
+        Some(_) => "non_string",
+    }
+}
+
+fn runner_request_id_json_category(item: &Value) -> &'static str {
+    match item.get("runnerRequestId") {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(id) => runner_request_id_category(id),
+            None => "non_integer",
+        },
+        Some(_) => "non_numeric",
+    }
+}
+
+fn job_id_json_category(item: &Value) -> &'static str {
+    match item.get("jobId") {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::String(s)) => queue_job_id_category(s),
+        Some(_) => "non_string",
+    }
+}
+
 fn parse_job_messages(message_type: &str, body: &str) -> Result<Vec<JobMessage>, ScaleSetError> {
     if message_type != "RunnerScaleSetJobMessages" {
+        let envelope_cat = if message_type.trim().is_empty() {
+            "missing"
+        } else {
+            "unknown"
+        };
         return Err(ScaleSetError::UpstreamUnavailable(format!(
-            "unsupported scale set message type: {message_type}"
+            "unsupported scale set envelope messageType (messageType={envelope_cat})"
         )));
     }
     if body.trim().is_empty() {
@@ -895,8 +993,13 @@ fn parse_job_messages(message_type: &str, body: &str) -> Result<Vec<JobMessage>,
     })?;
     let mut parsed = Vec::with_capacity(items.len());
     for item in items {
+        let msg_type_cat = message_type_json_category(&item);
+        let req_id_cat = runner_request_id_json_category(&item);
+        let job_id_cat = job_id_json_category(&item);
         let base: JobMessageBase = serde_json::from_value(item).map_err(|_| {
-            ScaleSetError::UpstreamUnavailable("malformed job message entry".into())
+            ScaleSetError::UpstreamUnavailable(format!(
+                "malformed job message entry (messageType={msg_type_cat}, runnerRequestId={req_id_cat}, jobId={job_id_cat})"
+            ))
         })?;
         parsed.push(JobMessage::from_base(base));
     }

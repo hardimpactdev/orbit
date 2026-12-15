@@ -54,10 +54,12 @@ use super::auth::{
 };
 use super::client::{
     DEFAULT_RUNNER_GROUP_ID, JobMessage, JobMessageBase, ScaleSetClient, ScaleSetSession,
+    parse_non_nil_queue_uuid, queue_job_id_category, runner_request_id_category,
 };
 use super::correlate::{
-    ApprovedJob, verify_github_job_completed, verify_github_run_and_job, verify_job_completed,
-    verify_job_message,
+    ApprovedJob, CompletionIdentityMatch, QueueJobIdentity, classify_completion_identity,
+    verify_github_job_completed, verify_github_run_and_job, verify_job_completed,
+    verify_job_message, verify_job_started,
 };
 use super::{
     PRIVATE_PROOF_NODE, PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_SCALE_SET_NAME, PrivateRepoTarget,
@@ -90,7 +92,9 @@ pub struct ProofOutcome {
     pub scale_set_id: i64,
     pub scale_set_name: String,
     pub session_id: String,
-    pub runner_request_id: i64,
+    pub runner_request_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_job_id: Option<String>,
     pub job_id: i64,
     pub job_name: String,
     pub runner_id: i64,
@@ -612,17 +616,16 @@ async fn execute_with_owned(
     let wait_deadline = Instant::now() + cfg.wait_timeout;
 
     // 3. Wait bounded for the exact approved synthetic job.
-    let (runner_request_id, queue_job_id, needs_acquire, pending_ack_message_id) =
-        wait_for_approved_job(
-            client,
-            scale_set.id,
-            &mut session,
-            &cfg.approved_job,
-            &mut last_message_id,
-            &mut seen_message_ids,
-            wait_deadline,
-        )
-        .await?;
+    let (queue_identity, acquisition, pending_ack_message_id) = wait_for_approved_job(
+        client,
+        scale_set.id,
+        &mut session,
+        &cfg.approved_job,
+        &mut last_message_id,
+        &mut seen_message_ids,
+        wait_deadline,
+    )
+    .await?;
 
     // 4. Double-check against GitHub's REST API before acquiring or minting any JIT config.
     let verified_job = verify_github_run_and_job(api, actions_read_token, &cfg.approved_job)
@@ -644,9 +647,11 @@ async fn execute_with_owned(
             .map_err(ScaleSetError::into_job_error)?;
     }
 
-    // 5. Persist intent BEFORE acquiring the job (using session's messageQueueAccessToken), then
-    //    acknowledge the processed message (`listener.go:169-180`).
-    if needs_acquire {
+    // 5. Persist intent BEFORE acquiring a positive-ID `JobAvailable` (using session's
+    //    messageQueueAccessToken), then acknowledge the processed message (`listener.go:169-180`).
+    //    Direct `JobAssigned` (including private `0 + UUID`) never calls `acquirejobs` and leaves
+    //    nullable `ci_scaleset_proofs.runner_request_id` as `NULL`.
+    if let AcquisitionMode::Acquire(runner_request_id) = acquisition {
         sdb::record_acquiring_job(operation_id, runner_request_id, Utc::now())
             .await
             .map_err(db_job_err)?;
@@ -812,8 +817,7 @@ async fn execute_with_owned(
         scale_set.id,
         &mut session,
         &cfg.approved_job,
-        runner_request_id,
-        queue_job_id.as_deref(),
+        &queue_identity,
         generated.runner.id,
         &generated.runner.name,
         &mut last_message_id,
@@ -842,7 +846,8 @@ async fn execute_with_owned(
         scale_set_id: scale_set.id,
         scale_set_name: scale_set.name,
         session_id: session.session_id,
-        runner_request_id,
+        runner_request_id: queue_identity.positive_request_id(),
+        queue_job_id: queue_identity.queue_job_id_string(),
         job_id: verified_job.job_id,
         job_name: verified_job.job_name,
         runner_id: generated.runner.id,
@@ -853,13 +858,25 @@ async fn execute_with_owned(
     })
 }
 
-fn non_empty_trimmed(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncomingJobKind {
+    Available,
+    Assigned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcquisitionMode {
+    /// Positive `runnerRequestId > 0` from `JobAvailable` that must be acquired via `acquirejobs`.
+    Acquire(i64),
+    /// Direct `JobAssigned` (either positive `runnerRequestId` or private `0 + UUID`); never
+    /// calls `acquirejobs`.
+    DirectAssigned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MatchedQueueJob {
+    identity: QueueJobIdentity,
+    acquisition: AcquisitionMode,
 }
 
 /// Long-polls the session queue (with `X-ScaleSetMaxCapacity: 1`) until the exact approved
@@ -874,7 +891,7 @@ async fn wait_for_approved_job(
     last_message_id: &mut i64,
     seen_message_ids: &mut HashSet<i64>,
     deadline: Instant,
-) -> Result<(i64, Option<String>, bool, i64), JobError> {
+) -> Result<(QueueJobIdentity, AcquisitionMode, i64), JobError> {
     loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(ScaleSetError::WaitTimeout.into_job_error());
@@ -908,24 +925,25 @@ async fn wait_for_approved_job(
             continue;
         }
 
-        let mut matched: Option<(i64, Option<String>, bool)> = None;
+        let mut matched: Option<MatchedQueueJob> = None;
         for job_msg in &message.jobs {
             match job_msg {
                 JobMessage::Available(base) => {
-                    select_or_reject(approved, base, true, &mut matched)?;
+                    select_or_reject(approved, base, IncomingJobKind::Available, &mut matched)?;
                 }
                 JobMessage::Assigned(base) => {
-                    select_or_reject(approved, base, false, &mut matched)?;
+                    select_or_reject(approved, base, IncomingJobKind::Assigned, &mut matched)?;
                 }
                 JobMessage::Started(base) => {
                     if approved.scope == ScaleSetScope::PrivateRepository
-                        || matched
-                            .as_ref()
-                            .is_some_and(|(id, _, _)| base.runner_request_id != *id)
+                        || matched.as_ref().is_some_and(|m| {
+                            m.identity.positive_request_id() != Some(base.runner_request_id)
+                        })
                     {
                         return Err(ScaleSetError::UnexpectedJob(format!(
-                            "unexpected JobStarted {} arrived before runner dispatch",
-                            base.runner_request_id
+                            "unexpected JobStarted arrived before runner dispatch (messageType=JobStarted, runnerRequestId={}, jobId={})",
+                            runner_request_id_category(base.runner_request_id),
+                            queue_job_id_category(&base.job_id),
                         ))
                         .into_job_error());
                     }
@@ -933,24 +951,26 @@ async fn wait_for_approved_job(
                 JobMessage::Completed(base) => {
                     if approved.scope == ScaleSetScope::PrivateRepository {
                         return Err(ScaleSetError::UnexpectedJob(format!(
-                            "unexpected JobCompleted {} arrived before runner dispatch",
-                            base.runner_request_id
+                            "unexpected JobCompleted arrived before runner dispatch (messageType=JobCompleted, runnerRequestId={}, jobId={})",
+                            runner_request_id_category(base.runner_request_id),
+                            queue_job_id_category(&base.job_id),
                         ))
                         .into_job_error());
                     }
                 }
-                JobMessage::Unknown(kind) => {
+                JobMessage::Unknown(_) => {
                     if approved.scope == ScaleSetScope::PrivateRepository {
-                        return Err(ScaleSetError::UpstreamUnavailable(format!(
-                            "unexpected Scale Set job message type {kind:?} before dispatch"
-                        ))
+                        return Err(ScaleSetError::UpstreamUnavailable(
+                            "unexpected Scale Set job message type before dispatch (messageType=unknown)"
+                                .into(),
+                        )
                         .into_job_error());
                     }
                 }
             }
         }
-        if let Some((req_id, queue_job_id, needs_acquire)) = matched {
-            return Ok((req_id, queue_job_id, needs_acquire, message.message_id));
+        if let Some(found) = matched {
+            return Ok((found.identity, found.acquisition, message.message_id));
         }
 
         // Empty or non-actionable message: acknowledge and keep waiting.
@@ -964,48 +984,123 @@ async fn wait_for_approved_job(
 fn select_or_reject(
     approved: &ApprovedJob,
     base: &JobMessageBase,
-    needs_acquire: bool,
-    matched: &mut Option<(i64, Option<String>, bool)>,
+    kind: IncomingJobKind,
+    matched: &mut Option<MatchedQueueJob>,
 ) -> Result<(), JobError> {
-    verify_job_message(approved, base).map_err(ScaleSetError::into_job_error)?;
-    let incoming_job_id = non_empty_trimmed(&base.job_id);
+    let incoming_identity =
+        verify_job_message(approved, base).map_err(ScaleSetError::into_job_error)?;
+    let incoming_acquisition = match (kind, &incoming_identity) {
+        (
+            IncomingJobKind::Available,
+            QueueJobIdentity::RequestId {
+                runner_request_id, ..
+            },
+        ) => AcquisitionMode::Acquire(*runner_request_id),
+        (IncomingJobKind::Available, QueueJobIdentity::DirectAssignedUuid(_)) => {
+            return Err(ScaleSetError::CorrelationMismatch(
+                "refusing JobAvailable without positive runnerRequestId (messageType=JobAvailable, runnerRequestId=zero)"
+                    .into(),
+            )
+            .into_job_error());
+        }
+        (IncomingJobKind::Assigned, _) => AcquisitionMode::DirectAssigned,
+    };
+
     match matched {
         None => {
-            *matched = Some((base.runner_request_id, incoming_job_id, needs_acquire));
+            *matched = Some(MatchedQueueJob {
+                identity: incoming_identity,
+                acquisition: incoming_acquisition,
+            });
             Ok(())
         }
-        Some((existing_id, existing_job_id, existing_acquire))
-            if *existing_id == base.runner_request_id =>
-        {
-            if let (Some(existing), Some(incoming)) =
-                (existing_job_id.as_deref(), incoming_job_id.as_deref())
-                && existing != incoming
-            {
-                return Err(ScaleSetError::CorrelationMismatch(format!(
-                    "duplicate job delivery for runnerRequestId {} had conflicting jobId ({existing:?} vs {incoming:?})",
-                    base.runner_request_id
-                ))
-                .into_job_error());
+        Some(existing) => match (&mut existing.identity, incoming_identity) {
+            (
+                QueueJobIdentity::RequestId {
+                    runner_request_id: existing_id,
+                    queue_job_id: existing_qid,
+                },
+                QueueJobIdentity::RequestId {
+                    runner_request_id: incoming_id,
+                    queue_job_id: incoming_qid,
+                },
+            ) if *existing_id == incoming_id => {
+                if let (Some(existing_s), Some(incoming_s)) =
+                    (existing_qid.as_deref(), incoming_qid.as_deref())
+                    && existing_s != incoming_s
+                {
+                    return Err(ScaleSetError::CorrelationMismatch(
+                        "duplicate job delivery for positive runnerRequestId had conflicting jobId (runnerRequestId=positive)"
+                            .into(),
+                    )
+                    .into_job_error());
+                }
+                if existing_qid.is_none() {
+                    *existing_qid = incoming_qid;
+                }
+                if incoming_acquisition == AcquisitionMode::DirectAssigned {
+                    existing.acquisition = AcquisitionMode::DirectAssigned;
+                }
+                Ok(())
             }
-            if existing_job_id.is_none() {
-                *existing_job_id = incoming_job_id;
+            (
+                QueueJobIdentity::RequestId { .. },
+                QueueJobIdentity::RequestId { .. },
+            ) => Err(ScaleSetError::UnexpectedJob(
+                "Max-1 Scale Set received multiple distinct jobs (runnerRequestId=positive)"
+                    .into(),
+            )
+            .into_job_error()),
+            (
+                QueueJobIdentity::DirectAssignedUuid(existing_uuid),
+                QueueJobIdentity::DirectAssignedUuid(incoming_uuid),
+            ) if *existing_uuid == incoming_uuid => {
+                existing.acquisition = AcquisitionMode::DirectAssigned;
+                Ok(())
             }
-            // Deduplicate repeated JobAvailable/JobAssigned for the exact same runnerRequestId.
-            *existing_acquire = *existing_acquire && needs_acquire;
-            Ok(())
-        }
-        Some((existing_id, _, _)) => Err(ScaleSetError::UnexpectedJob(format!(
-            "Max-1 Scale Set received multiple distinct jobs ({existing_id} and {})",
-            base.runner_request_id
-        ))
-        .into_job_error()),
+            (
+                QueueJobIdentity::DirectAssignedUuid(_),
+                QueueJobIdentity::DirectAssignedUuid(_),
+            ) => Err(ScaleSetError::UnexpectedJob(
+                "Max-1 Scale Set received multiple distinct direct JobAssigned jobs (messageType=JobAssigned, runnerRequestId=zero, jobId=valid_uuid)"
+                    .into(),
+            )
+            .into_job_error()),
+            (
+                QueueJobIdentity::RequestId { queue_job_id, .. },
+                QueueJobIdentity::DirectAssignedUuid(uuid),
+            ) => mixed_identity_error(queue_job_id.as_deref(), uuid),
+            (
+                QueueJobIdentity::DirectAssignedUuid(uuid),
+                QueueJobIdentity::RequestId { queue_job_id, .. },
+            ) => mixed_identity_error(queue_job_id.as_deref(), *uuid),
+        },
     }
 }
 
-/// Observes an authoritative `JobCompleted` for our single dispatched `runner_request_id`,
+fn mixed_identity_error(queue_job_id: Option<&str>, uuid: Uuid) -> Result<(), JobError> {
+    let same_uuid = queue_job_id
+        .and_then(parse_non_nil_queue_uuid)
+        .is_some_and(|existing_u| existing_u == uuid);
+    if same_uuid {
+        Err(ScaleSetError::CorrelationMismatch(
+            "conflicting Scale Set job identity modes in same batch (positive vs zero_uuid)".into(),
+        )
+        .into_job_error())
+    } else {
+        Err(ScaleSetError::UnexpectedJob(
+            "Max-1 Scale Set received multiple distinct jobs with mixed identity modes (positive vs zero_uuid)"
+                .into(),
+        )
+        .into_job_error())
+    }
+}
+
+/// Observes an authoritative `JobCompleted` for our single dispatched [`QueueJobIdentity`],
 /// inspecting EVERY entry in each message batch before claiming success, deduplicating verified
-/// redeliveries for that request ID, and failing closed on missing completion, missing or
-/// non-`"succeeded"` conclusion, identity mismatch, upstream error, or any foreign job.
+/// redeliveries for that identity, and failing closed on missing completion, missing or
+/// non-`"succeeded"` conclusion, identity mismatch, switched identity mode, unrelated zeros,
+/// upstream error, or any foreign job.
 #[expect(
     clippy::too_many_arguments,
     reason = "completion verification binds session cursor, approved job tuple, queue job identity, and dispatched runner identity"
@@ -1015,8 +1110,7 @@ async fn observe_job_completion(
     scale_set_id: i64,
     session: &mut ScaleSetSession,
     approved: &ApprovedJob,
-    dispatched_request_id: i64,
-    dispatched_queue_job_id: Option<&str>,
+    dispatched: &QueueJobIdentity,
     expected_runner_id: i64,
     expected_runner_name: &str,
     last_message_id: &mut i64,
@@ -1070,99 +1164,111 @@ async fn observe_job_completion(
         let mut completed_result: Option<String> = None;
         for job_msg in &message.jobs {
             match job_msg {
-                JobMessage::Completed(base) if base.runner_request_id == dispatched_request_id => {
-                    let result = verify_job_completed(
-                        approved,
-                        dispatched_request_id,
-                        dispatched_queue_job_id,
-                        expected_runner_id,
-                        expected_runner_name,
-                        base,
-                    )
-                    .map_err(ScaleSetError::into_job_error)?;
-                    if let Some(prev) = &completed_result {
-                        if !prev.eq_ignore_ascii_case(&result) {
-                            return Err(ScaleSetError::CorrelationMismatch(format!(
-                                "conflicting JobCompleted results ({prev:?} vs {result:?}) in same batch"
-                            ))
-                            .into_job_error());
-                        }
-                    } else {
-                        completed_result = Some(result);
-                    }
-                }
                 JobMessage::Completed(base) => {
-                    return Err(ScaleSetError::UnexpectedJob(format!(
-                        "unexpected foreign JobCompleted {} arrived while observing completion of {}",
-                        base.runner_request_id, dispatched_request_id
-                    ))
-                    .into_job_error());
-                }
-                JobMessage::Available(base) | JobMessage::Assigned(base)
-                    if base.runner_request_id == dispatched_request_id =>
-                {
-                    // Deduplicated redelivery of the already-dispatched request: verify identity
-                    // still matches and never re-acquire or re-dispatch.
-                    verify_job_message(approved, base).map_err(ScaleSetError::into_job_error)?;
-                    if let Some(expected_qid) = dispatched_queue_job_id
-                        && !base.job_id.trim().is_empty()
-                        && base.job_id != expected_qid
-                    {
-                        return Err(ScaleSetError::CorrelationMismatch(format!(
-                            "redelivered job {} had mismatched queue jobId {:?} (expected {expected_qid:?})",
-                            base.runner_request_id, base.job_id
-                        ))
-                        .into_job_error());
+                    match classify_completion_identity(dispatched, base) {
+                        CompletionIdentityMatch::SameJob => {
+                            let result = verify_job_completed(
+                                approved,
+                                dispatched,
+                                expected_runner_id,
+                                expected_runner_name,
+                                base,
+                            )
+                            .map_err(ScaleSetError::into_job_error)?;
+                            if let Some(prev) = &completed_result {
+                                if !prev.eq_ignore_ascii_case(&result) {
+                                    return Err(ScaleSetError::CorrelationMismatch(format!(
+                                        "conflicting JobCompleted results ({prev:?} vs {result:?}) in same batch"
+                                    ))
+                                    .into_job_error());
+                                }
+                            } else {
+                                completed_result = Some(result);
+                            }
+                        }
+                        CompletionIdentityMatch::ConflictingIdentity(msg) => {
+                            return Err(ScaleSetError::CorrelationMismatch(msg).into_job_error());
+                        }
+                        CompletionIdentityMatch::ForeignJob(msg) => {
+                            return Err(ScaleSetError::UnexpectedJob(msg).into_job_error());
+                        }
                     }
                 }
                 JobMessage::Available(base) | JobMessage::Assigned(base) => {
-                    return Err(ScaleSetError::UnexpectedJob(format!(
-                        "unexpected foreign job {} arrived while observing completion of {}",
-                        base.runner_request_id, dispatched_request_id
-                    ))
-                    .into_job_error());
-                }
-                JobMessage::Started(base) if base.runner_request_id == dispatched_request_id => {
-                    if let Some(runner_id) = base.runner_id
-                        && runner_id != expected_runner_id
-                    {
-                        return Err(ScaleSetError::CorrelationMismatch(format!(
-                            "JobStarted runnerId {runner_id} does not match dispatched runner {expected_runner_id}"
-                        ))
-                        .into_job_error());
+                    match classify_completion_identity(dispatched, base) {
+                        CompletionIdentityMatch::SameJob => {
+                            // Deduplicated redelivery of the already-dispatched request: verify
+                            // identity still matches (also rejecting zero JobAvailable) and never
+                            // re-acquire or re-dispatch.
+                            let redelivered = verify_job_message(approved, base)
+                                .map_err(ScaleSetError::into_job_error)?;
+                            match (dispatched, &redelivered) {
+                                (
+                                    QueueJobIdentity::DirectAssignedUuid(expected_u),
+                                    QueueJobIdentity::DirectAssignedUuid(incoming_u),
+                                ) if expected_u == incoming_u => {}
+                                (
+                                    QueueJobIdentity::RequestId {
+                                        runner_request_id: expected_id,
+                                        queue_job_id: expected_qid,
+                                    },
+                                    QueueJobIdentity::RequestId {
+                                        runner_request_id: incoming_id,
+                                        queue_job_id: incoming_qid,
+                                    },
+                                ) if expected_id == incoming_id => {
+                                    if let (Some(exp), Some(inc)) =
+                                        (expected_qid.as_deref(), incoming_qid.as_deref())
+                                        && exp != inc
+                                    {
+                                        return Err(ScaleSetError::CorrelationMismatch(
+                                            "redelivered job had mismatched queue jobId (runnerRequestId=positive)"
+                                                .into(),
+                                        )
+                                        .into_job_error());
+                                    }
+                                }
+                                _ => {
+                                    return Err(ScaleSetError::CorrelationMismatch(format!(
+                                        "redelivered job identity conflicted with dispatched {} identity",
+                                        dispatched.id_category()
+                                    ))
+                                    .into_job_error());
+                                }
+                            }
+                        }
+                        CompletionIdentityMatch::ConflictingIdentity(msg) => {
+                            return Err(ScaleSetError::CorrelationMismatch(msg).into_job_error());
+                        }
+                        CompletionIdentityMatch::ForeignJob(msg) => {
+                            return Err(ScaleSetError::UnexpectedJob(msg).into_job_error());
+                        }
                     }
-                    if let Some(runner_name) = base.runner_name.as_deref()
-                        && !runner_name.is_empty()
-                        && runner_name != expected_runner_name
-                    {
-                        return Err(ScaleSetError::CorrelationMismatch(format!(
-                            "JobStarted runnerName {runner_name:?} does not match dispatched runner {expected_runner_name:?}"
-                        ))
-                        .into_job_error());
-                    }
-                    if let Some(expected_qid) = dispatched_queue_job_id
-                        && !base.job_id.trim().is_empty()
-                        && base.job_id != expected_qid
-                    {
-                        return Err(ScaleSetError::CorrelationMismatch(format!(
-                            "JobStarted jobId {:?} does not match dispatched queue jobId {expected_qid:?}",
-                            base.job_id
-                        ))
-                        .into_job_error());
-                    }
                 }
-                JobMessage::Started(base) => {
-                    return Err(ScaleSetError::UnexpectedJob(format!(
-                        "unexpected foreign JobStarted {} arrived while observing completion of {}",
-                        base.runner_request_id, dispatched_request_id
-                    ))
-                    .into_job_error());
-                }
-                JobMessage::Unknown(kind) => {
+                JobMessage::Started(base) => match classify_completion_identity(dispatched, base) {
+                    CompletionIdentityMatch::SameJob => {
+                        verify_job_started(
+                            approved,
+                            dispatched,
+                            expected_runner_id,
+                            expected_runner_name,
+                            base,
+                        )
+                        .map_err(ScaleSetError::into_job_error)?;
+                    }
+                    CompletionIdentityMatch::ConflictingIdentity(msg) => {
+                        return Err(ScaleSetError::CorrelationMismatch(msg).into_job_error());
+                    }
+                    CompletionIdentityMatch::ForeignJob(msg) => {
+                        return Err(ScaleSetError::UnexpectedJob(msg).into_job_error());
+                    }
+                },
+                JobMessage::Unknown(_) => {
                     if approved.scope == ScaleSetScope::PrivateRepository {
-                        return Err(ScaleSetError::UpstreamUnavailable(format!(
-                            "unexpected Scale Set job message type {kind:?} while observing completion"
-                        ))
+                        return Err(ScaleSetError::UpstreamUnavailable(
+                            "unexpected Scale Set job message type while observing completion (messageType=unknown)"
+                                .into(),
+                        )
                         .into_job_error());
                     }
                 }
