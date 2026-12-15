@@ -9,11 +9,12 @@
 //!
 //! - A route is first *held*: its socket is bound on the private endpoint, which keeps every other socket off it, but it
 //!   does not listen, so a connection is refused and nothing behind the forward is reachable. It is *activated*, and
-//!   only then forwards, once the caller has shown that VMPal's forward reaches the Instance's own clone.
-//! - The route listens only on an address the admission check accepts: in production a private IPv4 address that sits
-//!   on the running Orbit tunnel's interface ([`tunnel_admit`]). It never binds a wildcard, loopback, LAN or public
-//!   address, and never takes an endpoint another Instance's route or another process holds, on that address or on a
-//!   wildcard.
+//!   only then forwards, once the caller has shown that VMPal's forward reaches the Instance's own clone and tunnel
+//!   admission passes again.
+//! - The route listens only on an address the admission check accepts: in production a private IPv4 address verified
+//!   against the running Orbit tunnel ([`super::tunnel::tunnel_admit`]). It never binds a wildcard, loopback, LAN or
+//!   public address, and never takes an endpoint another Instance's route or another process holds, on that address or
+//!   on a wildcard. Live routes are revalidated via [`Routes::revalidate`] and closed on lost or ambiguous evidence.
 //! - A revoke (`conn.session_revoke`) goes through the server's HTTP API, which refuses the session's new requests and
 //!   closes its open sockets at once. The route forwards that close to the client: a stream the server ends is ended.
 //! - [`Routes::close`] stops the listener and drops every connection it carries before it returns, so a destroyed
@@ -22,7 +23,6 @@
 //! The routes run on a small runtime of their own, so the blocking order handlers can open and close them.
 
 use std::collections::HashMap;
-use std::ffi::CStr;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -38,10 +38,35 @@ const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKLOG: u32 = 128;
 
 /// Accepts or refuses the private address a route would listen on.
+#[cfg(test)]
 pub(crate) type Admit = dyn Fn(Ipv4Addr) -> Result<(), String> + Send + Sync;
+
+/// Admission policy for private route addresses, with optional batch observation sharing.
+pub(crate) trait Admitter: Send + Sync {
+    fn check(&self, listen: Ipv4Addr) -> Result<(), String>;
+
+    fn check_batch(&self, addrs: &[Ipv4Addr]) -> HashMap<Ipv4Addr, Result<(), String>> {
+        let mut results = HashMap::with_capacity(addrs.len());
+        for &addr in addrs {
+            results.entry(addr).or_insert_with(|| self.check(addr));
+        }
+        results
+    }
+}
+
+#[cfg(test)]
+struct FnAdmitter(Box<Admit>);
+
+#[cfg(test)]
+impl Admitter for FnAdmitter {
+    fn check(&self, listen: Ipv4Addr) -> Result<(), String> {
+        (self.0)(listen)
+    }
+}
 
 /// One Instance's route.
 struct Route {
+    generation: u64,
     at: SocketAddrV4,
     stage: Stage,
 }
@@ -58,18 +83,31 @@ enum Stage {
 
 #[derive(Default)]
 struct State {
+    next_generation: u64,
     open: HashMap<u64, Route>,
+}
+
+impl State {
+    fn alloc_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.next_generation
+    }
 }
 
 /// The private routes of this Mac's clones.
 pub(crate) struct Routes {
-    admit: Box<Admit>,
+    admit: Box<dyn Admitter>,
     state: Mutex<State>,
     runtime: OnceLock<Runtime>,
 }
 
 impl Routes {
+    #[cfg(test)]
     pub(crate) fn new(admit: Box<Admit>) -> Self {
+        Self::with_admitter(Box::new(FnAdmitter(admit)))
+    }
+
+    pub(crate) fn with_admitter(admit: Box<dyn Admitter>) -> Self {
         Self {
             admit,
             state: Mutex::default(),
@@ -95,12 +133,17 @@ impl Routes {
         Ok(self.runtime.get_or_init(|| built))
     }
 
-    /// Whether a route may listen on `listen`, and no other Instance's route holds `at`.
+    /// Evaluates admission for `addrs` in one shared observation where supported.
+    pub(crate) fn check_batch(&self, addrs: &[Ipv4Addr]) -> HashMap<Ipv4Addr, Result<(), String>> {
+        self.admit.check_batch(addrs)
+    }
+
+    /// Whether a route may listen on `at`, and no other Instance's route holds `at`'s port.
     ///
     /// # Errors
     /// `conn.listen_unsafe` or `conn.listen_unavailable` from the admission check, or `conn.listen_conflict`.
     pub(crate) fn check(&self, instance: u64, at: SocketAddrV4) -> Result<(), String> {
-        (self.admit)(*at.ip())?;
+        self.admit.check(*at.ip())?;
         let state = self.state();
         if let Some((holder, _)) = state
             .open
@@ -122,44 +165,81 @@ impl Routes {
     /// # Errors
     /// The checks of [`Routes::check`] refuse it, or the address cannot be bound.
     pub(crate) fn hold(&self, instance: u64, at: SocketAddrV4) -> Result<(), String> {
+        self.hold_with_generation(instance, at).map(|_| ())
+    }
+
+    fn hold_with_generation(&self, instance: u64, at: SocketAddrV4) -> Result<u64, String> {
         self.check(instance, at)?;
         self.close(instance);
         let socket = bind(at)?;
-        self.state().open.insert(
+        let mut state = self.state();
+        if let Some((holder, _)) = state
+            .open
+            .iter()
+            .find(|(id, route)| **id != instance && route.at.port() == at.port())
+        {
+            return Err(format!(
+                "conn.listen_conflict: instance {holder} holds port {}",
+                at.port()
+            ));
+        }
+        let generation = state.alloc_generation();
+        state.open.insert(
             instance,
             Route {
+                generation,
                 at,
                 stage: Stage::Held(socket),
             },
         );
-        Ok(())
+        Ok(generation)
     }
 
-    /// Starts forwarding the endpoint Instance `instance` holds to VMPal's forward at `127.0.0.1:<port>`. Call it only
-    /// once that forward is known to reach the Instance's own clone.
+    /// Rechecks tunnel admission and starts forwarding the endpoint Instance `instance` holds to VMPal's forward at
+    /// `127.0.0.1:<port>`. Call it only once that forward is known to reach the Instance's own clone.
     ///
     /// # Errors
-    /// The Instance holds no endpoint, or it cannot listen; the endpoint is released then.
+    /// The Instance holds no endpoint, tunnel admission fails, or it cannot listen; the held endpoint is released then.
     pub(crate) fn activate(&self, instance: u64) -> Result<(), String> {
+        let (generation, at) = {
+            let state = self.state();
+            let Some(route) = state.open.get(&instance) else {
+                return Err(format!(
+                    "conn.listen_unavailable: instance {instance} holds no endpoint"
+                ));
+            };
+            match route.stage {
+                Stage::Held(_) => (route.generation, route.at),
+                Stage::Active { .. } => return Ok(()),
+            }
+        };
+        // Recheck tunnel admission outside the lock before exposing the listener.
+        if let Err(err) = self.admit.check(*at.ip()) {
+            self.close_if_generation(instance, generation);
+            return Err(err);
+        }
+        self.activate_held(instance, generation)
+    }
+
+    fn activate_held(&self, instance: u64, expected_generation: u64) -> Result<(), String> {
         let runtime = self.runtime()?;
         let mut state = self.state();
+        let matches = state.open.get(&instance).is_some_and(|r| {
+            r.generation == expected_generation && matches!(r.stage, Stage::Held(_))
+        });
+        if !matches {
+            return Err(format!(
+                "conn.listen_unavailable: instance {instance} holds no endpoint"
+            ));
+        }
         let Some(route) = state.open.remove(&instance) else {
             return Err(format!(
                 "conn.listen_unavailable: instance {instance} holds no endpoint"
             ));
         };
-        let socket = match route.stage {
-            Stage::Held(socket) => socket,
-            active @ Stage::Active { .. } => {
-                state.open.insert(
-                    instance,
-                    Route {
-                        at: route.at,
-                        stage: active,
-                    },
-                );
-                return Ok(());
-            }
+        let Stage::Held(socket) = route.stage else {
+            state.open.insert(instance, route);
+            return Ok(());
         };
         let at = route.at;
         let listener = {
@@ -174,9 +254,11 @@ impl Routes {
         let stop = CancellationToken::new();
         let forward = SocketAddrV4::new(Ipv4Addr::LOCALHOST, at.port());
         let task = runtime.spawn(serve(listener, forward, stop.clone()));
+        let generation = state.alloc_generation();
         state.open.insert(
             instance,
             Route {
+                generation,
                 at,
                 stage: Stage::Active { stop, task },
             },
@@ -190,9 +272,10 @@ impl Routes {
     /// # Errors
     /// As [`Routes::hold`] and [`Routes::activate`].
     pub(crate) fn open(&self, instance: u64, at: SocketAddrV4) -> Result<(), String> {
-        self.hold(instance, at)?;
-        self.activate(instance)
-            .inspect_err(|_| self.close(instance))
+        let generation = self.hold_with_generation(instance, at)?;
+        self.activate_held(instance, generation).inspect_err(|_| {
+            self.close_if_generation(instance, generation);
+        })
     }
 
     /// Closes Instance `instance`'s route: the listener and every connection it carries are gone when this returns. A
@@ -201,6 +284,32 @@ impl Routes {
         let Some(route) = self.state().open.remove(&instance) else {
             return;
         };
+        self.stop_removed(instance, route);
+    }
+
+    /// Closes Instance `instance`'s route only if its generation still matches `expected_generation`, preventing a stale
+    /// validation from closing a replacement route.
+    fn close_if_generation(&self, instance: u64, expected_generation: u64) -> bool {
+        let removed = {
+            let mut state = self.state();
+            if state
+                .open
+                .get(&instance)
+                .is_some_and(|route| route.generation == expected_generation)
+            {
+                state.open.remove(&instance)
+            } else {
+                None
+            }
+        };
+        let Some(route) = removed else {
+            return false;
+        };
+        self.stop_removed(instance, route);
+        true
+    }
+
+    fn stop_removed(&self, instance: u64, route: Route) {
         let Stage::Active { stop, task } = route.stage else {
             // A held socket is released as it drops.
             return;
@@ -212,6 +321,46 @@ impl Routes {
             tracing::warn!(instance, "the Conn private route stopped abnormally");
         }
         tracing::info!(instance, at = %route.at, "Conn private route closed");
+    }
+
+    /// Rechecks every active route against live tunnel admission using one shared observation, closing only affected
+    /// routes whose generation still matches. Does zero work when no routes are active and never holds the route state
+    /// lock during I/O.
+    pub(crate) fn revalidate(&self) -> Vec<u64> {
+        let active: Vec<(u64, u64, SocketAddrV4)> = {
+            let state = self.state();
+            state
+                .open
+                .iter()
+                .filter_map(|(&instance, route)| {
+                    matches!(route.stage, Stage::Active { .. }).then_some((
+                        instance,
+                        route.generation,
+                        route.at,
+                    ))
+                })
+                .collect()
+        };
+        if active.is_empty() {
+            return Vec::new();
+        }
+        let addrs: Vec<Ipv4Addr> = active.iter().map(|(_, _, at)| *at.ip()).collect();
+        let outcomes = self.admit.check_batch(&addrs);
+        let mut closed = Vec::new();
+        for (instance, generation, at) in active {
+            if let Some(Err(reason)) = outcomes.get(at.ip())
+                && self.close_if_generation(instance, generation)
+            {
+                tracing::warn!(
+                    instance,
+                    %at,
+                    %reason,
+                    "Conn private route closed after tunnel check failed"
+                );
+                closed.push(instance);
+            }
+        }
+        closed
     }
 
     /// Whether Instance `instance`'s route forwards.
@@ -245,7 +394,7 @@ impl Routes {
         at: SocketAddrV4,
         environment: &str,
     ) -> Result<(), String> {
-        (self.admit)(*at.ip())?;
+        self.check(instance, at)?;
         same_environment(
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, at.port()),
             environment,
@@ -392,28 +541,6 @@ async fn carry(mut client: TcpStream, forward: SocketAddrV4) {
     let _ = tokio::io::copy_bidirectional(&mut client, &mut guest).await;
 }
 
-/// The production admission check: `listen` must be private and sit on the interface `tunnel` names, the running Orbit
-/// tunnel's.
-pub(crate) fn tunnel_admit(
-    tunnel: impl Fn() -> Option<String> + Send + Sync + 'static,
-) -> Box<Admit> {
-    Box::new(move |listen| {
-        private(listen)?;
-        let tunnel = tunnel().ok_or_else(|| {
-            format!("conn.listen_unavailable: the Orbit network is not connected, so {listen} has no tunnel")
-        })?;
-        match interface_of(listen) {
-            Some(interface) if interface == tunnel => Ok(()),
-            Some(interface) => Err(format!(
-                "conn.listen_unsafe: {listen} is on {interface}, not on the Orbit network's {tunnel}"
-            )),
-            None => Err(format!(
-                "conn.listen_unavailable: {listen} is not an address of this Mac"
-            )),
-        }
-    })
-}
-
 /// Refuses an address that is not a private unicast one: the wildcard, loopback, link-local, broadcast, multicast and
 /// public addresses.
 ///
@@ -429,47 +556,14 @@ pub(crate) fn private(listen: Ipv4Addr) -> Result<(), String> {
     }
 }
 
-/// The interface that holds IPv4 address `addr`, when one does.
-pub(crate) fn interface_of(addr: Ipv4Addr) -> Option<String> {
-    interfaces()
-        .into_iter()
-        .find(|(_, a)| *a == addr)
-        .map(|(name, _)| name)
-}
-
 /// Every IPv4 address of this host with its interface's name.
+#[cfg(test)]
 pub(crate) fn interfaces() -> Vec<(String, Ipv4Addr)> {
-    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `getifaddrs` writes the head of a list it allocates into `list`; it is freed once below.
-    if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return Vec::new();
-    }
-    let mut found = Vec::new();
-    let mut cursor = list;
-    while !cursor.is_null() {
-        // SAFETY: `cursor` is a node of the list `getifaddrs` returned, which stays valid until `freeifaddrs`.
-        let entry = unsafe { &*cursor };
-        cursor = entry.ifa_next;
-        if entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
-            continue;
-        }
-        // SAFETY: a non-null `ifa_addr` points at a socket address whose family names its type.
-        let family = i32::from(unsafe { (*entry.ifa_addr).sa_family });
-        if family != libc::AF_INET {
-            continue;
-        }
-        // SAFETY: an `AF_INET` address is a `sockaddr_in`.
-        let sin = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in>() };
-        // SAFETY: `ifa_name` is a NUL-terminated string the list owns.
-        let name = unsafe { CStr::from_ptr(entry.ifa_name) };
-        found.push((
-            name.to_string_lossy().into_owned(),
-            Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
-        ));
-    }
-    // SAFETY: `list` came from `getifaddrs` and is freed once.
-    unsafe { libc::freeifaddrs(list) };
-    found
+    super::tunnel::host_interfaces()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| (entry.name, entry.addr))
+        .collect()
 }
 
 #[cfg(test)]
@@ -969,6 +1063,9 @@ mod tests {
 
     #[test]
     fn the_production_check_admits_only_a_private_address_on_the_orbit_tunnel() {
+        use super::super::tunnel::tunnel_admit;
+
+        let control = "nats://10.200.0.2:4222".to_owned();
         for unsafe_address in [
             Ipv4Addr::UNSPECIFIED,
             Ipv4Addr::LOCALHOST,
@@ -978,31 +1075,38 @@ mod tests {
             Ipv4Addr::new(8, 8, 8, 8),
             Ipv4Addr::new(100, 64, 0, 1),
         ] {
-            let error = tunnel_admit(|| Some("utun9".into()))(unsafe_address).unwrap_err();
+            let error = tunnel_admit(|| Some("utun9".into()), control.clone())
+                .check(unsafe_address)
+                .unwrap_err();
             assert!(
                 error.starts_with("conn.listen_unsafe"),
                 "{unsafe_address}: {error}"
             );
         }
-        let error = tunnel_admit(|| None)(Ipv4Addr::new(10, 44, 0, 6)).unwrap_err();
+        let error = tunnel_admit(|| None, control.clone())
+            .check(Ipv4Addr::new(10, 255, 254, 253))
+            .unwrap_err();
         assert!(error.starts_with("conn.listen_unavailable"), "{error}");
         // TEST-NET style private address no interface holds.
-        let error =
-            tunnel_admit(|| Some("utun9".into()))(Ipv4Addr::new(10, 255, 254, 253)).unwrap_err();
+        let error = tunnel_admit(|| Some("utun9".into()), control.clone())
+            .check(Ipv4Addr::new(10, 255, 254, 253))
+            .unwrap_err();
         assert!(error.starts_with("conn.listen_unavailable"), "{error}");
 
         let Some((interface, listen)) = stand_in() else {
             return;
         };
-        // A LAN address is refused when it is not on the tunnel, and admitted only on the tunnel's interface.
-        let error = tunnel_admit(|| Some("utun9".into()))(listen).unwrap_err();
+        // A LAN address is refused when it is not on the tunnel, and admitted only on the managed tunnel's interface.
+        let error = tunnel_admit(|| Some("utun9".into()), control.clone())
+            .check(listen)
+            .unwrap_err();
         assert!(error.starts_with("conn.listen_unsafe"), "{error}");
         assert_eq!(
-            tunnel_admit(move || Some(interface.clone()))(listen),
+            tunnel_admit(move || Some(interface.clone()), control.clone()).check(listen),
             Ok(())
         );
 
-        let routes = Routes::new(tunnel_admit(|| Some("utun9".into())));
+        let routes = Routes::with_admitter(tunnel_admit(|| Some("utun9".into()), control));
         assert!(routes.open(7, SocketAddrV4::new(listen, 41000)).is_err());
         assert!(
             routes
@@ -1010,5 +1114,222 @@ mod tests {
                 .is_err()
         );
         assert_eq!(routes.at(7), None);
+    }
+
+    #[test]
+    fn disconnect_before_activation_rechecks_and_releases_held_endpoint() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let guest = FakeGuest::start("env-7", &[TOKEN]);
+        let at = SocketAddrV4::new(listen, guest.forward.port());
+        let up = Arc::new(AtomicBool::new(true));
+        let routes = Routes::new(Box::new({
+            let up = Arc::clone(&up);
+            move |addr| {
+                if addr == listen && up.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err("conn.listen_unavailable: tunnel disconnected".into())
+                }
+            }
+        }));
+
+        routes.hold(7, at).unwrap();
+        assert!(!routes.active(7));
+        assert!(unreachable(at));
+
+        // Tunnel drops before activation: activate rechecks admission, fails, and releases the socket.
+        up.store(false, Ordering::SeqCst);
+        let err = routes.activate(7).unwrap_err();
+        assert!(err.starts_with("conn.listen_unavailable"), "{err}");
+        assert_eq!(routes.at(7), None);
+        assert!(!routes.active(7));
+        drop(StdListener::bind(at).expect("held socket released on failed recheck"));
+    }
+
+    #[test]
+    fn live_route_revalidation_closes_selectively_and_skips_idle_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        // Pick two distinct bindable IPv4 addresses separate from FakeGuest's 127.0.0.1.
+        let pair = if StdListener::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).is_ok()
+            && StdListener::bind((Ipv4Addr::new(127, 0, 0, 3), 0)).is_ok()
+        {
+            Some((Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3)))
+        } else {
+            let mut addrs: Vec<Ipv4Addr> = interfaces()
+                .into_iter()
+                .map(|(_, ip)| ip)
+                .filter(|ip| ip.is_private())
+                .collect();
+            addrs.sort();
+            addrs.dedup();
+            (addrs.len() >= 2).then(|| (addrs[0], addrs[1]))
+        };
+        let Some((addr_a, addr_b)) = pair else {
+            return;
+        };
+
+        struct SelectiveAdmit {
+            allowed: Mutex<std::collections::HashSet<Ipv4Addr>>,
+            batch_calls: AtomicUsize,
+        }
+        impl Admitter for SelectiveAdmit {
+            fn check(&self, listen: Ipv4Addr) -> Result<(), String> {
+                if self.allowed.lock().unwrap().contains(&listen) {
+                    Ok(())
+                } else {
+                    Err(format!("conn.listen_unavailable: {listen} lost tunnel"))
+                }
+            }
+            fn check_batch(&self, addrs: &[Ipv4Addr]) -> HashMap<Ipv4Addr, Result<(), String>> {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                let allowed = self.allowed.lock().unwrap();
+                addrs
+                    .iter()
+                    .copied()
+                    .map(|ip| {
+                        let res = if allowed.contains(&ip) {
+                            Ok(())
+                        } else {
+                            Err(format!("conn.listen_unavailable: {ip} lost tunnel"))
+                        };
+                        (ip, res)
+                    })
+                    .collect()
+            }
+        }
+
+        let admit = Arc::new(SelectiveAdmit {
+            allowed: Mutex::new([addr_a, addr_b].into_iter().collect()),
+            batch_calls: AtomicUsize::new(0),
+        });
+        struct SharedAdmit(Arc<SelectiveAdmit>);
+        impl Admitter for SharedAdmit {
+            fn check(&self, listen: Ipv4Addr) -> Result<(), String> {
+                self.0.check(listen)
+            }
+            fn check_batch(&self, addrs: &[Ipv4Addr]) -> HashMap<Ipv4Addr, Result<(), String>> {
+                self.0.check_batch(addrs)
+            }
+        }
+
+        let routes = Routes::with_admitter(Box::new(SharedAdmit(Arc::clone(&admit))));
+        // Idle revalidation performs zero work.
+        assert!(routes.revalidate().is_empty());
+        assert_eq!(admit.batch_calls.load(Ordering::SeqCst), 0);
+
+        let guest7 = FakeGuest::start("env-7", &[TOKEN]);
+        let guest8 = FakeGuest::start("env-8", &[TOKEN]);
+        let at7 = SocketAddrV4::new(addr_a, guest7.forward.port());
+        let at8 = SocketAddrV4::new(addr_b, guest8.forward.port());
+        routes.open(7, at7).unwrap();
+        routes.open(8, at8).unwrap();
+
+        let mut stream7 = open_stream(at7, TOKEN);
+        let mut stream8 = open_stream(at8, TOKEN);
+        assert_eq!(echo(&mut stream7, b"seven"), b"seven");
+        assert_eq!(echo(&mut stream8, b"eight"), b"eight");
+
+        // Drop only addr_a: revalidate shares one batch call and closes only Instance 7.
+        admit.allowed.lock().unwrap().remove(&addr_a);
+        let closed = routes.revalidate();
+        assert_eq!(closed, vec![7]);
+        assert_eq!(admit.batch_calls.load(Ordering::SeqCst), 1);
+        assert!(ended(&mut stream7), "affected live stream closed");
+        assert!(refused(at7), "affected listener closed");
+        assert_eq!(routes.at(7), None);
+
+        // Instance 8 stays open and its live stream keeps flowing untouched.
+        assert_eq!(routes.at(8), Some(at8));
+        assert_eq!(echo(&mut stream8, b"still-alive"), b"still-alive");
+        assert_eq!(status(at8, "/api/threads", Some(TOKEN)), 200);
+
+        // Drop addr_b as well.
+        admit.allowed.lock().unwrap().remove(&addr_b);
+        assert_eq!(routes.revalidate(), vec![8]);
+        assert!(ended(&mut stream8));
+        assert!(refused(at8));
+        assert!(routes.instances().is_empty());
+    }
+
+    #[test]
+    fn stale_revalidation_does_not_hold_lock_during_io_or_close_a_replacement_route() {
+        use std::sync::{Arc, Mutex, mpsc};
+
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let guest_old = FakeGuest::start("env-old", &[TOKEN]);
+        let guest_new = FakeGuest::start("env-new", &[TOKEN]);
+        let at_old = SocketAddrV4::new(listen, guest_old.forward.port());
+        let at_new = SocketAddrV4::new(listen, guest_new.forward.port());
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        struct BlockingBatchAdmit {
+            listen: Ipv4Addr,
+            entered: Mutex<Option<mpsc::Sender<()>>>,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+        impl Admitter for BlockingBatchAdmit {
+            fn check(&self, addr: Ipv4Addr) -> Result<(), String> {
+                if addr == self.listen {
+                    Ok(())
+                } else {
+                    Err("conn.listen_unsafe: wrong address".into())
+                }
+            }
+            fn check_batch(&self, addrs: &[Ipv4Addr]) -> HashMap<Ipv4Addr, Result<(), String>> {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                addrs
+                    .iter()
+                    .copied()
+                    .map(|ip| (ip, Err("conn.listen_unavailable: stale failure".into())))
+                    .collect()
+            }
+        }
+
+        let routes = Arc::new(Routes::with_admitter(Box::new(BlockingBatchAdmit {
+            listen,
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        })));
+        routes.open(7, at_old).unwrap();
+        let mut old_stream = open_stream(at_old, TOKEN);
+        assert_eq!(echo(&mut old_stream, b"old"), b"old");
+
+        // Start revalidation on a background thread; pause it mid-I/O.
+        let routes_bg = Arc::clone(&routes);
+        let bg = std::thread::spawn(move || routes_bg.revalidate());
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("revalidate entered I/O");
+
+        // While revalidate is blocked in I/O, replacing Instance 7 must NOT deadlock (lock not held).
+        routes.open(7, at_new).unwrap();
+        assert!(ended(&mut old_stream));
+        let mut new_stream = open_stream(at_new, TOKEN);
+        assert_eq!(echo(&mut new_stream, b"replacement"), b"replacement");
+
+        // Release stale validation; it returns an error for the old generation and must leave the replacement alive.
+        release_tx.send(()).unwrap();
+        let closed = bg.join().unwrap();
+        assert!(closed.is_empty(), "stale validation closed {closed:?}");
+        assert_eq!(routes.at(7), Some(at_new));
+        assert!(routes.active(7));
+        assert_eq!(echo(&mut new_stream, b"still-open"), b"still-open");
+        routes.close(7);
     }
 }
