@@ -31,11 +31,14 @@
 //! blocks on a GUI prompt).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _, chown};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
@@ -58,6 +61,10 @@ use zip::read::{ArchiveOffset, Config as ZipConfig, ZipArchive, ZipReadOptions};
 pub(crate) const LAUNCHCTL_PATH: &str = "/bin/launchctl";
 pub(crate) const SUDO_PATH: &str = "/usr/bin/sudo";
 pub(crate) const ENV_PATH: &str = "/usr/bin/env";
+pub(crate) const MKDIR_PATH: &str = "/bin/mkdir";
+pub(crate) const CP_PATH: &str = "/bin/cp";
+pub(crate) const CHMOD_PATH: &str = "/bin/chmod";
+pub(crate) const RM_PATH: &str = "/bin/rm";
 pub(crate) const DITTO_PATH: &str = "/usr/bin/ditto";
 pub(crate) const SECURITY_PATH: &str = "/usr/bin/security";
 pub(crate) const CODESIGN_PATH: &str = "/usr/bin/codesign";
@@ -68,6 +75,7 @@ const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 const QUICK_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 const SIGN_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 const ARCHIVE_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
+const CLEANUP_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest ZIP central directory + EOCD tail accepted before inspecting entries.
 const MAX_CENTRAL_DIR_BYTES: u64 = 32 * 1024 * 1024;
 /// Hard byte cap on any diagnostic error message returned by `macos.app_sign`.
@@ -131,9 +139,18 @@ pub(crate) struct ToolOutput {
     pub(crate) stderr: String,
 }
 
+/// Failure returned when invoking a bounded system tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ToolRunError {
+    /// The order's cancellation flag stopped the command before or during execution.
+    Cancelled,
+    /// The command could not start, timed out, exceeded its output limit, or failed to wait.
+    Failed(String),
+}
+
 /// Executes one fixed argv vector without a shell, with bounded time and output and null stdin.
 pub(crate) trait ToolRunner {
-    fn run(&self, argv: &[String], timeout: Duration) -> Result<ToolOutput, String>;
+    fn run(&self, argv: &[String], timeout: Duration) -> Result<ToolOutput, ToolRunError>;
 }
 
 /// Real bounded command runner backed by `orbit_command::BoundedCommand`.
@@ -143,9 +160,9 @@ pub(crate) struct SystemToolRunner {
 }
 
 impl ToolRunner for SystemToolRunner {
-    fn run(&self, argv: &[String], timeout: Duration) -> Result<ToolOutput, String> {
-        let mut cmd =
-            orbit_command::BoundedCommand::from_argv(argv, timeout).ok_or("empty tool command")?;
+    fn run(&self, argv: &[String], timeout: Duration) -> Result<ToolOutput, ToolRunError> {
+        let mut cmd = orbit_command::BoundedCommand::from_argv(argv, timeout)
+            .ok_or_else(|| ToolRunError::Failed("empty tool command".to_owned()))?;
         cmd.output_limit(TOOL_OUTPUT_LIMIT)
             .on_overflow(orbit_command::Overflow::Kill);
         if let Some(cancel) = &self.cancel {
@@ -158,17 +175,18 @@ impl ToolRunner for SystemToolRunner {
                 stdout: out.stdout_lossy(),
                 stderr: out.stderr_lossy(),
             }),
-            Err(orbit_command::Error::TimedOut(_)) => {
-                Err(format!("command timed out after {}s", timeout.as_secs()))
-            }
-            Err(orbit_command::Error::Cancelled(_)) => Err("command cancelled".to_owned()),
-            Err(orbit_command::Error::OutputLimit(_)) => {
-                Err("command output exceeded limit".to_owned())
-            }
+            Err(orbit_command::Error::Cancelled(_)) => Err(ToolRunError::Cancelled),
+            Err(orbit_command::Error::TimedOut(_)) => Err(ToolRunError::Failed(format!(
+                "command timed out after {}s",
+                timeout.as_secs()
+            ))),
+            Err(orbit_command::Error::OutputLimit(_)) => Err(ToolRunError::Failed(
+                "command output exceeded limit".to_owned(),
+            )),
             Err(orbit_command::Error::Spawn(_) | orbit_command::Error::Wait(_)) => {
-                Err("command execution failed".to_owned())
+                Err(ToolRunError::Failed("command execution failed".to_owned()))
             }
-            Err(_) => Err("command failed".to_owned()),
+            Err(_) => Err(ToolRunError::Failed("command failed".to_owned())),
         }
     }
 }
@@ -233,6 +251,7 @@ impl ObjectChannel for JetStreamObjectChannel {
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(dest)
             .map_err(|_| "failed to create local input archive file".to_owned())?;
         let mut reader = object::Reader::new(self.client.clone(), &self.prefix, &self.node, name);
@@ -266,7 +285,13 @@ impl ObjectChannel for JetStreamObjectChannel {
     }
 
     fn upload(&self, name: &str, src: &Path, limit: u64) -> Result<(u64, String), String> {
-        let meta = fs::symlink_metadata(src)
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(src)
+            .map_err(|_| "failed to open signed archive before upload".to_owned())?;
+        let meta = file
+            .metadata()
             .map_err(|_| "failed to stat signed archive before upload".to_owned())?;
         if !meta.file_type().is_file() {
             return Err("signed archive is not a regular file".into());
@@ -277,8 +302,6 @@ impl ObjectChannel for JetStreamObjectChannel {
                 meta.len()
             ));
         }
-        let file = File::open(src)
-            .map_err(|_| "failed to open signed archive before upload".to_owned())?;
         let mut reader = SyncFileReader(file);
         let js = async_nats::jetstream::new(self.client.clone());
         let bucket = self.out_bucket();
@@ -297,91 +320,708 @@ impl ObjectChannel for JetStreamObjectChannel {
     }
 }
 
-/// Private per-order temporary directory tree, always removed on drop.
+/// Permission policy for one signing scratch hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScratchPermissions {
+    /// Mode for the root-owned workspace root (`0o710` root:G when dropping uid, `0o700` else).
+    root_dir_mode: u32,
+    /// Mode for the root-owned immutable input/baseline directory (`0o710` root:G, `0o700` else).
+    in_dir_mode: u32,
+    /// Mode for immutable files in `in/` (`0o440` root:G when dropping uid, `0o400` else).
+    in_file_mode: u32,
+    /// Mode for private directories owned by the signing user (`0o700`).
+    user_dir_mode: u32,
+}
+
+const fn scratch_permissions(dropping_privileges: bool) -> ScratchPermissions {
+    if dropping_privileges {
+        ScratchPermissions {
+            root_dir_mode: 0o710,
+            in_dir_mode: 0o710,
+            in_file_mode: 0o440,
+            user_dir_mode: 0o700,
+        }
+    } else {
+        ScratchPermissions {
+            root_dir_mode: 0o700,
+            in_dir_mode: 0o700,
+            in_file_mode: 0o400,
+            user_dir_mode: 0o700,
+        }
+    }
+}
+
+struct DirStream(NonNull<libc::DIR>);
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an open `DIR*` returned by `fdopendir` and closed once here.
+        unsafe {
+            libc::closedir(self.0.as_ptr());
+        }
+    }
+}
+
+fn clear_errno() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: `__error` returns a valid thread-local `errno` pointer on macOS.
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: `__errno_location` returns a valid thread-local `errno` pointer on Linux.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+fn validate_single_component(name: &str) -> io::Result<CString> {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid path component",
+        ));
+    }
+    CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path component contains NUL"))
+}
+
+fn stat_mode_bits(st: &libc::stat) -> u32 {
+    #[allow(clippy::unnecessary_cast)]
+    {
+        (st.st_mode as u32) & 0o7777
+    }
+}
+
+fn fstat_fd(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
+    // SAFETY: `libc::stat` is plain old data; all zeros is valid before `fstat` populates it.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid borrowed descriptor and `st` is writable.
+    let rc = unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) };
+    if rc == 0 {
+        Ok(st)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn fstatat_nofollow_cstr(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
+    // SAFETY: `libc::stat` is plain old data; all zeros is valid before `fstatat` populates it.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is a valid borrowed directory fd, `name` is NUL-terminated, and `st` is writable.
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            name.as_ptr(),
+            &raw mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        Ok(st)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn fstatat_nofollow(dir_fd: BorrowedFd<'_>, name: &str) -> io::Result<libc::stat> {
+    let c_name = validate_single_component(name)?;
+    fstatat_nofollow_cstr(dir_fd, &c_name)
+}
+
+fn fchmod_fd(fd: BorrowedFd<'_>, mode: u32) -> io::Result<()> {
+    #[allow(clippy::unnecessary_cast)]
+    let raw_mode = mode as libc::mode_t;
+    // SAFETY: `fd` is a valid borrowed file descriptor.
+    let rc = unsafe { libc::fchmod(fd.as_raw_fd(), raw_mode) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn fchown_fd(fd: BorrowedFd<'_>, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
+    let raw_uid = uid.unwrap_or(libc::uid_t::MAX);
+    let raw_gid = gid.unwrap_or(libc::gid_t::MAX);
+    // SAFETY: `fd` is a valid borrowed file descriptor; `MAX` encodes `(id_t)-1` (unchanged).
+    let rc = unsafe { libc::fchown(fd.as_raw_fd(), raw_uid, raw_gid) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    // SAFETY: `c_path` is a valid NUL-terminated path; flags prohibit following trailing symlinks.
+    let raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly opened valid descriptor exclusively owned here.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn open_child_dir_nofollow_cstr(
+    parent_fd: BorrowedFd<'_>,
+    name: &CStr,
+    expected_uid: Option<u32>,
+) -> io::Result<OwnedFd> {
+    // SAFETY: `parent_fd` is a valid directory fd and `name` is NUL-terminated.
+    let raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly opened valid descriptor exclusively owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let st = fstat_fd(fd.as_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a directory",
+        ));
+    }
+    if let Some(uid) = expected_uid
+        && st.st_uid != uid
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "directory owner mismatch",
+        ));
+    }
+    Ok(fd)
+}
+
+fn open_child_dir_nofollow(
+    parent_fd: BorrowedFd<'_>,
+    name: &str,
+    expected_uid: Option<u32>,
+) -> io::Result<OwnedFd> {
+    let c_name = validate_single_component(name)?;
+    open_child_dir_nofollow_cstr(parent_fd, &c_name, expected_uid)
+}
+
+fn mkdir_and_open_child_dir(
+    parent_fd: BorrowedFd<'_>,
+    name: &str,
+    mode: u32,
+) -> io::Result<OwnedFd> {
+    let c_name = validate_single_component(name)?;
+    #[allow(clippy::unnecessary_cast)]
+    let raw_mode = mode as libc::mode_t;
+    // SAFETY: `parent_fd` is a valid directory fd and `c_name` is a single NUL-terminated component.
+    let rc = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c_name.as_ptr(), raw_mode) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    open_child_dir_nofollow_cstr(parent_fd, &c_name, None)
+}
+
+fn open_child_file_nofollow(
+    parent_fd: BorrowedFd<'_>,
+    name: &str,
+    expected_uid: Option<u32>,
+    require_single_link: bool,
+) -> io::Result<(File, libc::stat)> {
+    let c_name = validate_single_component(name)?;
+    // SAFETY: `parent_fd` is a valid directory fd and `c_name` is a single NUL-terminated component.
+    // `O_NOFOLLOW | O_NONBLOCK` prevents symlink traversal and blocking on FIFOs before `fstat`.
+    let raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly opened valid descriptor exclusively owned by `File`.
+    let file = unsafe { File::from_raw_fd(raw) };
+    let st = fstat_fd(file.as_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    if require_single_link && st.st_nlink != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "hardlinked file is not permitted",
+        ));
+    }
+    if let Some(uid) = expected_uid
+        && st.st_uid != uid
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file owner mismatch",
+        ));
+    }
+    Ok((file, st))
+}
+
+fn create_new_file_at(parent_fd: BorrowedFd<'_>, name: &str, mode: u32) -> io::Result<File> {
+    let c_name = validate_single_component(name)?;
+    let raw_mode: libc::c_uint = mode;
+    // SAFETY: `parent_fd` is a valid directory fd, `c_name` is a single NUL-terminated component,
+    // and `raw_mode` matches C variadic promotion for `mode_t` on both Linux and macOS arm64.
+    let raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            raw_mode,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly opened valid descriptor exclusively owned by `File`.
+    Ok(unsafe { File::from_raw_fd(raw) })
+}
+
+fn unlink_at_cstr(parent_fd: BorrowedFd<'_>, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: `parent_fd` is a valid directory fd and `name` is NUL-terminated.
+    let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), name.as_ptr(), flags) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn unlink_at(parent_fd: BorrowedFd<'_>, name: &str, flags: libc::c_int) -> io::Result<()> {
+    let c_name = validate_single_component(name)?;
+    unlink_at_cstr(parent_fd, &c_name, flags)
+}
+
+fn read_dir_cstrings_fd(dir_fd: BorrowedFd<'_>) -> io::Result<Vec<CString>> {
+    // SAFETY: `dir_fd` is a valid open directory fd; `F_DUPFD_CLOEXEC` creates a private dup for `fdopendir`.
+    let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `dup_fd` is a valid owned directory fd transferred to `fdopendir` on success.
+    let raw_dir = unsafe { libc::fdopendir(dup_fd) };
+    let Some(dir_ptr) = NonNull::new(raw_dir) else {
+        let err = io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so `dup_fd` is still owned by us and must be closed.
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(err);
+    };
+    let stream = DirStream(dir_ptr);
+    // Reset shared open-file-description directory cursor so repeated scans start at entry 0.
+    // SAFETY: `stream.0` is an active open `DIR*`.
+    unsafe {
+        libc::rewinddir(stream.0.as_ptr());
+    }
+    let mut names = Vec::new();
+    loop {
+        clear_errno();
+        // SAFETY: `stream.0` is an active open `DIR*` exclusively owned by this loop.
+        let entry = unsafe { libc::readdir(stream.0.as_ptr()) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(err);
+            }
+            break;
+        }
+        // SAFETY: `entry` is non-null and `d_name` is a NUL-terminated C string inside `dirent`.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
+fn read_dir_names_fd(dir_fd: BorrowedFd<'_>) -> io::Result<Vec<String>> {
+    let raw = read_dir_cstrings_fd(dir_fd)?;
+    let mut names = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let s = entry.into_string().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "directory contains non-UTF-8 filename",
+            )
+        })?;
+        names.push(s);
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn dir_is_empty_fd(dir_fd: BorrowedFd<'_>) -> bool {
+    matches!(read_dir_cstrings_fd(dir_fd), Ok(entries) if entries.is_empty())
+}
+
+/// Removes all entries inside `dir_fd` using `openat(..., O_NOFOLLOW | O_DIRECTORY)` and
+/// `unlinkat`, never following symlinks or calling path-based `chmod`.
+///
+/// Only called on root-owned immutable directories (`in/`) or when the agent itself is unprivileged.
+fn remove_dir_contents_nofollow_fd(dir_fd: BorrowedFd<'_>) {
+    let Ok(entries) = read_dir_cstrings_fd(dir_fd) else {
+        return;
+    };
+    for name in entries {
+        let Ok(st) = fstatat_nofollow_cstr(dir_fd, &name) else {
+            continue;
+        };
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            if let Ok(child_fd) = open_child_dir_nofollow_cstr(dir_fd, &name, None) {
+                let _ = fchmod_fd(child_fd.as_fd(), 0o700);
+                remove_dir_contents_nofollow_fd(child_fd.as_fd());
+            }
+            let _ = unlink_at_cstr(dir_fd, &name, libc::AT_REMOVEDIR);
+        } else {
+            let _ = unlink_at_cstr(dir_fd, &name, 0);
+        }
+    }
+}
+
+/// Builds the fixed, shell-free argv for cleaning up user-owned scratch directories as
+/// `primary_user` without running privileged recursive writes or `chmod`s inside user paths.
+pub(crate) fn build_cleanup_argv(user: &SigningUser, tool: &str, args: &[&str]) -> Vec<String> {
+    let mut argv = Vec::with_capacity(args.len() + 16);
+    argv.extend(
+        [
+            SUDO_PATH,
+            "-n",
+            "-H",
+            "-u",
+            &format!("#{}", user.uid),
+            "--",
+            ENV_PATH,
+            "-i",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    argv.extend([
+        format!("HOME={}", user.home.display()),
+        format!("USER={}", user.name),
+        format!("LOGNAME={}", user.name),
+        format!("PATH={SYSTEM_PATH}"),
+        "LANG=C".to_owned(),
+        "LC_ALL=C".to_owned(),
+        tool.to_owned(),
+    ]);
+    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    argv
+}
+
+fn run_cleanup_as_user(user: &SigningUser, tool: &str, args: &[&str]) {
+    let argv = build_cleanup_argv(user, tool, args);
+    let Some(mut cmd) = orbit_command::BoundedCommand::from_argv(&argv, CLEANUP_TOOL_TIMEOUT)
+    else {
+        return;
+    };
+    cmd.output_limit(TOOL_OUTPUT_LIMIT)
+        .on_overflow(orbit_command::Overflow::Kill);
+    let _ = cmd.run();
+}
+
+/// Private per-order temporary directory tree, split into an immutable root-owned `in/` hierarchy
+/// and isolated user-owned `user/` + `tmp/` directories.
+///
+/// Under `DropToPrimaryUser` (`cleanup_user.is_some()`), root never performs writes, copies,
+/// `chmod`, or recursive deletes inside `user/` or `tmp/`.
 struct SigningScratch {
-    dir: tempfile::TempDir,
+    root_path: PathBuf,
+    root_fd: OwnedFd,
+    in_dir: PathBuf,
+    in_fd: OwnedFd,
+    user_dir: PathBuf,
+    user_fd: OwnedFd,
+    tmp_dir: PathBuf,
+    tmp_fd: OwnedFd,
     in_zip: PathBuf,
+    sealed_out_zip: PathBuf,
     work_dir: PathBuf,
+    out_dir: PathBuf,
     out_zip: PathBuf,
     verify_dir: PathBuf,
     compare_dir: PathBuf,
-    tmp_dir: PathBuf,
-    owner: Option<(u32, u32)>,
+    cleanup_user: Option<SigningUser>,
+    expected_user_uid: Option<u32>,
 }
 
 impl SigningScratch {
-    fn new(owner: Option<(u32, u32)>) -> Result<Self, String> {
+    fn new(cleanup_user: Option<SigningUser>) -> Result<Self, String> {
+        let perms = scratch_permissions(cleanup_user.is_some());
         let dir = tempfile::Builder::new()
             .prefix("orbit-sign-")
             .tempdir_in(SCRATCH_PARENT)
             .map_err(|_| "failed to create signing workspace".to_owned())?;
-        let root = dir.path();
-        let in_dir = root.join("in");
-        let work_dir = root.join("work");
-        let out_dir = root.join("out");
-        let verify_dir = root.join("verify");
-        let compare_dir = root.join("compare");
-        let tmp_dir = root.join("tmp");
-        for path in [
-            root,
-            &in_dir,
-            &work_dir,
-            &out_dir,
-            &verify_dir,
-            &compare_dir,
-            &tmp_dir,
-        ] {
-            if path != root {
-                fs::create_dir(path)
-                    .map_err(|_| "failed to create signing scratch directory".to_owned())?;
+        let root_path = dir.keep();
+        let res = (|| -> Result<Self, String> {
+            let root_fd = open_dir_nofollow(&root_path)
+                .map_err(|_| "failed to open signing workspace root".to_owned())?;
+            // Keep workspace root 0700 while creating and assigning child directories.
+            fchmod_fd(root_fd.as_fd(), 0o700)
+                .map_err(|_| "failed to lock signing workspace root".to_owned())?;
+
+            let in_fd = mkdir_and_open_child_dir(root_fd.as_fd(), "in", 0o700)
+                .map_err(|_| "failed to create signing input directory".to_owned())?;
+            fchmod_fd(in_fd.as_fd(), perms.in_dir_mode)
+                .map_err(|_| "failed to set permissions on signing input directory".to_owned())?;
+            if let Some(user) = &cleanup_user {
+                fchown_fd(in_fd.as_fd(), None, Some(user.gid))
+                    .map_err(|_| "failed to set group on signing input directory".to_owned())?;
             }
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-                .map_err(|_| "failed to set permissions on signing scratch directory".to_owned())?;
-            if let Some((uid, gid)) = owner {
-                chown(path, Some(uid), Some(gid))
-                    .map_err(|_| "failed to set owner on signing scratch directory".to_owned())?;
+
+            let user_fd = mkdir_and_open_child_dir(root_fd.as_fd(), "user", 0o700)
+                .map_err(|_| "failed to create signing user directory".to_owned())?;
+            fchmod_fd(user_fd.as_fd(), perms.user_dir_mode)
+                .map_err(|_| "failed to set permissions on signing user directory".to_owned())?;
+            if let Some(user) = &cleanup_user {
+                fchown_fd(user_fd.as_fd(), Some(user.uid), Some(user.gid))
+                    .map_err(|_| "failed to set owner on signing user directory".to_owned())?;
             }
+
+            let tmp_fd = mkdir_and_open_child_dir(root_fd.as_fd(), "tmp", 0o700)
+                .map_err(|_| "failed to create signing temp directory".to_owned())?;
+            fchmod_fd(tmp_fd.as_fd(), perms.user_dir_mode)
+                .map_err(|_| "failed to set permissions on signing temp directory".to_owned())?;
+            if let Some(user) = &cleanup_user {
+                fchown_fd(tmp_fd.as_fd(), Some(user.uid), Some(user.gid))
+                    .map_err(|_| "failed to set owner on signing temp directory".to_owned())?;
+            }
+
+            if let Some(user) = &cleanup_user {
+                fchown_fd(root_fd.as_fd(), None, Some(user.gid))
+                    .map_err(|_| "failed to set group on signing workspace root".to_owned())?;
+            }
+            fchmod_fd(root_fd.as_fd(), perms.root_dir_mode)
+                .map_err(|_| "failed to set traversal mode on signing workspace root".to_owned())?;
+
+            let in_dir = root_path.join("in");
+            let user_dir = root_path.join("user");
+            let tmp_dir = root_path.join("tmp");
+            let work_dir = user_dir.join("work");
+            let out_dir = user_dir.join("out");
+            let out_zip = out_dir.join("signed.zip");
+            let verify_dir = user_dir.join("verify");
+            let compare_dir = user_dir.join("compare");
+            let expected_user_uid = cleanup_user.as_ref().map(|user| user.uid);
+            Ok(Self {
+                in_zip: in_dir.join("input.zip"),
+                sealed_out_zip: in_dir.join("signed.zip"),
+                root_path: root_path.clone(),
+                root_fd,
+                in_dir,
+                in_fd,
+                user_dir,
+                user_fd,
+                tmp_dir,
+                tmp_fd,
+                work_dir,
+                out_dir,
+                out_zip,
+                verify_dir,
+                compare_dir,
+                cleanup_user,
+                expected_user_uid,
+            })
+        })();
+        if res.is_err()
+            && let Ok(root_fd) = open_dir_nofollow(&root_path)
+        {
+            let _ = fchmod_fd(root_fd.as_fd(), 0o700);
+            let _ = unlink_at(root_fd.as_fd(), "in", libc::AT_REMOVEDIR);
+            let _ = unlink_at(root_fd.as_fd(), "user", libc::AT_REMOVEDIR);
+            let _ = unlink_at(root_fd.as_fd(), "tmp", libc::AT_REMOVEDIR);
+            let _ = fs::remove_dir(&root_path);
         }
-        Ok(Self {
-            in_zip: in_dir.join("input.zip"),
-            work_dir,
-            out_zip: out_dir.join("signed.zip"),
-            verify_dir,
-            compare_dir,
-            tmp_dir,
-            dir,
-            owner,
-        })
+        res
     }
 
-    fn hand_file_to_user(&self, path: &Path, mode: u32) -> Result<(), String> {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-            .map_err(|_| "failed to set permissions on staged workspace file".to_owned())?;
-        if let Some((uid, gid)) = self.owner {
-            chown(path, Some(uid), Some(gid))
-                .map_err(|_| "failed to set owner on staged workspace file".to_owned())?;
-        }
-        Ok(())
+    fn in_file_path(&self, name: &str) -> PathBuf {
+        self.in_dir.join(name)
     }
+
+    fn create_in_file(&self, name: &str) -> Result<File, String> {
+        create_new_file_at(self.in_fd.as_fd(), name, 0o600)
+            .map_err(|_| "failed to create immutable workspace file".to_owned())
+    }
+
+    fn seal_in_file_fd(&self, file: &File) -> Result<(), String> {
+        file.sync_all()
+            .map_err(|_| "failed to sync immutable workspace file".to_owned())?;
+        let perms = scratch_permissions(self.cleanup_user.is_some());
+        if let Some(user) = &self.cleanup_user {
+            fchown_fd(file.as_fd(), None, Some(user.gid))
+                .map_err(|_| "failed to set group on immutable workspace file".to_owned())?;
+        }
+        fchmod_fd(file.as_fd(), perms.in_file_mode)
+            .map_err(|_| "failed to set read-only mode on immutable workspace file".to_owned())
+    }
+
+    fn seal_in_file(&self, name: &str) -> Result<(), String> {
+        let (file, _) = open_child_file_nofollow(self.in_fd.as_fd(), name, None, true)
+            .map_err(|_| "failed to open staged input file for sealing".to_owned())?;
+        self.seal_in_file_fd(&file)
+    }
+
+    fn open_in_file(&self, name: &str) -> Result<(File, libc::stat), String> {
+        open_child_file_nofollow(self.in_fd.as_fd(), name, None, true)
+            .map_err(|_| "failed to open immutable workspace file".to_owned())
+    }
+
+    fn read_in_file(&self, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+        let (file, st) = self.open_in_file(name)?;
+        read_bounded_file(file, &st, limit)
+    }
+
+    fn open_user_file(&self, rel_components: &[&str]) -> Result<(File, libc::stat), String> {
+        let Some((last, parents)) = rel_components.split_last() else {
+            return Err("empty user workspace relative path".to_owned());
+        };
+        let mut current: Option<OwnedFd> = None;
+        for component in parents {
+            let parent_fd = current
+                .as_ref()
+                .map_or_else(|| self.user_fd.as_fd(), OwnedFd::as_fd);
+            let next = open_child_dir_nofollow(parent_fd, component, self.expected_user_uid)
+                .map_err(|_| "refused unsafe directory in signing workspace".to_owned())?;
+            current = Some(next);
+        }
+        let parent_fd = current
+            .as_ref()
+            .map_or_else(|| self.user_fd.as_fd(), OwnedFd::as_fd);
+        open_child_file_nofollow(parent_fd, last, self.expected_user_uid, true)
+            .map_err(|_| "refused unsafe or redirected file in signing workspace".to_owned())
+    }
+
+    fn read_user_file(&self, rel_components: &[&str], limit: u64) -> Result<Vec<u8>, String> {
+        let (file, st) = self.open_user_file(rel_components)?;
+        read_bounded_file(file, &st, limit)
+    }
+
+    /// Streams one regular, non-symlink, single-link, user-owned file from `user/` into an
+    /// immutable root-owned file under `in/`, returning `(bytes, sha256_hex)`.
+    fn seal_user_file_to_in(
+        &self,
+        rel_components: &[&str],
+        in_name: &str,
+        limit: u64,
+    ) -> Result<(u64, String), String> {
+        let (mut src, st) = self.open_user_file(rel_components)?;
+        let declared_len =
+            u64::try_from(st.st_size).map_err(|_| "signed archive has invalid size".to_owned())?;
+        if declared_len == 0 || declared_len > limit {
+            return Err(format!(
+                "signed archive size {declared_len} is outside 1..={limit}"
+            ));
+        }
+        let mut dst = self.create_in_file(in_name)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = src
+                .read(&mut buf)
+                .map_err(|_| "failed to read signed archive".to_owned())?;
+            if n == 0 {
+                break;
+            }
+            total = total
+                .checked_add(n as u64)
+                .ok_or_else(|| "signed archive size overflow".to_owned())?;
+            if total > limit {
+                return Err(format!("signed archive exceeded {limit} bytes"));
+            }
+            hasher.update(&buf[..n]);
+            dst.write_all(&buf[..n])
+                .map_err(|_| "failed to seal signed archive".to_owned())?;
+        }
+        if total == 0 {
+            return Err("signed archive is empty".to_owned());
+        }
+        self.seal_in_file_fd(&dst)?;
+        Ok((total, hex_digest(&hasher.finalize())))
+    }
+}
+
+fn read_bounded_file(mut file: File, st: &libc::stat, limit: u64) -> Result<Vec<u8>, String> {
+    let declared = u64::try_from(st.st_size).map_err(|_| "invalid file size".to_owned())?;
+    if declared > limit {
+        return Err(format!("file exceeded {limit} byte limit"));
+    }
+    let mut out = Vec::with_capacity(usize::try_from(declared).unwrap_or(0).min(1024 * 1024));
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|_| "failed to read workspace file".to_owned())?;
+        if n == 0 {
+            break;
+        }
+        let next_len = (out.len() as u64)
+            .checked_add(n as u64)
+            .ok_or_else(|| "file size overflow".to_owned())?;
+        if next_len > limit {
+            return Err(format!("file exceeded {limit} byte limit"));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
 }
 
 impl Drop for SigningScratch {
     fn drop(&mut self) {
-        // Best-effort ensure directories are writable before TempDir removes them.
-        make_tree_removable(self.dir.path());
-    }
-}
+        // 1. Root cleans only its own immutable `in/` directory via the held dirfd.
+        remove_dir_contents_nofollow_fd(self.in_fd.as_fd());
+        let _ = unlink_at(self.root_fd.as_fd(), "in", libc::AT_REMOVEDIR);
 
-fn make_tree_removable(root: &Path) {
-    let Ok(meta) = fs::symlink_metadata(root) else {
-        return;
-    };
-    if meta.file_type().is_dir() {
-        let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
-        if let Ok(entries) = fs::read_dir(root) {
-            for entry in entries.flatten() {
-                make_tree_removable(&entry.path());
+        // 2. Clean user-owned `user/` and `tmp/` without any privileged recursive writes/chmods.
+        if let Some(user) = &self.cleanup_user {
+            if (!dir_is_empty_fd(self.user_fd.as_fd()) || !dir_is_empty_fd(self.tmp_fd.as_fd()))
+                && let (Some(user_str), Some(tmp_str)) =
+                    (self.user_dir.to_str(), self.tmp_dir.to_str())
+            {
+                run_cleanup_as_user(user, CHMOD_PATH, &["-R", "u+rwx", user_str, tmp_str]);
+                run_cleanup_as_user(user, RM_PATH, &["-rf", user_str, tmp_str]);
             }
+            let user_removed = unlink_at(self.root_fd.as_fd(), "user", libc::AT_REMOVEDIR).is_ok();
+            let tmp_removed = unlink_at(self.root_fd.as_fd(), "tmp", libc::AT_REMOVEDIR).is_ok();
+            if user_removed && tmp_removed {
+                let _ = fs::remove_dir(&self.root_path);
+            } else {
+                // Never recurse as root into non-empty user-owned directories; lock down root_fd.
+                let _ = fchown_fd(self.root_fd.as_fd(), Some(0), Some(0));
+                let _ = fchmod_fd(self.root_fd.as_fd(), 0o700);
+                tracing::warn!(
+                    "signing workspace user directories remained non-empty after user cleanup; refused privileged recursion"
+                );
+            }
+        } else {
+            remove_dir_contents_nofollow_fd(self.user_fd.as_fd());
+            remove_dir_contents_nofollow_fd(self.tmp_fd.as_fd());
+            let _ = unlink_at(self.root_fd.as_fd(), "user", libc::AT_REMOVEDIR);
+            let _ = unlink_at(self.root_fd.as_fd(), "tmp", libc::AT_REMOVEDIR);
+            let _ = fs::remove_dir(&self.root_path);
         }
     }
 }
@@ -546,23 +1186,36 @@ fn resolve_signing_identity(output: &str) -> Result<SigningIdentity, ActionError
     }
 }
 
-/// Checks a ZIP archive's structure, entry bounds, local/central header consistency, modes, and
-/// path containment using the workspace `zip` crate without extracting any files.
-fn inspect_zip_containment(
-    path: &Path,
+struct ZipCaptureTarget<'a> {
+    bundle_rel: &'a str,
+    in_file_name: &'a str,
+}
+
+/// Checks an immutable ZIP archive under `in/` for structure, entry bounds, local/central header
+/// consistency, Unix modes, and path containment, while streaming every file entry to build an
+/// authoritative baseline inventory directly from the verified archive (never from a user-writable
+/// directory). Selected entries (`capture_targets`) are streamed into immutable root-owned files
+/// under `in/`.
+fn inspect_and_baseline_zip(
+    scratch: &SigningScratch,
+    in_zip_name: &str,
     bundle_name: &str,
     expect_signed: bool,
-) -> Result<(), ActionError> {
-    let file = File::open(path).map_err(|_| {
-        ActionError::coded(error_code::ARCHIVE_INVALID, "failed to open zip archive")
-    })?;
-    let file_len = file
-        .metadata()
-        .map_err(|_| ActionError::coded(error_code::ARCHIVE_INVALID, "failed to stat zip archive"))?
-        .len();
+    capture_targets: &[ZipCaptureTarget<'_>],
+) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
+    let err_code = if expect_signed {
+        error_code::VERIFY_FAILED
+    } else {
+        error_code::ARCHIVE_INVALID
+    };
+    let (file, st) = scratch
+        .open_in_file(in_zip_name)
+        .map_err(|_| ActionError::coded(err_code, "failed to open zip archive"))?;
+    let file_len = u64::try_from(st.st_size)
+        .map_err(|_| ActionError::coded(err_code, "failed to stat zip archive"))?;
     if !(22..=MAX_ARCHIVE_BYTES).contains(&file_len) {
         return Err(ActionError::coded(
-            error_code::ARCHIVE_INVALID,
+            err_code,
             format!("zip archive length {file_len} is out of bounds"),
         ));
     }
@@ -570,34 +1223,33 @@ fn inspect_zip_containment(
     let config = ZipConfig {
         archive_offset: ArchiveOffset::Known(0),
     };
-    let mut archive = ZipArchive::with_config(config, file).map_err(|_| {
-        ActionError::coded(error_code::ARCHIVE_INVALID, "not a valid plain zip archive")
-    })?;
+    let mut archive = ZipArchive::with_config(config, file)
+        .map_err(|_| ActionError::coded(err_code, "not a valid plain zip archive"))?;
     let entry_count = archive.len();
     if entry_count == 0 || entry_count > MAX_ARCHIVE_ENTRIES {
         return Err(ActionError::coded(
-            error_code::ARCHIVE_INVALID,
+            err_code,
             format!("zip entry count {entry_count} outside 1..={MAX_ARCHIVE_ENTRIES}"),
         ));
     }
     if file_len.saturating_sub(archive.central_directory_start()) > MAX_CENTRAL_DIR_BYTES {
         return Err(ActionError::coded(
-            error_code::ARCHIVE_INVALID,
+            err_code,
             "zip central directory exceeds size cap",
         ));
     }
     if archive.has_duplicate_names() {
         return Err(ActionError::coded(
-            error_code::ARCHIVE_INVALID,
+            err_code,
             "zip archive contains duplicate entry names",
         ));
     }
     if archive
         .has_overlapping_entries()
-        .map_err(|_| ActionError::coded(error_code::ARCHIVE_INVALID, "corrupt zip entry offsets"))?
+        .map_err(|_| ActionError::coded(err_code, "corrupt zip entry offsets"))?
     {
         return Err(ActionError::coded(
-            error_code::ARCHIVE_INVALID,
+            err_code,
             "zip archive contains overlapping entries",
         ));
     }
@@ -605,24 +1257,23 @@ fn inspect_zip_containment(
     let mut total_uncompressed = 0u64;
     let mut seen_lower = BTreeSet::new();
     let mut has_code_resources = false;
+    let mut inventory: BTreeMap<String, TreeEntry> = BTreeMap::new();
+    let bundle_prefix = format!("{bundle_name}/");
     let code_sig_prefix = format!("{bundle_name}/Contents/_CodeSignature");
     let code_resources_path = format!("{code_sig_prefix}/CodeResources");
 
     for index in 0..entry_count {
-        let (name, is_dir, uncompressed_size) = {
-            let entry = archive.by_index_raw(index).map_err(|_| {
-                ActionError::coded(error_code::ARCHIVE_INVALID, "corrupt zip archive entry")
-            })?;
-            let raw_name = entry.name().map_err(|_| {
-                ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
-                    "zip entry path is not valid UTF-8",
-                )
-            })?;
+        let (name, is_dir, perm, uncompressed_size) = {
+            let entry = archive
+                .by_index_raw(index)
+                .map_err(|_| ActionError::coded(err_code, "corrupt zip archive entry"))?;
+            let raw_name = entry
+                .name()
+                .map_err(|_| ActionError::coded(err_code, "zip entry path is not valid UTF-8"))?;
             let safe_name = bounded_label(&raw_name, 96);
             if entry.encrypted() {
                 return Err(ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
+                    err_code,
                     format!("{safe_name}: encrypted zip members are not accepted"),
                 ));
             }
@@ -631,13 +1282,13 @@ fn inspect_zip_containment(
                 CompressionMethod::Stored | CompressionMethod::Deflated
             ) {
                 return Err(ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
+                    err_code,
                     format!("{safe_name}: unsupported zip compression method"),
                 ));
             }
             if entry.system() != zip::System::Unix {
                 return Err(ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
+                    err_code,
                     format!("{safe_name}: zip member lacks Unix file mode"),
                 ));
             }
@@ -646,7 +1297,7 @@ fn inspect_zip_containment(
             let unix_mode = entry.external_attributes() >> 16;
             if entry.is_symlink() {
                 return Err(ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
+                    err_code,
                     format!("{safe_name}: symlink zip members are not accepted"),
                 ));
             }
@@ -656,13 +1307,13 @@ fn inspect_zip_containment(
                 0o040_000 => true,
                 0o120_000 => {
                     return Err(ActionError::coded(
-                        error_code::ARCHIVE_INVALID,
+                        err_code,
                         format!("{safe_name}: symlink zip members are not accepted"),
                     ));
                 }
                 _ => {
                     return Err(ActionError::coded(
-                        error_code::ARCHIVE_INVALID,
+                        err_code,
                         format!("{safe_name}: unsupported zip member file type 0o{file_type:o}"),
                     ));
                 }
@@ -670,60 +1321,49 @@ fn inspect_zip_containment(
             let perm = unix_mode & 0o7777;
             if perm & 0o7000 != 0 {
                 return Err(ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
+                    err_code,
                     format!("{safe_name}: setuid/setgid/sticky mode 0o{perm:o} is not accepted"),
                 ));
             }
             if perm & 0o022 != 0 {
                 return Err(ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
+                    err_code,
                     format!("{safe_name}: group/world-writable mode 0o{perm:o} is not accepted"),
                 ));
             }
             if !is_dir && (perm & 0o444) != 0o444 {
                 return Err(ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
+                    err_code,
                     format!("{safe_name}: file mode 0o{perm:o} is not readable"),
                 ));
             }
             let size = entry.size();
             if is_dir && size != 0 {
                 return Err(ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
+                    err_code,
                     format!("{safe_name}: directory member carries non-zero data"),
                 ));
             }
             if !is_dir && raw_name.ends_with('/') {
                 return Err(ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
+                    err_code,
                     format!("{safe_name}: regular file member ends with '/'"),
                 ));
             }
             if entry.enclosed_name().is_none() {
                 return Err(ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
+                    err_code,
                     format!("{safe_name}: unsafe zip member path"),
                 ));
             }
-            (raw_name.into_owned(), is_dir, size)
+            (raw_name.into_owned(), is_dir, perm, size)
         };
 
-        let _consistent = archive
-            .by_index_with_options(
-                index,
-                ZipReadOptions::new().enforce_header_consistency(true),
-            )
-            .map_err(|_| {
-                ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
-                    "zip local header disagrees with central directory",
-                )
-            })?;
-
-        let normalized = validate_member_path(&name, bundle_name, is_dir)?;
+        let normalized = validate_member_path(&name, bundle_name, is_dir)
+            .map_err(|err| err.with_code(err_code))?;
         if !seen_lower.insert(normalized.to_ascii_lowercase()) {
             return Err(ActionError::coded(
-                error_code::ARCHIVE_INVALID,
+                err_code,
                 format!(
                     "{}: duplicate or case-colliding zip entry",
                     bounded_label(normalized, 96)
@@ -736,7 +1376,7 @@ fn inspect_zip_containment(
                 || normalized.starts_with(&format!("{code_sig_prefix}/")))
         {
             return Err(ActionError::coded(
-                error_code::ARCHIVE_INVALID,
+                err_code,
                 "unsigned input must not contain Contents/_CodeSignature",
             ));
         }
@@ -744,19 +1384,163 @@ fn inspect_zip_containment(
             has_code_resources = true;
         }
 
-        total_uncompressed = total_uncompressed
-            .checked_add(uncompressed_size)
-            .ok_or_else(|| {
+        let mut consistent = archive
+            .by_index_with_options(
+                index,
+                ZipReadOptions::new().enforce_header_consistency(true),
+            )
+            .map_err(|_| {
                 ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
-                    "zip uncompressed size overflow",
+                    err_code,
+                    "zip local header disagrees with central directory",
                 )
             })?;
-        if total_uncompressed > MAX_EXTRACTED_BYTES {
+
+        if normalized == bundle_name {
+            if !is_dir {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{bundle_name} is not a real directory"),
+                ));
+            }
+            check_unix_mode(bundle_name, perm, true).map_err(|err| err.with_code(err_code))?;
+            continue;
+        }
+
+        let Some(rel) = normalized.strip_prefix(&bundle_prefix) else {
             return Err(ActionError::coded(
-                error_code::ARCHIVE_INVALID,
-                format!("zip uncompressed size exceeds {MAX_EXTRACTED_BYTES} byte limit"),
+                err_code,
+                format!(
+                    "{}: member sits outside {bundle_name}/",
+                    bounded_label(normalized, 96)
+                ),
             ));
+        };
+
+        // Ensure every implicit parent directory is recorded in `inventory` and never collides
+        // with a regular file entry.
+        let mut cursor = 0usize;
+        while let Some(slash) = rel[cursor..].find('/') {
+            let parent = &rel[..cursor + slash];
+            match inventory.get(parent) {
+                Some(TreeEntry {
+                    kind: EntryKind::Dir,
+                    ..
+                }) => {}
+                Some(_) => {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!(
+                            "{}: zip entry collides with file at ancestor path",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
+                }
+                None => {
+                    if inventory.len() >= MAX_ARCHIVE_ENTRIES {
+                        return Err(ActionError::coded(
+                            err_code,
+                            format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
+                        ));
+                    }
+                    inventory.insert(
+                        parent.to_owned(),
+                        TreeEntry {
+                            kind: EntryKind::Dir,
+                            mode: 0o755,
+                        },
+                    );
+                }
+            }
+            cursor += slash + 1;
+        }
+
+        if is_dir {
+            check_unix_mode(rel, perm, true).map_err(|err| err.with_code(err_code))?;
+            match inventory.get_mut(rel) {
+                Some(TreeEntry {
+                    kind: EntryKind::Dir,
+                    mode,
+                }) => *mode = perm,
+                Some(_) => {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!(
+                            "{}: zip directory collides with regular file",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
+                }
+                None => {
+                    if inventory.len() >= MAX_ARCHIVE_ENTRIES {
+                        return Err(ActionError::coded(
+                            err_code,
+                            format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
+                        ));
+                    }
+                    inventory.insert(
+                        rel.to_owned(),
+                        TreeEntry {
+                            kind: EntryKind::Dir,
+                            mode: perm,
+                        },
+                    );
+                }
+            }
+        } else {
+            check_unix_mode(rel, perm, false).map_err(|err| err.with_code(err_code))?;
+            if inventory.contains_key(rel) {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!(
+                        "{}: zip file collides with existing directory entry",
+                        bounded_label(rel, 96)
+                    ),
+                ));
+            }
+            if inventory.len() >= MAX_ARCHIVE_ENTRIES {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
+                ));
+            }
+            let mut capture_file = match capture_targets.iter().find(|t| t.bundle_rel == rel) {
+                Some(target) => Some(
+                    scratch
+                        .create_in_file(target.in_file_name)
+                        .map_err(|err| ActionError::coded(err_code, err))?,
+                ),
+                None => None,
+            };
+            let (actual_size, sha256, is_macho, is_arm64_macho) = hash_and_inspect_reader(
+                &mut consistent,
+                &mut total_uncompressed,
+                capture_file.as_mut(),
+                err_code,
+            )?;
+            if actual_size != uncompressed_size {
+                return Err(ActionError::coded(
+                    err_code,
+                    "zip member decompressed size disagrees with header",
+                ));
+            }
+            if let Some(file) = capture_file {
+                scratch
+                    .seal_in_file_fd(&file)
+                    .map_err(|err| ActionError::coded(err_code, err))?;
+            }
+            inventory.insert(
+                rel.to_owned(),
+                TreeEntry {
+                    kind: EntryKind::File {
+                        size: actual_size,
+                        sha256,
+                        is_macho,
+                        is_arm64_macho,
+                    },
+                    mode: perm,
+                },
+            );
         }
     }
 
@@ -766,7 +1550,13 @@ fn inspect_zip_containment(
             format!("signed zip is missing {code_resources_path}"),
         ));
     }
-    Ok(())
+    if inventory.is_empty() {
+        return Err(ActionError::coded(
+            err_code,
+            format!("zip archive contains no bundle contents under {bundle_name}/"),
+        ));
+    }
+    Ok(inventory)
 }
 
 fn validate_member_path<'a>(
@@ -845,28 +1635,54 @@ struct TreeEntry {
     mode: u32,
 }
 
-/// Walks an extracted bundle directory using `symlink_metadata` (never following symlinks),
-/// enforcing strict containment and returning a deterministic baseline inventory keyed by
-/// bundle-relative POSIX path (`Contents/Info.plist`, etc.).
+/// Walks an extracted bundle directory under `scratch.user_fd` using `openat(..., O_NOFOLLOW)`,
+/// `fdopendir`, and `fstat` (refusing symlinks, hardlinks, special files, and owner mismatches),
+/// returning a deterministic inventory keyed by bundle-relative POSIX path.
+fn scan_user_extracted_bundle(
+    scratch: &SigningScratch,
+    user_subdir: &str,
+    bundle_name: &str,
+) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
+    let subdir_fd = open_child_dir_nofollow(
+        scratch.user_fd.as_fd(),
+        user_subdir,
+        scratch.expected_user_uid,
+    )
+    .map_err(|_| {
+        ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "refused unsafe extracted directory in signing workspace",
+        )
+    })?;
+    scan_extracted_bundle_fd(subdir_fd.as_fd(), bundle_name, scratch.expected_user_uid)
+        .map_err(|err| err.with_code(error_code::VERIFY_FAILED))
+}
+
+#[cfg(test)]
 fn scan_extracted_bundle(
     extract_root: &Path,
     bundle_name: &str,
 ) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
-    let mut top_entries = Vec::new();
-    for entry in fs::read_dir(extract_root).map_err(|err| {
+    let dir_fd = open_dir_nofollow(extract_root).map_err(|err| {
         ActionError::coded(
             error_code::ARCHIVE_INVALID,
-            format!("read extracted directory: {err}"),
+            format!("open extracted directory: {err}"),
         )
-    })? {
-        let entry = entry.map_err(|err| {
-            ActionError::coded(
-                error_code::ARCHIVE_INVALID,
-                format!("read extracted entry: {err}"),
-            )
-        })?;
-        top_entries.push(entry.file_name());
-    }
+    })?;
+    scan_extracted_bundle_fd(dir_fd.as_fd(), bundle_name, None)
+}
+
+fn scan_extracted_bundle_fd(
+    extract_fd: BorrowedFd<'_>,
+    bundle_name: &str,
+    expected_uid: Option<u32>,
+) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
+    let top_entries = read_dir_names_fd(extract_fd).map_err(|_| {
+        ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            "read extracted directory failed",
+        )
+    })?;
     if top_entries.len() != 1 || top_entries[0] != bundle_name {
         return Err(ActionError::coded(
             error_code::ARCHIVE_INVALID,
@@ -877,55 +1693,43 @@ fn scan_extracted_bundle(
         ));
     }
 
-    let bundle_root = extract_root.join(bundle_name);
-    let root_meta = fs::symlink_metadata(&bundle_root).map_err(|err| {
+    let bundle_fd =
+        open_child_dir_nofollow(extract_fd, bundle_name, expected_uid).map_err(|_| {
+            ActionError::coded(
+                error_code::ARCHIVE_INVALID,
+                format!("{bundle_name} is not a safe real directory"),
+            )
+        })?;
+    let root_st = fstat_fd(bundle_fd.as_fd()).map_err(|_| {
         ActionError::coded(
             error_code::ARCHIVE_INVALID,
-            format!("stat {bundle_name}: {err}"),
+            format!("stat {bundle_name} failed"),
         )
     })?;
-    if !root_meta.file_type().is_dir() {
-        return Err(ActionError::coded(
-            error_code::ARCHIVE_INVALID,
-            format!("{bundle_name} is not a real directory"),
-        ));
-    }
-    check_unix_mode(bundle_name, root_meta.permissions().mode(), true)?;
+    check_unix_mode(bundle_name, stat_mode_bits(&root_st), true)?;
 
     let mut inventory = BTreeMap::new();
     let mut total_bytes = 0u64;
-    walk_bundle_dir(&bundle_root, "", &mut inventory, &mut total_bytes)?;
+    walk_bundle_dir_fd(
+        bundle_fd.as_fd(),
+        "",
+        expected_uid,
+        &mut inventory,
+        &mut total_bytes,
+    )?;
     Ok(inventory)
 }
 
-fn walk_bundle_dir(
-    dir: &Path,
+fn walk_bundle_dir_fd(
+    dir_fd: BorrowedFd<'_>,
     rel_prefix: &str,
+    expected_uid: Option<u32>,
     inventory: &mut BTreeMap<String, TreeEntry>,
     total_bytes: &mut u64,
 ) -> Result<(), ActionError> {
-    let mut children: Vec<String> = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|err| {
-        ActionError::coded(
-            error_code::ARCHIVE_INVALID,
-            format!("read bundle directory: {err}"),
-        )
-    })? {
-        let entry = entry.map_err(|err| {
-            ActionError::coded(
-                error_code::ARCHIVE_INVALID,
-                format!("read bundle entry: {err}"),
-            )
-        })?;
-        let name = entry.file_name().into_string().map_err(|_| {
-            ActionError::coded(
-                error_code::ARCHIVE_INVALID,
-                "bundle contains a non-UTF-8 filename",
-            )
-        })?;
-        children.push(name);
-    }
-    children.sort();
+    let children = read_dir_names_fd(dir_fd).map_err(|_| {
+        ActionError::coded(error_code::ARCHIVE_INVALID, "read bundle directory failed")
+    })?;
 
     for name in children {
         if name == "__MACOSX"
@@ -951,60 +1755,73 @@ fn walk_bundle_dir(
                 format!("extracted bundle exceeds {MAX_ARCHIVE_ENTRIES} entries"),
             ));
         }
-        let path = dir.join(&name);
-        let meta = fs::symlink_metadata(&path).map_err(|err| {
-            ActionError::coded(error_code::ARCHIVE_INVALID, format!("stat {rel}: {err}"))
+        let st = fstatat_nofollow(dir_fd, &name).map_err(|_| {
+            ActionError::coded(error_code::ARCHIVE_INVALID, format!("stat {rel} failed"))
         })?;
-        let ft = meta.file_type();
-        let mode = meta.permissions().mode() & 0o7777;
-        if ft.is_symlink() {
-            return Err(ActionError::coded(
-                error_code::ARCHIVE_INVALID,
-                format!("{rel}: symlinks are not permitted in bundle"),
-            ));
-        } else if ft.is_dir() {
-            check_unix_mode(&rel, mode, true)?;
-            inventory.insert(
-                rel.clone(),
-                TreeEntry {
-                    kind: EntryKind::Dir,
-                    mode,
-                },
-            );
-            walk_bundle_dir(&path, &rel, inventory, total_bytes)?;
-        } else if ft.is_file() {
-            check_unix_mode(&rel, mode, false)?;
-            let size = meta.len();
-            *total_bytes = total_bytes.checked_add(size).ok_or_else(|| {
-                ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
-                    "extracted bundle size overflow",
-                )
-            })?;
-            if *total_bytes > MAX_EXTRACTED_BYTES {
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFLNK => {
                 return Err(ActionError::coded(
                     error_code::ARCHIVE_INVALID,
-                    format!("extracted bundle exceeds {MAX_EXTRACTED_BYTES} byte limit"),
+                    format!("{rel}: symlinks are not permitted in bundle"),
                 ));
             }
-            let (sha256, is_macho, is_arm64_macho) = hash_and_inspect_file(&path)?;
-            inventory.insert(
-                rel,
-                TreeEntry {
-                    kind: EntryKind::File {
-                        size,
-                        sha256,
-                        is_macho,
-                        is_arm64_macho,
+            libc::S_IFDIR => {
+                let child_fd =
+                    open_child_dir_nofollow(dir_fd, &name, expected_uid).map_err(|_| {
+                        ActionError::coded(
+                            error_code::ARCHIVE_INVALID,
+                            format!("{rel}: unsafe or redirected directory in bundle"),
+                        )
+                    })?;
+                let child_st = fstat_fd(child_fd.as_fd()).map_err(|_| {
+                    ActionError::coded(error_code::ARCHIVE_INVALID, format!("stat {rel} failed"))
+                })?;
+                let mode = stat_mode_bits(&child_st);
+                check_unix_mode(&rel, mode, true)?;
+                inventory.insert(
+                    rel.clone(),
+                    TreeEntry {
+                        kind: EntryKind::Dir,
+                        mode,
                     },
-                    mode,
-                },
-            );
-        } else {
-            return Err(ActionError::coded(
-                error_code::ARCHIVE_INVALID,
-                format!("{rel}: unsupported special file in bundle"),
-            ));
+                );
+                walk_bundle_dir_fd(child_fd.as_fd(), &rel, expected_uid, inventory, total_bytes)?;
+            }
+            libc::S_IFREG => {
+                let (mut file, file_st) =
+                    open_child_file_nofollow(dir_fd, &name, expected_uid, true).map_err(|_| {
+                        ActionError::coded(
+                            error_code::ARCHIVE_INVALID,
+                            format!("{rel}: unsafe, symlinked, or hardlinked file in bundle"),
+                        )
+                    })?;
+                let mode = stat_mode_bits(&file_st);
+                check_unix_mode(&rel, mode, false)?;
+                let (size, sha256, is_macho, is_arm64_macho) = hash_and_inspect_reader(
+                    &mut file,
+                    total_bytes,
+                    None,
+                    error_code::ARCHIVE_INVALID,
+                )?;
+                inventory.insert(
+                    rel,
+                    TreeEntry {
+                        kind: EntryKind::File {
+                            size,
+                            sha256,
+                            is_macho,
+                            is_arm64_macho,
+                        },
+                        mode,
+                    },
+                );
+            }
+            _ => {
+                return Err(ActionError::coded(
+                    error_code::ARCHIVE_INVALID,
+                    format!("{rel}: unsupported special file in bundle"),
+                ));
+            }
         }
     }
     Ok(())
@@ -1033,22 +1850,38 @@ fn check_unix_mode(rel: &str, mode: u32, is_dir: bool) -> Result<(), ActionError
     Ok(())
 }
 
-/// Computes SHA-256 and detects whether a file starts with a Mach-O/Fat Mach-O header and
-/// specifically whether it is a thin arm64 64-bit Mach-O (`MH_MAGIC_64` + `CPU_TYPE_ARM64`).
-fn hash_and_inspect_file(path: &Path) -> Result<(String, bool, bool), ActionError> {
-    let mut file = File::open(path).map_err(|_| {
-        ActionError::coded(error_code::ARCHIVE_INVALID, "failed to read extracted file")
-    })?;
+/// Streams a reader with a cumulative `MAX_EXTRACTED_BYTES` cap, computing SHA-256, Mach-O
+/// header detection, and optionally mirroring the exact bytes to an immutable capture file.
+fn hash_and_inspect_reader<R: io::Read>(
+    reader: &mut R,
+    total_bytes: &mut u64,
+    mut capture: Option<&mut File>,
+    err_code: &'static str,
+) -> Result<(u64, String, bool, bool), ActionError> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut header = [0u8; 8];
     let mut header_len = 0usize;
+    let mut file_bytes = 0u64;
     loop {
-        let n = file.read(&mut buf).map_err(|_| {
-            ActionError::coded(error_code::ARCHIVE_INVALID, "failed to read extracted file")
-        })?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|_| ActionError::coded(err_code, "failed to read bundle file"))?;
         if n == 0 {
             break;
+        }
+        let chunk_len = n as u64;
+        file_bytes = file_bytes
+            .checked_add(chunk_len)
+            .ok_or_else(|| ActionError::coded(err_code, "bundle file size overflow"))?;
+        *total_bytes = total_bytes
+            .checked_add(chunk_len)
+            .ok_or_else(|| ActionError::coded(err_code, "extracted bundle size overflow"))?;
+        if *total_bytes > MAX_EXTRACTED_BYTES {
+            return Err(ActionError::coded(
+                err_code,
+                format!("extracted bundle exceeds {MAX_EXTRACTED_BYTES} byte limit"),
+            ));
         }
         if header_len < header.len() {
             let take = (header.len() - header_len).min(n);
@@ -1056,9 +1889,15 @@ fn hash_and_inspect_file(path: &Path) -> Result<(String, bool, bool), ActionErro
             header_len += take;
         }
         hasher.update(&buf[..n]);
+        if let Some(dst) = capture.as_deref_mut() {
+            dst.write_all(&buf[..n]).map_err(|_| {
+                ActionError::coded(err_code, "failed to stage immutable bundle file")
+            })?;
+        }
     }
     let head = &header[..header_len];
     Ok((
+        file_bytes,
         hex_digest(&hasher.finalize()),
         is_macho_header(head),
         is_arm64_macho(head),
@@ -1479,7 +2318,18 @@ fn retained_layout(pair: ExecutablePair<'_>) -> Option<RetainedLayout> {
     let new_linkedit_filesize = u64::try_from(stripped.len().checked_sub(linkedit_start)?).ok()?;
     expected[linkedit_cmd + 48..linkedit_cmd + 56]
         .copy_from_slice(&new_linkedit_filesize.to_le_bytes());
-    if expected.as_slice() != stripped.get(0..end)? {
+    let matches_header = if expected.as_slice() == stripped.get(0..end)? {
+        true
+    } else {
+        let shrunk_vmsize = new_linkedit_filesize
+            .checked_add(PAGE_U64 - 1)?
+            .checked_div(PAGE_U64)?
+            .checked_mul(PAGE_U64)?;
+        expected[linkedit_cmd + 32..linkedit_cmd + 40]
+            .copy_from_slice(&shrunk_vmsize.to_le_bytes());
+        expected.as_slice() == stripped.get(0..end)?
+    };
+    if !matches_header {
         return None;
     }
 
@@ -1490,61 +2340,78 @@ fn retained_layout(pair: ExecutablePair<'_>) -> Option<RetainedLayout> {
     })
 }
 
-/// Compares unsigned and signed executables after `codesign --remove-signature`, preserving
-/// Station's exact byte-level checks in `conn/apps/server/tools/release/release-lib.mjs:486`.
+/// Compares unsigned and signed executables after `codesign --remove-signature`, always proving
+/// that both stripped outputs derive byte-for-byte from their immutable originals (preserving
+/// Station's exact byte-level checks in `conn/apps/server/tools/release/release-lib.mjs:486`).
 fn same_executable(unsigned: ExecutablePair<'_>, signed: ExecutablePair<'_>) -> bool {
     let a = unsigned.stripped;
     let b = signed.stripped;
     if a.len() != b.len() || a.len() < 32 || !is_arm64_macho(a) {
         return false;
     }
-    if a == b {
-        return true;
-    }
-    let (Some(linker), Some(candidate)) = (retained_layout(unsigned), retained_layout(signed))
-    else {
+    // Always prove `signed.stripped` was produced from the immutable `signed.original` by removing
+    // only `LC_CODE_SIGNATURE`, preventing a substituted `compare/` file from forging `a == b`.
+    let Some(candidate) = retained_layout(signed) else {
         return false;
     };
-    if linker.slot_start != candidate.slot_start
-        || linker.vm_size_offset != candidate.vm_size_offset
-    {
-        return false;
-    }
+    let linker = if unsigned.original == unsigned.stripped {
+        None
+    } else {
+        let Some(layout) = retained_layout(unsigned) else {
+            return false;
+        };
+        Some(layout)
+    };
     // codesign can leave bytes from the old signature after the new SuperBlob; only the baseline
     // unsigned executable may supply residue, and the baseline's own tail must be zero.
-    if unsigned
+    if let Some(linker) = linker {
+        if linker.slot_start != candidate.slot_start
+            || linker.vm_size_offset != candidate.vm_size_offset
+        {
+            return false;
+        }
+        if unsigned
+            .original
+            .get(linker.padding_start..)
+            .is_none_or(|tail| tail.iter().any(|&byte| byte != 0))
+        {
+            return false;
+        }
+        for (i, &byte) in signed
+            .original
+            .iter()
+            .enumerate()
+            .skip(candidate.padding_start)
+        {
+            if byte != 0 && unsigned.original.get(i).copied() != Some(byte) {
+                return false;
+            }
+        }
+    } else if signed
         .original
-        .get(linker.padding_start..)
+        .get(candidate.padding_start..)
         .is_none_or(|tail| tail.iter().any(|&byte| byte != 0))
     {
         return false;
     }
-    for (i, &byte) in signed
-        .original
-        .iter()
-        .enumerate()
-        .skip(candidate.padding_start)
-    {
-        if byte != 0 && unsigned.original.get(i).copied() != Some(byte) {
-            return false;
-        }
+    if a == b {
+        return true;
     }
-    let offset = linker.vm_size_offset;
+    let offset = candidate.vm_size_offset;
     a.get(0..offset) == b.get(0..offset) && a.get(offset + 8..) == b.get(offset + 8..)
 }
 
-/// Verifies every signed executable (main binary + every approved helper) matches its unsigned
-/// baseline byte-for-byte after `codesign --remove-signature` (modulo proven `__LINKEDIT.vmsize`
-/// page rounding).
+/// Verifies every signed executable (main binary + every approved helper) matches its immutable
+/// unsigned baseline byte-for-byte after `codesign --remove-signature` (modulo proven
+/// `__LINKEDIT.vmsize` page rounding). All mutable copies and `chmod`s run as `primary_user`.
 fn verify_signed_executables(
     tools: ToolContext<'_>,
     scratch: &SigningScratch,
     baseline: &BTreeMap<String, TreeEntry>,
     verified: &BTreeMap<String, TreeEntry>,
-    verify_app: &Path,
-    saved_unsigned: &[(String, PathBuf)],
+    executables: &[String],
 ) -> Result<(), ActionError> {
-    for (idx, (rel, unsigned_orig_path)) in saved_unsigned.iter().enumerate() {
+    for (idx, rel) in executables.iter().enumerate() {
         let Some(TreeEntry {
             kind:
                 EntryKind::File {
@@ -1574,30 +2441,67 @@ fn verify_signed_executables(
             ));
         };
 
-        let signed_orig_path = verify_app.join(rel);
-        let unsigned_stripped_path = scratch.compare_dir.join(format!("unsigned-strip-{idx}"));
-        let signed_stripped_path = scratch.compare_dir.join(format!("signed-strip-{idx}"));
-        fs::copy(unsigned_orig_path, &unsigned_stripped_path).map_err(|_| {
-            ActionError::coded(
+        let baseline_in_name = format!("baseline-exe-{idx}");
+        let signed_in_name = format!("signed-exe-{idx}");
+        let unsigned_orig = scratch
+            .read_in_file(&baseline_in_name, MAX_EXTRACTED_BYTES)
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!("{rel}: failed to read baseline executable"),
+                )
+            })?;
+        let signed_orig = scratch
+            .read_in_file(&signed_in_name, MAX_EXTRACTED_BYTES)
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!("{rel}: failed to read signed executable"),
+                )
+            })?;
+        if hex_digest(&Sha256::digest(&unsigned_orig)) != *baseline_sha
+            || hex_digest(&Sha256::digest(&signed_orig)) != *verified_sha
+        {
+            return Err(ActionError::coded(
                 error_code::VERIFY_FAILED,
-                format!("{rel}: failed to stage unsigned executable for comparison"),
-            )
-        })?;
-        fs::copy(&signed_orig_path, &signed_stripped_path).map_err(|_| {
-            ActionError::coded(
-                error_code::VERIFY_FAILED,
-                format!("{rel}: failed to stage signed executable for comparison"),
-            )
-        })?;
-        scratch
-            .hand_file_to_user(&unsigned_stripped_path, 0o700)
-            .map_err(|err| ActionError::coded(error_code::VERIFY_FAILED, err))?;
-        scratch
-            .hand_file_to_user(&signed_stripped_path, 0o700)
-            .map_err(|err| ActionError::coded(error_code::VERIFY_FAILED, err))?;
+                format!("{rel}: immutable executable differs from archive digest"),
+            ));
+        }
 
+        let baseline_in_path = scratch.in_file_path(&baseline_in_name);
+        let signed_in_path = scratch.in_file_path(&signed_in_name);
+        let u_strip_name = format!("unsigned-strip-{idx}");
+        let s_strip_name = format!("signed-strip-{idx}");
+        let unsigned_stripped_path = scratch.compare_dir.join(&u_strip_name);
+        let signed_stripped_path = scratch.compare_dir.join(&s_strip_name);
+
+        let baseline_in_str = path_str(&baseline_in_path, error_code::VERIFY_FAILED)?;
+        let signed_in_str = path_str(&signed_in_path, error_code::VERIFY_FAILED)?;
         let u_strip_str = path_str(&unsigned_stripped_path, error_code::VERIFY_FAILED)?;
         let s_strip_str = path_str(&signed_stripped_path, error_code::VERIFY_FAILED)?;
+
+        // Stage writable scratch copies strictly as primary_user (no privileged copy/chmod).
+        tools.run(
+            CP_PATH,
+            &[baseline_in_str, u_strip_str],
+            QUICK_TOOL_TIMEOUT,
+            error_code::VERIFY_FAILED,
+            "stage baseline executable for comparison",
+        )?;
+        tools.run(
+            CP_PATH,
+            &[signed_in_str, s_strip_str],
+            QUICK_TOOL_TIMEOUT,
+            error_code::VERIFY_FAILED,
+            "stage signed executable for comparison",
+        )?;
+        tools.run(
+            CHMOD_PATH,
+            &["0700", u_strip_str, s_strip_str],
+            QUICK_TOOL_TIMEOUT,
+            error_code::VERIFY_FAILED,
+            "chmod comparison executables",
+        )?;
         tools.run(
             CODESIGN_PATH,
             &["--remove-signature", u_strip_str],
@@ -1613,38 +2517,22 @@ fn verify_signed_executables(
             "codesign remove-signature signed",
         )?;
 
-        let unsigned_orig = fs::read(unsigned_orig_path).map_err(|_| {
-            ActionError::coded(
-                error_code::VERIFY_FAILED,
-                format!("{rel}: failed to read baseline executable"),
-            )
-        })?;
-        let signed_orig = fs::read(&signed_orig_path).map_err(|_| {
-            ActionError::coded(
-                error_code::VERIFY_FAILED,
-                format!("{rel}: failed to read signed executable"),
-            )
-        })?;
-        if hex_digest(&Sha256::digest(&unsigned_orig)) != *baseline_sha
-            || hex_digest(&Sha256::digest(&signed_orig)) != *verified_sha
-        {
-            return Err(ActionError::coded(
-                error_code::VERIFY_FAILED,
-                format!("{rel}: extracted executable differs from archive digest"),
-            ));
-        }
-        let unsigned_stripped = fs::read(&unsigned_stripped_path).map_err(|_| {
-            ActionError::coded(
-                error_code::VERIFY_FAILED,
-                format!("{rel}: failed to read stripped baseline executable"),
-            )
-        })?;
-        let signed_stripped = fs::read(&signed_stripped_path).map_err(|_| {
-            ActionError::coded(
-                error_code::VERIFY_FAILED,
-                format!("{rel}: failed to read stripped signed executable"),
-            )
-        })?;
+        let unsigned_stripped = scratch
+            .read_user_file(&["compare", &u_strip_name], MAX_EXTRACTED_BYTES)
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!("{rel}: failed to safely read stripped baseline executable"),
+                )
+            })?;
+        let signed_stripped = scratch
+            .read_user_file(&["compare", &s_strip_name], MAX_EXTRACTED_BYTES)
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!("{rel}: failed to safely read stripped signed executable"),
+                )
+            })?;
 
         if !same_executable(
             ExecutablePair {
@@ -2152,10 +3040,12 @@ impl ToolContext<'_> {
         context: &str,
     ) -> Result<ToolOutput, ActionError> {
         let argv = build_tool_argv(self.mode, self.user, self.tmp_dir, tool, args);
-        let out = self
-            .runner
-            .run(&argv, timeout)
-            .map_err(|err| ActionError::coded(failure_code, format!("{context}: {err}")))?;
+        let out = self.runner.run(&argv, timeout).map_err(|err| match err {
+            ToolRunError::Cancelled => orbit_proto::rpc::cancelled(),
+            ToolRunError::Failed(detail) => {
+                ActionError::coded(failure_code, format!("{context}: {detail}"))
+            }
+        })?;
         if out.success {
             Ok(out)
         } else {
@@ -2314,9 +3204,9 @@ fn run_with_controls_inner(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     check_not_fenced(controls)?;
 
-    let scratch_owner = (mode == PrivilegeMode::DropToPrimaryUser && host.chown_scratch)
-        .then_some((user.uid, user.gid));
-    let scratch = SigningScratch::new(scratch_owner)
+    let cleanup_user =
+        (mode == PrivilegeMode::DropToPrimaryUser && host.chown_scratch).then(|| user.clone());
+    let scratch = SigningScratch::new(cleanup_user)
         .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
     let tools = ToolContext {
         runner,
@@ -2356,7 +3246,7 @@ fn run_with_controls_inner(
         "resolved Developer ID signing identity"
     );
 
-    // 3. Stream input ZIP from the node's in-bucket and verify immutable size + SHA-256.
+    // 3. Stream input ZIP into root-owned immutable `in/input.zip` and verify size + SHA-256.
     check_not_fenced(controls)?;
     let (downloaded_bytes, downloaded_sha) = objects
         .download(
@@ -2375,16 +3265,93 @@ fn run_with_controls_inner(
         ));
     }
     scratch
-        .hand_file_to_user(&scratch.in_zip, 0o600)
+        .seal_in_file("input.zip")
         .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
 
-    // 4. Pre-extraction ZIP containment inspection (before invoking ditto).
+    // 4. Inspect immutable `in/input.zip` and build the authoritative baseline inventory +
+    // immutable `baseline-Info.plist` + immutable baseline executables directly from the verified
+    // archive (never from a user-writable directory).
     let bundle_name = order.bundle.bundle_name();
-    inspect_zip_containment(&scratch.in_zip, bundle_name, false)?;
+    let mut sorted_helpers = order.helpers.clone();
+    sorted_helpers.sort();
+    let allowed_executables: Vec<String> = std::iter::once(order.bundle.main_executable_path())
+        .chain(sorted_helpers.iter().map(|helper| helper.relative_path()))
+        .map(str::to_owned)
+        .collect();
+    let baseline_exe_names: Vec<String> = (0..allowed_executables.len())
+        .map(|idx| format!("baseline-exe-{idx}"))
+        .collect();
+    let mut baseline_captures: Vec<ZipCaptureTarget<'_>> =
+        Vec::with_capacity(1 + allowed_executables.len());
+    baseline_captures.push(ZipCaptureTarget {
+        bundle_rel: "Contents/Info.plist",
+        in_file_name: "baseline-Info.plist",
+    });
+    for (rel, in_name) in allowed_executables.iter().zip(&baseline_exe_names) {
+        baseline_captures.push(ZipCaptureTarget {
+            bundle_rel: rel.as_str(),
+            in_file_name: in_name.as_str(),
+        });
+    }
+    let baseline = inspect_and_baseline_zip(
+        &scratch,
+        "input.zip",
+        bundle_name,
+        false,
+        &baseline_captures,
+    )?;
+    if !matches!(
+        baseline.get("Contents/Info.plist"),
+        Some(TreeEntry {
+            kind: EntryKind::File { .. },
+            ..
+        })
+    ) {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "Contents/Info.plist is missing from bundle",
+        ));
+    }
+    let baseline_plist_path = scratch.in_file_path("baseline-Info.plist");
+    let baseline_plist_str = path_str(&baseline_plist_path, error_code::POLICY_VIOLATION)?;
+    let plist_out = tools.run(
+        PLUTIL_PATH,
+        &["-convert", "xml1", "-o", "-", baseline_plist_str],
+        QUICK_TOOL_TIMEOUT,
+        error_code::POLICY_VIOLATION,
+        "plutil convert Info.plist",
+    )?;
+    validate_bundle_policy(
+        &baseline,
+        order.bundle,
+        &sorted_helpers,
+        &order.release_version,
+        &order.source_commit,
+        &plist_out.stdout,
+        false,
+    )?;
 
-    // 5. Extract untrusted archive with dropped privileges via fixed /usr/bin/ditto.
-    let in_zip_str = path_str(&scratch.in_zip, error_code::ARCHIVE_INVALID)?;
+    // 5. Create mutable subdirectories strictly as primary_user and extract immutable input ZIP.
     let work_dir_str = path_str(&scratch.work_dir, error_code::ARCHIVE_INVALID)?;
+    let out_dir_str = path_str(&scratch.out_dir, error_code::SIGN_FAILED)?;
+    let verify_dir_str = path_str(&scratch.verify_dir, error_code::VERIFY_FAILED)?;
+    let compare_dir_str = path_str(&scratch.compare_dir, error_code::VERIFY_FAILED)?;
+    tools.run(
+        MKDIR_PATH,
+        &[
+            "-m",
+            "0700",
+            work_dir_str,
+            out_dir_str,
+            verify_dir_str,
+            compare_dir_str,
+        ],
+        QUICK_TOOL_TIMEOUT,
+        error_code::SIGN_FAILED,
+        "create user signing directories",
+    )?;
+
+    let in_zip_str = path_str(&scratch.in_zip, error_code::ARCHIVE_INVALID)?;
     tools.run(
         DITTO_PATH,
         &[
@@ -2401,63 +3368,9 @@ fn run_with_controls_inner(
         "ditto extract input zip",
     )?;
 
-    // 6. Inspect extracted bundle tree and enforce approved bundle/helper/version/commit policy.
-    let baseline = scan_extracted_bundle(&scratch.work_dir, bundle_name)?;
-    let app_dir = scratch.work_dir.join(bundle_name);
-    let plist_path = app_dir.join("Contents/Info.plist");
-    if !baseline.contains_key("Contents/Info.plist") {
-        return Err(ActionError::coded(
-            error_code::POLICY_VIOLATION,
-            "Contents/Info.plist is missing from bundle",
-        ));
-    }
-    let plist_str = path_str(&plist_path, error_code::POLICY_VIOLATION)?;
-    let plist_out = tools.run(
-        PLUTIL_PATH,
-        &["-convert", "xml1", "-o", "-", plist_str],
-        QUICK_TOOL_TIMEOUT,
-        error_code::POLICY_VIOLATION,
-        "plutil convert Info.plist",
-    )?;
-
-    let mut sorted_helpers = order.helpers.clone();
-    sorted_helpers.sort();
-    validate_bundle_policy(
-        &baseline,
-        order.bundle,
-        &sorted_helpers,
-        &order.release_version,
-        &order.source_commit,
-        &plist_out.stdout,
-        false,
-    )?;
-
-    // Snapshot every allowed unsigned executable before signing so post-sign verification can run
-    // signature-normalized byte comparison on each signed binary (main executable + helpers).
-    let mut saved_unsigned: Vec<(String, PathBuf)> = Vec::with_capacity(1 + sorted_helpers.len());
-    for (idx, rel) in std::iter::once(order.bundle.main_executable_path())
-        .chain(sorted_helpers.iter().map(|helper| helper.relative_path()))
-        .enumerate()
-    {
-        let src = app_dir.join(rel);
-        let dest = scratch.compare_dir.join(format!("baseline-exe-{idx}"));
-        fs::copy(&src, &dest).map_err(|_| {
-            ActionError::coded(
-                error_code::SIGN_FAILED,
-                format!("{rel}: failed to snapshot baseline executable"),
-            )
-        })?;
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).map_err(|_| {
-            ActionError::coded(
-                error_code::SIGN_FAILED,
-                format!("{rel}: failed to protect baseline executable snapshot"),
-            )
-        })?;
-        saved_unsigned.push((rel.to_owned(), dest));
-    }
-
-    // 7. Sign permitted nested helpers inside-out first, then sign the outer app bundle.
+    // 6. Sign permitted nested helpers inside-out first, then sign the outer app bundle.
     check_not_fenced(controls)?;
+    let app_dir = scratch.work_dir.join(bundle_name);
     for &helper in &sorted_helpers {
         let helper_path = app_dir.join(helper.relative_path());
         let helper_str = path_str(&helper_path, error_code::SIGN_FAILED)?;
@@ -2506,7 +3419,8 @@ fn run_with_controls_inner(
         &format!("codesign bundle {}", order.bundle.bundle_id()),
     )?;
 
-    // 8. Package final signed bundle into a clean ZIP as primary_user via fixed /usr/bin/ditto.
+    // 7. Package final signed bundle into user/out/signed.zip as primary_user, then safely capture
+    // it once (no symlinks, no hardlinks, owner-verified) into immutable root-owned `in/signed.zip`.
     let out_zip_str = path_str(&scratch.out_zip, error_code::SIGN_FAILED)?;
     tools.run(
         DITTO_PATH,
@@ -2525,40 +3439,51 @@ fn run_with_controls_inner(
         "ditto package signed zip",
     )?;
 
-    let (final_bytes, final_sha) = digest_regular_file(&scratch.out_zip, MAX_ARCHIVE_BYTES)
+    let (final_bytes, final_sha) = scratch
+        .seal_user_file_to_in(&["out", "signed.zip"], "signed.zip", MAX_ARCHIVE_BYTES)
         .map_err(|err| ActionError::coded(error_code::VERIFY_FAILED, err))?;
 
-    // 9. Re-extract final ZIP into a fresh verify folder and strictly verify containment, tree
-    // diff, signature-normalized executable bytes, release version/commit, and every signature.
-    inspect_zip_containment(&scratch.out_zip, bundle_name, true)?;
-    let verify_dir_str = path_str(&scratch.verify_dir, error_code::VERIFY_FAILED)?;
-    tools.run(
-        DITTO_PATH,
-        &[
-            "-x",
-            "-k",
-            "--norsrc",
-            "--noextattr",
-            "--noacl",
-            out_zip_str,
-            verify_dir_str,
-        ],
-        ARCHIVE_TOOL_TIMEOUT,
-        error_code::VERIFY_FAILED,
-        "ditto re-extract signed zip",
-    )?;
-
-    let verified_tree = scan_extracted_bundle(&scratch.verify_dir, bundle_name)
-        .map_err(|err| err.with_code(error_code::VERIFY_FAILED))?;
-    let verify_app = scratch.verify_dir.join(bundle_name);
-    let verify_plist = verify_app.join("Contents/Info.plist");
-    let verify_plist_str = path_str(&verify_plist, error_code::VERIFY_FAILED)?;
+    // 8. Inspect immutable `in/signed.zip`, verify tree diff + policy + signature-normalized
+    // executable bytes against the immutable input baseline, then re-extract immutable
+    // `in/signed.zip` into `user/verify` and verify every signature + bind `user/verify` back to
+    // `in/signed.zip`.
+    let signed_exe_names: Vec<String> = (0..allowed_executables.len())
+        .map(|idx| format!("signed-exe-{idx}"))
+        .collect();
+    let mut signed_captures: Vec<ZipCaptureTarget<'_>> =
+        Vec::with_capacity(1 + allowed_executables.len());
+    signed_captures.push(ZipCaptureTarget {
+        bundle_rel: "Contents/Info.plist",
+        in_file_name: "signed-Info.plist",
+    });
+    for (rel, in_name) in allowed_executables.iter().zip(&signed_exe_names) {
+        signed_captures.push(ZipCaptureTarget {
+            bundle_rel: rel.as_str(),
+            in_file_name: in_name.as_str(),
+        });
+    }
+    let verified_tree =
+        inspect_and_baseline_zip(&scratch, "signed.zip", bundle_name, true, &signed_captures)?;
+    if !matches!(
+        verified_tree.get("Contents/Info.plist"),
+        Some(TreeEntry {
+            kind: EntryKind::File { .. },
+            ..
+        })
+    ) {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "Contents/Info.plist is missing from signed bundle",
+        ));
+    }
+    let signed_plist_path = scratch.in_file_path("signed-Info.plist");
+    let signed_plist_str = path_str(&signed_plist_path, error_code::VERIFY_FAILED)?;
     let verify_plist_out = tools.run(
         PLUTIL_PATH,
-        &["-convert", "xml1", "-o", "-", verify_plist_str],
+        &["-convert", "xml1", "-o", "-", signed_plist_str],
         QUICK_TOOL_TIMEOUT,
         error_code::VERIFY_FAILED,
-        "plutil convert re-extracted Info.plist",
+        "plutil convert signed Info.plist",
     )?;
     validate_bundle_policy(
         &verified_tree,
@@ -2576,10 +3501,27 @@ fn run_with_controls_inner(
         &scratch,
         &baseline,
         &verified_tree,
-        &verify_app,
-        &saved_unsigned,
+        &allowed_executables,
     )?;
 
+    let sealed_out_zip_str = path_str(&scratch.sealed_out_zip, error_code::VERIFY_FAILED)?;
+    tools.run(
+        DITTO_PATH,
+        &[
+            "-x",
+            "-k",
+            "--norsrc",
+            "--noextattr",
+            "--noacl",
+            sealed_out_zip_str,
+            verify_dir_str,
+        ],
+        ARCHIVE_TOOL_TIMEOUT,
+        error_code::VERIFY_FAILED,
+        "ditto re-extract signed zip",
+    )?;
+
+    let verify_app = scratch.verify_dir.join(bundle_name);
     for &helper in &sorted_helpers {
         let verify_helper = verify_app.join(helper.relative_path());
         verify_signed_target(
@@ -2598,14 +3540,25 @@ fn run_with_controls_inner(
         true,
     )?;
 
-    // 10. Refuse upload if the order was cancelled or expired while signing/verifying.
+    // Bind the verified on-disk tree under `user/verify` back to immutable `in/signed.zip` using
+    // symlink/hardlink/owner-safe fd traversal so a substituted `user/verify` tree cannot spoof
+    // `codesign --verify`.
+    let verified_on_disk = scan_user_extracted_bundle(&scratch, "verify", bundle_name)?;
+    if verified_on_disk != verified_tree {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "re-extracted signed bundle differed from sealed archive during verification",
+        ));
+    }
+
+    // 9. Refuse upload if the order was cancelled or expired while signing/verifying.
     check_not_fenced(controls)?;
 
-    // 11. Upload verified signed ZIP once (create-once) and confirm digest stability.
+    // 10. Upload immutable verified `in/signed.zip` once (create-once) and confirm digest stability.
     let (uploaded_bytes, uploaded_sha) = objects
         .upload(
             order.output_object.as_str(),
-            &scratch.out_zip,
+            &scratch.sealed_out_zip,
             MAX_ARCHIVE_BYTES,
         )
         .map_err(|err| ActionError::coded(error_code::OUTPUT_FAILED, err))?;
@@ -2633,40 +3586,6 @@ fn run_with_controls_inner(
     };
     serde_json::to_value(receipt)
         .map_err(|_| ActionError::coded(error_code::OUTPUT_FAILED, "failed to serialize receipt"))
-}
-
-fn digest_regular_file(path: &Path, limit: u64) -> Result<(u64, String), String> {
-    let meta =
-        fs::symlink_metadata(path).map_err(|_| "failed to stat signed archive".to_owned())?;
-    if !meta.file_type().is_file() {
-        return Err("signed archive is not a regular file".into());
-    }
-    if meta.len() == 0 || meta.len() > limit {
-        return Err(format!(
-            "signed archive size {} is outside 1..={limit}",
-            meta.len()
-        ));
-    }
-    let mut file = File::open(path).map_err(|_| "failed to open signed archive".to_owned())?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|_| "failed to read signed archive".to_owned())?;
-        if n == 0 {
-            break;
-        }
-        total = total
-            .checked_add(n as u64)
-            .ok_or_else(|| "archive size overflow".to_owned())?;
-        if total > limit {
-            return Err(format!("signed archive exceeded {limit} bytes"));
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok((total, hex_digest(&hasher.finalize())))
 }
 
 /// Strips control characters and caps untrusted labels included in diagnostics.
@@ -2745,6 +3664,8 @@ fn u64_le(buf: &[u8], offset: usize) -> Option<u64> {
 mod tests {
     use std::cell::RefCell;
     use std::io::Cursor;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::time::Instant;
 
     use orbit_proto::macos_signing::{InputArchive, ObjectKey};
     use serde_json::json;
@@ -3242,6 +4163,17 @@ mod tests {
         override_requirement: Option<String>,
         override_entitlements: Option<String>,
         cancel_on_sign: Option<Arc<AtomicBool>>,
+        block_and_cancel_on_sign: Option<Arc<AtomicBool>>,
+        substitute_work_resource_on_extract: bool,
+        replace_out_zip_with_symlink: Option<PathBuf>,
+        replace_out_dir_with_symlink: Option<PathBuf>,
+        replace_out_zip_with_hardlink: Option<PathBuf>,
+        replace_compare_strip_with_symlink: Option<PathBuf>,
+        replace_compare_strip_with_hardlink: Option<PathBuf>,
+        forge_signed_strip_from_unsigned: bool,
+        substitute_verify_resource_on_extract: bool,
+        inject_verify_symlink: Option<PathBuf>,
+        inject_verify_hardlink: Option<PathBuf>,
     }
 
     struct FakeRunner {
@@ -3277,7 +4209,14 @@ mod tests {
                 .position(|a| {
                     matches!(
                         a.as_str(),
-                        LAUNCHCTL_PATH | SECURITY_PATH | DITTO_PATH | PLUTIL_PATH | CODESIGN_PATH
+                        LAUNCHCTL_PATH
+                            | SECURITY_PATH
+                            | MKDIR_PATH
+                            | CP_PATH
+                            | CHMOD_PATH
+                            | DITTO_PATH
+                            | PLUTIL_PATH
+                            | CODESIGN_PATH
                     )
                 })
                 .map(|rel| env_idx + 1 + rel)
@@ -3293,8 +4232,16 @@ mod tests {
         }
     }
 
+    fn sleep_binary_path() -> &'static str {
+        if Path::new("/bin/sleep").exists() {
+            "/bin/sleep"
+        } else {
+            "/usr/bin/sleep"
+        }
+    }
+
     impl ToolRunner for FakeRunner {
-        fn run(&self, argv: &[String], _timeout: Duration) -> Result<ToolOutput, String> {
+        fn run(&self, argv: &[String], _timeout: Duration) -> Result<ToolOutput, ToolRunError> {
             self.calls.borrow_mut().push(argv.to_vec());
             let (tool, args) = self.strip_wrapper(argv);
             let ok = |stdout: String, stderr: String| {
@@ -3305,6 +4252,7 @@ mod tests {
                     stderr,
                 })
             };
+            let fail = |msg: String| ToolRunError::Failed(msg);
             match tool {
                 LAUNCHCTL_PATH => {
                     assert_eq!(args, ["managername"]);
@@ -3321,28 +4269,119 @@ mod tests {
                     });
                     ok(stdout, String::new())
                 }
+                MKDIR_PATH => {
+                    let (mode, dirs) = if args.first().map(String::as_str) == Some("-m") {
+                        let parsed =
+                            u32::from_str_radix(&args[1], 8).map_err(|e| fail(e.to_string()))?;
+                        (Some(parsed), &args[2..])
+                    } else {
+                        (None, args)
+                    };
+                    for dir in dirs {
+                        fs::create_dir(dir).map_err(|e| fail(e.to_string()))?;
+                        if let Some(m) = mode {
+                            fs::set_permissions(dir, fs::Permissions::from_mode(m))
+                                .map_err(|e| fail(e.to_string()))?;
+                        }
+                    }
+                    ok(String::new(), String::new())
+                }
+                CP_PATH => {
+                    let src = Path::new(&args[0]);
+                    let dst = Path::new(&args[1]);
+                    let data = fs::read(src).map_err(|e| fail(e.to_string()))?;
+                    let mode = fs::metadata(src)
+                        .map_err(|e| fail(e.to_string()))?
+                        .permissions()
+                        .mode()
+                        & 0o7777;
+                    fs::write(dst, data).map_err(|e| fail(e.to_string()))?;
+                    // Mirror macOS BSD `cp`, which inherits read-only source mode onto new dst.
+                    fs::set_permissions(dst, fs::Permissions::from_mode(mode))
+                        .map_err(|e| fail(e.to_string()))?;
+                    ok(String::new(), String::new())
+                }
+                CHMOD_PATH => {
+                    let mode = u32::from_str_radix(&args[0], 8).map_err(|e| fail(e.to_string()))?;
+                    for path in &args[1..] {
+                        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                            .map_err(|e| fail(e.to_string()))?;
+                    }
+                    ok(String::new(), String::new())
+                }
                 DITTO_PATH => {
                     if args.first().map(String::as_str) == Some("-x") {
                         let zip = Path::new(&args[args.len() - 2]);
                         let dest = Path::new(&args[args.len() - 1]);
-                        extract_stored_zip(zip, dest)?;
+                        extract_stored_zip(zip, dest).map_err(fail)?;
+                        let is_work = dest.file_name().and_then(|n| n.to_str()) == Some("work");
+                        let is_verify = dest.file_name().and_then(|n| n.to_str()) == Some("verify");
+                        if is_work && self.faults.substitute_work_resource_on_extract {
+                            fs::write(
+                                dest.join("Conn Server.app/Contents/Resources/AppIcon.icns"),
+                                b"substituted-before-signing",
+                            )
+                            .map_err(|e| fail(e.to_string()))?;
+                        }
+                        if is_verify && self.faults.substitute_verify_resource_on_extract {
+                            fs::write(
+                                dest.join("Conn Server.app/Contents/Resources/AppIcon.icns"),
+                                b"substituted-verify-tree",
+                            )
+                            .map_err(|e| fail(e.to_string()))?;
+                        }
+                        if is_verify && let Some(target) = &self.faults.inject_verify_symlink {
+                            let icon = dest.join("Conn Server.app/Contents/Resources/AppIcon.icns");
+                            fs::remove_file(&icon).map_err(|e| fail(e.to_string()))?;
+                            symlink(target, &icon).map_err(|e| fail(e.to_string()))?;
+                        }
+                        if is_verify && let Some(target) = &self.faults.inject_verify_hardlink {
+                            let icon = dest.join("Conn Server.app/Contents/Resources/AppIcon.icns");
+                            fs::remove_file(&icon).map_err(|e| fail(e.to_string()))?;
+                            fs::hard_link(target, &icon).map_err(|e| fail(e.to_string()))?;
+                        }
                         ok(String::new(), String::new())
                     } else if args.first().map(String::as_str) == Some("-c") {
                         let src = Path::new(&args[args.len() - 2]);
                         let out = Path::new(&args[args.len() - 1]);
-                        pack_stored_zip(src, out)?;
+                        pack_stored_zip(src, out).map_err(fail)?;
+                        if let Some(target) = &self.faults.replace_out_zip_with_symlink {
+                            fs::remove_file(out).map_err(|e| fail(e.to_string()))?;
+                            symlink(target, out).map_err(|e| fail(e.to_string()))?;
+                        } else if let Some(target_dir) = &self.faults.replace_out_dir_with_symlink {
+                            let out_dir = out.parent().expect("out dir");
+                            fs::remove_dir_all(out_dir).map_err(|e| fail(e.to_string()))?;
+                            symlink(target_dir, out_dir).map_err(|e| fail(e.to_string()))?;
+                        } else if let Some(target) = &self.faults.replace_out_zip_with_hardlink {
+                            fs::remove_file(out).map_err(|e| fail(e.to_string()))?;
+                            fs::hard_link(target, out).map_err(|e| fail(e.to_string()))?;
+                        }
                         ok(String::new(), String::new())
                     } else {
-                        Err(format!("unexpected ditto args: {args:?}"))
+                        Err(fail(format!("unexpected ditto args: {args:?}")))
                     }
                 }
                 PLUTIL_PATH => {
                     let plist = Path::new(args.last().expect("plist path"));
-                    let xml = fs::read_to_string(plist).map_err(|e| e.to_string())?;
+                    let xml = fs::read_to_string(plist).map_err(|e| fail(e.to_string()))?;
                     ok(xml, String::new())
                 }
                 CODESIGN_PATH => {
                     if args.first().map(String::as_str) == Some("--force") {
+                        if let Some(cancel) = &self.faults.block_and_cancel_on_sign {
+                            let cancel_bg = Arc::clone(cancel);
+                            let handle = std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(30));
+                                cancel_bg.store(true, Ordering::Release);
+                            });
+                            let real_runner = SystemToolRunner {
+                                cancel: Some(Arc::clone(cancel)),
+                            };
+                            let sleep_argv = vec![sleep_binary_path().to_owned(), "30".to_owned()];
+                            let res = real_runner.run(&sleep_argv, SIGN_TOOL_TIMEOUT);
+                            let _ = handle.join();
+                            return res;
+                        }
                         if let Some(stderr) = &self.faults.codesign_sign_failure {
                             return Ok(ToolOutput {
                                 success: false,
@@ -3383,30 +4422,33 @@ mod tests {
 
                         if target.is_dir() {
                             let sig_dir = target.join("Contents/_CodeSignature");
-                            fs::create_dir_all(&sig_dir).map_err(|e| e.to_string())?;
+                            fs::create_dir_all(&sig_dir).map_err(|e| fail(e.to_string()))?;
                             fs::set_permissions(&sig_dir, fs::Permissions::from_mode(0o755))
-                                .map_err(|e| e.to_string())?;
+                                .map_err(|e| fail(e.to_string()))?;
                             let cr = sig_dir.join("CodeResources");
-                            fs::write(&cr, b"<plist><dict/></plist>").map_err(|e| e.to_string())?;
+                            fs::write(&cr, b"<plist><dict/></plist>")
+                                .map_err(|e| fail(e.to_string()))?;
                             fs::set_permissions(&cr, fs::Permissions::from_mode(0o644))
-                                .map_err(|e| e.to_string())?;
+                                .map_err(|e| fail(e.to_string()))?;
                             let macos_dir = target.join("Contents/MacOS");
-                            for entry in fs::read_dir(&macos_dir).map_err(|e| e.to_string())? {
-                                let p = entry.map_err(|e| e.to_string())?.path();
-                                let orig = fs::read(&p).map_err(|e| e.to_string())?;
+                            for entry in
+                                fs::read_dir(&macos_dir).map_err(|e| fail(e.to_string()))?
+                            {
+                                let p = entry.map_err(|e| fail(e.to_string()))?.path();
+                                let orig = fs::read(&p).map_err(|e| fail(e.to_string()))?;
                                 let mut resigned = resign_arm64_macho(&orig, &sig_payload);
                                 if self.faults.tamper_executable_code_on_sign {
                                     // Flip one byte inside __TEXT code while keeping valid Mach-O & signature layout.
                                     resigned[256] ^= 0xff;
                                 }
-                                fs::write(&p, resigned).map_err(|e| e.to_string())?;
+                                fs::write(&p, resigned).map_err(|e| fail(e.to_string()))?;
                             }
                             if self.faults.tamper_resource_on_sign {
                                 fs::write(
                                     target.join("Contents/Resources/AppIcon.icns"),
                                     b"tampered!",
                                 )
-                                .map_err(|e| e.to_string())?;
+                                .map_err(|e| fail(e.to_string()))?;
                             }
                             if self.faults.tamper_plist_commit_on_sign {
                                 fs::write(
@@ -3417,29 +4459,55 @@ mod tests {
                                         Some("ffffffffffffffffffffffffffffffffffffffff"),
                                     ),
                                 )
-                                .map_err(|e| e.to_string())?;
+                                .map_err(|e| fail(e.to_string()))?;
                             }
                             if self.faults.drop_extra_exec_on_sign {
                                 let rogue = target.join("Contents/MacOS/rogue");
                                 fs::write(&rogue, fake_macho(b"rogue"))
-                                    .map_err(|e| e.to_string())?;
+                                    .map_err(|e| fail(e.to_string()))?;
                                 fs::set_permissions(&rogue, fs::Permissions::from_mode(0o755))
-                                    .map_err(|e| e.to_string())?;
+                                    .map_err(|e| fail(e.to_string()))?;
                             }
                         } else {
-                            let orig = fs::read(target).map_err(|e| e.to_string())?;
+                            let orig = fs::read(target).map_err(|e| fail(e.to_string()))?;
                             let mut resigned = resign_arm64_macho(&orig, &sig_payload);
                             if self.faults.tamper_executable_code_on_sign {
                                 resigned[256] ^= 0xff;
                             }
-                            fs::write(target, resigned).map_err(|e| e.to_string())?;
+                            fs::write(target, resigned).map_err(|e| fail(e.to_string()))?;
                         }
                         ok(String::new(), String::new())
                     } else if args.first().map(String::as_str) == Some("--remove-signature") {
                         let target = Path::new(args.last().expect("target"));
-                        let orig = fs::read(target).map_err(|e| e.to_string())?;
+                        let orig = fs::read(target).map_err(|e| fail(e.to_string()))?;
                         let stripped = strip_arm64_macho(&orig);
-                        fs::write(target, stripped).map_err(|e| e.to_string())?;
+                        fs::write(target, stripped).map_err(|e| fail(e.to_string()))?;
+                        if target
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("signed-strip-"))
+                        {
+                            if let Some(link_target) =
+                                &self.faults.replace_compare_strip_with_symlink
+                            {
+                                fs::remove_file(target).map_err(|e| fail(e.to_string()))?;
+                                symlink(link_target, target).map_err(|e| fail(e.to_string()))?;
+                            } else if let Some(link_target) =
+                                &self.faults.replace_compare_strip_with_hardlink
+                            {
+                                fs::remove_file(target).map_err(|e| fail(e.to_string()))?;
+                                fs::hard_link(link_target, target)
+                                    .map_err(|e| fail(e.to_string()))?;
+                            } else if self.faults.forge_signed_strip_from_unsigned {
+                                let unsigned_copy = target
+                                    .parent()
+                                    .expect("compare dir")
+                                    .join("unsigned-strip-0");
+                                let forged =
+                                    fs::read(&unsigned_copy).map_err(|e| fail(e.to_string()))?;
+                                fs::write(target, forged).map_err(|e| fail(e.to_string()))?;
+                            }
+                        }
                         ok(String::new(), String::new())
                     } else if args.first().map(String::as_str) == Some("--verify") {
                         let target = Path::new(args.last().expect("target"));
@@ -3490,10 +4558,10 @@ mod tests {
                             });
                         ok(stdout, "Executable=/ignored/stderr\n".to_owned())
                     } else {
-                        Err(format!("unexpected codesign args: {args:?}"))
+                        Err(fail(format!("unexpected codesign args: {args:?}")))
                     }
                 }
-                other => Err(format!("unexpected tool {other}")),
+                other => Err(fail(format!("unexpected tool {other}"))),
             }
         }
     }
@@ -3773,6 +4841,7 @@ mod tests {
         // 5. Full verify_signed_executables check over a multi-executable bundle (main + helper)
         // rejects when the helper changed even if the main executable is clean.
         let scratch = SigningScratch::new(None).unwrap();
+        fs::create_dir(&scratch.compare_dir).unwrap();
         let host = mini_root_host();
         let user = host.primary_user.as_ref().unwrap();
         let tools = ToolContext {
@@ -3785,14 +4854,16 @@ mod tests {
         let helper_rel = ApprovedHelper::ConnBrowserPanel.relative_path();
         let main_orig = build_arm64_macho(b"conn-app-bin", b"linker-sig", 0);
         let main_signed = resign_arm64_macho(&main_orig, b"dev-id-sig");
-        let saved_main = scratch.compare_dir.join("baseline-exe-0");
-        let saved_helper = scratch.compare_dir.join("baseline-exe-1");
-        fs::write(&saved_main, &main_orig).unwrap();
-        fs::write(&saved_helper, &unsigned_helper).unwrap();
-        let verify_app = scratch.verify_dir.join("Conn GPUI.app");
-        fs::create_dir_all(verify_app.join("Contents/MacOS")).unwrap();
-        fs::write(verify_app.join(main_rel), &main_signed).unwrap();
-        fs::write(verify_app.join(helper_rel), &signed_helper_tampered).unwrap();
+        for (name, bytes) in [
+            ("baseline-exe-0", main_orig.as_slice()),
+            ("baseline-exe-1", unsigned_helper.as_slice()),
+            ("signed-exe-0", main_signed.as_slice()),
+            ("signed-exe-1", signed_helper_tampered.as_slice()),
+        ] {
+            let mut f = scratch.create_in_file(name).unwrap();
+            f.write_all(bytes).unwrap();
+            scratch.seal_in_file_fd(&f).unwrap();
+        }
 
         let file_entry = |bytes: &[u8]| TreeEntry {
             kind: EntryKind::File {
@@ -3811,12 +4882,9 @@ mod tests {
             (main_rel.to_owned(), file_entry(&main_signed)),
             (helper_rel.to_owned(), file_entry(&signed_helper_tampered)),
         ]);
-        let saved = vec![
-            (main_rel.to_owned(), saved_main),
-            (helper_rel.to_owned(), saved_helper),
-        ];
+        let executables = vec![main_rel.to_owned(), helper_rel.to_owned()];
         let helper_err =
-            verify_signed_executables(tools, &scratch, &baseline, &verified, &verify_app, &saved)
+            verify_signed_executables(tools, &scratch, &baseline, &verified, &executables)
                 .expect_err("tampered helper must fail verify_signed_executables");
         assert_eq!(helper_err.code(), error_code::VERIFY_FAILED);
     }
@@ -4445,5 +5513,320 @@ mod tests {
                 "temp workspace must be cleaned on failure ({label})"
             );
         }
+    }
+
+    #[test]
+    fn workspace_hierarchy_keeps_input_immutable_and_cleanup_never_follows_symlinks() {
+        // 1. Permission policy keeps root + in/ immutable to the signing user (traverse/read only)
+        // when dropping privileges, while keeping user/ and tmp/ private 0700.
+        let drop_perms = scratch_permissions(true);
+        assert_eq!(drop_perms.root_dir_mode, 0o710);
+        assert_eq!(drop_perms.in_dir_mode, 0o710);
+        assert_eq!(drop_perms.in_file_mode, 0o440);
+        assert_eq!(drop_perms.user_dir_mode, 0o700);
+
+        let same_user_perms = scratch_permissions(false);
+        assert_eq!(same_user_perms.root_dir_mode, 0o700);
+        assert_eq!(same_user_perms.in_dir_mode, 0o700);
+        assert_eq!(same_user_perms.in_file_mode, 0o400);
+        assert_eq!(same_user_perms.user_dir_mode, 0o700);
+
+        // 2. Cleanup argv drops privileges non-interactively with sealed env and no shell.
+        let host = mini_root_host();
+        let user = host.primary_user.as_ref().unwrap();
+        let cleanup_argv = build_cleanup_argv(user, RM_PATH, &["-rf", "/tmp/a", "/tmp/b"]);
+        assert_eq!(
+            &cleanup_argv[..8],
+            [SUDO_PATH, "-n", "-H", "-u", "#501", "--", ENV_PATH, "-i"]
+        );
+        assert!(cleanup_argv.contains(&RM_PATH.to_owned()));
+        assert!(!cleanup_argv.iter().any(|a| a.starts_with("TMPDIR=")));
+        assert!(
+            !cleanup_argv
+                .iter()
+                .any(|a| a.ends_with("/sh") || a.ends_with("/bash"))
+        );
+
+        // 3. Staged input file in `in/` is sealed read-only (`0o400` in same-user mode) and
+        // rejects write opens; mutable subdirs under `user/` are not pre-created by root.
+        let external = tempfile::tempdir().unwrap();
+        let external_protected = external.path().join("protected");
+        fs::create_dir(&external_protected).unwrap();
+        let sentinel = external_protected.join("sentinel.txt");
+        fs::write(&sentinel, b"must-not-be-touched").unwrap();
+        fs::set_permissions(&external_protected, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let scratch_root;
+        {
+            let scratch = SigningScratch::new(None).unwrap();
+            scratch_root = scratch.root_path.clone();
+            assert!(!scratch.work_dir.exists());
+            assert!(!scratch.out_dir.exists());
+            assert!(!scratch.verify_dir.exists());
+            assert!(!scratch.compare_dir.exists());
+
+            fs::write(&scratch.in_zip, b"approved-bytes").unwrap();
+            scratch.seal_in_file("input.zip").unwrap();
+            let in_mode = fs::symlink_metadata(&scratch.in_zip)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(in_mode, 0o400);
+            assert!(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&scratch.in_zip)
+                    .is_err(),
+                "sealed input.zip must refuse write opens"
+            );
+
+            // Place a symlink inside `user/` pointing to the read-only external directory, plus
+            // a read-only nested directory inside `user/` to verify safe cleanup.
+            symlink(&external_protected, scratch.user_dir.join("escape")).unwrap();
+            let locked = scratch.user_dir.join("locked");
+            fs::create_dir(&locked).unwrap();
+            fs::write(locked.join("item"), b"x").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+
+            // Safe fd helpers reject owner mismatches, symlinks, and hardlinks.
+            let sample_file = scratch.user_dir.join("sample");
+            fs::write(&sample_file, b"ok").unwrap();
+            let my_uid = fstat_fd(scratch.user_fd.as_fd()).unwrap().st_uid;
+            assert!(
+                open_child_file_nofollow(scratch.user_fd.as_fd(), "sample", Some(my_uid + 1), true)
+                    .is_err(),
+                "owner mismatch must be refused"
+            );
+            assert!(
+                open_child_dir_nofollow(scratch.user_fd.as_fd(), "locked", Some(my_uid + 1))
+                    .is_err(),
+                "directory owner mismatch must be refused"
+            );
+            assert!(
+                open_child_dir_nofollow(scratch.user_fd.as_fd(), "escape", None).is_err(),
+                "symlink directory must be refused"
+            );
+            fs::hard_link(&sample_file, scratch.user_dir.join("sample-hardlink")).unwrap();
+            assert!(
+                open_child_file_nofollow(scratch.user_fd.as_fd(), "sample-hardlink", None, true)
+                    .is_err(),
+                "hardlinked file (st_nlink > 1) must be refused"
+            );
+        }
+
+        // Scratch is completely removed, while external symlink target is untouched and still 0500.
+        assert!(!scratch_root.exists());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"must-not-be-touched");
+        let ext_mode = fs::symlink_metadata(&external_protected)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(ext_mode, 0o500);
+        // Restore mode so external tempdir cleans up cleanly.
+        fs::set_permissions(&external_protected, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn rejects_workspace_substitution_and_symlink_or_hardlink_redirection() {
+        let zip = station_zip();
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+
+        // External "private root file" on the same filesystem as `SCRATCH_PARENT` so hardlink
+        // redirection tests exercise real `st_nlink > 1` checks rather than `EXDEV`.
+        let private_dir = tempfile::Builder::new()
+            .prefix("orbit-sign-ext-")
+            .tempdir_in(SCRATCH_PARENT)
+            .unwrap();
+        let private_secret = private_dir.path().join("signed.zip");
+        fs::write(&private_secret, b"PRIVATE-SECRET-DO-NOT-READ-OR-UPLOAD").unwrap();
+
+        let cases: Vec<(&str, Faults)> = vec![
+            (
+                "substitute resource in user/work right after ditto extraction",
+                Faults {
+                    substitute_work_resource_on_extract: true,
+                    ..Faults::default()
+                },
+            ),
+            (
+                "tamper executable in user/work and forge compare/signed-strip-0 = unsigned-strip-0",
+                Faults {
+                    tamper_executable_code_on_sign: true,
+                    forge_signed_strip_from_unsigned: true,
+                    ..Faults::default()
+                },
+            ),
+            (
+                "symlink user/out/signed.zip to private file",
+                Faults {
+                    replace_out_zip_with_symlink: Some(private_secret.clone()),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "symlink user/out directory to private directory",
+                Faults {
+                    replace_out_dir_with_symlink: Some(private_dir.path().to_path_buf()),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "hardlink user/out/signed.zip to external file",
+                Faults {
+                    replace_out_zip_with_hardlink: Some(private_secret.clone()),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "symlink user/compare/signed-strip-0 to private file",
+                Faults {
+                    replace_compare_strip_with_symlink: Some(private_secret.clone()),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "hardlink user/compare/signed-strip-0 to external file",
+                Faults {
+                    replace_compare_strip_with_hardlink: Some(private_secret.clone()),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "substitute resource in user/verify after re-extraction",
+                Faults {
+                    substitute_verify_resource_on_extract: true,
+                    ..Faults::default()
+                },
+            ),
+            (
+                "inject symlink to private file inside user/verify",
+                Faults {
+                    inject_verify_symlink: Some(private_secret.clone()),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "inject hardlink to external file inside user/verify",
+                Faults {
+                    inject_verify_hardlink: Some(private_secret.clone()),
+                    ..Faults::default()
+                },
+            ),
+        ];
+
+        for (label, faults) in cases {
+            let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+            let runner = FakeRunner::with_faults(faults);
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
+            assert_eq!(
+                err.code(),
+                error_code::VERIFY_FAILED,
+                "case {label}: got {err}"
+            );
+            assert!(
+                objects.out_bucket.borrow().is_empty(),
+                "substitution/link attack must never upload ({label})"
+            );
+            assert!(
+                !err.message().contains("PRIVATE-SECRET"),
+                "private file content must never leak ({label}): {err}"
+            );
+            let scratch = runner.observed_scratch.borrow().clone().expect("scratch");
+            assert!(
+                !scratch.exists(),
+                "temp workspace must be cleaned on failure ({label})"
+            );
+        }
+        assert_eq!(
+            fs::read(&private_secret).unwrap(),
+            b"PRIVATE-SECRET-DO-NOT-READ-OR-UPLOAD"
+        );
+    }
+
+    #[test]
+    fn maps_in_flight_bounded_command_cancellation_to_rpc_cancelled() {
+        // 1. Direct real `SystemToolRunner` + `ToolContext::run` regression: cancel a live running
+        // `BoundedCommand` subprocess mid-flight and verify it maps to `orbit_proto::rpc::cancelled()`
+        // rather than `failure_code`.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let runner = SystemToolRunner {
+            cancel: Some(Arc::clone(&cancel)),
+        };
+        let host = mini_root_host();
+        let user = host.primary_user.as_ref().unwrap();
+        let scratch = SigningScratch::new(None).unwrap();
+        let tools = ToolContext {
+            runner: &runner,
+            mode: PrivilegeMode::AlreadyPrimaryUser,
+            user,
+            tmp_dir: &scratch.tmp_dir,
+        };
+
+        let cancel_bg = Arc::clone(&cancel);
+        let started = Instant::now();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let direct_err = tools
+            .run(
+                sleep_binary_path(),
+                &["30"],
+                SIGN_TOOL_TIMEOUT,
+                error_code::SIGN_FAILED,
+                "codesign bundle",
+            )
+            .expect_err("in-flight command must abort on cancellation");
+        trigger.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancelled subprocess should stop promptly, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(direct_err.code(), orbit_proto::rpc::CANCELLED);
+        assert_eq!(direct_err, orbit_proto::rpc::cancelled());
+
+        // 2. End-to-end `run_with_controls` regression: an in-flight cancelled `BoundedCommand`
+        // during `codesign --force` propagates as `operation.cancelled` (not `SIGN_FAILED`),
+        // uploads nothing, and cleans up the workspace.
+        let zip = station_zip();
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let e2e_cancel = Arc::new(AtomicBool::new(false));
+        let objects = FakeObjects::with_input("sign-in-00000001", zip);
+        let fake_runner = FakeRunner::with_faults(Faults {
+            block_and_cancel_on_sign: Some(Arc::clone(&e2e_cancel)),
+            ..Faults::default()
+        });
+        let e2e_started = Instant::now();
+        let err = run_with_controls(
+            &mini_root_host(),
+            &objects,
+            &fake_runner,
+            &params,
+            &RunControls {
+                cancel: Some(e2e_cancel),
+                expires_at: None,
+            },
+        )
+        .expect_err("in-flight cancelled order must return operation.cancelled");
+        assert!(
+            e2e_started.elapsed() < Duration::from_secs(5),
+            "cancelled order should abort promptly, took {:?}",
+            e2e_started.elapsed()
+        );
+        assert_eq!(err.code(), orbit_proto::rpc::CANCELLED);
+        assert_eq!(err.message(), orbit_proto::rpc::cancelled().message());
+        assert!(objects.out_bucket.borrow().is_empty());
+        let observed = fake_runner
+            .observed_scratch
+            .borrow()
+            .clone()
+            .expect("scratch");
+        assert!(
+            !observed.exists(),
+            "temp workspace must be cleaned on cancel"
+        );
     }
 }
