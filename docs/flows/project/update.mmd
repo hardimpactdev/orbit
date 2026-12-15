@@ -28,7 +28,8 @@ sequenceDiagram
   Note over G: Validate update rules<br/>fields · type · code separation
   %%> Requirements:
   %%> - at least one updatable field (`422 project.update_required`)
-  %%> - cannot switch between `generic` and a repository type, and `generic` accepts only `name`, `code`, `instructions`, and `type: "generic"` (`422 validation.failed`)
+  %%> - a repository Project cannot become `generic`, and outside a conversion `generic` accepts only `name`, `code`, `instructions`, and `type: "generic"` (`422 validation.failed`)
+  %%> - a conversion from `generic` sends a repository `type`, `repository_url`, `source_access`, `default_branch`, and `root` together, each following the rules of `project:create`, and nothing else: a missing field, a repository field without a repository `type`, or any other field is refused (`422 validation.failed`), and `code` with a conversion is refused (`422 project.code_update_separate`)
   %%> - on repository Projects, `code` cannot be combined with source fields (`422 project.code_update_separate`); combining `code` with `name` or `instructions` is allowed
   %%> - `nested_fleet` is `null` or an object with `api` (the inner Gateway's `http://<private IPv4>:<port>`), `nodes` (1 to 15 inner node guests), optional `gateway` (its guest, default `gateway`), and optional `inner_size`, `memory` and `swap` (sizes such as `64GiB`), and nothing else (`422 validation.failed`); it names no command
   %%> - changing away from a package type while stored `root` is `.` requires a valid web `root`; `gh_cli` requires a `github.com` URL
@@ -44,6 +45,9 @@ sequenceDiagram
     G->>D: Check conflicts and save<br/>projects · reconcile sources when changed
     %%> What it does:
     %%> - checks uniqueness of changed `slug` (`409 project.slug_conflict`), `code` (`409 project.code_conflict`), and normalized `repository_identity` (`409 project.repository_identity_conflict`)
+    %%> - on a conversion from `generic`, refuses while the Project has an assigned node, an Instance in any state, or a task that has not ended (`409 project.type_in_use`); tasks are checked through the extension boundary in the same transaction whether or not the Tasks extension is enabled
+    %%> - a conversion changes only `type` and the four source fields: the Project keeps its ID, `slug`, `code`, `name`, `instructions`, Documents and their versions, ended task history, links, and extension settings
+    %%> - a refusal at any check saves nothing; repeating a conversion that succeeded is an ordinary update that changes nothing and returns the same Project
     %%> - saves the updated Project row in one transaction, and its `nested_fleet` setting in its own row; the Project's plain Instances stay plain whatever it says (only a staged default and the copies of a nested default are nested); a change applies at their next fleet phase, and clearing it is refused while a nested Instance needs it (`409 project.nested_fleet_in_use`)
     %%> Not included:
     %%> - no Git remote read, no node contact, no Operation; reconciling Instances on a source change is not built, so a change running Instances would have to follow is refused while they exist (`409 route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`)

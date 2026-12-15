@@ -254,6 +254,19 @@ impl Extension for Tasks {
             Ok(())
         })
     }
+
+    /// A Project's ended tasks and settings carry over to the repository Project; open tasks hold it.
+    fn converting_project(&self, project: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            if store::open_tasks(project).await? > 0 {
+                return Err(Refusal::conflict(
+                    "project.type_in_use",
+                    "The Project still has tasks that have not ended. Cancel or complete them before converting it.",
+                ));
+            }
+            Ok(())
+        })
+    }
 }
 
 /// Adds the tasks extension to the Gateway's registry.
