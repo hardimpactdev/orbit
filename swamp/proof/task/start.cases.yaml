@@ -1,11 +1,26 @@
 # Tasks extension `task:start` (`tasks.provision`): a start requested while the Project's default refreshes its seed
 # waits on the task record without holding a lock, and resumes with the same reserved copy once the deploy succeeds.
+# An interactive task of a web Project starts on a restricted Linux copy with a private preview: on the default's node,
+# or on a named destination only when core finds a ready replica there; it never falls back to another node.
 command: task:start
 chart: task/start
 target: gateway
 sources: [gateway, app-dev]
 baseline: [operations]
 parallel: 1
+
+batches:
+  web-task-start:
+    summary: >-
+      Clean clone with app-dev and app-prod enrolled, both in the app-dev role, so app-prod is an eligible Linux host
+      that holds no replica of the default.
+    budget_seconds: 3600
+    setup:
+      - node_enroll:
+          nodes: [app-dev, app-prod]
+          roles:
+            app-dev: [app-dev]
+            app-prod: [app-dev]
 
 cases:
   - id: start-waits-for-default-refresh-and-resumes
@@ -264,5 +279,298 @@ cases:
                 request: none
                 json:
                   - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.start_waiting, is_null: true}
+
+  - id: interactive-web-start-refuses-a-destination-without-a-ready-replica
+    batch: web-task-start
+    exclusive: true
+    timeout: 1200
+    covers:
+      - "an interactive web start whose destination holds no replica of the default fails tasks.provision with instance.default_elsewhere: no wait, no copy, no Route and no other node"
+      - "the destination is recorded with the reservation: a retry naming another node is refused 409 tasks.destination_conflict (details.node names the recorded one), and a retry without one asks for the recorded node again"
+    summary: >-
+      Start an interactive web task on app-prod, an app-dev host without a replica, and see it refused without falling
+      back to the default's node, then see retries keep the recorded destination.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - task_fixture: {as: placed, project_id: "${proj.id}", title: Proof web start on a node without a replica, mode: interactive}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${placed.id}/start"
+              body: {destination: {node: app-prod}}
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+                operation:
+                  - {path: status, equals: failed}
+                  - {path: error_code, equals: instance.default_elsewhere}
+          - api:
+              method: POST
+              path: "tasks/${placed.id}/start"
+              body: {destination: {node: app-dev}}
+              expect:
+                status: 409
+                code: tasks.destination_conflict
+                request: none
+                json:
+                  - {path: error.details.node, equals: app-prod}
+          - api:
+              method: POST
+              path: "tasks/${placed.id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: failed}
+                  - {path: error_code, equals: instance.default_elsewhere}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${placed.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.start_waiting, is_null: true}
+                  - {path: data.interactive.preview, is_null: true}
+          - api:
+              method: GET
+              path: instances
+              query: {project: "${proj.slug}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 1}
+                  - {path: data.0.id, equals: "${def.id}"}
+          - api:
+              method: GET
+              path: routes
+              query: {node: app-prod}
+              expect: {status: 200, request: none, json: [{path: data, len: 0}]}
+          - api:
+              method: GET
+              path: operations
+              query: {kind: instance.create, status: running}
+              expect: {status: 200, request: none, json: [{path: data, len: 0}]}
+
+  - id: interactive-web-start-waits-for-the-default-refresh-and-resumes-with-its-preview
+    batch: web-task-start
+    exclusive: true
+    timeout: 1500
+    covers:
+      - "an interactive web start while the default deploys waits with instance.default_seed_in_flight; no copy, Route or preview exists while it waits"
+      - "after the deploy succeeds, the task-bound resume clones the reserved copy on the default's node and records its private preview"
+      - "the preview's Route is private, active and the copy's own; its HTTPS URL serves the copy's working tree"
+    summary: >-
+      Hold the default's deploy by pausing the app-dev agent, start an interactive web task and see it wait, release
+      the agent, and wait on the task until its start resumed into its own copy with a working private preview.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - task_fixture: {as: waiting, project_id: "${proj.id}", title: Proof waiting web start, mode: interactive}
+    stages:
+      - act:
+          - agent_pause: {on: app-dev, paused: true}
+          - api:
+              method: POST
+              path: "instances/${def.id}/deploy"
+              save: {data.id: deploy_op}
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: instance.deploy}
+          - api:
+              method: POST
+              path: "tasks/${waiting.id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.task_id, equals: "${waiting.id}"}
+                  - {path: result.waiting.code, equals: instance.default_seed_in_flight}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${waiting.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.start_waiting.code, equals: instance.default_seed_in_flight}
+                  - {path: data.interactive.preview, is_null: true}
+          - api:
+              method: GET
+              path: instances
+              query: {project: "${proj.slug}"}
+              expect: {status: 200, request: none, json: [{path: data, len: 1}]}
+      - act:
+          - agent_pause: {on: app-dev, paused: false}
+          - api:
+              method: GET
+              path: "operations/${deploy_op}"
+              operation_seconds: 600
+              expect:
+                status: 200
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${waiting.id}"
+              until_seconds: 900
+              save:
+                data.instance_id: copy_id
+                data.interactive.preview.url: preview_url
+              expect:
+                status: 200
+                json:
+                  - {path: data.start_waiting, is_null: true}
+                  - {path: data.instance_id, not_null: true}
+                  - {path: data.interactive.preview.node, equals: app-dev}
+                  - {path: data.interactive.preview.url, matches: "^https://task-${waiting.id}-[0-9a-f-]+\\.[a-z0-9.-]+$"}
+        expect:
+          - api:
+              method: GET
+              path: "instances/${copy_id}"
+              save: {data.container: copy_container}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, contains: "task-${waiting.id}-"}
+                  - {path: data.node, equals: app-dev}
+                  - {path: data.status, equals: active}
+          - api:
+              method: GET
+              path: routes
+              query: {instance: "${copy_id}"}
+              save: {data.0.domain: preview_domain}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 1}
+                  - {path: data.0.publication, equals: private}
+                  - {path: data.0.status, equals: active}
+                  - {path: data.0.node, equals: app-dev}
+          # A file written into the copy's checkout (not the default's) is what its preview serves.
+          - node_sh:
+              on: app-dev
+              timeout: 90
+              cmd: |
+                test 'https://${preview_domain}' = '${preview_url}' && echo preview-owned
+                incus exec --project orbit-instances '${copy_container}' -- sh -c \
+                  'mkdir -p /srv/workspace/public && echo orbit-proof-copy-only > /srv/workspace/public/orbit-proof.html'
+                curl --fail --silent --show-error --noproxy '*' --max-time 30 \
+                  --cacert /var/lib/orbit/caddy/orbit-ca/root.crt \
+                  --resolve '${preview_domain}:443:127.0.0.1' 'https://${preview_domain}/orbit-proof.html'
+              contains: [preview-owned, orbit-proof-copy-only]
+
+  - id: interactive-web-start-on-a-ready-replica-and-through-its-refresh
+    batch: web-task-start
+    pending: "Requires a second same-Cluster app-dev node (app-dev-2) with a direct LAN path for the default's replica. The fan-out clone has one."
+    exclusive: true
+    timeout: 7200
+    covers:
+      - "an interactive web start with destination app-dev-2, which holds a current enabled verified ready replica in the default's Cluster, copies there and records the preview on app-dev-2"
+      - "while that replica refreshes after a deploy of the default, a start placed on app-dev-2 waits with instance.default_seed_in_flight (replica_refreshing), keeps its node and resumes there when the refresh ends"
+      - "after the replica is disabled, a start placed on app-dev-2 fails instance.default_elsewhere without waiting or falling back"
+    summary: >-
+      Replicate the web default to app-dev-2, start one task there, deploy the default and see a second start wait for
+      the refresh and resume on the same node, then disable the replica and see a third start refused.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - task_fixture: {as: ready, project_id: "${proj.id}", title: Proof web start on a ready replica, mode: interactive}
+      - task_fixture: {as: refreshing, project_id: "${proj.id}", title: Proof web start through a refresh, mode: interactive}
+      - task_fixture: {as: disabled, project_id: "${proj.id}", title: Proof web start on a disabled replica, mode: interactive}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "instances/${def.id}/replicas"
+              body: {destination: app-dev-2, enabled: true}
+              operation_seconds: 5400
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+          - api:
+              method: POST
+              path: "tasks/${ready.id}/start"
+              body: {destination: {node: app-dev-2}}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.preview_url, not_null: true}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${ready.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.interactive.preview.node, equals: app-dev-2}
+      - act:
+          - api:
+              method: POST
+              path: "instances/${def.id}/deploy"
+              operation_seconds: 900
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+          - api:
+              method: POST
+              path: "tasks/${refreshing.id}/start"
+              body: {destination: {node: app-dev-2}}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.waiting.code, equals: instance.default_seed_in_flight}
+          - api:
+              method: GET
+              path: "tasks/${refreshing.id}"
+              until_seconds: 5400
+              expect:
+                status: 200
+                json:
+                  - {path: data.start_waiting, is_null: true}
+                  - {path: data.interactive.preview.node, equals: app-dev-2}
+        expect: []
+      - act:
+          - api:
+              method: POST
+              path: "instances/${def.id}/replicas"
+              body: {destination: app-dev-2, enabled: false}
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+          - api:
+              method: POST
+              path: "tasks/${disabled.id}/start"
+              body: {destination: {node: app-dev-2}}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: failed}
+                  - {path: error_code, equals: instance.default_elsewhere}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${disabled.id}"
+              expect:
+                status: 200
+                request: none
+                json:
                   - {path: data.instance_id, is_null: true}
                   - {path: data.start_waiting, is_null: true}

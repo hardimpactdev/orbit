@@ -700,7 +700,7 @@ TASK_BRIEF = ('**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It work
     'task_fixture',
     ('setup',),
     {'as', 'project_id'},
-    {'title', 'mode'},
+    {'title', 'mode', 'brief'},
     lock='global',
     binds=lambda args: (f"{args['as']}.id",),
 )
@@ -710,7 +710,7 @@ def task_fixture(run, args):
         'project_id': args['project_id'],
         'title': str(args.get('title') or f"Proof {args['as']}"),
         'status': 'todo',
-        'brief': TASK_BRIEF,
+        'brief': str(args.get('brief') or TASK_BRIEF),
         'deliverables': [{'id': 'tests', 'type': 'command', 'description': 'Tests pass.', 'command': 'true'}],
     }
     if args.get('mode'):
@@ -1128,3 +1128,4 @@ import step_ops.slice4  # noqa: E402, F401
 
 import step_ops.slice5  # noqa: E402, F401
 import step_ops.process_egress  # noqa: E402, F401
+import step_ops.scripted_model  # noqa: E402, F401

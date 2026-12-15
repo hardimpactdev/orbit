@@ -1,11 +1,26 @@
 # Explicit interactive finish (`task:finish`, POST /api/v1/tasks/{task}/finish):
-# enforces interactive opt-in, unstarted/ended guards, and clean cancellation of interactive tasks.
+# enforces interactive opt-in, unstarted/ended guards, and clean cancellation of interactive tasks; an interactive web
+# task's Finish hands its latest candidate to the check and independent review and, under review_before_pr, holds it
+# without publication, and its cancel removes the copy, its private preview Route and the preview.
 command: task:finish
 chart: task/finish
 target: gateway
 sources: [gateway, app-dev, app-prod]
 baseline: [operations]
 parallel: 1
+
+batches:
+  web-task-finish:
+    summary: >-
+      Clean clone with app-dev (app-dev role) and app-prod (app-prod role) enrolled, for one interactive web task whose
+      implementer and reviewer work through the scripted provider.
+    budget_seconds: 3600
+    setup:
+      - node_enroll:
+          nodes: [app-dev, app-prod]
+          roles:
+            app-dev: [app-dev]
+            app-prod: [app-prod]
 
 cases:
   - id: interactive-finish-guards-and-cancel-transition
@@ -84,3 +99,281 @@ cases:
               method: POST
               path: "tasks/${interactive_id}/finish"
               expect: {status: 409, code: tasks.not_finishable, request: none}
+
+  - id: interactive-web-finish-holds-the-reviewed-candidate-and-cancel-removes-the-preview
+    batch: web-task-finish
+    exclusive: true
+    timeout: 3600
+    covers:
+      - "task:finish while the first turn of an interactive web task works is refused 409 (tasks.turn_in_progress or tasks.dispatch_unacknowledged) and starts nothing"
+      - "after two turns (markers A and B), task:finish hands the latest candidate (B's commit) to tasks.check and an independent review"
+      - "under the default review_before_pr policy the approved task waits in waiting_for_review with no tasks.publish: Finish pushes, opens and merges nothing"
+      - "once finishing, task:turn is refused 409 tasks.already_finishing; a repeated task:finish answers already_finishing with the same candidate"
+      - "the copy and its private preview stay through check and review and serve A and B"
+      - "task:cancel destroys the copy and its container, withdraws its private Route and ends the preview; the default stays"
+    summary: >-
+      Hold an interactive web task's first turn to see an early Finish refused, add marker B, Finish and wait for the
+      reviewed candidate to be held without publication, then cancel and see the copy, Route and preview gone.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - model_stub:
+          as: model
+          rules:
+            # The reviewer's prompt carries the brief too, so its rule comes first.
+            - id: review
+              when: "Independently review checked commit (?P<commit>[0-9a-f]{40})"
+              run: |
+                set -eu
+                cd /srv/workspace
+                git show '{{commit}}:public/orbit-proof.html' | grep -q orbit-proof-marker-A
+                git show '{{commit}}:public/orbit-proof.html' | grep -q orbit-proof-marker-B
+                printf '{"verdict":"approved","commit":"%s","blocking_findings":[],"title":"Add the proof markers","body":"Synthetic proof edit."}' '{{commit}}' | ~/.orbit/orbit-receipt '{{RUN_ID}}'
+            - id: edit-b
+              when: PROOF-EDIT-B
+              run: |
+                set -eu
+                cd /srv/workspace
+                grep -q orbit-proof-marker-A public/orbit-proof.html
+                echo '<p>orbit-proof-marker-B</p>' >> public/orbit-proof.html
+                git add public/orbit-proof.html
+                git -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker B'
+                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker B","status":"passed"}],"verification_summary":"Marker B is beside marker A."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{RUN_ID}}'
+            # The first turn holds until the proof releases it, so the early Finish meets a working turn.
+            - id: edit-a
+              when: PROOF-EDIT-A
+              run: |
+                set -eu
+                cd /srv/workspace
+                for attempt in $(seq 1 100); do test -e .git/orbit-proof-release && break; sleep 1; done
+                test -e .git/orbit-proof-release
+                mkdir -p public
+                echo '<p>orbit-proof-marker-A</p>' > public/orbit-proof.html
+                git add public/orbit-proof.html
+                git -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker A'
+                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker A","status":"passed"}],"verification_summary":"Marker A is on the proof page."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{RUN_ID}}'
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${model.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect:
+            status: 200
+            json:
+              - {path: data.enabled, equals: true}
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - task_fixture:
+          as: web
+          project_id: "${proj.id}"
+          title: Proof interactive web finish
+          mode: interactive
+          brief: |
+            **Problem:**
+            - The proof page lacks PROOF-EDIT-A.
+
+            **Expected outcome:**
+            - The private preview serves the proof page with marker A.
+
+            **Guardrails:**
+            - Must hold: only public/orbit-proof.html changes; nothing is pushed or published.
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/start"
+              save:
+                operation.result.preview_url: preview_url
+                operation.result.instance_id: copy_id
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.preview_url, not_null: true}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/finish"
+              expect: {status: 409, code: [tasks.turn_in_progress, tasks.dispatch_unacknowledged], request: none}
+          - api:
+              method: GET
+              path: "instances/${copy_id}"
+              save: {data.container: copy_container}
+              expect: {status: 200, request: none, json: [{path: data.status, equals: active}]}
+          - node_sh:
+              on: app-dev
+              cmd: incus exec --project orbit-instances '${copy_container}' -- touch /srv/workspace/.git/orbit-proof-release
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 1}
+                  - {path: data.interactive.candidate_commit, not_null: true}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body: {prompt: "PROOF-EDIT-B: add marker B beside marker A on the proof page."}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.deduplicated, equals: false}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              save: {data.interactive.candidate_commit: commit_b}
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 2}
+                  - {path: data.interactive.ready_to_finish, equals: true}
+        expect:
+          - api:
+              method: GET
+              path: operations
+              query: {kind: tasks.check}
+              expect: {status: 200, request: none, json: [{path: data, len: 0}]}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/finish"
+              save: {operation.result.check_operation_id: check_op}
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.finish}
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.candidate_commit, equals: "${commit_b}"}
+                  - {path: result.already_finishing, equals: false}
+                  - {path: result.check_operation_id, not_null: true}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body: {prompt: "PROOF-EDIT-C: a late edit after Finish."}
+              expect: {status: 409, code: tasks.already_finishing, request: none}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 1500
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: waiting_for_review}
+                  - {path: data.interactive.phase, equals: finishing}
+                  - {path: data.interactive.candidate_commit, equals: "${commit_b}"}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/finish"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.already_finishing, equals: true}
+                  - {path: result.candidate_commit, equals: "${commit_b}"}
+        expect:
+          - api:
+              method: GET
+              path: "operations/${check_op}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.kind, equals: tasks.check}
+                  - {path: data.status, equals: succeeded}
+          # review_before_pr: no publication, so no push and no pull request (this batch runs no other task).
+          - api:
+              method: GET
+              path: operations
+              query: {kind: tasks.publish}
+              expect: {status: 200, request: none, json: [{path: data, len: 0}]}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.instance_id, equals: "${copy_id}"}
+                  - {path: data.interactive.preview.url, equals: "${preview_url}"}
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/requests'
+              contains: ['"review": 1', '"edit-b": 1', '"edit-a": 1']
+          - api:
+              method: GET
+              path: routes
+              query: {instance: "${copy_id}"}
+              save: {data.0.domain: preview_domain}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 1}
+                  - {path: data.0.publication, equals: private}
+                  - {path: data.0.status, equals: active}
+          - node_sh:
+              on: app-dev
+              timeout: 60
+              cmd: |
+                curl --fail --silent --show-error --noproxy '*' --max-time 30 \
+                  --cacert /var/lib/orbit/caddy/orbit-ca/root.crt \
+                  --resolve '${preview_domain}:443:127.0.0.1' 'https://${preview_domain}/orbit-proof.html'
+              contains: [orbit-proof-marker-A, orbit-proof-marker-B]
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/cancel"
+              operation_seconds: 300
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.interactive.phase, equals: ended}
+                  - {path: data.interactive.preview, is_null: true}
+          - api:
+              method: GET
+              path: "instances/${copy_id}"
+              expect: {status: 404, request: none}
+          - api:
+              method: GET
+              path: routes
+              query: {instance: "${copy_id}"}
+              expect: {status: 200, request: none, json: [{path: data, len: 0}]}
+          - api:
+              method: GET
+              path: instances
+              query: {project: "${proj.slug}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 1}
+                  - {path: data.0.id, equals: "${def.id}"}
+          - node_sh:
+              on: app-dev
+              timeout: 60
+              cmd: |
+                incus info --project orbit-instances '${copy_container}' >/dev/null 2>&1 || echo container-gone
+                curl --fail --silent --noproxy '*' --max-time 15 \
+                  --cacert /var/lib/orbit/caddy/orbit-ca/root.crt \
+                  --resolve '${preview_domain}:443:127.0.0.1' 'https://${preview_domain}/orbit-proof.html' || echo preview-gone
+              contains: [container-gone, preview-gone]
+              lacks: [orbit-proof-marker-A]
