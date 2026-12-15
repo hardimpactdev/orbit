@@ -25,6 +25,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{TimeDelta, Utc};
 use orbit_agent::scaleset_runner::{self, FINGERPRINT_KEY, IncusTarget};
 use orbit_gateway_core::db::scaleset::{self as sdb, NewProofRecord, Phase};
+use orbit_gateway_projects::github::scaleset::{
+    PRIVATE_PROOF_ACTOR, PRIVATE_PROOF_APP_ID, PRIVATE_PROOF_EVENT, PRIVATE_PROOF_GIT_REF,
+    PRIVATE_PROOF_HEAD_SHA, PRIVATE_PROOF_INSTALLATION_ID, PRIVATE_PROOF_JOB_NAME,
+    PRIVATE_PROOF_NODE, PRIVATE_PROOF_ORGANIZATION, PRIVATE_PROOF_ORGANIZATION_ID,
+    PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_REPOSITORY_ID, PRIVATE_PROOF_REPOSITORY_NAME,
+    PRIVATE_PROOF_RUN_ATTEMPT, PRIVATE_PROOF_SCALE_SET_NAME, PRIVATE_PROOF_WORKFLOW_PATH,
+};
 use orbit_incus::OutputCancel;
 use orbit_incus::fake::{ExecReply, Fake};
 use orbit_proto::action;
@@ -63,8 +70,10 @@ const SCALE_SET_NAME: &str = "orbit-ci-proof-set-1";
 // Distinct canary secrets that must NEVER appear in HTTP responses, SQLite tables, wire orders,
 // Incus calls, or captured tracing logs.
 const CANARY_ORG_TOKEN: &str = "ghs_scaleset_org_runner_secret_canary_7711";
+const CANARY_REPO_ADMIN_TOKEN: &str = "ghs_scaleset_repo_admin_secret_canary_1122";
 const CANARY_ACTIONS_READ_TOKEN: &str = "ghs_scaleset_repo_read_secret_canary_8822";
 const CANARY_REGISTRATION_TOKEN: &str = "A_RUNNER_REG_TOKEN_CANARY_5544332211";
+const CANARY_REPO_REG_TOKEN: &str = "A_REPO_RUNNER_REG_TOKEN_CANARY_6655443322";
 const CANARY_ADMIN_SIG: &str = "actions_admin_jwt_secret_canary_9933";
 const CANARY_QUEUE_TOKEN: &str = "actions_queue_session_secret_canary_4455";
 const CANARY_QUEUE_TOKEN_REFRESHED: &str = "actions_queue_session_refreshed_canary_6688";
@@ -81,8 +90,10 @@ fn all_canaries() -> Vec<&'static str> {
     vec![
         "BEGIN RSA PRIVATE KEY",
         CANARY_ORG_TOKEN,
+        CANARY_REPO_ADMIN_TOKEN,
         CANARY_ACTIONS_READ_TOKEN,
         CANARY_REGISTRATION_TOKEN,
+        CANARY_REPO_REG_TOKEN,
         CANARY_ADMIN_SIG,
         CANARY_QUEUE_TOKEN,
         CANARY_QUEUE_TOKEN_REFRESHED,
@@ -150,6 +161,16 @@ struct MockGitHubState {
     emit_utf8_bom: bool,
     expire_first_acquire_once: bool,
     fail_delete_scale_set: bool,
+    fail_get_scale_set_by_id: bool,
+    omit_runner_scale_set_id_on_get: bool,
+    repo_installation_redirect: bool,
+    repo_metadata_redirect: bool,
+    access_tokens_redirect: bool,
+    repo_reg_token_redirect: bool,
+    private_repo_response: Value,
+    repo_token_override_selection: Option<String>,
+    repo_token_override_repositories: Option<Value>,
+    repo_token_override_permissions: Option<Value>,
     run_response: Value,
     jobs_response: Value,
     next_scale_set_id: i64,
@@ -163,7 +184,11 @@ struct MockGitHubState {
     jit_configs_minted: usize,
     removed_runners: Vec<i64>,
     org_token_requests: Vec<Value>,
+    org_installation_calls: usize,
+    repo_installation_calls: usize,
+    repo_metadata_calls: usize,
     registration_token_calls: usize,
+    repo_registration_token_calls: usize,
     runner_registration_calls: usize,
     runner_registration_bodies: Vec<Value>,
     session_refreshes: usize,
@@ -193,6 +218,16 @@ impl MockGitHubState {
             emit_utf8_bom: false,
             expire_first_acquire_once: false,
             fail_delete_scale_set: false,
+            fail_get_scale_set_by_id: false,
+            omit_runner_scale_set_id_on_get: false,
+            repo_installation_redirect: false,
+            repo_metadata_redirect: false,
+            access_tokens_redirect: false,
+            repo_reg_token_redirect: false,
+            private_repo_response: default_private_repo_response(),
+            repo_token_override_selection: None,
+            repo_token_override_repositories: None,
+            repo_token_override_permissions: None,
             run_response: default_run_response(),
             jobs_response: default_jobs_response(),
             next_scale_set_id: 100,
@@ -206,7 +241,11 @@ impl MockGitHubState {
             jit_configs_minted: 0,
             removed_runners: Vec::new(),
             org_token_requests: Vec::new(),
+            org_installation_calls: 0,
+            repo_installation_calls: 0,
+            repo_metadata_calls: 0,
             registration_token_calls: 0,
+            repo_registration_token_calls: 0,
             runner_registration_calls: 0,
             runner_registration_bodies: Vec::new(),
             session_refreshes: 0,
@@ -238,6 +277,23 @@ impl MockGitHubState {
             .values()
             .any(|s| !s.deleted && s.active_token == token)
     }
+}
+
+fn default_private_repo_response() -> Value {
+    json!({
+        "id": PRIVATE_PROOF_REPOSITORY_ID,
+        "name": PRIVATE_PROOF_REPOSITORY_NAME,
+        "full_name": PRIVATE_PROOF_REPOSITORY,
+        "private": true,
+        "visibility": "private",
+        "archived": false,
+        "disabled": false,
+        "owner": {
+            "id": PRIVATE_PROOF_ORGANIZATION_ID,
+            "login": PRIVATE_PROOF_ORGANIZATION,
+            "type": "Organization"
+        }
+    })
 }
 
 fn default_run_response() -> Value {
@@ -341,15 +397,25 @@ impl SyntheticGitHub {
         let router = Router::new()
             .route("/orgs/{org}/installation", get(gh_org_installation))
             .route(
+                "/repos/{owner}/{repo}/installation",
+                get(gh_repo_installation),
+            )
+            .route("/repos/{owner}/{repo}", get(gh_repo_metadata))
+            .route(
                 "/app/installations/{id}/access_tokens",
                 post(gh_access_tokens),
             )
             // Official actions/scaleset v0.5.0 two-step registration:
-            // 1. POST /orgs/{org}/actions/runners/registration-token (Bearer org token -> 201)
-            // 2. POST /actions/runner-registration (RemoteAuth reg token + web org URL + runner_event=register)
+            // 1. POST /orgs/{org}/actions/runners/registration-token (org) OR
+            //    POST /repos/{owner}/{repo}/actions/runners/registration-token (repo)
+            // 2. POST /actions/runner-registration (RemoteAuth reg token + web org/repo URL + runner_event=register)
             .route(
                 "/orgs/{org}/actions/runners/registration-token",
                 post(gh_runner_registration_token),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runners/registration-token",
+                post(gh_repo_runner_registration_token),
             )
             .route(
                 "/actions/runner-registration",
@@ -440,11 +506,13 @@ async fn gh_org_installation(
     if jwt.split('.').count() != 3 {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let st = mock.lock().unwrap();
+    let mut st = mock.lock().unwrap();
+    st.org_installation_calls += 1;
     Ok(Json(json!({
         "id": st.installation_id,
         "app_id": st.installation_app_id,
         "account": {
+            "id": PRIVATE_PROOF_ORGANIZATION_ID,
             "login": st.installation_org,
             "type": "Organization"
         },
@@ -457,22 +525,129 @@ async fn gh_org_installation(
     })))
 }
 
-async fn gh_access_tokens(
+async fn gh_repo_installation(
     State(mock): State<SharedMock>,
-    Path(id): Path<i64>,
+    Path((owner, repo)): Path<(String, String)>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Result<(StatusCode, Json<Value>), StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     let jwt = bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     if jwt.split('.').count() != 3 {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let mut st = mock.lock().unwrap();
+    st.repo_installation_calls += 1;
+    if st.repo_installation_redirect {
+        return Ok((
+            StatusCode::MOVED_PERMANENTLY,
+            [("location", "https://evil.example")],
+        )
+            .into_response());
+    }
+    if !owner.eq_ignore_ascii_case(PRIVATE_PROOF_ORGANIZATION)
+        || !repo.eq_ignore_ascii_case(PRIVATE_PROOF_REPOSITORY_NAME)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(json!({
+        "id": st.installation_id,
+        "app_id": st.installation_app_id,
+        "account": {
+            "id": PRIVATE_PROOF_ORGANIZATION_ID,
+            "login": st.installation_org,
+            "type": "Organization"
+        },
+        "suspended_at": if st.installation_suspended {
+            json!("2026-01-01T00:00:00Z")
+        } else {
+            Value::Null
+        },
+        "permissions": st.installation_permissions
+    }))
+    .into_response())
+}
+
+async fn gh_repo_metadata(
+    State(mock): State<SharedMock>,
+    Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<axum::response::Response, StatusCode> {
+    if !matches!(
+        bearer_token(&headers),
+        Some(CANARY_REPO_ADMIN_TOKEN | CANARY_ACTIONS_READ_TOKEN)
+    ) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let mut st = mock.lock().unwrap();
+    st.repo_metadata_calls += 1;
+    if st.repo_metadata_redirect {
+        return Ok((StatusCode::FOUND, [("location", "https://evil.example")]).into_response());
+    }
+    if !owner.eq_ignore_ascii_case(PRIVATE_PROOF_ORGANIZATION)
+        || !repo.eq_ignore_ascii_case(PRIVATE_PROOF_REPOSITORY_NAME)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(st.private_repo_response.clone()).into_response())
+}
+
+async fn gh_access_tokens(
+    State(mock): State<SharedMock>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<axum::response::Response, StatusCode> {
+    let jwt = bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if jwt.split('.').count() != 3 {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let mut st = mock.lock().unwrap();
+    if st.access_tokens_redirect {
+        return Ok((
+            StatusCode::TEMPORARY_REDIRECT,
+            [("location", "https://evil.example")],
+        )
+            .into_response());
+    }
     if id != st.installation_id {
         return Err(StatusCode::NOT_FOUND);
     }
     st.org_token_requests.push(body.clone());
     let expires = (Utc::now() + TimeDelta::seconds(st.org_token_expiry_offset_secs)).to_rfc3339();
+    if body.get("repository_ids").is_some() {
+        let is_repo_admin = body["permissions"]["administration"] == "write";
+        let token = if is_repo_admin {
+            CANARY_REPO_ADMIN_TOKEN
+        } else {
+            CANARY_ACTIONS_READ_TOKEN
+        };
+        let permissions = st
+            .repo_token_override_permissions
+            .clone()
+            .unwrap_or_else(|| {
+                let mut map = body["permissions"].as_object().cloned().unwrap_or_default();
+                map.insert("metadata".to_owned(), json!("read"));
+                Value::Object(map)
+            });
+        let selection = st
+            .repo_token_override_selection
+            .clone()
+            .unwrap_or_else(|| "selected".to_owned());
+        let repositories = st
+            .repo_token_override_repositories
+            .clone()
+            .unwrap_or_else(|| json!([st.private_repo_response.clone()]));
+        return Ok((
+            StatusCode::CREATED,
+            Json(json!({
+                "token": token,
+                "expires_at": expires,
+                "permissions": permissions,
+                "repository_selection": selection,
+                "repositories": repositories
+            })),
+        )
+            .into_response());
+    }
     let is_org_runner = body["permissions"]["organization_self_hosted_runners"] == "write";
     let token = if is_org_runner {
         CANARY_ORG_TOKEN
@@ -493,7 +668,8 @@ async fn gh_access_tokens(
             "expires_at": expires,
             "permissions": permissions
         })),
-    ))
+    )
+        .into_response())
 }
 
 async fn gh_runner_registration_token(
@@ -519,17 +695,51 @@ async fn gh_runner_registration_token(
     ))
 }
 
+async fn gh_repo_runner_registration_token(
+    State(mock): State<SharedMock>,
+    Path((owner, repo)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<axum::response::Response, StatusCode> {
+    if bearer_token(&headers) != Some(CANARY_REPO_ADMIN_TOKEN) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let mut st = mock.lock().unwrap();
+    if st.repo_reg_token_redirect {
+        return Ok((StatusCode::FOUND, [("location", "https://evil.example")]).into_response());
+    }
+    if !owner.eq_ignore_ascii_case(PRIVATE_PROOF_ORGANIZATION)
+        || !repo.eq_ignore_ascii_case(PRIVATE_PROOF_REPOSITORY_NAME)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    st.repo_registration_token_calls += 1;
+    let expires = (Utc::now() + TimeDelta::seconds(st.org_token_expiry_offset_secs)).to_rfc3339();
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "token": CANARY_REPO_REG_TOKEN,
+            "expires_at": expires
+        })),
+    )
+        .into_response())
+}
+
 async fn gh_actions_runner_registration(
     State(mock): State<SharedMock>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<axum::response::Response, StatusCode> {
-    // Must use RemoteAuth <registration_token>, NEVER Bearer!
-    if remote_auth_token(&headers) != Some(CANARY_REGISTRATION_TOKEN) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
     let mut st = mock.lock().unwrap();
-    let expected_url = format!("{}/{}", st.base_url, st.installation_org);
+    let expected_url = match remote_auth_token(&headers) {
+        Some(CANARY_REGISTRATION_TOKEN) => format!("{}/{}", st.base_url, st.installation_org),
+        Some(CANARY_REPO_REG_TOKEN) => {
+            format!(
+                "{}/{}/{}",
+                st.base_url, PRIVATE_PROOF_ORGANIZATION, PRIVATE_PROOF_REPOSITORY_NAME
+            )
+        }
+        _ => return Err(StatusCode::UNAUTHORIZED),
+    };
     if body["url"].as_str() != Some(expected_url.as_str())
         || body["runner_event"].as_str() != Some("register")
     {
@@ -627,6 +837,9 @@ async fn ss_get_by_id(
     }
     if q.get("api-version").map(String::as_str) != Some("6.0-preview") {
         return Err(StatusCode::BAD_REQUEST);
+    }
+    if st.fail_get_scale_set_by_id {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
     let Some(set) = st.scale_sets.get(&id).filter(|s| !s.deleted) else {
         return Err(StatusCode::NOT_FOUND);
@@ -968,6 +1181,12 @@ async fn ss_get_runner(
     let Some(runner) = st.runners.get(&runner_id).filter(|r| !r.deleted) else {
         return Err(StatusCode::NOT_FOUND);
     };
+    if st.omit_runner_scale_set_id_on_get {
+        return Ok(Json(json!({
+            "id": runner.id,
+            "name": runner.name
+        })));
+    }
     Ok(Json(json!({
         "id": runner.id,
         "name": runner.name,
@@ -3001,6 +3220,926 @@ async fn runner_exit_zero_without_authoritative_successful_completion_fails_clos
             assert!(st.all_owned_sessions_deleted());
             assert!(st.all_created_scale_sets_deleted());
             assert_eq!(st.removed_runners, vec![500]);
+        })
+        .await;
+    }
+}
+
+const PRIVATE_QUEUE_JOB_ID: &str = "11111111-2222-3333-4444-555555555555";
+
+fn configure_private_mock(gh: &SyntheticGitHub) {
+    let mut st = gh.state.lock().unwrap();
+    st.installation_app_id = PRIVATE_PROOF_APP_ID;
+    st.installation_id = PRIVATE_PROOF_INSTALLATION_ID;
+    st.installation_org = PRIVATE_PROOF_ORGANIZATION.to_owned();
+    st.installation_permissions = json!({
+        "administration": "write",
+        "actions": "read"
+    });
+    st.private_repo_response = default_private_repo_response();
+    st.run_response = json!({
+        "id": WORKFLOW_RUN_ID,
+        "run_attempt": PRIVATE_PROOF_RUN_ATTEMPT,
+        "event": PRIVATE_PROOF_EVENT,
+        "actor": { "login": PRIVATE_PROOF_ACTOR },
+        "triggering_actor": { "login": PRIVATE_PROOF_ACTOR },
+        "path": PRIVATE_PROOF_WORKFLOW_PATH,
+        "head_branch": "main",
+        "head_sha": PRIVATE_PROOF_HEAD_SHA,
+        "status": "queued",
+        "repository": {
+            "id": PRIVATE_PROOF_REPOSITORY_ID,
+            "full_name": PRIVATE_PROOF_REPOSITORY,
+            "private": true,
+            "visibility": "private",
+            "owner": {
+                "id": PRIVATE_PROOF_ORGANIZATION_ID,
+                "login": PRIVATE_PROOF_ORGANIZATION
+            }
+        },
+        "head_repository": {
+            "id": PRIVATE_PROOF_REPOSITORY_ID,
+            "full_name": PRIVATE_PROOF_REPOSITORY,
+            "private": true,
+            "visibility": "private",
+            "owner": {
+                "id": PRIVATE_PROOF_ORGANIZATION_ID,
+                "login": PRIVATE_PROOF_ORGANIZATION
+            }
+        }
+    });
+    st.jobs_response = json!({
+        "total_count": 1,
+        "jobs": [{
+            "id": JOB_ID,
+            "run_id": WORKFLOW_RUN_ID,
+            "run_attempt": PRIVATE_PROOF_RUN_ATTEMPT,
+            "head_sha": PRIVATE_PROOF_HEAD_SHA,
+            "name": PRIVATE_PROOF_JOB_NAME,
+            "status": "queued",
+            "labels": [PRIVATE_PROOF_SCALE_SET_NAME]
+        }]
+    });
+}
+
+fn private_job_available_entry(runner_request_id: i64, message_type: &str) -> Value {
+    json!({
+        "messageType": message_type,
+        "acquireJobUrl": "https://pipelines.actions.githubusercontent.com/acquire",
+        "runnerRequestId": runner_request_id,
+        "ownerName": PRIVATE_PROOF_ORGANIZATION,
+        "repositoryName": PRIVATE_PROOF_REPOSITORY_NAME,
+        "jobId": PRIVATE_QUEUE_JOB_ID,
+        "workflowRunId": WORKFLOW_RUN_ID,
+        "jobWorkflowRef": format!("{PRIVATE_PROOF_REPOSITORY}/{PRIVATE_PROOF_WORKFLOW_PATH}@{PRIVATE_PROOF_GIT_REF}"),
+        "eventName": PRIVATE_PROOF_EVENT,
+        "jobDisplayName": PRIVATE_PROOF_JOB_NAME,
+        "requestLabels": [PRIVATE_PROOF_SCALE_SET_NAME]
+    })
+}
+
+fn private_job_available_message(message_id: i64) -> Value {
+    json!({
+        "messageId": message_id,
+        "messageType": "RunnerScaleSetJobMessages",
+        "body": json!([private_job_available_entry(RUNNER_REQUEST_ID, "JobAvailable")]).to_string()
+    })
+}
+
+fn private_job_completed_entry(
+    runner_request_id: i64,
+    runner_id: i64,
+    runner_name: &str,
+    result: &str,
+) -> Value {
+    json!({
+        "messageType": "JobCompleted",
+        "runnerRequestId": runner_request_id,
+        "ownerName": PRIVATE_PROOF_ORGANIZATION,
+        "repositoryName": PRIVATE_PROOF_REPOSITORY_NAME,
+        "jobId": PRIVATE_QUEUE_JOB_ID,
+        "workflowRunId": WORKFLOW_RUN_ID,
+        "jobWorkflowRef": format!("{PRIVATE_PROOF_REPOSITORY}/{PRIVATE_PROOF_WORKFLOW_PATH}@{PRIVATE_PROOF_GIT_REF}"),
+        "eventName": PRIVATE_PROOF_EVENT,
+        "jobDisplayName": PRIVATE_PROOF_JOB_NAME,
+        "runnerId": runner_id,
+        "runnerName": runner_name,
+        "requestLabels": null,
+        "result": result
+    })
+}
+
+fn private_completed_rest_jobs(runner_id: i64, runner_name: &str, conclusion: &str) -> Value {
+    json!({
+        "total_count": 1,
+        "jobs": [{
+            "id": JOB_ID,
+            "run_id": WORKFLOW_RUN_ID,
+            "run_attempt": PRIVATE_PROOF_RUN_ATTEMPT,
+            "head_sha": PRIVATE_PROOF_HEAD_SHA,
+            "name": PRIVATE_PROOF_JOB_NAME,
+            "status": "completed",
+            "conclusion": conclusion,
+            "runner_id": runner_id,
+            "runner_name": runner_name,
+            "labels": [PRIVATE_PROOF_SCALE_SET_NAME]
+        }]
+    })
+}
+
+fn valid_private_proof_body() -> Value {
+    json!({
+        "node": PRIVATE_PROOF_NODE,
+        "scale_set_name": PRIVATE_PROOF_SCALE_SET_NAME,
+        "organization": PRIVATE_PROOF_ORGANIZATION,
+        "installation_id": PRIVATE_PROOF_INSTALLATION_ID,
+        "repository": PRIVATE_PROOF_REPOSITORY,
+        "repository_id": PRIVATE_PROOF_REPOSITORY_ID,
+        "workflow_path": PRIVATE_PROOF_WORKFLOW_PATH,
+        "git_ref": PRIVATE_PROOF_GIT_REF,
+        "head_sha": PRIVATE_PROOF_HEAD_SHA,
+        "run_id": WORKFLOW_RUN_ID,
+        "run_attempt": PRIVATE_PROOF_RUN_ATTEMPT,
+        "job_name": PRIVATE_PROOF_JOB_NAME,
+        "job_id": JOB_ID,
+        "image_alias": IMAGE_ALIAS,
+        "image_fingerprint": IMAGE_FP,
+        "wait_timeout_seconds": 10,
+        "job_timeout_seconds": 30,
+        "teardown_timeout_seconds": 15
+    })
+}
+
+async fn seed_sabre_and_private_app(s: &TestState, app_id: i64) {
+    record_serving().await;
+    let now = Utc::now();
+    db::insert_node(PRIVATE_PROOF_NODE, "10.44.0.77", &[], now)
+        .await
+        .unwrap();
+    db::set_role(PRIVATE_PROOF_NODE, "app-dev", "active", now)
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    db::record_seal_key(PRIVATE_PROOF_NODE, &agent.seal_key(PRIVATE_PROOF_NODE))
+        .await
+        .unwrap();
+    crate::presence::test_seen(PRIVATE_PROOF_NODE, "0.1.0", now)
+        .await
+        .unwrap();
+    let identity = db::github::Identity {
+        app_id,
+        slug: "orbit-nckrtl".into(),
+        name: "Orbit Nckrtl".into(),
+        owner: PRIVATE_PROOF_ORGANIZATION.into(),
+        owner_type: db::github::OwnerType::Organization,
+        url: "https://github.com/apps/orbit-nckrtl".into(),
+    };
+    assert!(
+        db::github::insert_app(&identity, TEST_KEY, None, None, now)
+            .await
+            .unwrap()
+    );
+}
+
+fn build_private_app(
+    gh: &SyntheticGitHub,
+    target: IncusTarget,
+    on_runner_success: impl Fn(&mut MockGitHubState, i64, &str) + Send + Sync + 'static,
+) -> laravel::Application {
+    let gh_state = Arc::clone(&gh.state);
+    let callback = Arc::new(on_runner_success);
+    build_app_with_receipt(gh, move |_node, kind, params| {
+        assert_eq!(kind, action::CI_SCALESET_RUN);
+        let req: RunRequest = serde_json::from_value(params.clone()).expect("valid RunRequest");
+        let runner_name = req.runner_name.clone();
+        let outcome = scaleset_runner::execute(&target, &req, &OutputCancel::default());
+        if let Ok(res) = &outcome
+            && res.exit_code == 0
+        {
+            let mut st = gh_state.lock().unwrap();
+            let runner_id = st
+                .runners
+                .values()
+                .find(|r| r.name == runner_name)
+                .map(|r| r.id)
+                .unwrap_or(500);
+            callback(&mut st, runner_id, &runner_name);
+        }
+        scaleset_runner::to_action_result(Uuid::nil(), outcome)
+    })
+}
+
+#[tokio::test]
+async fn private_repo_proof_succeeds_end_to_end_with_independent_scoped_tokens_live_visibility_and_runner_absence()
+ {
+    let log_buf = logs();
+    let log_start = log_buf.lock().unwrap().len();
+
+    let gh = SyntheticGitHub::start();
+    configure_private_mock(&gh);
+    gh.state
+        .lock()
+        .unwrap()
+        .enqueue_message(private_job_available_message(1));
+
+    let (_fake_incus, _tmp, target) = setup_fake_incus(0);
+    let app = build_private_app(&gh, target, |st, runner_id, runner_name| {
+        st.jobs_response = private_completed_rest_jobs(runner_id, runner_name, "success");
+        st.enqueue_message(json!({
+            "messageId": 99,
+            "messageType": "RunnerScaleSetJobMessages",
+            "body": json!([private_job_completed_entry(
+                RUNNER_REQUEST_ID,
+                runner_id,
+                runner_name,
+                "succeeded"
+            )])
+            .to_string()
+        }));
+    });
+
+    app.scope(async || {
+        let s = state(&app).await;
+        seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+
+        let (status, accepted_body) = call(
+            &s,
+            Method::POST,
+            "/api/v1/ci/scaleset/proof",
+            Some(valid_private_proof_body()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted_body}");
+        assert_no_canaries("POST accepted response", &accepted_body.to_string());
+        let op_id = accepted_body["data"]["id"].as_str().unwrap().to_owned();
+
+        let op = finished(&s, &op_id).await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+        assert_no_canaries("GET operation response", &op.to_string());
+        assert_eq!(op["result"]["node"], PRIVATE_PROOF_NODE);
+        assert_eq!(op["result"]["scale_set_name"], PRIVATE_PROOF_SCALE_SET_NAME);
+        assert_eq!(op["result"]["job_id"], JOB_ID);
+        assert_eq!(op["result"]["job_name"], PRIVATE_PROOF_JOB_NAME);
+        assert_eq!(op["result"]["job_result"], "succeeded");
+        assert_eq!(op["result"]["teardown_verified"], true);
+
+        let proof_row = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+        assert_eq!(proof_row.phase, Phase::Cleaned);
+        assert!(proof_row.hub_cleanup_verified);
+        assert!(proof_row.technician_cleanup_verified);
+        assert_eq!(proof_row.repository, PRIVATE_PROOF_REPOSITORY);
+        assert_eq!(proof_row.repository_id, PRIVATE_PROOF_REPOSITORY_ID);
+
+        {
+            let st = gh.state.lock().unwrap();
+            // Strictly repository-scoped auth: ZERO org endpoints or org tokens.
+            assert_eq!(st.org_installation_calls, 0);
+            assert_eq!(st.registration_token_calls, 0);
+            assert_eq!(st.repo_installation_calls, 1);
+            assert_eq!(
+                st.repo_metadata_calls, 2,
+                "must verify live private visibility at auth AND before JIT mint"
+            );
+            assert_eq!(st.repo_registration_token_calls, 1);
+            assert_eq!(st.runner_registration_calls, 1);
+            assert_eq!(
+                st.org_token_requests,
+                vec![
+                    json!({
+                        "repository_ids": [PRIVATE_PROOF_REPOSITORY_ID],
+                        "permissions": { "administration": "write" }
+                    }),
+                    json!({
+                        "repository_ids": [PRIVATE_PROOF_REPOSITORY_ID],
+                        "permissions": { "actions": "read" }
+                    }),
+                ]
+            );
+            assert_eq!(
+                st.runner_registration_bodies,
+                vec![json!({
+                    "url": format!("{}/{PRIVATE_PROOF_REPOSITORY}", st.base_url),
+                    "runner_event": "register"
+                })]
+            );
+            // Runner absence verified even on success (removed & confirmed gone).
+            assert_eq!(st.removed_runners, vec![500]);
+            assert!(st.all_owned_sessions_deleted());
+            assert!(st.all_created_scale_sets_deleted());
+        }
+
+        // Sealed wire order delivered to sabre; zero secrets in SQLite, wire orders, or logs.
+        let agent = s.bus.agent().unwrap();
+        let wire_orders = agent.wire_orders();
+        assert_eq!(wire_orders.len(), 1);
+        assert_eq!(wire_orders[0].node, PRIVATE_PROOF_NODE);
+        assert_no_canaries(
+            "wire order JSON",
+            &serde_json::to_string(&wire_orders[0].order).unwrap(),
+        );
+        assert_operations_hold_none_of(&all_canaries()).await;
+        assert_scaleset_table_holds_no_canaries().await;
+        let captured = {
+            let guard = log_buf.lock().unwrap();
+            String::from_utf8_lossy(&guard[log_start..]).into_owned()
+        };
+        assert_no_canaries("captured tracing logs", &captured);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn private_repo_auth_audience_visibility_redirects_and_app_pin_fail_closed() {
+    // 1. Wrong GitHub App ID configured -> refused at admission with 409 scaleset.not_authorized.
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, 77).await;
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+            assert_eq!(reply["error"]["code"], "scaleset.not_authorized");
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.repo_installation_calls, 0);
+            assert_eq!(st.org_installation_calls, 0);
+        })
+        .await;
+    }
+
+    // 2. Live visibility flip (public / internal), wrong audience/scope, and 3xx redirects all
+    //    fail closed with `scaleset.not_authorized`, zero org fallback, and zero Scale Sets created.
+    type Setup = Box<dyn Fn(&mut MockGitHubState)>;
+    let cases: Vec<(&str, Setup)> = vec![
+        (
+            "live_repo_public",
+            Box::new(|st| {
+                st.private_repo_response["private"] = json!(false);
+                st.private_repo_response["visibility"] = json!("public");
+            }),
+        ),
+        (
+            "live_repo_internal",
+            Box::new(|st| {
+                st.private_repo_response["private"] = json!(true);
+                st.private_repo_response["visibility"] = json!("internal");
+            }),
+        ),
+        (
+            "token_audience_selection_all",
+            Box::new(|st| {
+                st.repo_token_override_selection = Some("all".into());
+            }),
+        ),
+        (
+            "token_extra_permission",
+            Box::new(|st| {
+                st.repo_token_override_permissions = Some(json!({
+                    "administration": "write",
+                    "contents": "read"
+                }));
+            }),
+        ),
+        (
+            "repo_installation_redirect",
+            Box::new(|st| st.repo_installation_redirect = true),
+        ),
+        (
+            "repo_metadata_redirect",
+            Box::new(|st| st.repo_metadata_redirect = true),
+        ),
+        (
+            "access_tokens_redirect",
+            Box::new(|st| st.access_tokens_redirect = true),
+        ),
+        (
+            "repo_reg_token_redirect",
+            Box::new(|st| st.repo_reg_token_redirect = true),
+        ),
+    ];
+
+    for (label, mutate) in cases {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        mutate(&mut gh.state.lock().unwrap());
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{label}: {reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{label}: {op}");
+            assert_eq!(op["error_code"], "scaleset.not_authorized", "{label}: {op}");
+
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.org_installation_calls, 0, "{label}: zero org fallback");
+            assert_eq!(
+                st.registration_token_calls, 0,
+                "{label}: zero org reg token"
+            );
+            assert!(st.scale_sets.is_empty(), "{label}: no Scale Set created");
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn private_repo_isolation_redelivery_full_batch_and_ownership_guards() {
+    // 1. Redelivered JobAvailable + JobAssigned in one batch + redelivered JobAvailable alongside
+    //    JobCompleted -> deduplicated to 1 JIT config and succeeds cleanly.
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        gh.state.lock().unwrap().enqueue_message(json!({
+            "messageId": 1,
+            "messageType": "RunnerScaleSetJobMessages",
+            "body": json!([
+                private_job_available_entry(RUNNER_REQUEST_ID, "JobAvailable"),
+                private_job_available_entry(RUNNER_REQUEST_ID, "JobAssigned"),
+            ])
+            .to_string()
+        }));
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_private_app(&gh, target, |st, runner_id, runner_name| {
+            st.jobs_response = private_completed_rest_jobs(runner_id, runner_name, "success");
+            st.enqueue_message(json!({
+                "messageId": 2,
+                "messageType": "RunnerScaleSetJobMessages",
+                "body": json!([
+                    private_job_available_entry(RUNNER_REQUEST_ID, "JobAvailable"),
+                    private_job_completed_entry(RUNNER_REQUEST_ID, runner_id, runner_name, "succeeded"),
+                ])
+                .to_string()
+            }));
+        });
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "succeeded", "{op}");
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.jit_configs_minted, 1);
+            assert_eq!(st.removed_runners, vec![500]);
+        })
+        .await;
+    }
+
+    // 2. Full-batch check: JobCompleted(dispatched, succeeded) followed by a foreign job in the
+    //    SAME batch MUST fail closed with `scaleset.unexpected_job` (never claim success!).
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(private_job_available_message(1));
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_private_app(&gh, target, |st, runner_id, runner_name| {
+            st.jobs_response = private_completed_rest_jobs(runner_id, runner_name, "success");
+            st.enqueue_message(json!({
+                "messageId": 2,
+                "messageType": "RunnerScaleSetJobMessages",
+                "body": json!([
+                    private_job_completed_entry(RUNNER_REQUEST_ID, runner_id, runner_name, "succeeded"),
+                    private_job_available_entry(RUNNER_REQUEST_ID + 999, "JobAvailable"),
+                ])
+                .to_string()
+            }));
+        });
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.unexpected_job");
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned);
+        })
+        .await;
+    }
+
+    // 3. Unverifiable runner ownership on success (runner missing runnerScaleSetId): MUST NOT
+    //    delete the runner, MUST quarantine instead of claiming success!
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.omit_runner_scale_set_id_on_get = true;
+            st.enqueue_message(private_job_available_message(1));
+        }
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_private_app(&gh, target, |st, runner_id, runner_name| {
+            st.jobs_response = private_completed_rest_jobs(runner_id, runner_name, "success");
+            st.enqueue_message(json!({
+                "messageId": 2,
+                "messageType": "RunnerScaleSetJobMessages",
+                "body": json!([private_job_completed_entry(
+                    RUNNER_REQUEST_ID,
+                    runner_id,
+                    runner_name,
+                    "succeeded"
+                )])
+                .to_string()
+            }));
+        });
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.quarantined");
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Quarantined);
+            let st = gh.state.lock().unwrap();
+            assert!(
+                st.removed_runners.is_empty(),
+                "must NEVER delete runner whose scale_set_id ownership cannot be verified"
+            );
+        })
+        .await;
+    }
+
+    // 4. Unverifiable Scale Set ownership during teardown (`get_scale_set_by_id` fails): MUST NOT
+    //    delete the Scale Set, MUST quarantine!
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.fail_get_scale_set_by_id = true;
+            st.run_response["actor"]["login"] = json!("untrusted-writer");
+            st.enqueue_message(private_job_available_message(1));
+        }
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.correlation_mismatch");
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Quarantined);
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.jit_configs_minted, 0);
+            assert!(
+                !st.scale_sets[&100].deleted,
+                "must NEVER delete Scale Set when ownership lookup fails"
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn private_repo_cancellation_cleanup_failure_and_restart_recovery() {
+    // 1. Restart recovery of an interrupted private proof reuses durable tuple, uses repo-scoped
+    //    auth ONLY (zero org calls), validates live private visibility, deletes ONLY owned
+    //    resources, leaves foreign resources untouched, never replays, and marks `cleaned`.
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        let owned_ss_id = 100;
+        let foreign_ss_id = 55;
+        let owned_session_id = Uuid::new_v4().to_string();
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.scale_sets.insert(
+                foreign_ss_id,
+                MockScaleSet {
+                    id: foreign_ss_id,
+                    name: "sabre-existing-foreign-set".into(),
+                    runner_group_id: 1,
+                    deleted: false,
+                },
+            );
+            st.scale_sets.insert(
+                owned_ss_id,
+                MockScaleSet {
+                    id: owned_ss_id,
+                    name: PRIVATE_PROOF_SCALE_SET_NAME.into(),
+                    runner_group_id: 1,
+                    deleted: false,
+                },
+            );
+            st.sessions.insert(
+                owned_session_id.clone(),
+                MockSession {
+                    scale_set_id: owned_ss_id,
+                    owner_name: "orbit-gateway-private-interrupted-1".into(),
+                    active_token: CANARY_QUEUE_TOKEN.into(),
+                    deleted: false,
+                },
+            );
+        }
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+
+            let now = Utc::now();
+            let op = crate::operations::record(
+                PRIVATE_PROOF_NODE,
+                orbit_gateway_core::operations::kinds::CI_SCALESET_PROOF,
+                json!({"node": PRIVATE_PROOF_NODE, "run_id": "private-interrupted-1"}),
+            )
+            .await
+            .unwrap();
+            sdb::insert(
+                &NewProofRecord {
+                    operation_id: op.id,
+                    run_id: "private-interrupted-1",
+                    node: PRIVATE_PROOF_NODE,
+                    organization: PRIVATE_PROOF_ORGANIZATION,
+                    installation_id: PRIVATE_PROOF_INSTALLATION_ID,
+                    repository: PRIVATE_PROOF_REPOSITORY,
+                    repository_id: PRIVATE_PROOF_REPOSITORY_ID,
+                    scale_set_name: PRIVATE_PROOF_SCALE_SET_NAME,
+                    runner_group_id: 1,
+                    owner_name: "orbit-gateway-private-interrupted-1",
+                    image_alias: IMAGE_ALIAS,
+                    image_fingerprint: IMAGE_FP,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            sdb::record_scale_set_id(op.id, owned_ss_id, now)
+                .await
+                .unwrap();
+            sdb::record_session_id(op.id, &owned_session_id, now)
+                .await
+                .unwrap();
+
+            crate::operations::resume(&s).await.unwrap();
+
+            let settled = finished(&s, &op.id.to_string()).await;
+            assert_eq!(settled["status"], "failed", "{settled}");
+            assert_eq!(settled["error_code"], "scaleset.interrupted_recovered");
+
+            let rec = sdb::get(op.id).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned);
+            assert!(rec.hub_cleanup_verified);
+            assert!(rec.technician_cleanup_verified);
+
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.org_installation_calls, 0);
+            assert_eq!(st.registration_token_calls, 0);
+            assert_eq!(st.repo_installation_calls, 1);
+            assert_eq!(st.repo_metadata_calls, 1);
+            assert_eq!(st.repo_registration_token_calls, 1);
+            assert_eq!(st.jit_configs_minted, 0);
+            assert!(st.sessions[&owned_session_id].deleted);
+            assert!(st.scale_sets[&owned_ss_id].deleted);
+            assert!(!st.scale_sets[&foreign_ss_id].deleted);
+            assert!(s.bus.agent().unwrap().runs().is_empty());
+        })
+        .await;
+    }
+
+    // 2. Restart recovery when live private repo became public -> FAILS CLOSED into quarantine
+    //    WITHOUT deleting any Scale Set or runner, and blocks new proofs across restarts.
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        let owned_ss_id = 101;
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.private_repo_response["private"] = json!(false);
+            st.private_repo_response["visibility"] = json!("public");
+            st.scale_sets.insert(
+                owned_ss_id,
+                MockScaleSet {
+                    id: owned_ss_id,
+                    name: PRIVATE_PROOF_SCALE_SET_NAME.into(),
+                    runner_group_id: 1,
+                    deleted: false,
+                },
+            );
+        }
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+
+            let now = Utc::now();
+            let op = crate::operations::record(
+                PRIVATE_PROOF_NODE,
+                orbit_gateway_core::operations::kinds::CI_SCALESET_PROOF,
+                json!({"node": PRIVATE_PROOF_NODE, "run_id": "private-public-flip"}),
+            )
+            .await
+            .unwrap();
+            sdb::insert(
+                &NewProofRecord {
+                    operation_id: op.id,
+                    run_id: "private-public-flip",
+                    node: PRIVATE_PROOF_NODE,
+                    organization: PRIVATE_PROOF_ORGANIZATION,
+                    installation_id: PRIVATE_PROOF_INSTALLATION_ID,
+                    repository: PRIVATE_PROOF_REPOSITORY,
+                    repository_id: PRIVATE_PROOF_REPOSITORY_ID,
+                    scale_set_name: PRIVATE_PROOF_SCALE_SET_NAME,
+                    runner_group_id: 1,
+                    owner_name: "orbit-gateway-private-public-flip",
+                    image_alias: IMAGE_ALIAS,
+                    image_fingerprint: IMAGE_FP,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            sdb::record_scale_set_id(op.id, owned_ss_id, now)
+                .await
+                .unwrap();
+
+            crate::operations::resume(&s).await.unwrap();
+
+            let settled = finished(&s, &op.id.to_string()).await;
+            assert_eq!(settled["status"], "failed", "{settled}");
+            assert_eq!(settled["error_code"], "scaleset.quarantined");
+
+            let rec = sdb::get(op.id).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Quarantined);
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.org_installation_calls, 0);
+            assert!(!st.scale_sets[&owned_ss_id].deleted);
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+            assert_eq!(reply["error"]["code"], "ci.scaleset_quarantined");
+        })
+        .await;
+    }
+
+    // 3. Cancellation / failure with unverified Technician cleanup quarantines, while verified
+    //    cleanup preserves cancellation/failure and cleans up via repo-scoped client.
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(private_job_available_message(1));
+        let app = build_app_with_receipt(&gh, |_node, _kind, params| {
+            let req: RunRequest = serde_json::from_value(params.clone()).unwrap();
+            let evidence = CleanupEvidence {
+                run_id: req.run_id,
+                container_name: req.container_name,
+                runner_name: req.runner_name,
+                image_alias: req.image_alias,
+                image_fingerprint: req.image_fingerprint,
+                disposition: CleanupDisposition::RemovedAndAbsent,
+                cleanup_verified: true,
+            };
+            ActionResult::failure_with_output(
+                Uuid::nil(),
+                ActionError::coded(
+                    orbit_proto::rpc::CANCELLED,
+                    "proof cancelled during execution",
+                ),
+                serde_json::to_value(evidence).unwrap(),
+            )
+        });
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "cancelled", "{op}");
+            assert_eq!(op["error_code"], orbit_proto::rpc::CANCELLED);
+
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned);
+            assert!(rec.hub_cleanup_verified);
+            assert!(rec.technician_cleanup_verified);
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.org_installation_calls, 0);
+            assert_eq!(st.removed_runners, vec![500]);
+            assert!(st.all_owned_sessions_deleted());
+            assert!(st.all_created_scale_sets_deleted());
+        })
+        .await;
+    }
+
+    // 4. Technician failure without cleanup evidence quarantines the private proof and blocks
+    //    subsequent proofs even after Hub cleanup succeeds.
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(private_job_available_message(1));
+        let app = build_app_with_receipt(&gh, |_node, _kind, _params| {
+            ActionResult::failure(
+                Uuid::nil(),
+                ActionError::coded("ci.runner_cleanup_failed", "container cleanup failed"),
+            )
+        });
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "ci.runner_cleanup_failed");
+
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Quarantined);
+            assert!(rec.hub_cleanup_verified);
+            assert!(!rec.technician_cleanup_verified);
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+            assert_eq!(reply["error"]["code"], "ci.scaleset_quarantined");
         })
         .await;
     }

@@ -1,13 +1,24 @@
-//! Restricted Hub-only GitHub App authentication for Organization Scale Sets.
+//! Restricted Hub-only GitHub App authentication for Organization and Private Repository Scale
+//! Sets.
 //!
-//! Reuses [`crate::github::Credentials`] (`stored`/`jwt`) and verifies the organization
-//! installation directly against GitHub, minting:
-//! - an organization token restricted SOLELY to `organization_self_hosted_runners: write`,
-//! - a single-repository read token restricted SOLELY to `actions: read` for job correlation,
-//! - an org runner registration token (`POST /orgs/{org}/actions/runners/registration-token`), and
-//! - the Actions Service admin connection (`POST /actions/runner-registration` with
-//!   `Authorization: RemoteAuth <registration_token>` and `{"url": "<web-org-url>", "runner_event": "register"}`),
-//!   matching official `actions/scaleset` v0.5.0 (`client.go:883-1059`).
+//! Reuses [`crate::github::Credentials`] (`stored`/`jwt`) and verifies the target installation
+//! directly against GitHub:
+//! - Public organization scope (#189):
+//!   - an organization token restricted SOLELY to `organization_self_hosted_runners: write`,
+//!   - a single-repository read token restricted SOLELY to `actions: read` for job correlation,
+//!   - an org runner registration token (`POST /orgs/{org}/actions/runners/registration-token`),
+//!   - the Actions Service admin connection (`POST /actions/runner-registration` with
+//!     `Authorization: RemoteAuth <registration_token>` and `{"url": "<web-org-url>", "runner_event": "register"}`).
+//! - Private repository scope (Sabre proof):
+//!   - verifies `GET /repos/{owner}/{repo}/installation` against pinned App/installation/owner IDs,
+//!   - mints TWO independent installation tokens scoped via `repository_ids: [id]` — one with ONLY
+//!     `administration: write` and one with ONLY `actions: read` (plus optional implicit
+//!     `metadata: read`) — validating `repository_selection == "selected"` and exact single-repo
+//!     audience and private visibility,
+//!   - verifies live `GET /repos/{owner}/{repo}` identity and private visibility on every action,
+//!   - mints a repo runner registration token (`POST /repos/{owner}/{repo}/actions/runners/registration-token`),
+//!   - exchanges it via `RemoteAuth` with `https://github.com/{owner}/{repo}` (no org token or
+//!     org fallback).
 //!
 //! No token, JWT, or private key ever leaves Hub memory or appears in any public endpoint.
 
@@ -24,7 +35,7 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::client::{USER_AGENT, send_bounded_secret, trim_bom};
-use super::{RedactedSecret, ScaleSetError, validate_actions_url};
+use super::{PrivateRepoTarget, RedactedSecret, ScaleSetError, validate_actions_url};
 use crate::github::{Credentials, GitHubError, ok_json, request, send};
 
 /// Bounded clock-skew tolerance (5 minutes) applied to GitHub token expiry checks so small Hub
@@ -120,6 +131,358 @@ pub async fn verify_org_installation(
     })
 }
 
+/// Purpose for verifying a private repository installation before minting repo-scoped tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoInstallationPurpose {
+    /// Full proof run requiring both `administration: write` and `actions: read` (or `write` to
+    /// downscope to `read`).
+    ProofRun,
+    /// Restart recovery / cleanup requiring `administration: write`.
+    Recovery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepoMetadataCheck {
+    /// Repository object embedded inside `POST /app/installations/{id}/access_tokens`.
+    TokenAudience,
+    /// Direct live `GET /repos/{owner}/{repo}` lookup.
+    LiveEndpoint,
+}
+
+/// Verifies the stored GitHub App's installation on the pinned private repository via
+/// `GET /repos/{owner}/{repo}/installation`. Fails closed on wrong App/installation/owner IDs,
+/// suspension, missing permissions, or redirects.
+pub async fn verify_repo_installation(
+    api: &str,
+    credentials: &Credentials,
+    target: &PrivateRepoTarget,
+    purpose: RepoInstallationPurpose,
+) -> Result<(), ScaleSetError> {
+    if credentials.app_id != target.app_id {
+        return Err(ScaleSetError::NotAuthorized(format!(
+            "GitHub App ID {} does not match approved private proof App {}",
+            credentials.app_id, target.app_id
+        )));
+    }
+    if target.repository_id <= 0 {
+        return Err(ScaleSetError::NotAuthorized(
+            "private repository proof requires a positive pinned repository ID".into(),
+        ));
+    }
+    let jwt = Zeroizing::new(credentials.jwt().map_err(map_cred_err)?);
+    let path = format!(
+        "/repos/{}/{}/installation",
+        target.organization, target.repository_name
+    );
+    let response = send(request(Method::GET, api, &path).token(jwt.as_str()))
+        .await
+        .map_err(|_| {
+            ScaleSetError::UpstreamUnavailable(
+                "could not reach GitHub repository installation API".into(),
+            )
+        })?;
+    let status = response.status().as_u16();
+    if (300..400).contains(&status) {
+        return Err(ScaleSetError::NotAuthorized(
+            "GitHub redirected repository installation lookup; failing closed".into(),
+        ));
+    }
+    if matches!(status, 401 | 403 | 404) {
+        return Err(ScaleSetError::NotAuthorized(format!(
+            "GitHub App is not installed on private repository {}",
+            target.full_name()
+        )));
+    }
+    if status != 200 {
+        return Err(ScaleSetError::UpstreamUnavailable(format!(
+            "GitHub refused repository installation read (HTTP {status})"
+        )));
+    }
+    let data = ok_json(&response).map_err(|_| {
+        ScaleSetError::UpstreamUnavailable("malformed repository installation response".into())
+    })?;
+
+    let id = data["id"].as_i64().unwrap_or(0);
+    if id <= 0 || id != target.installation_id {
+        return Err(ScaleSetError::NotAuthorized(format!(
+            "repository installation ID {id} does not match approved installation {}",
+            target.installation_id
+        )));
+    }
+    if data["app_id"].as_i64() != Some(target.app_id) {
+        return Err(ScaleSetError::NotAuthorized(
+            "repository installation belongs to another GitHub App".into(),
+        ));
+    }
+    let account_id = data["account"]["id"].as_i64().unwrap_or(0);
+    let account_login = data["account"]["login"].as_str().unwrap_or_default();
+    let account_type = data["account"]["type"].as_str().unwrap_or_default();
+    if account_id != target.organization_id
+        || !account_login.eq_ignore_ascii_case(&target.organization)
+        || account_type != "Organization"
+    {
+        return Err(ScaleSetError::NotAuthorized(
+            "repository installation account does not match approved organization identity".into(),
+        ));
+    }
+    if data.get("suspended_at") != Some(&Value::Null) {
+        return Err(ScaleSetError::NotAuthorized(
+            "GitHub App repository installation is suspended or missing suspended_at".into(),
+        ));
+    }
+    if data["permissions"]["administration"].as_str() != Some("write") {
+        return Err(ScaleSetError::NotAuthorized(
+            "GitHub App repository installation lacks administration: write".into(),
+        ));
+    }
+    if purpose == RepoInstallationPurpose::ProofRun
+        && !matches!(
+            data["permissions"]["actions"].as_str(),
+            Some("read" | "write")
+        )
+    {
+        return Err(ScaleSetError::NotAuthorized(
+            "GitHub App repository installation lacks actions: read".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Mints an independent repository-scoped installation token via `repository_ids: [id]` restricted
+/// SOLELY to `administration: write` (plus optional implicit `metadata: read`) for private
+/// repository runner registration. Fails closed on any broader grant, wrong audience, or
+/// non-private repository.
+pub async fn mint_private_repo_admin_token(
+    api: &str,
+    credentials: &Credentials,
+    target: &PrivateRepoTarget,
+) -> Result<RedactedSecret, ScaleSetError> {
+    let wanted = BTreeMap::from([("administration".to_owned(), "write".to_owned())]);
+    mint_restricted_for_private_repo(api, credentials, target, &wanted).await
+}
+
+/// Mints an independent repository-scoped installation token via `repository_ids: [id]` restricted
+/// SOLELY to `actions: read` (plus optional implicit `metadata: read`) for private repository
+/// workflow run and job correlation. Fails closed on any broader grant, wrong audience, or
+/// non-private repository.
+pub async fn mint_private_repo_actions_read_token(
+    api: &str,
+    credentials: &Credentials,
+    target: &PrivateRepoTarget,
+) -> Result<RedactedSecret, ScaleSetError> {
+    let wanted = BTreeMap::from([("actions".to_owned(), "read".to_owned())]);
+    mint_restricted_for_private_repo(api, credentials, target, &wanted).await
+}
+
+async fn mint_restricted_for_private_repo(
+    api: &str,
+    credentials: &Credentials,
+    target: &PrivateRepoTarget,
+    wanted: &BTreeMap<String, String>,
+) -> Result<RedactedSecret, ScaleSetError> {
+    if credentials.app_id != target.app_id {
+        return Err(ScaleSetError::NotAuthorized(
+            "GitHub App ID does not match approved private proof App".into(),
+        ));
+    }
+    if target.repository_id <= 0 {
+        return Err(ScaleSetError::NotAuthorized(
+            "private repository token mint requires a positive pinned repository ID".into(),
+        ));
+    }
+    let jwt = Zeroizing::new(credentials.jwt().map_err(map_cred_err)?);
+    let body = json!({
+        "repository_ids": [target.repository_id],
+        "permissions": wanted,
+    });
+    let path = format!(
+        "/app/installations/{}/access_tokens",
+        target.installation_id
+    );
+    let (status, raw_body) = send_bounded_secret(
+        request(Method::POST, api, &path)
+            .token(jwt.as_str())
+            .json(body),
+        "mint restricted private repository GitHub token",
+    )
+    .await?;
+    if (300..400).contains(&status) {
+        return Err(ScaleSetError::NotAuthorized(
+            "GitHub redirected restricted repository token mint; failing closed".into(),
+        ));
+    }
+    if matches!(status, 401 | 403 | 404 | 422) {
+        return Err(ScaleSetError::NotAuthorized(
+            "GitHub refused restricted repository installation token mint".into(),
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err(ScaleSetError::UpstreamUnavailable(
+            "could not mint restricted repository GitHub token".into(),
+        ));
+    }
+    let mut reply: Value = serde_json::from_slice(trim_bom(&raw_body)).map_err(|_| {
+        ScaleSetError::UpstreamUnavailable("invalid GitHub access_tokens answer".into())
+    })?;
+    let token = checked_restricted_repo_mint(&reply, wanted, target, Utc::now());
+    orbit_proto::seal::zeroize_value(&mut reply);
+    let token = token.ok_or_else(|| {
+        ScaleSetError::NotAuthorized(
+            "minted repository installation token failed scope, audience, visibility, or expiry check"
+                .into(),
+        )
+    })?;
+    Ok(RedactedSecret::new(token))
+}
+
+/// Validates a repository-scoped installation token response carries ONLY `wanted` permissions
+/// (plus optional `metadata: read`), valid expiry bounds, `repository_selection == "selected"`,
+/// and a single-repository audience matching `target`'s immutable numeric ID, owner, name, and
+/// private visibility.
+pub(crate) fn checked_restricted_repo_mint(
+    reply: &Value,
+    wanted: &BTreeMap<String, String>,
+    target: &PrivateRepoTarget,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let token = checked_restricted_mint(reply, wanted, now)?;
+    if reply["repository_selection"].as_str() != Some("selected") {
+        return None;
+    }
+    let repos = reply["repositories"].as_array()?;
+    if repos.len() != 1 {
+        return None;
+    }
+    validate_private_repo_metadata(&repos[0], target, RepoMetadataCheck::TokenAudience).ok()?;
+    Some(token)
+}
+
+/// Performs a live `GET /repos/{owner}/{repo}` lookup with a repo-scoped token and verifies the
+/// positive immutable repository ID, owner ID/login/type, exact repository name, active status,
+/// and live private visibility (`private == true` and `visibility == "private"`). Fails closed on
+/// redirects or any mismatch.
+pub async fn verify_live_private_repository(
+    api: &str,
+    repo_token: &RedactedSecret,
+    target: &PrivateRepoTarget,
+) -> Result<(), ScaleSetError> {
+    if target.repository_id <= 0 {
+        return Err(ScaleSetError::NotAuthorized(
+            "private repository verification requires a positive pinned repository ID".into(),
+        ));
+    }
+    let path = format!("/repos/{}/{}", target.organization, target.repository_name);
+    let response = send(request(Method::GET, api, &path).token(repo_token.expose()))
+        .await
+        .map_err(|_| {
+            ScaleSetError::UpstreamUnavailable(
+                "could not reach GitHub repository metadata API".into(),
+            )
+        })?;
+    let status = response.status().as_u16();
+    if (300..400).contains(&status) {
+        return Err(ScaleSetError::NotAuthorized(
+            "GitHub redirected repository metadata lookup; failing closed".into(),
+        ));
+    }
+    if matches!(status, 401 | 403 | 404) {
+        return Err(ScaleSetError::NotAuthorized(format!(
+            "private repository {} is inaccessible or missing",
+            target.full_name()
+        )));
+    }
+    if status != 200 {
+        return Err(ScaleSetError::UpstreamUnavailable(format!(
+            "GitHub repository metadata lookup failed (HTTP {status})"
+        )));
+    }
+    let data = ok_json(&response).map_err(|_| {
+        ScaleSetError::UpstreamUnavailable("malformed GitHub repository metadata response".into())
+    })?;
+    validate_private_repo_metadata(&data, target, RepoMetadataCheck::LiveEndpoint)
+}
+
+fn validate_private_repo_metadata(
+    repo: &Value,
+    target: &PrivateRepoTarget,
+    mode: RepoMetadataCheck,
+) -> Result<(), ScaleSetError> {
+    if target.repository_id <= 0 || repo["id"].as_i64() != Some(target.repository_id) {
+        return Err(ScaleSetError::NotAuthorized(format!(
+            "repository ID {:?} does not match pinned private repository ID {}",
+            repo["id"].as_i64(),
+            target.repository_id
+        )));
+    }
+    let name = repo["name"].as_str().unwrap_or_default();
+    let full_name = repo["full_name"].as_str().unwrap_or_default();
+    if !name.eq_ignore_ascii_case(&target.repository_name)
+        || !full_name.eq_ignore_ascii_case(&target.full_name())
+    {
+        return Err(ScaleSetError::NotAuthorized(format!(
+            "repository name {full_name:?} does not match approved {:?}",
+            target.full_name()
+        )));
+    }
+    let owner_id = repo["owner"]["id"].as_i64();
+    let owner_login = repo["owner"]["login"].as_str().unwrap_or_default();
+    if owner_id != Some(target.organization_id)
+        || !owner_login.eq_ignore_ascii_case(&target.organization)
+    {
+        return Err(ScaleSetError::NotAuthorized(
+            "repository owner does not match approved organization identity".into(),
+        ));
+    }
+    let owner_type = repo["owner"].get("type");
+    match mode {
+        RepoMetadataCheck::LiveEndpoint => {
+            if owner_type.and_then(Value::as_str) != Some("Organization") {
+                return Err(ScaleSetError::NotAuthorized(
+                    "repository owner type must be Organization".into(),
+                ));
+            }
+        }
+        RepoMetadataCheck::TokenAudience => {
+            if let Some(kind) = owner_type
+                && kind.as_str() != Some("Organization")
+            {
+                return Err(ScaleSetError::NotAuthorized(
+                    "repository owner type must be Organization".into(),
+                ));
+            }
+        }
+    }
+    if repo["private"].as_bool() != Some(true) {
+        return Err(ScaleSetError::NotAuthorized(
+            "approved private proof repository is not private".into(),
+        ));
+    }
+    match mode {
+        RepoMetadataCheck::LiveEndpoint => {
+            if repo["visibility"].as_str() != Some("private") {
+                return Err(ScaleSetError::NotAuthorized(
+                    "approved private proof repository visibility is not private".into(),
+                ));
+            }
+        }
+        RepoMetadataCheck::TokenAudience => {
+            if let Some(vis) = repo.get("visibility")
+                && vis.as_str() != Some("private")
+            {
+                return Err(ScaleSetError::NotAuthorized(
+                    "approved private proof repository visibility is not private".into(),
+                ));
+            }
+        }
+    }
+    if repo["archived"].as_bool() == Some(true) || repo["disabled"].as_bool() == Some(true) {
+        return Err(ScaleSetError::NotAuthorized(
+            "approved private proof repository is archived or disabled".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Mints an organization installation token restricted SOLELY to
 /// `organization_self_hosted_runners: write` (fails closed if GitHub returns any broader grant).
 pub async fn mint_org_runner_token(
@@ -173,6 +536,11 @@ async fn mint_restricted(
         "mint restricted GitHub token",
     )
     .await?;
+    if (300..400).contains(&status) {
+        return Err(ScaleSetError::NotAuthorized(
+            "GitHub redirected restricted installation token mint; failing closed".into(),
+        ));
+    }
     if matches!(status, 401 | 403 | 404 | 422) {
         return Err(ScaleSetError::NotAuthorized(
             "GitHub refused restricted installation token mint".into(),
@@ -244,6 +612,8 @@ struct RunnerRegistrationReply {
 #[derive(Deserialize)]
 struct JwtExpClaims {
     exp: i64,
+    #[serde(default)]
+    nbf: Option<i64>,
 }
 
 /// Computes the web organization config URL expected in the `POST /actions/runner-registration`
@@ -257,6 +627,21 @@ pub(crate) fn github_org_config_url(
     api: &str,
     organization: &str,
 ) -> Result<String, ScaleSetError> {
+    github_web_config_url(api, &format!("/{organization}"))
+}
+
+/// Computes the web repository config URL expected in the `POST /actions/runner-registration`
+/// request body for repository-scoped Scale Sets (`actions/scaleset` v0.5.0 `config.go:75-97`):
+/// `https://github.com/{owner}/{repo}` on hosted GitHub.
+pub(crate) fn github_repo_config_url(
+    api: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<String, ScaleSetError> {
+    github_web_config_url(api, &format!("/{owner}/{repo}"))
+}
+
+fn github_web_config_url(api: &str, suffix: &str) -> Result<String, ScaleSetError> {
     let mut parsed = Url::parse(api).map_err(|_| {
         ScaleSetError::UpstreamUnavailable("invalid configured GitHub API URL".into())
     })?;
@@ -265,25 +650,26 @@ pub(crate) fn github_org_config_url(
         parsed
             .set_host(Some("github.com"))
             .map_err(|_| ScaleSetError::UpstreamUnavailable("invalid GitHub host".into()))?;
-        parsed.set_path(&format!("/{organization}"));
+        parsed.set_path(suffix);
     } else if let Some(rest) = host.strip_prefix("api.")
         && rest.ends_with(".ghe.com")
     {
         parsed
             .set_host(Some(rest))
             .map_err(|_| ScaleSetError::UpstreamUnavailable("invalid GitHub host".into()))?;
-        parsed.set_path(&format!("/{organization}"));
+        parsed.set_path(suffix);
     } else {
         let base_path = parsed.path().trim_end_matches('/');
         let stripped = base_path.strip_suffix("/api/v3").unwrap_or(base_path);
-        parsed.set_path(&format!("{stripped}/{organization}"));
+        parsed.set_path(&format!("{stripped}{suffix}"));
     }
     parsed.set_query(None);
     parsed.set_fragment(None);
     Ok(parsed.to_string())
 }
 
-/// Validates a runner registration token response (`POST /orgs/{org}/actions/runners/registration-token`).
+/// Validates a runner registration token response (`POST /orgs/{org}/actions/runners/registration-token`
+/// or `POST /repos/{owner}/{repo}/actions/runners/registration-token`).
 pub(crate) fn checked_registration_token(
     token: &str,
     expires_at: Option<&str>,
@@ -313,8 +699,8 @@ pub(crate) fn checked_registration_token(
     Ok(())
 }
 
-/// Validates an Actions Service admin JWT's `exp` claim (unverified decode, matching
-/// `actions/scaleset` v0.5.0 `client.go:1067-1081`) with bounded clock-skew tolerance.
+/// Validates an Actions Service admin JWT's `exp` (and optional `nbf`) claim (unverified decode,
+/// matching `actions/scaleset` v0.5.0 `client.go:1067-1081`) with bounded clock-skew tolerance.
 pub(crate) fn checked_admin_jwt_expiry(
     token: &str,
     now: DateTime<Utc>,
@@ -348,11 +734,18 @@ pub(crate) fn checked_admin_jwt_expiry(
             "Actions admin JWT expiry is outside allowed bounds".into(),
         ));
     }
+    if let Some(nbf) = claims.nbf
+        && nbf > now_ts + CLOCK_SKEW_TOLERANCE_SECS
+    {
+        return Err(ScaleSetError::NotAuthorized(
+            "Actions admin JWT nbf is in the future beyond allowed clock skew".into(),
+        ));
+    }
     Ok(())
 }
 
-/// Two-step Actions Service admin token exchange matching official `actions/scaleset` v0.5.0
-/// (`client.go:883-1059`):
+/// Two-step Actions Service admin token exchange for organization scope matching official
+/// `actions/scaleset` v0.5.0 (`client.go:883-1059`):
 /// 1. `POST /orgs/{org}/actions/runners/registration-token` (`Authorization: Bearer <org_token>`,
 ///    expecting `201 Created`).
 /// 2. `POST /actions/runner-registration` (`Authorization: RemoteAuth <registration_token>`, JSON
@@ -362,29 +755,70 @@ pub async fn exchange_actions_admin_token(
     organization: &str,
     org_runner_token: &RedactedSecret,
 ) -> Result<ActionsAdminAuth, ScaleSetError> {
-    let registration_token =
-        get_runner_registration_token(api, organization, org_runner_token).await?;
-    exchange_registration_token_for_admin_auth(api, organization, &registration_token).await
-}
-
-async fn get_runner_registration_token(
-    api: &str,
-    organization: &str,
-    org_runner_token: &RedactedSecret,
-) -> Result<RedactedSecret, ScaleSetError> {
-    let path = format!("/orgs/{organization}/actions/runners/registration-token");
-    let (status, raw_body) = send_bounded_secret(
-        request(Method::POST, api, &path)
-            .header("Content-Type", "application/vnd.github.v3+json")
-            .user_agent(USER_AGENT)
-            .token(org_runner_token.expose()),
+    let reg_path = format!("/orgs/{organization}/actions/runners/registration-token");
+    let registration_token = get_runner_registration_token_at(
+        api,
+        &reg_path,
+        org_runner_token,
         "mint org runner registration token",
+        "GitHub refused org runner registration-token request",
     )
     .await?;
-    if matches!(status, 401 | 403 | 404) {
+    let config_url = github_org_config_url(api, organization)?;
+    exchange_registration_token_for_admin_auth(api, &config_url, &registration_token).await
+}
+
+/// Two-step Actions Service admin token exchange for repository scope matching official
+/// `actions/scaleset` v0.5.0 (`client.go:883-1059`):
+/// 1. `POST /repos/{owner}/{repo}/actions/runners/registration-token`
+///    (`Authorization: Bearer <repo_admin_token>`, expecting `201 Created`).
+/// 2. `POST /actions/runner-registration` (`Authorization: RemoteAuth <registration_token>`, JSON
+///    body `{"url": "https://github.com/{owner}/{repo}", "runner_event": "register"}`).
+///
+/// Never uses or falls back to any organization token or organization endpoint.
+pub async fn exchange_repo_actions_admin_token(
+    api: &str,
+    target: &PrivateRepoTarget,
+    repo_admin_token: &RedactedSecret,
+) -> Result<ActionsAdminAuth, ScaleSetError> {
+    let reg_path = format!(
+        "/repos/{}/{}/actions/runners/registration-token",
+        target.organization, target.repository_name
+    );
+    let registration_token = get_runner_registration_token_at(
+        api,
+        &reg_path,
+        repo_admin_token,
+        "mint repo runner registration token",
+        "GitHub refused repo runner registration-token request",
+    )
+    .await?;
+    let config_url = github_repo_config_url(api, &target.organization, &target.repository_name)?;
+    exchange_registration_token_for_admin_auth(api, &config_url, &registration_token).await
+}
+
+async fn get_runner_registration_token_at(
+    api: &str,
+    path: &str,
+    bearer_token: &RedactedSecret,
+    op_label: &str,
+    refused_msg: &str,
+) -> Result<RedactedSecret, ScaleSetError> {
+    let (status, raw_body) = send_bounded_secret(
+        request(Method::POST, api, path)
+            .header("Content-Type", "application/vnd.github.v3+json")
+            .user_agent(USER_AGENT)
+            .token(bearer_token.expose()),
+        op_label,
+    )
+    .await?;
+    if (300..400).contains(&status) {
         return Err(ScaleSetError::NotAuthorized(
-            "GitHub refused org runner registration-token request".into(),
+            "GitHub redirected runner registration-token request; failing closed".into(),
         ));
+    }
+    if matches!(status, 401 | 403 | 404) {
+        return Err(ScaleSetError::NotAuthorized(refused_msg.into()));
     }
     if status != 201 {
         return Err(ScaleSetError::UpstreamUnavailable(format!(
@@ -401,10 +835,9 @@ async fn get_runner_registration_token(
 
 async fn exchange_registration_token_for_admin_auth(
     api: &str,
-    organization: &str,
+    config_url: &str,
     registration_token: &RedactedSecret,
 ) -> Result<ActionsAdminAuth, ScaleSetError> {
-    let config_url = github_org_config_url(api, organization)?;
     let body = json!({
         "url": config_url,
         "runner_event": "register",
@@ -431,6 +864,11 @@ async fn exchange_registration_token_for_admin_auth(
         break (status, raw_body);
     };
 
+    if (300..400).contains(&status) {
+        return Err(ScaleSetError::NotAuthorized(
+            "GitHub redirected Actions runner-registration exchange; failing closed".into(),
+        ));
+    }
     if matches!(status, 401 | 403 | 404) {
         return Err(ScaleSetError::NotAuthorized(
             "GitHub refused Actions runner-registration token exchange".into(),
@@ -591,7 +1029,198 @@ mod tests {
         assert!(checked_admin_jwt_expiry(&test_jwt_with_exp(now.timestamp() - 120), now).is_ok());
         // Expired well past skew tolerance -> refused.
         assert!(checked_admin_jwt_expiry(&test_jwt_with_exp(now.timestamp() - 600), now).is_err());
+        // Future nbf well past skew tolerance -> refused.
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let future_nbf = URL_SAFE_NO_PAD.encode(
+            json!({"exp": now.timestamp() + 3600, "nbf": now.timestamp() + 600, "iss": "actions"})
+                .to_string(),
+        );
+        assert!(checked_admin_jwt_expiry(&format!("{header}.{future_nbf}.sig"), now).is_err());
         // Non-JWT -> refused.
         assert!(checked_admin_jwt_expiry("not-a-jwt", now).is_err());
+    }
+
+    #[test]
+    fn repo_config_url_matches_official_scaleset_host_mapping() {
+        assert_eq!(
+            github_repo_config_url(
+                "https://api.github.com",
+                "hardimpactdev",
+                "orbit-ci-sabre-proof-20261215"
+            )
+            .unwrap(),
+            "https://github.com/hardimpactdev/orbit-ci-sabre-proof-20261215"
+        );
+        assert_eq!(
+            github_repo_config_url(
+                "https://api.acme.ghe.com",
+                "hardimpactdev",
+                "orbit-ci-sabre-proof-20261215"
+            )
+            .unwrap(),
+            "https://acme.ghe.com/hardimpactdev/orbit-ci-sabre-proof-20261215"
+        );
+        assert_eq!(
+            github_repo_config_url(
+                "https://ghes.example.com/api/v3",
+                "hardimpactdev",
+                "orbit-ci-sabre-proof-20261215"
+            )
+            .unwrap(),
+            "https://ghes.example.com/hardimpactdev/orbit-ci-sabre-proof-20261215"
+        );
+        assert_eq!(
+            github_repo_config_url(
+                "http://127.0.0.1:41234",
+                "hardimpactdev",
+                "orbit-ci-sabre-proof-20261215"
+            )
+            .unwrap(),
+            "http://127.0.0.1:41234/hardimpactdev/orbit-ci-sabre-proof-20261215"
+        );
+    }
+
+    #[test]
+    fn private_repo_restricted_mint_enforces_exact_scope_audience_and_visibility() {
+        use super::super::{
+            PRIVATE_PROOF_INSTALLATION_ID, PRIVATE_PROOF_ORGANIZATION,
+            PRIVATE_PROOF_ORGANIZATION_ID, PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_REPOSITORY_ID,
+            PRIVATE_PROOF_REPOSITORY_NAME,
+        };
+
+        let now = Utc::now();
+        let valid_exp = (now + chrono::TimeDelta::minutes(55)).to_rfc3339();
+        let target = PrivateRepoTarget::try_pinned(
+            PRIVATE_PROOF_ORGANIZATION,
+            PRIVATE_PROOF_INSTALLATION_ID,
+            PRIVATE_PROOF_REPOSITORY,
+            PRIVATE_PROOF_REPOSITORY_ID,
+        )
+        .unwrap();
+        let admin_wanted = BTreeMap::from([("administration".to_owned(), "write".to_owned())]);
+        let actions_wanted = BTreeMap::from([("actions".to_owned(), "read".to_owned())]);
+
+        let valid_repo = || {
+            json!({
+                "id": PRIVATE_PROOF_REPOSITORY_ID,
+                "name": PRIVATE_PROOF_REPOSITORY_NAME,
+                "full_name": PRIVATE_PROOF_REPOSITORY,
+                "private": true,
+                "visibility": "private",
+                "owner": {
+                    "id": PRIVATE_PROOF_ORGANIZATION_ID,
+                    "login": PRIVATE_PROOF_ORGANIZATION,
+                    "type": "Organization"
+                }
+            })
+        };
+
+        let ok_admin = json!({
+            "token": "ghs_repo_admin_only",
+            "expires_at": valid_exp,
+            "permissions": {"administration": "write", "metadata": "read"},
+            "repository_selection": "selected",
+            "repositories": [valid_repo()]
+        });
+        assert_eq!(
+            checked_restricted_repo_mint(&ok_admin, &admin_wanted, &target, now).as_deref(),
+            Some("ghs_repo_admin_only")
+        );
+
+        let ok_actions = json!({
+            "token": "ghs_repo_actions_only",
+            "expires_at": valid_exp,
+            "permissions": {"actions": "read", "metadata": "read"},
+            "repository_selection": "selected",
+            "repositories": [valid_repo()]
+        });
+        assert_eq!(
+            checked_restricted_repo_mint(&ok_actions, &actions_wanted, &target, now).as_deref(),
+            Some("ghs_repo_actions_only")
+        );
+
+        // Reject combined scopes, org scopes, broad repository_selection, multi-repo audience,
+        // missing audience, wrong repo ID, wrong owner ID, public/internal visibility, or archived.
+        let mut wrong_id_repo = valid_repo();
+        wrong_id_repo["id"] = json!(999_999);
+        let mut public_repo = valid_repo();
+        public_repo["private"] = json!(false);
+        public_repo["visibility"] = json!("public");
+        let mut internal_repo = valid_repo();
+        internal_repo["visibility"] = json!("internal");
+        let mut wrong_owner_repo = valid_repo();
+        wrong_owner_repo["owner"]["id"] = json!(111);
+        let mut archived_repo = valid_repo();
+        archived_repo["archived"] = json!(true);
+
+        for bad in [
+            json!({
+                "token": "ghs_combined",
+                "expires_at": valid_exp,
+                "permissions": {"administration": "write", "actions": "read"},
+                "repository_selection": "selected",
+                "repositories": [valid_repo()]
+            }),
+            json!({
+                "token": "ghs_all_repos",
+                "expires_at": valid_exp,
+                "permissions": {"administration": "write"},
+                "repository_selection": "all",
+                "repositories": [valid_repo()]
+            }),
+            json!({
+                "token": "ghs_missing_repos",
+                "expires_at": valid_exp,
+                "permissions": {"administration": "write"},
+                "repository_selection": "selected"
+            }),
+            json!({
+                "token": "ghs_two_repos",
+                "expires_at": valid_exp,
+                "permissions": {"administration": "write"},
+                "repository_selection": "selected",
+                "repositories": [valid_repo(), valid_repo()]
+            }),
+            json!({
+                "token": "ghs_wrong_id",
+                "expires_at": valid_exp,
+                "permissions": {"administration": "write"},
+                "repository_selection": "selected",
+                "repositories": [wrong_id_repo]
+            }),
+            json!({
+                "token": "ghs_public",
+                "expires_at": valid_exp,
+                "permissions": {"administration": "write"},
+                "repository_selection": "selected",
+                "repositories": [public_repo]
+            }),
+            json!({
+                "token": "ghs_internal",
+                "expires_at": valid_exp,
+                "permissions": {"administration": "write"},
+                "repository_selection": "selected",
+                "repositories": [internal_repo]
+            }),
+            json!({
+                "token": "ghs_wrong_owner",
+                "expires_at": valid_exp,
+                "permissions": {"administration": "write"},
+                "repository_selection": "selected",
+                "repositories": [wrong_owner_repo]
+            }),
+            json!({
+                "token": "ghs_archived",
+                "expires_at": valid_exp,
+                "permissions": {"administration": "write"},
+                "repository_selection": "selected",
+                "repositories": [archived_repo]
+            }),
+        ] {
+            assert!(
+                checked_restricted_repo_mint(&bad, &admin_wanted, &target, now).is_none(),
+                "{bad}"
+            );
+        }
     }
 }

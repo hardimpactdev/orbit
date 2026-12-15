@@ -1,14 +1,19 @@
 //! `POST /api/v1/ci/scaleset/proof` (`ci:scaleset:proof`): bounded opt-in single-job GitHub
-//! Actions Organization Scale Set proof.
+//! Actions Scale Set proof.
 //!
 //! Enforces:
 //! - WireGuard peer identity with Gateway authority (via Gateway admission middleware)
-//! - Approved target scope (`hardimpactdev`, installation `164772419`, `hardimpactdev/orbit`,
-//!   repository ID `1486801149`)
+//! - Explicit approved target scope:
+//!   - Existing #189 public organization proof (`hardimpactdev`, installation `164772419`,
+//!     `hardimpactdev/orbit`, repository ID `1486801149`), OR
+//!   - Temporary private repository-scoped proof on `sabre` only (`hardimpactdev`, App `5011494`,
+//!     installation `164772419`, `hardimpactdev/orbit-ci-sabre-proof-20261215`, pinned positive
+//!     repository ID, `.github/workflows/orbit-sabre-proof.yml`, `refs/heads/main`, attempt `1`,
+//!     explicit numeric `job_id`, no silent defaults)
 //! - Strict synthetic job correlation tuple validation (no secrets accepted in API inputs)
 //! - Exclusive Max-1 concurrency lock (`ResourceKind::CiScaleSet`)
 //! - `Idempotency-Key` replay via the Gateway idempotency table
-//! - No raw JWT, admin token, org token, or JIT config ever returned or persisted.
+//! - No raw JWT, admin token, org/repo token, or JIT config ever returned or persisted.
 
 use std::time::Duration;
 
@@ -31,7 +36,13 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::github::scaleset::client::DEFAULT_RUNNER_GROUP_ID;
-use crate::github::scaleset::{ApprovedJob, ProofConfig, run_proof};
+use crate::github::scaleset::{
+    ApprovedJob, PRIVATE_PROOF_APP_ID, PRIVATE_PROOF_GIT_REF, PRIVATE_PROOF_HEAD_SHA,
+    PRIVATE_PROOF_INSTALLATION_ID, PRIVATE_PROOF_JOB_NAME, PRIVATE_PROOF_NODE,
+    PRIVATE_PROOF_ORGANIZATION, PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_REPOSITORY_NAME,
+    PRIVATE_PROOF_RUN_ATTEMPT, PRIVATE_PROOF_SCALE_SET_NAME, PRIVATE_PROOF_WORKFLOW_PATH,
+    ProofConfig, ScaleSetScope, pinned_private_proof_repository_id, run_proof,
+};
 
 /// Operation kind recorded in SQLite for `ci:scaleset:proof`.
 pub const KIND: &str = orbit_gateway_core::operations::kinds::CI_SCALESET_PROOF;
@@ -50,14 +61,14 @@ pub fn routes(route: &mut super::Api<'_>) {
 struct ProofRequest {
     node: String,
     scale_set_name: String,
-    #[serde(default = "default_organization")]
-    organization: String,
-    #[serde(default = "default_installation_id")]
-    installation_id: i64,
-    #[serde(default = "default_repository")]
-    repository: String,
-    #[serde(default = "default_repository_id")]
-    repository_id: i64,
+    #[serde(default)]
+    organization: Option<String>,
+    #[serde(default)]
+    installation_id: Option<i64>,
+    #[serde(default)]
+    repository: Option<String>,
+    #[serde(default)]
+    repository_id: Option<i64>,
     workflow_path: String,
     git_ref: String,
     head_sha: String,
@@ -76,22 +87,6 @@ struct ProofRequest {
     job_timeout_seconds: Option<u64>,
     #[serde(default)]
     teardown_timeout_seconds: Option<u64>,
-}
-
-fn default_organization() -> String {
-    APPROVED_ORGANIZATION.to_owned()
-}
-
-fn default_installation_id() -> i64 {
-    APPROVED_INSTALLATION_ID
-}
-
-fn default_repository() -> String {
-    APPROVED_REPOSITORY.to_owned()
-}
-
-fn default_repository_id() -> i64 {
-    APPROVED_REPOSITORY_ID
 }
 
 async fn start_proof(state: Inject<AppState>, body: Bytes) -> ApiResult<Response> {
@@ -121,10 +116,21 @@ async fn start_proof(state: Inject<AppState>, body: Bytes) -> ApiResult<Response
         ));
     }
 
-    if db::github::app().await?.is_none() {
+    let Some(app) = db::github::app().await? else {
         return Err(ApiError::conflict(
             "github.app_missing",
             "Configure the Gateway's GitHub App before running a Scale Set proof.",
+        ));
+    };
+    if validated.approved_job.scope == ScaleSetScope::PrivateRepository
+        && app.identity.app_id != PRIVATE_PROOF_APP_ID
+    {
+        return Err(ApiError::conflict(
+            "scaleset.not_authorized",
+            format!(
+                "Configured GitHub App {} does not match approved App {PRIVATE_PROOF_APP_ID} for private repository proofs.",
+                app.identity.app_id
+            ),
         ));
     }
 
@@ -224,6 +230,120 @@ async fn start_proof(state: Inject<AppState>, body: Bytes) -> ApiResult<Response
     Ok(accepted(op))
 }
 
+struct ResolvedTarget {
+    scope: ScaleSetScope,
+    organization: String,
+    installation_id: i64,
+    repository_owner: String,
+    repository_name: String,
+    repository_id: i64,
+}
+
+fn resolve_target(req: &ProofRequest) -> ApiResult<ResolvedTarget> {
+    if req
+        .repository
+        .as_deref()
+        .is_some_and(|repo| repo.eq_ignore_ascii_case(PRIVATE_PROOF_REPOSITORY))
+    {
+        // Temporary private repository-scoped proof on Sabre only; never silently default.
+        let Some(pinned_id) = pinned_private_proof_repository_id() else {
+            return Err(ApiError::validation(
+                "repository_id",
+                "private repository proof is disabled until PRIVATE_PROOF_REPOSITORY_ID is pinned",
+            ));
+        };
+        if req.node != PRIVATE_PROOF_NODE {
+            return Err(ApiError::validation(
+                "node",
+                format!("private repository proof is restricted to node {PRIVATE_PROOF_NODE}"),
+            ));
+        }
+        let Some(organization) = req.organization.as_deref() else {
+            return Err(ApiError::validation(
+                "organization",
+                format!(
+                    "organization is required and must be {PRIVATE_PROOF_ORGANIZATION} for private repository proofs"
+                ),
+            ));
+        };
+        if !organization.eq_ignore_ascii_case(PRIVATE_PROOF_ORGANIZATION) {
+            return Err(ApiError::validation(
+                "organization",
+                format!("organization must be approved organization {PRIVATE_PROOF_ORGANIZATION}"),
+            ));
+        }
+        if req.installation_id != Some(PRIVATE_PROOF_INSTALLATION_ID) {
+            return Err(ApiError::validation(
+                "installation_id",
+                format!(
+                    "installation_id is required and must be approved installation {PRIVATE_PROOF_INSTALLATION_ID}"
+                ),
+            ));
+        }
+        if req.repository_id != Some(pinned_id) {
+            return Err(ApiError::validation(
+                "repository_id",
+                format!(
+                    "repository_id is required and must be pinned private repository ID {pinned_id}"
+                ),
+            ));
+        }
+        return Ok(ResolvedTarget {
+            scope: ScaleSetScope::PrivateRepository,
+            organization: PRIVATE_PROOF_ORGANIZATION.to_owned(),
+            installation_id: PRIVATE_PROOF_INSTALLATION_ID,
+            repository_owner: PRIVATE_PROOF_ORGANIZATION.to_owned(),
+            repository_name: PRIVATE_PROOF_REPOSITORY_NAME.to_owned(),
+            repository_id: pinned_id,
+        });
+    }
+
+    if let Some(repo) = req.repository.as_deref()
+        && !repo.eq_ignore_ascii_case(APPROVED_REPOSITORY)
+    {
+        return Err(ApiError::validation(
+            "repository",
+            format!(
+                "repository must be approved repository {APPROVED_REPOSITORY} or {PRIVATE_PROOF_REPOSITORY}"
+            ),
+        ));
+    }
+
+    // Existing #189 public organization-scoped proof (preserves optional defaults for #189).
+    let organization = req.organization.as_deref().unwrap_or(APPROVED_ORGANIZATION);
+    if !organization.eq_ignore_ascii_case(APPROVED_ORGANIZATION) {
+        return Err(ApiError::validation(
+            "organization",
+            format!("organization must be approved organization {APPROVED_ORGANIZATION}"),
+        ));
+    }
+    let installation_id = req.installation_id.unwrap_or(APPROVED_INSTALLATION_ID);
+    if installation_id != APPROVED_INSTALLATION_ID {
+        return Err(ApiError::validation(
+            "installation_id",
+            format!("installation_id must be approved installation {APPROVED_INSTALLATION_ID}"),
+        ));
+    }
+    let repository_id = req.repository_id.unwrap_or(APPROVED_REPOSITORY_ID);
+    if repository_id != APPROVED_REPOSITORY_ID {
+        return Err(ApiError::validation(
+            "repository_id",
+            format!("repository_id must be approved repository ID {APPROVED_REPOSITORY_ID}"),
+        ));
+    }
+    let (repo_owner, repo_name) = APPROVED_REPOSITORY
+        .split_once('/')
+        .expect("approved repository contains owner/name");
+    Ok(ResolvedTarget {
+        scope: ScaleSetScope::PublicOrganization,
+        organization: APPROVED_ORGANIZATION.to_owned(),
+        installation_id: APPROVED_INSTALLATION_ID,
+        repository_owner: repo_owner.to_owned(),
+        repository_name: repo_name.to_owned(),
+        repository_id: APPROVED_REPOSITORY_ID,
+    })
+}
+
 fn validate_request(req: ProofRequest) -> ApiResult<ProofConfig> {
     if !orbit_gateway_core::api::valid_node_name(&req.node) {
         return Err(ApiError::validation(
@@ -237,30 +357,7 @@ fn validate_request(req: ProofRequest) -> ApiResult<ProofConfig> {
             "scale_set_name must start with 'orbit-ci-' and use 1..=63 lowercase letters, digits or '-'",
         ));
     }
-    if !req.organization.eq_ignore_ascii_case(APPROVED_ORGANIZATION) {
-        return Err(ApiError::validation(
-            "organization",
-            format!("organization must be approved organization {APPROVED_ORGANIZATION}"),
-        ));
-    }
-    if req.installation_id != APPROVED_INSTALLATION_ID {
-        return Err(ApiError::validation(
-            "installation_id",
-            format!("installation_id must be approved installation {APPROVED_INSTALLATION_ID}"),
-        ));
-    }
-    if !req.repository.eq_ignore_ascii_case(APPROVED_REPOSITORY) {
-        return Err(ApiError::validation(
-            "repository",
-            format!("repository must be approved repository {APPROVED_REPOSITORY}"),
-        ));
-    }
-    if req.repository_id != APPROVED_REPOSITORY_ID {
-        return Err(ApiError::validation(
-            "repository_id",
-            format!("repository_id must be approved repository ID {APPROVED_REPOSITORY_ID}"),
-        ));
-    }
+    let target = resolve_target(&req)?;
     if !valid_workflow_path(&req.workflow_path) {
         return Err(ApiError::validation(
             "workflow_path",
@@ -304,6 +401,60 @@ fn validate_request(req: ProofRequest) -> ApiResult<ProofConfig> {
             "job_id",
             "job_id must be a positive integer when provided",
         ));
+    }
+    if target.scope == ScaleSetScope::PrivateRepository {
+        if req.scale_set_name != PRIVATE_PROOF_SCALE_SET_NAME {
+            return Err(ApiError::validation(
+                "scale_set_name",
+                format!(
+                    "private repository proof requires pinned scale_set_name {PRIVATE_PROOF_SCALE_SET_NAME}"
+                ),
+            ));
+        }
+        if req.workflow_path != PRIVATE_PROOF_WORKFLOW_PATH {
+            return Err(ApiError::validation(
+                "workflow_path",
+                format!(
+                    "private repository proof requires pinned workflow_path {PRIVATE_PROOF_WORKFLOW_PATH}"
+                ),
+            ));
+        }
+        if req.git_ref != PRIVATE_PROOF_GIT_REF {
+            return Err(ApiError::validation(
+                "git_ref",
+                format!("private repository proof requires pinned git_ref {PRIVATE_PROOF_GIT_REF}"),
+            ));
+        }
+        if req.head_sha != PRIVATE_PROOF_HEAD_SHA {
+            return Err(ApiError::validation(
+                "head_sha",
+                format!(
+                    "private repository proof requires pinned head_sha {PRIVATE_PROOF_HEAD_SHA}"
+                ),
+            ));
+        }
+        if req.job_name != PRIVATE_PROOF_JOB_NAME {
+            return Err(ApiError::validation(
+                "job_name",
+                format!(
+                    "private repository proof requires pinned job_name {PRIVATE_PROOF_JOB_NAME}"
+                ),
+            ));
+        }
+        if req.run_attempt != PRIVATE_PROOF_RUN_ATTEMPT {
+            return Err(ApiError::validation(
+                "run_attempt",
+                format!(
+                    "private repository proof requires run_attempt {PRIVATE_PROOF_RUN_ATTEMPT}"
+                ),
+            ));
+        }
+        if req.job_id.is_none() {
+            return Err(ApiError::validation(
+                "job_id",
+                "private repository proof requires a positive numeric job_id",
+            ));
+        }
     }
     if !valid_runner_or_alias_name(&req.image_alias) {
         return Err(ApiError::validation(
@@ -349,9 +500,6 @@ fn validate_request(req: ProofRequest) -> ApiResult<ProofConfig> {
         ));
     }
 
-    let (repo_owner, repo_name) = APPROVED_REPOSITORY
-        .split_once('/')
-        .expect("approved repository contains owner/name");
     let run_id = format!("proof-{}", &Uuid::new_v4().simple().to_string()[..12]);
 
     Ok(ProofConfig {
@@ -359,11 +507,12 @@ fn validate_request(req: ProofRequest) -> ApiResult<ProofConfig> {
         node: req.node,
         scale_set_name: req.scale_set_name.clone(),
         approved_job: ApprovedJob {
-            organization: APPROVED_ORGANIZATION.to_owned(),
-            installation_id: APPROVED_INSTALLATION_ID,
-            repository_owner: repo_owner.to_owned(),
-            repository_name: repo_name.to_owned(),
-            repository_id: APPROVED_REPOSITORY_ID,
+            scope: target.scope,
+            organization: target.organization,
+            installation_id: target.installation_id,
+            repository_owner: target.repository_owner,
+            repository_name: target.repository_name,
+            repository_id: target.repository_id,
             workflow_path: req.workflow_path,
             git_ref: req.git_ref,
             head_sha: req.head_sha,
@@ -428,4 +577,78 @@ fn valid_job_name(name: &str) -> bool {
         && name.len() <= 128
         && name.trim() == name
         && name.bytes().all(|b| (0x20..0x7f).contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::github::scaleset::PRIVATE_PROOF_REPOSITORY_ID;
+
+    fn private_req() -> ProofRequest {
+        ProofRequest {
+            node: PRIVATE_PROOF_NODE.to_owned(),
+            scale_set_name: PRIVATE_PROOF_SCALE_SET_NAME.to_owned(),
+            organization: Some(PRIVATE_PROOF_ORGANIZATION.to_owned()),
+            installation_id: Some(PRIVATE_PROOF_INSTALLATION_ID),
+            repository: Some(PRIVATE_PROOF_REPOSITORY.to_owned()),
+            repository_id: Some(PRIVATE_PROOF_REPOSITORY_ID),
+            workflow_path: PRIVATE_PROOF_WORKFLOW_PATH.to_owned(),
+            git_ref: PRIVATE_PROOF_GIT_REF.to_owned(),
+            head_sha: PRIVATE_PROOF_HEAD_SHA.to_owned(),
+            run_id: 900_001,
+            run_attempt: PRIVATE_PROOF_RUN_ATTEMPT,
+            job_name: PRIVATE_PROOF_JOB_NAME.to_owned(),
+            job_id: Some(800_001),
+            image_alias: "orbit-ci-runner-2.339.0".to_owned(),
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            limits: ResourceLimits::default(),
+            wait_timeout_seconds: None,
+            job_timeout_seconds: None,
+            teardown_timeout_seconds: None,
+        }
+    }
+
+    #[test]
+    fn validate_request_accepts_exact_private_pin_and_rejects_omissions_or_drift() {
+        let cfg = validate_request(private_req()).expect("exact pinned private request");
+        assert_eq!(cfg.approved_job.scope, ScaleSetScope::PrivateRepository);
+        assert_eq!(cfg.approved_job.repository_id, PRIVATE_PROOF_REPOSITORY_ID);
+        assert_eq!(cfg.node, PRIVATE_PROOF_NODE);
+
+        type ReqMutator = fn(&mut ProofRequest);
+        let mutations: [(&str, ReqMutator); 14] = [
+            ("missing_org", |r| r.organization = None),
+            ("missing_installation", |r| r.installation_id = None),
+            ("missing_repo_id", |r| r.repository_id = None),
+            ("wrong_node", |r| r.node = "worker-ci-1".to_owned()),
+            ("arbitrary_repo", |r| {
+                r.repository = Some("hardimpactdev/arbitrary".to_owned());
+            }),
+            ("wrong_repo_id", |r| r.repository_id = Some(42)),
+            ("private_id_without_repo", |r| r.repository = None),
+            ("wrong_scale_set_name", |r| {
+                r.scale_set_name = "orbit-ci-other".to_owned();
+            }),
+            ("wrong_workflow", |r| {
+                r.workflow_path = ".github/workflows/other.yml".to_owned();
+            }),
+            ("wrong_git_ref", |r| {
+                r.git_ref = "refs/heads/other".to_owned();
+            }),
+            ("wrong_head_sha", |r| r.head_sha = "a".repeat(40)),
+            ("wrong_job_name", |r| r.job_name = "other-job".to_owned()),
+            ("attempt_2", |r| r.run_attempt = 2),
+            ("missing_job_id", |r| r.job_id = None),
+        ];
+
+        for (label, mutate) in mutations {
+            let mut req = private_req();
+            mutate(&mut req);
+            assert!(
+                validate_request(req).is_err(),
+                "{label} must be rejected by private pin validation"
+            );
+        }
+    }
 }
