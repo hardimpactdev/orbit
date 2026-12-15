@@ -6,8 +6,8 @@ use super::{
     incus::{self, incus_error},
     instances,
 };
-use crate::executor::{firewall, instance_lock};
-use orbit_firewall::policy::LanPeerPort;
+mod relay;
+use crate::executor::instance_lock;
 use orbit_incus::{Local, PoolQuery, State, VolumeRequest};
 use orbit_proto::{
     ActionError, nested_fleet,
@@ -20,7 +20,6 @@ use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
     net::Ipv4Addr,
-    num::NonZeroU16,
     process::Command,
     time::{Duration, Instant},
 };
@@ -114,7 +113,12 @@ impl Store {
         {
             return Err(invalid());
         }
-        Ok(Self {
+        Ok(Self::storage(ctx, nested))
+    }
+
+    // Revocation and removal of an owned generation must still work after role withdrawal.
+    fn storage(ctx: &Context, nested: bool) -> Self {
+        Self {
             local: Local::default(),
             project: if nested {
                 super::nested_project(&ctx.roles)
@@ -122,7 +126,7 @@ impl Store {
                 super::project(&ctx.roles)
             },
             pool: instances::pool(&ctx.roles, FLAVOR),
-        })
+        }
     }
 
     fn path(&self, part: Part, name: &str, snapshot: &str) -> String {
@@ -252,7 +256,20 @@ impl Store {
     }
 
     // Work on a stopped local clone. Never touch the live default or carry its host mounts.
-    fn stage(&self, ctx: &Context, p: &Plan, name: &str) -> Result<(), ActionError> {
+    fn stage(&self, ctx: &Context, p: &Plan, expected: &Identity) -> Result<(), ActionError> {
+        let name = replica::container(p.generation);
+        // Deploy and destroy take this same hold. Release it before scrubbing and all network I/O.
+        let mut hold = instance_lock::hold(p.instance_id);
+        hold.preserve_activity();
+        if self.source(p)? != *expected {
+            return Err(invalid());
+        }
+        self.clone_pair(p, &name)?;
+        drop(hold);
+        self.scrub_stage(ctx, p, &name)
+    }
+
+    fn clone_pair(&self, p: &Plan, name: &str) -> Result<(), ActionError> {
         let source = super::container_name(p.instance_id);
         let root = self.read(Part::Container, &source, &p.snapshot)?;
         let mut devices = serde_json::Map::new();
@@ -278,6 +295,32 @@ impl Store {
             )
             .map_err(incus_error)?;
         self.owned(name, p)?;
+        if let Some(fleet) = &p.nested {
+            let volume = replica::volume(p.generation);
+            let mut config = super::nested::volume_config(&self.driver()?, fleet)?;
+            config.insert(MARK.into(), p.generation.to_string());
+            let snapshot = format!("{}/{}", nested_fleet::volume(p.instance_id), p.snapshot);
+            self.local.change("POST", &format!("/1.0/storage-pools/{}/volumes/custom?project={}", self.pool, self.project),
+                Some(&json!({"name":volume, "type":"custom","content_type":"filesystem","config":config,
+                     "source":{"type":"copy","pool":self.pool,"name":snapshot,"volume_only":true}})),
+                None, deadline(1800)).map_err(incus_error)?;
+            self.volume_owned(p, &volume)?;
+        }
+        Ok(())
+    }
+
+    fn scrub_stage(&self, ctx: &Context, p: &Plan, name: &str) -> Result<(), ActionError> {
+        if p.nested.is_some() {
+            self.local
+                .volume_snapshot_create(
+                    &self.project,
+                    &self.pool,
+                    &replica::volume(p.generation),
+                    &p.snapshot,
+                    deadline(600),
+                )
+                .map_err(incus_error)?;
+        }
         let mut fs = copy::Container {
             project: &self.project,
             name,
@@ -407,34 +450,71 @@ impl Store {
         Ok(())
     }
 
-    fn cleanup(&self, p: &Plan, staging: bool) -> Result<(), ActionError> {
+    fn cleanup(&self, p: &Plan, expected: Option<&Identity>) -> Result<(), ActionError> {
+        if expected.is_some_and(|id| !id.complete(p.nested.is_some())) {
+            return Err(invalid());
+        }
+        // Check all surviving resources before deleting either half. Missing halves are already
+        // clean, including when a previous order stopped after the first delete.
+        let verify = |part, name: &str, snapshots: &[String], digest_wanted: Option<&str>| {
+            if snapshots.iter().any(|s| s != &p.snapshot) {
+                return Err(invalid());
+            }
+            if let Some(wanted) = digest_wanted {
+                let meta = self.read(part, name, &p.snapshot)?;
+                if digest(&meta, &p.snapshot)? != wanted {
+                    return Err(invalid());
+                }
+            }
+            Ok(())
+        };
         let name = replica::container(p.generation);
-        if incus::exists(&self.project, &name)? {
+        let container = incus::instance(&self.project, &name)?;
+        if let Some(c) = &container {
             self.owned(&name, p)?;
+            verify(
+                Part::Container,
+                &name,
+                &c.snapshots,
+                expected.map(|i| i.container.as_str()),
+            )?;
+        }
+        let v = replica::volume(p.generation);
+        let volume = p.nested.is_some()
+            && self
+                .local
+                .volume_names(&self.project, &self.pool, deadline(30))
+                .map_err(incus_error)?
+                .contains(&v);
+        if volume {
+            self.volume_owned(p, &v)?;
+            let snapshots = self
+                .local
+                .volume_snapshot_list(&self.project, &self.pool, &v, deadline(30))
+                .map_err(incus_error)?;
+            verify(
+                Part::Inner,
+                &v,
+                &snapshots,
+                expected.and_then(|i| i.inner.as_deref()),
+            )?;
+        }
+        if container.is_some() {
             self.local
                 .delete_instance(&self.project, &name, deadline(600))
                 .map_err(incus_error)?;
         }
-        if !staging && p.nested.is_some() {
-            let v = replica::volume(p.generation);
-            if self
-                .local
-                .volume_names(&self.project, &self.pool, deadline(30))
-                .map_err(incus_error)?
-                .contains(&v)
-            {
-                self.volume_owned(p, &v)?;
-                orbit_incus::volume_ensure(&VolumeRequest {
-                    project: self.project.clone(),
-                    pool: self.pool.clone(),
-                    name: v,
-                    state: State::Absent,
-                    timeout_ms: 600_000,
-                    with_snapshots: true,
-                    ..Default::default()
-                })
-                .map_err(incus_error)?;
-            }
+        if volume {
+            orbit_incus::volume_ensure(&VolumeRequest {
+                project: self.project.clone(),
+                pool: self.pool.clone(),
+                name: v,
+                state: State::Absent,
+                timeout_ms: 600_000,
+                with_snapshots: true,
+                ..Default::default()
+            })
+            .map_err(incus_error)?;
         }
         Ok(())
     }
@@ -506,7 +586,7 @@ pub(super) fn prepare_feature(
     project: &str,
     name: &str,
     prefix: &str,
-    nested: bool,
+    inner: Option<(&str, u64)>,
 ) -> Result<(), ActionError> {
     let mut fs = copy::Container { project, name };
     fs.remove(&format!("/etc/{prefix}/seed-manifest.json"))?;
@@ -519,19 +599,49 @@ pub(super) fn prepare_feature(
         "0644",
         format!("{name}\n").as_bytes(),
     )?;
-    let mut config = super::release_settings();
-    // A nested fleet has its own Project memory and swap limits.
-    if nested {
-        config.remove("limits.memory");
+    let local = Local::default();
+    let mut limits = super::release_settings();
+    if let Some((pool, id)) = inner {
+        limits.remove("limits.memory");
+        let path = format!(
+            "/1.0/storage-pools/{pool}/volumes/custom/{}?project={project}",
+            nested_fleet::volume(id)
+        );
+        let (mut volume, tag) = local
+            .query_tagged::<Value>(&path, deadline(30))
+            .map_err(incus_error)?
+            .ok_or_else(invalid)?;
+        if volume["config"]
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .remove(MARK)
+            .is_some()
+        {
+            local
+                .change("PUT", &path, Some(&volume), tag.as_deref(), deadline(60))
+                .map_err(incus_error)?;
+        }
     }
-    orbit_incus::config_ensure(&orbit_incus::ConfigRequest {
-        project: project.to_owned(),
-        instance: name.to_owned(),
-        config,
-        timeout_ms: 60_000,
-        socket: None,
-    })
-    .map_err(incus_error)?;
+    // Restore Incus's normal last-power-state behavior. Explicit true would also start
+    // features that had been stopped before a reboot.
+    let path = format!("/1.0/instances/{name}?project={project}");
+    let (mut instance, tag) = local
+        .query_tagged::<Value>(&path, deadline(30))
+        .map_err(incus_error)?
+        .ok_or_else(invalid)?;
+    if instance["status"] != "Stopped" {
+        return Err(invalid());
+    }
+    let config = instance["config"].as_object_mut().ok_or_else(invalid)?;
+    for key in [MARK, BRIDGE, "boot.autostart"] {
+        config.remove(key);
+    }
+    for (key, value) in limits {
+        config.insert(key, Value::String(value));
+    }
+    local
+        .change("PUT", &path, Some(&instance), tag.as_deref(), deadline(60))
+        .map_err(incus_error)?;
     Ok(())
 }
 
@@ -626,6 +736,7 @@ struct Ticket {
     part: Part,
     operation: String,
     certificate: String,
+    port: u16,
     secrets: BTreeMap<String, String>,
     architecture: String,
     bridge: Ipv4Addr,
@@ -639,6 +750,7 @@ impl Ticket {
             || operation
                 .strip_prefix("/1.0/operations/")
                 .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
+            || !(p.port..=p.port.saturating_add(15)).contains(&self.port)
             || !self.bridge.is_private()
             || orbit_incus::certificate_fingerprint_pem(&self.certificate).is_err()
         {
@@ -647,63 +759,10 @@ impl Ticket {
         Ok(
             json!({"type":"migration","mode":"pull","refresh":false,"live":false,
             "instance_only":true,"volume_only":true,"certificate":self.certificate,
-            "operation":format!("https://{}:{}{}",p.source_ip,p.port,operation),
+            "operation":format!("https://{}:{}{}",p.source_ip,self.port,operation),
             "secrets":self.secrets}),
         )
     }
-}
-
-fn grant(p: &Plan) -> String {
-    format!("replica:{}", p.generation)
-}
-
-fn serve(ctx: &Context, store: &Store, p: &Plan) -> Result<String, ActionError> {
-    let peer = p.destination_ip.ok_or_else(lan_error)?;
-    route(peer, Some(p.source_ip))?;
-    let settings = ctx.roles.effective();
-    if p.port < 1024 || [8443, settings.http_port, settings.https_port].contains(&p.port) {
-        return Err(lan_error());
-    }
-    let _guard = super::peer::PEER_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // The existing peer policy leaves a shared host's external firewall untouched.
-    // In that mode the pinned pull succeeds only if the host already permits the LAN path.
-    firewall::set_lan_peer(
-        &ctx.roles,
-        &grant(p),
-        LanPeerPort {
-            source: peer,
-            port: NonZeroU16::new(p.port).ok_or_else(lan_error)?,
-        },
-    )?;
-    let bind = format!("{}:{}", p.source_ip, p.port);
-    match store
-        .local
-        .server_info(deadline(30))
-        .map_err(incus_error)?
-        .https_address
-    {
-        Some(current) if current != bind => {
-            return Err(ActionError::coded(
-                "instance.replica_lan",
-                "Incus already listens on another address.",
-            ));
-        }
-        None => store
-            .local
-            .server_set_https_address(&bind, deadline(30))
-            .map_err(incus_error)?,
-        _ => {}
-    }
-    let info = store.local.server_info(deadline(30)).map_err(incus_error)?;
-    if info.https_address.as_ref() != Some(&bind)
-        || orbit_incus::certificate_fingerprint_pem(&info.certificate_pem).map_err(incus_error)?
-            != info.certificate_fingerprint
-    {
-        return Err(lan_error());
-    }
-    Ok(info.certificate_pem)
 }
 
 fn offer(
@@ -714,17 +773,18 @@ fn offer(
     expected: &Identity,
     recipient: &str,
 ) -> Result<Value, ActionError> {
-    let _hold = instance_lock::hold(p.instance_id);
-    if store.source(p)? != *expected {
-        return Err(invalid());
-    }
+    let peer = p.destination_ip.ok_or_else(lan_error)?;
+    route(peer, Some(p.source_ip))?;
     let name = match part {
         Part::Container => {
-            let name = replica::container(p.generation);
-            store.stage(ctx, p, &name)?;
+            store.stage(ctx, p, expected)?;
+            replica::container(p.generation)
+        }
+        Part::Inner if p.nested.is_some() => {
+            let name = replica::volume(p.generation);
+            store.volume_owned(p, &name)?;
             name
         }
-        Part::Inner if p.nested.is_some() => nested_fleet::volume(p.instance_id),
         Part::Inner => return Err(invalid()),
     };
     let root = store.read(
@@ -740,7 +800,12 @@ fn offer(
     let bridge = super::bridge_gateway(&ctx.roles)?
         .parse()
         .map_err(|_| lan_error())?;
-    let certificate = serve(ctx, store, p)?;
+    let settings = ctx.roles.effective();
+    let listener = relay::bind(
+        p.source_ip,
+        p.port,
+        &[8443, settings.http_port, settings.https_port],
+    )?;
     let (operation, secrets) = store
         .local
         .migration_offer(
@@ -749,7 +814,16 @@ fn offer(
             deadline(60),
         )
         .map_err(incus_error)?;
+    let (certificate, port) = relay::open(
+        listener,
+        peer,
+        p.generation,
+        &operation,
+        &secrets,
+        Some(&ctx.roles),
+    )?;
     let ticket = Ticket {
+        port,
         plan: p.clone(),
         operation: operation.clone(),
         part,
@@ -778,7 +852,13 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
     {
         return Err(invalid());
     }
-    let store = Store::new(ctx, p.nested.is_some())?;
+    let cleanup = matches!(action, Step::Cleanup { .. });
+    let _guard = claim(ctx, &p, cleanup)?;
+    let store = if cleanup {
+        Store::storage(ctx, p.nested.is_some())
+    } else {
+        Store::new(ctx, p.nested.is_some())?
+    };
     match action {
         Step::Probe => {
             let ip = route(p.source_ip, p.destination_ip)?;
@@ -793,7 +873,7 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
         } => return offer(ctx, &store, &p, part, &expected, &recipient),
         Step::Pull { part, offer } => store.pull(ctx, &p, part, offer)?,
         Step::Finish { operation, .. } => {
-            firewall::remove_lan_peer(&ctx.roles, &grant(&p))?;
+            relay::close(&ctx.roles, p.generation, Some(&operation))?;
             store
                 .local
                 .finish_migration(&operation, deadline(60))
@@ -805,35 +885,11 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
                 .map_err(|_| lan_error())?;
             return Ok(json!(store.verify(ctx, &p, bridge)?));
         }
-        Step::Retire { verified } => {
-            if verified.generation == p.generation
-                || !verified.identity.complete(p.nested.is_some())
-            {
-                return Err(invalid());
-            }
-            let name = verified.container();
-            let c = incus::instance(&store.project, &name)?.ok_or_else(invalid)?;
-            let [snapshot] = c.snapshots.as_slice() else {
-                return Err(invalid());
-            };
-            let volume = p.nested.as_ref().map(|_| verified.volume());
-            if !super::valid_seed(snapshot)
-                || store.identity(&name, volume.as_deref(), snapshot, false)? != verified.identity
-            {
-                return Err(invalid());
-            }
-            let mut retired = p.clone();
-            retired.generation = verified.generation;
-            if let Some(v) = volume {
-                store.volume_owned(&retired, &v)?;
-            }
-            store.cleanup(&retired, false)?;
-        }
-        Step::Cleanup { staging } => {
+        Step::Cleanup { staging, expected } => {
             if staging {
-                firewall::remove_lan_peer(&ctx.roles, &grant(&p))?;
+                relay::close(&ctx.roles, p.generation, None)?;
             }
-            store.cleanup(&p, staging)?;
+            store.cleanup(&p, expected.as_ref())?;
         }
     }
     Ok(json!({"generation":p.generation}))
@@ -873,6 +929,42 @@ pub(super) fn check_copy(
         return Err(invalid());
     }
     Ok(())
+}
+
+// A terminal cleanup must not race a local pull or be undone by a late delivery.
+// The agent journal outlives every possible JetStream redelivery, including across restart.
+static BUSY: std::sync::Mutex<std::collections::BTreeSet<uuid::Uuid>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+struct Claim(uuid::Uuid);
+impl Drop for Claim {
+    fn drop(&mut self) {
+        BUSY.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+fn claim(ctx: &Context, p: &Plan, cleanup: bool) -> Result<Claim, ActionError> {
+    if !BUSY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(p.generation)
+    {
+        return Err(ActionError::coded(
+            "instance.replica_busy",
+            "The generation still has an active order.",
+        ));
+    }
+    let guard = Claim(p.generation);
+    let journal = crate::journal::Journal::open(&ctx.journal_dir).map_err(|_| invalid())?;
+    let key = format!("{}.replica-closed", p.generation);
+    if cleanup {
+        journal
+            .start(&key, "instance.replica.closed")
+            .map_err(|_| invalid())?;
+    } else if journal.get(&key).map_err(|_| invalid())?.is_some() {
+        return Err(invalid());
+    }
+    Ok(guard)
 }
 
 #[cfg(test)]

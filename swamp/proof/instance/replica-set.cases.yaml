@@ -87,6 +87,16 @@ cases:
             status: 202
             operation: [{path: status, equals: succeeded}]
     expect:
+      - node_sh:
+          on: app-dev-2
+          timeout: 30
+          cmd: |
+            incus query "/1.0/instances/instance-${feature_id}?project=orbit-instances" |
+              python3 -c 'import json,sys
+            config = json.load(sys.stdin)["expanded_config"]
+            assert not {"boot.autostart", "user.orbit.replica", "user.orbit.replica_bridge"}.intersection(config)
+            print("normal reboot behavior")'
+          contains: ["normal reboot behavior"]
       - api:
           method: GET
           path: "instances/${feature_id}"

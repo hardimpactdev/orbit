@@ -64,7 +64,7 @@ sequenceDiagram
       G->>D: Recheck the selected destination and current verified generation
       G->>N: Include its immutable replica identity in the create order
       N->>A: Verify local snapshot identities and the complete pair
-      %%> Fail closed on a missing or changed snapshot (instance.replica_invalid). Mark only that generation failed. Refuse an existing copy from a different generation (instance.replica_conflict). Use this local seed with the normal copy, independent inner volume, destination limits, bridge and proxy settings, fresh machine and Conn identity. Never retry elsewhere.
+      %%> Fail closed on a missing or changed snapshot (instance.replica_invalid). Mark only that generation failed. Refuse an existing copy from a different generation (instance.replica_conflict). Use this local seed with the normal copy, independent inner volume, destination limits, bridge and proxy settings, fresh machine and Conn identity. Clear replica ownership and the replica autostart override before boot. Never retry elsewhere.
     end
     alt Linux node (Incus)
     N->>A: Deliver order<br/>journal check first

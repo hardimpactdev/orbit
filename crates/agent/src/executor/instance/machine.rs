@@ -1024,7 +1024,9 @@ impl Machine for Container<'_> {
                         &self.project,
                         &self.name,
                         &self.ctx.roles.prefix,
-                        self.nested.is_some(),
+                        self.inner()
+                            .as_ref()
+                            .map(|inner| (inner.pool.as_str(), self.id)),
                     )?;
                 }
                 own_machine_id(&self.project, &self.name)?;

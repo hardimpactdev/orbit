@@ -104,11 +104,9 @@ pub enum Step {
     },
 
     Verify,
-    Retire {
-        verified: Verified,
-    },
     Cleanup {
         staging: bool,
+        expected: Option<Identity>,
     },
 }
 
@@ -125,8 +123,7 @@ impl Order {
             Step::Probe
             | Step::Pull { .. }
             | Step::Verify
-            | Step::Cleanup { staging: false }
-            | Step::Retire { .. } => &self.plan.destination,
+            | Step::Cleanup { staging: false, .. } => &self.plan.destination,
             _ => &self.plan.source,
         }
     }

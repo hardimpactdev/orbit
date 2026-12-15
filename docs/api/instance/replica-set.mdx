@@ -13,7 +13,11 @@ curl -X POST -H 'Content-Type: application/json' \
   https://gateway.example/api/v1/instances/12/replicas
 ```
 
-Both nodes need an active managed Linux `app-dev` role in the same Cluster. The source needs a recorded private LAN address. Both nodes must have a direct Ethernet route to each other. The destination uses its local address for the route to the source. If the destination records a LAN address, it must match. This check leaves Cluster settings unchanged. The source Incus peer port must be available on that address. Orbit binds an unconfigured Incus listener to the source LAN address and refuses a conflicting binding. When Orbit enforces the firewall it temporarily admits only the destination address for the transfer. On a shared host the external firewall must already permit that path. Nested copies also require the destination to have applied its nested fleet settings.
+Both nodes need an active managed Linux `app-dev` role in the same Cluster. The source needs a recorded private LAN address. Both nodes must have a direct Ethernet route to each other. The destination uses its local address for the route to the source. If the destination records a LAN address, it must match. This check leaves Cluster settings unchanged. Nested copies also require the destination to have applied its nested fleet settings.
+
+For each transfer the source agent opens a temporary TLS listener on its LAN address. It tries 16 TCP ports starting at the Incus peer port (normally 8444 through 8459), skipping occupied ports and Caddy listeners. The first port moves up if Caddy reserves it. Only the selected destination can connect, and only for the offered snapshot. Admission closes once the migration websockets connect or after 90 seconds. The agent leaves Incus listener settings untouched.
+
+When Orbit enforces the firewall it grants temporary access to the destination address. On shared hosts the existing firewall must allow the destination to reach a free port in that range. Simultaneous pulls each need a free port.
 
 ## Start a feature Instance
 
@@ -29,9 +33,13 @@ curl -X POST -H 'Content-Type: application/json' \
 
 ## Refresh and recovery
 
-The destination pulls a fresh generation over pinned TLS. Allow space for a 40 GiB root plus the configured inner volume of a nested default, alongside retained data. Orbit checks the exact seed before and after the transfer. A nested replica needs both the container and inner storage snapshots. A successful default deployment refreshes each enabled destination independently.
+The source briefly holds the seed while Incus makes local copies of the container and, for nested defaults, the inner storage snapshot. Deployment can continue during the network transfer. A changed seed prevents publication.
 
-A missing or changing source, a partial transfer or a failed verification prevents new copies there. Inspect the error, correct the cause and send another enable with a new request key. Orbit never redirects a create to a different node. Send `"enabled":false` for the same destination to stop new copies and automatic refreshes immediately. Existing Instances and verified data stay in place. After a successful refresh, Orbit keeps the preceding verified generation and can retire older generations once no copy holds the seed.
+Each enabled destination pulls a full generation after successful default deployment. Budget one transfer of both snapshots per nested destination. The source needs room for each temporary staging pair. The destination needs space for a 40 GiB root plus the configured inner volume alongside current and previous generations. Local copies can share unchanged blocks on copy-on-write pools. The network transfer does not depend on shared snapshot history.
+
+A missing or changing source, a partial transfer or a failed verification prevents new copies there. Inspect the error, correct the cause and send another enable with a new request key. Orbit never redirects a create to a different node.
+
+Send `"enabled":false` for the same destination to stop new copies and automatic refreshes immediately. Existing writable Instances stay in place and follow normal reboot behavior. While enabled, Orbit keeps the latest verified generation and its predecessor. It retires older generations, or both generations after disable or source removal, once active copies release the seed. The Gateway records cleanup before allocating storage and retries unfinished cleanup after restart or a failed removal.
 
 ## Flow
 

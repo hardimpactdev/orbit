@@ -1,6 +1,6 @@
 //! An operator selects one destination at a time. The Operation id fences every publication,
 //! including a retry of the same version and an enable following a disable.
-use orbit_proto::replica::Verified;
+use orbit_proto::replica::{Identity, Plan, Verified};
 use uuid::Uuid;
 
 use super::{Result, instances::Instance, sql};
@@ -17,7 +17,6 @@ pub struct Replica {
     pub verified_version: Option<String>,
     pub verified: Option<Verified>,
     pub invalid: bool,
-    pub previous: Option<Verified>,
 }
 
 pub async fn revision(id: i64) -> Result<i64> {
@@ -31,7 +30,7 @@ pub async fn revision(id: i64) -> Result<i64> {
 pub async fn list(id: i64, destination: Option<&str>) -> Result<Vec<Replica>> {
     sql(
         "SELECT destination, source, cluster_id, enabled, intended_version, revision, operation_id,
-                verified_version, verified, previous, invalid FROM instance_replicas
+                verified_version, verified, invalid FROM instance_replicas
          WHERE source_id = ?1 AND (?2 IS NULL OR destination = ?2) ORDER BY destination",
     )?
     .bind(id)
@@ -61,8 +60,7 @@ pub async fn list(id: i64, destination: Option<&str>) -> Result<Vec<Replica>> {
                 .map_err(|_| laravel::Error::msg("invalid replica Operation"))?,
             verified_version: r.try_get(7)?,
             verified: decode(8)?,
-            previous: decode(9)?,
-            invalid: r.try_get(10)?,
+            invalid: r.try_get(9)?,
         })
     })
     .collect()
@@ -73,6 +71,9 @@ pub async fn enable(i: &Instance, destination: &str, cluster: i64, operation: Uu
             (project_id,destination,source_id,source,cluster_id,enabled,intended_version,revision,operation_id)
          SELECT project_id, ?2, id, node, ?3, 1, seed_commit, seed_revision, ?4 FROM instances WHERE id=?1
          ON CONFLICT(project_id,destination) DO UPDATE SET
+            verified=CASE WHEN source_id=excluded.source_id AND source=excluded.source AND cluster_id=excluded.cluster_id THEN verified END,
+            previous=CASE WHEN source_id=excluded.source_id AND source=excluded.source AND cluster_id=excluded.cluster_id THEN previous END,
+            verified_version=CASE WHEN source_id=excluded.source_id AND source=excluded.source AND cluster_id=excluded.cluster_id THEN verified_version END,
             source_id=excluded.source_id,source=excluded.source,cluster_id=excluded.cluster_id,
             enabled=1,invalid=0,intended_version=excluded.intended_version,revision=excluded.revision,operation_id=excluded.operation_id")?
         .bind(i.id).bind(destination).bind(cluster).bind(operation.to_string()).statement().await?;
@@ -80,7 +81,7 @@ pub async fn enable(i: &Instance, destination: &str, cluster: i64, operation: Uu
 }
 
 pub async fn disable(id: i64, destination: &str, operation: Uuid) -> Result<()> {
-    sql("UPDATE instance_replicas SET enabled=0, operation_id=?3 WHERE source_id=?1 AND destination=?2")?
+    sql("UPDATE instance_replicas SET enabled=0, verified=NULL, previous=NULL, operation_id=?3 WHERE source_id=?1 AND destination=?2")?
         .bind(id).bind(destination).bind(operation.to_string()).update().await?;
     Ok(())
 }
@@ -104,5 +105,71 @@ pub async fn publish(id: i64, destination: &str, verified: &Verified) -> Result<
 pub async fn invalidate(destination: &str, generation: &str) -> Result<()> {
     sql("UPDATE instance_replicas SET invalid=1 WHERE destination=?1 AND operation_id=?2 AND enabled=1")?
         .bind(destination).bind(generation).update().await?;
+    Ok(())
+}
+
+/// Register both ends in a single statement before the first allocation. No tickets or
+/// credentials are in the plan. A Gateway restart cannot orphan a superseded generation.
+pub async fn track(plan: &Plan) -> Result<()> {
+    sql(
+        "INSERT INTO instance_replica_resources (generation,staging,plan)
+         VALUES (?1,1,?2),(?1,0,?2)",
+    )?
+    .bind(plan.generation.to_string())
+    .bind(serde_json::to_string(plan).map_err(|_| laravel::Error::msg("invalid replica plan"))?)
+    .statement()
+    .await?;
+    Ok(())
+}
+
+pub async fn remember(verified: &Verified) -> Result<()> {
+    let count = sql("UPDATE instance_replica_resources SET identity=?2
+                     WHERE generation=?1 AND staging=0 AND identity IS NULL")?
+    .bind(verified.generation.to_string())
+    .bind(
+        serde_json::to_string(&verified.identity)
+            .map_err(|_| laravel::Error::msg("invalid replica verification"))?,
+    )
+    .update()
+    .await?;
+    if count != 1 {
+        return Err(laravel::Error::msg("missing replica generation"));
+    }
+    Ok(())
+}
+
+pub struct Resource {
+    pub plan: Plan,
+    pub staging: bool,
+    pub identity: Option<Identity>,
+}
+
+/// Published generations can move only from current to previous to retired. Neither an
+/// enable nor a retry can reselect a retired id. Source deletion removes both references.
+pub async fn pending() -> Result<Vec<Resource>> {
+    sql("SELECT g.generation,g.plan,g.staging,g.identity FROM instance_replica_resources g
+         WHERE NOT EXISTS (SELECT 1 FROM operations o WHERE o.id=g.generation AND o.status IN ('queued','running'))
+         AND (g.staging=1 OR NOT EXISTS (
+             SELECT 1 FROM instance_replicas r WHERE r.enabled=1 AND
+             (json_extract(r.verified,'$.generation')=g.generation
+             OR json_extract(r.previous,'$.generation')=g.generation)))
+         ORDER BY g.staging DESC,g.generation")?.select().await?.iter().map(|r| {
+            let bad = || laravel::Error::msg("invalid replica cleanup record");
+            let plan: Plan = serde_json::from_str(&r.try_get::<String>(1)?).map_err(|_|bad())?;
+            if plan.generation.to_string() != r.try_get::<String>(0)? { return Err(bad()); }
+            Ok(Resource {
+                plan,
+                staging: r.try_get(2)?,
+                identity: r.try_get::<Option<String>>(3)?.map(|s| serde_json::from_str(&s).map_err(|_|bad())).transpose()?,
+            })
+        }).collect()
+}
+
+pub async fn cleaned(generation: Uuid, staging: bool) -> Result<()> {
+    sql("DELETE FROM instance_replica_resources WHERE generation=?1 AND staging=?2")?
+        .bind(generation.to_string())
+        .bind(staging)
+        .delete()
+        .await?;
     Ok(())
 }

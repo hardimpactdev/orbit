@@ -5,13 +5,25 @@ use orbit_proto::action;
 fn replica_app() -> Application {
     crate::app::testing_with(|s| {
         s.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
-        with_agent(s, |kind, p| {
+        let fail_retire = std::sync::atomic::AtomicBool::new(true);
+        let agent = crate::bus::fake::Agent::new(move |kind, p| {
             let mut identity = json!({"container":"c".repeat(64),"inner":null});
             if p["plan"]["nested"].is_object() {
                 identity["inner"] = json!("a".repeat(64));
             }
             Ok(match kind {
                 action::INSTANCE_REPLICA => match p["action"]["step"].as_str().unwrap() {
+                    "cleanup"
+                        if p["action"]["expected"].is_object()
+                            && p["plan"]["snapshot"] == "seed-1111111"
+                            && fail_retire.swap(false, std::sync::atomic::Ordering::Relaxed) =>
+                    {
+                        return Err(orbit_proto::ActionError::coded(
+                            "incus.volume_in_use",
+                            "busy",
+                        ));
+                    }
+                    "cleanup" => json!({"generation":p["plan"]["generation"]}),
                     "probe" => json!("192.168.42.11"),
                     "inspect" => identity,
                     "offer" => json!({"sealed":"fixture","operation":"fixture"}),
@@ -44,7 +56,10 @@ fn replica_app() -> Application {
                 action::INSTANCE_DEPLOY => return unchanged(kind, p),
                 _ => json!({}),
             })
-        })
+        });
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
     })
 }
 
@@ -349,4 +364,135 @@ async fn replica_damaged_at_create_is_fenced_until_retry(app: Application) {
     assert_ne!(retry["id"], op["id"]);
     assert_eq!(done(&s, &retry).await["status"], "succeeded");
     assert_eq!(list(&s, id).await[0]["readiness"], "ready");
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_cleanup_retries_retired_generations_and_preserves_held_and_current_copies(
+    app: Application,
+) {
+    use crate::{
+        db::replicas,
+        operations::{
+            kinds::instances::{CREATE, seed_key},
+            replicas::cleanup,
+        },
+    };
+    let s = state(&app).await;
+    let (id, _) = fixture(&s).await;
+    let agent = s.bus.agent().unwrap();
+    let mut ids = Vec::new();
+    for commit in ["1111111", "abc1234", "abc1234"] {
+        idb::set_seed(id, &format!("seed-{commit}"), commit, Utc::now())
+            .await
+            .unwrap();
+        let op = set(&s, id, "remote", true).await;
+        assert_eq!(done(&s, &op).await["status"], "succeeded");
+        ids.push(op["id"].clone());
+    }
+    let hold = uuid::Uuid::new_v4();
+    s.locks.hold(hold, CREATE, &[seed_key(id)]);
+    assert!(!cleanup(&s).await.unwrap());
+    let pending = replicas::pending().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].plan.generation.to_string(), ids[0]);
+    assert!(pending[0].identity.is_some());
+    assert!(!pending[0].staging);
+    s.locks.release(hold);
+    // The first retire reports a busy volume. Its identity must survive that receipt.
+    assert!(cleanup(&s).await.unwrap());
+    assert_eq!(
+        replicas::pending().await.unwrap()[0]
+            .plan
+            .generation
+            .to_string(),
+        ids[0]
+    );
+    // Loss of the destination must not forget the retired generation, even after
+    // another refresh overwrites the previous pointer.
+    s.presence.forget("remote");
+    assert!(cleanup(&s).await.unwrap());
+    crate::presence::test_seen("remote", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    idb::set_seed(id, "seed-abc1234", "abc1234", Utc::now())
+        .await
+        .unwrap();
+    let op = set(&s, id, "remote", true).await;
+    assert_eq!(done(&s, &op).await["status"], "succeeded");
+    assert!(!cleanup(&s).await.unwrap());
+    assert!(replicas::pending().await.unwrap().is_empty());
+    let retired: Vec<_> = agent
+        .runs()
+        .into_iter()
+        .filter(|r| r.params["action"]["staging"] == false)
+        .map(|r| r.params["plan"]["generation"].clone())
+        .collect();
+    assert_eq!(retired.len(), 3);
+    assert_eq!(retired.iter().filter(|id| **id == ids[0]).count(), 2);
+    assert!(retired.contains(&ids[1]));
+    assert_eq!(list(&s, id).await[0]["readiness"], "ready");
+    done(&s, &set(&s, id, "remote", false).await).await;
+    assert_eq!(replicas::pending().await.unwrap().len(), 2);
+    assert!(!cleanup(&s).await.unwrap());
+    assert!(replicas::pending().await.unwrap().is_empty());
+    let count = agent.runs().len();
+    assert!(!cleanup(&s).await.unwrap());
+    assert_eq!(agent.runs().len(), count);
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_recovery_after_interruption_and_source_removal_is_generation_scoped(
+    app: Application,
+) {
+    use crate::{db::replicas, operations::replicas::cleanup};
+    let s = state(&app).await;
+    let (id, _) = fixture(&s).await;
+    let other = instance_on("dev", "other", "generic", status::ACTIVE).await;
+    idb::set_seed(other, "seed-abc1234", "abc1234", Utc::now())
+        .await
+        .unwrap();
+    let op = set(&s, other, "remote", true).await;
+    assert_eq!(done(&s, &op).await["status"], "succeeded");
+    let op = set(&s, id, "remote", true).await;
+    assert_eq!(done(&s, &op).await["status"], "succeeded");
+    let mut plan = replicas::pending()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.plan.instance_id == id as u64)
+        .unwrap()
+        .plan;
+    assert!(!cleanup(&s).await.unwrap());
+    // Simulate process loss after staging but before receipt. Recovery sees an open
+    // operation until Gateway startup marks it interrupted.
+    let mut interrupted = crate::operations::record(
+        "remote",
+        action::INSTANCE_REPLICA,
+        json!({"source_instance_id":id}),
+    )
+    .await
+    .unwrap();
+    plan.generation = interrupted.id;
+    replicas::track(&plan).await.unwrap();
+    assert!(replicas::pending().await.unwrap().is_empty());
+    interrupted.status = db::Status::Failed;
+    interrupted.finished_at = Some(Utc::now());
+    db::finish_operation(&interrupted).await.unwrap();
+    assert_eq!(replicas::pending().await.unwrap().len(), 2);
+    s.presence.forget("dev");
+    assert!(cleanup(&s).await.unwrap());
+    let pending = replicas::pending().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].staging);
+    assert_eq!(pending[0].plan.generation, plan.generation);
+    idb::delete(id).await.unwrap();
+    crate::presence::test_seen("dev", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let pending = replicas::pending().await.unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().all(|r| r.plan.instance_id == id as u64));
+    assert!(!cleanup(&s).await.unwrap());
+    assert!(replicas::pending().await.unwrap().is_empty());
+    assert_eq!(list(&s, other).await[0]["readiness"], "ready");
 }

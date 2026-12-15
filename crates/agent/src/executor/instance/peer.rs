@@ -34,7 +34,7 @@ use super::super::roles::{Settings, instances, runtime::Flavor};
 use super::super::{Context, firewall};
 
 /// Serializes peer keypair creation and local Incus trust-store mutations within the agent process.
-pub(super) static PEER_LOCK: Mutex<()> = Mutex::new(());
+static PEER_LOCK: Mutex<()> = Mutex::new(());
 
 /// Validity window for generated peer client certificates (10 years).
 const CLIENT_CERT_VALIDITY: Duration = Duration::from_secs(3650 * 86_400);

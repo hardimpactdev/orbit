@@ -214,6 +214,7 @@ const PROCESS_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_se
 pub struct AppState {
     pub nats: async_nats::Client,
     pub hooks: Hooks,
+    pub replica_cleanup: Arc<tokio::sync::Notify>,
     /// Accepted GitHub redeliveries awaiting a new attempt in GitHub's history.
     pub github_webhook_replays:
         Arc<tokio::sync::Mutex<std::collections::HashMap<u64, chrono::DateTime<chrono::Utc>>>>,
@@ -288,6 +289,7 @@ impl AppState {
             .context("load the Gateway's SSH key (<ORBIT_SSH_KEY_DIR>/gateway)")?;
         Ok(Self {
             hooks: Hooks::default(),
+            replica_cleanup: Arc::default(),
             github_webhook_replays: Arc::default(),
             nats_keys: Arc::new(nats_keys),
             bus: Arc::new(bus::Bus::new(nats.clone(), &config.subject_prefix)),
@@ -339,6 +341,7 @@ impl AppState {
             .expect("a retrying client connects lazily");
         Self {
             hooks: Hooks::default(),
+            replica_cleanup: Arc::default(),
             github_webhook_replays: Arc::default(),
             bus: Arc::new(bus::Bus::new(
                 nats.clone(),

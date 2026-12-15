@@ -21,7 +21,7 @@ Each row reports the source, destination, Cluster, opt-in and latest [Operation]
 | `failed` | Inspect `error_code` and `error`, correct the cause and [retry](/api/instance/replica-set). |
 | `disabled` | New copies and automatic refreshes are off. |
 
-For `instance.replica_lan`, check the direct routes and source Incus binding. For `instance.replica_capacity`, check free pool space and the nested memory limit. For `instance.default_seed_unpaired`, verify the default's paired seed before retrying.
+For `instance.replica_lan`, check the direct routes and available [source LAN ports](/api/instance/replica-set). For `instance.replica_capacity`, check free pool space and the nested memory limit. For `instance.default_seed_unpaired`, verify the default's paired seed before retrying.
 
 ## Flow
 

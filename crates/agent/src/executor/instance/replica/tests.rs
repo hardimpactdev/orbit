@@ -114,7 +114,7 @@ fn replica_stopped_pair_in_isolated_project() {
         let before = store.source(&p).unwrap();
         assert!(before.complete(true));
         let name = replica::container(p.generation);
-        store.stage(&ctx, &p, &name).unwrap();
+        store.stage(&ctx, &p, &before).unwrap();
         let staged = store.read(Part::Container, &name, &p.snapshot).unwrap();
         store.isolated(&staged).unwrap();
         assert!(incus::pull_file(&project, &name, path).unwrap().is_none());
@@ -132,7 +132,16 @@ fn replica_stopped_pair_in_isolated_project() {
         );
         assert_eq!(before, store.source(&p).unwrap());
         migrate(&store, &name, Part::Container, &target);
-        migrate(&store, "inner-1", Part::Inner, &target);
+        // Simulate deployment removing the old seed between the two transfers.
+        // No source lock remains held and the independently staged pair still transfers.
+        {
+            let _deploy = instance_lock::hold(p.instance_id);
+            local
+                .volume_snapshot_delete(&project, "inner", "inner-1", &p.snapshot, deadline(60))
+                .unwrap();
+            assert!(store.source(&p).is_err());
+        }
+        migrate(&store, &replica::volume(p.generation), Part::Inner, &target);
         let received = replica::container(target.generation);
         store.owned(&received, &target).unwrap();
         store
@@ -177,7 +186,31 @@ fn replica_stopped_pair_in_isolated_project() {
         // The isolated project has no application network or ACL.
         order.devices.as_mut().unwrap().remove("eth0");
         orbit_incus::instance_ensure(&order).unwrap();
-        prepare_feature(&project, "instance-2", "orbit", true).unwrap();
+        let config = |name: &str| {
+            let instance: Value = local
+                .query(
+                    &format!("/1.0/instances/{name}?project={project}"),
+                    deadline(30),
+                )
+                .unwrap();
+            instance["expanded_config"].clone()
+        };
+        assert_eq!(config(&received)["boot.autostart"], "false");
+        assert_eq!(config("instance-2")["boot.autostart"], "false");
+        prepare_feature(&project, "instance-2", "orbit", Some(("inner", 2))).unwrap();
+        let effective = config("instance-2");
+        for key in ["boot.autostart", MARK, BRIDGE] {
+            assert!(effective.get(key).is_none(), "{key}");
+        }
+        assert_eq!(config(&received)[MARK], target.generation.to_string());
+        assert_eq!(config(&received)["boot.autostart"], "false");
+        let writable: Value = local
+            .query(
+                &format!("/1.0/storage-pools/inner/volumes/custom/inner-2?project={project}"),
+                deadline(30),
+            )
+            .unwrap();
+        assert!(writable["config"].get(MARK).is_none());
         let file = |path: &str| {
             incus::pull_file(&project, "instance-2", path)
                 .unwrap()
@@ -206,9 +239,19 @@ fn replica_stopped_pair_in_isolated_project() {
                 .0,
             b"file"
         );
-        store.cleanup(&target, false).unwrap();
+        let mut foreign = verified.identity.clone();
+        foreign.inner = Some("0".repeat(64));
+        assert!(store.cleanup(&target, Some(&foreign)).is_err());
+        store.owned(&received, &target).unwrap();
+        // An interrupted retirement deleted only the container.
+        local
+            .delete_instance(&project, &received, deadline(60))
+            .unwrap();
+        store.cleanup(&target, Some(&verified.identity)).unwrap();
+        store.cleanup(&target, Some(&verified.identity)).unwrap();
         assert_eq!(file("/srv/workspace/tracked").unwrap(), b"own");
-        store.cleanup(&p, true).unwrap();
+        store.cleanup(&p, None).unwrap();
+        assert!(incus::exists(&project, "instance-1").unwrap());
     }));
     for name in [
         "instance-2".into(),
@@ -223,6 +266,7 @@ fn replica_stopped_pair_in_isolated_project() {
     for name in [
         "inner-2".to_owned(),
         replica::volume(target.generation),
+        replica::volume(p.generation),
         "inner-1".to_owned(),
     ] {
         orbit_incus::volume_ensure(&VolumeRequest {
@@ -263,11 +307,6 @@ fn proxy_rebind_changes_only_the_outer_address() {
 // Incus on a fan-out clone only has its local socket. Terminate TLS on loopback for the
 // two disposable operation websockets only, without configuring an Incus network listener.
 fn migrate(store: &Store, src: &str, part: Part, target: &Plan) {
-    use std::{net::TcpListener as Listener, sync::Arc};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, UnixStream},
-    };
     let (operation, secrets) = store
         .local
         .migration_offer(
@@ -276,32 +315,25 @@ fn migrate(store: &Store, src: &str, part: Part, target: &Plan) {
             deadline(30),
         )
         .unwrap();
-    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-    #[expect(deprecated, reason = "Use the same ring provider as the agent")]
-    let provider = rustls::crypto::ring::default_provider();
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-        )
-        .unwrap();
-    let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let mut plan = target.clone();
     plan.source_ip = Ipv4Addr::LOCALHOST;
-    plan.port = listener.local_addr().unwrap().port();
-    let urls: Vec<_> = secrets
-        .values()
-        .map(|secret| format!("GET {operation}/websocket?secret={secret} HTTP/1.1"))
-        .collect();
+    let listener = std::net::TcpListener::bind((plan.source_ip, 0)).unwrap();
+    let (certificate, port) = relay::open(
+        listener,
+        plan.source_ip,
+        plan.generation,
+        &operation,
+        &secrets,
+        None,
+    )
+    .unwrap();
+    plan.port = port;
     let ticket = Ticket {
         plan: plan.clone(),
         operation: operation.clone(),
         part,
-        certificate: cert.cert.pem(),
+        certificate,
+        port,
         secrets,
         architecture: std::env::consts::ARCH.into(),
         bridge: "10.23.1.1".parse().unwrap(),
@@ -315,56 +347,6 @@ fn migrate(store: &Store, src: &str, part: Part, target: &Plan) {
     let (path, body) = store
         .pull_request(&plan, part, &ticket, &operation)
         .unwrap();
-    let (done, stop) = tokio::sync::oneshot::channel::<()>();
-    let relay = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let serve = async move {
-            let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
-            let listener = TcpListener::from_std(listener).unwrap();
-            let mut work = tokio::task::JoinSet::new();
-            for _ in 0..2 {
-                let (tcp, _) = listener.accept().await.unwrap();
-                let mut stream = tls.accept(tcp).await.unwrap();
-                let mut header = Vec::new();
-                while !header.ends_with(b"\r\n\r\n") && header.len() < 4096 {
-                    header.push(stream.read_u8().await.unwrap());
-                }
-                let text = std::str::from_utf8(&header).unwrap();
-                let request = text.lines().next().unwrap();
-                assert!(urls.iter().any(|url| url == request));
-                let key = text
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
-                    .unwrap();
-                assert!(
-                    key.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
-                );
-                let mut local = UnixStream::connect(orbit_incus::DEFAULT_SOCKET)
-                    .await
-                    .unwrap();
-                let upgrade = format!(
-                    "{request}\r\nHost: unix.socket\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
-                     Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
-                );
-                local.write_all(upgrade.as_bytes()).await.unwrap();
-                work.spawn(async move {
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut local).await;
-                });
-            }
-            // Incus may keep a websocket open beyond the terminal operation receipt.
-            let _ = stop.await;
-            work.shutdown().await;
-        };
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(50), serve)
-                .await
-                .unwrap()
-        });
-    });
     let outcome = store
         .local
         .change("POST", &path, Some(&body), None, deadline(35));
@@ -375,6 +357,56 @@ fn migrate(store: &Store, src: &str, part: Part, target: &Plan) {
         .local
         .finish_migration(&operation, deadline(10))
         .unwrap();
-    let _ = done.send(());
-    relay.join().unwrap();
+    relay::close(
+        &crate::executor::tests::ctx().roles,
+        plan.generation,
+        Some(&operation),
+    )
+    .unwrap();
+}
+
+#[test]
+fn cleanup_fences_late_orders_without_interrupting_a_running_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = crate::executor::tests::ctx();
+    ctx.journal_dir = dir.path().to_owned();
+    let p = plan();
+    let active = claim(&ctx, &p, false).unwrap();
+    assert!(claim(&ctx, &p, true).is_err());
+    drop(active);
+    drop(claim(&ctx, &p, true).unwrap());
+    // Reopen the persisted fence as a fresh executor would.
+    drop(claim(&ctx, &p, true).unwrap());
+    assert!(claim(&ctx, &p, false).is_err());
+    assert!(claim(&ctx, &plan(), false).is_ok());
+}
+
+#[test]
+fn two_relays_are_independent_and_interruption_leaves_existing_listener_alone() {
+    let roles = crate::executor::tests::ctx().roles;
+    let ip = Ipv4Addr::LOCALHOST;
+    let existing = std::net::TcpListener::bind((ip, 0)).unwrap();
+    let first = existing.local_addr().unwrap().port();
+    let operation = format!("/1.0/operations/{}", Uuid::new_v4());
+    let secrets = BTreeMap::from([("fs".to_owned(), "fixture".to_owned())]);
+    let open = |id| {
+        let listener = relay::bind(ip, first, &[]).unwrap();
+        relay::open(listener, ip, id, &operation, &secrets, None)
+            .unwrap()
+            .1
+    };
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let one = open(a);
+    let two = open(b);
+    assert_ne!(one, two);
+    assert!(relay::close(&roles, a, Some("another part")).is_err());
+    assert!(std::net::TcpListener::bind((ip, one)).is_err());
+    relay::close(&roles, a, None).unwrap();
+    relay::close(&roles, a, None).unwrap();
+    assert!(std::net::TcpListener::bind((ip, one)).is_ok());
+    assert!(std::net::TcpListener::bind((ip, two)).is_err());
+    relay::close(&roles, b, None).unwrap();
+    assert!(std::net::TcpListener::bind((ip, two)).is_ok());
+    assert!(std::net::TcpListener::bind((ip, first)).is_err());
 }
