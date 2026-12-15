@@ -6,7 +6,7 @@ use laravel::db::{Query, Row as SqlRow};
 use orbit_extension::Refusal;
 
 use crate::deliverable::Deliverable;
-use crate::model::{AgentScope, AttentionReason, TaskOrchestration};
+use crate::model::{AgentScope, AttentionReason, TaskMode, TaskOrchestration};
 
 #[derive(Debug)]
 pub(crate) struct Error(laravel::Error);
@@ -70,6 +70,8 @@ pub(crate) struct Row {
     pub pr_mode: Option<String>,
     /// The task's own macOS runner; none inherits its Project's.
     pub runner: Option<crate::runner::Runner>,
+    /// Execution mode (`automated` when stored as NULL or `automated`, else `interactive`).
+    pub mode: TaskMode,
     pub attention: Option<Attention>,
     pub ready_at: Option<DateTime<Utc>>,
     pub started_at: Option<DateTime<Utc>>,
@@ -89,6 +91,12 @@ fn row(r: &SqlRow) -> Result<Row> {
         }),
         None => None,
     };
+    let mode = match r.try_get::<Option<String>>(20)? {
+        Some(text) => text
+            .parse::<TaskMode>()
+            .map_err(|error| laravel::Error::msg(format!("stored task mode {text:?}: {error}")))?,
+        None => TaskMode::Automated,
+    };
     Ok(Row {
         id: r.try_get(0)?,
         project_id: r.try_get(1)?,
@@ -104,6 +112,7 @@ fn row(r: &SqlRow) -> Result<Row> {
         issue: r.try_get(8)?,
         pr_mode: r.try_get(17)?,
         runner: crate::runner::Runner::from_columns(r.try_get(18)?, r.try_get(19)?),
+        mode,
         attention,
         ready_at: opt_time(r, 12)?,
         started_at: opt_time(r, 13)?,
@@ -118,7 +127,7 @@ macro_rules! select {
     ($tail:literal) => {
         sql(concat!(
             "SELECT id, project_id, parent_id, position, title, brief, status, deliverables, issue, \
-             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, pr_mode, runner_node, runner_template \
+             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, pr_mode, runner_node, runner_template, mode \
              FROM tasks ",
             $tail
         ))
@@ -151,6 +160,7 @@ pub(crate) struct Filter {
     pub project_id: Option<i64>,
     pub status: Option<String>,
     pub needs_attention: Option<bool>,
+    pub mode: Option<TaskMode>,
 }
 
 /// Tasks (not subtasks), newest first, with an id below `before`.
@@ -161,12 +171,14 @@ pub(crate) async fn list(filter: &Filter, before: Option<i64>, limit: usize) -> 
            AND (?2 IS NULL OR status = ?2)
            AND (?3 IS NULL OR (attention_reason IS NOT NULL) = ?3)
            AND (?4 IS NULL OR id < ?4)
-         ORDER BY id DESC LIMIT ?5"
+           AND (?5 IS NULL OR COALESCE(mode, 'automated') = ?5)
+         ORDER BY id DESC LIMIT ?6"
     )?
     .bind(filter.project_id)
     .bind(filter.status.clone())
     .bind(filter.needs_attention)
     .bind(before)
+    .bind(filter.mode.map(TaskMode::as_str))
     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
     .select()
     .await?
@@ -191,14 +203,22 @@ pub(crate) struct New<'a> {
     pub issue: Option<i64>,
     pub pr_mode: Option<crate::publish::Mode>,
     pub runner: Option<&'a crate::runner::Runner>,
+    pub mode: Option<TaskMode>,
     pub ready_at: Option<DateTime<Utc>>,
+}
+
+fn stored_mode(mode: TaskMode) -> Option<&'static str> {
+    match mode {
+        TaskMode::Automated => None,
+        TaskMode::Interactive => Some(TaskMode::Interactive.as_str()),
+    }
 }
 
 pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     let id = sql(
         "INSERT INTO tasks (project_id, parent_id, position, title, brief, status, deliverables, issue, ready_at,
-             created_at, updated_at, pr_mode, runner_node, runner_template)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13) RETURNING id",
+             created_at, updated_at, pr_mode, runner_node, runner_template, mode)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14) RETURNING id",
     )?
     .bind(new.project_id)
     .bind(new.parent.map(|(p, _)| p))
@@ -213,6 +233,7 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     .bind(new.pr_mode.map(crate::publish::Mode::as_str))
     .bind(new.runner.map(|r| r.node.as_str()))
     .bind(new.runner.map(|r| r.vm_template.as_str()))
+    .bind(new.mode.and_then(stored_mode))
     .insert_returning_id()
     .await?;
     id.ok_or_else(|| laravel::Error::msg("the task insert returned no id").into())
@@ -222,7 +243,7 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
 pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE tasks SET title = ?2, brief = ?3, status = ?4, deliverables = ?5, ready_at = ?6, updated_at = ?7, pr_mode = ?8,
-            runner_node = ?9, runner_template = ?10
+            runner_node = ?9, runner_template = ?10, mode = ?11
          WHERE id = ?1",
     )?
     .bind(r.id)
@@ -235,6 +256,7 @@ pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     .bind(r.pr_mode.as_deref())
     .bind(r.runner.as_ref().map(|r| r.node.as_str()))
     .bind(r.runner.as_ref().map(|r| r.vm_template.as_str()))
+    .bind(stored_mode(r.mode))
     .update()
     .await?;
     Ok(())

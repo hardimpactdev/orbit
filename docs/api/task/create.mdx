@@ -17,6 +17,7 @@ curl -s -X POST "$GATEWAY/api/v1/tasks" \
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Execution mode**: Defaults to `mode: automated`. Set `mode: interactive` to opt into user-directed interactive turns on a macOS runner (interactive tasks take their own deliverables, never subtasks).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-create` when `tasks` is enabled.
 
 ## Error codes

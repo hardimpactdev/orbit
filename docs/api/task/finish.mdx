@@ -1,0 +1,45 @@
+---
+title: "task:finish"
+sidebarTitle: "task:finish"
+openapi: "/openapi.json POST /api/v1/tasks/{task}/finish"
+description: "Hand an idle interactive task's verified candidate commit to the normal check, review, and publication flow."
+---
+
+Finish an active interactive task (`mode: interactive`) once edits are ready. The Gateway locks the latest verified delivery receipt commit and hands it once to the normal guarded Project check (`tasks.check`), independent reviewer, and pull request publication flow.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/tasks/1/finish"
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Idle with a delivery receipt**: Requires the interactive task to be `running`, idle (`interactive.phase` is `idle`), free of unanswered questions or failures, and holding a valid delivery receipt commit (`interactive.ready_to_finish` is `true`).
+- **Guards against unsafe states**: Refuses automated tasks (`409 tasks.not_interactive`), unstarted or ended tasks (`409 tasks.not_finishable`), unacknowledged dispatches (`409 tasks.dispatch_unacknowledged`), active turns (`409 tasks.turn_in_progress`), unanswered input or approval requests (`409 tasks.awaiting_input`), failed turns (`409 tasks.turn_failed`), and idle turns without a delivery receipt (`409 tasks.candidate_missing`).
+- **One guarded handoff**: Transitions the workflow permanently into `tasks.check` on the recorded `candidate_commit`, marks the implementer agent `done`, and then follows the normal check, independent reviewer, pull request (`pr_mode`), merge, and cleanup lifecycle.
+- **Safe retries**: Pass `Idempotency-Key` or repeat `task:finish` after a disconnect or Gateway restart. An in-progress finish confirms the existing `candidate_commit` (`already_finishing: true`) without starting a second check, review, or publication, and resumes a check if a restart interrupted it before `tasks.check` started.
+- **Asynchronous**: Returns HTTP `202 Accepted` with a `tasks.finish` Operation. On success its result names `task_id`, `candidate_commit`, `check_operation_id`, and `already_finishing`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-finish` when `tasks` is enabled.
+
+## Flow
+
+<div className="flow-at" data-chart="task/finish"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Task not found. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `409` | `extension.busy` | Another start, turn, finish, cancel, or complete Operation holds the task. |
+| `409` | `tasks.subtask_lifecycle` | The record is a subtask; finish belongs to the top-level interactive task. |
+| `409` | `tasks.not_interactive` | The task uses `mode: automated`. |
+| `409` | `tasks.not_finishable` | The task is in `backlog`, `todo`, `completed`, `failed`, or `cancelled`. |
+| `409` | `tasks.dispatch_unacknowledged` | The latest turn dispatch was not acknowledged by Conn; reconcile it before finishing. |
+| `409` | `tasks.turn_in_progress` | An interactive turn is still running. |
+| `409` | `tasks.awaiting_input` | The agent has an unanswered question or approval request in Conn. |
+| `409` | `tasks.turn_failed` | The latest interactive turn failed. |
+| `409` | `tasks.candidate_missing` | The latest interactive turn ended without a valid delivery receipt. |
+| `422` | `validation_failed` | Invalid task ID. |

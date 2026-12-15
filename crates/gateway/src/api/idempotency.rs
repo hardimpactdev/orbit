@@ -221,6 +221,8 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "ai_router.task_guard",
     ),
     endpoint("POST", "/api/v1/tasks/{}/start", "tasks.provision"),
+    endpoint("POST", "/api/v1/tasks/{}/turns", "tasks.turn"),
+    endpoint("POST", "/api/v1/tasks/{}/finish", "tasks.finish"),
     endpoint("POST", "/api/v1/tasks/{}/cancel", "tasks.cancel"),
     endpoint("POST", "/api/v1/tasks/{}/complete", "tasks.cancel"),
     endpoint("PUT", "/api/v1/ci/runners/{}", "ci.runners_reconcile"),

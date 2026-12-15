@@ -1,0 +1,86 @@
+# Explicit interactive finish (`task:finish`, POST /api/v1/tasks/{task}/finish):
+# enforces interactive opt-in, unstarted/ended guards, and clean cancellation of interactive tasks.
+command: task:finish
+chart: task/finish
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: interactive-finish-guards-and-cancel-transition
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/tasks/{task}/finish refuses an automated task with 409 tasks.not_interactive"
+      - "POST /api/v1/tasks/{task}/finish refuses an unstarted interactive task with 409 tasks.not_finishable"
+      - "POST /api/v1/tasks/{task}/cancel moves an interactive task to cancelled with interactive.phase ended"
+      - "POST /api/v1/tasks/{task}/finish refuses a cancelled interactive task with 409 tasks.not_finishable"
+    summary: Verify task:finish admission guards on automated, unstarted, and cancelled interactive tasks.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-finish-proj}
+      - task_fixture: {as: automated, project_id: "${proj.id}", title: Proof automated task}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Proof finishable interactive task
+                status: todo
+                mode: interactive
+                brief: |
+                  **Problem:**
+                  - Interactive edits must finish explicitly.
+
+                  **Expected outcome:**
+                  - Finish refuses unstarted and cancelled states.
+
+                  **Guardrails:**
+                  - Must hold: automated tasks are unchanged.
+                deliverables:
+                  - {id: tests, type: command, description: Targeted tests pass., command: cargo test}
+              save: {data.id: interactive_id}
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.mode, equals: interactive}
+                  - {path: data.interactive.phase, equals: pending}
+          - api:
+              method: POST
+              path: "tasks/${automated.id}/finish"
+              expect: {status: 409, code: tasks.not_interactive, request: none}
+          - api:
+              method: POST
+              path: "tasks/${interactive_id}/finish"
+              expect: {status: 409, code: tasks.not_finishable, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${interactive_id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${interactive_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.interactive.phase, equals: ended}
+                  - {path: data.interactive.ready_to_finish, equals: false}
+          - api:
+              method: POST
+              path: "tasks/${interactive_id}/finish"
+              expect: {status: 409, code: tasks.not_finishable, request: none}

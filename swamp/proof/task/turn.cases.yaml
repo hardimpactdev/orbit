@@ -1,0 +1,103 @@
+# Interactive task follow-up turns (`task:turn`, POST /api/v1/tasks/{task}/turns):
+# enforces opt-in interactive mode, macOS runner requirement (no Linux fallback),
+# prompt/request_id validation, and running-state admission guards.
+command: task:turn
+chart: task/turn
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: interactive-turn-admission-and-macos-runner-requirement
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/tasks with mode interactive opts into interactive mode and shows durable interactive state"
+      - "POST /api/v1/tasks/{task}/start on an interactive task without a macOS runner refuses 422 tasks.macos_runner_required without Linux fallback"
+      - "POST /api/v1/tasks/{task}/turns refuses an unstarted interactive task with 409 tasks.not_running"
+      - "POST /api/v1/tasks/{task}/turns refuses an automated task with 409 tasks.not_interactive"
+      - "POST /api/v1/tasks/{task}/turns refuses a blank prompt or non-UUID request_id with 422 validation_failed"
+    summary: Verify interactive task creation, macOS runner guard without Linux fallback, and task:turn admission and input validation.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-turn-proj}
+      - task_fixture: {as: automated, project_id: "${proj.id}", title: Proof automated task}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Proof interactive macOS task
+                status: todo
+                mode: interactive
+                brief: |
+                  **Problem:**
+                  - Interactive desktop workflow needs a macOS runner.
+
+                  **Expected outcome:**
+                  - Follow-up turns reuse one guest until explicit finish.
+
+                  **Guardrails:**
+                  - Must hold: never fall back to Linux.
+                deliverables:
+                  - {id: tests, type: command, description: Targeted tests pass., command: cargo test}
+              save: {data.id: interactive_id}
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.mode, equals: interactive}
+                  - {path: data.status, equals: todo}
+                  - {path: data.interactive.phase, equals: pending}
+                  - {path: data.interactive.ready_to_finish, equals: false}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${interactive_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.mode, equals: interactive}
+                  - {path: data.interactive.phase, equals: pending}
+                  - {path: data.hub.available_actions, equals: [cancel]}
+          - api:
+              method: GET
+              path: "tasks/${automated.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.mode, equals: automated}
+                  - {path: data.interactive, is_null: true}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${interactive_id}/start"
+              expect: {status: 422, code: tasks.macos_runner_required, request: none}
+          - api:
+              method: POST
+              path: "tasks/${interactive_id}/turns"
+              body: {prompt: Adjust the sidebar width.}
+              expect: {status: 409, code: tasks.not_running, request: none}
+          - api:
+              method: POST
+              path: "tasks/${automated.id}/turns"
+              body: {prompt: Should be refused on automated task.}
+              expect: {status: 409, code: tasks.not_interactive, request: none}
+          - api:
+              method: POST
+              path: "tasks/${interactive_id}/turns"
+              body: {prompt: "   "}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: "tasks/${interactive_id}/turns"
+              body: {prompt: Valid prompt, request_id: not-a-uuid}
+              expect: {status: 422, code: validation_failed, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
