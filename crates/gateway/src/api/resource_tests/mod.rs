@@ -12,5 +12,5 @@ mod tools;
 mod vpn;
 mod websockets;
 
-mod instance_environment;
+pub(crate) mod instance_environment;
 mod instances;

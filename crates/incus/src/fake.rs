@@ -74,6 +74,14 @@ struct State {
     guest_files: BTreeMap<String, GuestFile>,
     /// When set, a publish makes its image and alias, then its operation fails, as a lost answer looks.
     publish_fails: bool,
+    /// Stdin payloads captured on exec stdin websockets, keyed by `(instance, argv, stdin_bytes)`.
+    exec_stdins: Vec<(String, Vec<String>, Vec<u8>)>,
+    /// When set, the next `PUT .../state` with `action == "start"` fails once with this error.
+    fail_next_start: Option<String>,
+    /// When set, the next `POST .../exec` whose `argv[0]` matches returns `status_code: 103` on `/wait`.
+    timeout_next_exec_argv0: Option<String>,
+    /// When true, `DELETE /1.0/instances/...` fails with HTTP 500 instead of deleting the document.
+    fail_instance_deletes: bool,
 }
 
 /// How [`Fake::on_exec`] answers one command: its exit code and outputs.
@@ -108,6 +116,8 @@ enum Channel {
 
 #[derive(Debug)]
 struct Run {
+    instance: String,
+    argv: Vec<String>,
     reply: ExecReply,
     stdout: Option<WebSocket<UnixStream>>,
     stderr: Option<WebSocket<UnixStream>>,
@@ -160,6 +170,10 @@ impl Fake {
             runs: BTreeMap::new(),
             guest_files: BTreeMap::new(),
             publish_fails: false,
+            exec_stdins: Vec::new(),
+            fail_next_start: None,
+            timeout_next_exec_argv0: None,
+            fail_instance_deletes: false,
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -332,6 +346,35 @@ impl Fake {
         self.state.lock().expect("state").publish_fails = true;
     }
 
+    /// Fails the next `PUT /1.0/instances/<name>/state` start call once with `error`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn fail_next_start(&self, error: impl Into<String>) {
+        self.state.lock().expect("state").fail_next_start = Some(error.into());
+    }
+
+    /// Makes the next exec whose `argv[0]` matches `argv0` answer `status_code: 103` (still
+    /// running / timed out) on `/wait`, deterministically triggering `incus.operation_timeout`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn timeout_next_exec(&self, argv0: impl Into<String>) {
+        self.state.lock().expect("state").timeout_next_exec_argv0 = Some(argv0.into());
+    }
+
+    /// Makes subsequent `DELETE /1.0/instances/...` calls fail with HTTP 500 instead of removing
+    /// the instance document.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn fail_instance_deletes(&self) {
+        self.state.lock().expect("state").fail_instance_deletes = true;
+    }
+
     /// Stores a guest file at the file `url` (`/1.0/instances/<name>/files?project=<p>&path=<path>`), as Incus would hold
     /// it, for the file requests answered when no exchange is queued.
     ///
@@ -364,6 +407,16 @@ impl Fake {
             .guest_files
             .get(url)
             .map(|file| ((file.uid, file.gid, file.mode), file.content.clone()))
+    }
+
+    /// Every recorded exec stdin payload as `(instance, argv, stdin_bytes)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn exec_stdins(&self) -> Vec<(String, Vec<String>, Vec<u8>)> {
+        self.state.lock().expect("state").exec_stdins.clone()
     }
 }
 
@@ -556,10 +609,19 @@ fn answer(
             publish(state, target, body)
         }
         "PUT" if state_target(target).is_some() => power(state, target, body),
-        "DELETE" => state
-            .docs
-            .remove(&canonical_target(target))
-            .map_or_else(not_found, |_| FakeReply::sync(200, Value::Null, None)),
+        "DELETE" => {
+            if state.fail_instance_deletes && split_query(target).0.starts_with("/1.0/instances/") {
+                return FakeReply::sync(
+                    500,
+                    json!({"error": "simulated instance delete failure"}),
+                    None,
+                );
+            }
+            state
+                .docs
+                .remove(&canonical_target(target))
+                .map_or_else(not_found, |_| FakeReply::sync(200, Value::Null, None))
+        }
         "POST" => create(state, target, body),
         "PUT" | "PATCH" => write(state, method, target, body, if_match),
         _ => FakeReply::sync(400, json!({"error": "method"}), None),
@@ -1123,7 +1185,12 @@ fn power(state: &mut State, target: &str, body: &Value) -> FakeReply {
         return not_found();
     };
     let status = match body["action"].as_str() {
-        Some("start") => "Running",
+        Some("start") => {
+            if let Some(err) = state.fail_next_start.take() {
+                return FakeReply::sync(500, json!({"error": err}), None);
+            }
+            "Running"
+        }
         Some("stop") => "Stopped",
         _ => return FakeReply::sync(400, json!({"error": "action"}), None),
     };
@@ -1164,14 +1231,31 @@ fn exec(state: &mut State, target: &str, body: &Value) -> FakeReply {
         .flatten()
         .filter_map(|part| part.as_str().map(str::to_owned))
         .collect();
-    let reply = (handler.0)(&name, &argv);
-    if reply.code == 0 {
+    let timed_out = state
+        .timeout_next_exec_argv0
+        .as_deref()
+        .is_some_and(|want| argv.first().map(String::as_str) == Some(want));
+    if timed_out {
+        state.timeout_next_exec_argv0 = None;
+    }
+    let reply = if timed_out {
+        ExecReply {
+            code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    } else {
+        (handler.0)(&name, &argv)
+    };
+    if !timed_out && reply.code == 0 {
         rename_guest_file(state, target, &name, &argv);
     }
-    let (id, operation) = next_operation(
-        state,
-        json!({"status": "Success", "status_code": 200, "metadata": {"return": reply.code}}),
-    );
+    let wait_body = if timed_out {
+        json!({"status": "Running", "status_code": 103})
+    } else {
+        json!({"status": "Success", "status_code": 200, "metadata": {"return": reply.code}})
+    };
+    let (id, operation) = next_operation(state, wait_body);
     let mut fds = serde_json::Map::new();
     for (fd, channel) in [
         ("control", Channel::Control),
@@ -1186,6 +1270,8 @@ fn exec(state: &mut State, target: &str, body: &Value) -> FakeReply {
     state.runs.insert(
         id,
         Run {
+            instance: name,
+            argv,
             reply,
             stdout: None,
             stderr: None,
@@ -1242,9 +1328,12 @@ fn websocket(mut stream: UnixStream, target: &str, key: Option<String>, state: &
             }
         }
         Channel::Stdin => {
+            let mut stdin_bytes = Vec::new();
             while let Ok(message) = socket.read() {
-                if matches!(message, Message::Text(_) | Message::Close(_)) {
-                    break;
+                match message {
+                    Message::Binary(bytes) => stdin_bytes.extend_from_slice(&bytes),
+                    Message::Text(_) | Message::Close(_) => break,
+                    _ => {}
                 }
             }
             // The command runs once both outputs are connected.
@@ -1256,6 +1345,7 @@ fn websocket(mut stream: UnixStream, target: &str, key: Option<String>, state: &
                     .is_some_and(|run| run.stdout.is_some() && run.stderr.is_some());
                 if ready {
                     let run = held.runs.remove(&id).expect("a run");
+                    held.exec_stdins.push((run.instance, run.argv, stdin_bytes));
                     drop(held);
                     for (socket, bytes) in [
                         (run.stdout, run.reply.stdout),

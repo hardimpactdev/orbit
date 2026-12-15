@@ -3730,6 +3730,7 @@ dependencies = [
  "orbit-gateway-tools",
  "orbit-gateway-websockets",
  "orbit-http",
+ "orbit-incus",
  "orbit-proto",
  "orbit-redact",
  "pem",

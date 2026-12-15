@@ -25,6 +25,7 @@ pub mod progress;
 pub(crate) mod role;
 pub mod roles;
 mod route;
+pub mod scaleset;
 pub mod schedules;
 pub mod storage;
 pub mod tools;
@@ -76,8 +77,24 @@ pub struct Context {
     pub running: bus::Running,
 }
 
+/// Runs one action by its kind, taking ownership of `req` so secret-bearing JSON params (such as
+/// `ci.scaleset_run`'s one-use `jit_config`) are zeroized before long-running execution begins.
+pub(crate) fn dispatch_owned(ctx: &Context, mut req: ActionRequest) -> ActionResult {
+    if req.kind == action::CI_SCALESET_RUN {
+        let result = scaleset::run_owned_action(ctx, req.id, &mut req.params);
+        orbit_proto::seal::zeroize_value(&mut req.params);
+        return result;
+    }
+    let result = dispatch(ctx, &req);
+    orbit_proto::seal::zeroize_value(&mut req.params);
+    result
+}
+
 /// Runs one action by its kind.
 pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
+    if req.kind == action::CI_SCALESET_RUN {
+        return scaleset::run_action(ctx, req.id, &req.params);
+    }
     let _instance = instance_lock::instance_of(&req.kind, &req.params).map(instance_lock::hold);
     let result = match req.kind.as_str() {
         action::INSTANCE_CHECK => instance::check::run(ctx, &req.params),

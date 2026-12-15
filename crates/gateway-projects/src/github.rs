@@ -12,6 +12,7 @@ pub mod read_cache;
 pub mod release;
 pub mod repository;
 pub mod runners;
+pub mod scaleset;
 pub mod task_pr;
 pub mod webhooks;
 
@@ -43,9 +44,9 @@ use crate::db::github::{self as gdb, Identity, Installation, OwnerType, Reposito
 pub use orbit_gateway_core::state::DEFAULT_GITHUB_API as DEFAULT_API;
 
 /// The most a GitHub answer may be before the Gateway reads it as a failure.
-const BODY_LIMIT: usize = 2 * 1024 * 1024;
-const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const BODY_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Installations and check runs per page, GitHub's largest page.
 const PAGE_SIZE: usize = 100;

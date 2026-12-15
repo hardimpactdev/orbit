@@ -248,6 +248,7 @@ fn plain_order_timeout(kind: &str, params: &Value) -> Duration {
         | action::DATABASE_DESTROY => database_pool_timeout(database_names(params)),
         action::INSTANCE_RELEASE_ENVIRONMENT => release_environment_timeout(params),
         action::ROUTE_INGRESS_WATCH => orbit_proto::INGRESS_CUTOVER_TIMEOUT + ACTION_TIMEOUT,
+        action::CI_SCALESET_RUN => ci_scaleset_run_timeout(params),
         _ => action_timeout(kind),
     }
 }
@@ -260,6 +261,28 @@ fn release_environment_timeout(params: &Value) -> Duration {
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     orbit_proto::release_limits::environment_worst_case(units) + RELEASE_ENVIRONMENT_MARGIN
+}
+
+/// The budget of a bounded `ci.scaleset_run` order: execution budget + cleanup budget + margin.
+fn ci_scaleset_run_timeout(params: &Value) -> Duration {
+    use orbit_proto::scaleset as ss;
+    let exec = params
+        .get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(ss::DEFAULT_JOB_TIMEOUT_SECONDS)
+        .clamp(ss::MIN_JOB_TIMEOUT_SECONDS, ss::MAX_JOB_TIMEOUT_SECONDS);
+    let cleanup = params
+        .get("cleanup_timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(ss::DEFAULT_CLEANUP_TIMEOUT_SECONDS)
+        .clamp(
+            ss::MIN_CLEANUP_TIMEOUT_SECONDS,
+            ss::MAX_CLEANUP_TIMEOUT_SECONDS,
+        );
+    Duration::from_secs(
+        exec.saturating_add(cleanup)
+            .saturating_add(ss::ORDER_TIMEOUT_MARGIN_SECONDS),
+    )
 }
 
 /// Operation kinds.
@@ -441,6 +464,12 @@ pub fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
                         .filter_map(|d| d["slug"].as_str())
                         .map(database_key),
                 );
+            }
+        }
+        kinds::CI_SCALESET_PROOF => {
+            keys.push(Key::new(ResourceKind::CiScaleSet, "global"));
+            if let Some(node) = input["node"].as_str() {
+                keys.push(Key::new(ResourceKind::CiScaleSet, format!("node:{node}")));
             }
         }
         _ => {}
@@ -737,7 +766,7 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Gateway restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Gateway release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 7] = [
+pub const DURABLE: [&str; 8] = [
     kind::NODE_ADD,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
@@ -745,6 +774,7 @@ pub const DURABLE: [&str; 7] = [
     kind::NODE_CONVERGE,
     kinds::ROLE_RELOCATE,
     kinds::GATEWAY_RELEASE,
+    kinds::CI_SCALESET_PROOF,
 ];
 
 /// After a Gateway restart: every running durable Operation runs again and waits for the orders it already sent;
@@ -914,13 +944,36 @@ pub async fn call<C: rpc::Call>(
 }
 
 /// Sends one action as order `id` ([`step_order_id`]) and returns its output.
+struct ZeroizingParams(Value);
+
+impl Drop for ZeroizingParams {
+    fn drop(&mut self) {
+        orbit_proto::seal::zeroize_value(&mut self.0);
+    }
+}
+
 pub async fn send_order(
     state: &AppState,
     node: &str,
     kind: &str,
-    mut params: Value,
+    params: Value,
     id: String,
 ) -> JobResult {
+    send_order_receipt(state, node, kind, params, id)
+        .await?
+        .into_result()
+}
+
+/// Sends one action as order `id` ([`step_order_id`]) and returns the full [`orbit_proto::ActionResult`]
+/// receipt, preserving structured failure evidence in `output` when `ok` is `false`.
+pub async fn send_order_receipt(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    params: Value,
+    id: String,
+) -> Result<orbit_proto::ActionResult, JobError> {
+    let mut params = ZeroizingParams(params);
     // The agent drops an order whose id it cannot journal without a receipt; refuse it here instead of waiting it out.
     if !orbit_proto::is_order_id(&id) {
         return Err(JobError::coded(
@@ -928,8 +981,8 @@ pub async fn send_order(
             format_args!("order id {id} is not 1 to 100 letters, digits, '-' or '.'"),
         ));
     }
-    state.firewall_ports.configure_order(kind, &mut params)?;
-    let timeout = order_timeout(kind, &params);
+    state.firewall_ports.configure_order(kind, &mut params.0)?;
+    let timeout = order_timeout(kind, &params.0);
     // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
     let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
         None => return Err(format!("node {node} not found").into()),
@@ -945,15 +998,15 @@ pub async fn send_order(
         id,
         kind.into(),
         node,
-        &params,
+        &params.0,
         Utc::now() + timeout,
         &recipient,
     )
     .map_err(|err| format!("seal the order for node {node}: {err}"))?;
+    // Zeroize and release plaintext JSON params before awaiting the potentially long order run.
+    drop(params);
     // Keep the order and cancellation RPC futures off the stack of multi-step jobs.
-    Box::pin(cancel::send(&state.bus, node, &recipient, &order, timeout))
-        .await?
-        .into_result()
+    Box::pin(cancel::send(&state.bus, node, &recipient, &order, timeout)).await
 }
 
 #[cfg(test)]
@@ -1558,5 +1611,29 @@ mod order_id_tests {
         assert_eq!(run(true).await, resumed);
         // Outside an Operation every order is new.
         assert_ne!(order_id("ping", None), order_id("ping", None));
+    }
+
+    #[test]
+    fn ci_scaleset_run_timeout_bounds_execution_and_cleanup_budgets() {
+        let margin = orbit_proto::scaleset::ORDER_TIMEOUT_MARGIN_SECONDS;
+        let normal = plain_order_timeout(
+            action::CI_SCALESET_RUN,
+            &json!({"timeout_seconds": 300, "cleanup_timeout_seconds": 60}),
+        );
+        assert_eq!(normal, Duration::from_secs(300 + 60 + margin));
+
+        // Excessively large caller values are capped by protocol maxima.
+        let capped = plain_order_timeout(
+            action::CI_SCALESET_RUN,
+            &json!({"timeout_seconds": 99_999, "cleanup_timeout_seconds": 99_999}),
+        );
+        assert_eq!(
+            capped,
+            Duration::from_secs(
+                orbit_proto::scaleset::MAX_JOB_TIMEOUT_SECONDS
+                    + orbit_proto::scaleset::MAX_CLEANUP_TIMEOUT_SECONDS
+                    + margin
+            )
+        );
     }
 }

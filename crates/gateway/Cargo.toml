@@ -86,6 +86,9 @@ toml = "0.8"
 # Captures every log line in the .env value test.
 tracing-subscriber.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+orbit-incus = { path = "../incus", features = ["test-util"] }
+
 [build-dependencies]
 serde_json.workspace = true
 

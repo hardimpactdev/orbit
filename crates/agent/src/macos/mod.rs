@@ -8,6 +8,8 @@ pub mod host;
 pub mod ipc;
 mod metrics;
 pub mod nats;
+// Native macOS CI Scale Set runner: compiled on macOS and tested offline, kept disabled with no activation path.
+mod scaleset;
 pub mod sync;
 mod vmpal;
 pub mod wireguard;
@@ -31,6 +33,9 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::credentials;
+
+/// How often the agent publishes the private Conn routes its records trust and closes those whose clone is gone.
+const CONN_ROUTE_INTERVAL_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Copy)]
 enum RefreshRequest {
@@ -273,7 +278,7 @@ async fn serve(
         changed: changed.clone(),
         sync: Arc::clone(&sync),
         activity: Mutex::new(Vec::new()),
-        wireguard: wg,
+        wireguard: wg.clone(),
         enroll_tx,
     });
     let _ipc_task = AbortOnDrop(tokio::spawn({
@@ -482,6 +487,10 @@ async fn serve(
         started_at,
         sync: Arc::clone(&sync),
         runtime_version: agent.runtime_version.clone(),
+        routes: Arc::new(vmpal::Routes::new(vmpal::tunnel_admit({
+            let wg = wg.clone();
+            move || wg.interface()
+        }))),
     });
 
     let mut presence_loop = tokio::spawn({
@@ -603,6 +612,18 @@ async fn serve(
         nats_url: nats_url.clone(),
         subject_prefix: subject_prefix.clone(),
     })));
+
+    // The private Conn routes of the clones that outlive this process; each opens once its guest and tunnel are up.
+    let _conn_routes = AbortOnDrop(tokio::spawn({
+        let ctx = Arc::clone(&ctx);
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(CONN_ROUTE_INTERVAL_SECS));
+            loop {
+                tick.tick().await;
+                nats::reconcile_conn_routes(&ctx).await;
+            }
+        }
+    }));
 
     let _orders_loop = AbortOnDrop(tokio::spawn({
         let client = client.clone();
@@ -731,6 +752,7 @@ mod tests {
             started_at: Utc::now(),
             sync: Arc::new(sync::MacSync::new("/tmp/orbit-mac-unused")),
             runtime_version: None,
+            routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
         };
         let ping = nats::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
         assert!(ping.ok);

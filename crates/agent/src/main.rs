@@ -42,6 +42,10 @@ mod site_metrics;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/ai_forwarder.rs"]
 mod mac_ai_forwarder;
+// The native macOS CI Scale Set runner uses an injected Unix host boundary: Linux builds it for its tests only.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/scaleset/mod.rs"]
+mod mac_scaleset;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/app_sign.rs"]
 mod mac_app_sign;
@@ -414,6 +418,8 @@ async fn serve() -> anyhow::Result<()> {
     ));
     // A seed download the last run cut off left its archive behind; no order runs yet.
     executor::instance::sweep_seed_archives(&config.roles.state);
+    // Reconcile any interrupted owned CI runner containers by durable exact identity only.
+    executor::scaleset::reconcile_on_startup(&config.roles);
     // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.
     let journal_dir = std::path::PathBuf::from(
         std::env::var("ORBIT_AGENT_JOURNAL")
