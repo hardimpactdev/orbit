@@ -25,6 +25,8 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 orbit-http = { path = "../http" }
 # Portable: Linux Incus containers and macOS VMPal clones relay model requests through it.
