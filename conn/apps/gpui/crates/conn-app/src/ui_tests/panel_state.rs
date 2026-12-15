@@ -645,19 +645,23 @@ fn a_linked_threads_sql_never_uses_this_macs_env(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// Switching to a thread whose panel is closed, with its browser tab selected, runs no
-/// annotation script in that browser, even when Watch changed meanwhile.
+/// Switching to a thread whose panel is closed, with its browser tab selected, syncs no
+/// annotations into that browser while its panel stays closed.
 #[gpui_kit::test]
-fn a_closed_panels_browser_gets_no_annotation_script(cx: &mut TestAppContext) {
+fn a_closed_panels_browser_gets_no_annotation_sync(cx: &mut TestAppContext) {
     let (window, app) = mount_two_thread_app(cx);
     let (_, page_b) = open_thread_browser(cx, window, &app, "thread-other");
     cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
     let (_, _page_a) = open_thread_browser(cx, window, &app, "thread-selected");
-    let scripts = |cx: &mut TestAppContext| {
-        cx.update(|cx| page_b.upgrade().map(|p| p.read(cx).annotation_scripts()))
-            .expect("B's page is alive")
+    let revision = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            page_b
+                .upgrade()
+                .map(|p| p.read(cx).chrome_snapshot().annotations_revision)
+        })
+        .expect("B's page is alive")
     };
-    let before = scripts(cx);
+    let before = revision(cx);
     // The project becomes ready while A shows.
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();
@@ -669,9 +673,9 @@ fn a_closed_panels_browser_gets_no_annotation_script(cx: &mut TestAppContext) {
     render_frames(cx, window);
     assert!(!cx.update(|cx| app.read(cx).layout().right_panel_open));
     assert_eq!(
-        scripts(cx),
+        revision(cx),
         before,
-        "a closed panel's browser runs no script"
+        "a closed panel's browser receives no annotation sync"
     );
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();
@@ -679,7 +683,7 @@ fn a_closed_panels_browser_gets_no_annotation_script(cx: &mut TestAppContext) {
             p.set_annotations(Vec::new(), Default::default(), false, cx)
         });
     });
-    assert_eq!(scripts(cx), before, "nor while its panel stays closed");
+    assert_eq!(revision(cx), before, "nor while its panel stays closed");
 
     cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
     render_frames(cx, window);
@@ -690,14 +694,16 @@ fn a_closed_panels_browser_gets_no_annotation_script(cx: &mut TestAppContext) {
 /// Annotation and project syncs reach only the browser on screen, and only when they changed.
 /// A hidden thread's page keeps its own project and catches up when it shows.
 #[gpui_kit::test]
-fn hidden_browsers_get_no_annotation_scripts(cx: &mut TestAppContext) {
+fn hidden_browsers_get_no_bridge_or_annotation_sync(cx: &mut TestAppContext) {
     let (window, app) = mount_two_thread_app(cx);
     let (_, parity) = open_thread_browser(cx, window, &app, "thread-selected");
     let (_, other) = open_thread_browser(cx, window, &app, "thread-other");
-    let scripts = |cx: &mut TestAppContext, page: &gpui_kit::WeakEntity<_>| {
+    let revision = |cx: &mut TestAppContext, page: &gpui_kit::WeakEntity<_>| {
         cx.update(|cx| {
             page.upgrade()
-                .map(|p: Entity<crate::panels::BrowserPanelHandle>| p.read(cx).annotation_scripts())
+                .map(|p: Entity<crate::panels::BrowserPanelHandle>| {
+                    p.read(cx).chrome_snapshot().annotations_revision
+                })
         })
         .expect("the page is alive")
     };
@@ -720,24 +726,24 @@ fn hidden_browsers_get_no_annotation_scripts(cx: &mut TestAppContext) {
     };
     assert_eq!(project(cx, &parity).as_deref(), Some("proj-parity"));
     assert_eq!(project(cx, &other).as_deref(), Some("proj-other"));
-    let (hidden_before, shown_before) = (scripts(cx, &parity), scripts(cx, &other));
+    let (hidden_before, shown_before) = (revision(cx, &parity), revision(cx, &other));
 
     push(cx, true);
     assert_eq!(
-        scripts(cx, &parity),
+        revision(cx, &parity),
         hidden_before,
-        "a hidden page runs no script"
+        "a hidden page receives no annotation sync"
     );
     assert_eq!(
-        scripts(cx, &other),
+        revision(cx, &other),
         shown_before + 1,
         "the shown page hears the change"
     );
     push(cx, true);
     assert_eq!(
-        scripts(cx, &other),
+        revision(cx, &other),
         shown_before + 1,
-        "an unchanged queue runs no script"
+        "an unchanged queue does not bump the revision"
     );
     assert_eq!(
         project(cx, &parity).as_deref(),
@@ -745,12 +751,12 @@ fn hidden_browsers_get_no_annotation_scripts(cx: &mut TestAppContext) {
         "nor does it move projects"
     );
 
-    // A page that finishes loading while hidden gets no bridge or overlay until it shows.
-    let injections = |cx: &mut TestAppContext, page: &gpui_kit::WeakEntity<_>| {
+    // A page that finishes loading while hidden gets no bridge until it shows.
+    let bridge_injections = |cx: &mut TestAppContext, page: &gpui_kit::WeakEntity<_>| {
         cx.update(|cx| {
             page.upgrade()
                 .map(|p: Entity<crate::panels::BrowserPanelHandle>| {
-                    p.read(cx).injections_for_test()
+                    p.read(cx).bridge_injections_for_test()
                 })
         })
         .expect("the page is alive")
@@ -796,25 +802,25 @@ fn hidden_browsers_get_no_annotation_scripts(cx: &mut TestAppContext) {
         "a shown page gets its host script on load start"
     );
 
-    let (bridge_before, overlay_before) = injections(cx, &parity);
+    let bridge_before = bridge_injections(cx, &parity);
     load_end(cx, &parity);
     assert_eq!(
-        injections(cx, &parity),
-        (bridge_before, overlay_before),
-        "a hidden page that loads runs no bridge or overlay"
+        bridge_injections(cx, &parity),
+        bridge_before,
+        "a hidden page that loads runs no bridge"
     );
-    let shown_injections = injections(cx, &other);
+    let shown_injections = bridge_injections(cx, &other);
     load_end(cx, &other);
     assert_eq!(
-        injections(cx, &other).0,
-        shown_injections.0 + 1,
+        bridge_injections(cx, &other),
+        shown_injections + 1,
         "a shown page gets its bridge on load"
     );
 
     cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
     render_frames(cx, window);
     assert_eq!(
-        injections(cx, &parity).0,
+        bridge_injections(cx, &parity),
         bridge_before + 1,
         "the hidden page takes its bridge once it shows"
     );
@@ -825,7 +831,7 @@ fn hidden_browsers_get_no_annotation_scripts(cx: &mut TestAppContext) {
     );
     assert_eq!(project(cx, &parity).as_deref(), Some("proj-parity"));
     assert!(
-        scripts(cx, &parity) > hidden_before,
+        revision(cx, &parity) > hidden_before,
         "the page catches up on the queue once it shows"
     );
     assert_eq!(project(cx, &other).as_deref(), Some("proj-other"));

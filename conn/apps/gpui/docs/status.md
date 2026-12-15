@@ -4,6 +4,10 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
+## Browser annotations use standalone Annotator, 15 December 2026
+
+Removed Conn Desktop’s injected `@t3tools/annotation-overlay` bundle (`assets/annotation-overlay/`), in-page pin/composer injection, dead overlay RPC/mode bridge hooks, Browser popover Annotate creation switch, and Browser-specific `Cmd/Ctrl+Shift+A` shortcut so standalone macOS Annotator is the single browser annotation capture tool (invoked via its configurable global shortcut, default `⌥⌘A`). Retained nonvisual Annotator surface registration (`annotator_surfaces.rs`), CDP DOM hit-testing (`annotator_hit_test.js`), web anchors, generations, credential/privacy redaction, historical Browser queue access, and unrelated Files/Mermaid and Device annotation workflows. Mac-only GPUI compilation/test/clippy and live `⌥⌘A` Annotator verification await a macOS run.
+
 ## Thread history, 14 December 2026
 
 Desktop opens the latest cached page and loads adjacent pages as you scroll. During a session it remembers the visible message and scroll offset for each thread on each server. Returning from the bottom follows the newest messages. Prompt jumps support scrolling in both directions. The minimap requests the full prompt index on interaction. In Details, “Check older messages for tasks” checks one earlier page per click.

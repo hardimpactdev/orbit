@@ -968,7 +968,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         for path in ("conn/apps/gpui/crates/conn-panel-browser/run-overlay-browser-tests.sh",
                      "conn/apps/gpui/crates/conn-panel-browser/src/overlay_browser_runner.test.mjs",
                      "conn/apps/gpui/crates/conn-panel-browser/src/browser_annotation_overlay.test.mjs",
-                     "conn/apps/gpui/crates/conn-panel-browser/assets/annotation-overlay/inject.js"):
+                     "conn/apps/gpui/crates/conn-panel-browser/src/annotator_hit_test.js"):
             with self.subTest(path):
                 self.assertTrue((ROOT / path).exists(), path)
                 result = select(path)

@@ -151,7 +151,6 @@ UNEMBEDDED = (f"{ASSETS}/fonts/jetbrains-mono/OFL.txt", f"{ASSETS}/fonts/jetbrai
 LEGAL_ELSEWHERE = ("conn/apps/server/crates/conn-preview/LICENSE.playwright",
                    "conn/apps/server/crates/conn-preview/NOTICE.playwright",
                    "conn/apps/gpui/crates/conn-panel-files/assets/themes/ayu/LICENSE",
-                   "conn/apps/gpui/crates/conn-panel-browser/assets/annotation-overlay/PROVENANCE.md",
                    "conn/apps/gpui/vendor/gpui-pre-apple/LICENSE-APACHE",
                    "conn/apps/gpui/vendor/gpui-pre-macos/LICENSE-APACHE",
                    "conn/apps/gpui/panels/tasks/src/assets/brand/PROVENANCE.md",
