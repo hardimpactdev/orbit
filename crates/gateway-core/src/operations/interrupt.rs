@@ -250,6 +250,20 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 fdb::set_status(id, fdb::status::FAILED, Some(CODE), now).await?;
             }
         }
+        kinds::CI_SCALESET_PROOF => {
+            if let Some(record) = db::scaleset::get(op.id).await?
+                && record.phase != db::scaleset::Phase::Cleaned
+            {
+                db::scaleset::mark_quarantined(
+                    op.id,
+                    record.hub_cleanup_verified,
+                    record.technician_cleanup_verified,
+                    "Scale Set proof interrupted without verified cleanup (database restore or unresumable restart)",
+                    now,
+                )
+                .await?;
+            }
+        }
         _ => {}
     }
     Ok(())

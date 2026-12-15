@@ -31,6 +31,7 @@ pub mod processes;
 pub mod projects;
 pub mod replicas;
 pub mod routes;
+pub mod scaleset;
 pub mod schedules;
 pub mod secrets;
 pub mod steps;

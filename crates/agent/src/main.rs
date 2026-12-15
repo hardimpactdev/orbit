@@ -414,6 +414,8 @@ async fn serve() -> anyhow::Result<()> {
     ));
     // A seed download the last run cut off left its archive behind; no order runs yet.
     executor::instance::sweep_seed_archives(&config.roles.state);
+    // Reconcile any interrupted owned CI runner containers by durable exact identity only.
+    executor::scaleset::reconcile_on_startup(&config.roles);
     // The results journal: `ORBIT_AGENT_JOURNAL`, or `journal` in the agent's state folder.
     let journal_dir = std::path::PathBuf::from(
         std::env::var("ORBIT_AGENT_JOURNAL")

@@ -19,7 +19,7 @@ use orbit_gateway_test_support::instance_on;
 const SECRET: &str = "s3cret-Value-4711";
 
 /// Every log line the process writes, at every level, from the first test that asks.
-fn logs() -> Arc<Mutex<Vec<u8>>> {
+pub(crate) fn logs() -> Arc<Mutex<Vec<u8>>> {
     static LOGS: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
     LOGS.get_or_init(|| {
         let buffer = Arc::new(Mutex::new(Vec::new()));
