@@ -35,21 +35,41 @@ struct Observation {
     seen: Release,
 }
 
+fn cross_digest_pin_and_vendor(provider: Provider, pin: &Release, vendor: &Release) -> bool {
+    match provider {
+        Provider::ClaudeCode => {
+            pin.integrity.starts_with("sha256:") && vendor.integrity.starts_with("sha512-")
+        }
+        Provider::Antigravity => {
+            pin.integrity.starts_with("sha256:") && vendor.integrity.starts_with("sha512:")
+        }
+        Provider::Codex | Provider::ClaudeAgentSdk | Provider::GrokUnified => false,
+    }
+}
+
 impl Observation {
     fn validate(&self, provider: Provider) -> Result<()> {
         provider.validate(&self.last_good, Source::Baseline)?;
         provider.validate(&self.seen, Source::Vendor)?;
-        // The Claude Code recipe hashes the tarball with SHA-256. npm advertises SHA-512.
-        // Compare each against its own history, never equate the two digests.
+        // Claude Code and Antigravity recipes hash archives with SHA-256 while vendor feeds
+        // advertise SHA-512. Compare each against its own history, never equate different digests,
+        // and still require exact URL agreement at the same version.
         ensure!(
             self.seen.version >= self.last_good.version,
             "vendor downgrade"
         );
-        if self.seen.version == self.last_good.version && provider != Provider::ClaudeCode {
-            ensure!(
-                self.seen == self.last_good,
-                "integrity or URL differs from baseline"
-            );
+        if self.seen.version == self.last_good.version {
+            if cross_digest_pin_and_vendor(provider, &self.last_good, &self.seen) {
+                ensure!(
+                    self.seen.url == self.last_good.url,
+                    "URL differs from baseline"
+                );
+            } else {
+                ensure!(
+                    self.seen == self.last_good,
+                    "integrity or URL differs from baseline"
+                );
+            }
         }
         Ok(())
     }
@@ -65,6 +85,26 @@ fn check_progress(previous: &Release, next: &Release) -> Result<()> {
         next.version != previous.version || next == previous,
         "integrity or URL changed at same version"
     );
+    Ok(())
+}
+
+fn check_baseline_progress(provider: Provider, previous: &Release, next: &Release) -> Result<()> {
+    ensure!(next.version >= previous.version, "version downgrade");
+    if next.version == previous.version {
+        // One-way migration from an earlier unpinned Antigravity baseline (vendor SHA-512)
+        // to the checked-in core.yaml pin (recipe SHA-256) at the exact same version and URL.
+        if provider == Provider::Antigravity
+            && previous.integrity.starts_with("sha512:")
+            && next.integrity.starts_with("sha256:")
+        {
+            ensure!(
+                next.url == previous.url,
+                "integrity or URL changed at same version"
+            );
+        } else {
+            ensure!(next == previous, "integrity or URL changed at same version");
+        }
+    }
     Ok(())
 }
 
@@ -128,20 +168,31 @@ impl State {
         Ok(())
     }
 
-    fn observe(&mut self, provider: Provider, pin: Option<Release>, seen: Release) -> Result<bool> {
+    fn observe(&mut self, provider: Provider, pin: Release, seen: Release) -> Result<bool> {
+        provider.validate(&pin, Source::Pin)?;
+        provider.validate(&seen, Source::Vendor)?;
         let slot = self
             .linux_x86_64
             .get_mut(&provider)
             .context("missing provider")?;
         let previous = slot.as_ref();
-        let last_good = pin.unwrap_or_else(|| previous.map_or(&seen, |old| &old.last_good).clone());
-        let next = Observation { last_good, seen };
+        let next = Observation {
+            last_good: pin,
+            seen,
+        };
         next.validate(provider)?;
         if let Some(old) = previous {
-            check_progress(&old.last_good, &next.last_good)?;
+            check_baseline_progress(provider, &old.last_good, &next.last_good)?;
             check_progress(&old.seen, &next.seen)?;
-            if next.last_good.version == old.seen.version && provider != Provider::ClaudeCode {
-                check_progress(&old.seen, &next.last_good)?;
+            if next.last_good.version == old.seen.version {
+                if cross_digest_pin_and_vendor(provider, &next.last_good, &old.seen) {
+                    ensure!(
+                        next.last_good.url == old.seen.url,
+                        "URL changed at same version"
+                    );
+                } else {
+                    check_progress(&old.seen, &next.last_good)?;
+                }
             }
         }
         let new = next.pending() && previous.is_none_or(|old| next.seen.version > old.seen.version);
@@ -193,7 +244,7 @@ impl Report {
 
 async fn scan(
     path: &Path,
-    mut lookup: impl AsyncFnMut(Provider) -> Result<(Option<Release>, Release)>,
+    mut lookup: impl AsyncFnMut(Provider) -> Result<(Release, Release)>,
 ) -> Result<Report> {
     let parent = path
         .parent()

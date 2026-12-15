@@ -18,7 +18,7 @@ dev/cargo.sh run --locked -p orbit-core-yaml --features provider-releases --bin 
 ```
 
 1. **Only a change in a vendor’s stable release triggers work.** Process only `releases` in the JSON output and report `errors` separately even on nonzero exit. Failed feeds are unknown. Empty successful output ends the check immediately—skip unchanged or already-pending inputs with no T3 checkout, proofs, or repeat proposals.
-2. **Preserve scan state.** First scan compares stable releases newer than checked-in pins (unpinned channels establish a baseline). Keep `last_good`, `seen`, actual launch, and proven compatibility distinct. Never reset `STATE`. Only on explicit user request to revisit a saved comparison, append `--rerun PROVIDER` to read the pending pair offline.
+2. **Preserve scan state.** First scan compares stable releases newer than checked-in pins. Keep `last_good`, `seen`, actual launch, and proven compatibility distinct. Never reset `STATE`. Only on explicit user request to revisit a saved comparison, append `--rerun PROVIDER` to read the pending pair offline.
 3. **Go from a changed or saved comparison to the right guides on demand.** Read only what matches the affected input. Provider guides own exact proof commands; do not duplicate or ad-hoc rewrite them here.
 
 | Need / scanner input | Guide |

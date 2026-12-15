@@ -88,44 +88,34 @@ impl Provider {
                 }),
         };
         ensure!(valid_url, "unexpected artifact URL or target");
-        let valid_digest = match (self, source) {
-            (Self::ClaudeAgentSdk, _) | (Self::ClaudeCode, Source::Vendor) => integrity
+        let sha256 = |value: &str| value.strip_prefix("sha256:").is_some_and(|s| hex(s, 64));
+        let sha512_hex = |value: &str| value.strip_prefix("sha512:").is_some_and(|s| hex(s, 128));
+        let sha512_sri = |value: &str| {
+            value
                 .strip_prefix("sha512-")
                 .and_then(|s| BASE64_STANDARD.decode(s).ok())
-                .is_some_and(|d| d.len() == 64),
-            (Self::Antigravity, _) => integrity
-                .strip_prefix("sha512:")
-                .is_some_and(|s| hex(s, 128)),
-            _ => integrity
-                .strip_prefix("sha256:")
-                .is_some_and(|s| hex(s, 64)),
+                .is_some_and(|d| d.len() == 64)
+        };
+        let valid_digest = match (self, source) {
+            (Self::ClaudeAgentSdk, _) | (Self::ClaudeCode, Source::Vendor) => sha512_sri(integrity),
+            (Self::Antigravity, Source::Vendor) => sha512_hex(integrity),
+            // Saved baselines may hold an earlier unpinned Antigravity observation (vendor SHA-512)
+            // before migrating to the checked-in core.yaml pin (recipe SHA-256).
+            (Self::Antigravity, Source::Baseline) => sha256(integrity) || sha512_hex(integrity),
+            (Self::Codex | Self::GrokUnified, _)
+            | (Self::ClaudeCode, Source::Pin | Source::Baseline)
+            | (Self::Antigravity, Source::Pin) => sha256(integrity),
         };
         ensure!(valid_digest, "invalid integrity");
         Ok(())
     }
 
-    pub(super) fn pin(self) -> Result<Option<Release>> {
-        Ok(Some(match self {
-            Self::Codex | Self::ClaudeCode => {
-                let (name, key) = if self == Self::Codex {
-                    ("codex", "CODEX")
-                } else {
-                    ("claude-code", "CLAUDE_CODE")
-                };
-                let recipe = Recipe::parse(SOURCE).context("invalid core.yaml")?;
-                let package = recipe.packages.get(name).context("missing package")?;
-                let artifact = package.artifacts.get(key).context("missing artifact")?;
-                Release {
-                    version: package
-                        .version
-                        .as_deref()
-                        .context("missing version")?
-                        .parse()
-                        .context("invalid pin version")?,
-                    url: artifact.url.clone(),
-                    integrity: format!("sha256:{}", artifact.sha256),
-                }
-            }
+    pub(super) fn pin(self) -> Result<Release> {
+        let pin = match self {
+            Self::Codex => recipe_pin("codex", "CODEX")?,
+            Self::ClaudeCode => recipe_pin("claude-code", "CLAUDE_CODE")?,
+            Self::GrokUnified => recipe_pin("grok", "GROK")?,
+            Self::Antigravity => recipe_pin("agy", "AGY")?,
             Self::ClaudeAgentSdk => {
                 #[derive(Deserialize)]
                 struct LockedSdk {
@@ -148,8 +138,9 @@ impl Provider {
                     integrity: sdk.integrity,
                 }
             }
-            Self::GrokUnified | Self::Antigravity => return Ok(None),
-        }))
+        };
+        self.validate(&pin, Source::Pin)?;
+        Ok(pin)
     }
 
     pub(super) async fn latest(
@@ -185,7 +176,25 @@ impl Provider {
     }
 }
 
+fn recipe_pin(name: &str, key: &str) -> Result<Release> {
+    let recipe = Recipe::parse(SOURCE).context("invalid core.yaml")?;
+    let package = recipe.packages.get(name).context("missing package")?;
+    let artifact = package.artifacts.get(key).context("missing artifact")?;
+    Ok(Release {
+        version: package
+            .version
+            .as_deref()
+            .context("missing version")?
+            .parse()
+            .context("invalid pin version")?,
+        url: artifact.url.clone(),
+        integrity: format!("sha256:{}", artifact.sha256),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Source {
+    Pin,
     Baseline,
     Vendor,
 }

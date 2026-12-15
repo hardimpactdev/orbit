@@ -1,6 +1,6 @@
 # Grok CLI Unified
 
-Use [xAI’s Unified latest](https://x.ai/cli/unified/latest). Exclude Legacy and npm. Match `agent-host-<version>-linux-x86_64` to the filename and SHA-256 in its sibling `.sha256` file. Verify the scanner’s unpinned `last_good` Unified release as control.
+Use the `grok` pin in [core.yaml](../../../../../crates/core-yaml/core.yaml) and [xAI’s Unified latest](https://x.ai/cli/unified/latest). Exclude Legacy and npm. Match `agent-host-<version>-linux-x86_64` to the filename and SHA-256 in its sibling `.sha256` file. Check the control against the `grok` pin at the time of the comparison.
 
 T3 retired Grok ACP. Check shared ACP changes and the last applicable adapter revision. Keep Station’s driver and fixtures. Use `crates/conn-provider-acp/src/` (`flavor.rs`, `grok.rs`, `grok_status.rs`, `session.rs`), `testdata/grok` and `crates/conn-server/src/model_manifest.rs`. Set the enabled `grok` instance’s `config.binaryPath` to the staged binary. Observe `grok agent stdio` with the appropriate permission flags.
 
