@@ -383,61 +383,140 @@ no attestation, no draft and no release.
 
 ## Isolated rehearsal
 
-Do these in order. None of them touches a production release, and none needs the signing Mac
-until step 4.
+**Plan only.** The Orbit candidate is `hardimpactdev/orbit` at
+`a45eea0f8018a427559b236e70d9c4165bebef39` (0.7.7). #180 is client-only and leaves
+the release inputs unchanged. Keep this pin. This plan authorizes no repository creation,
+public upload, workflow run, signing, publishing or deployment.
 
-1. **Linux, no network:**
+GitHub Free lacks required environment reviewers and artifact attestations for private
+repositories. Also, `verify-release.sh` uses anonymous HTTPS downloads. The proposed route
+is a separate public repository such as `hardimpactdev/conn-server-rehearsal`. Treat source,
+commit metadata, logs, artifacts, signing identity and attestations as permanently public.
+Deletion cannot recall copies. Stop if any disclosure or required control is unacceptable.
+
+### Prepare and review offline
+
+1. **Run the Linux checks offline** from the repository root.
 
    ```sh
    node --test conn/apps/server/tools/release/*.test.mjs
    ```
 
-   It proves the gate, the archive and bundle checks, the designated requirement and
-   entitlement checks of `verify-signed.sh`, the public-file checks of `verify-release.sh`, and
-   the runner rules over every workflow. `handoff.test.mjs` runs the controls, preflight, run
-   and draft checks on GitHub responses in their real shapes (`fixtures/`): a read-only view
-   without bypass actors or draft, the admin view, approvals, reruns and bypass settings, and the
-   hosted intake. `sign-macos.test.mjs` runs the real signer from a temporary install with
-   stand-in `gh`, `codesign`, `ditto`, `pgrep`, `launchctl` and `dsmemberutil`, a preflight
-   signed with a throwaway SSH key, and a `gh` that refuses and logs any write method: each
-   refusal stops before extraction, and a good run sends GET requests only. Nothing is signed
-   with Developer ID, and nothing reaches the network.
-2. **Hosted dry run.** Run the workflow on a branch of a private sandbox copy of the repository,
-   then on `hardimpactdev/orbit`. This is the first run on GitHub hardware; see the open items
-   below.
-3. **Signing Mac, ad-hoc:** download the dry run's `...-macos-arm64-unsigned` artifact into a new
-   empty folder, then run:
+   The tests cover the gate, workflow permissions, signer installation, approvals, handoff,
+   archive and signature checks, and public downloads. They use synthetic GitHub responses,
+   stand-in tools and a throwaway SSH preflight key. They need no Developer ID or network.
+2. **Review the export before any public action.** Verify the pinned commit against the
+   public Orbit repository. Use `git archive` at that SHA with only these paths. Stage
+   the files in an empty local directory, preserving paths and executable modes.
+
+   - `.github/workflows/conn-server-release.yml` (the only workflow)
+   - `conn/apps/server/`
+   - `contracts/gateway-operations/` and `contracts/target-notices/`
+   - `conn/apps/gpui/icons/Conn.icns`
+
+   Exclude agent folders, symlinks and all keys, including the test TLS material under
+   `crates/conn-server/src/managed/testdata/nats-tls/`. Keep reviewed build inputs such as
+   the tracked SDK host `.npmrc`. Never copy history, local configuration, credentials,
+   private data, build output or code from forks.
+   Use harmless synthetic public fixtures. Prepare step 3 on a separate local branch.
+   Scan for secrets and independently review every file, omission and change before
+   disclosure. Record the approved tree hash. Only that snapshot may become a fresh
+   root commit with public-safe metadata.
+
+3. **Prepare sandbox-only changes for review.** These still need implementation.
+
+   - Bind `REPOSITORY` in `release-lib.mjs`, `preflight.sh`, `sign-macos.sh` and
+     `verify-release.sh` to the approved sandbox. The workflow uses `GITHUB_REPOSITORY`,
+     but the gate does not check it. Add a sandbox repository guard. Update repository
+     names, URLs, run and attestation claims in `release.test.mjs`, `sign-macos.test.mjs`,
+     `handoff.test.mjs` and `fixtures/`. Test rejection of Orbit and fork inputs.
+   - Choose a unique test version in the server’s `Cargo.toml` and `Cargo.lock`.
+     For example, `0.7.7-rehearsal.1` requires `conn-server-v0.7.7-rehearsal.1`.
+     Use a distinct test bundle ID in `tools/macos-app.sh`, `verify-signed.sh`,
+     `release-lib.mjs` and their tests. Preserve Developer ID and team checks.
+     Mark the repository, draft and final title and notes **TEST ONLY – DO NOT INSTALL**.
+     The publish job rewrites both title and notes. Add explicit GitHub prerelease
+     marking and verification. The existing `make_latest=false` alone does not do this.
+   - Keep `PUBLISH_APPROVED=false` for the dry run. The gate runs all release tests.
+     A later, separately approved sandbox change must pair activation with updates to
+     `release.test.mjs` (the false constant, default refusal and CLI refusal assertions).
+     Retain explicit disabled-gate tests and every refusal for invalid tags and events.
+     Repeat the scan, review and offline checks on every revision. Leave Orbit’s gate,
+     recipe, nightly and consumers unchanged. Never merge sandbox changes back.
+
+### After explicit authorization
+
+1. **Public dry run.** Obtain approval for the exact owner, name, visibility and reviewed
+   snapshot before creating or populating the repository. Start with Actions disabled.
+   Protect `main`, require review and check the published tree against the approved hash.
+   Allow only the reviewed release workflow on GitHub-hosted runners. Exclude fork code,
+   inherited secrets and production access. Once the dry run and ad-hoc signing are
+   approved, enable Actions and use `workflow_dispatch` on reviewed sandbox `main`.
+   Confirm both builds and ad-hoc verification. Expect no draft or attestation.
+2. **Ad-hoc check.** Download that run’s unsigned app artifact into an empty directory
+   (`$unsigned`). From the sandbox checkout root, set `$revision` to the reviewed tools
+   commit. Take `$repository`, `$build_commit` and `$version` from the reviewed run.
+   Set `$signed` to a new output directory or an existing zip and checksum directory.
+   Run the signing step only for a new pair after explicit ad-hoc signing approval.
 
    ```sh
-   sign-macos.sh --rehearse --zip <folder>/<zip> --manifest <folder>/<json> --tag "" \
-     --commit <the run's commit> --version <version> --out "$(mktemp -d)/r"
-   ```
-
-   This uses no keychain identity and no network, and uploads nothing. To check a saved
-   rehearsal with a specific verifier revision, run the following from the monorepo root.
-   Use the fixture’s build commit and version. Keep its original unsigned zip and manifest
-   in `$unsigned` and the ad-hoc zip and checksum in `$signed`.
-
-   ```sh
-   set -eo pipefail
+   set -euo pipefail
    verifier=$(mktemp -d)
    git archive "$revision" conn/apps/server/tools/release | tar -x -C "$verifier"
-   "$verifier/conn/apps/server/tools/release/verify-signed.sh" \
-     --unsigned-dir "$unsigned" --signed-dir "$signed" --version "$version" \
-     --tag "" --commit "$build_commit" --repository hardimpactdev/orbit --adhoc --no-run
+   tools="$verifier/conn/apps/server/tools/release"
+   base="$unsigned/conn-server-$version-macos-arm64-unsigned"
+   # Skip this step for a saved pair.
+   "$tools/sign-macos.sh" --rehearse --zip "$base.zip" --manifest "$base.json" \
+     --tag "" --commit "$build_commit" --version "$version" --out "$signed"
+   ```
+
+   Verify either pair without running the app.
+
+   ```sh
+   "$tools/verify-signed.sh" --unsigned-dir "$unsigned" --signed-dir "$signed" \
+     --version "$version" --tag "" --commit "$build_commit" --repository "$repository" \
+     --adhoc --no-run
    ```
 
    A clean pair must pass. Look for `ok verified __LINKEDIT.vmsize rounding` on a pair
    that crosses a page boundary. Repeat with a copy whose instruction bytes changed before
    ad-hoc signing and whose zip checksum was refreshed. It must pass signature verification
    and fail with `differs beyond its signature`. Keep `--no-run` for both checks.
-4. **Sandbox release:** in the sandbox repository, set up both tag rulesets and the environment
-   as above. Install a second copy of this folder with `REPOSITORY` in `sign-macos.sh`,
-   `preflight.sh`, `release-lib.mjs` and `verify-release.sh` set to the sandbox, and the admin's
-   key in its `preflight_allowed_signers`. Then run the preflight, push `conn-server-v<version>`
-   there and follow "Releasing" to the end. This is the only step that signs with Developer ID.
-   It also proves the open items below that need GitHub: the read-only token's reads, the
-   attestation JSON, the asset download by id. Delete the sandbox release afterwards.
+3. **Before a protected run.** Apply “One-time settings” and all signing prerequisites to
+   the sandbox. Verify both active `refs/tags/conn-server-v*` rulesets, creation restricted
+   to release maintainers and no update or deletion bypass. Require reviewers on
+   `conn-server-release`, only `conn-server-v*` tags, no admin bypass and self-review
+   settings matching the approved review mode. Stop if any protection is missing.
+   Only after approval to activate sandbox publishing, review and merge the sandbox gate
+   change and a dedicated admin public key in `preflight_allowed_signers` on sandbox `main`.
+   Keep the private key on the admin’s machine. Use a separate root-owned signer install
+   from that reviewed sandbox commit. Record its SHA separately from Orbit’s pin.
+   Require an organization-approved fine-grained token for this sandbox alone, read-only
+   Actions, Attestations, Contents and Metadata, expiring within eight days. The admin signs
+   a fresh preflight off the signing account. Keep the token, record and signature private.
+   Repeat preflight after seven days or any control change.
+4. **Protected run.** Require separate authorization for tagging, Developer ID signing
+   and public release. Push only the matching test tag at the reviewed sandbox SHA.
+   Check the push run and attestations for the unsigned zip and manifest. Approve
+   **Draft release** for this attempt. Sign only while **Signed app intake** waits.
+   The maintainer checks the draft ID and uploads the verified zip and checksum from
+   another machine using the explicit sandbox `--repo`. Approve intake separately, only
+   after public release is authorized. Hosted signature verification and attestation of
+   all four files then lead directly to publication without another approval.
+5. **Verify and close.** Run the sandbox `verify-release.sh` with the test tag, sandbox
+   SHA, a new output directory and `--expect-dir` pointing to the four verified files.
+   Check anonymous downloads, checksums, exact bytes and hosted attestations for that
+   repository, workflow, tag and SHA. Confirm prerelease status and that it is not Latest.
+   Never install, deploy, promote or pin these assets.
+
+Before the protected run, test refusals offline for a wrong repository, tag, SHA, run or
+attempt, missing approvals or attestations, stale preflight and changed assets. On failure,
+stop, withhold approvals, cancel pending work and record the failing step. Never bypass
+checks or move a protected tag. If publication already occurred, report the exposure.
+On success or failure revoke the token, disable sandbox Actions and retire the test signer.
+Keep a redacted record of both SHAs, tree hash, reviews, run and attempt, draft ID, asset
+hashes, attestations, results and cleanup. Obtain approval for any removal and record what
+remains public.
 
 ## Not yet proven on hardware
 
