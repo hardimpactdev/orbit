@@ -25,8 +25,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use orbit_proto::is_order_id;
-use zeroize::Zeroizing;
+use orbit_proto::{ActionError, ActionResult, action, is_order_id, rpc};
+use serde::Deserialize as _;
+use uuid::Uuid;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use super::host::{
     Host, HostLock, ProcessGroupState, ProcessSignal, RunnerProcessesState, SpawnSpec,
@@ -40,9 +42,10 @@ use super::state::{
 };
 use super::system::{RUNNER_PATH, SystemHost};
 use super::types::{
-    CancelOutcome, HOST_SLOT_COUNT, HostSlotSnapshot, JobAssignment, JobDirs, JobOutcome,
-    MAX_OUTPUT_TAIL_BYTES, RUNNER_UID, RUNNER_USER, ScalesetError, SlotId, SlotRecoveryOutcome,
-    SlotStatus, StartupRecoveryReport,
+    CancelOrderReply, CleanupDisposition, HOST_SLOT_COUNT, HostSlotSnapshot, JobAssignment,
+    JobDirs, JobOutcome, MAX_OUTPUT_TAIL_BYTES, MacosCleanupEvidence, RUNNER_UID, RUNNER_USER,
+    RunAssignment, ScalesetError, SlotId, SlotRecoveryOutcome, SlotStatus, StartupRecoveryReport,
+    TARGET_MISMATCH_CODE,
 };
 
 /// Grace period after `SIGTERM` before escalating to `SIGKILL` (capped by `cleanup / 4`).
@@ -787,7 +790,7 @@ impl<H: Host> NativeRunner<H> {
     /// Returns [`ScalesetError::InvalidInput`] for an invalid order ID,
     /// [`ScalesetError::HostLockContended`] if another controller holds the canonical host lock, or
     /// [`ScalesetError::StateError`] if durable fencing fails.
-    pub fn cancel_order(&self, order_id: &str) -> Result<CancelOutcome, ScalesetError> {
+    pub fn cancel_order(&self, order_id: &str) -> Result<CancelOrderReply, ScalesetError> {
         if !is_order_id(order_id) {
             return Err(ScalesetError::InvalidInput(
                 "invalid order_id for cancellation".into(),
@@ -799,7 +802,7 @@ impl<H: Host> NativeRunner<H> {
         let state = self.state.lock().expect("scaleset runtime lock poisoned");
         if let Some(handle) = state.active_cancels.get(order_id) {
             handle.trigger();
-            return Ok(CancelOutcome::Signaled);
+            return Ok(CancelOrderReply::Signaled);
         }
 
         match self
@@ -807,9 +810,9 @@ impl<H: Host> NativeRunner<H> {
             .load_order(order_id)
             .map_err(ScalesetError::StateError)?
         {
-            Some(LedgerRecord::Finished { .. }) => Ok(CancelOutcome::AlreadyFinished),
-            Some(LedgerRecord::Started { .. }) => Ok(CancelOutcome::Recovering),
-            Some(LedgerRecord::Fenced { .. }) => Ok(CancelOutcome::Fenced),
+            Some(LedgerRecord::Finished { .. }) => Ok(CancelOrderReply::Finished),
+            Some(LedgerRecord::Started { .. }) => Ok(CancelOrderReply::Recovering),
+            Some(LedgerRecord::Fenced { .. }) => Ok(CancelOrderReply::Fenced),
             None => {
                 self.store
                     .save_order(
@@ -820,7 +823,112 @@ impl<H: Host> NativeRunner<H> {
                         },
                     )
                     .map_err(ScalesetError::StateError)?;
-                Ok(CancelOutcome::Fenced)
+                Ok(CancelOrderReply::Fenced)
+            }
+        }
+    }
+
+    /// Handles an existing `operation.cancel` RPC call ([`rpc::CancelOrder`]) for a single order,
+    /// returning the shared [`CancelOrderReply`] (`signaled`, `fenced`, `finished`, or
+    /// `recovering`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a coded error string matching [`rpc::Handler::cancel_order`] (`validation.failed`
+    /// or `operation.cancel_failed`).
+    pub fn cancel_order_rpc(&self, call: rpc::CancelOrder) -> Result<CancelOrderReply, String> {
+        self.cancel_order(&call.id).map_err(|err| match err {
+            ScalesetError::InvalidInput(_) => "validation.failed: invalid order id".to_owned(),
+            other => format!("operation.cancel_failed: {other}"),
+        })
+    }
+
+    /// Executes one opened [`action::CI_SCALESET_RUN`] order payload through this runner,
+    /// immediately zeroizing `params` before execution begins.
+    ///
+    /// - Rejects [`RunAssignment::LinuxIncus`] immediately with [`TARGET_MISMATCH_CODE`] and no
+    ///   cleanup evidence without touching the host lock or slots.
+    /// - Borrows [`super::types::CommonAssignment`] from [`RunAssignment::MacosNative`], executes
+    ///   via the evidence-checked execution path, and maps outcomes into redacted [`ActionResult`]
+    ///   receipts carrying [`super::types::MacosRunResult`] on success or [`MacosCleanupEvidence`]
+    ///   only when absence was durably proved under canonical ownership and the runtime state lock
+    ///   or via verified teardown (and `Value::Null` otherwise so quarantine stays active).
+    #[must_use]
+    pub fn execute_order_action(
+        &self,
+        order_id: &str,
+        action_id: Uuid,
+        params: &mut serde_json::Value,
+    ) -> ActionResult {
+        let parsed = RunAssignment::deserialize(&*params);
+        orbit_proto::seal::zeroize_value(params);
+        *params = serde_json::Value::Null;
+        let assignment = match parsed {
+            Ok(assignment) => assignment,
+            Err(err) => {
+                let msg = orbit_redact::redact_credentials(&format!(
+                    "invalid ci.scaleset_run parameters: {err}"
+                ));
+                return ActionResult::failure(
+                    action_id,
+                    ActionError::coded("ci.scaleset_input_invalid", msg),
+                );
+            }
+        };
+        let req = match assignment {
+            RunAssignment::MacosNative(req) => req,
+            RunAssignment::LinuxIncus(_) => {
+                return ActionResult::failure(
+                    action_id,
+                    ActionError::coded(
+                        TARGET_MISMATCH_CODE,
+                        "ci.scaleset_run target 'linux_incus' is not supported on a native macOS Technician",
+                    ),
+                );
+            }
+        };
+        let common = req.common();
+        let job = JobAssignment::from_common(order_id, common);
+        match self.execute_inner(job) {
+            Ok(outcome) => {
+                let result = outcome.into_macos_result(common.run_id, common.runner_name);
+                match serde_json::to_value(result) {
+                    Ok(mut output) => {
+                        orbit_redact::redact_command_output(action::CI_SCALESET_RUN, &mut output);
+                        ActionResult::success(action_id, output)
+                    }
+                    Err(err) => ActionResult::failure(
+                        action_id,
+                        ActionError::from(orbit_redact::redact_credentials(&err.to_string())),
+                    ),
+                }
+            }
+            Err(ExecutionFailure {
+                error,
+                cleanup_disposition,
+            }) => {
+                let jit_secret = common.jit_config.expose();
+                let redacted = error.into_action_error().map_message(|text| {
+                    let mut needles = vec![jit_secret.to_owned()];
+                    let without_jit = orbit_redact::redact_values(&text, &needles);
+                    for needle in &mut needles {
+                        needle.zeroize();
+                    }
+                    orbit_redact::redact_credentials(&without_jit)
+                });
+                let evidence = cleanup_disposition.and_then(|disposition| {
+                    serde_json::to_value(MacosCleanupEvidence {
+                        run_id: common.run_id.to_owned(),
+                        runner_name: common.runner_name.to_owned(),
+                        cleanup_verified: true,
+                        disposition,
+                    })
+                    .ok()
+                });
+                match evidence {
+                    Some(output) => ActionResult::failure_with_output(action_id, redacted, output),
+                    None => ActionResult::failure(action_id, redacted),
+                }
             }
         }
     }
@@ -834,48 +942,93 @@ impl<H: Host> NativeRunner<H> {
     /// third waits upstream), replay refusal, cancellation, startup failure, timeout, execution
     /// failure, or unverified cleanup (which durably quarantines the slot).
     pub fn execute(&self, assignment: JobAssignment<'_>) -> Result<JobOutcome, ScalesetError> {
+        self.execute_inner(assignment)
+            .map_err(|failure| failure.error)
+    }
+
+    fn execute_inner(&self, assignment: JobAssignment<'_>) -> Result<JobOutcome, ExecutionFailure> {
         assignment
             .validate(&self.config.timeout_bounds)
-            .map_err(|msg| ScalesetError::InvalidInput(msg.to_owned()))?;
+            .map_err(|msg| {
+                ExecutionFailure::unverified(ScalesetError::InvalidInput(msg.to_owned()))
+            })?;
 
-        verify_config(&self.config)?;
+        if let Err(err) = verify_config(&self.config) {
+            return Err(self.pre_claim_failure(&assignment, err));
+        }
 
-        self.host
-            .verify_production_bootstrap()
-            .map_err(ScalesetError::UnsupportedProductionBootstrap)?;
+        if let Err(err) = self.host.verify_production_bootstrap() {
+            return Err(self.pre_claim_failure(
+                &assignment,
+                ScalesetError::UnsupportedProductionBootstrap(err),
+            ));
+        }
 
-        self.ensure_host_lock()?;
+        self.ensure_host_lock()
+            .map_err(ExecutionFailure::unverified)?;
 
-        let profile = self
-            .host
-            .probe_host()
-            .map_err(|err| ScalesetError::StateError(format!("probe host profile: {err}")))?;
-        verify_host_profile(&profile)?;
+        let profile = self.host.probe_host().map_err(|err| {
+            ExecutionFailure::unverified(ScalesetError::StateError(format!(
+                "probe host profile: {err}"
+            )))
+        })?;
+        if let Err(err) = verify_host_profile(&profile) {
+            return Err(match err {
+                ScalesetError::StateError(_) => ExecutionFailure::unverified(err),
+                other => self.pre_claim_failure(&assignment, other),
+            });
+        }
 
-        let account = self
-            .host
-            .probe_runner_account(RUNNER_USER)
-            .map_err(|err| ScalesetError::InvalidRunnerAccount(format!("probe account: {err}")))?;
-        let account = verify_runner_account(account)?;
+        let account = match self.host.probe_runner_account(RUNNER_USER) {
+            Ok(account) => account,
+            Err(err) => {
+                return Err(self.pre_claim_failure(
+                    &assignment,
+                    ScalesetError::InvalidRunnerAccount(format!("probe account: {err}")),
+                ));
+            }
+        };
+        let account = match verify_runner_account(account) {
+            Ok(account) => account,
+            Err(err) => return Err(self.pre_claim_failure(&assignment, err)),
+        };
 
-        let entrypoint = self
+        let entrypoint = match self
             .host
             .verify_runner_entrypoint(&self.config.runner_entrypoint)
-            .map_err(ScalesetError::UntrustedRunnerInstall)?;
+        {
+            Ok(entrypoint) => entrypoint,
+            Err(err) => {
+                return Err(
+                    self.pre_claim_failure(&assignment, ScalesetError::UntrustedRunnerInstall(err))
+                );
+            }
+        };
 
-        let runner_source = self
+        let runner_source = match self
             .host
             .verify_runner_source(&self.config.runner_source_dir)
-            .map_err(ScalesetError::UntrustedRunnerInstall)?;
+        {
+            Ok(runner_source) => runner_source,
+            Err(err) => {
+                return Err(
+                    self.pre_claim_failure(&assignment, ScalesetError::UntrustedRunnerInstall(err))
+                );
+            }
+        };
 
-        self.host
-            .verify_jobs_root(&self.config.jobs_root)
-            .map_err(ScalesetError::UntrustedRunnerInstall)?;
+        if let Err(err) = self.host.verify_jobs_root(&self.config.jobs_root) {
+            return Err(
+                self.pre_claim_failure(&assignment, ScalesetError::UntrustedRunnerInstall(err))
+            );
+        }
 
         let claim = self.claim_slot(&assignment, &profile.boot_id)?;
 
         if claim.cancel.is_cancelled() {
-            return self.abort_before_spawn(claim, None, PreSpawnAbort::Cancelled);
+            return self
+                .abort_before_spawn(claim, None, PreSpawnAbort::Cancelled)
+                .map_err(ExecutionFailure::from_teardown);
         }
         let job_dirs = match self.host.prepare_job_dirs(
             &self.config.jobs_root,
@@ -887,16 +1040,20 @@ impl<H: Host> NativeRunner<H> {
             Ok(dirs) => dirs,
             Err(err) => {
                 let expected_dir = self.expected_job_dir(claim.slot, assignment.run_id);
-                return self.abort_before_spawn(
-                    claim,
-                    Some(expected_dir),
-                    PreSpawnAbort::StartupFailed(err),
-                );
+                return self
+                    .abort_before_spawn(
+                        claim,
+                        Some(expected_dir),
+                        PreSpawnAbort::StartupFailed(err),
+                    )
+                    .map_err(ExecutionFailure::from_teardown);
             }
         };
 
         if claim.cancel.is_cancelled() {
-            return self.abort_before_spawn(claim, Some(job_dirs.root), PreSpawnAbort::Cancelled);
+            return self
+                .abort_before_spawn(claim, Some(job_dirs.root), PreSpawnAbort::Cancelled)
+                .map_err(ExecutionFailure::from_teardown);
         }
 
         let spec = build_spawn_spec(entrypoint, &assignment, claim.slot, &job_dirs, &account);
@@ -904,11 +1061,13 @@ impl<H: Host> NativeRunner<H> {
         let spawned = match self.host.spawn_runner(&spec) {
             Ok(spawned) => spawned,
             Err(err) => {
-                return self.abort_before_spawn(
-                    claim,
-                    Some(job_dirs.root),
-                    PreSpawnAbort::StartupFailed(format!("spawn runner: {err}")),
-                );
+                return self
+                    .abort_before_spawn(
+                        claim,
+                        Some(job_dirs.root),
+                        PreSpawnAbort::StartupFailed(format!("spawn runner: {err}")),
+                    )
+                    .map_err(ExecutionFailure::from_teardown);
             }
         };
 
@@ -948,12 +1107,14 @@ impl<H: Host> NativeRunner<H> {
                 &claim.boot_id,
                 cleanup_deadline,
             );
-            return self.settle_execution_failure(
-                claim,
-                job_dirs.root,
-                cleanup,
-                FailedRun::StartupFailed(format!("persist active slot state: {err}")),
-            );
+            return self
+                .settle_execution_failure(
+                    claim,
+                    job_dirs.root,
+                    cleanup,
+                    FailedRun::StartupFailed(format!("persist active slot state: {err}")),
+                )
+                .map_err(ExecutionFailure::from_teardown);
         }
 
         let run_result = self.drive_process(
@@ -980,7 +1141,7 @@ impl<H: Host> NativeRunner<H> {
         let redacted_tail =
             redact_runner_output(&run_result.raw_output, assignment.jit_config.expose());
 
-        match run_result.stop {
+        let settled = match run_result.stop {
             RunStop::Exited(exit_code) => {
                 self.settle_normal_exit(claim, job_dirs.root, cleanup, exit_code, redacted_tail)
             }
@@ -1005,7 +1166,101 @@ impl<H: Host> NativeRunner<H> {
                 cleanup,
                 FailedRun::ExecFailed(detail),
             ),
+        };
+        settled.map_err(ExecutionFailure::from_teardown)
+    }
+
+    fn pre_claim_failure(
+        &self,
+        assignment: &JobAssignment<'_>,
+        error: ScalesetError,
+    ) -> ExecutionFailure {
+        let state = self.state.lock().expect("scaleset runtime lock poisoned");
+        let disposition = self
+            .prove_not_created_locked(&state, assignment)
+            .then_some(CleanupDisposition::NotCreated);
+        ExecutionFailure::with_disposition(error, disposition)
+    }
+
+    /// Positively proves durable absence (`NotCreated`) for `assignment` while holding both
+    /// canonical host ownership (`state.host_lock.is_some()`) and the runtime state lock.
+    ///
+    /// Never acquires `host_lock` or creates any files/directories. Returns `false` whenever
+    /// canonical ownership is absent, startup recovery is running, any slot is quarantined or
+    /// corrupt/inconsistent on disk, `order_id` or `run_id` is active or recorded as started or
+    /// finished, any durable state read fails, or any per-slot job directory exists or cannot be
+    /// safely inspected.
+    fn prove_not_created_locked(
+        &self,
+        state: &RuntimeState,
+        assignment: &JobAssignment<'_>,
+    ) -> bool {
+        if state.host_lock.is_none() || state.phase == LifecyclePhase::Recovering {
+            return false;
         }
+        if state.active_cancels.contains_key(assignment.order_id) {
+            return false;
+        }
+
+        for slot in SlotId::ALL {
+            match &state.slots[slot.index()] {
+                SlotEntry::Free => {
+                    if !matches!(self.store.load_slot(slot), SlotLoad::Absent) {
+                        return false;
+                    }
+                }
+                SlotEntry::Active(active) => {
+                    if active.order_id == assignment.order_id || active.run_id == assignment.run_id
+                    {
+                        return false;
+                    }
+                    match self.store.load_slot(slot) {
+                        SlotLoad::Absent => {
+                            // Allowed only while an unrelated active slot is mid-`release_slot`
+                            // right after clearing its durable slot file.
+                        }
+                        SlotLoad::Present(
+                            SlotRecord::Starting {
+                                order_id, run_id, ..
+                            }
+                            | SlotRecord::Active {
+                                order_id, run_id, ..
+                            },
+                        ) => {
+                            if order_id != active.order_id || run_id != active.run_id {
+                                return false;
+                            }
+                        }
+                        SlotLoad::Present(SlotRecord::Quarantined { .. })
+                        | SlotLoad::Corrupt(_) => {
+                            return false;
+                        }
+                    }
+                }
+                SlotEntry::Quarantined(_) => return false,
+            }
+        }
+
+        match self.store.load_order(assignment.order_id) {
+            Ok(None) => {}
+            Ok(Some(LedgerRecord::Fenced { order_id, .. })) if order_id == assignment.order_id => {}
+            Ok(Some(_)) | Err(_) => return false,
+        }
+
+        match self.store.has_run(assignment.run_id) {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return false,
+        }
+
+        for slot in SlotId::ALL {
+            let job_dir = self.expected_job_dir(slot, assignment.run_id);
+            match self.host.path_exists(&job_dir) {
+                Ok(false) => {}
+                Ok(true) | Err(_) => return false,
+            }
+        }
+
+        true
     }
 
     fn expected_job_dir(&self, slot: SlotId, run_id: &str) -> std::path::PathBuf {
@@ -1016,61 +1271,81 @@ impl<H: Host> NativeRunner<H> {
         &self,
         assignment: &JobAssignment<'_>,
         boot_id: &str,
-    ) -> Result<SlotClaim, ScalesetError> {
+    ) -> Result<SlotClaim, ExecutionFailure> {
         let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
 
         if state.phase == LifecyclePhase::Recovering {
-            return Err(ScalesetError::StateError(
+            return Err(ExecutionFailure::unverified(ScalesetError::StateError(
                 "cannot admit jobs while startup recovery is running".into(),
-            ));
+            )));
         }
 
-        // Refuse duplicate in-flight order_id or run_id.
-        if state.active_cancels.contains_key(assignment.order_id) {
-            return Err(ScalesetError::ReplayRefused {
+        // Refuse duplicate in-flight or slot-tracked order_id or run_id.
+        if state.active_cancels.contains_key(assignment.order_id)
+            || state.slots.iter().any(|entry| match entry {
+                SlotEntry::Active(active) => active.order_id == assignment.order_id,
+                SlotEntry::Quarantined(q) => q.order_id.as_deref() == Some(assignment.order_id),
+                SlotEntry::Free => false,
+            })
+        {
+            return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
                 code: "ci.scaleset_duplicate_order",
                 detail: format!("order {} is already running", assignment.order_id),
-            });
+            }));
         }
-        if state.slots.iter().any(|entry| {
-            matches!(entry, SlotEntry::Active(active) if active.run_id == assignment.run_id)
+        if state.slots.iter().any(|entry| match entry {
+            SlotEntry::Active(active) => active.run_id == assignment.run_id,
+            SlotEntry::Quarantined(q) => q.run_id.as_deref() == Some(assignment.run_id),
+            SlotEntry::Free => false,
         }) {
-            return Err(ScalesetError::ReplayRefused {
+            return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
                 code: "ci.scaleset_replay_refused",
                 detail: format!("run {} is already running", assignment.run_id),
-            });
+            }));
         }
 
         // Check durable order fence / replay ledger.
         match self
             .store
             .load_order(assignment.order_id)
-            .map_err(ScalesetError::StateError)?
+            .map_err(|err| ExecutionFailure::unverified(ScalesetError::StateError(err)))?
         {
             Some(LedgerRecord::Fenced { .. }) => {
-                return Err(ScalesetError::Cancelled {
-                    cleanup_verified: true,
-                    quarantined_slot: None,
-                    detail: "order was cancelled before execution started".into(),
-                });
+                let proved = self.prove_not_created_locked(&state, assignment);
+                let disposition = proved.then_some(CleanupDisposition::NotCreated);
+                let detail = if proved {
+                    "order was cancelled before execution started".into()
+                } else {
+                    "order was cancelled before execution started; durable absence could not be verified"
+                        .into()
+                };
+                return Err(ExecutionFailure::with_disposition(
+                    ScalesetError::Cancelled {
+                        cleanup_verified: proved,
+                        disposition,
+                        quarantined_slot: None,
+                        detail,
+                    },
+                    disposition,
+                ));
             }
             Some(LedgerRecord::Started { .. }) => {
-                return Err(ScalesetError::ReplayRefused {
+                return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
                     code: "ci.scaleset_interrupted",
                     detail: format!(
                         "order {} already started in an earlier run; one-use JIT config cannot be replayed",
                         assignment.order_id
                     ),
-                });
+                }));
             }
             Some(LedgerRecord::Finished { .. }) => {
-                return Err(ScalesetError::ReplayRefused {
+                return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
                     code: "ci.scaleset_replay_refused",
                     detail: format!(
                         "order {} already finished; one-use JIT config cannot be replayed",
                         assignment.order_id
                     ),
-                });
+                }));
             }
             None => {}
         }
@@ -1078,15 +1353,15 @@ impl<H: Host> NativeRunner<H> {
         if self
             .store
             .has_run(assignment.run_id)
-            .map_err(ScalesetError::StateError)?
+            .map_err(|err| ExecutionFailure::unverified(ScalesetError::StateError(err)))?
         {
-            return Err(ScalesetError::ReplayRefused {
+            return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
                 code: "ci.scaleset_replay_refused",
                 detail: format!(
                     "run {} was already recorded on this host; one-use JIT config cannot be replayed",
                     assignment.run_id
                 ),
-            });
+            }));
         }
 
         // Acquire one of the two fixed host-wide slots; third waits upstream immediately.
@@ -1104,10 +1379,16 @@ impl<H: Host> NativeRunner<H> {
                 .iter()
                 .filter(|s| matches!(s, SlotEntry::Quarantined(_)))
                 .count();
-            return Err(ScalesetError::SlotsFull {
-                active,
-                quarantined,
-            });
+            let disposition = self
+                .prove_not_created_locked(&state, assignment)
+                .then_some(CleanupDisposition::NotCreated);
+            return Err(ExecutionFailure::with_disposition(
+                ScalesetError::SlotsFull {
+                    active,
+                    quarantined,
+                },
+                disposition,
+            ));
         };
 
         let started_at = Utc::now();
@@ -1121,15 +1402,17 @@ impl<H: Host> NativeRunner<H> {
         ) {
             Ok(()) => {}
             Err(RunRecordError::AlreadyRecorded) => {
-                return Err(ScalesetError::ReplayRefused {
+                return Err(ExecutionFailure::unverified(ScalesetError::ReplayRefused {
                     code: "ci.scaleset_replay_refused",
                     detail: format!(
                         "run {} was already recorded on this host",
                         assignment.run_id
                     ),
-                });
+                }));
             }
-            Err(RunRecordError::Io(err)) => return Err(ScalesetError::StateError(err)),
+            Err(RunRecordError::Io(err)) => {
+                return Err(ExecutionFailure::unverified(ScalesetError::StateError(err)));
+            }
         }
 
         self.store
@@ -1142,7 +1425,7 @@ impl<H: Host> NativeRunner<H> {
                     started_at,
                 },
             )
-            .map_err(ScalesetError::StateError)?;
+            .map_err(|err| ExecutionFailure::unverified(ScalesetError::StateError(err)))?;
 
         self.store
             .save_slot(
@@ -1156,7 +1439,7 @@ impl<H: Host> NativeRunner<H> {
                     started_at,
                 },
             )
-            .map_err(ScalesetError::StateError)?;
+            .map_err(|err| ExecutionFailure::unverified(ScalesetError::StateError(err)))?;
 
         // Once any job is admitted, one-time startup recovery is permanently closed.
         state.phase = LifecyclePhase::Running;
@@ -1242,11 +1525,17 @@ impl<H: Host> NativeRunner<H> {
         match (reason, cleanup_ok) {
             (PreSpawnAbort::Cancelled, Ok(())) => Err(ScalesetError::Cancelled {
                 cleanup_verified: true,
+                disposition: Some(if maybe_dir.is_some() {
+                    CleanupDisposition::RemovedAndAbsent
+                } else {
+                    CleanupDisposition::NotCreated
+                }),
                 quarantined_slot: None,
                 detail: "cancelled before runner process spawned".into(),
             }),
             (PreSpawnAbort::Cancelled, Err(err)) => Err(ScalesetError::Cancelled {
                 cleanup_verified: false,
+                disposition: None,
                 quarantined_slot: Some(claim.slot),
                 detail: format!("cancelled before spawn; cleanup failed: {err}"),
             }),
@@ -1936,6 +2225,7 @@ impl<H: Host> NativeRunner<H> {
         Err(match failure {
             FailedRun::Cancelled(detail) => ScalesetError::Cancelled {
                 cleanup_verified,
+                disposition: cleanup_verified.then_some(CleanupDisposition::RemovedAndAbsent),
                 quarantined_slot,
                 detail: with_cleanup_detail(detail, cleanup_detail),
             },
@@ -2148,7 +2438,11 @@ fn build_spawn_spec(
 /// Redacts the exact JIT config value and all generic credential patterns, keeping the bounded
 /// tail of diagnostics.
 pub(crate) fn redact_runner_output(text: &str, jit_config: &str) -> String {
-    let without_jit = orbit_redact::redact_values(text, &[jit_config.to_owned()]);
+    let mut needles = vec![jit_config.to_owned()];
+    let without_jit = orbit_redact::redact_values(text, &needles);
+    for needle in &mut needles {
+        needle.zeroize();
+    }
     orbit_redact::redact_tail_bytes(&without_jit, MAX_OUTPUT_TAIL_BYTES)
 }
 
@@ -2164,6 +2458,39 @@ struct PendingActiveRecovery {
     runner_name: String,
     boot_id: String,
     job_dir: std::path::PathBuf,
+}
+
+#[derive(Debug)]
+struct ExecutionFailure {
+    error: ScalesetError,
+    cleanup_disposition: Option<CleanupDisposition>,
+}
+
+impl ExecutionFailure {
+    fn unverified(error: ScalesetError) -> Self {
+        Self {
+            error,
+            cleanup_disposition: None,
+        }
+    }
+
+    fn with_disposition(
+        error: ScalesetError,
+        cleanup_disposition: Option<CleanupDisposition>,
+    ) -> Self {
+        Self {
+            error,
+            cleanup_disposition,
+        }
+    }
+
+    fn from_teardown(error: ScalesetError) -> Self {
+        let cleanup_disposition = error.cleanup_disposition();
+        Self {
+            error,
+            cleanup_disposition,
+        }
+    }
 }
 
 #[derive(Debug)]

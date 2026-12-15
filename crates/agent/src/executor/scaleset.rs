@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use orbit_agent::scaleset_runner::{self, IncusTarget, RunFailure};
-use orbit_proto::scaleset::RunRequest;
+use orbit_proto::scaleset::{RunAssignment, RunRequest, TARGET_MISMATCH_CODE};
 use orbit_proto::{ActionError, ActionResult};
 use serde::Deserialize as _;
 use serde_json::Value;
@@ -82,8 +82,8 @@ pub(crate) fn reconcile_on_startup(roles: &roles::Settings) {
 /// `&Value` without cloning the JSON tree and returns a complete [`ActionResult`] preserving
 /// explicit assignment-bound [`orbit_proto::scaleset::CleanupEvidence`] on verified-clean failures.
 pub(super) fn run_action(ctx: &Context, id: Uuid, params: &Value) -> ActionResult {
-    let request = match RunRequest::deserialize(params) {
-        Ok(request) => request,
+    let assignment = match RunAssignment::deserialize(params) {
+        Ok(assignment) => assignment,
         Err(err) => {
             return scaleset_runner::to_action_result(
                 id,
@@ -94,18 +94,18 @@ pub(super) fn run_action(ctx: &Context, id: Uuid, params: &Value) -> ActionResul
             );
         }
     };
-    run_request(ctx, id, request)
+    run_assignment(ctx, id, assignment)
 }
 
-/// Entrypoint for owned order execution: deserializes [`RunRequest`] and immediately zeroizes
+/// Entrypoint for owned order execution: deserializes [`RunAssignment`] and immediately zeroizes
 /// `params` before executing the disposable CI container so no unzeroized JSON copy of
 /// `jit_config` lingers in heap memory during the job run.
 pub(super) fn run_owned_action(ctx: &Context, id: Uuid, params: &mut Value) -> ActionResult {
-    let parsed = RunRequest::deserialize(&*params);
+    let parsed = RunAssignment::deserialize(&*params);
     orbit_proto::seal::zeroize_value(params);
     *params = Value::Null;
-    let request = match parsed {
-        Ok(request) => request,
+    let assignment = match parsed {
+        Ok(assignment) => assignment,
         Err(err) => {
             return scaleset_runner::to_action_result(
                 id,
@@ -116,7 +116,20 @@ pub(super) fn run_owned_action(ctx: &Context, id: Uuid, params: &mut Value) -> A
             );
         }
     };
-    run_request(ctx, id, request)
+    run_assignment(ctx, id, assignment)
+}
+
+fn run_assignment(ctx: &Context, id: Uuid, assignment: RunAssignment) -> ActionResult {
+    match assignment {
+        RunAssignment::LinuxIncus(request) => run_request(ctx, id, request),
+        RunAssignment::MacosNative(_) => scaleset_runner::to_action_result(
+            id,
+            Err(RunFailure::unverified(ActionError::coded(
+                TARGET_MISMATCH_CODE,
+                "ci.scaleset_run target 'macos_native' is not supported on a Linux Incus Technician",
+            ))),
+        ),
+    }
 }
 
 fn run_request(ctx: &Context, id: Uuid, request: RunRequest) -> ActionResult {
@@ -136,4 +149,117 @@ fn run_request(ctx: &Context, id: Uuid, request: RunRequest) -> ActionResult {
     let cancel = cancellation::signal().unwrap_or_default();
     let outcome = scaleset_runner::execute(&target, &request, &cancel);
     scaleset_runner::to_action_result(id, outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_proto::scaleset::{
+        DEFAULT_CLEANUP_TIMEOUT_SECONDS, DEFAULT_JOB_TIMEOUT_SECONDS, JitConfig, MacosRunRequest,
+        ResourceLimits,
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn linux_executor_rejects_macos_native_assignment_and_zeroizes_params() {
+        let ctx = crate::executor::tests::ctx();
+        let canary = "LINUX_WRONG_TARGET_JIT_CANARY_778899";
+        let assignment = RunAssignment::MacosNative(MacosRunRequest {
+            run_id: "mac-wrong-1".into(),
+            runner_name: "orbit-ci-mac-1".into(),
+            jit_config: JitConfig::try_new(canary.into()).unwrap(),
+            timeout_seconds: DEFAULT_JOB_TIMEOUT_SECONDS,
+            cleanup_timeout_seconds: DEFAULT_CLEANUP_TIMEOUT_SECONDS,
+        });
+        let mut params = serde_json::to_value(&assignment).unwrap();
+        let id = Uuid::new_v4();
+        let res = run_owned_action(&ctx, id, &mut params);
+
+        assert!(!res.ok);
+        assert_eq!(res.error_code.as_deref(), Some(TARGET_MISMATCH_CODE));
+        assert!(
+            res.output.is_null(),
+            "wrong target refusal must not attach cleanup evidence"
+        );
+        assert!(
+            params.is_null(),
+            "owned params must be zeroized and cleared"
+        );
+        assert!(!format!("{res:?}").contains(canary));
+    }
+
+    #[test]
+    fn linux_executor_accepts_flat_and_tagged_linux_assignments_and_rejects_polluted_macos() {
+        let ctx = crate::executor::tests::ctx();
+        let canary = "LINUX_COMPAT_JIT_CANARY_445566";
+        let base = RunRequest {
+            run_id: "linux-compat-1".into(),
+            // Invalid container_name so validation fails cleanly before touching host Incus.
+            container_name: "not-orbit-ci".into(),
+            runner_name: "orbit-ci-linux-1".into(),
+            image_alias: "orbit-ci-runner-2.339.0".into(),
+            image_fingerprint: "a".repeat(64),
+            jit_config: JitConfig::try_new(canary.into()).unwrap(),
+            limits: ResourceLimits::default(),
+            timeout_seconds: DEFAULT_JOB_TIMEOUT_SECONDS,
+            cleanup_timeout_seconds: DEFAULT_CLEANUP_TIMEOUT_SECONDS,
+        };
+
+        // 1. Existing flat Linux wire format (no `target` field).
+        let mut flat = serde_json::to_value(&base).unwrap();
+        assert!(flat.get("target").is_none());
+        let flat_res = run_owned_action(&ctx, Uuid::new_v4(), &mut flat);
+        assert!(!flat_res.ok);
+        assert_eq!(
+            flat_res.error_code.as_deref(),
+            Some("ci.scaleset_input_invalid")
+        );
+        assert!(
+            flat_res
+                .error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("container_name")),
+            "{flat_res:?}"
+        );
+        assert!(flat.is_null());
+        assert!(!format!("{flat_res:?}").contains(canary));
+
+        // 2. Explicit `"target": "linux_incus"` format.
+        let mut tagged = serde_json::to_value(&base).unwrap();
+        tagged["target"] = json!("linux_incus");
+        let tagged_res = run_owned_action(&ctx, Uuid::new_v4(), &mut tagged);
+        assert!(!tagged_res.ok);
+        assert_eq!(
+            tagged_res.error_code.as_deref(),
+            Some("ci.scaleset_input_invalid")
+        );
+        assert!(
+            tagged_res
+                .error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("container_name")),
+            "{tagged_res:?}"
+        );
+        assert!(tagged.is_null());
+
+        // 3. `macos_native` with invented Incus metadata fails deserialization cleanly.
+        let mut polluted = json!({
+            "target": "macos_native",
+            "run_id": "mac-bad-1",
+            "runner_name": "orbit-ci-mac-1",
+            "container_name": "orbit-ci-invented",
+            "jit_config": canary,
+            "timeout_seconds": DEFAULT_JOB_TIMEOUT_SECONDS,
+            "cleanup_timeout_seconds": DEFAULT_CLEANUP_TIMEOUT_SECONDS,
+        });
+        let polluted_res = run_owned_action(&ctx, Uuid::new_v4(), &mut polluted);
+        assert!(!polluted_res.ok);
+        assert_eq!(
+            polluted_res.error_code.as_deref(),
+            Some("ci.scaleset_input_invalid")
+        );
+        assert!(polluted.is_null());
+        assert!(!format!("{polluted_res:?}").contains(canary));
+    }
 }
