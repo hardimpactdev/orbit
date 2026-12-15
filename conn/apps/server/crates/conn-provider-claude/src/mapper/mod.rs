@@ -72,6 +72,44 @@ pub enum Out {
     ReadMemberTranscript(MemberTranscript),
 }
 
+/// The turn and ordinal are reserved before the session looks up Claude's settings.
+pub(super) struct AutoFallback(Value);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AutoDisabledBy {
+    Managed,
+    User,
+    Project,
+    Other,
+}
+
+impl AutoFallback {
+    /// `claudeAutoModeUnavailableNotice`.
+    pub(super) fn notice(self, reason: Option<AutoDisabledBy>) -> Out {
+        let text = match reason {
+            Some(AutoDisabledBy::Managed) => {
+                "Asking about each action: your organization's Claude settings turn auto mode off. Switch this thread to Supervised or Auto-accept edits."
+            }
+            Some(AutoDisabledBy::User) => {
+                "Asking about each action: your Claude settings turn auto mode off. Switch this thread to Supervised or Auto-accept edits, or change the setting."
+            }
+            Some(AutoDisabledBy::Project) => {
+                "Asking about each action: this project's Claude settings turn auto mode off. Switch this thread to Supervised or Auto-accept edits, or change the setting."
+            }
+            Some(AutoDisabledBy::Other) => {
+                "Asking about each action: Claude's settings turn auto mode off. Switch this thread to Supervised or Auto-accept edits, or change the setting."
+            }
+            None => {
+                "Asking about each action: Claude's auto mode is unavailable here, and Claude did not say why. Some models have none. Switch this thread to Supervised or Auto-accept edits, or try another model."
+            }
+        };
+        let mut item = self.0;
+        item["title"] = json!(text);
+        item["message"] = json!(text);
+        turn_item(item)
+    }
+}
+
 /// Frames held for a continuation turn the engine has not started yet.
 const WAKE_FRAME_CAP: usize = 512;
 /// Steers in flight in one turn.
@@ -635,14 +673,14 @@ impl<E: Env> Mapper<E> {
         }
     }
 
-    pub(super) fn announce_auto_fallback(&mut self, native: &str, out: &mut Vec<Out>) {
-        let Some(turn) = &mut self.turn else { return };
+    pub(super) fn take_auto_fallback(&mut self, native: &str) -> Option<AutoFallback> {
+        let turn = self.turn.as_mut()?;
         if turn.continuation
             || !turn.requested_auto
             || turn.provider_thread["nativeThreadRef"]["nativeId"] != native
             || self.announced_auto_fallbacks.iter().any(|id| id == native)
         {
-            return;
+            return None;
         }
         if self.announced_auto_fallbacks.len() == 1000 {
             self.announced_auto_fallbacks.pop_front();
@@ -650,12 +688,9 @@ impl<E: Env> Mapper<E> {
         self.announced_auto_fallbacks.push_back(native.to_owned());
         let id = format!("auto-mode-unavailable:{}", turn.provider_turn_id);
         let mut item = notice_base(turn, &id, &self.env.now(), "completed");
-        let text = "Asking about each action: Claude's auto mode is unavailable here, and Claude did not say why. Some models have none. Switch this thread to Supervised or Auto-accept edits, or try another model.";
         item["nativeItemRef"]["strength"] = json!("weak");
         item["type"] = json!("system_notice");
-        item["title"] = json!(text);
-        item["message"] = json!(text);
-        out.push(turn_item(item));
+        Some(AutoFallback(item))
     }
 
     /// Opens a turn after its user message was written to the CLI.

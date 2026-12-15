@@ -2356,9 +2356,11 @@ fn auto_fallback_is_once_per_matching_native_session_on_an_auto_user_turn() {
         } else {
             m.begin_turn(&input, "auto");
         }
-        m.announce_auto_fallback("unrelated", &mut out);
-        m.announce_auto_fallback(native, &mut out);
-        m.announce_auto_fallback(native, &mut out);
+        assert!(m.take_auto_fallback("unrelated").is_none());
+        if let Some(fallback) = m.take_auto_fallback(native) {
+            out.push(fallback.notice(None));
+        }
+        assert!(m.take_auto_fallback(native).is_none());
         assert_eq!(out.len(), expected, "turn {n}");
         for event in out.drain(..) {
             let Out::Event(ProviderEvent::TurnItemUpdated { turn_item }) = event else {

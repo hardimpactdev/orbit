@@ -35,7 +35,7 @@ use crate::ids::{self, Env, SystemEnv};
 use crate::launch::{
     self, BypassAvailability, ClaudeConfig, PolicyInput, QueryInput, QueryPolicy, T3_MCP_SERVER,
 };
-use crate::mapper::{Mapper, Out};
+use crate::mapper::{AutoDisabledBy, AutoFallback, Mapper, Out};
 use crate::protocol::{
     CONVERSATION_NOT_FOUND, CONVERSATION_NOT_FOUND_DETAIL, CanUseTool, ControlRequest, Delivery,
     Elicitation, Inbound, UserDialog, user_message_value,
@@ -255,15 +255,13 @@ struct State {
 }
 
 impl State {
-    fn announce_auto_fallback(&mut self, out: &mut Vec<Out>) {
-        if let Some(live) = &self.live
-            && live.received_init
-            && live.requested_auto
-            && live.opened_permission_mode != "auto"
-        {
-            self.mapper
-                .announce_auto_fallback(&live.native_thread_id, out);
+    fn take_auto_fallback(&mut self) -> Option<(AutoFallback, Option<String>)> {
+        let live = self.live.as_ref()?;
+        if !live.received_init || !live.requested_auto || live.opened_permission_mode == "auto" {
+            return None;
         }
+        let notice = self.mapper.take_auto_fallback(&live.native_thread_id)?;
+        Some((notice, live.cwd.clone()))
     }
 
     fn resolve_native_id<'a>(&'a self, id: &'a str) -> &'a str {
@@ -1374,7 +1372,7 @@ async fn drive(
             }
         };
         let mut close_after = false;
-        let outs = {
+        let (outs, fallback) = {
             let mut state = inner.lock();
             if state.generation != generation {
                 continue;
@@ -1396,10 +1394,12 @@ async fn drive(
             let retry_attempt =
                 matches!(&message, Inbound::System(msg) if msg.subtype == "api_retry");
             let init = matches!(&message, Inbound::System(msg) if msg.subtype == "init");
-            let mut outs = state.mapper.handle(message);
-            if init {
-                state.announce_auto_fallback(&mut outs);
-            }
+            let outs = state.mapper.handle(message);
+            let fallback = if init {
+                state.take_auto_fallback()
+            } else {
+                None
+            };
             // A stopping process's late result must not replace its successor's anchor.
             if is_result
                 && !stopping.load(Ordering::Relaxed)
@@ -1440,9 +1440,9 @@ async fn drive(
                 state.live = None;
                 close_after = true;
             }
-            outs
+            (outs, fallback)
         };
-        inner.deliver(Some(&query), outs).await;
+        inner.deliver_with_fallback(&query, outs, fallback).await;
         if close_after {
             query.close().await;
         }
@@ -1921,19 +1921,104 @@ fn availability(settings: &Value) -> BypassAvailability {
     }
 }
 
-/// Reads a settings file; a missing file is `{}`, an unreadable one an error (T3).
-fn read_settings(path: &std::path::Path) -> Result<Value, String> {
+#[derive(Clone, Copy)]
+enum SettingsUse {
+    BypassPolicy,
+    AutoNotice,
+}
+
+/// Keep notice diagnostics independent of the cached policy and its parsing rules.
+fn read_settings(path: &std::path::Path, usage: SettingsUse) -> Result<Value, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Ok(text) => match usage {
+            SettingsUse::BypassPolicy => {
+                serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+            }
+            SettingsUse::AutoNotice => conn_support::json::parse_lenient(&text)
+                .ok_or_else(|| "invalid Claude settings".to_owned()),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
-impl ClaudeSession {
+/// T3's `ClaudeBypassSettings` accepts only "disable" or false for these switches.
+/// A malformed file cannot explain why the CLI fell back.
+fn valid_mode_settings(settings: &Value) -> bool {
+    let valid_switch = |value: &Value| value == "disable" || value == false;
+    settings.is_object()
+        && settings.get("disableAutoMode").is_none_or(valid_switch)
+        && settings.get("permissions").is_none_or(|permissions| {
+            permissions.is_object()
+                && permissions.get("disableAutoMode").is_none_or(valid_switch)
+                && permissions
+                    .get("disableBypassPermissionsMode")
+                    .is_none_or(valid_switch)
+        })
+}
+
+struct ModeSettings {
+    resolved: Value,
+    own: Value,
+    remote: Value,
+    launch: Value,
+}
+
+impl ModeSettings {
+    fn auto_disabled_by(&self) -> Option<AutoDisabledBy> {
+        let disabled = |s: &Value| availability(s).auto_disabled;
+        if disabled(&self.remote) {
+            return Some(AutoDisabledBy::Managed);
+        }
+        let mut user = disabled(&self.own) || disabled(&self.launch);
+        // A disabled switch in an overridden SDK source is not an effective restriction.
+        if !user && !disabled(&self.resolved["effective"]) {
+            return None;
+        }
+        let mut project = false;
+        for source in self.resolved["sources"].as_array().into_iter().flatten() {
+            if !disabled(&source["settings"]) {
+                continue;
+            }
+            match source["source"].as_str() {
+                Some("managed") => return Some(AutoDisabledBy::Managed),
+                Some("user") => user = true,
+                Some("project" | "local") => project = true,
+                _ => {}
+            }
+        }
+        Some(if user {
+            AutoDisabledBy::User
+        } else if project {
+            AutoDisabledBy::Project
+        } else {
+            AutoDisabledBy::Other
+        })
+    }
+}
+
+impl Inner {
+    async fn deliver_with_fallback(
+        self: &Arc<Self>,
+        query: &QueryHandle,
+        outs: Vec<Out>,
+        fallback: Option<(AutoFallback, Option<String>)>,
+    ) {
+        self.deliver(Some(query), outs).await;
+        if let Some((fallback, cwd)) = fallback {
+            let reason = self
+                .resolve_mode_settings(cwd.as_deref(), SettingsUse::AutoNotice)
+                .await
+                .ok()
+                .and_then(|settings| settings.auto_disabled_by());
+            self.deliver(Some(query), vec![fallback.notice(reason)])
+                .await;
+        }
+    }
+
     /// The process environment the CLI gets, with the entrypoint from Claude's settings.
     async fn environment(&self, thread_id: &str, resume: bool) -> Map<String, Value> {
-        let config = self.inner.config.clone();
+        let config = self.config.clone();
         let thread_id = thread_id.to_string();
         let built = tokio::task::spawn_blocking(move || {
             // The login shell's PATH reaches the CLI as T3's `process.env` does.
@@ -1946,6 +2031,68 @@ impl ClaudeSession {
         built.unwrap_or_default()
     }
 
+    async fn resolve_mode_settings(
+        &self,
+        cwd: Option<&str>,
+        usage: SettingsUse,
+    ) -> Result<ModeSettings, String> {
+        let config = &self.config;
+        let custom_home = config.home_path.is_some()
+            || config
+                .instance_env
+                .iter()
+                .any(|(k, _)| k == "CLAUDE_CONFIG_DIR");
+        let env = self.environment("", false).await;
+        let home = launch::config_dir(config, &env);
+        let args = config.launch_args.clone();
+        let workdir = cwd.map(str::to_owned);
+        let (remote, own, launch) = tokio::task::spawn_blocking(move || {
+            let remote = read_settings(&home.join("remote-settings.json"), usage)?;
+            let own = if custom_home {
+                read_settings(&home.join("settings.json"), usage)?
+            } else {
+                json!({})
+            };
+            let launch = match usage {
+                SettingsUse::AutoNotice => {
+                    let launch = launch::launch_settings(&args, workdir.as_deref())?
+                        .unwrap_or_else(|| json!({}));
+                    if ![&remote, &own, &launch]
+                        .into_iter()
+                        .all(valid_mode_settings)
+                    {
+                        return Err("invalid Claude settings".to_owned());
+                    }
+                    launch
+                }
+                SettingsUse::BypassPolicy => Value::Null,
+            };
+            Ok::<_, String>((remote, own, launch))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let mut options = json!({
+            "settingSources": if custom_home { json!(["project", "local"]) } else { json!(["user", "project", "local"]) },
+            "serverManagedSettings": sdk_bypass_settings(remote.clone()),
+        });
+        if let Some(cwd) = cwd {
+            options["cwd"] = json!(cwd);
+        }
+        let resolved = self
+            .helper
+            .function("resolveSettings", json!([options]), None, FUNCTION_TIMEOUT)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ModeSettings {
+            resolved,
+            remote,
+            own,
+            launch,
+        })
+    }
+}
+
+impl ClaudeSession {
     /// `resolveBypassAvailability` for this working directory: Claude's effective settings
     /// (through the SDK's `resolveSettings`), the custom home's settings and the remote ones.
     /// A failure counts as bypass disabled, as in T3.
@@ -1955,52 +2102,22 @@ impl ClaudeSession {
         {
             return *availability;
         }
-        let config = &self.inner.config;
-        let custom_home = config.home_path.is_some()
-            || config
-                .instance_env
-                .iter()
-                .any(|(k, _)| k == "CLAUDE_CONFIG_DIR");
-        let env = self.environment("", false).await;
-        let home = launch::config_dir(config, &env);
-        let files = tokio::task::spawn_blocking(move || {
-            let remote = read_settings(&home.join("remote-settings.json"))?;
-            let own = if custom_home {
-                read_settings(&home.join("settings.json"))?
-            } else {
-                json!({})
-            };
-            Ok::<_, String>((remote, own))
-        })
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r);
-        let result = match files {
-            Ok((remote, own)) => {
-                let mut options = json!({
-                    "settingSources": if custom_home { json!(["project", "local"]) } else { json!(["user", "project", "local"]) },
-                    "serverManagedSettings": sdk_bypass_settings(remote.clone()),
-                });
-                if let Some(cwd) = cwd {
-                    options["cwd"] = json!(cwd);
-                }
-                self.inner
-                    .helper
-                    .function("resolveSettings", json!([options]), None, FUNCTION_TIMEOUT)
-                    .await
-                    .map(|resolved| {
-                        let sources = [&resolved["effective"], &own, &remote].map(availability);
-                        BypassAvailability {
-                            bypass_disabled: sources.iter().any(|s| s.bypass_disabled),
-                            auto_disabled: sources.iter().any(|s| s.auto_disabled),
-                        }
-                    })
-                    .map_err(|e| e.to_string())
-            }
-            Err(e) => Err(e),
-        };
+        let result = self
+            .inner
+            .resolve_mode_settings(cwd, SettingsUse::BypassPolicy)
+            .await;
         match result {
-            Ok(availability) => {
+            Ok(settings) => {
+                let sources = [
+                    &settings.resolved["effective"],
+                    &settings.own,
+                    &settings.remote,
+                ]
+                .map(availability);
+                let availability = BypassAvailability {
+                    bypass_disabled: sources.iter().any(|s| s.bypass_disabled),
+                    auto_disabled: sources.iter().any(|s| s.auto_disabled),
+                };
                 self.inner.lock().bypass_cache = Some((cwd.map(str::to_string), availability));
                 availability
             }
@@ -2457,7 +2574,7 @@ impl ClaudeSession {
         };
         self.inner.lock().turn_prompt_effort = effort.clone();
         let inner = &self.inner;
-        let (outs, query, uuid, content, offer) = {
+        let (outs, fallback, query, uuid, content, offer) = {
             let mut state = inner.lock();
             let Some(query) = state.live.as_ref().map(|l| l.query.clone()) else {
                 // The query ended before the prompt; a resume Claude Code reported gone is
@@ -2478,7 +2595,7 @@ impl ClaudeSession {
                 .map_or(policy.permission_mode.clone(), |l| {
                     l.permission_mode.clone()
                 });
-            let mut outs = if opened_early {
+            let outs = if opened_early {
                 state.mapper.set_permission_mode(&mode);
                 Vec::new()
             } else {
@@ -2488,7 +2605,7 @@ impl ClaudeSession {
                 state.mapper.begin_turn(&input, &mode)
             };
             // A reused query may have received init before the turn attached.
-            state.announce_auto_fallback(&mut outs);
+            let fallback = state.take_auto_fallback();
             let uuid = SystemEnv.uuid();
             state.mapper.set_prompt_uuid(&uuid);
             let native = state
@@ -2500,9 +2617,9 @@ impl ClaudeSession {
             let (content, offered) = with_app_context(content, &unseen);
             state.app_context.offered = None;
             let offer = offered.then(|| state.app_context.offer(native, &input.app_context, true));
-            (outs, query, uuid, content, offer)
+            (outs, fallback, query, uuid, content, offer)
         };
-        inner.deliver(Some(&query), outs).await;
+        inner.deliver_with_fallback(&query, outs, fallback).await;
         let offered = query
             .input(
                 user_message_value(content, &uuid, Delivery::Turn),
@@ -2580,7 +2697,7 @@ impl ClaudeSession {
 
     async fn launch(&self, input: QueryInput, run_id: &str) -> ProviderResult<()> {
         let inner = &self.inner;
-        let env = self.environment(&input.thread_id, input.resume).await;
+        let env = inner.environment(&input.thread_id, input.resume).await;
         // T3 resolves a relative CLAUDE_CODE_TMPDIR against the real cwd; this uses the cwd
         // as given (it differs only through a symlinked cwd and a relative value).
         let cwd_path = input.cwd.as_deref().map(std::path::Path::new);
@@ -3107,7 +3224,7 @@ impl Session for ClaudeSession {
             // turn that exited before `init` saved none, and a resume of it would fail.
             if !live_native {
                 let thread_id = input.thread_id.as_ref().map_or("", |t| t.as_str());
-                let env = self.environment(thread_id, true).await;
+                let env = self.inner.environment(thread_id, true).await;
                 let cwd = input.runtime_policy.as_ref().and_then(|p| p.cwd.clone());
                 let projects =
                     launch::workflow_files_root(&env, cwd.as_deref().map(std::path::Path::new));
@@ -3471,7 +3588,7 @@ impl Session for ClaudeSession {
             };
             if undo_memory {
                 let thread_id = thread["appThreadId"].as_str().unwrap_or("");
-                let env = self.environment(thread_id, true).await;
+                let env = self.inner.environment(thread_id, true).await;
                 let projects_dir = launch::workflow_files_root(&env, None);
                 let head_uuid = conversation_head(&thread);
                 let native_for_undo = native.clone();
