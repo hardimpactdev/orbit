@@ -588,6 +588,8 @@ pub fn status_for_error_code(code: &str) -> StatusCode {
         error_code::ARTIFACT_NOT_RETAINED => StatusCode::GONE,
         "node.not_found"
         | "node.offline"
+        | operations::interrupt::CODE
+        | operations::interrupt::RESTORE_CODE
         | error_code::SESSION_UNAVAILABLE
         | error_code::IDENTITY_UNAVAILABLE => StatusCode::SERVICE_UNAVAILABLE,
         "operation.timed_out" => StatusCode::GATEWAY_TIMEOUT,
@@ -627,6 +629,8 @@ pub fn static_error_code(code: &str) -> &'static str {
         "operation.in_progress" => "operation.in_progress",
         "operation.idempotency_conflict" => "operation.idempotency_conflict",
         "operation.timed_out" => "operation.timed_out",
+        operations::interrupt::CODE => operations::interrupt::CODE,
+        operations::interrupt::RESTORE_CODE => operations::interrupt::RESTORE_CODE,
         "node.offline" => "node.offline",
         "node.not_found" => "node.not_found",
         "internal" => "internal",
@@ -1168,22 +1172,7 @@ where
     let operation =
         settled.map_err(|err| SignError::Internal(format!("signing task failed: {err}")))?;
     if operation.status != Status::Succeeded {
-        let code = operation.error_code.clone().unwrap_or_else(|| {
-            if operation.status == Status::Cancelled {
-                orbit_proto::rpc::CANCELLED.to_owned()
-            } else {
-                error_code::SIGN_FAILED.to_owned()
-            }
-        });
-        let message = operation
-            .error
-            .clone()
-            .unwrap_or_else(|| "macOS release signing failed".to_owned());
-        return Err(SignError::OperationFailed {
-            operation: Box::new(operation),
-            code,
-            message,
-        });
+        return Err(operation_failed(operation));
     }
 
     let (receipt, archive) = artifact_rx.await.map_err(|_| {
@@ -1427,24 +1416,7 @@ async fn handle_existing_key<R: AsyncRead + Unpin>(
                 operation.id
             ),
         }),
-        Status::Failed | Status::Cancelled => {
-            let code = operation.error_code.clone().unwrap_or_else(|| {
-                if operation.status == Status::Cancelled {
-                    orbit_proto::rpc::CANCELLED.to_owned()
-                } else {
-                    error_code::SIGN_FAILED.to_owned()
-                }
-            });
-            let message = operation
-                .error
-                .clone()
-                .unwrap_or_else(|| "macOS release signing failed".to_owned());
-            Err(SignError::OperationFailed {
-                operation: Box::new(operation),
-                code,
-                message,
-            })
-        }
+        Status::Failed | Status::Cancelled => Err(operation_failed(operation)),
         Status::Succeeded => {
             let receipt = operation
                 .result
@@ -1457,6 +1429,50 @@ async fn handle_existing_key<R: AsyncRead + Unpin>(
                 receipt,
             })
         }
+    }
+}
+
+fn infer_interrupted_code(message: Option<&str>) -> Option<&'static str> {
+    let message = message?;
+    [
+        operations::interrupt::RESTORE_CODE,
+        operations::interrupt::CODE,
+    ]
+    .into_iter()
+    .find(|&code| {
+        message == code
+            || message
+                .strip_prefix(code)
+                .is_some_and(|rest| rest.starts_with(':'))
+    })
+}
+
+fn operation_failed(operation: Operation) -> SignError {
+    let code = operation
+        .error_code
+        .as_deref()
+        .filter(|code| !code.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if operation.status == Status::Cancelled {
+                orbit_proto::rpc::CANCELLED.to_owned()
+            } else if let Some(interrupted) = infer_interrupted_code(operation.error.as_deref()) {
+                interrupted.to_owned()
+            } else {
+                error_code::SIGN_FAILED.to_owned()
+            }
+        });
+    let message = operation.error.clone().unwrap_or_else(|| {
+        if operation.status == Status::Cancelled {
+            "macOS release signing was cancelled".to_owned()
+        } else {
+            "macOS release signing failed".to_owned()
+        }
+    });
+    SignError::OperationFailed {
+        operation: Box::new(operation),
+        code,
+        message,
     }
 }
 

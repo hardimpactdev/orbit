@@ -1063,3 +1063,253 @@ async fn file_entry_point_writes_verified_signed_zip_and_sha256_sidecar(app: App
     assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
     assert!(!out2.exists());
 }
+
+#[test]
+fn static_error_code_and_status_preserve_interruption_and_cancellation() {
+    assert_eq!(
+        static_error_code(operations::interrupt::CODE),
+        operations::interrupt::CODE
+    );
+    assert_eq!(
+        status_for_error_code(operations::interrupt::CODE),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    assert_eq!(
+        static_error_code(operations::interrupt::RESTORE_CODE),
+        operations::interrupt::RESTORE_CODE
+    );
+    assert_eq!(
+        status_for_error_code(operations::interrupt::RESTORE_CODE),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    assert_eq!(
+        static_error_code(orbit_proto::rpc::CANCELLED),
+        orbit_proto::rpc::CANCELLED
+    );
+    assert_eq!(
+        status_for_error_code(orbit_proto::rpc::CANCELLED),
+        StatusCode::CONFLICT
+    );
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn interruption_and_cancellation_preserve_codes_on_failure_and_replay_without_duplicate_signing(
+    app: Application,
+) {
+    let mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("interrupted"));
+    let mode_cb = Arc::clone(&mode);
+    let agent = make_agent(
+        move |_agent, _node, _order| match *mode_cb.lock().expect("mode") {
+            "interrupted" => Err(ActionError::coded(
+                operations::interrupt::CODE,
+                "macos.app_sign was interrupted before completion; send a fresh signing order with a new output key",
+            )),
+            "cancelled" => Err(ActionError::coded(
+                orbit_proto::rpc::CANCELLED,
+                "The Operation was cancelled.",
+            )),
+            other => panic!("unexpected test agent mode {other}"),
+        },
+    );
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    // 1. Agent-reported interruption fails with 503 operation.interrupted (never sign_failed or 2xx)
+    //    and replaying the same key preserves the exact code without re-dispatching to mini.
+    let interrupted_req = sample_request("interrupted-agent-1");
+    let err = sign_release_bytes(&s, &caller, interrupted_req.clone(), UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), operations::interrupt::CODE);
+    assert_eq!(err.http_status(), StatusCode::SERVICE_UNAVAILABLE);
+    let interrupted_op_id = match &err {
+        SignError::OperationFailed { operation, .. } => {
+            assert_eq!(operation.status, Status::Failed);
+            operation.id
+        }
+        other => panic!("expected OperationFailed, got {other:?}"),
+    };
+    let api_err = sign_error_to_api(err);
+    assert!(!api_err.status().is_success());
+    assert_eq!(api_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(api_err.body()["error"]["code"], operations::interrupt::CODE);
+    assert_eq!(
+        api_err.body()["error"]["details"]["operation_id"],
+        interrupted_op_id.to_string()
+    );
+    assert_eq!(agent.runs().len(), 1);
+    assert_eq!(agent.stored_object_count(), 0);
+
+    let replay_err = sign_release_bytes(&s, &caller, interrupted_req.clone(), UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
+    assert_eq!(replay_err.code(), operations::interrupt::CODE);
+    assert_eq!(replay_err.http_status(), StatusCode::SERVICE_UNAVAILABLE);
+    let replay_api = sign_error_to_api(replay_err);
+    assert!(!replay_api.status().is_success());
+    assert_eq!(replay_api.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        replay_api.body()["error"]["code"],
+        operations::interrupt::CODE
+    );
+    assert_eq!(
+        replay_api.body()["error"]["details"]["operation_id"],
+        interrupted_op_id.to_string()
+    );
+    assert_eq!(
+        agent.runs().len(),
+        1,
+        "replaying an interrupted key must not trigger duplicate signing"
+    );
+
+    // 2. Gateway restart recovery (`operations::resume`) marks a running signing Operation failed
+    //    with `operation.interrupted`; replaying the key preserves `operation.interrupted` and
+    //    never re-runs signing or returns success.
+    db::sql(
+        "UPDATE operations SET status = 'running', finished_at = NULL, error = NULL, error_code = NULL
+         WHERE id = ?1",
+    )
+    .expect("mark running")
+    .bind(interrupted_op_id.to_string())
+    .update()
+    .await
+    .expect("set running");
+    operations::resume(&s, |_, _| None)
+        .await
+        .expect("resume marks running macos.app_sign interrupted");
+    let resumed = db::get_operation(interrupted_op_id)
+        .await
+        .expect("get op")
+        .expect("op exists");
+    assert_eq!(resumed.status, Status::Failed);
+    assert_eq!(
+        resumed.error_code.as_deref(),
+        Some(operations::interrupt::CODE)
+    );
+
+    let after_restart = sign_release_bytes(&s, &caller, interrupted_req.clone(), UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
+    assert_eq!(after_restart.code(), operations::interrupt::CODE);
+    assert_eq!(after_restart.http_status(), StatusCode::SERVICE_UNAVAILABLE);
+    let after_restart_api = sign_error_to_api(after_restart);
+    assert!(!after_restart_api.status().is_success());
+    assert_eq!(after_restart_api.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        after_restart_api.body()["error"]["code"],
+        operations::interrupt::CODE
+    );
+    assert_eq!(agent.runs().len(), 1);
+
+    // 3. Database-restore interruption and legacy error-text-only interruption preserve explicit codes.
+    db::sql("UPDATE operations SET error_code = ?1, error = ?1 WHERE id = ?2")
+        .expect("set restore interruption")
+        .bind(operations::interrupt::RESTORE_CODE)
+        .bind(interrupted_op_id.to_string())
+        .update()
+        .await
+        .expect("update restore code");
+    let restore_err = sign_release_bytes(&s, &caller, interrupted_req.clone(), UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
+    assert_eq!(restore_err.code(), operations::interrupt::RESTORE_CODE);
+    let restore_api = sign_error_to_api(restore_err);
+    assert!(!restore_api.status().is_success());
+    assert_eq!(restore_api.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        restore_api.body()["error"]["code"],
+        operations::interrupt::RESTORE_CODE
+    );
+
+    db::sql("UPDATE operations SET error_code = NULL, error = ?1 WHERE id = ?2")
+        .expect("clear error_code")
+        .bind(operations::interrupt::ERROR)
+        .bind(interrupted_op_id.to_string())
+        .update()
+        .await
+        .expect("clear error_code");
+    let inferred_err = sign_release_bytes(&s, &caller, interrupted_req, UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
+    assert_eq!(inferred_err.code(), operations::interrupt::CODE);
+    let inferred_api = sign_error_to_api(inferred_err);
+    assert_eq!(inferred_api.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        inferred_api.body()["error"]["code"],
+        operations::interrupt::CODE
+    );
+    assert_eq!(agent.runs().len(), 1);
+
+    // 4. Explicit cancellation preserves 409 operation.cancelled on initial failure and replay
+    //    (both with stored error_code and with status=cancelled + NULL error_code), with no
+    //    duplicate signing and no false success.
+    *mode.lock().expect("mode") = "cancelled";
+    let cancelled_req = sample_request("cancelled-agent-1");
+    let err = sign_release_bytes(&s, &caller, cancelled_req.clone(), UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), orbit_proto::rpc::CANCELLED);
+    assert_eq!(err.http_status(), StatusCode::CONFLICT);
+    let cancelled_op_id = match &err {
+        SignError::OperationFailed { operation, .. } => {
+            assert_eq!(operation.status, Status::Cancelled);
+            operation.id
+        }
+        other => panic!("expected OperationFailed, got {other:?}"),
+    };
+    let cancel_api = sign_error_to_api(err);
+    assert!(!cancel_api.status().is_success());
+    assert_eq!(cancel_api.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        cancel_api.body()["error"]["code"],
+        orbit_proto::rpc::CANCELLED
+    );
+    assert_eq!(
+        cancel_api.body()["error"]["details"]["operation_id"],
+        cancelled_op_id.to_string()
+    );
+    assert_eq!(agent.runs().len(), 2);
+    assert_eq!(agent.stored_object_count(), 0);
+
+    let replay_cancel = sign_release_bytes(&s, &caller, cancelled_req.clone(), UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
+    assert_eq!(replay_cancel.code(), orbit_proto::rpc::CANCELLED);
+    let replay_cancel_api = sign_error_to_api(replay_cancel);
+    assert!(!replay_cancel_api.status().is_success());
+    assert_eq!(replay_cancel_api.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        replay_cancel_api.body()["error"]["code"],
+        orbit_proto::rpc::CANCELLED
+    );
+    assert_eq!(
+        replay_cancel_api.body()["error"]["details"]["operation_id"],
+        cancelled_op_id.to_string()
+    );
+    assert_eq!(
+        agent.runs().len(),
+        2,
+        "replaying a cancelled key must not trigger duplicate signing"
+    );
+
+    db::sql("UPDATE operations SET error_code = NULL WHERE id = ?1")
+        .expect("clear cancelled error_code")
+        .bind(cancelled_op_id.to_string())
+        .update()
+        .await
+        .expect("clear cancelled error_code");
+    let replay_null_cancel = sign_release_bytes(&s, &caller, cancelled_req, UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
+    assert_eq!(replay_null_cancel.code(), orbit_proto::rpc::CANCELLED);
+    let replay_null_cancel_api = sign_error_to_api(replay_null_cancel);
+    assert_eq!(replay_null_cancel_api.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        replay_null_cancel_api.body()["error"]["code"],
+        orbit_proto::rpc::CANCELLED
+    );
+    assert_eq!(agent.runs().len(), 2);
+}
