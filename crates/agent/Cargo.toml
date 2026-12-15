@@ -72,6 +72,7 @@ orbit-agent-tools = { path = "../agent-tools" }
 
 [dev-dependencies]
 axum.workspace = true
+regex.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

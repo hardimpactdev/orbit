@@ -50,8 +50,10 @@ pub(crate) use cli::VmpalCommand;
 pub(crate) use export::{BundleSink, JetStreamSink};
 use git::Origin;
 use guest::{HostSource, VmGuest};
+#[cfg(test)]
+pub(crate) use lifecycle::CmdOutput;
 use lifecycle::Services;
-pub(crate) use lifecycle::{CmdOutput, Host, ModelFiles};
+pub(crate) use lifecycle::{Host, ModelFiles};
 pub(crate) use parse::{is_vm_limit_error, parse_list};
 use ports::{MIN_PORT, Ports, Reservation};
 pub(crate) use route::Routes;
