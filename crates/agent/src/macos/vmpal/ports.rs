@@ -4,7 +4,9 @@
 //! again, so the agent records the reservation beside its state: one small file per Instance. The relay reads it to
 //! reach the guest at `127.0.0.1:<host_port>`. The file also names the private address the Gateway advertised for the
 //! Instance's Conn Server and the environment id the guest answered, so a restarted agent publishes the route again
-//! only to the server it checked (see [`super::route`]). A destroy removes it with the VM.
+//! only to the server it checked (see [`super::route`]). A destroy first marks the Instance as tearing down
+//! (`<instance>.closing`), so no reconciliation and no restarted agent publishes it again while the destroy is retried,
+//! and removes both files with the VM.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -46,6 +48,22 @@ impl Ports {
         self.dir.join(instance.to_string())
     }
 
+    fn closing(&self, instance: u64) -> PathBuf {
+        self.dir.join(format!("{instance}.closing"))
+    }
+
+    /// Marks Instance `instance` as tearing down, durably, before its route closes. Only [`Ports::release`] or a new
+    /// reservation clears it.
+    pub(crate) fn begin_teardown(&self, instance: u64) -> io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        orbit_atomic_file::publish_file(&self.closing(instance), b"1\n", 0o600)
+    }
+
+    /// Whether a destroy of Instance `instance` began and has not finished.
+    pub(crate) fn tearing_down(&self, instance: u64) -> bool {
+        self.closing(instance).exists()
+    }
+
     /// Records the reservation of Instance `instance`, replacing an earlier one.
     pub(crate) fn reserve(&self, instance: u64, reservation: &Reservation) -> io::Result<()> {
         if !environment_id(&reservation.environment) {
@@ -59,15 +77,15 @@ impl Ports {
             "{}\n{}\n{}\n",
             reservation.port, reservation.listen, reservation.environment
         );
-        orbit_atomic_file::publish_file(&self.file(instance), body.as_bytes(), 0o600)
+        orbit_atomic_file::publish_file(&self.file(instance), body.as_bytes(), 0o600)?;
+        // A new create starts a new lifecycle.
+        remove(&self.closing(instance))
     }
 
-    /// Removes the reservation. One that is already gone is progress.
+    /// Removes the reservation and its teardown mark. One that is already gone is progress.
     pub(crate) fn release(&self, instance: u64) -> io::Result<()> {
-        match std::fs::remove_file(self.file(instance)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
+        remove(&self.file(instance))?;
+        remove(&self.closing(instance))
     }
 
     /// The forward port of Instance `instance`, when one is reserved and still valid.
@@ -99,6 +117,13 @@ impl Ports {
             listen,
             environment,
         })
+    }
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -139,6 +164,27 @@ mod tests {
         assert_eq!(ports.reservation(7), None);
         // Releasing again, with nothing left, is progress.
         ports.release(7).unwrap();
+    }
+
+    #[test]
+    fn a_teardown_mark_lasts_until_release_or_a_new_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ports = Ports::new(dir.path());
+        ports.reserve(7, &reservation(41000)).unwrap();
+        ports.begin_teardown(7).unwrap();
+        assert!(ports.tearing_down(7));
+        assert!(!ports.tearing_down(8));
+        // The reservation stays for the destroy's retry, and a new view of the state folder sees the mark.
+        assert_eq!(
+            Ports::new(dir.path()).reservation(7),
+            Some(reservation(41000))
+        );
+        assert!(Ports::new(dir.path()).tearing_down(7));
+        ports.release(7).unwrap();
+        assert!(!ports.tearing_down(7));
+        ports.begin_teardown(7).unwrap();
+        ports.reserve(7, &reservation(41000)).unwrap();
+        assert!(!ports.tearing_down(7));
     }
 
     #[test]

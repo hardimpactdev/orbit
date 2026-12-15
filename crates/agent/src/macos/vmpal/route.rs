@@ -7,6 +7,9 @@
 //! Linux. It adds nothing to the stream: the guest's Conn Server authenticates every request and socket itself, so a
 //! missing, invalid or revoked session is refused there, exactly as on Linux.
 //!
+//! - A route is first *held*: its socket is bound on the private endpoint, which keeps every other socket off it, but it
+//!   does not listen, so a connection is refused and nothing behind the forward is reachable. It is *activated*, and
+//!   only then forwards, once the caller has shown that VMPal's forward reaches the Instance's own clone.
 //! - The route listens only on an address the admission check accepts: in production a private IPv4 address that sits
 //!   on the running Orbit tunnel's interface ([`tunnel_admit`]). It never binds a wildcard, loopback, LAN or public
 //!   address, and never takes an endpoint another Instance's route or another process holds, on that address or on a
@@ -37,11 +40,20 @@ const BACKLOG: u32 = 128;
 /// Accepts or refuses the private address a route would listen on.
 pub(crate) type Admit = dyn Fn(Ipv4Addr) -> Result<(), String> + Send + Sync;
 
-/// One Instance's open route.
+/// One Instance's route.
 struct Route {
     at: SocketAddrV4,
-    stop: CancellationToken,
-    task: JoinHandle<()>,
+    stage: Stage,
+}
+
+enum Stage {
+    /// Bound, not listening: the endpoint is the Instance's, and every connection is refused.
+    Held(TcpSocket),
+    /// Listening and forwarding until `stop`.
+    Active {
+        stop: CancellationToken,
+        task: JoinHandle<()>,
+    },
 }
 
 #[derive(Default)]
@@ -103,39 +115,109 @@ impl Routes {
         Ok(())
     }
 
-    /// Opens Instance `instance`'s route on `at`, to VMPal's forward at `127.0.0.1:<at.port>`. A route the Instance held
-    /// before closes first; another Instance's route or another process's socket is never touched.
+    /// Holds `at` for Instance `instance` without listening: no connection reaches anything until
+    /// [`Routes::activate`]. A route the Instance held before closes first; another Instance's route or another
+    /// process's socket is never touched.
     ///
     /// # Errors
     /// The checks of [`Routes::check`] refuse it, or the address cannot be bound.
-    pub(crate) fn open(&self, instance: u64, at: SocketAddrV4) -> Result<(), String> {
+    pub(crate) fn hold(&self, instance: u64, at: SocketAddrV4) -> Result<(), String> {
         self.check(instance, at)?;
         self.close(instance);
+        let socket = bind(at)?;
+        self.state().open.insert(
+            instance,
+            Route {
+                at,
+                stage: Stage::Held(socket),
+            },
+        );
+        Ok(())
+    }
+
+    /// Starts forwarding the endpoint Instance `instance` holds to VMPal's forward at `127.0.0.1:<port>`. Call it only
+    /// once that forward is known to reach the Instance's own clone.
+    ///
+    /// # Errors
+    /// The Instance holds no endpoint, or it cannot listen; the endpoint is released then.
+    pub(crate) fn activate(&self, instance: u64) -> Result<(), String> {
         let runtime = self.runtime()?;
+        let mut state = self.state();
+        let Some(route) = state.open.remove(&instance) else {
+            return Err(format!(
+                "conn.listen_unavailable: instance {instance} holds no endpoint"
+            ));
+        };
+        let socket = match route.stage {
+            Stage::Held(socket) => socket,
+            active @ Stage::Active { .. } => {
+                state.open.insert(
+                    instance,
+                    Route {
+                        at: route.at,
+                        stage: active,
+                    },
+                );
+                return Ok(());
+            }
+        };
+        let at = route.at;
         let listener = {
             let _entered = runtime.enter();
-            bind(at)?
+            socket
+                .listen(BACKLOG)
+                .map_err(|e| format!("conn.listen_unavailable: cannot listen on {at}: {e}"))?
         };
         let stop = CancellationToken::new();
         let forward = SocketAddrV4::new(Ipv4Addr::LOCALHOST, at.port());
         let task = runtime.spawn(serve(listener, forward, stop.clone()));
-        self.state().open.insert(instance, Route { at, stop, task });
+        state.open.insert(
+            instance,
+            Route {
+                at,
+                stage: Stage::Active { stop, task },
+            },
+        );
         tracing::info!(instance, %at, "Conn private route open");
         Ok(())
+    }
+
+    /// Holds and activates at once, for a forward already known to reach the Instance's clone.
+    ///
+    /// # Errors
+    /// As [`Routes::hold`] and [`Routes::activate`].
+    pub(crate) fn open(&self, instance: u64, at: SocketAddrV4) -> Result<(), String> {
+        self.hold(instance, at)?;
+        self.activate(instance)
+            .inspect_err(|_| self.close(instance))
     }
 
     /// Closes Instance `instance`'s route: the listener and every connection it carries are gone when this returns. A
     /// route that is not open is progress. Call it off the async runtime: it waits.
     pub(crate) fn close(&self, instance: u64) {
-        let route = self.state().open.remove(&instance);
-        let (Some(route), Some(runtime)) = (route, self.runtime.get()) else {
+        let Some(route) = self.state().open.remove(&instance) else {
             return;
         };
-        route.stop.cancel();
-        if runtime.block_on(route.task).is_err() {
+        let Stage::Active { stop, task } = route.stage else {
+            // A held socket is released as it drops.
+            return;
+        };
+        stop.cancel();
+        if let Some(runtime) = self.runtime.get()
+            && runtime.block_on(task).is_err()
+        {
             tracing::warn!(instance, "the Conn private route stopped abnormally");
         }
         tracing::info!(instance, at = %route.at, "Conn private route closed");
+    }
+
+    /// Whether Instance `instance`'s route forwards.
+    #[cfg(test)]
+    pub(crate) fn active(&self, instance: u64) -> bool {
+        self.state()
+            .open
+            .get(&instance)
+            .is_some_and(|route| matches!(route.stage, Stage::Active { .. }))
     }
 
     /// Where Instance `instance`'s route listens, when it is open.
@@ -149,8 +231,8 @@ impl Routes {
         self.state().open.keys().copied().collect()
     }
 
-    /// Opens the route of an Instance a restart recovers, but only once VMPal's forward answers the environment id its
-    /// create recorded: a port file alone never publishes a guest.
+    /// Opens the route of an Instance a restart recovers, once VMPal's forward answers the environment id its create
+    /// recorded. The caller has already read that id inside the clone: a port file alone never publishes a guest.
     ///
     /// # Errors
     /// The forward does not answer that server, or [`Routes::open`] refuses.
@@ -200,7 +282,7 @@ pub(crate) fn same_environment(at: SocketAddrV4, expected: &str) -> Result<(), S
 /// never keep an Instance from its endpoint. On macOS that option would also let it bind beneath a wildcard listener on
 /// the port, so a wildcard socket of either family refuses the route first. A socket on exactly `at` refuses the bind
 /// itself.
-fn bind(at: SocketAddrV4) -> Result<TcpListener, String> {
+fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
     let refuse = |e: std::io::Error| {
         let code = if e.kind() == std::io::ErrorKind::AddrInUse {
             "conn.listen_conflict"
@@ -213,7 +295,7 @@ fn bind(at: SocketAddrV4) -> Result<TcpListener, String> {
     let socket = TcpSocket::new_v4().map_err(refuse)?;
     socket.set_reuseaddr(true).map_err(refuse)?;
     socket.bind(at.into()).map_err(refuse)?;
-    socket.listen(BACKLOG).map_err(refuse)
+    Ok(socket)
 }
 
 /// Refuses a port a wildcard socket holds: a probe binds each wildcard with `SO_REUSEADDR`, which only an exact holder
@@ -635,6 +717,12 @@ pub(crate) mod fake {
         }
     }
 
+    /// Whether no connection to `at` is established: refused, or, as macOS does for a bound socket that does not listen,
+    /// dropped until the timeout.
+    pub(crate) fn unreachable(at: SocketAddrV4) -> bool {
+        TcpStream::connect_timeout(&at.into(), Duration::from_secs(1)).is_err()
+    }
+
     /// Whether nothing listens on `at`.
     pub(crate) fn refused(at: SocketAddrV4) -> bool {
         matches!(
@@ -682,6 +770,32 @@ mod tests {
             }
         }
         routes.close(7);
+    }
+
+    #[test]
+    fn a_held_endpoint_refuses_connections_and_keeps_other_sockets_off_until_activated() {
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let guest = FakeGuest::start("env-7", &[TOKEN]);
+        let at = SocketAddrV4::new(listen, guest.forward.port());
+        let routes = routes_for(listen);
+        routes.hold(7, at).unwrap();
+        assert!(!routes.active(7));
+        assert!(unreachable(at), "a held endpoint forwards nothing");
+        assert!(StdListener::bind(at).is_err(), "no other socket takes it");
+        let error = routes.hold(8, at).unwrap_err();
+        assert!(error.starts_with("conn.listen_conflict"), "{error}");
+        routes.activate(7).unwrap();
+        assert!(routes.active(7));
+        assert_eq!(status(at, "/api/threads", Some(TOKEN)), 200);
+        routes.close(7);
+        assert!(refused(at));
+        // Releasing a held endpoint frees it too.
+        routes.hold(7, at).unwrap();
+        routes.close(7);
+        drop(StdListener::bind(at).expect("the endpoint is free"));
+        assert!(routes.activate(7).is_err(), "nothing is held any more");
     }
 
     #[test]

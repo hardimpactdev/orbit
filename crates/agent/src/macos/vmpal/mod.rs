@@ -88,9 +88,10 @@ fn exclusive() -> MutexGuard<'static, ()> {
 /// Runs a macOS `instance.create` order. `run_as` is the `primary_user`'s uid under the root daemon. `model` admits the
 /// clone's AI forwarder identity and answers its model files; the caller revokes that identity when the create fails.
 ///
-/// The Instance's private route listens on `conn.listen:conn.port` before the clone is made, so an unsafe or occupied
-/// endpoint refuses the order before anything else runs. The create answers only once its Conn Server answers through
-/// that endpoint. The clone's forward port, the endpoint and the server's environment id are then reserved, so the relay
+/// The Instance's private endpoint `conn.listen:conn.port` is held before the clone is made, so an unsafe or occupied
+/// endpoint refuses the order before anything else runs. It refuses every connection until the create has shown that
+/// VMPal's forward reaches this clone's own Conn Server; only then does it forward, and the create answers only once
+/// the server answers through it. The clone's forward port, the endpoint and the server's environment id are then reserved, so the relay
 /// can reach the server and a restart can publish it again. A failed create leaves no VM, no route and no reservation.
 pub(crate) fn create(
     run_as: Option<u32>,
@@ -127,8 +128,9 @@ pub(crate) fn clone_instances(run_as: Option<u32>) -> Result<Vec<u64>, String> {
     lifecycle::clone_instances(&SystemHost::new(run_as))
 }
 
-/// Runs a macOS `instance.destroy` order: the private route and its connections close first, then the clone and its
-/// reservation go.
+/// Runs a macOS `instance.destroy` order: the Instance is durably marked as tearing down, its private route and
+/// connections close, then the clone goes, and with it the reservation and the mark. A destroy that fails keeps both,
+/// so no reconciliation or restart publishes the clone again and the destroy can be retried.
 pub(crate) fn destroy(
     run_as: Option<u32>,
     state_dir: &Path,
@@ -146,8 +148,8 @@ pub(crate) fn destroy(
 }
 
 /// Brings the private routes in line with this Mac's trusted records: every clone VMPal lists that holds a full
-/// reservation gets its route once its forward answers the recorded environment, and a route whose clone or
-/// reservation is gone closes. It never removes a clone or a reservation. Answers the Instances whose routes still wait.
+/// reservation and is not tearing down gets its route once its Conn Server names the recorded environment inside the
+/// guest and through the forward, and a route whose clone or reservation is gone, or whose teardown began, closes. It never removes a clone or a reservation. Answers the Instances whose routes still wait.
 ///
 /// # Errors
 /// VMPal's list cannot be read; no route changes then.
@@ -193,16 +195,19 @@ fn reserving(
             ),
         }
     };
-    let at = match endpoint(params).and_then(|at| open_route(routes, instance, at).map(|()| at)) {
+    let at = match endpoint(params).and_then(|at| hold_route(routes, instance, at).map(|()| at)) {
         Ok(at) => at,
         Err(error) => return Err(abandon(error)),
     };
+    // The create checks that the forward answers the id the clone's server names inside the guest.
     let created = lifecycle::create(host, services, params).map_err(abandon)?;
     let environment = created["conn"]["environment_id"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let ready = route::same_environment(at, &environment)
+    let ready = routes
+        .activate(instance)
+        .and_then(|()| route::same_environment(at, &environment))
         .map_err(|e| format!("the advertised Conn endpoint {at} is not usable: {e}"))
         .and_then(|()| {
             let reservation = Reservation {
@@ -254,9 +259,9 @@ fn endpoint(params: &Value) -> Result<SocketAddrV4, ActionError> {
     Ok(SocketAddrV4::new(listen, port))
 }
 
-/// Opens the Instance's route. An unsafe address is the order's fault; anything else is the host's.
-fn open_route(routes: &Routes, instance: u64, at: SocketAddrV4) -> Result<(), ActionError> {
-    routes.open(instance, at).map_err(|error| {
+/// Holds the Instance's endpoint. An unsafe address is the order's fault; anything else is the host's.
+fn hold_route(routes: &Routes, instance: u64, at: SocketAddrV4) -> Result<(), ActionError> {
+    routes.hold(instance, at).map_err(|error| {
         if error.starts_with("conn.listen_unsafe") {
             ActionError::coded("validation.failed", error)
         } else {
@@ -274,6 +279,14 @@ fn releasing(
 ) -> Result<Value, ActionError> {
     let instance = params["instance_id"].as_u64();
     if let Some(instance) = instance {
+        // The mark comes first: once the route closes, nothing may publish the clone again.
+        ports.begin_teardown(instance).map_err(|error| {
+            ActionError::from_parts(
+                format!("cannot record the teardown: {error}"),
+                None,
+                Some("cleanup".into()),
+            )
+        })?;
         routes.close(instance);
     }
     let removed = lifecycle::destroy(host, origin, params)?;
@@ -286,13 +299,19 @@ fn releasing(
 fn recovering(host: &dyn Host, ports: &Ports, routes: &Routes) -> Result<Vec<u64>, String> {
     let clones = lifecycle::clone_instances(host)?;
     for instance in routes.instances() {
-        if !clones.contains(&instance) || ports.reservation(instance).is_none() {
+        if !clones.contains(&instance)
+            || ports.reservation(instance).is_none()
+            || ports.tearing_down(instance)
+        {
             routes.close(instance);
         }
     }
     let open = routes.instances();
     let mut waiting = Vec::new();
     for instance in clones.into_iter().filter(|id| !open.contains(id)) {
+        if ports.tearing_down(instance) {
+            continue;
+        }
         let Some(reservation) = ports.reservation(instance) else {
             tracing::warn!(
                 instance,
@@ -300,9 +319,20 @@ fn recovering(host: &dyn Host, ports: &Ports, routes: &Routes) -> Result<Vec<u64
             );
             continue;
         };
-        if let Err(error) =
-            routes.recover(instance, reservation.private(), &reservation.environment)
-        {
+        let recovered = lifecycle::guest_environment(host, &names::clone_name(instance), 2)
+            .and_then(|inside| {
+                if inside.id == reservation.environment {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "conn.environment_mismatch: the clone of instance {instance} names another environment"
+                    ))
+                }
+            })
+            .and_then(|()| {
+                routes.recover(instance, reservation.private(), &reservation.environment)
+            });
+        if let Err(error) = recovered {
             tracing::warn!(instance, %error, "the Conn private route waits");
             waiting.push(instance);
         }
@@ -375,9 +405,9 @@ pub(crate) fn task_export(
 mod tests {
     use std::net::TcpListener;
 
-    use super::lifecycle::fake::{FakeHost, FakeOrigin, ok, services};
+    use super::lifecycle::fake::{FakeHost, FakeOrigin, model_files, ok};
     use super::route::fake::{
-        FakeGuest, echo, ended, open_stream, refused, routes_for, stand_in, status,
+        FakeGuest, echo, ended, open_stream, refused, routes_for, stand_in, status, unreachable,
     };
     use super::*;
     use serde_json::json;
@@ -396,12 +426,16 @@ mod tests {
         })
     }
 
-    /// A Mac with the template, a fake guest behind VMPal's forward that answers `env-1` (the create's own check
-    /// through the forward answers the same), and routes that admit the stand-in private address.
+    /// A Mac with the template and routes that admit the stand-in private address. Its clones' servers name `env-1`
+    /// inside the guest unless a test says otherwise, and the create reads the forward on real loopback sockets, where a
+    /// test puts a fake guest or an unrelated service.
     struct Mac {
         host: FakeHost,
         ports: Ports,
         routes: Routes,
+        /// Probed in the middle of a create, after the clone booted: whether the private endpoint reached nothing then.
+        probe: std::cell::Cell<Option<SocketAddrV4>>,
+        refused_during: std::cell::RefCell<Vec<bool>>,
         _state: tempfile::TempDir,
     }
 
@@ -412,18 +446,30 @@ mod tests {
                 host: FakeHost::with_template("mac-base"),
                 ports: Ports::new(state.path()),
                 routes: routes_for(listen),
+                probe: std::cell::Cell::new(None),
+                refused_during: std::cell::RefCell::default(),
                 _state: state,
             }
         }
 
         fn create(&self, params: &Value) -> Result<Value, ActionError> {
-            reserving(
-                &self.host,
-                &self.ports,
-                &self.routes,
-                &services(&FakeOrigin::default()),
-                params,
-            )
+            let model = |instance| {
+                if let Some(at) = self.probe.get() {
+                    self.refused_during.borrow_mut().push(unreachable(at));
+                }
+                model_files(instance)
+            };
+            let environment = |port| {
+                orbit_agent::conn_guest::environment(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+            };
+            let origin = FakeOrigin::default();
+            let services = super::lifecycle::Services {
+                model: &model,
+                environment: &environment,
+                origin: &origin,
+                owner: None,
+            };
+            reserving(&self.host, &self.ports, &self.routes, &services, params)
         }
 
         fn destroy(&self, instance: u64) -> Result<Value, ActionError> {
@@ -464,7 +510,13 @@ mod tests {
         let at = SocketAddrV4::new(listen, port);
         let mac = Mac::new(listen);
         assert!(refused(at));
+        mac.probe.set(Some(at));
         let created = mac.create(&order(listen, port)).unwrap();
+        assert_eq!(
+            *mac.refused_during.borrow(),
+            [true],
+            "the endpoint forwards nothing while the clone is unverified"
+        );
         assert_eq!(created["conn"]["environment_id"], "env-1");
         assert_eq!(
             mac.ports.reservation(7),
@@ -597,29 +649,83 @@ mod tests {
         assert!(!mac.host.has_vm("orbit-task-7"));
     }
 
+    /// A loopback service that accepts and answers garbage, as an unrelated process on the forward's port would.
+    fn unrelated_listener(port: u16) -> std::thread::JoinHandle<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        use std::io::Write as _;
+                        let _ = stream.write_all(b"SSH-2.0-unrelated\r\n");
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+        })
+    }
+
     #[test]
-    fn a_create_is_not_ready_until_the_advertised_endpoint_reaches_its_own_server() {
+    fn an_unrelated_loopback_service_is_never_reachable_through_the_private_endpoint() {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        // The forward answers another server than the one the create checked: the advertised path is not usable.
+        // Another Conn Server holds the forward's port: it answers, but not with the id the clone names inside.
         let stranger = FakeGuest::start("env-other", &[HELD]);
         let port = stranger.forward.port();
         let at = SocketAddrV4::new(listen, port);
         let mac = Mac::new(listen);
+        mac.probe.set(Some(at));
         let error = mac.create(&order(listen, port)).unwrap_err();
-        assert!(error.message().contains("not usable"), "{error:?}");
-        assert_eq!(error.phase(), Some("network"));
+        assert!(
+            error.message().contains("conn.forward_mismatch"),
+            "{error:?}"
+        );
+        assert_eq!(error.phase(), Some("conn"));
+        assert_eq!(*mac.refused_during.borrow(), [true]);
         assert!(refused(at));
         assert_eq!(mac.ports.get(7), None);
         assert!(!mac.host.has_vm("orbit-task-7"));
-
-        // Nothing answers at all.
+        // The stranger was never served at the private address, and is still there on loopback.
+        assert_eq!(status(stranger.forward, "/api/threads", Some(HELD)), 200);
         drop(stranger);
+
+        // A service that is no Conn Server at all.
+        let port = free_port();
+        let at = SocketAddrV4::new(listen, port);
+        let unrelated = unrelated_listener(port);
+        mac.probe.set(Some(at));
         let error = mac.create(&order(listen, port)).unwrap_err();
         assert!(error.message().contains("conn.unready"), "{error:?}");
+        assert_eq!(*mac.refused_during.borrow(), [true, true]);
         assert!(refused(at));
         assert!(!mac.host.has_vm("orbit-task-7"));
+        unrelated.join().unwrap();
+    }
+
+    #[test]
+    fn a_startup_failure_behind_an_unrelated_listener_releases_the_endpoint_unexposed() {
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        // The loopback port answers as if it were the clone, but the clone's own server never answers inside.
+        let impostor = FakeGuest::start("env-1", &[HELD]);
+        let port = impostor.forward.port();
+        let at = SocketAddrV4::new(listen, port);
+        let mac = Mac::new(listen);
+        *mac.host.guest_environment.borrow_mut() = Some(Err("Conn Server did not answer".into()));
+        mac.probe.set(Some(at));
+        let error = mac.create(&order(listen, port)).unwrap_err();
+        assert_eq!(error.phase(), Some("conn"));
+        assert!(error.message().contains("conn.unready"), "{error:?}");
+        assert_eq!(*mac.refused_during.borrow(), [true]);
+        assert!(refused(at));
+        assert!(!mac.host.has_vm("orbit-task-7"));
+        assert_eq!(mac.ports.get(7), None);
+        // The endpoint is released: another socket can take it now.
+        drop(TcpListener::bind(at).expect("the endpoint is free"));
     }
 
     #[test]
@@ -670,6 +776,7 @@ mod tests {
         ports.reserve(9, &reservation(stale, "env-9")).unwrap();
         // A clone whose record names only a port, as an earlier agent wrote it.
         let host = FakeHost::with_template("mac-base");
+        *host.guest_environment.borrow_mut() = Some(Ok("env-7".into()));
         for clone in ["orbit-task-7", "orbit-task-8"] {
             host.vms.borrow_mut().insert(clone.into());
         }
@@ -726,6 +833,7 @@ mod tests {
             )
             .unwrap();
         let host = FakeHost::with_template("orbit-task-7");
+        *host.guest_environment.borrow_mut() = Some(Ok("env-7".into()));
         let routes = routes_for(listen);
         assert_eq!(recovering(&host, &ports, &routes).unwrap(), [7]);
         assert!(refused(at));
@@ -734,6 +842,14 @@ mod tests {
         assert!(refused(at));
         drop(stranger);
         let _guest = FakeGuest::start_on(Ipv4Addr::LOCALHOST, port, "env-7", &[HELD]);
+        // The forward answers the recorded id, but the clone itself does not confirm it: no route.
+        *host.guest_environment.borrow_mut() = Some(Err("Conn Server did not answer".into()));
+        assert_eq!(recovering(&host, &ports, &routes).unwrap(), [7]);
+        assert!(refused(at));
+        *host.guest_environment.borrow_mut() = Some(Ok("env-new".into()));
+        assert_eq!(recovering(&host, &ports, &routes).unwrap(), [7]);
+        assert!(refused(at));
+        *host.guest_environment.borrow_mut() = Some(Ok("env-7".into()));
         assert!(recovering(&host, &ports, &routes).unwrap().is_empty());
         assert_eq!(status(at, "/api/threads", Some(HELD)), 200);
         routes.close(7);
@@ -797,17 +913,71 @@ mod tests {
     }
 
     #[test]
-    fn a_destroy_that_leaves_the_vm_keeps_the_reservation_but_not_the_route() {
+    fn a_failed_destroy_stays_unpublished_across_reconcile_and_restart_until_its_retry() {
         let Some((_, listen)) = stand_in() else {
             return;
         };
-        let guest = FakeGuest::start("env-1", &[HELD]);
-        let port = guest.forward.port();
+        let first = FakeGuest::start("env-1", &[HELD]);
+        let second = FakeGuest::start("env-1", &[HELD]);
+        let at7 = SocketAddrV4::new(listen, first.forward.port());
+        let at8 = SocketAddrV4::new(listen, second.forward.port());
         let mac = Mac::new(listen);
-        mac.create(&order(listen, port)).unwrap();
+        mac.create(&order_for(7, listen, at7.port())).unwrap();
+        mac.create(&order_for(8, listen, at8.port())).unwrap();
+        let mut stream7 = open_stream(at7, HELD);
+        let mut stream8 = open_stream(at8, HELD);
+
         *mac.host.delete_fails.borrow_mut() = true;
-        assert!(mac.destroy(7).is_err());
-        assert_eq!(mac.ports.get(7), Some(port));
-        assert!(refused(SocketAddrV4::new(listen, port)));
+        let error = mac.destroy(7).unwrap_err();
+        assert_eq!(error.phase(), Some("cleanup"));
+        assert!(mac.host.has_vm("orbit-task-7"), "the clone is still there");
+        assert!(ended(&mut stream7));
+        assert!(refused(at7));
+        // What the retry needs stays: the reservation, and the mark that keeps the clone unpublished.
+        assert_eq!(mac.ports.get(7), Some(at7.port()));
+        assert!(mac.ports.tearing_down(7));
+
+        // The periodic reconcile does not publish it again; Instance 8 carries on.
+        assert!(
+            recovering(&mac.host, &mac.ports, &mac.routes)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(refused(at7));
+        assert_eq!(echo(&mut stream8, b"eight"), b"eight");
+
+        // A restart: the process's listeners are gone, and a new agent reads the same records.
+        mac.routes.close(8);
+        assert!(ended(&mut stream8));
+        let restarted = routes_for(listen);
+        let ports = Ports::new(mac._state.path());
+        assert!(
+            recovering(&mac.host, &ports, &restarted)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(restarted.instances(), [8]);
+        assert!(restarted.active(8));
+        assert!(
+            refused(at7),
+            "the restarted agent keeps the torn-down clone unpublished"
+        );
+        assert_eq!(status(at8, "/api/threads", Some(HELD)), 200);
+
+        // The ordinary retry finishes the teardown and clears the records.
+        *mac.host.delete_fails.borrow_mut() = false;
+        mac.destroy(7).unwrap();
+        assert!(!mac.host.has_vm("orbit-task-7"));
+        assert_eq!(mac.ports.get(7), None);
+        assert!(!mac.ports.tearing_down(7));
+        assert!(refused(at7));
+        assert!(
+            recovering(&mac.host, &ports, &restarted)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(restarted.instances(), [8]);
+        assert_eq!(status(at8, "/api/threads", Some(HELD)), 200);
+        restarted.close(8);
     }
 }
