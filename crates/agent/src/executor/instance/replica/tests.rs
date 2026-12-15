@@ -182,6 +182,7 @@ fn a_different_certificate_for_the_same_address_is_rejected() {
         &ticket.operation,
         &ticket.secrets,
         None,
+        &crate::executor::bus::Running::default(),
     )
     .unwrap();
     let error =
@@ -521,6 +522,7 @@ fn migrate(store: &Store, src: &str, part: Part, target: &Plan) {
         &operation,
         &secrets,
         None,
+        &crate::executor::bus::Running::default(),
     )
     .unwrap();
     plan.port = port;
@@ -580,9 +582,10 @@ fn two_relays_are_independent_and_interruption_leaves_existing_listener_alone() 
     let first = existing.local_addr().unwrap().port();
     let operation = format!("/1.0/operations/{}", Uuid::new_v4());
     let secrets = test_ticket(&plan(), Part::Container).secrets;
+    let running = crate::executor::bus::Running::default();
     let open = |id| {
         let listener = relay::bind(ip, first, &[]).unwrap();
-        relay::open(listener, ip, id, &operation, &secrets, None)
+        relay::open(listener, ip, id, &operation, &secrets, None, &running)
             .unwrap()
             .1
     };
@@ -600,4 +603,49 @@ fn two_relays_are_independent_and_interruption_leaves_existing_listener_alone() 
     relay::close(&roles, b, None).unwrap();
     assert!(std::net::TcpListener::bind((ip, two)).is_ok());
     assert!(std::net::TcpListener::bind((ip, first)).is_err());
+}
+
+/// The relay thread's guard releases the swap protection and only its own session, even when the
+/// thread panics. A guard on another thread leaves a session it does not own alone.
+#[test]
+fn a_relay_thread_releases_protection_on_panic_and_never_removes_another_session() {
+    let roles = crate::executor::tests::ctx().roles;
+    let running = crate::executor::bus::Running::default();
+    let hold = running.hold_relay().unwrap();
+    assert_eq!(running.relays_now(), 1);
+    let id = Uuid::new_v4();
+    let panicked = std::thread::spawn(move || {
+        let _live = relay::Live::new(id, hold);
+        panic!("relay failed");
+    })
+    .join();
+    assert!(panicked.is_err());
+    assert_eq!(
+        running.relays_now(),
+        0,
+        "a panicking relay kept the swap protection"
+    );
+
+    // A stale guard for the same generation leaves the live session of another thread alone.
+    let ip = Ipv4Addr::LOCALHOST;
+    let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let operation = format!("/1.0/operations/{}", Uuid::new_v4());
+    let secrets = test_ticket(&plan(), Part::Container).secrets;
+    relay::open(listener, ip, id, &operation, &secrets, None, &running).unwrap();
+    assert_eq!(running.relays_now(), 1);
+    drop(relay::Live::new(id, running.hold_relay().unwrap()));
+    assert_eq!(
+        running.relays_now(),
+        1,
+        "a stale guard released a live relay"
+    );
+    assert!(std::net::TcpListener::bind((ip, port)).is_err());
+    relay::close(&roles, id, None).unwrap();
+    assert_eq!(
+        running.relays_now(),
+        0,
+        "a stopped relay kept the swap protection"
+    );
+    assert!(std::net::TcpListener::bind((ip, port)).is_ok());
 }
