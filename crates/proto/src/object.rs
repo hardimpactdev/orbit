@@ -76,6 +76,31 @@ pub struct Written {
     pub sha256: String,
 }
 
+/// JetStream optimistic-concurrency header ensuring a chunk/metadata subject matches the expected
+/// prior stream sequence (`0` means the subject must never have been written before).
+pub const EXPECTED_LAST_SUBJECT_SEQUENCE: &str = "Nats-Expected-Last-Subject-Sequence";
+
+/// Builds headers that require the target subject's last JetStream stream sequence to equal
+/// `expected_seq` (`0` enforces create-once: fails if any prior chunk or metadata exists).
+#[must_use]
+pub fn expected_last_subject_seq_headers(expected_seq: u64) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(EXPECTED_LAST_SUBJECT_SEQUENCE, expected_seq.to_string());
+    headers
+}
+
+/// Builds object-store metadata headers (`Nats-Rollup: sub`), optionally requiring create-once
+/// (`Nats-Expected-Last-Subject-Sequence: 0`).
+#[must_use]
+fn meta_headers(create_once: bool) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("Nats-Rollup", "sub");
+    if create_once {
+        headers.insert(EXPECTED_LAST_SUBJECT_SEQUENCE, "0");
+    }
+    headers
+}
+
 /// Writes `data` as object `name` into the node's out-bucket `bucket`: its chunks on [`chunk_subject`], each stored
 /// before the next goes, then its metadata in the JetStream object store's own format on [`meta_subject`]. A node may
 /// only publish into its out-bucket, so this reads nothing back. Stops past `limit` bytes.
@@ -86,11 +111,44 @@ pub async fn write(
     data: &mut (impl AsyncRead + Unpin),
     limit: u64,
 ) -> Result<Written, String> {
+    write_inner(js, bucket, name, data, limit, false).await
+}
+
+/// Like [`write`], but enforces single-writer create-once semantics via JetStream's
+/// `Nats-Expected-Last-Subject-Sequence` header:
+///
+/// - Chunk 1 requires sequence `0` on [`chunk_subject`], so an interrupted partial upload or reused
+///   key can never have bytes appended to it.
+/// - Each subsequent chunk requires the exact stream sequence returned by the previous chunk's
+///   `PublishAck`, preventing concurrent interleaving.
+/// - The final metadata publish also requires sequence `0` on [`meta_subject`], preventing overwrite
+///   of an existing or tombstoned object key.
+///
+/// Uses publish-only operations so it works with a node's publish-scoped out-bucket permissions.
+pub async fn write_once(
+    js: &async_nats::jetstream::Context,
+    bucket: &str,
+    name: &str,
+    data: &mut (impl AsyncRead + Unpin),
+    limit: u64,
+) -> Result<Written, String> {
+    write_inner(js, bucket, name, data, limit, true).await
+}
+
+async fn write_inner(
+    js: &async_nats::jetstream::Context,
+    bucket: &str,
+    name: &str,
+    data: &mut (impl AsyncRead + Unpin),
+    limit: u64,
+    create_once: bool,
+) -> Result<Written, String> {
     if !is_out_name(name) {
         return Err(format!("object name {name} is not one subject token"));
     }
     let chunks_subject = chunk_subject(bucket, name);
     let (mut bytes, mut chunks, mut sha256) = (0u64, 0usize, Sha256::new());
+    let mut expected_chunk_seq = 0u64;
     let mut buffer = vec![0u8; CHUNK];
     loop {
         let mut filled = 0;
@@ -113,14 +171,22 @@ pub async fn write(
         }
         chunks += 1;
         sha256.update(&buffer[..filled]);
-        js.publish(
-            chunks_subject.clone(),
-            bytes::Bytes::copy_from_slice(&buffer[..filled]),
-        )
-        .await
-        .map_err(|e| format!("send object {name}: {e}"))?
-        .await
-        .map_err(|e| format!("send object {name}: {e}"))?;
+        let payload = bytes::Bytes::copy_from_slice(&buffer[..filled]);
+        let ack = if create_once {
+            let headers = expected_last_subject_seq_headers(expected_chunk_seq);
+            js.publish_with_headers(chunks_subject.clone(), headers, payload)
+                .await
+                .map_err(|e| format!("send object {name}: {e}"))?
+                .await
+                .map_err(|e| format!("send object {name}: {e}"))?
+        } else {
+            js.publish(chunks_subject.clone(), payload)
+                .await
+                .map_err(|e| format!("send object {name}: {e}"))?
+                .await
+                .map_err(|e| format!("send object {name}: {e}"))?
+        };
+        expected_chunk_seq = ack.sequence;
         if filled < CHUNK {
             break;
         }
@@ -146,8 +212,7 @@ pub async fn write(
         )),
         deleted: false,
     };
-    let mut headers = HeaderMap::new();
-    headers.insert("Nats-Rollup", "sub");
+    let headers = meta_headers(create_once);
     let meta = serde_json::to_vec(&info).map_err(|e| format!("object {name} metadata: {e}"))?;
     js.publish_with_headers(meta_subject(bucket, name), headers, meta.into())
         .await
@@ -260,5 +325,40 @@ mod tests {
         assert!(!is_out_name("short"));
         assert!(!is_out_name("a.b.c.d.e.f"));
         assert!(!is_out_name(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn write_once_headers_enforce_create_once_and_sequence_chaining() {
+        let first = expected_last_subject_seq_headers(0);
+        assert_eq!(
+            first
+                .get(EXPECTED_LAST_SUBJECT_SEQUENCE)
+                .map(|v| v.as_str()),
+            Some("0")
+        );
+        let next = expected_last_subject_seq_headers(42);
+        assert_eq!(
+            next.get(EXPECTED_LAST_SUBJECT_SEQUENCE).map(|v| v.as_str()),
+            Some("42")
+        );
+
+        let once_meta = meta_headers(true);
+        assert_eq!(
+            once_meta.get("Nats-Rollup").map(|v| v.as_str()),
+            Some("sub")
+        );
+        assert_eq!(
+            once_meta
+                .get(EXPECTED_LAST_SUBJECT_SEQUENCE)
+                .map(|v| v.as_str()),
+            Some("0")
+        );
+
+        let plain_meta = meta_headers(false);
+        assert_eq!(
+            plain_meta.get("Nats-Rollup").map(|v| v.as_str()),
+            Some("sub")
+        );
+        assert!(plain_meta.get(EXPECTED_LAST_SUBJECT_SEQUENCE).is_none());
     }
 }

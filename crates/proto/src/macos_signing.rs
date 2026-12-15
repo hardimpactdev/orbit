@@ -136,18 +136,20 @@ impl<'de> Deserialize<'de> for ObjectKey {
     }
 }
 
-/// Closed set of approved macOS `.app` bundles that `macos.app_sign` may sign.
+/// Closed set of approved macOS `.app` bundles in the `macos.app_sign` schema.
+///
+/// Only [`Self::Station`] is currently operable for release signing. [`Self::ConnGpui`] is kept in
+/// the shared schema to preserve unsigned packaging preparation, while release signing execution is
+/// explicitly refused pending owner decision because Commander's on-demand CEF framework is
+/// incompatible with hardened runtime under the current no-entitlements policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedBundle {
-    /// Station (`Conn Server.app`, `com.nckrtl.conn-server`).
+    /// Station (`Conn Server.app`, `com.nckrtl.conn-server`) — sole operable release signing target.
     Station,
-    /// Conn GPUI release bundle (`Conn GPUI.app`, `com.nckrtl.conn`).
+    /// Conn GPUI release bundle (`Conn GPUI.app`, `com.nckrtl.conn`) — schema retained for
+    /// unsigned preparation; release signing execution is explicitly refused pending owner decision.
     ConnGpui,
-    /// Conn release bundle (`Conn.app`, `com.nckrtl.conn`).
-    Conn,
-    /// Orbit macOS app (`Orbit.app`, `dev.hardimpact.orbit`).
-    Orbit,
 }
 
 /// Closed set of approved nested helper executables that may be signed inside an [`ApprovedBundle`].
@@ -158,8 +160,6 @@ pub enum ApprovedHelper {
     ConnBrowserPanel,
     /// Conn database helper (`Contents/MacOS/conn-database-helper`).
     ConnDatabaseHelper,
-    /// Orbit embedded agent daemon (`Contents/MacOS/orbit-agent`).
-    OrbitAgent,
 }
 
 impl ApprovedHelper {
@@ -169,7 +169,6 @@ impl ApprovedHelper {
         match self {
             Self::ConnBrowserPanel => "Contents/MacOS/conn-browser-panel",
             Self::ConnDatabaseHelper => "Contents/MacOS/conn-database-helper",
-            Self::OrbitAgent => "Contents/MacOS/orbit-agent",
         }
     }
 
@@ -179,7 +178,6 @@ impl ApprovedHelper {
         match self {
             Self::ConnBrowserPanel => "com.nckrtl.conn.browser-panel",
             Self::ConnDatabaseHelper => "com.nckrtl.conn.database-helper",
-            Self::OrbitAgent => "dev.hardimpact.orbit-agent",
         }
     }
 
@@ -197,8 +195,6 @@ impl ApprovedBundle {
         match self {
             Self::Station => "Conn Server.app",
             Self::ConnGpui => "Conn GPUI.app",
-            Self::Conn => "Conn.app",
-            Self::Orbit => "Orbit.app",
         }
     }
 
@@ -207,8 +203,7 @@ impl ApprovedBundle {
     pub const fn bundle_id(self) -> &'static str {
         match self {
             Self::Station => "com.nckrtl.conn-server",
-            Self::ConnGpui | Self::Conn => "com.nckrtl.conn",
-            Self::Orbit => "dev.hardimpact.orbit",
+            Self::ConnGpui => "com.nckrtl.conn",
         }
     }
 
@@ -217,8 +212,7 @@ impl ApprovedBundle {
     pub const fn executable_name(self) -> &'static str {
         match self {
             Self::Station => "conn-server",
-            Self::ConnGpui | Self::Conn => "conn-app",
-            Self::Orbit => "OrbitApp",
+            Self::ConnGpui => "conn-app",
         }
     }
 
@@ -227,8 +221,16 @@ impl ApprovedBundle {
     pub const fn main_executable_path(self) -> &'static str {
         match self {
             Self::Station => "Contents/MacOS/conn-server",
-            Self::ConnGpui | Self::Conn => "Contents/MacOS/conn-app",
-            Self::Orbit => "Contents/MacOS/OrbitApp",
+            Self::ConnGpui => "Contents/MacOS/conn-app",
+        }
+    }
+
+    /// Exact `Contents/Info.plist` key carrying the immutable 40-character lowercase Git commit SHA.
+    #[must_use]
+    pub const fn source_commit_plist_key(self) -> &'static str {
+        match self {
+            Self::Station => "ConnServerCommit",
+            Self::ConnGpui => "OrbitSourceCommit",
         }
     }
 
@@ -237,12 +239,21 @@ impl ApprovedBundle {
     pub const fn permitted_helpers(self) -> &'static [ApprovedHelper] {
         match self {
             Self::Station => &[],
-            Self::ConnGpui | Self::Conn => &[
+            Self::ConnGpui => &[
                 ApprovedHelper::ConnBrowserPanel,
                 ApprovedHelper::ConnDatabaseHelper,
             ],
-            Self::Orbit => &[ApprovedHelper::OrbitAgent],
         }
+    }
+
+    /// Whether release signing execution is currently enabled for this bundle.
+    ///
+    /// Agent Station ([`Self::Station`]) is the sole operable release signing target. Commander
+    /// ([`Self::ConnGpui`]) is explicitly refused pending owner decision due to on-demand CEF
+    /// framework incompatibility with hardened runtime under the no-entitlements policy.
+    #[must_use]
+    pub const fn is_release_signing_enabled(self) -> bool {
+        matches!(self, Self::Station)
     }
 
     /// Strict Apple Developer ID designated requirement for this bundle.
@@ -250,6 +261,50 @@ impl ApprovedBundle {
     pub fn designated_requirement(self) -> String {
         designated_requirement_for(self.bundle_id())
     }
+}
+
+/// Validates a semantic release version (`MAJOR.MINOR.PATCH` with optional `-PRERELEASE`, 1..=64 chars).
+#[must_use]
+pub fn is_valid_release_version(version: &str) -> bool {
+    if version.is_empty() || version.len() > 64 {
+        return false;
+    }
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let mut parts = core.split('.');
+    let valid_num = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && (s.len() == 1 || !s.starts_with('0'))
+    };
+    let core_ok = matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(major), Some(minor), Some(patch), None)
+            if valid_num(major) && valid_num(minor) && valid_num(patch)
+    );
+    if !core_ok {
+        return false;
+    }
+    match pre {
+        None => true,
+        Some(pre) => {
+            !pre.is_empty()
+                && pre.split('.').all(|id| {
+                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        }
+    }
+}
+
+/// Validates a full 40-character lowercase hexadecimal Git commit SHA.
+#[must_use]
+pub fn is_valid_source_commit(commit: &str) -> bool {
+    commit.len() == 40
+        && commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Builds the strict Apple Developer ID designated requirement for `identifier` and
@@ -286,6 +341,10 @@ pub struct AppSignOrder {
     pub helpers: Vec<ApprovedHelper>,
     /// Expected `CFBundleIdentifier`; must match `bundle.bundle_id()`.
     pub expected_bundle_id: String,
+    /// Immutable release semantic version; must match `CFBundleShortVersionString` in `Info.plist`.
+    pub release_version: String,
+    /// Immutable 40-character lowercase Git commit SHA; must match `bundle.source_commit_plist_key()`.
+    pub source_commit: String,
     /// Immutable unsigned input ZIP reference in the node's in-bucket.
     pub input: InputArchive,
     /// Hub-chosen output object key in the node's out-bucket.
@@ -296,15 +355,23 @@ impl AppSignOrder {
     /// Validates static policy invariants before downloading or executing any tool.
     ///
     /// # Errors
-    /// Returns a human-readable diagnostic when the order violates the closed app/helper policy
-    /// or archive size bounds.
+    /// Returns a human-readable diagnostic when the order violates the closed app/helper policy,
+    /// release metadata invariants, or archive size bounds.
     pub fn validate(&self) -> Result<(), String> {
         let want_id = self.bundle.bundle_id();
         if self.expected_bundle_id != want_id {
             return Err(format!(
-                "expected_bundle_id {:?} does not match approved bundle {:?} ({want_id})",
-                self.expected_bundle_id, self.bundle
+                "expected_bundle_id does not match approved bundle {:?} ({want_id})",
+                self.bundle
             ));
+        }
+        if !is_valid_release_version(&self.release_version) {
+            return Err("release_version must be a valid semantic version".into());
+        }
+        if !is_valid_source_commit(&self.source_commit) {
+            return Err(
+                "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
+            );
         }
         if self.input.bytes == 0 || self.input.bytes > MAX_ARCHIVE_BYTES {
             return Err(format!(
@@ -364,12 +431,15 @@ mod tests {
     use super::*;
 
     const SAMPLE_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const SAMPLE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
     fn station_order() -> AppSignOrder {
         AppSignOrder {
             bundle: ApprovedBundle::Station,
             helpers: Vec::new(),
             expected_bundle_id: "com.nckrtl.conn-server".into(),
+            release_version: "1.2.3".into(),
+            source_commit: SAMPLE_COMMIT.into(),
             input: InputArchive {
                 object: ObjectKey::parse("sign-in-00000001").expect("valid key"),
                 sha256: Sha256Hex::parse(SAMPLE_SHA).expect("valid sha"),
@@ -385,6 +455,16 @@ mod tests {
             ApprovedBundle::Station.designated_requirement(),
             r#"anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
         );
+        assert_eq!(
+            ApprovedBundle::Station.source_commit_plist_key(),
+            "ConnServerCommit"
+        );
+        assert_eq!(
+            ApprovedBundle::ConnGpui.source_commit_plist_key(),
+            "OrbitSourceCommit"
+        );
+        assert!(ApprovedBundle::Station.is_release_signing_enabled());
+        assert!(!ApprovedBundle::ConnGpui.is_release_signing_enabled());
     }
 
     #[test]
@@ -402,24 +482,35 @@ mod tests {
                 ApprovedHelper::ConnDatabaseHelper,
             ],
             expected_bundle_id: "com.nckrtl.conn".into(),
+            release_version: "0.2.0-rc.1".into(),
             ..station_order()
         };
         conn.validate().expect("conn_gpui order valid");
-
-        let orbit = AppSignOrder {
-            bundle: ApprovedBundle::Orbit,
-            helpers: vec![ApprovedHelper::OrbitAgent],
-            expected_bundle_id: "dev.hardimpact.orbit".into(),
-            ..station_order()
-        };
-        orbit.validate().expect("orbit order valid");
     }
 
     #[test]
-    fn rejects_mismatched_bundle_id_disallowed_helpers_duplicates_and_bad_sizes() {
+    fn rejects_mismatched_bundle_id_bad_release_metadata_disallowed_helpers_duplicates_and_bad_sizes()
+     {
         let mut wrong_id = station_order();
         wrong_id.expected_bundle_id = "com.nckrtl.conn".into();
         assert!(wrong_id.validate().is_err());
+
+        for bad_version in ["", "1.2", "01.2.3", "1.2.3-", "1.2.3+meta", "v1.2.3"] {
+            let mut order = station_order();
+            order.release_version = bad_version.into();
+            assert!(order.validate().is_err(), "bad version {bad_version:?}");
+        }
+
+        for bad_commit in [
+            "",
+            "abc1234",
+            "0123456789ABCDEF0123456789abcdef01234567",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            let mut order = station_order();
+            order.source_commit = bad_commit.into();
+            assert!(order.validate().is_err(), "bad commit {bad_commit:?}");
+        }
 
         let mut bad_helper = station_order();
         bad_helper.helpers = vec![ApprovedHelper::ConnBrowserPanel];
@@ -446,10 +537,31 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_fields_bad_digests_and_bad_object_keys() {
+    fn rejects_out_of_scope_bundles_unknown_fields_bad_digests_and_bad_object_keys() {
+        for out_of_scope in ["conn", "orbit"] {
+            let wire = json!({
+                "bundle": out_of_scope,
+                "expected_bundle_id": "com.nckrtl.conn",
+                "release_version": "1.0.0",
+                "source_commit": SAMPLE_COMMIT,
+                "input": {
+                    "object": "sign-in-00000001",
+                    "sha256": SAMPLE_SHA,
+                    "bytes": 100
+                },
+                "output_object": "sign-out-0000001"
+            });
+            assert!(
+                serde_json::from_value::<AppSignOrder>(wire).is_err(),
+                "bundle {out_of_scope} must be rejected"
+            );
+        }
+
         let unknown_field = json!({
             "bundle": "station",
             "expected_bundle_id": "com.nckrtl.conn-server",
+            "release_version": "1.2.3",
+            "source_commit": SAMPLE_COMMIT,
             "input": {
                 "object": "sign-in-00000001",
                 "sha256": SAMPLE_SHA,
@@ -459,6 +571,18 @@ mod tests {
             "signing_flags": "--entitlements /tmp/evil.plist"
         });
         assert!(serde_json::from_value::<AppSignOrder>(unknown_field).is_err());
+
+        let missing_metadata = json!({
+            "bundle": "station",
+            "expected_bundle_id": "com.nckrtl.conn-server",
+            "input": {
+                "object": "sign-in-00000001",
+                "sha256": SAMPLE_SHA,
+                "bytes": 100
+            },
+            "output_object": "sign-out-0000001"
+        });
+        assert!(serde_json::from_value::<AppSignOrder>(missing_metadata).is_err());
 
         assert!(Sha256Hex::parse("abc").is_none());
         assert!(Sha256Hex::parse(&"g".repeat(64)).is_none());
