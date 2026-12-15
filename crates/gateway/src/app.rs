@@ -784,6 +784,7 @@ mod tests {
                 WHEN EXISTS (SELECT 1 FROM node_removals WHERE node = NEW.node)
                 BEGIN SELECT RAISE(ABORT, 'node.removing'); END"
                 .to_owned(),
+            "DROP TABLE ci_scaleset_proofs".to_owned(),
             "DROP TABLE node_maintenance_receipts".to_owned(),
             "DROP TABLE database_user_reservations".to_owned(),
             "DROP TABLE conn_port_reservations".to_owned(),
@@ -1331,6 +1332,106 @@ mod tests {
             as_the_earlier_chain_left_it(&names[..names.len() - 1]).await;
             let err = migrate().await.unwrap_err().to_string();
             assert!(err.contains("ran 39 of the 40 earlier migrations"), "{err}");
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Upgrading an existing database installs `ci_scaleset_proofs` and its single-active index,
+    /// and subsequent startups preserve durable proof rows and admission enforcement.
+    #[test]
+    fn ci_scaleset_proofs_upgrade_preserves_durable_admission_state() {
+        const MIGRATION: &str = "2026_12_15_120000_ci_scaleset_proofs";
+        let (dir, app) = scratch("scaleset-upgrade");
+        laravel::testing::__run(app.scope(async || {
+            use crate::db::{self, scaleset};
+            use chrono::Utc;
+            use uuid::Uuid;
+
+            migrate().await.unwrap();
+            let fresh = schema().await;
+
+            // Simulate an existing post-schema database upgrading to `2026_12_15_120000_ci_scaleset_proofs`.
+            db::sql("DROP TABLE ci_scaleset_proofs")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            db::sql("DELETE FROM migrations WHERE migration = ?1")
+                .unwrap()
+                .bind(MIGRATION)
+                .statement()
+                .await
+                .unwrap();
+            assert_ne!(schema().await, fresh);
+
+            migrate().await.unwrap();
+            assert_eq!(schema().await, fresh);
+
+            let now = Utc::now();
+            let first = Uuid::new_v4();
+            let second = Uuid::new_v4();
+            for op in [first, second] {
+                db::sql(
+                    "INSERT INTO operations (id, node, kind, params, status, created_at)
+                     VALUES (?1, 'sabre', 'ci.scaleset_proof', '{}', 'running', '2026-12-15T12:00:00Z')",
+                )
+                .unwrap()
+                .bind(op.to_string())
+                .statement()
+                .await
+                .unwrap();
+            }
+
+            let record = |operation_id: Uuid, run_id: &'static str| scaleset::NewProofRecord {
+                operation_id,
+                run_id,
+                node: "sabre",
+                organization: "hardimpactdev",
+                installation_id: 1,
+                repository: "hardimpactdev/orbit",
+                repository_id: 2,
+                scale_set_name: "orbit-proof-1",
+                runner_group_id: 1,
+                owner_name: "orbit-gateway",
+                image_alias: "orbit-ci-base",
+                image_fingerprint: "deadbeef",
+            };
+
+            scaleset::insert(&record(first, "run-1"), now)
+                .await
+                .unwrap();
+            scaleset::mark_quarantined(first, false, false, "unverified cleanup", now)
+                .await
+                .unwrap();
+            let err = scaleset::insert(&record(second, "run-2"), now)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("UNIQUE constraint failed"), "{err}");
+
+            // A subsequent restart keeps the table, partial unique index, and quarantined row intact.
+            migrate().await.unwrap();
+            let preserved = scaleset::active_or_quarantined().await.unwrap().unwrap();
+            assert_eq!(preserved.operation_id, first);
+            assert_eq!(preserved.phase, scaleset::Phase::Quarantined);
+            let err = scaleset::insert(&record(second, "run-2"), now)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("UNIQUE constraint failed"), "{err}");
+
+            scaleset::mark_cleaned(first, now).await.unwrap();
+            scaleset::insert(&record(second, "run-2"), now)
+                .await
+                .unwrap();
+            assert_eq!(
+                scaleset::active_or_quarantined()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .operation_id,
+                second
+            );
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }
