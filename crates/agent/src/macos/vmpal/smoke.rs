@@ -14,7 +14,7 @@ use super::cli::VmpalCommand;
 use super::lifecycle::{Host, reconcile_orphans};
 use super::names::clone_name;
 use super::parse::parse_list;
-use super::smoke_git::smoke_model;
+use super::smoke_git::{smoke_model, smoke_routes};
 use super::system::SystemHost;
 use super::{create, destroy, guest};
 
@@ -43,13 +43,14 @@ fn clone_boot_and_destroy_a_real_template() {
             .collect()
     };
 
+    let (routes, listen) = smoke_routes();
     let params = json!({
         "instance_id": instance_id,
         "vm_template": {"name": template},
-        "conn": {"port": port, "title": "Smoke"},
+        "conn": {"listen": listen, "port": port, "title": "Smoke"},
     });
     let state = tempfile::tempdir().expect("state folder");
-    let created = create(None, state.path(), &smoke_model, &params);
+    let created = create(None, state.path(), &routes, &smoke_model, &params);
     let output = match created {
         Ok(output) => output,
         Err(error) => {
@@ -73,7 +74,13 @@ fn clone_boot_and_destroy_a_real_template() {
     );
     assert!(listed(&host).contains(&name));
 
-    destroy(None, state.path(), &json!({"instance_id": instance_id})).expect("destroy");
+    destroy(
+        None,
+        state.path(),
+        &routes,
+        &json!({"instance_id": instance_id}),
+    )
+    .expect("destroy");
     // VMPal still lists a deleted clone for a second or so: poll for up to 5 s.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while listed(&host).contains(&name) {
@@ -84,7 +91,13 @@ fn clone_boot_and_destroy_a_real_template() {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     // A second destroy is progress, not an error.
-    destroy(None, state.path(), &json!({"instance_id": instance_id})).expect("destroy again");
+    destroy(
+        None,
+        state.path(),
+        &routes,
+        &json!({"instance_id": instance_id}),
+    )
+    .expect("destroy again");
 }
 
 /// Issues a sealed admin session through `vmpal exec` and reads the server's environment through the forward.
@@ -107,12 +120,13 @@ fn conn_session_round_trips_through_a_real_clone() {
         .unwrap_or(48373);
     let instance_id = 9_100_000_000 + u64::from(std::process::id());
     let state = tempfile::tempdir().expect("state folder");
+    let (routes, listen) = smoke_routes();
     let params = json!({
         "instance_id": instance_id,
         "vm_template": {"name": template},
-        "conn": {"port": port, "title": "Smoke"},
+        "conn": {"listen": listen, "port": port, "title": "Smoke"},
     });
-    create(None, state.path(), &smoke_model, &params).expect("create");
+    create(None, state.path(), &routes, &smoke_model, &params).expect("create");
     let guest = guest(state.path(), || Ok(None));
     let seal = orbit_proto::seal::SealKey::generate();
     let issue = IssueParams {
@@ -143,6 +157,12 @@ fn conn_session_round_trips_through_a_real_clone() {
         assert!(reply.contains("environmentId"), "{reply}");
         Ok::<_, String>(())
     })();
-    destroy(None, state.path(), &json!({"instance_id": instance_id})).expect("destroy");
+    destroy(
+        None,
+        state.path(),
+        &routes,
+        &json!({"instance_id": instance_id}),
+    )
+    .expect("destroy");
     result.expect("conn round trip");
 }

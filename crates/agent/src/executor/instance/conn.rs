@@ -22,7 +22,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use orbit_agent::conn_guest::{
-    self, ENVIRONMENT_PATH, IssueParams, MAX_ANSWER, http, issue, session_id, subject, text,
+    self, ENVIRONMENT_PATH, IssueParams, MAX_ANSWER, RevokeParams, http, issue, text,
 };
 use orbit_incus::{DeviceRequest, FileOwner, FilePath, Local, LocalCommand};
 use serde::Deserialize;
@@ -52,8 +52,6 @@ const ROOT_FILE: FileOwner = FileOwner {
     gid: 0,
     mode: 0o644,
 };
-/// The scopes of the session that revokes others: the server asks `access:write` for a revoke.
-const REVOKER_SCOPES: [&str; 2] = ["access:read", "access:write"];
 
 /// The folder that holds each Instance's state folder and project mark.
 pub(super) const STATE_PARENT: &str = "/home/agent/.conn";
@@ -510,110 +508,20 @@ pub fn session_issue(ctx: &Context, params: &Value) -> Result<Value, String> {
     conn_guest::session_issue(&|args| cli(&project, &name, p.instance_id, args), &p)
 }
 
-#[derive(Debug, Deserialize)]
-struct RevokeParams {
-    instance_id: u64,
-    /// The subjects of the sessions to revoke: the Gateway knows each held session by the subject it issued it under, also
-    /// when the issue's answer was lost.
-    subjects: Vec<String>,
-}
-
-/// `conn.session_revoke`: every session under the subjects revoked through the server's HTTP API, which closes its
-/// sockets at once. A container that is gone holds none. Answers `{revoked, absent}`: the subjects whose sessions the
-/// server revoked, and those it held none of.
+/// `conn.session_revoke` ([`conn_guest::session_revoke`]) on the Instance's container. A container that is gone holds
+/// none.
 pub fn session_revoke(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: RevokeParams = parse(params)?;
-    if p.subjects.is_empty() || p.subjects.len() > 256 || !p.subjects.iter().all(|s| subject(s)) {
-        return Err("params.subjects must be 1 to 256 session subjects".into());
-    }
+    p.check()?;
     let _instance = instance_lock::hold(p.instance_id);
     let Some((project, name)) = running(ctx, p.instance_id)? else {
-        return Ok(json!({"revoked": [], "absent": p.subjects}));
+        return Ok(p.none_held());
     };
-    let list = cli(
-        &project,
-        &name,
-        p.instance_id,
-        &["auth", "session", "list", "--json"],
-    )?;
-    let sessions: Vec<Value> =
-        serde_json::from_str(&list).map_err(|e| format!("conn.revocation_failed: list: {e}"))?;
-    let targets = select(&sessions, &p.subjects)?;
-    if targets.is_empty() {
-        return Ok(json!({"revoked": [], "absent": p.subjects}));
-    }
-    let at = published(&project, &name)?;
-    let revoker_subject = format!("orbit-revoke-{}", uuid::Uuid::new_v4().simple());
-    let mut args = vec![
-        "--label",
-        "Orbit revoke",
-        "--subject",
-        revoker_subject.as_str(),
-        "--ttl",
-        "5m",
-    ];
-    for scope in REVOKER_SCOPES {
-        args.extend(["--scope", scope]);
-    }
-    let revoker = issue(&|a| cli(&project, &name, p.instance_id, a), &args)?;
-    let ids: Vec<String> = targets.iter().map(|(_, id)| id.clone()).collect();
-    let outcome = revoke_each(at, &revoker.token, &ids);
-    // The revoker ends with the call, whatever the revokes did; a failed logout leaves it to its five minutes.
-    if http(at, "POST", "/api/auth/logout", Some(&revoker.token), None).map(|(s, _)| s) != Ok(200) {
-        tracing::warn!(
-            instance = p.instance_id,
-            "conn: the revoking session did not log out; it ends in 5 minutes"
-        );
-    }
-    outcome?;
-    let revoked: Vec<&String> = p
-        .subjects
-        .iter()
-        .filter(|s| targets.iter().any(|(t, _)| t == *s))
-        .collect();
-    let absent: Vec<&String> = p.subjects.iter().filter(|s| !revoked.contains(s)).collect();
-    Ok(json!({"revoked": revoked, "absent": absent}))
-}
-
-/// The listed sessions under the subjects, as `(subject, session id)`.
-fn select(sessions: &[Value], subjects: &[String]) -> Result<Vec<(String, String)>, String> {
-    let mut out = Vec::new();
-    for s in sessions {
-        let Some(sub) = s["subject"]
-            .as_str()
-            .filter(|sub| subjects.iter().any(|w| w == sub))
-        else {
-            continue;
-        };
-        let id = s["sessionId"]
-            .as_str()
-            .filter(|i| session_id(i))
-            .ok_or("conn.revocation_failed: a listed session has no id")?;
-        out.push((sub.to_owned(), id.to_owned()));
-    }
-    Ok(out)
-}
-
-/// Revokes each session; an id the server no longer holds counts as gone.
-fn revoke_each(at: SocketAddrV4, token: &str, ids: &[String]) -> Result<(), String> {
-    for id in ids {
-        let body = json!({"sessionId": id}).to_string();
-        let (status, answer) = http(
-            at,
-            "POST",
-            "/api/auth/clients/revoke",
-            Some(token),
-            Some(&body),
-        )
-        .map_err(|e| format!("conn.revocation_failed: {e}"))?;
-        let doc: Value = serde_json::from_str(&answer).unwrap_or(Value::Null);
-        if status != 200 || doc["revoked"].as_bool().is_none() {
-            return Err(format!(
-                "conn.revocation_failed: the server answered {status} for session {id}"
-            ));
-        }
-    }
-    Ok(())
+    conn_guest::session_revoke(
+        &|args| cli(&project, &name, p.instance_id, args),
+        &|| published(&project, &name),
+        &p,
+    )
 }
 
 /// Issues a short-lived `orchestration:read` session on a running Instance's Conn Server, checks whether any enabled
@@ -695,7 +603,7 @@ fn published_address(read: &incus::ExpandedInstance) -> Option<SocketAddrV4> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
+    use orbit_agent::conn_guest::session_id;
 
     use super::*;
 
@@ -958,66 +866,5 @@ mod tests {
         }
         assert!(session_id("34b47148-e42d-4eb9-ba80-136a207be51f"));
         assert!(!session_id("--all"));
-    }
-
-    /// A one-shot server on loopback that records the request and answers `reply`.
-    fn serve(reply: &'static str) -> (SocketAddrV4, std::thread::JoinHandle<String>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
-            unreachable!()
-        };
-        let handle = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut buf = vec![0; 4096];
-            let n = s.read(&mut buf).unwrap();
-            s.write_all(reply.as_bytes()).unwrap();
-            String::from_utf8_lossy(&buf[..n]).into_owned()
-        });
-        (at, handle)
-    }
-
-    #[test]
-    fn a_revoke_sends_the_bearer_only_in_its_header_and_reads_the_servers_verdict() {
-        let id = "34b47148-e42d-4eb9-ba80-136a207be51f".to_owned();
-        let (at, seen) = serve("HTTP/1.1 200 OK\r\ncontent-length: 16\r\n\r\n{\"revoked\":true}");
-        assert_eq!(revoke_each(at, "tok-1", std::slice::from_ref(&id)), Ok(()));
-        let request = seen.join().unwrap();
-        assert!(
-            request.starts_with("POST /api/auth/clients/revoke HTTP/1.0\r\n"),
-            "{request}"
-        );
-        assert!(request.contains("Authorization: Bearer tok-1\r\n"));
-        assert!(request.ends_with(&format!("{{\"sessionId\":\"{id}\"}}")));
-
-        let (at, _) = serve("HTTP/1.1 200 OK\r\ncontent-length: 17\r\n\r\n{\"revoked\":false}");
-        assert_eq!(
-            revoke_each(at, "t", std::slice::from_ref(&id)),
-            Ok(()),
-            "a session already gone counts as gone"
-        );
-
-        let (at, _) = serve("HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\n{}");
-        let err = revoke_each(at, "secret-token", std::slice::from_ref(&id)).unwrap_err();
-        assert!(err.starts_with("conn.revocation_failed"), "{err}");
-        assert!(!err.contains("secret-token"));
-    }
-
-    #[test]
-    fn a_revoke_selects_sessions_by_the_subjects_the_gateway_issued() {
-        let listed = json!([
-            {"sessionId": "34b47148-e42d-4eb9-ba80-136a207be51f", "subject": "orbit-held-1"},
-            {"sessionId": "9354dac7-fe65-445a-ab19-958ffc2c08ce", "subject": "someone-else"},
-            {"sessionId": "6690253e-1e55-413e-b26f-600739fd1358"},
-        ]);
-        let wanted = vec!["orbit-held-1".to_owned(), "orbit-held-2".to_owned()];
-        assert_eq!(
-            select(listed.as_array().unwrap(), &wanted),
-            Ok(vec![(
-                "orbit-held-1".into(),
-                "34b47148-e42d-4eb9-ba80-136a207be51f".into()
-            )])
-        );
-        assert!(subject("orbit-held-1"));
-        assert!(!subject("-x") && !subject("A") && !subject(""));
     }
 }

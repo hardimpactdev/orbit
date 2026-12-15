@@ -43,6 +43,8 @@ pub struct MacContext {
     pub sync: Arc<MacSync>,
     /// The agent Tool's version: the `/opt/orbit-agent/<version>` folder this agent runs from.
     pub runtime_version: Option<String>,
+    /// The private routes that publish the clones' Conn Servers on the node's Orbit address.
+    pub(crate) routes: Arc<vmpal::Routes>,
 }
 
 impl MacContext {
@@ -669,11 +671,19 @@ fn dispatch_order_with(
                 })
             };
             vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
-                vmpal::create(uid, state_dir, &model, params)
+                vmpal::create(uid, state_dir, &ctx.routes, &model, params)
             })
         }
-        action::INSTANCE_DESTROY => vmpal_result(run_id, ctx, kind, params, vmpal::destroy),
+        action::INSTANCE_DESTROY => {
+            vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
+                vmpal::destroy(uid, state_dir, &ctx.routes, params)
+            })
+        }
         action::CONN_SESSION_ISSUE => match conn_session_issue(ctx, params) {
+            Ok(output) => ActionResult::success(run_id, output),
+            Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
+        },
+        action::CONN_SESSION_REVOKE => match vmpal::session_revoke(&conn_guest(ctx), params) {
             Ok(output) => ActionResult::success(run_id, output),
             Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
         },
@@ -821,6 +831,25 @@ pub async fn restore_ai_clones(ctx: &Arc<MacContext>) {
             tracing::warn!(%err, "could not list the VMPal clones for model forwarding")
         }
         Err(err) => tracing::warn!(%err, "listing the VMPal clones for model forwarding panicked"),
+    }
+}
+
+/// Publishes the private Conn routes of the clones this Mac's records trust, and closes routes whose clone is gone.
+/// Runs at startup and then on every tick, so a route whose guest or tunnel is not up yet opens once it is.
+pub async fn reconcile_conn_routes(ctx: &Arc<MacContext>) {
+    let ctx = Arc::clone(ctx);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let run_as =
+            vmpal_run_as(ctx.primary_user.as_deref()).map_err(|e| e.message().to_owned())?;
+        vmpal::recover_routes(run_as, Path::new(&ctx.state_dir), &ctx.routes)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "could not list the VMPal clones for their Conn routes")
+        }
+        Err(err) => tracing::warn!(%err, "reconciling the Conn routes panicked"),
     }
 }
 
@@ -1208,6 +1237,7 @@ mod tests {
             primary_user: None,
             started_at: Utc::now(),
             runtime_version: None,
+            routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
         }
     }
 
