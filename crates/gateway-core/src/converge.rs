@@ -19,7 +19,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 use orbit_proto::firewall::{FirewallState, TransportPorts};
 use orbit_proto::{
     Heartbeat, InstallOutcome, ROLES,
-    state::{DesiredTool, KernelObservation, NodeState, STATE_FRESH_SECS},
+    state::{
+        DesiredTool, DnsObservation, KernelObservation, NodeState, STATE_FRESH_SECS,
+        TimeObservation,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,7 +62,7 @@ impl NodeStates {
         }
     }
 
-    /// Stores every report, returning whether the kernel facts or reboot marker changed.
+    /// Stores every report, returning whether the reboot marker or kernel/time/DNS facts changed.
     pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) -> bool {
         let state = Arc::new(state);
         let previous = self
@@ -75,6 +78,14 @@ impl NodeStates {
                 .and_then(|(report, _)| report.kernel.as_ref())
                 .map(KernelObservation::facts)
                 != state.kernel.as_ref().map(KernelObservation::facts)
+            || previous
+                .and_then(|(report, _)| report.time.as_ref())
+                .map(TimeObservation::facts)
+                != state.time.as_ref().map(TimeObservation::facts)
+            || previous
+                .and_then(|(report, _)| report.dns.as_ref())
+                .map(DnsObservation::facts)
+                != state.dns.as_ref().map(DnsObservation::facts)
     }
 
     /// Projects a converge receipt without making a journal replay look like a new observation.
@@ -142,6 +153,22 @@ pub fn kernel_observation<'a>(
 ) -> Option<&'a KernelObservation> {
     report
         .kernel
+        .as_ref()
+        .filter(|_| node.agent && node.platform == "linux")
+}
+
+/// Only a managed Linux node can supply time synchronization facts for a node view or Doctor read.
+pub fn time_observation<'a>(node: &db::Node, report: &'a NodeState) -> Option<&'a TimeObservation> {
+    report
+        .time
+        .as_ref()
+        .filter(|_| node.agent && node.platform == "linux")
+}
+
+/// Only a managed Linux node can supply public DNS upstream facts for a node view or Doctor read.
+pub fn dns_observation<'a>(node: &db::Node, report: &'a NodeState) -> Option<&'a DnsObservation> {
+    report
+        .dns
         .as_ref()
         .filter(|_| node.agent && node.platform == "linux")
 }
@@ -676,6 +703,8 @@ mod tests {
             fleet_root_ca_sha256: None,
             reboot_required: false,
             kernel: None,
+            time: None,
+            dns: None,
             wireguard_peer: None,
             instance_power: Default::default(),
             node: "n1".into(),

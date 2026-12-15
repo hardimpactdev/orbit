@@ -89,6 +89,9 @@ fn normalize(schema: &mut Value) {
     if let Some(Value::Object(properties)) = object.get_mut("properties") {
         properties.values_mut().for_each(normalize);
     }
+    if let Some(variants) = object.shift_remove("anyOf") {
+        object.insert("oneOf".into(), variants);
+    }
     if let Some(Value::Array(variants)) = object.get_mut("oneOf") {
         variants.iter_mut().for_each(normalize);
     }
@@ -100,11 +103,24 @@ fn normalize(schema: &mut Value) {
         && WIDTH_FORMATS.contains(&format)
     {
         let unsigned = format.starts_with("uint");
+        let max_width = match format {
+            "uint8" => Some(u64::from(u8::MAX)),
+            "uint16" => Some(u64::from(u16::MAX)),
+            "uint32" => Some(u64::from(u32::MAX)),
+            _ => None,
+        };
         object.shift_remove("format");
         if unsigned && object.get("minimum") == Some(&Value::from(0)) {
             object.shift_remove("minimum");
         }
+        if let Some(limit) = max_width
+            && object.get("maximum") == Some(&Value::from(limit))
+        {
+            object.shift_remove("maximum");
+        }
     }
+    // Reader-side `#[serde(default)]` values are not wire facts under `Contract::Serialize`.
+    object.shift_remove("default");
     order_keys(object);
 }
 

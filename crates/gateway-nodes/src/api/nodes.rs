@@ -81,6 +81,8 @@ pub(super) fn view(
         "health": converge::health(liveness, &items),
         "reboot_required": fresh.map(|(report, _)| report.reboot_required),
         "kernel": fresh.and_then(|(report, _)| converge::kernel_observation(&n, report)),
+        "time": fresh.and_then(|(report, _)| converge::time_observation(&n, report)),
+        "dns": fresh.and_then(|(report, _)| converge::dns_observation(&n, report)),
         "agent": liveness.agent_json(),
         "last_seen": state.presence.last_seen(&n.name),
         "version": n.version,

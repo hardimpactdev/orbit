@@ -75,6 +75,8 @@ impl MacContext {
             fleet_root_ca_sha256: None,
             reboot_required: false,
             kernel: None,
+            time: None,
+            dns: None,
             node: self.node.clone(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
