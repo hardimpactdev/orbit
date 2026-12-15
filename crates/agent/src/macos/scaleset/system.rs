@@ -2419,256 +2419,69 @@ fn restore_writable_dir_fd_nofollow(dir_fd: RawFd, depth: usize) {
     }
 }
 
-/// Checks whether a canonical process working directory `path` lies at or beneath any of `roots`
-/// on a path-component boundary (so `/tmp/jobs` matches `/tmp/jobs/slot-0` but not `/tmp/jobs2`).
+/// Verified identity snapshot of a single local process, inspected strictly by PID without
+/// enumerating unrelated processes or reading any process environment.
 #[cfg(test)]
-pub(crate) fn macos_path_within_roots(path: &[u8], roots: &[Vec<u8>]) -> bool {
-    roots.iter().any(|root| {
-        let trimmed = root.strip_suffix(b"/").unwrap_or(root.as_slice());
-        !trimmed.is_empty()
-            && (path == trimmed
-                || (path.starts_with(trimmed) && path.get(trimmed.len()) == Some(&b'/')))
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalPidIdentity {
+    pub pid: u32,
+    pub pgid: i32,
+    pub ruid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub is_zombie: bool,
+    pub start_time: u64,
 }
 
-/// Parses an Apple XNU `KERN_PROCARGS2` buffer (`argc`, `exec_path`, alignment NULs, `argc`
-/// NUL-terminated `argv` entries, then NUL-terminated `envp` entries) and returns whether any
-/// `envp` entry begins with one of `env_prefixes`.
 #[cfg(test)]
-pub(crate) fn parse_macos_procargs2_env_matches(buf: &[u8], env_prefixes: &[Vec<u8>]) -> bool {
-    let argc_len = std::mem::size_of::<libc::c_int>();
-    let Some(argc_bytes) = buf.get(..argc_len) else {
-        return false;
-    };
-    let Ok(argc_arr): Result<[u8; std::mem::size_of::<libc::c_int>()], _> = argc_bytes.try_into()
-    else {
-        return false;
-    };
-    let argc_raw = libc::c_int::from_ne_bytes(argc_arr);
-    let Ok(argc) = usize::try_from(argc_raw) else {
-        return false;
-    };
-
-    let mut pos = argc_len;
-    // Skip `exec_path` up to its NUL terminator, then any alignment NUL padding.
-    let Some(exec_nul) = buf.get(pos..).and_then(|s| s.iter().position(|&b| b == 0)) else {
-        return false;
-    };
-    pos += exec_nul + 1;
-    while pos < buf.len() && buf[pos] == 0 {
-        pos += 1;
+impl LocalPidIdentity {
+    pub(crate) fn is_owned_by(&self, uid: u32) -> bool {
+        self.ruid == uid && self.euid == uid && self.suid == uid
     }
-
-    // Skip `argc` NUL-terminated `argv` strings.
-    for _ in 0..argc {
-        let Some(arg_nul) = buf.get(pos..).and_then(|s| s.iter().position(|&b| b == 0)) else {
-            return false;
-        };
-        pos += arg_nul + 1;
-    }
-
-    // Remaining NUL-terminated entries (if not omitted by XNU `cs_restricted`) are `envp`.
-    let Some(env_region) = buf.get(pos..) else {
-        return false;
-    };
-    for entry in env_region.split(|&b| b == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        if env_prefixes
-            .iter()
-            .any(|prefix| entry.starts_with(prefix.as_slice()))
-        {
-            return true;
-        }
-    }
-    false
 }
 
-/// Scans real local macOS processes owned by the current test user and scoped to `jobs_roots`
-/// (matched via SIP-immune `PROC_PIDVNODEPATHINFO` cwd OR `KERN_PROCARGS2` `ORBIT_CI_WORK_DIR=`)
-/// whose PGID is outside `allowed_pgids`.
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) fn inspect_macos_test_scoped_processes(
-    jobs_roots: &std::collections::HashSet<PathBuf>,
-    allowed_pgids: &[i32],
-) -> RunnerProcessesState {
-    // Per Apple XNU `bsd/sys/proc_info.h`: `PROC_UID_ONLY == 4`.
-    const PROC_UID_ONLY: u32 = 4;
-
-    if jobs_roots.is_empty() {
-        return RunnerProcessesState::None;
-    }
-    let my_uid = effective_uid();
-    let self_pid = std::process::id();
-    let root_paths: Vec<Vec<u8>> = jobs_roots
-        .iter()
-        .map(|root| root.as_os_str().as_bytes().to_vec())
-        .collect();
-    let env_markers: Vec<Vec<u8>> = jobs_roots
-        .iter()
-        .map(|root| format!("ORBIT_CI_WORK_DIR={}/", root.display()).into_bytes())
-        .collect();
-
-    let list_uid_pids = |buf: Option<&mut [i32]>| -> (i32, i32) {
-        let pid_size = std::mem::size_of::<libc::pid_t>();
-        let (ptr_arg, bytes_arg) = match buf {
-            None => (ptr::null_mut(), 0),
-            Some(slice) => {
-                let Some(buf_bytes) = slice
-                    .len()
-                    .checked_mul(pid_size)
-                    .and_then(|bytes| libc::c_int::try_from(bytes).ok())
-                else {
-                    return (-1, libc::EOVERFLOW);
-                };
-                (slice.as_mut_ptr().cast::<libc::c_void>(), buf_bytes)
-            }
-        };
-        clear_errno();
-        // SAFETY: `proc_listpids` writes at most `bytes_arg` bytes into `ptr_arg` and returns a
-        // byte count (unlike `proc_listallpids`, which divides by `sizeof(int)`).
-        let bytes_ret = unsafe { libc::proc_listpids(PROC_UID_ONLY, my_uid, ptr_arg, bytes_arg) };
-        if bytes_ret <= 0 {
-            let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            return (bytes_ret, err);
-        }
-        let pid_size_i32 = libc::c_int::try_from(pid_size).unwrap_or(4);
-        (bytes_ret / pid_size_i32, 0)
-    };
-
-    let pids = match list_pids_bounded(
-        "proc_listpids(PROC_UID_ONLY)",
-        LibprocLimits::all_default(),
-        || list_uid_pids(None),
-        |buf| list_uid_pids(Some(buf)),
-    ) {
-        ListPidsOutcome::Pids(pids) => pids,
-        ListPidsOutcome::EmptyOrError { retval, errno } => {
-            return RunnerProcessesState::Uncertain(format!(
-                "proc_listpids(PROC_UID_ONLY, {my_uid}) returned {retval} (errno {errno})"
-            ));
-        }
-        ListPidsOutcome::Uncertain(detail) => return RunnerProcessesState::Uncertain(detail),
-    };
-
-    for pid in pids {
-        if pid <= 0 || u32::try_from(pid).ok() == Some(self_pid) {
-            continue;
-        }
-        let Some((pgid, status)) = macos_pid_short_pgid_status(pid) else {
-            continue;
-        };
-        if status == MACOS_SZOMB {
-            continue;
-        }
-        let belongs_to_test = macos_pid_cwd_within_roots(pid, &root_paths)
-            || macos_pid_env_matches(pid, &env_markers);
-        if !belongs_to_test {
-            continue;
-        }
-        let accounted = i32::try_from(pgid)
-            .ok()
-            .is_some_and(|pg| pg > 1 && allowed_pgids.contains(&pg));
-        if !accounted {
-            return RunnerProcessesState::SomeAlive;
-        }
-    }
-    RunnerProcessesState::None
-}
-
-#[cfg(all(test, target_os = "macos"))]
-fn macos_pid_short_pgid_status(pid: i32) -> Option<(u32, u32)> {
-    let info_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdshortinfo>()).ok()?;
-    let mut info = MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
-    clear_errno();
-    // SAFETY: `info` has size `info_size` matching `PROC_PIDT_SHORTBSDINFO`; `arg = 1` includes
-    // zombies per XNU `bsd/kern/proc_info.c:proc_pidinfo`.
-    let got = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDT_SHORTBSDINFO,
-            1,
-            info.as_mut_ptr().cast::<libc::c_void>(),
-            info_size,
-        )
-    };
-    if got < info_size {
+/// Inspects a single known local process by PID (`DarwinLibproc::proc_bsdinfo` on macOS,
+/// `/proc/<pid>/stat` + `/proc/<pid>/status` on Linux). Never enumerates processes and never reads
+/// any process environment (`KERN_PROCARGS2` or `/proc/*/environ`).
+#[cfg(test)]
+pub(crate) fn inspect_local_pid_identity(pid: u32) -> Option<LocalPidIdentity> {
+    if pid <= 1 {
         return None;
     }
-    // SAFETY: `proc_pidinfo` initialized `info` (`got >= info_size`).
-    let info = unsafe { info.assume_init() };
-    Some((info.pbsi_pgid, info.pbsi_status))
-}
-
-#[cfg(all(test, target_os = "macos"))]
-fn macos_pid_cwd_within_roots(pid: i32, roots: &[Vec<u8>]) -> bool {
-    let Ok(info_size) = libc::c_int::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>())
-    else {
-        return false;
-    };
-    let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
-    clear_errno();
-    // SAFETY: `info` has size `info_size` matching `PROC_PIDVNODEPATHINFO`.
-    let got = unsafe {
-        libc::proc_pidinfo(
+    #[cfg(target_os = "macos")]
+    {
+        let pid_i32 = libc::c_int::try_from(pid).ok()?;
+        let info = DarwinLibproc.proc_bsdinfo(pid_i32).ok()?;
+        let pgid = i32::try_from(info.pgid).ok()?;
+        Some(LocalPidIdentity {
             pid,
-            libc::PROC_PIDVNODEPATHINFO,
-            0,
-            info.as_mut_ptr().cast::<libc::c_void>(),
-            info_size,
-        )
-    };
-    if got < info_size {
-        return false;
+            pgid,
+            ruid: info.ruid,
+            euid: info.uid,
+            suid: info.svuid,
+            is_zombie: info.status == MACOS_SZOMB,
+            start_time: info.start_time_usec,
+        })
     }
-    // SAFETY: `proc_pidinfo` initialized `info` (`got >= info_size`).
-    let info = unsafe { info.assume_init() };
-    let path_ptr = info.pvi_cdir.vip_path.as_ptr().cast::<u8>();
-    // SAFETY: `vip_path` is a contiguous `[[c_char; 32]; 32]` initialized byte array.
-    let path_bytes = unsafe {
-        std::slice::from_raw_parts(path_ptr, std::mem::size_of_val(&info.pvi_cdir.vip_path))
-    };
-    let nul = path_bytes
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(path_bytes.len());
-    macos_path_within_roots(&path_bytes[..nul], roots)
-}
-
-#[cfg(all(test, target_os = "macos"))]
-fn macos_pid_env_matches(pid: i32, env_prefixes: &[Vec<u8>]) -> bool {
-    let mut mib: [libc::c_int; 3] = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    let mut len: libc::size_t = 0;
-    // SAFETY: querying required `KERN_PROCARGS2` buffer length with null `oldp`.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            ptr::null_mut(),
-            &raw mut len,
-            ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || len == 0 || len > 1024 * 1024 {
-        return false;
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let parsed = parse_linux_stat(&stat)?;
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let (ruid, euid, suid) = parse_linux_status_uids(&status)?;
+        Some(LocalPidIdentity {
+            pid,
+            pgid: parsed.pgrp,
+            ruid,
+            euid,
+            suid,
+            is_zombie: parsed.state == 'Z',
+            start_time: parsed.starttime,
+        })
     }
-    let mut buf = vec![0_u8; len];
-    // SAFETY: `buf` has capacity `len` and `len` is updated with bytes written.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr().cast::<libc::c_void>(),
-            &raw mut len,
-            ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
-        return false;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
     }
-    buf.truncate(len);
-    parse_macos_procargs2_env_matches(&buf, env_prefixes)
 }

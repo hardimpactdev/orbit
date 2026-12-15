@@ -3,12 +3,15 @@
 //! `O_NOFOLLOW` filesystem operations.
 
 use std::collections::HashSet;
+use std::ffi::CString;
 use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::{self, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,22 +29,28 @@ use super::policy::{
 };
 use super::runtime::NativeRunner;
 use super::state::{DurableStore, LedgerRecord, SlotRecord};
-#[cfg(target_os = "macos")]
-use super::system::inspect_macos_test_scoped_processes;
 use super::system::{
-    LIBPROC_MAX_PIDS, LibprocLimits, MACOS_SZOMB, MacosBsdInfo, MacosPidInfoError, MacosProcOps,
-    SystemHost, acquire_local_host_lock, effective_uid, inspect_local_pgid,
-    inspect_local_pgid_live, inspect_macos_pgid_owners_with, inspect_macos_runner_processes_with,
-    local_path_exists, local_process_start_time, local_slot_dir_is_empty, macos_path_within_roots,
-    parse_macos_procargs2_env_matches, prepare_local_job_dirs, remove_local_job_dir,
-    restore_writable_tree_nofollow, signal_local_pgid, spawn_local_unix_runner,
-    verify_local_entrypoint, verify_local_jobs_root, verify_local_runner_source,
+    LIBPROC_MAX_PIDS, LibprocLimits, LocalPidIdentity, MACOS_SZOMB, MacosBsdInfo,
+    MacosPidInfoError, MacosProcOps, SystemHost, acquire_local_host_lock, effective_uid,
+    inspect_local_pgid, inspect_local_pgid_live, inspect_local_pid_identity,
+    inspect_macos_pgid_owners_with, inspect_macos_runner_processes_with, local_path_exists,
+    local_process_start_time, local_slot_dir_is_empty, prepare_local_job_dirs,
+    remove_local_job_dir, restore_writable_tree_nofollow, signal_local_pgid,
+    spawn_local_unix_runner, verify_local_entrypoint, verify_local_jobs_root,
+    verify_local_runner_source,
 };
 use super::types::{
     CancelOutcome, JobAssignment, JobDirs, JobTimeouts, MACOS_BOOTSTRAP_CONTRACT,
     ProtectedJitConfig, RUNNER_UID, RUNNER_USER, ScalesetError, SlotId, SlotRecoveryOutcome,
     SlotStatus, TimeoutBounds,
 };
+
+#[derive(Clone, Copy)]
+struct TrackedSpawnedPgid {
+    pid: u32,
+    pgid: i32,
+    start_time: Option<u64>,
+}
 
 #[derive(Clone)]
 struct FakeHostState {
@@ -56,7 +65,8 @@ struct FakeHostState {
     force_inspect_state: Option<ProcessGroupState>,
     force_post_reap_inspect_state: Option<ProcessGroupState>,
     force_runner_processes_state: Option<RunnerProcessesState>,
-    seen_jobs_roots: HashSet<PathBuf>,
+    tracked_spawned_pgids: Vec<TrackedSpawnedPgid>,
+    tracked_detached_helpers: Vec<Arc<DetachedHelperTracker>>,
     signaled_pgids: Vec<(i32, ProcessSignal)>,
 }
 
@@ -96,10 +106,22 @@ impl OfflineUnixHost {
                 force_inspect_state: None,
                 force_post_reap_inspect_state: None,
                 force_runner_processes_state: None,
-                seen_jobs_roots: HashSet::new(),
+                tracked_spawned_pgids: Vec::new(),
+                tracked_detached_helpers: Vec::new(),
                 signaled_pgids: Vec::new(),
             })),
         }
+    }
+
+    fn create_detached_helper(&self, root: &Path, label: &str) -> DetachedHelperGuard {
+        let uid = self.inner.lock().expect("fake host lock").real_process_uid;
+        let guard = DetachedHelperGuard::new(root, label, uid);
+        self.inner
+            .lock()
+            .expect("fake host lock")
+            .tracked_detached_helpers
+            .push(guard.tracker());
+        guard
     }
 
     fn mutate(&self, f: impl FnOnce(&mut FakeHostState)) {
@@ -168,11 +190,6 @@ impl Host for OfflineUnixHost {
         runner_source_dir: &Path,
         _account: &RunnerAccount,
     ) -> Result<JobDirs, String> {
-        self.inner
-            .lock()
-            .expect("fake host lock")
-            .seen_jobs_roots
-            .insert(jobs_root.to_path_buf());
         prepare_local_job_dirs(jobs_root, slot, run_id, runner_source_dir, None, false)
     }
 
@@ -186,7 +203,18 @@ impl Host for OfflineUnixHost {
         {
             return Err(io::Error::other(err));
         }
-        spawn_local_unix_runner(spec, false)
+        let spawned = spawn_local_unix_runner(spec, false)?;
+        let start_time = local_process_start_time(spawned.pid);
+        self.inner
+            .lock()
+            .expect("fake host lock")
+            .tracked_spawned_pgids
+            .push(TrackedSpawnedPgid {
+                pid: spawned.pid,
+                pgid: spawned.pgid,
+                start_time,
+            });
+        Ok(spawned)
     }
 
     fn process_start_time(&self, pid: u32) -> Option<u64> {
@@ -259,7 +287,15 @@ impl Host for OfflineUnixHost {
         if let Some(state) = forced_post {
             return state;
         }
-        inspect_local_pgid(pgid, real_uid, expected_leader)
+        let state = inspect_local_pgid(pgid, real_uid, expected_leader);
+        if state == ProcessGroupState::Absent {
+            self.inner
+                .lock()
+                .expect("fake host lock")
+                .tracked_spawned_pgids
+                .retain(|tracked| tracked.pgid != pgid);
+        }
+        state
     }
 
     fn inspect_runner_processes(
@@ -267,17 +303,51 @@ impl Host for OfflineUnixHost {
         _expected_uid: u32,
         allowed_pgids: &[i32],
     ) -> RunnerProcessesState {
-        let (forced, roots) = {
+        let (forced, real_uid, detached_helpers, spawned_pgids) = {
             let guard = self.inner.lock().expect("fake host lock");
             (
                 guard.force_runner_processes_state.clone(),
-                guard.seen_jobs_roots.clone(),
+                guard.real_process_uid,
+                guard.tracked_detached_helpers.clone(),
+                guard.tracked_spawned_pgids.clone(),
             )
         };
         if let Some(forced) = forced {
             return forced;
         }
-        inspect_test_scoped_processes(&roots, allowed_pgids)
+        // 1. Check fixture-registered detached helpers via kernel `flock` + verified single-PID
+        //    identity (survives `job_dir` cleanup and never inspects unrelated processes or envs).
+        for helper in &detached_helpers {
+            if helper.is_unaccounted_alive(allowed_pgids) {
+                return RunnerProcessesState::SomeAlive;
+            }
+        }
+        // 2. Check fixture-spawned runner PGIDs outside `allowed_pgids` (pruning absent PGIDs so
+        //    reused PGIDs from completed runs are never misattributed).
+        let mut absent_pgids = Vec::new();
+        for tracked in &spawned_pgids {
+            if allowed_pgids.contains(&tracked.pgid) {
+                continue;
+            }
+            let expected_leader = tracked.start_time.map(|st| (tracked.pid, st));
+            match inspect_local_pgid(tracked.pgid, real_uid, expected_leader) {
+                ProcessGroupState::Absent => absent_pgids.push(tracked.pgid),
+                ProcessGroupState::OwnedAlive | ProcessGroupState::OwnedZombieOnly => {
+                    return RunnerProcessesState::SomeAlive;
+                }
+                ProcessGroupState::Uncertain(detail) => {
+                    return RunnerProcessesState::Uncertain(detail);
+                }
+            }
+        }
+        if !absent_pgids.is_empty() {
+            self.inner
+                .lock()
+                .expect("fake host lock")
+                .tracked_spawned_pgids
+                .retain(|tracked| !absent_pgids.contains(&tracked.pgid));
+        }
+        RunnerProcessesState::None
     }
 
     fn remove_job_dir(&self, path: &Path) -> Result<(), String> {
@@ -331,60 +401,549 @@ impl Drop for TestTempDir {
     }
 }
 
-/// Kills a detached test helper process recorded in `pid_file` on drop (including unwind),
-/// preventing orphan helper processes from outliving a panicked test.
-struct PidFileKillGuard(PathBuf);
+/// Positive lifetime identity for a fixture-owned process. Required before any signal is ever sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerifiedProcessIdentity {
+    pid: u32,
+    pgid: i32,
+    uid: u32,
+    start_time: u64,
+}
 
-impl Drop for PidFileKillGuard {
-    fn drop(&mut self) {
-        let Ok(raw) = fs::read_to_string(&self.0) else {
-            return;
-        };
-        let Ok(pid) = raw.trim().parse::<i32>() else {
-            return;
-        };
-        if pid > 1 {
-            // SAFETY: terminating our own detached test helper process created in this test.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-            let _ = wait_until_pid_absent(pid, Duration::from_secs(2));
+impl VerifiedProcessIdentity {
+    fn matches_local(&self, actual: LocalPidIdentity) -> bool {
+        actual.pid == self.pid
+            && actual.pgid == self.pgid
+            && actual.is_owned_by(self.uid)
+            && actual.start_time == self.start_time
+    }
+}
+
+/// Outcome of attempting to signal a process only after positive lifetime identity verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifiedSignalOutcome {
+    Signaled,
+    AlreadyAbsent,
+    RefusedIdentityMismatch,
+}
+
+/// Sends `SIGKILL` to `expected.pid` ONLY when a single-PID OS inspection positively confirms
+/// that the live process still matches `(pid, pgid, uid, start_time)`. Never signals zombies,
+/// recycled PIDs, or unrelated processes.
+fn signal_if_identity_matches(expected: VerifiedProcessIdentity) -> VerifiedSignalOutcome {
+    if expected.pid <= 1 || expected.pgid <= 1 {
+        return VerifiedSignalOutcome::RefusedIdentityMismatch;
+    }
+    let Some(actual) = inspect_local_pid_identity(expected.pid) else {
+        return VerifiedSignalOutcome::AlreadyAbsent;
+    };
+    if !expected.matches_local(actual) {
+        return VerifiedSignalOutcome::RefusedIdentityMismatch;
+    }
+    if actual.is_zombie {
+        return VerifiedSignalOutcome::AlreadyAbsent;
+    }
+    let Ok(pid_i32) = libc::pid_t::try_from(expected.pid) else {
+        return VerifiedSignalOutcome::RefusedIdentityMismatch;
+    };
+    // SAFETY: `pid_i32 > 1` was positively verified to match `(pid, pgid, uid, start_time)`.
+    let rc = unsafe { libc::kill(pid_i32, libc::SIGKILL) };
+    if rc == 0 {
+        VerifiedSignalOutcome::Signaled
+    } else if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        VerifiedSignalOutcome::AlreadyAbsent
+    } else {
+        VerifiedSignalOutcome::RefusedIdentityMismatch
+    }
+}
+
+/// Waits bounded until the exact `(pid, pgid, uid, start_time)` process is no longer live.
+/// Returns `true` immediately if the PID disappears or is recycled to a different process identity.
+fn wait_until_identity_absent(expected: VerifiedProcessIdentity, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match inspect_local_pid_identity(expected.pid) {
+            None => return true,
+            Some(actual) if !expected.matches_local(actual) => return true,
+            Some(_) => {}
         }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+static DETACHED_HELPER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn create_fifo_0600(path: &Path) -> io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in fifo path"))?;
+    // SAFETY: `c_path` is a valid NUL-terminated path for `mkfifo`.
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Shared fixture-scoped positive ownership tracker for one detached (`setsid`) test helper.
+///
+/// Liveness is proven by an exclusive kernel `flock(LOCK_EX)` held by the helper on a private
+/// `alive.lock` file outside `jobs_root` (surviving `job_dir` deletion). Identity is bound to a
+/// unique per-fixture token plus pinned single-PID OS `(pid, pgid, uid, start_time)` metadata so a
+/// stale or mutated identity file can never target an unrelated or recycled PID.
+struct DetachedHelperTracker {
+    alive_lock_path: PathBuf,
+    stop_flag_path: PathBuf,
+    identity_path: PathBuf,
+    spawn_script_path: PathBuf,
+    expected_token: String,
+    expected_uid: u32,
+    pinned_identity: Mutex<Option<VerifiedProcessIdentity>>,
+    teardown_runs: AtomicUsize,
+    fallback_signals_sent: AtomicUsize,
+}
+
+impl DetachedHelperTracker {
+    /// Probes whether the detached helper currently holds its exclusive kernel `flock(LOCK_EX)` on
+    /// `alive.lock` using a non-blocking shared lock (`LOCK_SH | LOCK_NB`), so concurrent test
+    /// threads never collide with each other's probes.
+    fn is_alive_lock_held(&self) -> bool {
+        let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .open(&self.alive_lock_path)
+        else {
+            return false;
+        };
+        // SAFETY: `file` is a valid open descriptor for `flock`.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        if rc == 0 {
+            return false;
+        }
+        io::Error::last_os_error()
+            .raw_os_error()
+            .is_some_and(|err| err == libc::EWOULDBLOCK || err == libc::EAGAIN)
+    }
+
+    fn parse_identity_file(&self) -> Option<(u32, i32)> {
+        let raw = fs::read_to_string(&self.identity_path).ok()?;
+        let mut token = None;
+        let mut pid = None;
+        let mut pgid = None;
+        for line in raw.lines() {
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
+            match key {
+                "token" => token = Some(val.trim()),
+                "pid" => pid = val.trim().parse::<u32>().ok(),
+                "pgid" => pgid = val.trim().parse::<i32>().ok(),
+                _ => {}
+            }
+        }
+        if token != Some(self.expected_token.as_str()) {
+            return None;
+        }
+        let pid = pid?;
+        let pgid = pgid?;
+        if pid <= 1 || pgid <= 1 || i32::try_from(pid).ok() != Some(pgid) {
+            return None;
+        }
+        Some((pid, pgid))
+    }
+
+    /// Returns the helper's positively verified lifetime identity ONLY when `alive.lock` is held,
+    /// the fixture token matches, and single-PID OS inspection confirms `(pid, pgid, uid, start_time)`.
+    /// Once pinned, the identity is immutable so mutating `identity.txt` cannot retarget the guard.
+    fn verify_live_identity(&self) -> Option<VerifiedProcessIdentity> {
+        if !self.is_alive_lock_held() {
+            return None;
+        }
+        let mut pinned_guard = self
+            .pinned_identity
+            .lock()
+            .expect("detached helper identity lock");
+        if let Some(pinned) = *pinned_guard {
+            let actual = inspect_local_pid_identity(pinned.pid)?;
+            if !actual.is_zombie && pinned.matches_local(actual) && self.is_alive_lock_held() {
+                return Some(pinned);
+            }
+            return None;
+        }
+        let (pid, pgid) = self.parse_identity_file()?;
+        let actual = inspect_local_pid_identity(pid)?;
+        if actual.is_zombie || !actual.is_owned_by(self.expected_uid) || actual.pgid != pgid {
+            return None;
+        }
+        // Re-check kernel lock after inspecting PID to close any exit+recycle window.
+        if !self.is_alive_lock_held() {
+            return None;
+        }
+        let verified = VerifiedProcessIdentity {
+            pid,
+            pgid,
+            uid: self.expected_uid,
+            start_time: actual.start_time,
+        };
+        *pinned_guard = Some(verified);
+        Some(verified)
+    }
+
+    /// Returns `true` when this fixture's detached helper is alive and not accounted for by
+    /// `allowed_pgids`. Never inspects unrelated processes or any process environment.
+    fn is_unaccounted_alive(&self, allowed_pgids: &[i32]) -> bool {
+        if !self.is_alive_lock_held() {
+            return false;
+        }
+        match self.verify_live_identity() {
+            Some(id) => !allowed_pgids.contains(&id.pgid),
+            // Kernel lock is actively held (e.g. startup window before atomic `identity.txt`
+            // rename): fail closed as unaccounted alive.
+            None => true,
+        }
+    }
+
+    fn teardown_runs(&self) -> usize {
+        self.teardown_runs.load(Ordering::Acquire)
+    }
+
+    fn fallback_signals_sent(&self) -> usize {
+        self.fallback_signals_sent.load(Ordering::Acquire)
+    }
+}
+
+/// Panic-safe cooperative teardown guard for a fixture-scoped detached (`setsid`) helper process.
+///
+/// Replaces bare mutable PID-file killing with:
+/// 1. Cooperative bounded shutdown over a fixture-private FIFO (`O_CLOEXEC` held only by the
+///    test) + stop flag so both normal teardown and panic unwind terminate the helper cleanly
+///    without sending `SIGKILL`.
+/// 2. Strict disarm after explicit teardown so `Drop` never issues duplicate teardown/signals.
+/// 3. Kernel `flock` + pinned `(pid, pgid, uid, start_time)` verification before any emergency
+///    fallback signal, refusing stale/mismatched/recycled PID files.
+struct DetachedHelperGuard {
+    tracker: Arc<DetachedHelperTracker>,
+    stop_fifo: Option<fs::File>,
+    disarmed: bool,
+}
+
+impl DetachedHelperGuard {
+    fn new(root: &Path, label: &str, expected_uid: u32) -> Self {
+        let seq = DETACHED_HELPER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = root.join("detached-helpers").join(format!("{label}-{seq}"));
+        fs::create_dir_all(&dir).expect("create detached helper dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .expect("chmod detached helper dir");
+
+        let alive_lock_path = dir.join("alive.lock");
+        let lock_file = fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&alive_lock_path)
+            .expect("create alive.lock");
+        drop(lock_file);
+
+        let stop_fifo_path = dir.join("stop.fifo");
+        create_fifo_0600(&stop_fifo_path).expect("create stop.fifo");
+        // Keep a single `O_CLOEXEC` read-write descriptor in the test process so the helper's
+        // `O_RDONLY | O_NONBLOCK` select blocks until `stop_and_wait` or `Drop` writes & closes it.
+        let stop_fifo = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&stop_fifo_path)
+            .expect("open stop.fifo");
+
+        let stop_flag_path = dir.join("stop.flag");
+        let identity_path = dir.join("identity.txt");
+        let token = format!("orbit-detached-{}-{seq}", std::process::id());
+
+        let py_path = dir.join("helper.py");
+        fs::write(
+            &py_path,
+            r#"import errno, fcntl, os, select, sys, time
+
+lock_path, stop_fifo, stop_flag, id_path, token, max_secs = sys.argv[1:7]
+if os.getpid() != os.getpgrp():
+    os.setsid()
+os.chdir("/")
+lock_fd = os.open(lock_path, os.O_RDWR)
+fcntl.flock(lock_fd, fcntl.LOCK_EX)
+stop_fd = os.open(stop_fifo, os.O_RDONLY | os.O_NONBLOCK)
+
+if os.path.exists(stop_flag):
+    os._exit(0)
+
+pid = os.getpid()
+pgid = os.getpgrp()
+tmp_path = id_path + ".tmp"
+with open(tmp_path, "w") as f:
+    f.write(f"token={token}\npid={pid}\npgid={pgid}\n")
+    f.flush()
+os.replace(tmp_path, id_path)
+
+deadline = time.monotonic() + float(max_secs)
+while not os.path.exists(stop_flag):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        break
+    try:
+        readable, _, _ = select.select([stop_fd], [], [], remaining)
+    except OSError as exc:
+        if exc.errno == errno.EINTR:
+            continue
+        break
+    if readable:
+        try:
+            os.read(stop_fd, 64)
+            break
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                continue
+            break
+os._exit(0)
+"#,
+        )
+        .expect("write helper.py");
+        fs::set_permissions(&py_path, fs::Permissions::from_mode(0o600)).expect("chmod helper.py");
+
+        let pl_path = dir.join("helper.pl");
+        fs::write(
+            &pl_path,
+            r#"use strict;
+use warnings;
+use POSIX qw(setsid _exit EAGAIN EWOULDBLOCK EINTR);
+use Fcntl qw(:DEFAULT :flock);
+use Time::HiRes qw(time);
+
+my ($lock_path, $stop_fifo, $stop_flag, $id_path, $token, $max_secs) = @ARGV;
+if ($$ != getpgrp(0)) {
+    POSIX::setsid() >= 0 or die "setsid: $!";
+}
+chdir("/") or die "chdir: $!";
+sysopen(my $lock_fh, $lock_path, O_RDWR) or die "open lock: $!";
+flock($lock_fh, LOCK_EX) or die "flock: $!";
+sysopen(my $stop_fh, $stop_fifo, O_RDONLY | O_NONBLOCK) or die "open fifo: $!";
+
+POSIX::_exit(0) if -e $stop_flag;
+
+my $pid = $$;
+my $pgid = getpgrp(0);
+my $tmp_path = "$id_path.tmp";
+open(my $id_fh, ">", $tmp_path) or die "open tmp: $!";
+print {$id_fh} "token=$token\npid=$pid\npgid=$pgid\n";
+close($id_fh) or die "close tmp: $!";
+rename($tmp_path, $id_path) or die "rename: $!";
+
+my $deadline = time() + $max_secs;
+while (!-e $stop_flag) {
+    my $rem = $deadline - time();
+    last if $rem <= 0;
+    my $rin = '';
+    vec($rin, fileno($stop_fh), 1) = 1;
+    my $n = select($rin, undef, undef, $rem);
+    if ($n < 0) {
+        next if $! == EINTR;
+        last;
+    }
+    if ($n > 0) {
+        my $buf = '';
+        my $r = sysread($stop_fh, $buf, 64);
+        if (!defined($r) && ($! == EAGAIN || $! == EWOULDBLOCK || $! == EINTR)) {
+            next;
+        }
+        last;
+    }
+}
+POSIX::_exit(0);
+"#,
+        )
+        .expect("write helper.pl");
+        fs::set_permissions(&pl_path, fs::Permissions::from_mode(0o600)).expect("chmod helper.pl");
+
+        let spawn_script_path = dir.join("spawn-detached.sh");
+        let args = [
+            sh_single_quote(&alive_lock_path.to_string_lossy()),
+            sh_single_quote(&stop_fifo_path.to_string_lossy()),
+            sh_single_quote(&stop_flag_path.to_string_lossy()),
+            sh_single_quote(&identity_path.to_string_lossy()),
+            sh_single_quote(&token),
+            "'30'".to_owned(),
+        ]
+        .join(" ");
+        let spawn_script = format!(
+            "#!/bin/sh\nset -eu\nif command -v python3 >/dev/null 2>&1; then\n    exec python3 {} {args}\nelse\n    exec perl {} {args}\nfi\n",
+            sh_single_quote(&py_path.to_string_lossy()),
+            sh_single_quote(&pl_path.to_string_lossy()),
+        );
+        fs::write(&spawn_script_path, spawn_script).expect("write spawn-detached.sh");
+        fs::set_permissions(&spawn_script_path, fs::Permissions::from_mode(0o700))
+            .expect("chmod spawn-detached.sh");
+
+        let tracker = Arc::new(DetachedHelperTracker {
+            alive_lock_path,
+            stop_flag_path,
+            identity_path,
+            spawn_script_path,
+            expected_token: token,
+            expected_uid,
+            pinned_identity: Mutex::new(None),
+            teardown_runs: AtomicUsize::new(0),
+            fallback_signals_sent: AtomicUsize::new(0),
+        });
+
+        Self {
+            tracker,
+            stop_fifo: Some(stop_fifo),
+            disarmed: false,
+        }
+    }
+
+    fn tracker(&self) -> Arc<DetachedHelperTracker> {
+        Arc::clone(&self.tracker)
+    }
+
+    fn identity_path(&self) -> &Path {
+        &self.tracker.identity_path
+    }
+
+    fn alive_lock_path(&self) -> &Path {
+        &self.tracker.alive_lock_path
+    }
+
+    fn expected_token(&self) -> &str {
+        &self.tracker.expected_token
+    }
+
+    fn is_alive(&self) -> bool {
+        self.tracker.is_alive_lock_held()
+    }
+
+    fn is_disarmed(&self) -> bool {
+        self.disarmed
+    }
+
+    fn verify_identity(&self) -> Option<VerifiedProcessIdentity> {
+        self.tracker.verify_live_identity()
+    }
+
+    fn teardown_runs(&self) -> usize {
+        self.tracker.teardown_runs()
+    }
+
+    fn fallback_signals_sent(&self) -> usize {
+        self.tracker.fallback_signals_sent()
+    }
+
+    /// Shell snippet that launches the detached `setsid` helper in the background and waits
+    /// bounded until it has acquired `alive.lock`, opened `stop.fifo`, and published its identity.
+    fn spawn_and_wait_ready_shell_cmd(&self, close_stdio: bool) -> String {
+        let redir = if close_stdio {
+            "</dev/null >/dev/null 2>&1 &"
+        } else {
+            "</dev/null &"
+        };
+        let script = sh_single_quote(&self.tracker.spawn_script_path.to_string_lossy());
+        let id_path = sh_single_quote(&self.tracker.identity_path.to_string_lossy());
+        format!(
+            "{script} {redir}\n_i=0\nwhile [ ! -s {id_path} ] && [ \"$_i\" -lt 500 ]; do sleep 0.01; _i=$((_i + 1)); done\n[ -s {id_path} ]"
+        )
+    }
+
+    /// Cooperatively stops the detached helper within `timeout`, falling back to a single
+    /// identity-verified `SIGKILL` only if the kernel lock remains held and `(pid, pgid, uid,
+    /// start_time)` positively matches. Always disarms this guard on completion so `Drop` is a
+    /// strict no-op.
+    fn stop_and_wait(&mut self, timeout: Duration) -> Result<(), String> {
+        if self.disarmed {
+            return Ok(());
+        }
+        self.tracker.teardown_runs.fetch_add(1, Ordering::AcqRel);
+        let verified = self.tracker.verify_live_identity();
+
+        let _ = fs::write(&self.tracker.stop_flag_path, b"stop\n");
+        if let Some(mut fifo) = self.stop_fifo.take() {
+            let _ = fifo.write_all(b"stop\n");
+            drop(fifo);
+        }
+
+        let deadline = Instant::now() + timeout;
+        while self.tracker.is_alive_lock_held() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        if !self.tracker.is_alive_lock_held() {
+            if let Some(id) = verified {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let _ = wait_until_identity_absent(id, remaining.max(Duration::from_millis(200)));
+            }
+            self.disarmed = true;
+            return Ok(());
+        }
+
+        // Cooperative teardown timed out while the kernel lock is STILL held. Never signal unless
+        // positive lifetime identity `(pid, pgid, uid, start_time)` still matches.
+        if let Some(id) = verified
+            && self.tracker.is_alive_lock_held()
+            && signal_if_identity_matches(id) == VerifiedSignalOutcome::Signaled
+        {
+            self.tracker
+                .fallback_signals_sent
+                .fetch_add(1, Ordering::AcqRel);
+            let kill_deadline = Instant::now() + Duration::from_secs(2);
+            while self.tracker.is_alive_lock_held() && Instant::now() < kill_deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = wait_until_identity_absent(id, Duration::from_secs(1));
+        }
+
+        self.disarmed = true;
+        if self.tracker.is_alive_lock_held() {
+            Err("detached helper alive.lock still held after bounded teardown".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for DetachedHelperGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let _ = self.stop_and_wait(Duration::from_secs(2));
     }
 }
 
 /// Kills and reaps a directly spawned test helper [`std::process::Child`] on drop.
 struct ChildKillGuard(std::process::Child);
 
-impl Drop for ChildKillGuard {
-    fn drop(&mut self) {
+impl ChildKillGuard {
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.0.try_wait(), Ok(None))
+    }
+
+    fn stop_and_reap(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
-/// Portable POSIX/macOS shell snippet spawning a new-session (`setsid`) detached `sleep 30`
-/// helper that writes its PID to `pid_file` before sleeping.
-fn detached_setsid_shell_cmd(pid_file: &Path, close_stdio: bool) -> String {
-    let redir = if close_stdio {
-        "</dev/null >/dev/null 2>&1 &"
-    } else {
-        "</dev/null &"
-    };
-    let path = pid_file.display();
-    format!(
-        r#"if command -v setsid >/dev/null 2>&1; then
-    setsid sh -c 'echo $$ > "{path}"; exec sleep 30' {redir}
-elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import os, time
-os.setsid()
-with open("{path}", "w") as f:
-    f.write(str(os.getpid()))
-time.sleep(30)' {redir}
-else
-    perl -MPOSIX=setsid -e 'POSIX::setsid(); open(my $fh, ">", "{path}") or die; print $fh $$; close($fh); sleep 30;' {redir}
-fi"#
-    )
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        self.stop_and_reap();
+    }
 }
 
 fn host_lock_path(root: &Path) -> PathBuf {
@@ -1873,26 +2432,23 @@ fn starting_and_corrupt_quarantine_cannot_clear_on_same_boot_without_positive_ab
 fn escaped_pipe_holder_is_bounded_and_durably_quarantines_slot() {
     let tmp = TestTempDir::new();
     let root = tmp.path().to_path_buf();
-    let escaped_pid_file = root.join("escaped-holder.pid");
-    let _escaped_guard = PidFileKillGuard(escaped_pid_file.clone());
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    let mut escaped = host.create_detached_helper(&root, "escaped-pipe");
 
     // Spawn a descendant in a NEW session (`setsid`) so it escapes the job's process group while
-    // intentionally keeping stdout open (`sleep 30`).
-    let spawn_detached = detached_setsid_shell_cmd(&escaped_pid_file, false);
+    // intentionally keeping stdout open (`close_stdio: false`).
+    let spawn_detached = escaped.spawn_and_wait_ready_shell_cmd(false);
     let script_body = format!(
         r#"#!/bin/sh
 set -eu
 IFS= read -r _jit
 {spawn_detached}
-while [ ! -s "{pid_file}" ]; do sleep 0.01; done
 echo "leader-exiting-with-escaped-pipe-holder"
 exit 0
 "#,
-        pid_file = escaped_pid_file.display(),
     );
     let script = write_script(&root, "escaped_pipe.sh", &script_body);
     let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
-    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
     let runner = NativeRunner::with_host(
         &root.join("state"),
         test_config(&root, script, source),
@@ -1927,22 +2483,29 @@ exit 0
         runner.status().get(SlotId::Slot0),
         SlotStatus::Quarantined { .. }
     ));
+    let escaped_id = escaped
+        .verify_identity()
+        .expect("escaped pipe holder must still be alive with verified identity");
+    assert!(
+        host.signaled_pgids()
+            .iter()
+            .all(|&(pgid, _)| pgid != escaped_id.pgid),
+        "must never signal unknown escaped pgid {}: {:?}",
+        escaped_id.pgid,
+        host.signaled_pgids()
+    );
 
-    // Same-boot quarantine clear MUST be refused while escaped process exists (no positive proof).
-    host.mutate(|s| s.force_runner_processes_state = Some(RunnerProcessesState::SomeAlive));
+    // Same-boot quarantine clear MUST be refused while the real escaped helper is alive.
     assert!(runner.try_clear_quarantine(SlotId::Slot0).is_err());
 
-    // Clean up our escaped test helper process so the test leaves zero stray processes.
-    let escaped_pid: i32 = fs::read_to_string(&escaped_pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: terminating our own test helper process created in this test.
-    unsafe {
-        libc::kill(escaped_pid, libc::SIGKILL);
-    }
-    let _ = wait_until_pid_absent(escaped_pid, Duration::from_secs(2));
+    // Cooperatively stop the escaped helper and disarm the guard before drop.
+    escaped
+        .stop_and_wait(Duration::from_secs(2))
+        .expect("cooperatively stop escaped pipe holder");
+    assert!(escaped.is_disarmed());
+    assert_eq!(escaped.fallback_signals_sent(), 0);
+    runner.try_clear_quarantine(SlotId::Slot0).unwrap();
+    assert_eq!(runner.status().free_count(), 2);
 }
 
 #[test]
@@ -2197,88 +2760,6 @@ exit 0
     assert!(!root.join("jobs/slot-1/run-stage-1").exists());
     assert!(!root.join("jobs/slot-0/run-stage-2").exists());
     assert!(!root.join("jobs/slot-1/run-stage-2").exists());
-}
-
-/// Scans real local Unix processes launched under this test's `jobs_root` (identified by inherited
-/// `ORBIT_CI_WORK_DIR=<jobs_root>/` in `/proc/<pid>/environ`, which survives `setsid` + closed
-/// pipes) whose PGID is NOT in `allowed_pgids`.
-#[cfg(target_os = "linux")]
-fn inspect_test_scoped_processes(
-    jobs_roots: &HashSet<PathBuf>,
-    allowed_pgids: &[i32],
-) -> RunnerProcessesState {
-    if jobs_roots.is_empty() {
-        return RunnerProcessesState::None;
-    }
-    let markers: Vec<Vec<u8>> = jobs_roots
-        .iter()
-        .map(|root| format!("ORBIT_CI_WORK_DIR={}/", root.display()).into_bytes())
-        .collect();
-    let self_pid = std::process::id();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return RunnerProcessesState::Uncertain("cannot read /proc".into());
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        let Ok(pid) = name_str.parse::<u32>() else {
-            continue;
-        };
-        if pid == self_pid {
-            continue;
-        }
-        let proc_dir = entry.path();
-        let Ok(environ) = fs::read(proc_dir.join("environ")) else {
-            continue;
-        };
-        let belongs_to_test = environ.split(|&b| b == 0).any(|entry_bytes| {
-            markers
-                .iter()
-                .any(|prefix| entry_bytes.starts_with(prefix.as_slice()))
-        });
-        if !belongs_to_test {
-            continue;
-        }
-        let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) else {
-            continue;
-        };
-        let Some(close) = stat.rfind(')') else {
-            continue;
-        };
-        let mut fields = stat[close + 1..].trim_start().split_ascii_whitespace();
-        let Some(state) = fields.next().and_then(|s| s.chars().next()) else {
-            continue;
-        };
-        let _ppid = fields.next();
-        let Some(pgrp) = fields.next().and_then(|s| s.parse::<i32>().ok()) else {
-            continue;
-        };
-        if state == 'Z' {
-            continue;
-        }
-        if !allowed_pgids.contains(&pgrp) {
-            return RunnerProcessesState::SomeAlive;
-        }
-    }
-    RunnerProcessesState::None
-}
-
-#[cfg(target_os = "macos")]
-fn inspect_test_scoped_processes(
-    jobs_roots: &HashSet<PathBuf>,
-    allowed_pgids: &[i32],
-) -> RunnerProcessesState {
-    inspect_macos_test_scoped_processes(jobs_roots, allowed_pgids)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn inspect_test_scoped_processes(
-    _jobs_roots: &HashSet<PathBuf>,
-    _allowed_pgids: &[i32],
-) -> RunnerProcessesState {
-    RunnerProcessesState::Uncertain("unsupported OS for test-scoped process scan".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -2703,26 +3184,23 @@ fn darwin_libproc_bounded_retry_on_truncation_overflow_and_zero_return_fails_clo
 fn fully_detached_setsid_with_closed_pipes_quarantines_without_signalling_unknown_pid() {
     let tmp = TestTempDir::new();
     let root = tmp.path().to_path_buf();
-    let detached_pid_file = root.join("detached-closed-pipes.pid");
-    let _detached_guard = PidFileKillGuard(detached_pid_file.clone());
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    let mut detached = host.create_detached_helper(&root, "detached-closed");
 
     // Spawn a fully detached `setsid` descendant that ALSO closes stdin, stdout, and stderr
     // (`</dev/null >/dev/null 2>&1`), so both PGID teardown and pipe-EOF checks look clean.
-    let spawn_detached = detached_setsid_shell_cmd(&detached_pid_file, true);
+    let spawn_detached = detached.spawn_and_wait_ready_shell_cmd(true);
     let script_body = format!(
         r#"#!/bin/sh
 set -eu
 IFS= read -r _jit
 {spawn_detached}
-while [ ! -s "{pid_file}" ]; do sleep 0.01; done
 echo "leader-exited-cleanly-with-detached-daemon"
 exit 0
 "#,
-        pid_file = detached_pid_file.display(),
     );
     let script = write_script(&root, "detached_closed.sh", &script_body);
     let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
-    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
     let runner = NativeRunner::with_host(
         &root.join("state"),
         test_config(&root, script, source),
@@ -2743,21 +3221,21 @@ exit 0
         SlotStatus::Quarantined { .. }
     ));
 
-    let detached_pid: i32 = fs::read_to_string(&detached_pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let detached_id = detached
+        .verify_identity()
+        .expect("unknown detached helper must still be alive with verified identity");
     // Must NEVER signal the unknown detached PID; it must still be alive.
     assert!(
-        pid_exists(detached_pid),
-        "unknown detached pid {detached_pid} must not be signalled"
+        detached.is_alive(),
+        "unknown detached pid {} must not be signalled",
+        detached_id.pid
     );
     assert!(
         host.signaled_pgids()
             .iter()
-            .all(|&(pgid, _)| pgid != detached_pid),
-        "must never signal unknown detached pgid {detached_pid}: {:?}",
+            .all(|&(pgid, _)| pgid != detached_id.pgid),
+        "must never signal unknown detached pgid {}: {:?}",
+        detached_id.pgid,
         host.signaled_pgids()
     );
 
@@ -2765,12 +3243,12 @@ exit 0
     let clear_err = runner.try_clear_quarantine(SlotId::Slot0).unwrap_err();
     assert_eq!(clear_err.code(), "ci.runner_cleanup_unverified");
 
-    // Once the detached process exits, positive host-wide absence allows safe recovery.
-    // SAFETY: cleaning up our own test helper process created in this test.
-    unsafe {
-        libc::kill(detached_pid, libc::SIGKILL);
-    }
-    assert!(wait_until_pid_absent(detached_pid, Duration::from_secs(2)));
+    // Once the detached process stops cooperatively, positive absence allows safe recovery.
+    detached
+        .stop_and_wait(Duration::from_secs(2))
+        .expect("cooperatively stop detached helper");
+    assert!(detached.is_disarmed());
+    assert_eq!(detached.fallback_signals_sent(), 0);
     runner.try_clear_quarantine(SlotId::Slot0).unwrap();
     assert_eq!(runner.status().free_count(), 2);
 
@@ -2812,18 +3290,17 @@ fn overlapping_trusted_jobs_conservatively_quarantine_ambiguous_detached_setsid(
     let root = tmp.path().to_path_buf();
     let gate_dir = root.join("overlap-detached-gates");
     fs::create_dir_all(&gate_dir).unwrap();
-    let detached_pid_file = gate_dir.join("detached-a.pid");
-    let _detached_guard = PidFileKillGuard(detached_pid_file.clone());
     let release_b = gate_dir.join("release-b");
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    let mut detached = host.create_detached_helper(&root, "overlap-detached-a");
 
-    let spawn_detached = detached_setsid_shell_cmd(&detached_pid_file, true);
+    let spawn_detached = detached.spawn_and_wait_ready_shell_cmd(true);
     let script_body = format!(
         r#"#!/bin/sh
 set -eu
 IFS= read -r _jit
 if [ "$ORBIT_CI_RUN_ID" = "run-det-a" ]; then
 {spawn_detached}
-    while [ ! -s "{pid_file}" ]; do sleep 0.01; done
     touch "{gate}/ready-a"
     while [ ! -f "{gate}/ready-b" ]; do sleep 0.02; done
     exit 0
@@ -2834,13 +3311,11 @@ else
     exit 0
 fi
 "#,
-        pid_file = detached_pid_file.display(),
         gate = gate_dir.display(),
         release_b = release_b.display(),
     );
     let script = write_script(&root, "overlap_detached.sh", &script_body);
     let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
-    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
     let runner = Arc::new(NativeRunner::with_host(
         &root.join("state"),
         test_config(&root, script, source),
@@ -2871,15 +3346,13 @@ fi
     assert_eq!(runner.status().active_count(), 1);
     assert_eq!(runner.status().quarantined_count(), 1);
 
-    let detached_pid: i32 = fs::read_to_string(&detached_pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(pid_exists(detached_pid));
+    let detached_id = detached
+        .verify_identity()
+        .expect("detached helper alive with verified identity");
+    assert!(detached.is_alive());
 
     // Release Job B while the unknown detached process is STILL alive: conservative accounting
-    // refuses to free Job B's ambiguous slot either and never signals `detached_pid`.
+    // refuses to free Job B's ambiguous slot either and never signals `detached_id.pgid`.
     fs::write(&release_b, b"go").unwrap();
     let err_b = t_b.join().unwrap().unwrap_err();
     assert_eq!(err_b.code(), "ci.runner_cleanup_unverified");
@@ -2890,21 +3363,22 @@ fi
     assert!(
         host.signaled_pgids()
             .iter()
-            .all(|&(pgid, _)| pgid != detached_pid),
-        "must never signal unknown detached pgid {detached_pid}: {:?}",
+            .all(|&(pgid, _)| pgid != detached_id.pgid),
+        "must never signal unknown detached pgid {}: {:?}",
+        detached_id.pgid,
         host.signaled_pgids()
     );
 
-    // Neither slot can clear quarantine while `detached_pid` is alive.
+    // Neither slot can clear quarantine while the detached helper is alive.
     assert!(runner.try_clear_quarantine(slot_a).is_err());
     assert!(runner.try_clear_quarantine(slot_b).is_err());
 
-    // Once `detached_pid` is terminated, both slots recover cleanly.
-    // SAFETY: cleaning up our own test helper process created in this test.
-    unsafe {
-        libc::kill(detached_pid, libc::SIGKILL);
-    }
-    assert!(wait_until_pid_absent(detached_pid, Duration::from_secs(2)));
+    // Once the detached helper stops cooperatively, both slots recover cleanly.
+    detached
+        .stop_and_wait(Duration::from_secs(2))
+        .expect("cooperatively stop overlap detached helper");
+    assert!(detached.is_disarmed());
+    assert_eq!(detached.fallback_signals_sent(), 0);
     runner.try_clear_quarantine(slot_a).unwrap();
     runner.try_clear_quarantine(slot_b).unwrap();
     assert_eq!(runner.status().free_count(), 2);
@@ -2914,28 +3388,26 @@ fi
 fn failed_quarantine_persistence_leaving_active_record_recovers_fail_closed_without_signalling() {
     let tmp = TestTempDir::new();
     let root = tmp.path().to_path_buf();
-    let detached_pid_file = root.join("persist-fail-detached.pid");
-    let _detached_guard = PidFileKillGuard(detached_pid_file.clone());
     let gate_dir = root.join("persist-gates");
     fs::create_dir_all(&gate_dir).unwrap();
     let ready = gate_dir.join("ready");
     let release = gate_dir.join("release");
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    let mut detached = host.create_detached_helper(&root, "persist-fail-detached");
 
     // Case 1: `slots/` becomes read-only (`0500`) after `Active` is persisted, so
     // `save_slot(Quarantined)` fails leaving `SlotRecord::Active` on disk while `orders/` records
     // `Finished { cleanup_verified: false }`.
-    let spawn_detached = detached_setsid_shell_cmd(&detached_pid_file, true);
+    let spawn_detached = detached.spawn_and_wait_ready_shell_cmd(true);
     let script_body = format!(
         r#"#!/bin/sh
 set -eu
 IFS= read -r _jit
 {spawn_detached}
-while [ ! -s "{pid_file}" ]; do sleep 0.01; done
 touch "{ready}"
 while [ ! -f "{release}" ]; do sleep 0.02; done
 exit 0
 "#,
-        pid_file = detached_pid_file.display(),
         ready = ready.display(),
         release = release.display(),
     );
@@ -2943,7 +3415,6 @@ exit 0
     let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
     let state_dir = root.join("state-persist-fail");
     let slots_dir = state_dir.join("scaleset/slots");
-    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
 
     {
         let runner = Arc::new(NativeRunner::with_host(
@@ -3009,17 +3480,12 @@ exit 0
     );
     assert!(restarted.try_clear_quarantine(SlotId::Slot0).is_err());
 
-    // Kill the detached helper process; now safe recovery clears quarantine cleanly.
-    let detached_pid: i32 = fs::read_to_string(&detached_pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: cleaning up our own test helper process created in this test.
-    unsafe {
-        libc::kill(detached_pid, libc::SIGKILL);
-    }
-    assert!(wait_until_pid_absent(detached_pid, Duration::from_secs(2)));
+    // Stop the detached helper cooperatively and disarm the guard; safe recovery now clears cleanly.
+    detached
+        .stop_and_wait(Duration::from_secs(2))
+        .expect("cooperatively stop persist-fail detached helper");
+    assert!(detached.is_disarmed());
+    assert_eq!(detached.fallback_signals_sent(), 0);
     restarted.try_clear_quarantine(SlotId::Slot0).unwrap();
     assert_eq!(restarted.status().free_count(), 2);
 
@@ -3463,69 +3929,383 @@ fn darwin_zombie_only_and_eperm_signal_race_fail_closed_correctly() {
     }
 }
 
+fn spawn_controlled_sentinel(extra_env: Option<(&str, &str)>) -> ChildKillGuard {
+    use std::os::unix::process::CommandExt as _;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "exec sleep 60"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some((key, val)) = extra_env {
+        cmd.env(key, val);
+    }
+    cmd.process_group(0);
+    ChildKillGuard(cmd.spawn().expect("spawn controlled sentinel"))
+}
+
 #[test]
-fn macos_test_scoped_parsers_match_cwd_boundaries_and_procargs2_envp() {
-    let roots = vec![b"/private/var/folders/test/jobs".to_vec()];
-    assert!(macos_path_within_roots(
-        b"/private/var/folders/test/jobs",
-        &roots
-    ));
-    assert!(macos_path_within_roots(
-        b"/private/var/folders/test/jobs/slot-0/run-1/work",
-        &roots
-    ));
-    assert!(!macos_path_within_roots(
-        b"/private/var/folders/test/jobs2/slot-0/run-1/work",
-        &roots
-    ));
-    assert!(!macos_path_within_roots(
-        b"/private/var/folders/test",
-        &roots
-    ));
+fn detached_helper_guard_rejects_stale_and_mismatched_pid_file_against_controlled_sentinel() {
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
 
-    let env_prefixes = vec![b"ORBIT_CI_WORK_DIR=/private/var/folders/test/jobs/".to_vec()];
+    let mut sentinel = spawn_controlled_sentinel(None);
+    let sentinel_pid = sentinel.id();
+    let sentinel_id =
+        inspect_local_pid_identity(sentinel_pid).expect("inspect controlled sentinel identity");
+    assert!(sentinel.is_alive());
 
-    // Build a realistic XNU `KERN_PROCARGS2` payload: `argc` (i32), `exec_path`, alignment NULs,
-    // `argc` NUL-terminated `argv` strings, then `envp` strings.
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&2_i32.to_ne_bytes());
-    payload.extend_from_slice(b"/bin/sleep\0\0\0\0");
-    payload.extend_from_slice(b"sleep\x0030\0");
-    payload.extend_from_slice(b"PATH=/usr/bin:/bin\0");
-    payload
-        .extend_from_slice(b"ORBIT_CI_WORK_DIR=/private/var/folders/test/jobs/slot-0/run-1/work\0");
-    assert!(parse_macos_procargs2_env_matches(&payload, &env_prefixes));
+    // Case A: Bare mutable PID file pointing at a live controlled sentinel while `alive.lock` is
+    // NOT held -> ignored, never tracked as alive, and never signalled on teardown or drop.
+    {
+        let mut guard = host.create_detached_helper(&root, "bare-pid-file");
+        let tracker = guard.tracker();
+        fs::write(guard.identity_path(), format!("{sentinel_pid}\n")).unwrap();
+        assert!(guard.verify_identity().is_none());
+        assert_eq!(
+            host.inspect_runner_processes(RUNNER_UID, &[]),
+            RunnerProcessesState::None
+        );
+        guard.stop_and_wait(Duration::from_millis(200)).unwrap();
+        drop(guard);
+        assert_eq!(tracker.fallback_signals_sent(), 0);
+        assert!(
+            sentinel.is_alive(),
+            "bare PID file must never kill sentinel"
+        );
+    }
 
-    // SIP `omit_env_vars` truncated buffer (ends immediately after `argv`) cleanly returns `false`.
-    let mut sip_truncated = Vec::new();
-    sip_truncated.extend_from_slice(&2_i32.to_ne_bytes());
-    sip_truncated.extend_from_slice(b"/usr/bin/python3\0\0\0");
-    sip_truncated.extend_from_slice(b"python3\0-c\0");
-    assert!(!parse_macos_procargs2_env_matches(
-        &sip_truncated,
-        &env_prefixes
-    ));
+    // Case B: Stale well-formed identity file (even with matching fixture token) while
+    // `alive.lock` is NOT held -> ignored on `Drop` without explicit teardown.
+    {
+        let guard = host.create_detached_helper(&root, "stale-token-file");
+        let tracker = guard.tracker();
+        let stale = format!(
+            "token={}\npid={sentinel_pid}\npgid={}\n",
+            guard.expected_token(),
+            sentinel_id.pgid
+        );
+        fs::write(guard.identity_path(), stale).unwrap();
+        assert!(guard.verify_identity().is_none());
+        assert_eq!(
+            host.inspect_runner_processes(RUNNER_UID, &[]),
+            RunnerProcessesState::None
+        );
+        drop(guard);
+        assert_eq!(tracker.fallback_signals_sent(), 0);
+        assert!(
+            sentinel.is_alive(),
+            "stale PID file without kernel lock must never kill sentinel"
+        );
+    }
 
-    // Non-matching prefix boundary (`jobs2`) returns `false`.
-    let mut wrong_root = Vec::new();
-    wrong_root.extend_from_slice(&1_i32.to_ne_bytes());
-    wrong_root.extend_from_slice(b"/bin/sh\0\0");
-    wrong_root.extend_from_slice(b"sh\0");
-    wrong_root.extend_from_slice(
-        b"ORBIT_CI_WORK_DIR=/private/var/folders/test/jobs2/slot-0/run-1/work\0",
+    // Case C: Wrong token in identity file even while `alive.lock` IS actively held -> identity
+    // verification fails closed and teardown refuses to signal the sentinel.
+    {
+        let mut guard = host.create_detached_helper(&root, "wrong-token-held-lock");
+        let tracker = guard.tracker();
+        let held_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(guard.alive_lock_path())
+            .unwrap();
+        // SAFETY: `held_lock` is a valid open file descriptor.
+        assert_eq!(
+            unsafe { libc::flock(held_lock.as_raw_fd(), libc::LOCK_EX) },
+            0
+        );
+        fs::write(
+            guard.identity_path(),
+            format!(
+                "token=wrong-token\npid={sentinel_pid}\npgid={}\n",
+                sentinel_id.pgid
+            ),
+        )
+        .unwrap();
+        assert!(guard.verify_identity().is_none());
+        let teardown_res = guard.stop_and_wait(Duration::from_millis(50));
+        assert!(teardown_res.is_err());
+        drop(guard);
+        drop(held_lock);
+        assert_eq!(tracker.fallback_signals_sent(), 0);
+        assert!(
+            sentinel.is_alive(),
+            "wrong-token identity file must never kill sentinel"
+        );
+    }
+
+    // Case D: Direct lifetime-identity check refuses mismatched `start_time` (PID reuse) or
+    // mismatched `pgid` without ever calling `libc::kill`.
+    let recycled_start = VerifiedProcessIdentity {
+        pid: sentinel_pid,
+        pgid: sentinel_id.pgid,
+        uid: effective_uid(),
+        start_time: sentinel_id.start_time.saturating_add(1),
+    };
+    assert_eq!(
+        signal_if_identity_matches(recycled_start),
+        VerifiedSignalOutcome::RefusedIdentityMismatch
     );
-    assert!(!parse_macos_procargs2_env_matches(
-        &wrong_root,
-        &env_prefixes
-    ));
+    let wrong_pgid = VerifiedProcessIdentity {
+        pid: sentinel_pid,
+        pgid: sentinel_id.pgid.saturating_add(1),
+        uid: effective_uid(),
+        start_time: sentinel_id.start_time,
+    };
+    assert_eq!(
+        signal_if_identity_matches(wrong_pgid),
+        VerifiedSignalOutcome::RefusedIdentityMismatch
+    );
+    assert!(
+        sentinel.is_alive(),
+        "mismatched lifetime identity must never kill sentinel"
+    );
 
-    // Short / malformed / negative `argc` buffers return `false` without panicking.
-    assert!(!parse_macos_procargs2_env_matches(&[], &env_prefixes));
-    assert!(!parse_macos_procargs2_env_matches(&[1, 2], &env_prefixes));
-    assert!(!parse_macos_procargs2_env_matches(
-        &(-1_i32).to_ne_bytes(),
-        &env_prefixes
-    ));
+    // Case E: Once a real detached helper's identity is pinned, mutating `identity.txt` to point
+    // at the controlled sentinel (even with the valid token) cannot retarget the guard.
+    {
+        let mut guard = host.create_detached_helper(&root, "immutable-pin");
+        let spawn_detached = guard.spawn_and_wait_ready_shell_cmd(true);
+        let script = write_script(
+            &root,
+            "pin_helper.sh",
+            &format!("#!/bin/sh\nset -eu\nIFS= read -r _jit\n{spawn_detached}\nexit 0\n"),
+        );
+        let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+        let runner = NativeRunner::with_host(
+            &root.join("state-immutable-pin"),
+            test_config(&root, script, source),
+            host.clone(),
+        );
+        let jit = ProtectedJitConfig::try_new("jit-immutable-pin").unwrap();
+        let _ = runner
+            .execute(sample_assignment("ord-pin-1", "run-pin-1", jit))
+            .unwrap_err();
+
+        let real_id = guard
+            .verify_identity()
+            .expect("real detached helper identity pinned");
+        assert_ne!(real_id.pid, sentinel_pid);
+
+        // Tamper with `identity.txt` after pinning.
+        fs::write(
+            guard.identity_path(),
+            format!(
+                "token={}\npid={sentinel_pid}\npgid={}\n",
+                guard.expected_token(),
+                sentinel_id.pgid
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            guard.verify_identity(),
+            Some(real_id),
+            "pinned identity must remain immutable after identity file mutation"
+        );
+
+        guard.stop_and_wait(Duration::from_secs(2)).unwrap();
+        assert_eq!(guard.fallback_signals_sent(), 0);
+        assert!(
+            sentinel.is_alive(),
+            "mutated identity file after pinning must never kill sentinel"
+        );
+    }
+
+    sentinel.stop_and_reap();
+}
+
+#[test]
+fn detached_helper_guard_explicit_teardown_disarms_drop_and_panic_unwind_cleans_up() {
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+
+    // Case A: Explicit cooperative teardown disarms the guard so `Drop` is a strict no-op even if
+    // `identity.txt` is later overwritten with a live sentinel PID.
+    {
+        let mut sentinel = spawn_controlled_sentinel(None);
+        let sentinel_pid = sentinel.id();
+        let sentinel_id = inspect_local_pid_identity(sentinel_pid).unwrap();
+
+        let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        let mut guard = host.create_detached_helper(&root, "explicit-disarm");
+        let tracker = guard.tracker();
+        let spawn_detached = guard.spawn_and_wait_ready_shell_cmd(true);
+        let script = write_script(
+            &root,
+            "explicit_disarm.sh",
+            &format!("#!/bin/sh\nset -eu\nIFS= read -r _jit\n{spawn_detached}\nexit 0\n"),
+        );
+        let runner = NativeRunner::with_host(
+            &root.join("state-explicit-disarm"),
+            test_config(&root, script, source.clone()),
+            host.clone(),
+        );
+        let jit = ProtectedJitConfig::try_new("jit-explicit-disarm").unwrap();
+        let err = runner
+            .execute(sample_assignment("ord-disarm-1", "run-disarm-1", jit))
+            .unwrap_err();
+        assert_eq!(err.code(), "ci.runner_cleanup_unverified");
+        assert!(guard.is_alive());
+        assert_eq!(
+            host.inspect_runner_processes(RUNNER_UID, &[]),
+            RunnerProcessesState::SomeAlive
+        );
+
+        guard.stop_and_wait(Duration::from_secs(2)).unwrap();
+        assert!(guard.is_disarmed());
+        assert!(!guard.is_alive());
+        assert_eq!(guard.teardown_runs(), 1);
+        assert_eq!(guard.fallback_signals_sent(), 0);
+        assert_eq!(
+            host.inspect_runner_processes(RUNNER_UID, &[]),
+            RunnerProcessesState::None
+        );
+
+        // Overwrite the identity file with the sentinel PID before dropping the disarmed guard.
+        fs::write(
+            guard.identity_path(),
+            format!(
+                "token={}\npid={sentinel_pid}\npgid={}\n",
+                guard.expected_token(),
+                sentinel_id.pgid
+            ),
+        )
+        .unwrap();
+        drop(guard);
+
+        assert_eq!(
+            tracker.teardown_runs(),
+            1,
+            "disarmed guard drop must not re-run teardown"
+        );
+        assert_eq!(tracker.fallback_signals_sent(), 0);
+        assert!(
+            sentinel.is_alive(),
+            "disarmed guard drop must never disturb sentinel"
+        );
+        sentinel.stop_and_reap();
+    }
+
+    // Case B: Panic unwind before explicit teardown triggers cooperative bounded cleanup in `Drop`.
+    {
+        let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        let guard = host.create_detached_helper(&root, "panic-unwind");
+        let tracker = guard.tracker();
+        let spawn_detached = guard.spawn_and_wait_ready_shell_cmd(true);
+        let script = write_script(
+            &root,
+            "panic_unwind.sh",
+            &format!("#!/bin/sh\nset -eu\nIFS= read -r _jit\n{spawn_detached}\nexit 0\n"),
+        );
+        let runner = NativeRunner::with_host(
+            &root.join("state-panic-unwind"),
+            test_config(&root, script, source),
+            host.clone(),
+        );
+
+        let unwind_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            let jit = ProtectedJitConfig::try_new("jit-panic-unwind").unwrap();
+            let err = runner
+                .execute(sample_assignment("ord-panic-1", "run-panic-1", jit))
+                .unwrap_err();
+            assert_eq!(err.code(), "ci.runner_cleanup_unverified");
+            assert!(_guard.is_alive());
+            panic!("simulated assertion failure before explicit teardown");
+        }));
+
+        assert!(unwind_result.is_err(), "expected simulated test panic");
+        assert!(
+            !tracker.is_alive_lock_held(),
+            "panic unwind Drop must cooperatively stop detached helper"
+        );
+        assert_eq!(tracker.teardown_runs(), 1);
+        assert_eq!(tracker.fallback_signals_sent(), 0);
+        assert_eq!(
+            host.inspect_runner_processes(RUNNER_UID, &[]),
+            RunnerProcessesState::None
+        );
+    }
+}
+
+#[test]
+fn fixture_scoped_tracking_ignores_unrelated_processes_and_detects_detached_after_job_dir_cleanup()
+{
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
+    let jobs_root = root.join("jobs");
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+
+    // Spawn an unrelated same-user process whose environment intentionally carries the exact
+    // `ORBIT_CI_WORK_DIR=<jobs_root>/...` prefix that broad environment scanning used to match.
+    let fake_work_env = format!("{}/slot-0/unrelated-sentinel/work", jobs_root.display());
+    let mut unrelated = spawn_controlled_sentinel(Some(("ORBIT_CI_WORK_DIR", &fake_work_env)));
+    assert!(unrelated.is_alive());
+    assert_eq!(
+        host.inspect_runner_processes(RUNNER_UID, &[]),
+        RunnerProcessesState::None,
+        "fixture-scoped tracking must ignore unrelated same-user processes and never read their env"
+    );
+
+    // Run a job that spawns a real detached `setsid` helper (with closed stdio and `chdir("/")`).
+    let mut detached = host.create_detached_helper(&root, "post-job-dir-cleanup");
+    let spawn_detached = detached.spawn_and_wait_ready_shell_cmd(true);
+    let script = write_script(
+        &root,
+        "detached_post_cleanup.sh",
+        &format!("#!/bin/sh\nset -eu\nIFS= read -r _jit\n{spawn_detached}\nexit 0\n"),
+    );
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+    let runner = NativeRunner::with_host(
+        &root.join("state"),
+        test_config(&root, script, source),
+        host.clone(),
+    );
+
+    let jit = ProtectedJitConfig::try_new("jit-post-cleanup").unwrap();
+    let err = runner
+        .execute(sample_assignment("ord-post-dir-1", "run-post-dir-1", jit))
+        .unwrap_err();
+    assert_eq!(err.code(), "ci.runner_cleanup_unverified");
+    assert_eq!(err.quarantined_slot(), Some(SlotId::Slot0));
+
+    // Remove the job directory while the detached helper is STILL alive, simulating operator or
+    // post-run job-directory cleanup. Detached process detection MUST still hold!
+    let job_dir = jobs_root.join("slot-0/run-post-dir-1");
+    if job_dir.exists() {
+        remove_local_job_dir(&job_dir, false).unwrap();
+    }
+    assert!(
+        !job_dir.exists(),
+        "job_dir must be removed before post-cleanup check"
+    );
+    assert!(detached.is_alive());
+    assert!(detached.verify_identity().is_some());
+    assert_eq!(
+        host.inspect_runner_processes(RUNNER_UID, &[]),
+        RunnerProcessesState::SomeAlive
+    );
+    let clear_err = runner.try_clear_quarantine(SlotId::Slot0).unwrap_err();
+    assert_eq!(clear_err.code(), "ci.runner_cleanup_unverified");
+
+    // Once the detached helper stops cooperatively, quarantine clears cleanly while the unrelated
+    // same-user sentinel remains completely untouched.
+    detached.stop_and_wait(Duration::from_secs(2)).unwrap();
+    assert!(detached.is_disarmed());
+    assert_eq!(detached.fallback_signals_sent(), 0);
+    assert_eq!(
+        host.inspect_runner_processes(RUNNER_UID, &[]),
+        RunnerProcessesState::None
+    );
+    runner.try_clear_quarantine(SlotId::Slot0).unwrap();
+    assert_eq!(runner.status().free_count(), 2);
+    assert!(
+        unrelated.is_alive(),
+        "unrelated same-user sentinel must remain untouched"
+    );
+
+    unrelated.stop_and_reap();
 }
 
 #[test]
