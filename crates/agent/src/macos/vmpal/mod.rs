@@ -35,6 +35,7 @@ mod smoke;
 #[cfg(test)]
 mod smoke_git;
 mod system;
+mod tunnel;
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
@@ -52,9 +53,9 @@ pub(crate) use lifecycle::ModelFiles;
 use lifecycle::{Host, Services};
 use ports::{MIN_PORT, Ports, Reservation};
 pub(crate) use route::Routes;
-#[cfg(target_os = "macos")]
-pub(crate) use route::tunnel_admit;
 use system::SystemHost;
+#[cfg(target_os = "macos")]
+pub(crate) use tunnel::tunnel_admit;
 
 /// What the Conn relay needs of this Mac's guests, and the workspace it finds in them.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
@@ -149,12 +150,21 @@ pub(crate) fn destroy(
     )
 }
 
-/// Brings the private routes in line with this Mac's trusted records: every clone VMPal lists that holds a full
-/// reservation and is not tearing down gets its route once its Conn Server names the recorded environment inside the
-/// guest and through the forward, and a route whose clone or reservation is gone, or whose teardown began, closes. It never removes a clone or a reservation. Answers the Instances whose routes still wait.
+/// Rechecks every active private Conn route against live tunnel evidence and closes affected listeners and streams.
+/// Never acquires [`VM_OPERATIONS`] or calls VMPal, so invalidation is never blocked by long VM operations or failed
+/// inventory.
+pub(crate) fn revalidate_routes(routes: &Routes) -> Vec<u64> {
+    routes.revalidate()
+}
+
+/// Brings the private routes in line with this Mac's trusted records: active routes are rechecked against live tunnel
+/// evidence first (even when VMPal's list cannot be read), every clone VMPal lists that holds a full reservation and is
+/// not tearing down gets its route once its tunnel is verified and its Conn Server names the recorded environment
+/// inside the guest and through the forward, and a route whose clone or reservation is gone, or whose teardown began,
+/// closes. It never removes a clone or a reservation. Answers the Instances whose routes still wait.
 ///
 /// # Errors
-/// VMPal's list cannot be read; no route changes then.
+/// VMPal's list cannot be read; invalidated live routes have already been closed, and no recovery runs then.
 pub(crate) fn recover_routes(
     run_as: Option<u32>,
     state_dir: &Path,
@@ -299,6 +309,8 @@ fn releasing(
 }
 
 fn recovering(host: &dyn Host, ports: &Ports, routes: &Routes) -> Result<Vec<u64>, String> {
+    // Recheck live routes before consulting VMPal so failed inventory never keeps an invalid route open.
+    routes.revalidate();
     let clones = lifecycle::clone_instances(host)?;
     for instance in routes.instances() {
         if !clones.contains(&instance)
@@ -309,7 +321,7 @@ fn recovering(host: &dyn Host, ports: &Ports, routes: &Routes) -> Result<Vec<u64
         }
     }
     let open = routes.instances();
-    let mut waiting = Vec::new();
+    let mut candidates = Vec::new();
     for instance in clones.into_iter().filter(|id| !open.contains(id)) {
         if ports.tearing_down(instance) {
             continue;
@@ -321,6 +333,20 @@ fn recovering(host: &dyn Host, ports: &Ports, routes: &Routes) -> Result<Vec<u64
             );
             continue;
         };
+        candidates.push((instance, reservation));
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let addrs: Vec<Ipv4Addr> = candidates.iter().map(|(_, res)| res.listen).collect();
+    let admitted = routes.check_batch(&addrs);
+    let mut waiting = Vec::new();
+    for (instance, reservation) in candidates {
+        if let Some(Err(error)) = admitted.get(&reservation.listen) {
+            tracing::warn!(instance, %error, "the Conn private route waits");
+            waiting.push(instance);
+            continue;
+        }
         let recovered = lifecycle::guest_environment(host, &names::clone_name(instance), 2)
             .and_then(|inside| {
                 if inside.id == reservation.environment {
@@ -981,5 +1007,212 @@ mod tests {
         assert_eq!(restarted.instances(), [8]);
         assert_eq!(status(at8, "/api/threads", Some(HELD)), 200);
         restarted.close(8);
+    }
+
+    fn distinct_control_ip(listen: Ipv4Addr) -> Ipv4Addr {
+        let octets = listen.octets();
+        let last = if octets[3] == 2 { 1 } else { 2 };
+        Ipv4Addr::new(octets[0], octets[1], octets[2], last)
+    }
+
+    #[test]
+    fn independent_wireguard_disconnect_before_activation_cleans_up_clone_and_endpoint() {
+        use std::sync::Arc;
+
+        use super::tunnel::tests::{FakeProbe, SERVICE_ACTIVE, nc_list_fixture};
+        use super::tunnel::{HostProbe, TunnelAdmitter};
+
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let control = distinct_control_ip(listen);
+        let guest = FakeGuest::start("env-1", &[HELD]);
+        let port = guest.forward.port();
+        let at = SocketAddrV4::new(listen, port);
+
+        let probe = Arc::new(FakeProbe::healthy(listen, "utun4", control));
+        let state = tempfile::tempdir().unwrap();
+        let ports = Ports::new(state.path());
+        let host = FakeHost::with_template("mac-base");
+        let routes = Routes::with_admitter(Box::new(TunnelAdmitter::with_probe(
+            || None,
+            format!("nats://{control}:4222"),
+            Arc::clone(&probe) as Arc<dyn HostProbe>,
+        )));
+
+        // Hold succeeds while independent official WireGuard is healthy, then tunnel disconnects
+        // mid-create before activation (simulated in `model` after the VM starts).
+        let probe_for_model = Arc::clone(&probe);
+        let model = |instance| {
+            probe_for_model.state.lock().unwrap().nc_list = Ok(
+                "Available network connection services in the current set (*=enabled):\n\
+                 * (Disconnected)   11111111-2222-3333-4444-555555555555 VPN (com.wireguard.macos) \"Orbit\" [VPN:com.wireguard.macos]\n"
+                    .into(),
+            );
+            model_files(instance)
+        };
+        let environment =
+            |p| orbit_agent::conn_guest::environment(SocketAddrV4::new(Ipv4Addr::LOCALHOST, p));
+        let origin = FakeOrigin::default();
+        let services = super::lifecycle::Services {
+            model: &model,
+            environment: &environment,
+            origin: &origin,
+            owner: None,
+        };
+
+        let err = reserving(&host, &ports, &routes, &services, &order(listen, port)).unwrap_err();
+        assert!(err.message().contains("conn.listen_unavailable"), "{err:?}");
+        assert!(
+            !host.has_vm("orbit-task-7"),
+            "clone cleaned up on failed activation"
+        );
+        assert_eq!(ports.reservation(7), None, "no reservation recorded");
+        assert!(refused(at), "held endpoint released unexposed");
+        assert_eq!(routes.at(7), None);
+
+        // Once WireGuard reconnects, a fresh create succeeds through the independent path.
+        probe.state.lock().unwrap().nc_list = Ok(nc_list_fixture(SERVICE_ACTIVE));
+        let ok_model = |instance| model_files(instance);
+        let services = super::lifecycle::Services {
+            model: &ok_model,
+            environment: &environment,
+            origin: &origin,
+            owner: None,
+        };
+        reserving(&host, &ports, &routes, &services, &order(listen, port)).unwrap();
+        assert_eq!(status(at, "/api/threads", Some(HELD)), 200);
+        routes.close(7);
+    }
+
+    #[test]
+    fn live_invalidation_bypasses_vm_operations_and_failed_inventory_then_recovers_with_verified_guest()
+     {
+        use std::net::IpAddr;
+        use std::sync::{Arc, mpsc};
+
+        use super::tunnel::tests::{
+            FakeProbe, SERVICE_ACTIVE, nc_status_connected, route_get_fixture,
+        };
+        use super::tunnel::{HostProbe, TunnelAdmitter};
+
+        let Some((_, listen)) = stand_in() else {
+            return;
+        };
+        let control = distinct_control_ip(listen);
+        let guest = FakeGuest::start("env-1", &[HELD]);
+        let port = guest.forward.port();
+        let at = SocketAddrV4::new(listen, port);
+
+        let probe = Arc::new(FakeProbe::healthy(listen, "utun4", control));
+        let state = tempfile::tempdir().unwrap();
+        let ports = Ports::new(state.path());
+        let host = FakeHost::with_template("mac-base");
+        let routes = Arc::new(Routes::with_admitter(Box::new(TunnelAdmitter::with_probe(
+            || None,
+            format!("nats://{control}:4222"),
+            Arc::clone(&probe) as Arc<dyn HostProbe>,
+        ))));
+
+        let environment =
+            |p| orbit_agent::conn_guest::environment(SocketAddrV4::new(Ipv4Addr::LOCALHOST, p));
+        let origin = FakeOrigin::default();
+        let services = super::lifecycle::Services {
+            model: &model_files,
+            environment: &environment,
+            origin: &origin,
+            owner: None,
+        };
+        reserving(&host, &ports, &routes, &services, &order(listen, port)).unwrap();
+        // A stale reservation for a nonexistent clone must never create or revive a guest/route.
+        let stale_port = free_port();
+        ports
+            .reserve(
+                99,
+                &Reservation {
+                    port: stale_port,
+                    listen,
+                    environment: "env-stale".into(),
+                },
+            )
+            .unwrap();
+
+        let mut stream = open_stream(at, HELD);
+        assert_eq!(echo(&mut stream, b"live-before-drop"), b"live-before-drop");
+
+        // 1. Hold VM_OPERATIONS on a background thread; invalidation must complete without blocking.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (unlock_tx, unlock_rx) = mpsc::channel();
+        let vm_lock_holder = std::thread::spawn(move || {
+            let _guard = exclusive();
+            locked_tx.send(()).unwrap();
+            let _ = unlock_rx.recv();
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        // Simulate independent WireGuard disconnecting during a live connection.
+        probe
+            .state
+            .lock()
+            .unwrap()
+            .nc_status
+            .insert(SERVICE_ACTIVE.into(), Ok("Disconnected\n".into()));
+        let closed = revalidate_routes(&routes);
+        assert_eq!(closed, vec![7]);
+        assert!(ended(&mut stream), "live stream closed on tunnel loss");
+        assert!(refused(at), "listener closed on tunnel loss");
+        assert_eq!(routes.at(7), None);
+
+        unlock_tx.send(()).unwrap();
+        vm_lock_holder.join().unwrap();
+
+        // 2. While tunnel is down, recovering() waits without calling vmpal exec.
+        let execs_before = host
+            .runs
+            .borrow()
+            .iter()
+            .filter(|r| matches!(r, super::cli::VmpalCommand::Exec { .. }))
+            .count();
+        assert_eq!(recovering(&host, &ports, &routes).unwrap(), vec![7]);
+        let execs_after = host
+            .runs
+            .borrow()
+            .iter()
+            .filter(|r| matches!(r, super::cli::VmpalCommand::Exec { .. }))
+            .count();
+        assert_eq!(
+            execs_before, execs_after,
+            "recovering skips guest exec while tunnel is unavailable"
+        );
+        assert!(refused(at));
+
+        // 3. Reconnect tunnel: recovering() verifies guest identity and reopens Instance 7 only.
+        probe.state.lock().unwrap().nc_status.insert(
+            SERVICE_ACTIVE.into(),
+            Ok(nc_status_connected("utun4", listen)),
+        );
+        assert!(recovering(&host, &ports, &routes).unwrap().is_empty());
+        assert_eq!(routes.instances(), vec![7]);
+        assert_eq!(status(at, "/api/threads", Some(HELD)), 200);
+        let mut recovered_stream = open_stream(at, HELD);
+        assert_eq!(echo(&mut recovered_stream, b"recovered"), b"recovered");
+        assert!(refused(SocketAddrV4::new(listen, stale_port)));
+        assert!(!host.has_vm("orbit-task-99"));
+
+        // 4. Failed VMPal inventory must still close invalidated live routes (e.g. route mismatch).
+        probe.state.lock().unwrap().routes.insert(
+            IpAddr::V4(control),
+            Ok(route_get_fixture(IpAddr::V4(control), "en0", "UP,GATEWAY")),
+        );
+        host.answer("list", super::lifecycle::fake::exit_error("vmpal failed"));
+        assert!(recovering(&host, &ports, &routes).is_err());
+        assert!(
+            ended(&mut recovered_stream),
+            "invalidated route closed despite failed inventory"
+        );
+        assert!(refused(at));
+        assert!(routes.instances().is_empty());
     }
 }

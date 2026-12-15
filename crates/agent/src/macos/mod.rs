@@ -36,6 +36,8 @@ use crate::credentials;
 
 /// How often the agent publishes the private Conn routes its records trust and closes those whose clone is gone.
 const CONN_ROUTE_INTERVAL_SECS: u64 = 30;
+/// How often active private Conn routes are rechecked against live tunnel evidence without waiting on VMPal.
+const CONN_ROUTE_VALIDATE_INTERVAL_SECS: u64 = 10;
 
 #[derive(Debug, Clone, Copy)]
 enum RefreshRequest {
@@ -487,10 +489,13 @@ async fn serve(
         started_at,
         sync: Arc::clone(&sync),
         runtime_version: agent.runtime_version.clone(),
-        routes: Arc::new(vmpal::Routes::new(vmpal::tunnel_admit({
-            let wg = wg.clone();
-            move || wg.interface()
-        }))),
+        routes: Arc::new(vmpal::Routes::with_admitter(vmpal::tunnel_admit(
+            {
+                let wg = wg.clone();
+                move || wg.interface()
+            },
+            nats_url.clone(),
+        ))),
     });
 
     let mut presence_loop = tokio::spawn({
@@ -621,6 +626,20 @@ async fn serve(
             loop {
                 tick.tick().await;
                 nats::reconcile_conn_routes(&ctx).await;
+            }
+        }
+    }));
+
+    // Independent of VMPal operations and inventory: closes active private routes if tunnel evidence is lost.
+    let _conn_route_validate = AbortOnDrop(tokio::spawn({
+        let ctx = Arc::clone(&ctx);
+        async move {
+            let mut tick =
+                tokio::time::interval(Duration::from_secs(CONN_ROUTE_VALIDATE_INTERVAL_SECS));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                nats::revalidate_conn_routes(&ctx).await;
             }
         }
     }));

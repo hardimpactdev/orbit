@@ -834,9 +834,22 @@ pub async fn restore_ai_clones(ctx: &Arc<MacContext>) {
     }
 }
 
+/// Rechecks active private Conn routes against live tunnel evidence without waiting on VMPal operations or inventory.
+pub async fn revalidate_conn_routes(ctx: &Arc<MacContext>) {
+    let routes = Arc::clone(&ctx.routes);
+    if let Err(err) = tokio::task::spawn_blocking(move || {
+        vmpal::revalidate_routes(&routes);
+    })
+    .await
+    {
+        tracing::warn!(%err, "revalidating the Conn routes panicked");
+    }
+}
+
 /// Publishes the private Conn routes of the clones this Mac's records trust, and closes routes whose clone is gone.
 /// Runs at startup and then on every tick, so a route whose guest or tunnel is not up yet opens once it is.
 pub async fn reconcile_conn_routes(ctx: &Arc<MacContext>) {
+    revalidate_conn_routes(ctx).await;
     let ctx = Arc::clone(ctx);
     let outcome = tokio::task::spawn_blocking(move || {
         let run_as =

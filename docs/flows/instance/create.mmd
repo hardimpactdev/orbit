@@ -96,10 +96,11 @@ sequenceDiagram
     N-->>G: Deliver receipt
     else macOS node (VMPal)
       %%> What it does:
-      %%> - the order carries `instance_id`, `instance_name`, `branch`, the typed `vm_template`, `repository_url` (the plain `https://github.com/{owner}/{name}.git`), `source_token` (a read-only GitHub App token, or null for a public repository; never logged or recorded), `base_branch` (the Project's `default_branch`), `agent_home_files` and `conn` (`port`, `label`, `title`); it never carries `source`
+      %%> - the order carries `instance_id`, `instance_name`, `branch`, the typed `vm_template`, `repository_url` (the plain `https://github.com/{owner}/{name}.git`), `source_token` (a read-only GitHub App token, or null for a public repository; never logged or recorded), `base_branch` (the Project's `default_branch`), `agent_home_files` and `conn` (`listen`, `port`, `label`, `title`); it never carries `source`
       N->>H: Deliver order<br/>journal check first
-      Note over H: Confirm the template, clone it, pin the network, start the VM<br/>list · clone · set · start · status
+      Note over H: Validate tunnel, hold private endpoint, clone and start VM<br/>admit · hold · list · clone · set · start · status
       %%> What it does:
+      %%> - `admit` and `hold`: before any clone runs, validates the Gateway's trusted private IPv4 `conn.listen` against the Orbit tunnel — when the agent-managed WireGuard tunnel runs, `conn.listen` must be uniquely held on that managed interface (never falling through on a mismatch); otherwise proves an exact connected official macOS WireGuard NetworkExtension service (`Type: VPN`, `SubType: com.wireguard.macos`, `NEProviderBundleIdentifier: com.wireguard.macos.network-extension`) bound to the same uniquely held up point-to-point `utun` and `conn.listen` with an active non-reject/non-blackhole kernel route to the configured Orbit control-plane endpoint — then binds `conn.listen:conn.port` without listening (`validation.failed` for unsafe addresses, `network` failure when unavailable or occupied)
       %%> - `list`: runs `VMPalMachine --cli list --json` to confirm the typed template exists; a missing template is a plain failed receipt, and the template itself is never started or changed
       %%> - `clone`: runs `clone <template> --name <clone>`, a copy-on-write clone of the template that becomes the Instance's own VM
       %%> - `network`: runs `set <clone> --network on --network-mode shared --forward <host_port>:3773`, which pins `shared` NAT networking and forwards the guest's Conn Server port to the Instance's host port
@@ -107,13 +108,14 @@ sequenceDiagram
       %%> - each host command runs as a fixed argv vector, `launchctl asuser <uid> sudo -n -H -u #<uid> -- /Applications/VMPal.app/Contents/Helpers/VMPalMachine.app/Contents/MacOS/VMPalMachine --cli ...`, so the VM lives in the logged-in user's GUI session; it never goes through `sh -c` or an interpolated shell string, and the template and clone names are the validated names
       %%> - each completed phase is skipped on redelivery, so an interrupted create continues where it stopped
       alt VM running
-        Note over H: Prepare the guest<br/>home files · model and Codex config · Conn ready · checkout · project add
+        Note over H: Prepare guest and activate private Conn route<br/>home · model · conn · checkout · project · recheck · activate
         %%> What it does:
         %%> - `home`: installs each `agent_home_files` entry in the guest account's home
         %%> - `model`: delivers the guest's model environment and Codex config, so the implementer's model clients reach the Gateway's model forwarder
-        %%> - `conn`: waits until the guest's Conn Server answers on the forwarded host port and reads its `environment_id`
+        %%> - `conn`: restarts the guest's Conn Server on a fresh state folder, reads its `environment_id` inside the clone, and confirms `127.0.0.1:<host_port>` answers the same `environment_id`
         %%> - `checkout`: clones `repository_url` with `source_token` into `/srv/workspace`, makes `branch` from `base_branch` (or checks out `branch` when it already exists), and reads the checked-out `commit`; the token stays out of the remote URL, argv and logs
         %%> - `project`: runs `conn-server project add /srv/workspace` with `conn.title`, so the Conn environment opens the checkout
+        %%> - `recheck` and `activate`: rechecks tunnel admission after guest identity is verified, activates the held private listener on `conn.listen:conn.port` forwarding to `127.0.0.1:<host_port>`, confirms the private endpoint answers the same `environment_id`, and records the reservation; live routes are periodically rechecked without blocking on VMPal operations or inventory, closing affected listeners and streams on lost or ambiguous tunnel evidence and recovering only from a validated reservation, live tunnel proof, and verified guest ownership
         H--)N: Progress per phase<br/>orbit.agent.{node}.progress
         N--)G: Record Operation progress
         H-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
