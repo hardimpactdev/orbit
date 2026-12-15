@@ -513,12 +513,7 @@ pub(crate) fn select_idempotency_key<'a>(
     let Some(key) = values.next() else {
         return Ok(None);
     };
-    if values.next().is_none()
-        && (1..=128).contains(&key.len())
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-    {
+    if values.next().is_none() && idb::is_valid_key(key) {
         return Ok(Some(key));
     }
     Err(ApiError::validation("Idempotency-Key", INVALID_KEY_MESSAGE))

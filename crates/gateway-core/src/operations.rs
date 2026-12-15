@@ -123,6 +123,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::INSTANCE_SETUP
         | action::INSTANCE_DESTROY => STEPS_ACTION_TIMEOUT,
         action::INSTANCE_CHECK => orbit_proto::instance_check::TIMEOUT + ACTION_TIMEOUT,
+        action::MACOS_APP_SIGN => orbit_proto::macos_signing::ACTION_TIMEOUT + ACTION_TIMEOUT,
         action::PROJECT_SOURCE
         | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
         | action::INSTANCE_ROLLBACK

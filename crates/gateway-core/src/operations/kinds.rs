@@ -17,6 +17,8 @@ pub const INSTANCE_SETUP: &str = "instance.setup";
 pub const NODE_SERVICE_ATTACH: &str = "instance.node_service_attach";
 pub const NODE_SERVICE_DETACH: &str = "instance.node_service_detach";
 pub const GATEWAY_RELEASE: &str = "gateway.release";
+/// Hub-authorized macOS `.app` release signing on `mini`.
+pub const MACOS_APP_SIGN: &str = orbit_proto::action::MACOS_APP_SIGN;
 /// `websocket:app:rotate`: holds the Instances it rolls the new credentials out to ([`websocket_rotate_keys`]).
 pub const WEBSOCKET_APP_ROTATE: &str = "websocket.app_rotate";
 /// The `node` an Operation over several nodes records; no node can have this name.
