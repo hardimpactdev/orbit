@@ -2,7 +2,7 @@ sequenceDiagram
   %% command: task:complete
   %% kind: tasks.complete
   %% not built yet: the refusal of a task whose pull request has not merged (`409 tasks.not_merged`); today `task:complete` accepts any `waiting_for_review` task, first publishes the approved commit when the task has not published it yet (the default `review_before_pr` mode), then destroys the Instance and marks the task `completed` while its pull request is still open
-  %% not built yet: while publication waits for `task:complete` (`review_before_pr`), it publishes only the task's current approval under the task lock; an approval revoked by `task:request-changes` is never published (see `task/request-changes`)
+  %% not built yet: as long as today's publication by `task:complete` (line 4) remains, it publishes only the task's current approval under the task lock, and an approval revoked by `task:request-changes` is never published (see `task/request-changes`); the target above, which refuses an unmerged task with `409 tasks.not_merged`, removes this publication together with `review_before_pr` and `task:request-changes`
   %% not built yet: the Operation kind `tasks.complete`; today `task:complete` starts an Operation recorded as `tasks.cancel`
   %% not built yet: a task completed by its merged pull request (see `task/publish-and-merge`) needs no `task:complete`; this command only retries a cleanup that did not finish, or confirms a completion
   %% not built yet: the live read of the pull request from GitHub when `merged_at` is not recorded, so a merged webhook that never arrived (the Gateway was down, or the delivery failed) still completes the task; today `task:complete` never reads the pull request

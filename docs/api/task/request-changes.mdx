@@ -8,6 +8,8 @@ Request a specific correction on an approved task that is still held for review 
 
 <Note>This endpoint is being built.</Note>
 
+`task:request-changes` works with the Project's `review_before_pr` publish mode, the default today, in which an approved task waits in `waiting_for_review` without a pull request until `task:complete` publishes it. When every approval publishes at once (see [task lifecycle](/concepts/tasks#task-lifecycle)), no task is held unpublished, so reads never offer `request_changes`, and this command goes away with `pr_mode`.
+
 Read the task first. When the correction is possible, [`task:show`](/api/task/show) lists `request_changes` in `hub.available_actions` and names the current approval in `hub.review_approval_id`:
 
 ```bash
@@ -59,7 +61,7 @@ The round runs on the parent task over the whole combined candidate:
 3. A fresh independent reviewer, not the implementer and not an earlier reviewer, reviews the new candidate against the feedback and the prior candidate.
 4. When the reviewer requests changes, the implementer reworks in the same round. When the reviewer approves, the task returns to `waiting_for_review` with a new `review_approval_id`.
 
-The new approval is held even if the Project switched to `pr_when_done` during the round. Only a separate explicit decision publishes it. A second `task:request-changes` with the new identifier starts round two on the same copy and branch.
+The new approval is held even if the Project switched to `pr_when_done` during the round, and waits for a separate explicit decision: `task:complete`, which publishes a held approval, `task:cancel`, or another `task:request-changes`. A second `task:request-changes` with the new identifier starts round two on the same copy and branch.
 
 ## Retries and recovery
 

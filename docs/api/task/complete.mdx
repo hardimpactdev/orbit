@@ -24,7 +24,7 @@ The refusal of a task whose pull request has not merged, and the GitHub read tha
 - **Asynchronous**: Returns HTTP `202 Accepted` with a running Operation and `poll_after_seconds`.
 - **Cleanup**: The Operation takes a last usage reading for every agent, destroys the task's Instance (core's destroy removes the task's model guard with it), cancels any subtask still open, releases the reservation and the macOS VM slot, and marks the task `completed`.
 - **Retry**: When the Instance cannot be destroyed, the Operation fails and the task keeps its status and its slot and is flagged `needs_attention` with reason `cleanup_failed`. Repeat `task:complete` to retry. On a `completed` task it changes nothing and succeeds.
-- **Requested changes**: Once [`task:request-changes`](/api/task/request-changes) revokes an approval, `task:complete` refuses the task with `409 tasks.not_completable` until a correction round holds a new approval. Both commands take the same task lock, so only the first of two concurrent calls acts.
+- **Requested changes**: While `task:complete` still publishes a held `review_before_pr` approval, it publishes only the current one. Once [`task:request-changes`](/api/task/request-changes) revokes an approval, `task:complete` refuses the task with `409 tasks.not_completable` until a correction round holds a new approval. Both commands take the same task lock, so only the first of two concurrent calls acts.
 - **History**: The task's subtasks, receipts, agents and usage stay readable with [`task:show`](/api/task/show) and [`task:agent:list`](/api/task/agent-list).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-complete` when `tasks` is enabled.
 

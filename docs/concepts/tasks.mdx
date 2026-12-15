@@ -47,11 +47,11 @@ Opening a pull request never completes a task or destroys its Instance. CI can s
 
 ### Request changes before publication
 
-An approved task can wait in `waiting_for_review` before anything is published, so a person or an orchestrator can decide on the candidate first. When that review finds a defect, [`task:request-changes`](/api/task/request-changes) sends the task back for one correction round instead of publishing or cancelling it. The caller names the approval it read in `hub.review_approval_id` and gives the exact feedback.
+In the `review_before_pr` publish mode, the default today, an approved task waits in `waiting_for_review` before anything is published, so a person or an orchestrator can decide on the candidate first, and `task:complete` publishes it. When that review finds a defect, [`task:request-changes`](/api/task/request-changes) sends the task back for one correction round instead of publishing or cancelling it. The caller names the approval it read in `hub.review_approval_id` and gives the exact feedback.
 
 The Gateway revokes that approval at once, so [`task:complete`](/api/task/complete) can no longer publish it. The task keeps its Instance, branch, agents, receipts and completed subtasks, and nothing is pushed or published. One correction round runs on the whole task: the implementer gets the feedback and the prior candidate, the Project check runs on a new commit, and a fresh independent reviewer reviews it. An approval returns the task to `waiting_for_review` with a new `review_approval_id`, held for a separate decision even if the Project switched to `pr_when_done` meanwhile.
 
-Feedback on a pull request that is already published goes through GitHub instead, as the next section describes.
+Feedback on a pull request that is already published goes through GitHub instead, as the next section describes. Once every approval publishes at once, no task is held unpublished, and `task:request-changes` goes away with `pr_mode`.
 
 <div className="flow-at" data-chart="task/request-changes"></div>
 
