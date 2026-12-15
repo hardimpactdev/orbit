@@ -54,6 +54,107 @@ fn retaken_or_missing_half_does_not_match() {
     );
 }
 
+fn test_ticket(plan: &Plan, part: Part) -> Ticket {
+    Ticket {
+        plan: plan.clone(),
+        part,
+        operation: format!("/1.0/operations/{}", Uuid::new_v4()),
+        certificate: rcgen::generate_simple_self_signed(vec![plan.source_ip.to_string()])
+            .unwrap()
+            .cert
+            .pem(),
+        port: plan.port,
+        secrets: BTreeMap::from([
+            ("control".into(), "fixture-control".into()),
+            ("fs".into(), "fixture-fs".into()),
+        ]),
+        architecture: std::env::consts::ARCH.into(),
+        bridge: "10.23.1.1".parse().unwrap(),
+    }
+}
+
+#[test]
+fn restricted_receivers_use_push_without_disclosing_the_offer() {
+    let plan = plan();
+    for part in [Part::Container, Part::Inner] {
+        let mut ticket = test_ticket(&plan, part);
+        assert_eq!(
+            ticket.source(&plan, part, &ticket.operation).unwrap(),
+            json!({"type":"migration","mode":"push","refresh":false,
+                "live":false,"instance_only":true,"volume_only":true})
+        );
+        assert!(ticket.source(&plan, part, "/1.0/operations/other").is_err());
+        for value in ["fixture-control", "bad&extra=x", ""] {
+            ticket.secrets.insert("fs".into(), value.into());
+            assert!(ticket.source(&plan, part, &ticket.operation).is_err());
+        }
+        ticket.secrets.remove("fs");
+        assert!(ticket.source(&plan, part, &ticket.operation).is_err());
+    }
+}
+
+#[test]
+fn a_different_certificate_for_the_same_address_is_rejected() {
+    let mut plan = plan();
+    plan.source_ip = Ipv4Addr::LOCALHOST;
+    let listener = std::net::TcpListener::bind((plan.source_ip, 0)).unwrap();
+    plan.port = listener.local_addr().unwrap().port();
+    let ticket = test_ticket(&plan, Part::Container);
+    relay::open(
+        listener,
+        plan.source_ip,
+        plan.generation,
+        &ticket.operation,
+        &ticket.secrets,
+        None,
+    )
+    .unwrap();
+    let error =
+        relay::bridge(&ticket, &ticket.operation, &ticket.secrets, deadline(10)).unwrap_err();
+    relay::close(&crate::executor::tests::ctx().roles, plan.generation, None).unwrap();
+    assert_eq!(error.code(), "incus.api_failed");
+    assert!(error.message().contains("TLS handshake failed"));
+    assert!(!error.message().contains("fixture"));
+}
+
+// Exercise Incus's volume file API on the disposable project without starting a guest.
+fn inner_file(project: &str, volume: &str, write: Option<&'static str>) -> Vec<u8> {
+    let url = format!(
+        "http://incus/1.0/storage-pools/inner/volumes/custom/{volume}/files?project={project}&path=/marker"
+    );
+    let limit = Duration::from_secs(10);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let client = orbit_http::hardened_client(limit, limit)
+                .unix_socket(orbit_incus::DEFAULT_SOCKET)
+                .build()
+                .unwrap();
+            if let Some(data) = write {
+                client
+                    .post(&url)
+                    .body(data)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+            }
+            let response = client
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            orbit_http::read_bounded_bytes(response, 1024)
+                .await
+                .unwrap()
+        })
+}
+
 // Run only in a disposable nested environment. No existing project, listener or guest is modified.
 #[test]
 #[ignore = "needs isolated Incus with the inner btrfs pool"]
@@ -72,10 +173,18 @@ fn replica_stopped_pair_in_isolated_project() {
             .change("POST", path, Some(&body), None, deadline(60))
             .unwrap()
     };
-    post(
-        "/1.0/projects",
-        json!({"name":project,"config":{"features.storage.volumes":"true","features.profiles":"true"}}),
-    );
+    let mut host = instances::install(&ctx.roles, FLAVOR)
+        .into_iter()
+        .find_map(|step| match step {
+            crate::executor::roles::Step::InstanceHost(host) => Some(host),
+            _ => None,
+        })
+        .unwrap();
+    host.bridge = "incusbr0".into();
+    let config = instances::nested_project_config(&host);
+    assert_eq!(config["restricted"], "true");
+    assert_eq!(config["restricted.containers.privilege"], "isolated");
+    post("/1.0/projects", json!({"name":project,"config":config}));
     let target = plan();
     let proof = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         post(
@@ -83,10 +192,12 @@ fn replica_stopped_pair_in_isolated_project() {
             json!({
             "name":"inner-1","type":"custom","config":{"security.shifted":"true"}}),
         );
+        assert_eq!(inner_file(&project, "inner-1", Some("paired")), b"paired");
         post(
             &format!("/1.0/instances?project={project}"),
             json!({
             "type":"container","name":"instance-1","profiles":["default"],"source":{"type":"none"},
+            "config":{"security.idmap.isolated":"true","security.nesting":"true"},
             "devices":{"root":{"type":"disk","path":"/","pool":"inner"},
                 "orbit-github":{"type":"disk","source":format!("/nonexistent/{project}"),
                     "path":"/opt/orbit-github-credentials","required":"false","readonly":"true"},
@@ -171,6 +282,10 @@ fn replica_stopped_pair_in_isolated_project() {
         inner
             .copy_snapshot(&verified.volume(), &target.snapshot)
             .unwrap();
+        assert_eq!(inner_file(&project, "inner-2", None), b"paired");
+        assert_eq!(inner_file(&project, "inner-2", Some("own")), b"own");
+        assert_eq!(inner_file(&project, &verified.volume(), None), b"paired");
+        assert_eq!(inner_file(&project, "inner-1", None), b"paired");
         let mut order = super::super::copy_order(
             &ctx.roles,
             &project,
@@ -251,6 +366,11 @@ fn replica_stopped_pair_in_isolated_project() {
         store.cleanup(&target, Some(&verified.identity)).unwrap();
         assert_eq!(file("/srv/workspace/tracked").unwrap(), b"own");
         store.cleanup(&p, None).unwrap();
+        assert_eq!(inner_file(&project, "inner-2", None), b"own");
+        let policy: Value = local
+            .query(&format!("/1.0/projects/{project}"), deadline(30))
+            .unwrap();
+        assert_eq!(policy["config"]["restricted"], "true");
         assert!(incus::exists(&project, "instance-1").unwrap());
     }));
     for name in [
@@ -347,12 +467,7 @@ fn migrate(store: &Store, src: &str, part: Part, target: &Plan) {
     let (path, body) = store
         .pull_request(&plan, part, &ticket, &operation)
         .unwrap();
-    let outcome = store
-        .local
-        .change("POST", &path, Some(&body), None, deadline(35));
-    if let Err(e) = outcome {
-        panic!("Incus {part:?} pull failed: {}", e.code);
-    }
+    store.receive(&ticket, &path, &body, deadline(35)).unwrap();
     store
         .local
         .finish_migration(&operation, deadline(10))
@@ -388,7 +503,7 @@ fn two_relays_are_independent_and_interruption_leaves_existing_listener_alone() 
     let existing = std::net::TcpListener::bind((ip, 0)).unwrap();
     let first = existing.local_addr().unwrap().port();
     let operation = format!("/1.0/operations/{}", Uuid::new_v4());
-    let secrets = BTreeMap::from([("fs".to_owned(), "fixture".to_owned())]);
+    let secrets = test_ticket(&plan(), Part::Container).secrets;
     let open = |id| {
         let listener = relay::bind(ip, first, &[]).unwrap();
         relay::open(listener, ip, id, &operation, &secrets, None)

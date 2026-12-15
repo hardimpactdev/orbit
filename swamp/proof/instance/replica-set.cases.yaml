@@ -46,11 +46,16 @@ cases:
     exclusive: true
     timeout: 7200
     covers: [main, succeeded, disabled]
-    summary: A feature on the second node requires opt-in and survives disable.
+    summary: A restricted destination receives a replica without relaxing policy. A feature requires opt-in and survives disable.
     setup:
       - project_fixture: {as: proj}
       - instance_fixture: {as: inst, project: "${proj.slug}"}
     act:
+      - node_sh:
+          on: app-dev-2
+          timeout: 30
+          cmd: incus project get orbit-instances restricted
+          contains: ["true"]
       - api:
           method: POST
           path: instances
@@ -91,6 +96,7 @@ cases:
           on: app-dev-2
           timeout: 30
           cmd: |
+            test "$(incus project get orbit-instances restricted)" = true || exit 1
             incus query "/1.0/instances/instance-${feature_id}?project=orbit-instances" |
               python3 -c 'import json,sys
             config = json.load(sys.stdin)["expanded_config"]
