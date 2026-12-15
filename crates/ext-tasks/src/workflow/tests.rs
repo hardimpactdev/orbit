@@ -257,7 +257,11 @@ async fn accept(task: i64, run: &str, role: Role, expected_prompt: &str) -> (i64
     let Step::Agent(active) = &mut workflow.step else {
         panic!("expected an active agent")
     };
-    let Turn::Pending { prompt, .. } = &active.turn else {
+    let Turn::Pending {
+        prompt: Some(prompt),
+        ..
+    } = &active.turn
+    else {
         panic!("expected a queued prompt")
     };
     assert!(prompt.contains(expected_prompt), "{prompt}");
@@ -487,7 +491,11 @@ async fn prepare_start_requeues_terminal_turn_failed_reviewer_for_retry(_app: Ap
         panic!("expected active reviewer agent");
     };
     assert_eq!(active.candidate.as_ref().map(Commit::as_str), Some(HEAD));
-    let Turn::Pending { prompt, .. } = active.turn else {
+    let Turn::Pending {
+        prompt: Some(prompt),
+        ..
+    } = active.turn
+    else {
         panic!("expected Turn::Pending after TurnFailed retry");
     };
     assert!(prompt.contains(HEAD), "{prompt}");
@@ -573,7 +581,11 @@ async fn prepare_start_requeues_terminal_missing_receipt_implementer(_app: Appli
         panic!("expected active implementer agent");
     };
     assert!(!active.nudged);
-    let Turn::Pending { prompt, .. } = active.turn else {
+    let Turn::Pending {
+        prompt: Some(prompt),
+        ..
+    } = active.turn
+    else {
         panic!("expected Turn::Pending after MissingReceipt retry");
     };
     assert!(prompt.contains("without a valid receipt"), "{prompt}");
@@ -887,5 +899,140 @@ async fn interactive_workflow_pauses_in_idle_between_turns_and_preserves_old_row
     assert_eq!(view["turns"], 1);
     assert_eq!(view["candidate_commit"], HEAD);
     assert_eq!(view["ready_to_finish"], true);
+    assert_eq!(view["pending_request_id"], Value::Null);
     assert_eq!(view["last_run_id"], "turn-1");
+}
+
+#[laravel::test(app = app)]
+async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_followup(
+    _app: Application,
+) {
+    project().await;
+    let id = tasks_store::insert(
+        &tasks_store::New {
+            project_id: 1,
+            parent: None,
+            title: "Interactive lost ack",
+            brief: "Edit the macOS app",
+            status: "running",
+            deliverables: None,
+            issue: None,
+            pr_mode: None,
+            runner: None,
+            mode: Some(crate::model::TaskMode::Interactive),
+            ready_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let agent_id = store::agent_for(id, id, Role::Implementer, AgentScope::PerTaskGroup)
+        .await
+        .unwrap();
+    store::accept(
+        agent_id,
+        &AcceptedTaskTurn {
+            environment_id: "env".into(),
+            thread_id: "thread-1".into(),
+            run_id: "run-1".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let req_id = Uuid::new_v4();
+    let wf = Workflow {
+        work: id,
+        orchestration: TaskOrchestration::default(),
+        check_failures: 0,
+        checked_mode: None,
+        merge_round: None,
+        feedback_base: None,
+        publish_operation: None,
+        interactive: Some(InteractiveWorkflow {
+            turns: 1,
+            last_request: Some(InteractiveRequest {
+                request_id: req_id,
+                prompt_sha256: prompt_hash("secret prompt"),
+                run_id: None,
+            }),
+            last_run_id: Some("run-1".into()),
+            finished_commit: None,
+        }),
+        step: Step::Agent(ActiveAgent {
+            id: agent_id,
+            candidate: None,
+            nudged: false,
+            turn: Turn::Pending {
+                request_id: req_id,
+                prompt: None,
+                event_id: None,
+                buffered: Vec::new(),
+            },
+        }),
+    };
+    store::save(id, &wf).await.unwrap();
+
+    // Unflagged promptless Turn::Pending (e.g. crash mid-dispatch) flags TurnFailed on reconcile, never fabricates a prompt.
+    assert!(matches!(
+        recovery_of(id).await,
+        Recovery::Flag {
+            operation: None,
+            reason: AttentionReason::TurnFailed,
+            ..
+        }
+    ));
+
+    // Stale completion from prior run-1 is ignored; wrong thread is ignored; run-2 completion buffers once.
+    let stale = Observation {
+        instance_id: 1,
+        event_id: "ev-stale".into(),
+        thread_id: "thread-1".into(),
+        project_id: "p1".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event: Event::TurnFinished {
+            run_id: "run-1".into(),
+            receipt: ReceiptFile::Missing,
+        },
+    };
+    assert!(!buffer_pending_observation(id, &stale).await.unwrap());
+
+    let wrong_thread = Observation {
+        event_id: "ev-other".into(),
+        thread_id: "thread-other".into(),
+        event: Event::TurnFinished {
+            run_id: "run-2".into(),
+            receipt: ReceiptFile::Missing,
+        },
+        ..stale.clone()
+    };
+    assert!(!buffer_pending_observation(id, &wrong_thread).await.unwrap());
+
+    let real = Observation {
+        event_id: "ev-run2-done".into(),
+        thread_id: "thread-1".into(),
+        event: Event::TurnFinished {
+            run_id: "run-2".into(),
+            receipt: ReceiptFile::Present(delivery().to_string()),
+        },
+        ..stale
+    };
+    assert!(buffer_pending_observation(id, &real).await.unwrap());
+    // Duplicate event_id does not append twice.
+    assert!(!buffer_pending_observation(id, &real).await.unwrap());
+
+    let stored = store::workflow(id).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            buffered, prompt, ..
+        },
+        ..
+    }) = stored.step
+    else {
+        panic!("expected Turn::Pending");
+    };
+    assert!(prompt.is_none());
+    assert_eq!(buffered.len(), 1);
+    assert_eq!(buffered[0].event_id, "ev-run2-done");
 }

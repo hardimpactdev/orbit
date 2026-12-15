@@ -111,7 +111,7 @@ impl Extension for Tasks {
                 .map_err(database_error)?
                 .into();
             if host.extension_enabled(SLUG).await? {
-                workflow::reconcile(&*host).await?;
+                workflow::reconcile(&host).await?;
                 // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
                 // whether they wait on.
                 lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;

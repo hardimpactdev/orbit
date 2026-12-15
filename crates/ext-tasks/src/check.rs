@@ -59,48 +59,49 @@ pub(crate) async fn set_command(project: i64, value: &Value) -> HostResult<()> {
 }
 
 /// Called with the task lock. The Operation holds a separate claim while the node runs the check.
-pub(crate) async fn start(
+pub(crate) fn start(
     host: &Arc<dyn Host>,
     task: i64,
     pending: PendingCheck,
-) -> HostResult<()> {
-    if let Some(id) = pending.operation
-        && host
-            .operation(id)
-            .await?
-            .is_some_and(|op| op.status == OperationStatus::Running)
-    {
-        return Ok(());
-    }
-    let group = tasks::find(task).await?;
-    let command = command(group.project_id).await?;
-    let instance = store::task_instance(task)
-        .await?
-        .and_then(|binding| binding.instance_id)
-        .ok_or_else(|| {
-            Refusal::conflict(
-                "tasks.instance_unavailable",
-                "The task has no active Instance.",
-            )
-        })?;
-    let lock = host.try_lock(SLUG, &format!("check:{task}"))?;
-    let worker = Arc::clone(host);
-    let PendingCheck {
-        handoff_id,
-        commit,
-        merge_round,
-        feedback_base,
-        ..
-    } = pending;
-    let unchanged = if let Some(base) = feedback_base {
-        commit == base
-            || publish::pull_request(task)
+) -> futures::future::BoxFuture<'_, HostResult<()>> {
+    Box::pin(async move {
+        if let Some(id) = pending.operation
+            && host
+                .operation(id)
                 .await?
-                .is_some_and(|pr| pr.commit == commit)
-    } else {
-        false
-    };
-    let op = host
+                .is_some_and(|op| op.status == OperationStatus::Running)
+        {
+            return Ok(());
+        }
+        let group = tasks::find(task).await?;
+        let command = command(group.project_id).await?;
+        let instance = store::task_instance(task)
+            .await?
+            .and_then(|binding| binding.instance_id)
+            .ok_or_else(|| {
+                Refusal::conflict(
+                    "tasks.instance_unavailable",
+                    "The task has no active Instance.",
+                )
+            })?;
+        let lock = host.try_lock(SLUG, &format!("check:{task}"))?;
+        let worker = Arc::clone(host);
+        let PendingCheck {
+            handoff_id,
+            commit,
+            merge_round,
+            feedback_base,
+            ..
+        } = pending;
+        let unchanged = if let Some(base) = feedback_base {
+            commit == base
+                || publish::pull_request(task)
+                    .await?
+                    .is_some_and(|pr| pr.commit == commit)
+        } else {
+            false
+        };
+        let op = host
         .start_internal_operation(
             "tasks.check",
             lock,
@@ -116,11 +117,12 @@ pub(crate) async fn start(
                 if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {
                     return result.map(|_| ());
                 }
-                workflow::check_finished(&*worker, task, handoff_id, commit, result).await
+                workflow::check_finished(&worker, task, handoff_id, commit, result).await
             }),
         )
         .await?;
-    workflow::record_check(task, op.id).await
+        workflow::record_check(task, op.id).await
+    })
 }
 
 /// Called with the task lock before destroying its Instance.

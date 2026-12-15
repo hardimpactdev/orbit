@@ -19,7 +19,7 @@ sequenceDiagram
   %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`)
   %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), uses `mode: interactive` (`409 tasks.not_interactive`), and is not in `backlog`, `todo`, `failed` or `cancelled` (`409 tasks.not_finishable`)
   %%> - no other start, turn, finish, cancel or complete holds the task (`409 extension.busy`)
-  %%> - before finish: refuses an unanswered question or approval (`409 tasks.awaiting_input`), an active turn (`409 tasks.turn_in_progress`), a failed turn (`409 tasks.turn_failed`), or an idle turn without a valid delivery receipt (`409 tasks.candidate_missing`)
+  %%> - before finish: refuses an unacknowledged dispatch (`409 tasks.dispatch_unacknowledged`), an unanswered question or approval (`409 tasks.awaiting_input`), an active turn (`409 tasks.turn_in_progress`), a failed turn (`409 tasks.turn_failed`), or an idle turn without a valid delivery receipt (`409 tasks.candidate_missing`)
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted

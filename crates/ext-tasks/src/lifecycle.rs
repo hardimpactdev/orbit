@@ -193,7 +193,7 @@ pub(crate) async fn turn(
         TURN,
         lock,
         Box::pin(async move {
-            OperationOutput::new(workflow::interactive_turn(&*worker, id, input).await?)
+            OperationOutput::new(workflow::interactive_turn(&worker, id, input).await?)
         }),
     )
     .await

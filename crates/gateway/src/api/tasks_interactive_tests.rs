@@ -51,8 +51,12 @@ const COMMIT_2: &str = "2222222222222222222222222222222222222222";
 #[derive(Default)]
 struct ConnMcpState {
     launches: AtomicUsize,
+    launched_by_request: Mutex<HashMap<String, String>>,
     sends: Mutex<Vec<(String, String, String)>>,
     by_request: Mutex<HashMap<String, (String, String)>>,
+    /// Number of upcoming `conn_thread_send` replies to fail (HTTP 504) AFTER Conn has already
+    /// accepted and recorded the run, modelling a slow/dropped ack across relay or network.
+    drop_send_replies: AtomicUsize,
 }
 
 struct LocalConn(String);
@@ -98,8 +102,20 @@ async fn conn_mcp_handler(
         }
         "conn_thread_launch" => {
             assert_eq!(params["arguments"]["projectId"], "proj-ws");
-            let n = state.launches.fetch_add(1, Ordering::SeqCst) + 1;
-            json!({"threadId": format!("thread-{n}"), "runId": null})
+            let req_id = params["arguments"]["clientRequestId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut launched = state.launched_by_request.lock().unwrap();
+            let thread_id = if let Some(existing) = launched.get(&req_id) {
+                existing.clone()
+            } else {
+                let n = state.launches.fetch_add(1, Ordering::SeqCst) + 1;
+                let id = format!("thread-{n}");
+                launched.insert(req_id, id.clone());
+                id
+            };
+            json!({"threadId": thread_id, "runId": null})
         }
         "conn_thread_send" => {
             let args = &params["arguments"];
@@ -107,7 +123,7 @@ async fn conn_mcp_handler(
             let message = args["message"].as_str().unwrap().to_owned();
             let req_id = args["clientRequestId"].as_str().unwrap().to_owned();
             let mut by_req = state.by_request.lock().unwrap();
-            if let Some((existing_thread, existing_run)) = by_req.get(&req_id) {
+            let reply = if let Some((existing_thread, existing_run)) = by_req.get(&req_id) {
                 json!({"threadId": existing_thread, "runId": existing_run, "status": "queued"})
             } else {
                 let run_id = format!("run:{thread_id}:{req_id}");
@@ -118,7 +134,19 @@ async fn conn_mcp_handler(
                     .unwrap()
                     .push((thread_id.clone(), run_id.clone(), message));
                 json!({"threadId": thread_id, "runId": run_id, "status": "queued"})
+            };
+            drop(by_req);
+            if state
+                .drop_send_replies
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Response::builder()
+                    .status(StatusCode::GATEWAY_TIMEOUT)
+                    .body(Body::empty())
+                    .unwrap();
             }
+            reply
         }
         other => panic!("unexpected Conn MCP tool {other}"),
     };
@@ -1107,4 +1135,519 @@ async fn interactive_mac_task_recovers_failed_turn_and_interrupted_finish_after_
         (status, code(&body)),
         (StatusCode::CONFLICT, "tasks.turn_failed")
     );
+}
+
+/// Regression for lost-reply dispatch & early observations (Defects #1 and #2):
+/// - First dispatch (`task:start`) creates `thread-1` + `run-1` in Conn, then loses its reply:
+///   a new `task:turn` is refused (`tasks.dispatch_unacknowledged`) instead of launching a second contextless thread;
+///   early completion on `thread-1` (with noise from an unrelated thread) is buffered durably across restart;
+///   retrying `task:start` reuses the exact original `clientRequestId`, deduplicates `thread-1`/`run-1`, and replays
+///   directly into `idle` with `candidate_commit` ready.
+/// - Follow-up `task:turn` loses its reply after Conn starts `run-2`: private prompt text is never stored in DB or Activity;
+///   different prompts/ids and `task:start`/`task:finish` refuse; stale `run-1` events are ignored; an early question on
+///   `run-2` buffers across restart and replays on matching replay (`waiting_for_input`); cleared -> idle -> Turn 3 early
+///   `TurnFailed` reconciles on prompt-matched replay into true terminal `turn_failed`, unblocking a new follow-up + Finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early_events_and_privacy()
+ {
+    let conn_state = Arc::new(ConnMcpState::default());
+    let router = Router::new()
+        .route("/mcp", post(conn_mcp_handler))
+        .with_state(Arc::clone(&conn_state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let relay = Arc::new(Relay::new(LocalConn(origin), "/srv/workspace").unwrap());
+    let runtime = tokio::runtime::Handle::current();
+    let relay_for_agent = Arc::clone(&relay);
+    let app = crate::app::testing_mcp_with(move |state| {
+        let relay = Arc::clone(&relay_for_agent);
+        let rt = runtime.clone();
+        let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_TURN => {
+                let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
+                let relay = Arc::clone(&relay);
+                let rt = rt.clone();
+                let reply = std::thread::spawn(move || rt.block_on(relay.task_turn(call)))
+                    .join()
+                    .unwrap()
+                    .map_err(|e| orbit_proto::ActionError::coded("conn.unavailable", e))?;
+                Ok(serde_json::to_value(reply).unwrap())
+            }
+            action::INSTANCE_CHECK => Ok(json!({"exit_code": 0, "output": "all checks green"})),
+            action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    });
+
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        branch_from_main().await;
+        node(&s, MAC, "macos", true).await;
+        let (status, body) = set_project_runner(&s, runner(MAC, TEMPLATE)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let created = interactive_todo(&s, project, json!({})).await;
+        let task_id = created["id"].as_i64().unwrap();
+        let instance_id =
+            seed_mac_task_instance(project, task_id, &format!("task-{task_id}-lost")).await;
+
+        // 1. First dispatch loses its reply AFTER Conn launched `thread-1` and created `run-1`.
+        conn_state.drop_send_replies.store(1, Ordering::SeqCst);
+        let (status, started) = start(&s, &created).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let start_op = lifecycle_done(&app, &started["data"], "tasks.provision").await;
+        assert_eq!(start_op.status, orbit_extension::OperationStatus::Succeeded);
+
+        let after_lost_start = show(&s, &json!(task_id)).await;
+        assert_eq!(after_lost_start["interactive"]["phase"], "dispatch_failed");
+        assert_eq!(after_lost_start["interactive"]["ready_to_finish"], false);
+        let pending_r0 = after_lost_start["interactive"]["pending_request_id"]
+            .as_str()
+            .expect("pending_request_id set on unacknowledged start")
+            .to_owned();
+        assert!(after_lost_start["interactive"]["agent"]["thread_id"].is_null());
+        assert_eq!(after_lost_start["needs_attention"], true);
+        assert_eq!(after_lost_start["attention"]["reason"], "turn_failed");
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        let run_1 = {
+            let sends = conn_state.sends.lock().unwrap();
+            assert_eq!(sends.len(), 1);
+            assert_eq!(sends[0].0, "thread-1");
+            sends[0].1.clone()
+        };
+
+        // 2. A follow-up `task:turn` MUST refuse (`tasks.dispatch_unacknowledged`), never launch a second thread!
+        let (refused, is_err) = tool(
+            &s,
+            "task-turn",
+            json!({"task": task_id, "prompt": "Should not launch thread-2"}),
+        )
+        .await;
+        assert!(
+            is_err && refused["error"]["code"] == "tasks.dispatch_unacknowledged",
+            "{refused}"
+        );
+        let (refused_fin, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
+        assert!(
+            is_err && refused_fin["error"]["code"] == "tasks.dispatch_unacknowledged",
+            "{refused_fin}"
+        );
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+
+        // 3. Before retry: an unrelated thread emits a completion AND `thread-1` completes `run_1` with COMMIT_1!
+        observe(
+            instance_id as u64,
+            "ev-unrelated-thread",
+            "thread-unrelated",
+            Event::TurnFinished {
+                run_id: "run-unrelated".into(),
+                receipt: ReceiptFile::Missing,
+            },
+        )
+        .await;
+        observe(
+            instance_id as u64,
+            "ev-t1-early-done",
+            "thread-1",
+            Event::TurnFinished {
+                run_id: run_1.clone(),
+                receipt: delivery_receipt(COMMIT_1),
+            },
+        )
+        .await;
+
+        // 4. Simulate Gateway restart (`reconcile_runtime`): keeps R0 and buffered completion intact.
+        crate::extensions::reconcile_runtime("tasks").await;
+        let still_pending = show(&s, &json!(task_id)).await;
+        assert_eq!(still_pending["interactive"]["phase"], "dispatch_failed");
+        assert_eq!(still_pending["interactive"]["pending_request_id"], pending_r0);
+
+        // 5. Caller retries `task:start`: Conn deduplicates R0 -> returns `(thread-1, run_1)` with NO second launch,
+        //    and Gateway atomically replays the buffered `TurnFinished(run_1)` directly into `idle`!
+        let (status, retry_start) = start(&s, &created).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{retry_start}");
+        let retry_op = lifecycle_done(&app, &retry_start["data"], "tasks.provision").await;
+        assert_eq!(retry_op.status, orbit_extension::OperationStatus::Succeeded);
+        assert_eq!(
+            conn_state.launches.load(Ordering::SeqCst),
+            1,
+            "must reuse thread-1 via clientRequestId dedup"
+        );
+        assert_eq!(conn_state.sends.lock().unwrap().len(), 1);
+
+        let idle_1 = show(&s, &json!(task_id)).await;
+        assert_eq!(idle_1["interactive"]["phase"], "idle");
+        assert_eq!(idle_1["interactive"]["turns"], 1);
+        assert_eq!(idle_1["interactive"]["candidate_commit"], COMMIT_1);
+        assert_eq!(idle_1["interactive"]["ready_to_finish"], true);
+        assert_eq!(idle_1["interactive"]["pending_request_id"], Value::Null);
+        assert_eq!(idle_1["interactive"]["last_run_id"], run_1);
+        assert_eq!(idle_1["interactive"]["agent"]["thread_id"], "thread-1");
+        assert_eq!(idle_1["needs_attention"], false);
+
+        // 6. Follow-up Turn 2 loses its ack AFTER Conn accepts `run_2`. Verify private prompt NEVER enters DB/Activity.
+        let req_2 = Uuid::new_v4();
+        let secret_prompt = "PRIVATE_FOLLOWUP_PROMPT_NEVER_STORE_9911";
+        conn_state.drop_send_replies.store(1, Ordering::SeqCst);
+        let (t2_fail, is_err) = tool(
+            &s,
+            "task-turn",
+            json!({"task": task_id, "prompt": secret_prompt, "request_id": req_2.to_string()}),
+        )
+        .await;
+        assert!(!is_err, "{t2_fail}");
+        let t2_fail_op = lifecycle_done(&app, &t2_fail["operation"], "tasks.turn").await;
+        assert_eq!(t2_fail_op.status, orbit_extension::OperationStatus::Failed);
+
+        let wf_text: String = db::sql("SELECT state FROM task_workflows WHERE task_id = ?1")
+            .unwrap()
+            .bind(task_id)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !wf_text.contains(secret_prompt),
+            "follow-up prompt must never be persisted in task_workflows: {wf_text}"
+        );
+        let needle = format!("%{secret_prompt}%");
+        let op_leaks: i64 = db::sql(
+            "SELECT COUNT(*) FROM operations WHERE params LIKE ?1 OR coalesce(result, '') LIKE ?1 OR coalesce(error, '') LIKE ?1",
+        )
+        .unwrap()
+        .bind(&needle)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(op_leaks, 0);
+        let act_leaks: i64 = db::sql(
+            "SELECT COUNT(*) FROM activities WHERE command LIKE ?1 OR coalesce(message, '') LIKE ?1 OR properties LIKE ?1",
+        )
+        .unwrap()
+        .bind(&needle)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(act_leaks, 0);
+
+        let after_lost_t2 = show(&s, &json!(task_id)).await;
+        assert_eq!(after_lost_t2["interactive"]["phase"], "dispatch_failed");
+        assert_eq!(
+            after_lost_t2["interactive"]["pending_request_id"],
+            req_2.to_string()
+        );
+        assert!(!after_lost_t2.to_string().contains(secret_prompt));
+        let run_2 = {
+            let sends = conn_state.sends.lock().unwrap();
+            assert_eq!(sends.len(), 2);
+            assert_eq!(sends[1].0, "thread-1");
+            sends[1].1.clone()
+        };
+
+        // 7. Refusals while Turn 2 is unacknowledged: different prompt, different id, same-id different prompt, start, finish.
+        for (payload, expected_code) in [
+            (
+                json!({"task": task_id, "prompt": "Different prompt without id"}),
+                "tasks.dispatch_unacknowledged",
+            ),
+            (
+                json!({"task": task_id, "prompt": "Different prompt with new id", "request_id": Uuid::new_v4().to_string()}),
+                "tasks.dispatch_unacknowledged",
+            ),
+            (
+                json!({"task": task_id, "prompt": "Different prompt with same id", "request_id": req_2.to_string()}),
+                "tasks.idempotency_conflict",
+            ),
+        ] {
+            let (err, is_err) = tool(&s, "task-turn", payload).await;
+            assert!(
+                is_err && err["error"]["code"] == expected_code,
+                "expected {expected_code}, got {err}"
+            );
+        }
+        let (refused_fin, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
+        assert!(
+            is_err && refused_fin["error"]["code"] == "tasks.dispatch_unacknowledged",
+            "{refused_fin}"
+        );
+        let (status, bad_start) = start(&s, &created).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{bad_start}");
+        let bad_start_op = lifecycle_done(&app, &bad_start["data"], "tasks.provision").await;
+        assert_eq!(
+            bad_start_op.status,
+            orbit_extension::OperationStatus::Failed
+        );
+
+        // 8. Before retry: stale Turn 1 event is ignored; early question for `run_2` buffers across restart!
+        observe(
+            instance_id as u64,
+            "ev-stale-run1",
+            "thread-1",
+            Event::TurnFinished {
+                run_id: run_1.clone(),
+                receipt: ReceiptFile::Missing,
+            },
+        )
+        .await;
+        observe(
+            instance_id as u64,
+            "ev-t2-early-question",
+            "thread-1",
+            Event::Input {
+                request_id: "q-early-2".into(),
+                run_id: Some(run_2.clone()),
+            },
+        )
+        .await;
+        crate::extensions::reconcile_runtime("tasks").await;
+
+        // 9. Replay `task:turn` with matching `request_id` and prompt -> dedup returns `(thread-1, run_2)`,
+        //    and replays buffered `Input(q-early-2)` directly into `waiting_for_input`!
+        let (t2_retry, is_err) = tool(
+            &s,
+            "task-turn",
+            json!({"task": task_id, "prompt": secret_prompt, "request_id": req_2.to_string()}),
+        )
+        .await;
+        assert!(!is_err, "{t2_retry}");
+        let t2_retry_op = lifecycle_done(&app, &t2_retry["operation"], "tasks.turn").await;
+        assert_eq!(
+            t2_retry_op.status,
+            orbit_extension::OperationStatus::Succeeded
+        );
+        let t2_res = db::get_operation(t2_retry_op.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(t2_res["deduplicated"], true);
+        assert_eq!(t2_res["run_id"], run_2);
+        assert_eq!(
+            conn_state.sends.lock().unwrap().len(),
+            2,
+            "must deduplicate by clientRequestId without sending a duplicate turn"
+        );
+
+        let waiting = show(&s, &json!(task_id)).await;
+        assert_eq!(waiting["interactive"]["phase"], "waiting_for_input");
+        assert_eq!(waiting["interactive"]["pending_request_id"], Value::Null);
+        assert_eq!(waiting["needs_attention"], true);
+        assert_eq!(waiting["attention"]["reason"], "agent_question");
+        let (err, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
+        assert!(is_err && err["error"]["code"] == "tasks.awaiting_input", "{err}");
+
+        // Clear question and finish Turn 2.
+        observe(
+            instance_id as u64,
+            "ev-t2-cleared",
+            "thread-1",
+            Event::Cleared {
+                request_id: "q-early-2".into(),
+            },
+        )
+        .await;
+        observe(
+            instance_id as u64,
+            "ev-t2-done",
+            "thread-1",
+            Event::TurnFinished {
+                run_id: run_2.clone(),
+                receipt: delivery_receipt(COMMIT_2),
+            },
+        )
+        .await;
+        let idle_2 = show(&s, &json!(task_id)).await;
+        assert_eq!(idle_2["interactive"]["phase"], "idle");
+        assert_eq!(idle_2["interactive"]["turns"], 2);
+        assert_eq!(idle_2["interactive"]["candidate_commit"], COMMIT_2);
+
+        // 10. Turn 3 (omitted `request_id`) loses ack AND receives early `Event::TurnFailed` BEFORE retry.
+        //     Replaying the exact same prompt without `request_id` reconciles it into true terminal `turn_failed`,
+        //     which then allows a brand-new follow-up prompt on the same `thread-1`.
+        let t3_prompt = "PRIVATE_RETRY_WITHOUT_ID_7722";
+        conn_state.drop_send_replies.store(1, Ordering::SeqCst);
+        let (t3_fail, is_err) = tool(
+            &s,
+            "task-turn",
+            json!({"task": task_id, "prompt": t3_prompt}),
+        )
+        .await;
+        assert!(!is_err, "{t3_fail}");
+        let t3_fail_op = lifecycle_done(&app, &t3_fail["operation"], "tasks.turn").await;
+        assert_eq!(t3_fail_op.status, orbit_extension::OperationStatus::Failed);
+        let run_3 = {
+            let sends = conn_state.sends.lock().unwrap();
+            assert_eq!(sends.len(), 3);
+            sends[2].1.clone()
+        };
+        observe(
+            instance_id as u64,
+            "ev-t3-early-failed",
+            "thread-1",
+            Event::TurnFailed {
+                run_id: run_3.clone(),
+                error_class: Some("provider_error".into()),
+                error_code: Some("overloaded".into()),
+            },
+        )
+        .await;
+
+        // Replay exact matching prompt without request_id -> reconciles R3 and replays TurnFailed!
+        let (t3_retry, is_err) = tool(
+            &s,
+            "task-turn",
+            json!({"task": task_id, "prompt": t3_prompt}),
+        )
+        .await;
+        assert!(!is_err, "{t3_retry}");
+        let t3_retry_op = lifecycle_done(&app, &t3_retry["operation"], "tasks.turn").await;
+        assert_eq!(
+            t3_retry_op.status,
+            orbit_extension::OperationStatus::Succeeded
+        );
+        assert_eq!(conn_state.sends.lock().unwrap().len(), 3);
+
+        let terminal_failed = show(&s, &json!(task_id)).await;
+        assert_eq!(terminal_failed["interactive"]["phase"], "turn_failed");
+        assert_eq!(terminal_failed["interactive"]["pending_request_id"], Value::Null);
+        assert_eq!(terminal_failed["needs_attention"], true);
+        let (err, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
+        assert!(is_err && err["error"]["code"] == "tasks.turn_failed", "{err}");
+
+        // Now that it is a confirmed terminal run failure, a NEW follow-up prompt succeeds on the same `thread-1`.
+        let (t4, is_err) = tool(
+            &s,
+            "task-turn",
+            json!({"task": task_id, "prompt": "Recover cleanly and commit"}),
+        )
+        .await;
+        assert!(!is_err, "{t4}");
+        let t4_op = lifecycle_done(&app, &t4["operation"], "tasks.turn").await;
+        assert_eq!(t4_op.status, orbit_extension::OperationStatus::Succeeded);
+        let run_4 = db::get_operation(t4_op.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        observe(
+            instance_id as u64,
+            "ev-t4-done",
+            "thread-1",
+            Event::TurnFinished {
+                run_id: run_4,
+                receipt: delivery_receipt(COMMIT_2),
+            },
+        )
+        .await;
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+
+        let (fin, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
+        assert!(!is_err, "{fin}");
+        let fin_op = lifecycle_done(&app, &fin["operation"], "tasks.finish").await;
+        assert_eq!(fin_op.status, orbit_extension::OperationStatus::Succeeded);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.check'").await,
+            1
+        );
+    })
+    .await;
+    server.abort();
+}
+
+/// Automated task regression: if the initial turn loses its ack after Conn started `run-1` and `TurnFinished`
+/// arrives before retry/restart, retrying `task:start` deduplicates via `clientRequestId` and replays directly
+/// into `Step::Checking` + `tasks.check` without leaving the run stuck in `Turn::Accepted { terminal: false }`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automated_task_lost_ack_with_early_completion_replays_into_checking_after_restart() {
+    let conn_state = Arc::new(ConnMcpState::default());
+    let router = Router::new()
+        .route("/mcp", post(conn_mcp_handler))
+        .with_state(Arc::clone(&conn_state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let relay = Arc::new(Relay::new(LocalConn(origin), "/srv/workspace").unwrap());
+    let runtime = tokio::runtime::Handle::current();
+    let relay_for_agent = Arc::clone(&relay);
+    let app = crate::app::testing_mcp_with(move |state| {
+        let relay = Arc::clone(&relay_for_agent);
+        let rt = runtime.clone();
+        let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_TURN => {
+                let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
+                let relay = Arc::clone(&relay);
+                let rt = rt.clone();
+                let reply = std::thread::spawn(move || rt.block_on(relay.task_turn(call)))
+                    .join()
+                    .unwrap()
+                    .map_err(|e| orbit_proto::ActionError::coded("conn.unavailable", e))?;
+                Ok(serde_json::to_value(reply).unwrap())
+            }
+            action::INSTANCE_CHECK => Ok(json!({"exit_code": 0, "output": "checks ok"})),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    });
+
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        branch_from_main().await;
+        node(&s, MAC, "macos", true).await;
+        let (status, body) = set_project_runner(&s, runner(MAC, TEMPLATE)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let auto = todo(&s, project, json!({})).await;
+        let task_id = auto["id"].as_i64().unwrap();
+        let instance_id =
+            seed_mac_task_instance(project, task_id, &format!("task-{task_id}-auto")).await;
+
+        conn_state.drop_send_replies.store(1, Ordering::SeqCst);
+        let (status, started) = start(&s, &auto).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let op = lifecycle_done(&app, &started["data"], "tasks.provision").await;
+        assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded);
+        let run_1 = conn_state.sends.lock().unwrap()[0].1.clone();
+
+        // Early TurnFinished arrives while Turn::Pending (before ack) and across simulated restart.
+        observe(
+            instance_id as u64,
+            "ev-auto-early-done",
+            "thread-1",
+            Event::TurnFinished {
+                run_id: run_1,
+                receipt: delivery_receipt(COMMIT_1),
+            },
+        )
+        .await;
+        crate::extensions::reconcile_runtime("tasks").await;
+
+        // Retrying `task:start` deduplicates `thread-1`/`run_1` and immediately launches `tasks.check`.
+        s.bus.agent().unwrap().hold_kind(action::INSTANCE_CHECK);
+        let (status, retry) = start(&s, &auto).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{retry}");
+        let retry_op = lifecycle_done(&app, &retry["data"], "tasks.provision").await;
+        assert_eq!(retry_op.status, orbit_extension::OperationStatus::Succeeded);
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        assert_eq!(conn_state.sends.lock().unwrap().len(), 1);
+        s.bus.agent().unwrap().wait_for_held_receipt().await;
+        assert_eq!(
+            count("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.check'").await,
+            1
+        );
+        s.bus.release_held();
+        let _ = settle_check(&app, last_check().await).await;
+    })
+    .await;
+    server.abort();
 }

@@ -20634,7 +20634,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The extension is off, the task is not interactive, a turn is active or awaiting input, the task is already finishing, `request_id` conflicts with a different prompt, or another task Operation holds it.",
+            "description": "Tasks is disabled, the task is not interactive, is not running, is already finishing, is waiting for input/approval (`tasks.awaiting_input`), has an active turn (`tasks.turn_in_progress`), has an unacknowledged dispatch that must be reconciled first (`tasks.dispatch_unacknowledged`), or reuses a request_id with a different prompt (`tasks.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -20699,7 +20699,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The extension is off, the task is not interactive or not finishable, a turn is busy, awaiting input, or failed, no delivery candidate is ready, or another task Operation holds it.",
+            "description": "Tasks is disabled, the task is not interactive or finishable, has an unacknowledged dispatch (`tasks.dispatch_unacknowledged`), has an active turn (`tasks.turn_in_progress`), is waiting for input/approval (`tasks.awaiting_input`), failed on its latest turn (`tasks.turn_failed`), has no delivery receipt ready (`tasks.candidate_missing`), or has no active Instance.",
             "content": {
               "application/json": {
                 "schema": {
@@ -29286,6 +29286,25 @@
             ],
             "description": "The macOS runner the task starts on: the task's own, else its Project's `task_runner`; null starts a Linux Instance as before."
           },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "automated",
+              "interactive"
+            ],
+            "description": "Task execution mode. Defaults to automated; interactive enables user-directed follow-up turns on a macOS runner until explicit task:finish."
+          },
+          "interactive": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskInteractiveState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Durable interactive state for interactive tasks; null for automated tasks."
+          },
           "hub": {
             "type": "object",
             "required": [
@@ -29339,25 +29358,6 @@
             },
             "description": "Read-only snapshot for Hub. Commands recheck admission when invoked.",
             "title": "HubTaskState"
-          },
-          "mode": {
-            "type": "string",
-            "enum": [
-              "automated",
-              "interactive"
-            ],
-            "description": "Task execution mode. Defaults to automated; interactive enables user-directed follow-up turns on a macOS runner until explicit task:finish."
-          },
-          "interactive": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/TaskInteractiveState"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Durable interactive state for interactive tasks; null for automated tasks."
           }
         }
       },
@@ -30101,6 +30101,7 @@
           "turns",
           "candidate_commit",
           "ready_to_finish",
+          "pending_request_id",
           "last_run_id",
           "agent"
         ],
@@ -30112,6 +30113,7 @@
               "working",
               "waiting_for_input",
               "awaiting_approval",
+              "dispatch_failed",
               "turn_failed",
               "idle",
               "finishing",
@@ -30135,6 +30137,14 @@
           "ready_to_finish": {
             "type": "boolean",
             "description": "True when the interactive task is idle with a valid delivery candidate and no attention flag."
+          },
+          "pending_request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "UUID of an unacknowledged turn dispatch waiting to be reconciled with Conn; null once acknowledged or idle."
           },
           "last_run_id": {
             "type": [
