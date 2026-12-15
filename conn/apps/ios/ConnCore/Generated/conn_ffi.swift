@@ -6634,6 +6634,71 @@ public func FfiConverterTypeFfiFilePatch_lower(_ value: FfiFilePatch) -> RustBuf
 }
 
 
+/**
+ * Authoritative read-only Hub snapshot for a task.
+ */
+public struct FfiHubTaskState: Equatable, Hashable {
+    public var power: FfiTaskPower
+    public var setup: FfiTaskSetup
+    public var station: FfiTaskStation
+    public var availableActions: [FfiTaskAction]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(power: FfiTaskPower, setup: FfiTaskSetup, station: FfiTaskStation, availableActions: [FfiTaskAction]) {
+        self.power = power
+        self.setup = setup
+        self.station = station
+        self.availableActions = availableActions
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiHubTaskState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiHubTaskState: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiHubTaskState {
+        return
+            try FfiHubTaskState(
+                power: FfiConverterTypeFfiTaskPower.read(from: &buf), 
+                setup: FfiConverterTypeFfiTaskSetup.read(from: &buf), 
+                station: FfiConverterTypeFfiTaskStation.read(from: &buf), 
+                availableActions: FfiConverterSequenceTypeFfiTaskAction.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiHubTaskState, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiTaskPower.write(value.power, into: &buf)
+        FfiConverterTypeFfiTaskSetup.write(value.setup, into: &buf)
+        FfiConverterTypeFfiTaskStation.write(value.station, into: &buf)
+        FfiConverterSequenceTypeFfiTaskAction.write(value.availableActions, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiHubTaskState_lift(_ buf: RustBuffer) throws -> FfiHubTaskState {
+    return try FfiConverterTypeFfiHubTaskState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiHubTaskState_lower(_ value: FfiHubTaskState) -> RustBuffer {
+    return FfiConverterTypeFfiHubTaskState.lower(value)
+}
+
+
 public struct FfiImageInfo: Equatable, Hashable {
     public var width: UInt32
     public var height: UInt32
@@ -9118,6 +9183,8 @@ public func FfiConverterTypeFfiPhoneTaskLane_lower(_ value: FfiPhoneTaskLane) ->
 public struct FfiPhoneTaskRow: Equatable, Hashable {
     public var id: Int64
     public var title: String
+    public var status: FfiTaskStatus
+    public var statusText: String
     public var dot: FfiTaskDot
     /**
      * Work in progress drops the title to regular weight, like a working thread.
@@ -9134,10 +9201,17 @@ public struct FfiPhoneTaskRow: Equatable, Hashable {
     public var detail: String
     public var pullRequest: FfiTaskPullRequest?
     public var accessibilityLabel: String
+    public var instanceId: Int64?
+    public var needsAttention: Bool
+    public var attention: FfiTaskAttention?
+    public var todoReadiness: FfiTaskTodoReadiness?
+    public var startWaiting: FfiTaskStartWaiting?
+    public var hub: FfiHubTaskState?
+    public var environment: FfiTaskEnvironmentState
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: Int64, title: String, dot: FfiTaskDot, 
+    public init(id: Int64, title: String, status: FfiTaskStatus, statusText: String, dot: FfiTaskDot, 
         /**
          * Work in progress drops the title to regular weight, like a working thread.
          */recede: Bool, 
@@ -9146,9 +9220,11 @@ public struct FfiPhoneTaskRow: Equatable, Hashable {
          */tileLetter: String, tileColorIndex: UInt8, 
         /**
          * `conn · #482 · 1/4 · 12m · nick-mini`: project, number, subtasks, time and machine.
-         */detail: String, pullRequest: FfiTaskPullRequest?, accessibilityLabel: String) {
+         */detail: String, pullRequest: FfiTaskPullRequest?, accessibilityLabel: String, instanceId: Int64?, needsAttention: Bool, attention: FfiTaskAttention?, todoReadiness: FfiTaskTodoReadiness?, startWaiting: FfiTaskStartWaiting?, hub: FfiHubTaskState?, environment: FfiTaskEnvironmentState) {
         self.id = id
         self.title = title
+        self.status = status
+        self.statusText = statusText
         self.dot = dot
         self.recede = recede
         self.tileLetter = tileLetter
@@ -9156,6 +9232,13 @@ public struct FfiPhoneTaskRow: Equatable, Hashable {
         self.detail = detail
         self.pullRequest = pullRequest
         self.accessibilityLabel = accessibilityLabel
+        self.instanceId = instanceId
+        self.needsAttention = needsAttention
+        self.attention = attention
+        self.todoReadiness = todoReadiness
+        self.startWaiting = startWaiting
+        self.hub = hub
+        self.environment = environment
     }
 
     
@@ -9176,19 +9259,30 @@ public struct FfiConverterTypeFfiPhoneTaskRow: FfiConverterRustBuffer {
             try FfiPhoneTaskRow(
                 id: FfiConverterInt64.read(from: &buf), 
                 title: FfiConverterString.read(from: &buf), 
+                status: FfiConverterTypeFfiTaskStatus.read(from: &buf), 
+                statusText: FfiConverterString.read(from: &buf), 
                 dot: FfiConverterTypeFfiTaskDot.read(from: &buf), 
                 recede: FfiConverterBool.read(from: &buf), 
                 tileLetter: FfiConverterString.read(from: &buf), 
                 tileColorIndex: FfiConverterUInt8.read(from: &buf), 
                 detail: FfiConverterString.read(from: &buf), 
                 pullRequest: FfiConverterOptionTypeFfiTaskPullRequest.read(from: &buf), 
-                accessibilityLabel: FfiConverterString.read(from: &buf)
+                accessibilityLabel: FfiConverterString.read(from: &buf), 
+                instanceId: FfiConverterOptionInt64.read(from: &buf), 
+                needsAttention: FfiConverterBool.read(from: &buf), 
+                attention: FfiConverterOptionTypeFfiTaskAttention.read(from: &buf), 
+                todoReadiness: FfiConverterOptionTypeFfiTaskTodoReadiness.read(from: &buf), 
+                startWaiting: FfiConverterOptionTypeFfiTaskStartWaiting.read(from: &buf), 
+                hub: FfiConverterOptionTypeFfiHubTaskState.read(from: &buf), 
+                environment: FfiConverterTypeFfiTaskEnvironmentState.read(from: &buf)
         )
     }
 
     public static func write(_ value: FfiPhoneTaskRow, into buf: inout [UInt8]) {
         FfiConverterInt64.write(value.id, into: &buf)
         FfiConverterString.write(value.title, into: &buf)
+        FfiConverterTypeFfiTaskStatus.write(value.status, into: &buf)
+        FfiConverterString.write(value.statusText, into: &buf)
         FfiConverterTypeFfiTaskDot.write(value.dot, into: &buf)
         FfiConverterBool.write(value.recede, into: &buf)
         FfiConverterString.write(value.tileLetter, into: &buf)
@@ -9196,6 +9290,13 @@ public struct FfiConverterTypeFfiPhoneTaskRow: FfiConverterRustBuffer {
         FfiConverterString.write(value.detail, into: &buf)
         FfiConverterOptionTypeFfiTaskPullRequest.write(value.pullRequest, into: &buf)
         FfiConverterString.write(value.accessibilityLabel, into: &buf)
+        FfiConverterOptionInt64.write(value.instanceId, into: &buf)
+        FfiConverterBool.write(value.needsAttention, into: &buf)
+        FfiConverterOptionTypeFfiTaskAttention.write(value.attention, into: &buf)
+        FfiConverterOptionTypeFfiTaskTodoReadiness.write(value.todoReadiness, into: &buf)
+        FfiConverterOptionTypeFfiTaskStartWaiting.write(value.startWaiting, into: &buf)
+        FfiConverterOptionTypeFfiHubTaskState.write(value.hub, into: &buf)
+        FfiConverterTypeFfiTaskEnvironmentState.write(value.environment, into: &buf)
     }
 }
 
@@ -10864,13 +10965,17 @@ public struct FfiTaskAttention: Equatable, Hashable {
     public var kind: FfiAttentionKind
     public var question: String?
     public var reason: String?
+    public var message: String?
+    public var since: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(kind: FfiAttentionKind, question: String?, reason: String?) {
+    public init(kind: FfiAttentionKind, question: String?, reason: String?, message: String?, since: String?) {
         self.kind = kind
         self.question = question
         self.reason = reason
+        self.message = message
+        self.since = since
     }
 
     
@@ -10891,7 +10996,9 @@ public struct FfiConverterTypeFfiTaskAttention: FfiConverterRustBuffer {
             try FfiTaskAttention(
                 kind: FfiConverterTypeFfiAttentionKind.read(from: &buf), 
                 question: FfiConverterOptionString.read(from: &buf), 
-                reason: FfiConverterOptionString.read(from: &buf)
+                reason: FfiConverterOptionString.read(from: &buf), 
+                message: FfiConverterOptionString.read(from: &buf), 
+                since: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -10899,6 +11006,8 @@ public struct FfiConverterTypeFfiTaskAttention: FfiConverterRustBuffer {
         FfiConverterTypeFfiAttentionKind.write(value.kind, into: &buf)
         FfiConverterOptionString.write(value.question, into: &buf)
         FfiConverterOptionString.write(value.reason, into: &buf)
+        FfiConverterOptionString.write(value.message, into: &buf)
+        FfiConverterOptionString.write(value.since, into: &buf)
     }
 }
 
@@ -11304,6 +11413,128 @@ public func FfiConverterTypeFfiTaskPullRequest_lower(_ value: FfiTaskPullRequest
 
 
 /**
+ * One reason a backlog task cannot move to todo yet, as reported by Hub.
+ */
+public struct FfiTaskReadinessIssue: Equatable, Hashable {
+    public var code: String
+    public var message: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTaskReadinessIssue: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskReadinessIssue: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskReadinessIssue {
+        return
+            try FfiTaskReadinessIssue(
+                code: FfiConverterString.read(from: &buf), 
+                message: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTaskReadinessIssue, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.code, into: &buf)
+        FfiConverterString.write(value.message, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskReadinessIssue_lift(_ buf: RustBuffer) throws -> FfiTaskReadinessIssue {
+    return try FfiConverterTypeFfiTaskReadinessIssue.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskReadinessIssue_lower(_ value: FfiTaskReadinessIssue) -> RustBuffer {
+    return FfiConverterTypeFfiTaskReadinessIssue.lower(value)
+}
+
+
+/**
+ * Why a requested task start is waiting in Hub.
+ */
+public struct FfiTaskStartWaiting: Equatable, Hashable {
+    public var code: String
+    public var message: String
+    public var since: String?
+    public var position: Int64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(code: String, message: String, since: String?, position: Int64?) {
+        self.code = code
+        self.message = message
+        self.since = since
+        self.position = position
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTaskStartWaiting: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskStartWaiting: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskStartWaiting {
+        return
+            try FfiTaskStartWaiting(
+                code: FfiConverterString.read(from: &buf), 
+                message: FfiConverterString.read(from: &buf), 
+                since: FfiConverterOptionString.read(from: &buf), 
+                position: FfiConverterOptionInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTaskStartWaiting, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.code, into: &buf)
+        FfiConverterString.write(value.message, into: &buf)
+        FfiConverterOptionString.write(value.since, into: &buf)
+        FfiConverterOptionInt64.write(value.position, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskStartWaiting_lift(_ buf: RustBuffer) throws -> FfiTaskStartWaiting {
+    return try FfiConverterTypeFfiTaskStartWaiting.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskStartWaiting_lower(_ value: FfiTaskStartWaiting) -> RustBuffer {
+    return FfiConverterTypeFfiTaskStartWaiting.lower(value)
+}
+
+
+/**
  * One Orbit Task card summary for the board and detail header.
  */
 public struct FfiTaskSummary: Equatable, Hashable {
@@ -11315,7 +11546,12 @@ public struct FfiTaskSummary: Equatable, Hashable {
     public var label: String?
     public var labelTone: FfiTaskLabelTone?
     public var cardDetail: String
+    public var instanceId: Int64?
+    public var needsAttention: Bool
     public var attention: FfiTaskAttention?
+    public var todoReadiness: FfiTaskTodoReadiness?
+    public var startWaiting: FfiTaskStartWaiting?
+    public var hub: FfiHubTaskState?
     public var project: FfiTaskProject
     public var workspace: FfiTaskWorkspace?
     public var environment: FfiTaskEnvironmentState
@@ -11327,7 +11563,7 @@ public struct FfiTaskSummary: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: Int64, title: String, status: FfiTaskStatus, statusText: String, lane: FfiTaskLane, label: String?, labelTone: FfiTaskLabelTone?, cardDetail: String, attention: FfiTaskAttention?, project: FfiTaskProject, workspace: FfiTaskWorkspace?, environment: FfiTaskEnvironmentState, pullRequest: FfiTaskPullRequest?, subtaskCounts: FfiSubtaskCounts, createdAt: String, updatedAt: String, lastActivityAt: String?) {
+    public init(id: Int64, title: String, status: FfiTaskStatus, statusText: String, lane: FfiTaskLane, label: String?, labelTone: FfiTaskLabelTone?, cardDetail: String, instanceId: Int64?, needsAttention: Bool, attention: FfiTaskAttention?, todoReadiness: FfiTaskTodoReadiness?, startWaiting: FfiTaskStartWaiting?, hub: FfiHubTaskState?, project: FfiTaskProject, workspace: FfiTaskWorkspace?, environment: FfiTaskEnvironmentState, pullRequest: FfiTaskPullRequest?, subtaskCounts: FfiSubtaskCounts, createdAt: String, updatedAt: String, lastActivityAt: String?) {
         self.id = id
         self.title = title
         self.status = status
@@ -11336,7 +11572,12 @@ public struct FfiTaskSummary: Equatable, Hashable {
         self.label = label
         self.labelTone = labelTone
         self.cardDetail = cardDetail
+        self.instanceId = instanceId
+        self.needsAttention = needsAttention
         self.attention = attention
+        self.todoReadiness = todoReadiness
+        self.startWaiting = startWaiting
+        self.hub = hub
         self.project = project
         self.workspace = workspace
         self.environment = environment
@@ -11371,7 +11612,12 @@ public struct FfiConverterTypeFfiTaskSummary: FfiConverterRustBuffer {
                 label: FfiConverterOptionString.read(from: &buf), 
                 labelTone: FfiConverterOptionTypeFfiTaskLabelTone.read(from: &buf), 
                 cardDetail: FfiConverterString.read(from: &buf), 
+                instanceId: FfiConverterOptionInt64.read(from: &buf), 
+                needsAttention: FfiConverterBool.read(from: &buf), 
                 attention: FfiConverterOptionTypeFfiTaskAttention.read(from: &buf), 
+                todoReadiness: FfiConverterOptionTypeFfiTaskTodoReadiness.read(from: &buf), 
+                startWaiting: FfiConverterOptionTypeFfiTaskStartWaiting.read(from: &buf), 
+                hub: FfiConverterOptionTypeFfiHubTaskState.read(from: &buf), 
                 project: FfiConverterTypeFfiTaskProject.read(from: &buf), 
                 workspace: FfiConverterOptionTypeFfiTaskWorkspace.read(from: &buf), 
                 environment: FfiConverterTypeFfiTaskEnvironmentState.read(from: &buf), 
@@ -11392,7 +11638,12 @@ public struct FfiConverterTypeFfiTaskSummary: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.label, into: &buf)
         FfiConverterOptionTypeFfiTaskLabelTone.write(value.labelTone, into: &buf)
         FfiConverterString.write(value.cardDetail, into: &buf)
+        FfiConverterOptionInt64.write(value.instanceId, into: &buf)
+        FfiConverterBool.write(value.needsAttention, into: &buf)
         FfiConverterOptionTypeFfiTaskAttention.write(value.attention, into: &buf)
+        FfiConverterOptionTypeFfiTaskTodoReadiness.write(value.todoReadiness, into: &buf)
+        FfiConverterOptionTypeFfiTaskStartWaiting.write(value.startWaiting, into: &buf)
+        FfiConverterOptionTypeFfiHubTaskState.write(value.hub, into: &buf)
         FfiConverterTypeFfiTaskProject.write(value.project, into: &buf)
         FfiConverterOptionTypeFfiTaskWorkspace.write(value.workspace, into: &buf)
         FfiConverterTypeFfiTaskEnvironmentState.write(value.environment, into: &buf)
@@ -11417,6 +11668,63 @@ public func FfiConverterTypeFfiTaskSummary_lift(_ buf: RustBuffer) throws -> Ffi
 #endif
 public func FfiConverterTypeFfiTaskSummary_lower(_ value: FfiTaskSummary) -> RustBuffer {
     return FfiConverterTypeFfiTaskSummary.lower(value)
+}
+
+
+/**
+ * Hub readiness check for moving a backlog task to todo.
+ */
+public struct FfiTaskTodoReadiness: Equatable, Hashable {
+    public var ready: Bool
+    public var issues: [FfiTaskReadinessIssue]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(ready: Bool, issues: [FfiTaskReadinessIssue]) {
+        self.ready = ready
+        self.issues = issues
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTaskTodoReadiness: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskTodoReadiness: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskTodoReadiness {
+        return
+            try FfiTaskTodoReadiness(
+                ready: FfiConverterBool.read(from: &buf), 
+                issues: FfiConverterSequenceTypeFfiTaskReadinessIssue.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTaskTodoReadiness, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.ready, into: &buf)
+        FfiConverterSequenceTypeFfiTaskReadinessIssue.write(value.issues, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskTodoReadiness_lift(_ buf: RustBuffer) throws -> FfiTaskTodoReadiness {
+    return try FfiConverterTypeFfiTaskTodoReadiness.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskTodoReadiness_lower(_ value: FfiTaskTodoReadiness) -> RustBuffer {
+    return FfiConverterTypeFfiTaskTodoReadiness.lower(value)
 }
 
 
@@ -17241,6 +17549,89 @@ public func FfiConverterTypeFfiSubtaskStatus_lower(_ value: FfiSubtaskStatus) ->
 
 
 /**
+ * Recognised lifecycle transitions offered by Hub on a task read.
+ */
+
+public enum FfiTaskAction: Equatable, Hashable {
+    
+    case moveToTodo
+    case start
+    case complete
+    case cancel
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiTaskAction: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskAction: FfiConverterRustBuffer {
+    typealias SwiftType = FfiTaskAction
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskAction {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .moveToTodo
+        
+        case 2: return .start
+        
+        case 3: return .complete
+        
+        case 4: return .cancel
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiTaskAction, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .moveToTodo:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .start:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .complete:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .cancel:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskAction_lift(_ buf: RustBuffer) throws -> FfiTaskAction {
+    return try FfiConverterTypeFfiTaskAction.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskAction_lower(_ value: FfiTaskAction) -> RustBuffer {
+    return FfiConverterTypeFfiTaskAction.lower(value)
+}
+
+
+
+/**
  * The status dot on a row's project tile (`taskDotState`).
  */
 
@@ -17581,6 +17972,234 @@ public func FfiConverterTypeFfiTaskLane_lift(_ buf: RustBuffer) throws -> FfiTas
 #endif
 public func FfiConverterTypeFfiTaskLane_lower(_ value: FfiTaskLane) -> RustBuffer {
     return FfiConverterTypeFfiTaskLane.lower(value)
+}
+
+
+
+/**
+ * Power of the task's reserved Instance as reported by Hub.
+ */
+
+public enum FfiTaskPower: Equatable, Hashable {
+    
+    case unknown
+    case awake
+    case asleep
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiTaskPower: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskPower: FfiConverterRustBuffer {
+    typealias SwiftType = FfiTaskPower
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskPower {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unknown
+        
+        case 2: return .awake
+        
+        case 3: return .asleep
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiTaskPower, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .awake:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .asleep:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskPower_lift(_ buf: RustBuffer) throws -> FfiTaskPower {
+    return try FfiConverterTypeFfiTaskPower.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskPower_lower(_ value: FfiTaskPower) -> RustBuffer {
+    return FfiConverterTypeFfiTaskPower.lower(value)
+}
+
+
+
+/**
+ * Setup of the task's reserved Instance as reported by Hub.
+ */
+
+public enum FfiTaskSetup: Equatable, Hashable {
+    
+    case unknown
+    case ready
+    case notReady
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiTaskSetup: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskSetup: FfiConverterRustBuffer {
+    typealias SwiftType = FfiTaskSetup
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskSetup {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unknown
+        
+        case 2: return .ready
+        
+        case 3: return .notReady
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiTaskSetup, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .ready:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .notReady:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskSetup_lift(_ buf: RustBuffer) throws -> FfiTaskSetup {
+    return try FfiConverterTypeFfiTaskSetup.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskSetup_lower(_ value: FfiTaskSetup) -> RustBuffer {
+    return FfiConverterTypeFfiTaskSetup.lower(value)
+}
+
+
+
+/**
+ * Station availability according to Hub Gateway records.
+ */
+
+public enum FfiTaskStation: Equatable, Hashable {
+    
+    case unknown
+    case unavailable
+    case usable
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiTaskStation: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskStation: FfiConverterRustBuffer {
+    typealias SwiftType = FfiTaskStation
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskStation {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unknown
+        
+        case 2: return .unavailable
+        
+        case 3: return .usable
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiTaskStation, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .unavailable:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .usable:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskStation_lift(_ buf: RustBuffer) throws -> FfiTaskStation {
+    return try FfiConverterTypeFfiTaskStation.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskStation_lower(_ value: FfiTaskStation) -> RustBuffer {
+    return FfiConverterTypeFfiTaskStation.lower(value)
 }
 
 
@@ -18905,6 +19524,30 @@ fileprivate struct FfiConverterOptionTypeFfiEncodedImage: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiHubTaskState: FfiConverterRustBuffer {
+    typealias SwiftType = FfiHubTaskState?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiHubTaskState.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiHubTaskState.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiImageInfo: FfiConverterRustBuffer {
     typealias SwiftType = FfiImageInfo?
 
@@ -19257,6 +19900,54 @@ fileprivate struct FfiConverterOptionTypeFfiTaskPullRequest: FfiConverterRustBuf
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiTaskPullRequest.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiTaskStartWaiting: FfiConverterRustBuffer {
+    typealias SwiftType = FfiTaskStartWaiting?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiTaskStartWaiting.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiTaskStartWaiting.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiTaskTodoReadiness: FfiConverterRustBuffer {
+    typealias SwiftType = FfiTaskTodoReadiness?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiTaskTodoReadiness.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiTaskTodoReadiness.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -20646,6 +21337,31 @@ fileprivate struct FfiConverterSequenceTypeFfiTaskBoardLane: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiTaskReadinessIssue: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiTaskReadinessIssue]
+
+    public static func write(_ value: [FfiTaskReadinessIssue], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiTaskReadinessIssue.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiTaskReadinessIssue] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiTaskReadinessIssue]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiTaskReadinessIssue.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiTaskSummary: FfiConverterRustBuffer {
     typealias SwiftType = [FfiTaskSummary]
 
@@ -20963,6 +21679,31 @@ fileprivate struct FfiConverterSequenceTypeFfiWorkGroupTiming: FfiConverterRustB
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiWorkGroupTiming.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiTaskAction: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiTaskAction]
+
+    public static func write(_ value: [FfiTaskAction], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiTaskAction.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiTaskAction] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiTaskAction]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiTaskAction.read(from: &buf))
         }
         return seq
     }
