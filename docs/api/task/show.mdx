@@ -16,6 +16,7 @@ curl -s "$GATEWAY/api/v1/tasks/1"
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Interactive state**: Interactive tasks (`mode: interactive`) include a durable `interactive` object (`phase`, `turns`, `candidate_commit`, `ready_to_finish`, `pending_request_id`, `last_run_id`, and `agent` thread link) without exposing prompt text or conversation history. Automated tasks return `interactive: null`.
+- **Hub actions**: For a caller with Gateway access, `hub.available_actions` lists the lifecycle commands the task accepts now. An automated task held for review before publication, with its own restricted copy, lists `request_changes`, and `hub.review_approval_id` names its current approval for [`task:request-changes`](/api/task/request-changes). Each approval gets a new identifier, even for the same commit. Other callers and other tasks get `null`.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-show` when `tasks` is enabled.
 
 ## Error codes

@@ -1,0 +1,99 @@
+sequenceDiagram
+  %% command: task:request-changes
+  %% kind: tasks.request_changes
+  %% not built yet: the whole command; `POST /api/v1/tasks/{task}/request-changes`, the MCP tool `task-request-changes`, the `request_changes` Hub action, `hub.review_approval_id` and the `corrections` history on `task:show` come with the Gateway change, together with `docs/openapi.json` and the matching client pins
+  %% internal: a correction is its own parent-level work item that records its request, the revoked approval, the prior candidate and the held publish mode; it never sets `feedback_base` or `merge_round`, which belong to GitHub feedback and merge rounds on a published pull request and lead to a publication
+  %% internal: each verified approving review receipt mints a fresh opaque `review_approval_id`; a second approval of the same commit mints a new one and retires the old one, so the ID never derives from the commit
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane I icon=server pill=instance tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>task records
+  participant I as Task Instance<br/>Conn Server · agents · tasks.check
+  opt read the task first
+    C->>G: task:show or task:list<br/>same Gateway access as the lifecycle commands
+    G->>D: Read the held approval and the copy<br/>status · publish history · approval · Instance
+    alt caller lacks Gateway access, or the task is not eligible
+      G-->>C: No request_changes action<br/>hub.review_approval_id null
+    else eligible held approval
+      G-->>C: request_changes in hub.available_actions<br/>hub.review_approval_id
+      %%> Result:
+      %%> - `hub.review_approval_id` names the current verified approval, not its commit; it changes with every new approval, even of the same commit
+      %%> - the read shows the approved `candidate_commit`, never a raw receipt
+    end
+  end
+  C->>G: task:request-changes<br/>POST /api/v1/tasks/{task}/request-changes
+  %%> Request:
+  %%> - `POST /api/v1/tasks/{task}/request-changes` with `{ "review_approval_id": "<id>", "feedback": "<correction>", "request_id": "<uuid>" }` and optional `Idempotency-Key`
+  %%> - MCP: `tools/call` `task-request-changes` with `{ "task": <id>, "review_approval_id": "<id>", "feedback": "...", "request_id": "<uuid>" }`
+  Note over G: Authenticate, replay or check the held approval<br/>switch · request_id · task lock · recheck under lock
+  %%> Checks:
+  %%> - WireGuard peer identity and Gateway access (`403`); a restricted guest and an MCP caller without task access get the same `403`, and a read never offers them the action. The `tasks` switch (`409 extension.disabled`)
+  %%> - a valid task ID, non-blank `feedback` of at most 16,000 characters, a non-blank `review_approval_id` and a UUID `request_id` (`422 validation_failed`)
+  %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)
+  %%> - a `request_id` already recorded on this task with a different `feedback` or `review_approval_id` (`409 tasks.idempotency_conflict`); with the same inputs it replays, whatever happened to the task since
+  %%> - no other start, cancel, complete, finish, publication, merge step or correction request holds the task (`409 extension.busy`)
+  %%> - under the task lock: the task uses `mode: automated` and is `waiting_for_review` with an approved candidate (`409 tasks.not_correctable`)
+  %%> - its approval is held for review before publication: no pull request, no published branch, no `merged_at`, and no publication Operation that is pending or ended without a known outcome (`409 tasks.publication_started`)
+  %%> - its Instance is its own active restricted copy in the task's Project, not a production Instance (`409 tasks.instance_unavailable`)
+  %%> - `review_approval_id` is the task's current verified approval (`409 tasks.approval_stale`); an approval that a later approval, an earlier correction or a later round replaced never admits a request
+  alt refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
+  else replay of a recorded request_id with the same inputs
+    G->>D: Read the stored correction<br/>original Operation and result
+    G-->>C: 202 Accepted<br/>the original tasks.request_changes Operation
+    %%> Result:
+    %%> - after a lost response, a later correction round or a Gateway restart, the replay returns the same Operation and result and changes nothing; it never revokes a newer approval or sends the feedback again
+  else admitted
+    G->>D: Revoke the approval and record the correction<br/>one transaction · status running · attention cleared
+    %%> What it does:
+    %%> - records `request_id`, the revoked `review_approval_id`, the `feedback` and its `feedback_sha256`, the prior `candidate_commit`, the next correction `round`, and the held publish mode, all under the task lock
+    %%> - the approval stops being current in the same transaction, so `task:complete` refuses the task (`409 tasks.not_completable`) and no publication step can use the revoked approval
+    %%> - keeps the task, its Instance, branch, agents, receipts, subtasks and earlier rounds; completed subtasks stay completed and none reruns
+    G-)C: task.updated live event<br/>status running · no caller actions
+    G-->>C: 202 Accepted<br/>tasks.request_changes
+    %%> Result:
+    %%> - the Operation result names `task_id`, `request_id`, `round`, `review_approval_id` (the revoked approval), `prior_candidate_commit`, `feedback_sha256` and `replayed`; it holds no receipt
+  end
+  opt admitted: one correction round on the same copy
+    G->>I: Implementer turn on the task's copy<br/>feedback · prior candidate · same branch
+    %%> What it does:
+    %%> - the prompt carries the exact `feedback` once, the prior candidate commit and, for a task with subtasks, the whole combined candidate as one parent correction
+    %%> - the Gateway records the dispatch before it reaches Conn and resends it with the same client request ID, so a retry or restart never delivers the feedback twice
+    alt dispatch refused, timed out or lost
+      I--xG: Turn delivery failed
+      G->>D: Flag needs_attention<br/>turn_failed · correction kept
+      %%> Errors:
+      %%> - the task stays `running` with its correction; `task:start` resends the same turn with the same feedback and prior candidate, and nothing is published
+    else delivery receipt
+      I-->>G: Delivery receipt<br/>candidate commit
+      G->>I: Run the Project check<br/>tasks.check on the new candidate
+      %%> Checks:
+      %%> - the commit differs from the prior candidate; an unchanged commit fails the check and goes back to the implementer
+      %%> - a failed check sends its output back to the implementer; after three consecutive failed repairs the task needs attention with reason `check_failed`, and `task:start` resumes the same correction
+      G->>I: Fresh independent reviewer turn<br/>feedback · prior candidate · new candidate
+      %%> What it does:
+      %%> - a new reviewer agent, not the implementer and not an earlier reviewer, reviews the whole combined candidate against the feedback; on recovery it gets the same feedback and prior candidate
+      alt changes requested
+        I-->>G: Review receipt<br/>changes_requested · blocking findings
+        G->>D: Back to running<br/>findings to the implementer · same round
+        %%> What it does:
+        %%> - rework stays in the same correction round and the same request; nothing is published and no approval is current
+      else approved
+        I-->>G: Review receipt<br/>approved on the checked commit
+        G->>D: Hold the new candidate<br/>waiting_for_review · new review_approval_id
+        %%> Result:
+        %%> - the new approval is held even if the Project or the task switched to `pr_when_done` during the correction: the correction pins review before publication, and only a separate explicit `task:complete` publishes
+        %%> - reads offer `complete`, `cancel` and `request_changes` again with the new `review_approval_id`; a second request starts round two on the same copy and branch
+        G-)C: task.updated live event<br/>waiting_for_review
+      end
+    end
+  end
+  Note over G,I: Restart, cancel and other paths<br/>recovery never releases the correction
+  %%> What it does:
+  %%> - a Gateway restart resumes the round from its recorded step: an unacknowledged dispatch is reconciled with its original client request ID, a committed check without its Operation starts once, and a pending review restarts the reviewer turn. Recovery never approves, publishes or completes the task
+  %%> - `task:cancel` still ends the task at any step of a correction (see `task/cancel`); the correction history stays readable
+  %%> - this is a task-level action before publication; review feedback on a published pull request follows `task/publish-and-merge`

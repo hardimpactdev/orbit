@@ -97,7 +97,18 @@ sequenceDiagram
   end
   %%> What it does:
   %%> - an agent question, an approval request, a failed turn, or a turn that ends twice without a valid receipt flags `needs_attention` with its reason; the status stays, and the operator answers in Conn or retries with `task:start`
-  G->>D: Mark waiting_for_review<br/>approved commit
+  G->>D: Mark waiting_for_review<br/>approved commit · review_approval_id
+  opt held before publication: request changes on the approval
+    C->>G: task:request-changes<br/>tasks.request_changes · see task/request-changes
+    %%> What it does:
+    %%> - an authorized caller names the current `review_approval_id` from `task:show` and sends exact feedback; the Gateway revokes that approval at once and keeps the task, its copy, branch and history
+    G->>I: One parent correction round<br/>implementer · tasks.check · fresh independent reviewer
+    %%> What it does:
+    %%> - the round covers the whole combined candidate; completed subtasks stay completed and nothing publishes
+    G->>D: Hold the new approval<br/>waiting_for_review · new review_approval_id
+    %%> Result:
+    %%> - the new candidate waits for a separate explicit decision: `task:complete`, `task:cancel` or another `task:request-changes`
+  end
   G->>GH: Open the ready pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready
   %%> What it does:
   %%> - publishes the reviewed commit through the Gateway's GitHub App and marks the pull request ready for review; the task Instance stays alive

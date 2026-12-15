@@ -13,7 +13,7 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | --- | --- |
 | `backlog` | Preparation. The title, brief, deliverables and subtasks change freely, and `todo_readiness` lists what stops the move to `todo`. |
 | `todo` | Ready to start. The task met the todo brief contract; its title and brief are fixed. A start that waits for the Project's default or for a macOS VM slot keeps the task in `todo` and shows `start_waiting`. |
-| `running` | The task has its Instance, and the implementer agent works on the current subtask or on a fixup. |
+| `running` | The task has its Instance, and the implementer agent works on the current subtask, a fixup or a requested correction. |
 | `reviewing` | The Project check passed on the implementer's commit, and the reviewer agent reviews it. |
 | `waiting_for_review` | The reviewer approved the last subtask. The pull request is open and ready for review, and the task Instance stays alive. |
 | `completed` | The pull request merged. The Instance and its model guard are gone. |
@@ -44,6 +44,16 @@ Opening a pull request never completes a task or destroys its Instance. CI can s
 - **[`task:cancel`](/api/task/cancel)** ends the task from any status before `completed`. It closes an open pull request on GitHub, and withdraws it from the merge queue, before it destroys the Instance.
 
 [`task:complete`](/api/task/complete) retries a cleanup that did not finish after a merge. When the merge is not recorded yet, because the merged webhook never arrived, it reads the pull request from GitHub: a merged pull request is recorded and the task completes, and an unmerged one is refused with `409 tasks.not_merged`.
+
+### Request changes before publication
+
+An approved task can wait in `waiting_for_review` before anything is published, so a person or an orchestrator can decide on the candidate first. When that review finds a defect, [`task:request-changes`](/api/task/request-changes) sends the task back for one correction round instead of publishing or cancelling it. The caller names the approval it read in `hub.review_approval_id` and gives the exact feedback.
+
+The Gateway revokes that approval at once, so [`task:complete`](/api/task/complete) can no longer publish it. The task keeps its Instance, branch, agents, receipts and completed subtasks, and nothing is pushed or published. One correction round runs on the whole task: the implementer gets the feedback and the prior candidate, the Project check runs on a new commit, and a fresh independent reviewer reviews it. An approval returns the task to `waiting_for_review` with a new `review_approval_id`, held for a separate decision even if the Project switched to `pr_when_done` meanwhile.
+
+Feedback on a pull request that is already published goes through GitHub instead, as the next section describes.
+
+<div className="flow-at" data-chart="task/request-changes"></div>
 
 ### While the pull request is open
 
@@ -110,6 +120,7 @@ Usage and line-diff metrics are **pull-only**: the Gateway pulls usage from Conn
 | [`task:finish`](/api/task/finish) | `task-finish` | Hand an idle interactive task to check, review, and publication (`tasks.finish`). |
 | [`task:cancel`](/api/task/cancel) | `task-cancel` | Cancel a task (`tasks.cancel`). |
 | [`task:complete`](/api/task/complete) | `task-complete` | Finish the cleanup of a task whose pull request merged (`tasks.complete`). |
+| [`task:request-changes`](/api/task/request-changes) | `task-request-changes` | Send an approved task held before publication back for a correction round (`tasks.request_changes`). |
 | [`task:agent:list`](/api/task/agent-list) | `task-agent-list` | List task agents with pull-only usage and diff stats. |
 | [`model-price:list`](/api/model-price/list) | `model-price-list` | List configured model prices. |
 | [`model-price:create`](/api/model-price/create) | `model-price-create` | Create a model price record. |
