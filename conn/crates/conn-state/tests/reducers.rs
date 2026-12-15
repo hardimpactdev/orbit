@@ -4095,3 +4095,541 @@ fn rows_arriving_out_of_place_land_by_their_server_ordinal() {
     let ids: Vec<&str> = state.entries.iter().map(|e| e.id()).collect();
     assert_eq!(ids, ["command", "approval", "reply"]);
 }
+
+/// Frames that reuse `thread_permission_stream.json`'s thread and run, for open-thread request
+/// replay and interruption.
+mod open_requests {
+    use super::{TimelineEntry, decode_thread, parse_json_array};
+    use conn_state::ThreadState;
+    use serde_json::{Value, json};
+
+    pub(super) fn fixture() -> Vec<Value> {
+        parse_json_array(include_str!("fixtures/thread_permission_stream.json"))
+    }
+
+    pub(super) fn thread_id() -> String {
+        match fixture()[0]["projection"]["thread"]["id"].as_str() {
+            Some(id) => id.to_owned(),
+            None => panic!("fixture snapshot has no thread id"),
+        }
+    }
+
+    pub(super) fn run_id() -> String {
+        match fixture()[0]["projection"]["runs"][0]["id"].as_str() {
+            Some(id) => id.to_owned(),
+            None => panic!("fixture snapshot has no run id"),
+        }
+    }
+
+    fn event(sequence: i64, kind: &str, run_id: Option<&str>, payload: Value) -> Value {
+        json!({
+            "kind": "event",
+            "sequence": sequence,
+            "event": {
+                "id": format!("event:{sequence}"),
+                "threadId": thread_id(),
+                "runId": run_id,
+                "occurredAt": "2026-11-13T13:40:00.000Z",
+                "type": kind,
+                "payload": payload,
+            }
+        })
+    }
+
+    /// A runtime request of `run` (`None` for no run) in `status`, answered live unless
+    /// `message`.
+    pub(super) fn request(
+        sequence: i64,
+        id: &str,
+        run: Option<&str>,
+        kind: &str,
+        status: &str,
+        message: bool,
+    ) -> Value {
+        event(
+            sequence,
+            "runtime-request.updated",
+            run,
+            request_payload(id, kind, status, message),
+        )
+    }
+
+    pub(super) fn request_payload(id: &str, kind: &str, status: &str, message: bool) -> Value {
+        let capability = if message {
+            json!({ "type": "message" })
+        } else {
+            json!({ "type": "live", "providerSessionId": "session", "supportsFeedback": true })
+        };
+        json!({
+            "id": id,
+            "nodeId": format!("node:{id}"),
+            "providerTurnId": null,
+            "nativeRequestRef": null,
+            "kind": kind,
+            "status": status,
+            "responseCapability": capability,
+            "createdAt": "2026-11-13T13:40:00.000Z",
+            "resolvedAt": if status == "pending" { Value::Null } else { json!("2026-11-13T13:40:01.000Z") },
+        })
+    }
+
+    fn item_payload(id: &str, run: &str, ordinal: i64, status: &str, fields: Value) -> Value {
+        let mut payload = json!({
+            "id": id,
+            "threadId": thread_id(),
+            "runId": run,
+            "nodeId": null,
+            "providerThreadId": null,
+            "providerTurnId": null,
+            "nativeItemRef": null,
+            "parentItemId": null,
+            "ordinal": ordinal,
+            "status": status,
+            "title": null,
+            "startedAt": "2026-11-13T13:40:00.000Z",
+            "completedAt": null,
+            "updatedAt": "2026-11-13T13:40:00.000Z",
+        });
+        if let (Some(base), Value::Object(extra)) = (payload.as_object_mut(), fields) {
+            base.extend(extra);
+        }
+        payload
+    }
+
+    pub(super) fn approval_payload(
+        id: &str,
+        request: &str,
+        run: &str,
+        ordinal: i64,
+        status: &str,
+    ) -> Value {
+        item_payload(
+            id,
+            run,
+            ordinal,
+            status,
+            json!({ "type": "approval_request", "requestId": request, "requestKind": "command",
+                "prompt": format!("run {id}") }),
+        )
+    }
+
+    /// A waiting question; `message` sets `responseMode: "message"`.
+    pub(super) fn question_payload(
+        id: &str,
+        request: &str,
+        run: &str,
+        ordinal: i64,
+        status: &str,
+        message: bool,
+    ) -> Value {
+        let mut fields = json!({ "type": "user_input_request", "requestId": request,
+            "questions": [{ "id": "q", "header": "Pick", "question": "Which one?",
+                "options": [{ "label": "A", "description": "" }] }] });
+        if message {
+            fields["responseMode"] = json!("message");
+        }
+        item_payload(id, run, ordinal, status, fields)
+    }
+
+    pub(super) fn assistant_payload(id: &str, run: &str, ordinal: i64) -> Value {
+        item_payload(
+            id,
+            run,
+            ordinal,
+            "completed",
+            json!({ "type": "assistant_message", "messageId": format!("message:{id}"),
+                "text": "late text", "streaming": false }),
+        )
+    }
+
+    pub(super) fn item(sequence: i64, payload: Value) -> Value {
+        let run = payload["runId"].as_str().map(str::to_owned);
+        event(sequence, "turn-item.updated", run.as_deref(), payload)
+    }
+
+    pub(super) fn run_payload(id: &str, ordinal: i64, status: &str) -> Value {
+        let mut run = fixture()[0]["projection"]["runs"][0].clone();
+        run["id"] = json!(id);
+        run["ordinal"] = json!(ordinal);
+        run["status"] = json!(status);
+        if !matches!(
+            status,
+            "running" | "queued" | "starting" | "preparing" | "waiting"
+        ) {
+            run["completedAt"] = json!("2026-11-13T13:41:00.000Z");
+        }
+        run
+    }
+
+    pub(super) fn run(sequence: i64, id: &str, ordinal: i64, status: &str) -> Value {
+        event(
+            sequence,
+            "run.updated",
+            Some(id),
+            run_payload(id, ordinal, status),
+        )
+    }
+
+    /// A snapshot at `sequence` with `runs`, `requests` and the waiting `items` after the
+    /// fixture's first user message.
+    pub(super) fn snapshot(
+        sequence: i64,
+        runs: Vec<Value>,
+        requests: Vec<Value>,
+        items: Vec<Value>,
+    ) -> Value {
+        let mut frame = fixture()[0].clone();
+        frame["snapshotSequence"] = json!(sequence);
+        frame["projection"]["runs"] = json!(runs);
+        frame["projection"]["runtimeRequests"] = json!(requests);
+        let Some(rows) = frame["projection"]["visibleTurnItems"].as_array_mut() else {
+            panic!("fixture snapshot has no visible turn items");
+        };
+        for (position, item) in items.into_iter().enumerate() {
+            rows.push(json!({
+                "position": position + 1,
+                "sourceItemId": item["id"].clone(),
+                "sourceThreadId": thread_id(),
+                "visibility": "local",
+                "item": item,
+            }));
+        }
+        frame
+    }
+
+    pub(super) fn apply_all(state: &mut ThreadState, frames: &[Value]) {
+        for frame in frames {
+            state.apply(decode_thread(frame.clone()));
+        }
+    }
+
+    pub(super) fn replay(frames: &[Value]) -> ThreadState {
+        let mut state = ThreadState::default();
+        apply_all(&mut state, frames);
+        state
+    }
+
+    /// The pending approvals by request id, in timeline order.
+    pub(super) fn approvals(state: &ThreadState) -> Vec<String> {
+        state
+            .pending_approvals()
+            .into_iter()
+            .map(|approval| approval.request_id)
+            .collect()
+    }
+
+    /// The question entries the open-thread question selector would pick from: the waiting
+    /// question entries whose request is still pending.
+    pub(super) fn open_questions(state: &ThreadState) -> Vec<String> {
+        state
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                TimelineEntry::UserInputRequest {
+                    request_id,
+                    pending: true,
+                    ..
+                } if state.pending_requests.contains_key(request_id) => Some(request_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn sorted_pending(state: &ThreadState) -> Vec<String> {
+        let mut ids: Vec<String> = state.pending_requests.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+}
+
+/// Replaying the fixture's pending update (sequence 22) after its resolution (24), and after
+/// its terminal item (35), cannot bring the approval back while the turn still runs.
+#[test]
+fn a_replayed_pending_update_cannot_reopen_a_resolved_approval() {
+    use open_requests::{approvals, fixture, replay, run_id};
+    let frames = fixture();
+    let at = |sequence: i64| {
+        frames
+            .iter()
+            .position(|f| f["sequence"] == sequence)
+            .expect("fixture frame")
+    };
+    let (pending, card, resolved, terminal) = (at(22), at(23), at(24), at(35));
+
+    let mut stream = frames[..=resolved].to_vec();
+    stream.push(frames[pending].clone());
+    let state = replay(&stream);
+    assert!(
+        approvals(&state).is_empty(),
+        "replayed pending reopened the approval"
+    );
+    assert!(state.pending_requests.is_empty());
+    assert!(state.working, "the turn still runs");
+    assert_eq!(state.active_run_id(), Some(run_id().as_str()));
+
+    // Duplicates of the whole exchange change nothing.
+    let mut doubled = frames[..=resolved].to_vec();
+    doubled.extend_from_slice(&frames[pending..=resolved]);
+    doubled.push(frames[pending].clone());
+    let state = replay(&doubled);
+    assert!(approvals(&state).is_empty());
+    assert!(state.working);
+
+    // The pending replay before the terminal item: the item still settles it, and a replay
+    // after the terminal item keeps it settled.
+    let mut late = frames[..terminal].to_vec();
+    late.push(frames[pending].clone());
+    late.push(frames[card].clone());
+    late.push(frames[terminal].clone());
+    late.push(frames[pending].clone());
+    let state = replay(&late);
+    assert!(approvals(&state).is_empty());
+    assert!(state.working, "the run's own update has not ended it yet");
+    assert_eq!(state.active_run_id(), Some(run_id().as_str()));
+}
+
+/// The item and its request converge to the same actionable state in either arrival order,
+/// and a resolution between them wins over a later pending replay.
+#[test]
+fn request_and_item_converge_in_either_arrival_order() {
+    use open_requests::{approvals, fixture, replay};
+    let frames = fixture();
+    let at = |sequence: i64| {
+        frames
+            .iter()
+            .position(|f| f["sequence"] == sequence)
+            .expect("fixture frame")
+    };
+    let (pending, card, resolved) = (at(22), at(23), at(24));
+    let prefix = &frames[..pending];
+    let order = |tail: &[usize]| {
+        let mut stream = prefix.to_vec();
+        stream.extend(tail.iter().map(|&i| frames[i].clone()));
+        replay(&stream)
+    };
+
+    let request_first = order(&[pending, card]);
+    let item_first = order(&[card, pending]);
+    assert_eq!(approvals(&request_first).len(), 1);
+    assert_eq!(approvals(&request_first), approvals(&item_first));
+    assert_eq!(
+        request_first.pending_approvals(),
+        item_first.pending_approvals()
+    );
+
+    for tail in [
+        [pending, card, resolved],
+        [card, pending, resolved],
+        [card, resolved, pending],
+        [resolved, card, pending],
+        [resolved, pending, card],
+    ] {
+        let state = order(&tail);
+        assert!(
+            approvals(&state).is_empty(),
+            "order {tail:?} left the resolved approval open"
+        );
+        assert!(state.working);
+    }
+}
+
+/// Interrupting a run ends only the requests that run alone could answer: another run's
+/// approval and a message-mode question stay. Replays, a stale snapshot and late items cannot
+/// roll request state back, an authentication refresh is never an approval or a question, and a
+/// fresh snapshot replaces everything, including reopening a request settled earlier.
+#[test]
+fn interruption_replay_and_snapshots_keep_open_requests_accurate() {
+    use open_requests::{
+        apply_all, approval_payload, approvals, assistant_payload, item, open_questions,
+        question_payload, replay, request, request_payload, run, run_id, run_payload, snapshot,
+        sorted_pending,
+    };
+    let run1 = run_id();
+    let other = "run:elsewhere";
+    let a_item = approval_payload("item-a", "req-a", &run1, 2_000_001, "waiting");
+    let b_item = approval_payload("item-b", "req-b", other, 2_000_002, "waiting");
+    let c_item = approval_payload("item-c", "req-c", &run1, 2_000_003, "waiting");
+    let q_item = question_payload("item-q", "req-q", &run1, 2_000_004, "waiting", true);
+    let r_item = approval_payload("item-r", "req-r", &run1, 2_000_005, "waiting");
+
+    let base = snapshot(14, vec![run_payload(&run1, 1, "running")], vec![], vec![]);
+    let opened = vec![
+        base,
+        request(40, "req-a", Some(&run1), "command", "pending", false),
+        item(41, a_item.clone()),
+        // The other run's item arrives before its request.
+        item(42, b_item.clone()),
+        request(43, "req-b", Some(other), "file-change", "pending", false),
+        request(44, "req-c", Some(&run1), "command", "pending", false),
+        item(45, c_item.clone()),
+        item(46, q_item.clone()),
+        request(47, "req-q", Some(&run1), "user_input", "pending", true),
+        // An authentication refresh, even when an approval row names it.
+        request(48, "req-r", Some(&run1), "auth_refresh", "pending", false),
+        item(49, r_item.clone()),
+    ];
+    let mut state = replay(&opened);
+    assert_eq!(approvals(&state), ["req-a", "req-b", "req-c"]);
+    assert_eq!(open_questions(&state), ["req-q"]);
+    assert!(
+        !state.pending_requests.contains_key("req-r"),
+        "auth refresh is not actionable"
+    );
+    assert!(state.working);
+    assert_eq!(state.active_run_id(), Some(run1.as_str()));
+
+    // Resolving A leaves the others; replaying A's pending update does not reopen it, and the
+    // requests themselves never start, stop or replace the run.
+    apply_all(
+        &mut state,
+        &[
+            request(50, "req-a", Some(&run1), "command", "resolved", false),
+            request(40, "req-a", Some(&run1), "command", "pending", false),
+            request(50, "req-a", Some(&run1), "command", "resolved", false),
+        ],
+    );
+    assert_eq!(approvals(&state), ["req-b", "req-c"]);
+    assert_eq!(open_questions(&state), ["req-q"]);
+    assert!(state.working);
+    assert_eq!(state.active_run_id(), Some(run1.as_str()));
+
+    // Interrupting run 1 ends C, which only that run could answer, before the server's own
+    // cancellation arrives. B belongs to another run and Q is answered by a message.
+    apply_all(&mut state, &[run(51, &run1, 1, "interrupted")]);
+    assert!(!state.working);
+    assert_eq!(state.active_run_id(), None);
+    assert_eq!(approvals(&state), ["req-b"]);
+    assert_eq!(open_questions(&state), ["req-q"]);
+
+    // A late item for C, an unrelated delayed row and a replay of C's pending update.
+    apply_all(
+        &mut state,
+        &[
+            item(
+                52,
+                approval_payload("item-c", "req-c", &run1, 2_000_003, "interrupted"),
+            ),
+            item(53, assistant_payload("item-late", &run1, 2_000_000)),
+            request(44, "req-c", Some(&run1), "command", "pending", false),
+            request(47, "req-q", Some(&run1), "user_input", "pending", true),
+        ],
+    );
+    assert!(
+        state.entries.iter().any(|e| e.id() == "item-late"),
+        "late row kept"
+    );
+    assert_eq!(approvals(&state), ["req-b"]);
+    assert_eq!(open_questions(&state), ["req-q"]);
+    assert_eq!(sorted_pending(&state), ["req-b", "req-q"]);
+    let live = state.clone();
+
+    // A stale snapshot from before the resolution and the interruption cannot roll requests
+    // back.
+    let all_items = || {
+        vec![
+            a_item.clone(),
+            b_item.clone(),
+            c_item.clone(),
+            q_item.clone(),
+            r_item.clone(),
+        ]
+    };
+    let stale = snapshot(
+        45,
+        vec![run_payload(&run1, 1, "running")],
+        vec![
+            request_payload("req-a", "command", "pending", false),
+            request_payload("req-b", "file-change", "pending", false),
+            request_payload("req-c", "command", "pending", false),
+            request_payload("req-q", "user_input", "pending", true),
+            request_payload("req-r", "auth_refresh", "pending", false),
+        ],
+        all_items(),
+    );
+    apply_all(&mut state, &[stale]);
+    assert_eq!(
+        approvals(&state),
+        ["req-b"],
+        "a stale snapshot reopened a request"
+    );
+    assert_eq!(open_questions(&state), ["req-q"]);
+    assert_eq!(state.sequence, Some(53));
+
+    // The fresh equivalent of the live state restores the same open requests, and agrees
+    // with the live state on what runs.
+    let settled_items = || {
+        vec![
+            approval_payload("item-a", "req-a", &run1, 2_000_001, "completed"),
+            b_item.clone(),
+            approval_payload("item-c", "req-c", &run1, 2_000_003, "interrupted"),
+            q_item.clone(),
+            r_item.clone(),
+        ]
+    };
+    let fresh = |sequence: i64, a: &str, b: Option<&str>| {
+        let mut requests = vec![
+            request_payload("req-a", "command", a, false),
+            request_payload("req-c", "command", "cancelled", false),
+            request_payload("req-q", "user_input", "pending", true),
+            request_payload("req-r", "auth_refresh", "pending", false),
+        ];
+        if let Some(status) = b {
+            requests.push(request_payload("req-b", "file-change", status, false));
+        }
+        let mut items = settled_items();
+        if a == "pending" {
+            items[0] = a_item.clone();
+        }
+        snapshot(
+            sequence,
+            vec![run_payload(&run1, 1, "interrupted")],
+            requests,
+            items,
+        )
+    };
+    let restored = replay(&[fresh(60, "resolved", Some("pending"))]);
+    assert_eq!(approvals(&restored), approvals(&live));
+    assert_eq!(open_questions(&restored), open_questions(&live));
+    assert_eq!(sorted_pending(&restored), sorted_pending(&live));
+    assert_eq!(restored.pending_approvals(), live.pending_approvals());
+    assert_eq!(restored.working, live.working);
+    assert_eq!(restored.active_run_id(), live.active_run_id());
+
+    apply_all(&mut state, &[fresh(60, "resolved", Some("pending"))]);
+    assert_eq!(approvals(&state), ["req-b"]);
+    assert_eq!(sorted_pending(&state), sorted_pending(&live));
+
+    // A fresh snapshot that no longer lists B removes it.
+    apply_all(&mut state, &[fresh(61, "resolved", None)]);
+    assert!(approvals(&state).is_empty());
+    assert_eq!(open_questions(&state), ["req-q"]);
+
+    // A fresh snapshot that lists A as pending again wins over its earlier resolution, and
+    // request and run replays from before it cannot settle A again.
+    apply_all(
+        &mut state,
+        &[
+            fresh(62, "pending", None),
+            request(50, "req-a", Some(&run1), "command", "resolved", false),
+            request(40, "req-a", Some(&run1), "command", "pending", false),
+            run(51, &run1, 1, "interrupted"),
+        ],
+    );
+    assert_eq!(approvals(&state), ["req-a"]);
+    assert_eq!(open_questions(&state), ["req-q"]);
+
+    // The message-mode question ends with its own terminal update.
+    apply_all(
+        &mut state,
+        &[request(
+            63,
+            "req-q",
+            Some(&run1),
+            "user_input",
+            "cancelled",
+            true,
+        )],
+    );
+    assert!(open_questions(&state).is_empty());
+    assert_eq!(approvals(&state), ["req-a"]);
+}
