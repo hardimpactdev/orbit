@@ -68,7 +68,7 @@ pub(super) async fn preview(
         id: Uuid::new_v4().to_string(),
         profile: parse(&body)?,
         approvals: None,
-        web_approval: crate::policy::WebApproval::Unrecorded,
+        web_context: crate::policy::WebContext::New,
     };
     Ok(data(sync::preview(&*host, &s).await?))
 }

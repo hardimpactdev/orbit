@@ -17,7 +17,7 @@ sequenceDiagram
     else Ambiguous identity, stale host, in-flight public route or ingress move, incomplete policy or over 1000 rules
       G--xC: 409 upcloud.vpn, upcloud.unsupported, upcloud.identity, upcloud.host or upcloud.unsafe
     else Verified
-      G->>G: Keep enforced public scopes, require explicit web approval outside enforce ingress and flag unrestricted or externally controlled allows by rule ID
+      G->>G: Keep enforced public scopes, refuse explicit web on private Nodes, require explicit web outside enforce ingress and flag unrestricted or externally controlled allows by rule ID
       G->>G: Bind expiring preview to Node, inputs, public exposure and both policies
       G-->>C: 200 current and proposed policy, ordered changes and adoption requirement
     end

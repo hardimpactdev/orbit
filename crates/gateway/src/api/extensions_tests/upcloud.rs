@@ -1537,8 +1537,9 @@ async fn mixed_roles_direct_public_routes_and_exposure_transitions(app: Applicat
         assert_eq!(code(&stale_reply), "upcloud.unsafe", "{stale_reply}");
         assert!(direct_remote.lock().unwrap().writes.is_empty());
 
-        // Re-activate public route, preview, select, then withdraw public route: reconcile fails closed
-        // until re-previewed without web, and re-selecting without web cleanly removes public web ports.
+        // Re-activate public route, preview, select, then withdraw public route: reconcile
+        // automatically suppresses obsolete web rules, tightens UpCloud (preserving unrelated
+        // transport rules), persists private lock (public_web = 0) and clears stale web.
         let pub_r2 = db::routes::insert(
             &db::routes::NewRoute {
                 domain: "direct.example.test".into(),
@@ -1558,7 +1559,7 @@ async fn mixed_roles_direct_public_routes_and_exposure_transitions(app: Applicat
             &s,
             Method::POST,
             &format!("{ROOT}/firewalls/direct-prod/preview"),
-            Some(direct_explicit),
+            Some(direct_explicit.clone()),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{direct_preview2}");
@@ -1583,31 +1584,912 @@ async fn mixed_roles_direct_public_routes_and_exposure_transitions(app: Applicat
         .await
         .1;
         assert_eq!(
-            show_direct["data"]["selection"]["last_error"],
+            show_direct["data"]["selection"]["status"], "submitted",
+            "{show_direct}"
+        );
+        assert!(show_direct["data"]["selection"]["last_error"].is_null());
+        {
+            let remote = direct_remote.lock().unwrap();
+            assert!(remote.writes.len() > writes_before_drop);
+            assert!(
+                !has_any_web_port(&remote.rules),
+                "withdrawing last direct public route must tighten web ports: {:?}",
+                remote.rules
+            );
+            // Unrelated transport rules remain intact.
+            assert!(
+                remote
+                    .rules
+                    .iter()
+                    .any(|r| r["destination_address_start"] == "10.12.0.22")
+            );
+            assert!(
+                remote
+                    .rules
+                    .iter()
+                    .any(|r| r["source_address_start"] == "198.51.100.5"
+                        && r["source_port_start"] == "51820")
+            );
+        }
+        let locked: Option<i64> =
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='direct-prod'")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap();
+        assert_eq!(locked, Some(0));
+        let stored_profile: String =
+            db::sql("SELECT profile FROM upcloud_firewalls WHERE node='direct-prod'")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            serde_json::from_str::<Value>(&stored_profile).unwrap()["web"].is_null(),
+            "stale explicit web must be cleared on private lock: {stored_profile}"
+        );
+        // Later re-publication must NOT silently re-open public web ports.
+        let writes_before_repub = direct_remote.lock().unwrap().writes.len();
+        let pub_r3 = db::routes::insert(
+            &db::routes::NewRoute {
+                domain: "direct-again.example.test".into(),
+                publication: "public".into(),
+                node: "direct-prod".into(),
+                instance_id: None,
+                web_root: None,
+                upstream: Some("http://10.253.0.10:8080".into()),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        db::routes::set_status(pub_r3, "active", now).await.unwrap();
+        tick().await;
+        let show_repub = call(
+            &s,
+            Method::GET,
+            &format!("{ROOT}/firewalls/direct-prod"),
+            None,
+        )
+        .await
+        .1;
+        assert_eq!(
+            show_repub["data"]["selection"]["last_error"],
             "upcloud.unsafe"
         );
         assert_eq!(
             direct_remote.lock().unwrap().writes.len(),
-            writes_before_drop
+            writes_before_repub
         );
-        // Fresh preview without web succeeds and select tightens UpCloud to zero public web ports.
-        let (status, tighten_preview) = call(
+        // Fresh preview with explicit web re-opens deliberately when operator approves.
+        let (status, reopen_preview) = call(
             &s,
             Method::POST,
             &format!("{ROOT}/firewalls/direct-prod/preview"),
-            Some(direct_base),
+            Some(direct_explicit),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{tighten_preview}");
-        let (status, tighten_sel) = call(
+        assert_eq!(status, StatusCode::OK, "{reopen_preview}");
+        let (status, reopen_sel) = call(
             &s,
             Method::PUT,
             &format!("{ROOT}/firewalls/direct-prod"),
-            Some(json!({"preview_id": tighten_preview["data"]["preview_id"], "adopt": true})),
+            Some(json!({"preview_id": reopen_preview["data"]["preview_id"], "adopt": true})),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{tighten_sel}");
-        assert!(!has_any_web_port(&direct_remote.lock().unwrap().rules));
+        assert_eq!(status, StatusCode::OK, "{reopen_sel}");
+        assert!(has_any_web_port(&direct_remote.lock().unwrap().rules));
+    };
+    tokio::select! {
+        result = axum::serve(listener, router).into_future() => panic!("simulator stopped: {result:?}"),
+        () = with_test_server(addr, run) => {}
+    }
+}
+
+#[laravel::test(app = fixture)]
+async fn stored_explicit_web_tightens_on_exposure_loss_and_keeps_vpn_safe(app: Application) {
+    let s = state(&app).await;
+    seed(&s).await;
+    let now = Utc::now();
+    let legacy_coexist_uuid = "8414e0d7-4436-4037-9dd8-6eaf47dce591";
+    let prev_ingress_uuid = "8414e0d7-4436-4037-9dd8-6eaf47dce592";
+    let vpn_spoke_uuid = "8414e0d7-4436-4037-9dd8-6eaf47dce593";
+    let leaked_coexist_rules = vec![
+        json!({"direction":"in","action":"accept","family":"IPv4","protocol":"tcp","destination_port_start":"8480","destination_port_end":"8480"}),
+        json!({"direction":"in","action":"accept","family":"IPv4","protocol":"tcp","destination_port_start":"9443","destination_port_end":"9443"}),
+        json!({"direction":"in","action":"drop"}),
+        json!({"direction":"out","action":"accept"}),
+    ];
+    let edge_remote = make_remote(UUID, "192.0.2.3", "2001:db8::1", "10.12.0.4", vec![]);
+    let legacy_coexist_remote = make_remote(
+        legacy_coexist_uuid,
+        "192.0.2.31",
+        "2001:db8::31",
+        "10.12.0.31",
+        leaked_coexist_rules,
+    );
+    let prev_ingress_remote = make_remote(
+        prev_ingress_uuid,
+        "192.0.2.32",
+        "2001:db8::32",
+        "10.12.0.32",
+        vec![],
+    );
+    let vpn_spoke_remote = make_remote(
+        vpn_spoke_uuid,
+        "192.0.2.33",
+        "2001:db8::33",
+        "10.12.0.33",
+        vec![],
+    );
+    let router = Router::new()
+        .merge(simulator_for(UUID, edge_remote.clone()))
+        .merge(simulator_for(
+            legacy_coexist_uuid,
+            legacy_coexist_remote.clone(),
+        ))
+        .merge(simulator_for(
+            prev_ingress_uuid,
+            prev_ingress_remote.clone(),
+        ))
+        .merge(simulator_for(vpn_spoke_uuid, vpn_spoke_remote.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let run = async {
+        seed_vpn(&s).await;
+        call(
+            &s,
+            Method::PUT,
+            ROOT,
+            Some(json!({"manage_firewalls": true})),
+        )
+        .await;
+        let backend_settings = orbit_proto::RoleSettings {
+            caddy_http_port: Some(8480),
+            caddy_https_port: Some(9443),
+            ..Default::default()
+        };
+        let defaults = orbit_proto::RoleSettings::default();
+        seed_managed_node(
+            &s,
+            ManagedNode {
+                node: "legacy-coexist",
+                ip: "192.0.2.31",
+                wg: "10.44.0.31",
+                key_byte: 31,
+                roles: &["app-prod"],
+                settings: &backend_settings,
+                mode: "coexist",
+            },
+        )
+        .await;
+        seed_managed_node(
+            &s,
+            ManagedNode {
+                node: "prev-ingress",
+                ip: "192.0.2.32",
+                wg: "10.44.0.32",
+                key_byte: 32,
+                roles: &["app-prod", "ingress"],
+                settings: &defaults,
+                mode: "coexist",
+            },
+        )
+        .await;
+        seed_managed_node(
+            &s,
+            ManagedNode {
+                node: "vpn-spoke",
+                ip: "192.0.2.33",
+                wg: "10.44.0.33",
+                key_byte: 33,
+                roles: &["app-prod"],
+                settings: &defaults,
+                mode: "enforce",
+            },
+        )
+        .await;
+        for node in ["edge", "legacy-coexist", "prev-ingress", "vpn-spoke"] {
+            report_peer_for(&s, node).await;
+        }
+
+        // 1. Legacy coexist app-prod with explicit web (public_web = NULL) now resolving private:
+        //    reconcile suppresses obsolete web, tightens provider chain, preserves unrelated rules,
+        //    locks public_web = 0, repairs drift, and refuses silent re-opening.
+        let legacy_coexist_profile = json!({
+            "uuid": legacy_coexist_uuid,
+            "public_ip": "192.0.2.31",
+            "mode": "coexist",
+            "ssh_via_tunnel": true,
+            "udp_returns": [
+                {"source": "203.0.113.53", "source_port": 53, "local_start": 40000, "local_end": 60999}
+            ],
+            "web": {"http": 8480, "https": 9443, "quic": false}
+        });
+        db::sql(
+            "INSERT INTO upcloud_firewalls(node,uuid,selection,profile,approvals,public_web,status)
+             VALUES ('legacy-coexist',?1,'legacy-coexist-sel',?2,'{}',NULL,'configuration_matches')",
+        )
+        .unwrap()
+        .bind(legacy_coexist_uuid)
+        .bind(legacy_coexist_profile.to_string())
+        .statement()
+        .await
+        .unwrap();
+        tick().await;
+        {
+            let remote = legacy_coexist_remote.lock().unwrap();
+            assert!(
+                !has_any_web_port(&remote.rules),
+                "legacy coexist private app-prod must tighten obsolete web ports: {:?}",
+                remote.rules
+            );
+            assert!(
+                remote
+                    .rules
+                    .iter()
+                    .any(|r| r["destination_address_start"] == "10.12.0.31")
+            );
+            assert!(
+                remote
+                    .rules
+                    .iter()
+                    .any(|r| r["source_address_start"] == "198.51.100.5"
+                        && r["source_port_start"] == "51820")
+            );
+            assert!(
+                remote
+                    .rules
+                    .iter()
+                    .any(|r| r["source_address_start"] == "203.0.113.53"
+                        && r["source_port_start"] == "53")
+            );
+        }
+        let locked: Option<i64> =
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='legacy-coexist'")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap();
+        assert_eq!(locked, Some(0));
+        let stored_coexist_profile: String =
+            db::sql("SELECT profile FROM upcloud_firewalls WHERE node='legacy-coexist'")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            serde_json::from_str::<Value>(&stored_coexist_profile).unwrap()["web"].is_null(),
+            "{stored_coexist_profile}"
+        );
+        // Drift repair: rogue web port added externally is removed on next reconcile.
+        legacy_coexist_remote.lock().unwrap().rules.insert(
+            0,
+            json!({"direction":"in","action":"accept","family":"IPv4","protocol":"tcp","destination_port_start":"9443","destination_port_end":"9443"}),
+        );
+        tick().await;
+        assert!(!has_any_web_port(
+            &legacy_coexist_remote.lock().unwrap().rules
+        ));
+        // Confirm steady-state match.
+        tick().await;
+        let show_coexist = call(
+            &s,
+            Method::GET,
+            &format!("{ROOT}/firewalls/legacy-coexist"),
+            None,
+        )
+        .await
+        .1;
+        assert_eq!(
+            show_coexist["data"]["selection"]["status"],
+            "configuration_matches"
+        );
+        // Deselect legacy-coexist before multi-node VPN test below so only relevant nodes stay active.
+        let (del_status, _) = call(
+            &s,
+            Method::DELETE,
+            &format!("{ROOT}/firewalls/legacy-coexist"),
+            None,
+        )
+        .await;
+        assert_eq!(del_status, StatusCode::OK);
+
+        // 2. Previous coexist ingress retaining app-prod role (explicit web 80/443 QUIC false):
+        //    First verify stale Ingress explicit web refuses switching to DirectRoutes if a direct
+        //    public route exists when ingress is removed, and refuses port mismatch.
+        let prev_ingress_profile = json!({
+            "uuid": prev_ingress_uuid,
+            "public_ip": "192.0.2.32",
+            "mode": "coexist",
+            "ssh_via_tunnel": true,
+            "udp_returns": [
+                {"source": "203.0.113.53", "source_port": 53, "local_start": 40000, "local_end": 60999}
+            ],
+            "web": {"http": 80, "https": 443, "quic": false}
+        });
+        let (status, prev_preview) = call(
+            &s,
+            Method::POST,
+            &format!("{ROOT}/firewalls/prev-ingress/preview"),
+            Some(prev_ingress_profile),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{prev_preview}");
+        let (status, prev_sel) = call(
+            &s,
+            Method::PUT,
+            &format!("{ROOT}/firewalls/prev-ingress"),
+            Some(json!({"preview_id": prev_preview["data"]["preview_id"], "adopt": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{prev_sel}");
+        assert!(has_any_web_port(&prev_ingress_remote.lock().unwrap().rules));
+
+        // 2a. Changing ports while still ingress must NOT authorize different ports via stale explicit web.
+        let changed_ports = orbit_proto::RoleSettings {
+            caddy_http_port: Some(8480),
+            caddy_https_port: Some(8443),
+            ..Default::default()
+        };
+        db::node_settings::set_settings("prev-ingress", &changed_ports)
+            .await
+            .unwrap();
+        let mut obs = s.node_states.fresh("prev-ingress", Utc::now()).unwrap();
+        obs.role_settings = Some(changed_ports.digest());
+        s.node_states.record(obs, Utc::now());
+        let writes_before_port_mismatch = prev_ingress_remote.lock().unwrap().writes.len();
+        tick().await;
+        let show_mismatch = call(
+            &s,
+            Method::GET,
+            &format!("{ROOT}/firewalls/prev-ingress"),
+            None,
+        )
+        .await
+        .1;
+        assert_eq!(
+            show_mismatch["data"]["selection"]["last_error"],
+            "upcloud.unsafe"
+        );
+        assert_eq!(
+            prev_ingress_remote.lock().unwrap().writes.len(),
+            writes_before_port_mismatch
+        );
+        // Restore 80/443 settings.
+        db::node_settings::set_settings("prev-ingress", &defaults)
+            .await
+            .unwrap();
+        let mut obs = s.node_states.fresh("prev-ingress", Utc::now()).unwrap();
+        obs.role_settings = Some(defaults.digest());
+        s.node_states.record(obs, Utc::now());
+
+        // 2b. Switching exposure from Ingress -> DirectRoutes (removing ingress while a direct public
+        //     route exists) must refuse with upcloud.unsafe rather than reusing Ingress web approval.
+        let leftover_pub = db::routes::insert(
+            &db::routes::NewRoute {
+                domain: "leftover.example.test".into(),
+                publication: "public".into(),
+                node: "prev-ingress".into(),
+                instance_id: None,
+                web_root: None,
+                upstream: Some("http://10.253.0.10:8080".into()),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        db::routes::set_status(leftover_pub, "active", now)
+            .await
+            .unwrap();
+        db::delete_role("prev-ingress", "ingress").await.unwrap();
+        let mut obs = s.node_states.fresh("prev-ingress", Utc::now()).unwrap();
+        obs.roles.remove("ingress");
+        s.node_states.record(obs, Utc::now());
+        let writes_before_switch = prev_ingress_remote.lock().unwrap().writes.len();
+        tick().await;
+        let show_switch = call(
+            &s,
+            Method::GET,
+            &format!("{ROOT}/firewalls/prev-ingress"),
+            None,
+        )
+        .await
+        .1;
+        assert_eq!(
+            show_switch["data"]["selection"]["last_error"],
+            "upcloud.unsafe"
+        );
+        assert_eq!(
+            prev_ingress_remote.lock().unwrap().writes.len(),
+            writes_before_switch
+        );
+
+        // 2c. Removing that public route leaves previous ingress retaining app-prod with no exposure:
+        //     reconcile suppresses obsolete web, tightens UpCloud, locks private, and blocks later re-opening.
+        db::routes::delete(leftover_pub).await.unwrap();
+        tick().await;
+        assert!(
+            !has_any_web_port(&prev_ingress_remote.lock().unwrap().rules),
+            "previous coexist ingress retaining app-prod must tighten web ports on no exposure"
+        );
+        let prev_locked: Option<i64> =
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='prev-ingress'")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap();
+        assert_eq!(prev_locked, Some(0));
+        // Re-adding ingress later must refuse silent re-opening.
+        let writes_before_reingress = prev_ingress_remote.lock().unwrap().writes.len();
+        db::set_role("prev-ingress", "ingress", "active", now)
+            .await
+            .unwrap();
+        let mut obs = s.node_states.fresh("prev-ingress", Utc::now()).unwrap();
+        obs.roles.insert(
+            "ingress".into(),
+            serde_json::from_value(json!({"planned":"abc","applied":"abc","drift":[]})).unwrap(),
+        );
+        s.node_states.record(obs, Utc::now());
+        tick().await;
+        let show_reingress = call(
+            &s,
+            Method::GET,
+            &format!("{ROOT}/firewalls/prev-ingress"),
+            None,
+        )
+        .await
+        .1;
+        assert_eq!(
+            show_reingress["data"]["selection"]["last_error"],
+            "upcloud.unsafe"
+        );
+        assert_eq!(
+            prev_ingress_remote.lock().unwrap().writes.len(),
+            writes_before_reingress
+        );
+        call(
+            &s,
+            Method::DELETE,
+            &format!("{ROOT}/firewalls/prev-ingress"),
+            None,
+        )
+        .await;
+
+        // 3. Safe VPN preparation while a stored DirectRoutes selection with explicit web has just
+        //    lost its last public route (before any scheduled tick runs):
+        //    First also check that DirectRoutes -> Ingress switch is refused.
+        let spoke_pub = db::routes::insert(
+            &db::routes::NewRoute {
+                domain: "spoke.example.test".into(),
+                publication: "public".into(),
+                node: "vpn-spoke".into(),
+                instance_id: None,
+                web_root: None,
+                upstream: Some("http://10.253.0.10:8080".into()),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        db::routes::set_status(spoke_pub, "active", now)
+            .await
+            .unwrap();
+        let spoke_profile = json!({
+            "uuid": vpn_spoke_uuid,
+            "public_ip": "192.0.2.33",
+            "mode": "enforce",
+            "ssh_via_tunnel": true,
+            "udp_returns": [
+                {"source": "203.0.113.53", "source_port": 53, "local_start": 40000, "local_end": 60999}
+            ],
+            "web": {"http": 80, "https": 443, "quic": false}
+        });
+        let (status, spoke_preview) = call(
+            &s,
+            Method::POST,
+            &format!("{ROOT}/firewalls/vpn-spoke/preview"),
+            Some(spoke_profile),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{spoke_preview}");
+        let (status, spoke_sel) = call(
+            &s,
+            Method::PUT,
+            &format!("{ROOT}/firewalls/vpn-spoke"),
+            Some(json!({"preview_id": spoke_preview["data"]["preview_id"], "adopt": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{spoke_sel}");
+        assert!(has_any_web_port(&vpn_spoke_remote.lock().unwrap().rules));
+
+        // 3a. Adding ingress on a DirectRoutes-approved selection must refuse exposure switch.
+        db::set_role("vpn-spoke", "ingress", "active", now)
+            .await
+            .unwrap();
+        let mut obs = s.node_states.fresh("vpn-spoke", Utc::now()).unwrap();
+        obs.roles.insert(
+            "ingress".into(),
+            serde_json::from_value(json!({"planned":"abc","applied":"abc","drift":[]})).unwrap(),
+        );
+        s.node_states.record(obs, Utc::now());
+        tick().await;
+        let show_spoke_switch = call(
+            &s,
+            Method::GET,
+            &format!("{ROOT}/firewalls/vpn-spoke"),
+            None,
+        )
+        .await
+        .1;
+        assert_eq!(
+            show_spoke_switch["data"]["selection"]["last_error"],
+            "upcloud.unsafe"
+        );
+        // Remove ingress again and restore active DirectRoutes state, plus add an operator allow rule
+        // on vpn-spoke to prove unrelated operator rules survive VPN staging + tightening.
+        db::delete_role("vpn-spoke", "ingress").await.unwrap();
+        let mut obs = s.node_states.fresh("vpn-spoke", Utc::now()).unwrap();
+        obs.roles.remove("ingress");
+        s.node_states.record(obs, Utc::now());
+        let op_id = db::firewall::insert(
+            &db::firewall::NewRule {
+                node: "vpn-spoke",
+                action: "allow",
+                protocol: "tcp",
+                port: "9100",
+                source: "198.51.100.42",
+                label: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        db::firewall::set_status(op_id, db::firewall::status::ACTIVE, None, now)
+            .await
+            .unwrap();
+        s.app.resolve::<Live>().await.0.lock().unwrap().push(json!({
+            "direction":"in","destination":"any","source_port":"any",
+            "action":"allow","protocol":"tcp","port":"9100","source":"198.51.100.42",
+            "comment":format!("orbit:rule-{op_id}")
+        }));
+
+        // 3b. Withdraw the last public route immediately before calling PATCH /vpn (no tick in between!):
+        //     prepare_vpn must NOT fail with upcloud.unsafe; it stages the new hub tuple, suppresses
+        //     obsolete web ports, preserves unrelated operator & transport rules, and locks private.
+        db::routes::delete(spoke_pub).await.unwrap();
+        let next_endpoint = "[2001:db8::5]:51821";
+        let (_, vpn_reply) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/vpn",
+            Some(json!({"endpoint": next_endpoint, "listen_port": 51821})),
+        )
+        .await;
+        assert_eq!(code(&vpn_reply), "upcloud.transition", "{vpn_reply}");
+        {
+            let remote = vpn_spoke_remote.lock().unwrap();
+            assert!(
+                !has_any_web_port(&remote.rules),
+                "prepare_vpn must suppress obsolete web rules while staging hub: {:?}",
+                remote.rules
+            );
+            assert!(
+                remote
+                    .rules
+                    .iter()
+                    .any(|r| r["source_address_start"] == "198.51.100.5"
+                        && r["source_port_start"] == "51820")
+            );
+            assert!(
+                remote
+                    .rules
+                    .iter()
+                    .any(|r| r["source_address_start"] == "2001:db8::5"
+                        && r["source_port_start"] == "51821")
+            );
+            assert!(
+                remote
+                    .rules
+                    .iter()
+                    .any(|r| r["source_address_start"] == "198.51.100.42"
+                        && r["destination_port_start"] == "9100"),
+                "unrelated operator rule must be preserved during tightening: {:?}",
+                remote.rules
+            );
+        }
+        let spoke_locked: Option<i64> =
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='vpn-spoke'")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap();
+        assert_eq!(spoke_locked, Some(0));
+        // After propagation window and matching check, prepare_vpn_endpoint completes cleanly.
+        tick().await;
+        db::sql(
+            "UPDATE upcloud_firewalls SET staged_at=unixepoch()-130, submitted_at=unixepoch()-125
+             WHERE node='vpn-spoke'",
+        )
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+        extensions::registry()
+            .find("upcloud")
+            .unwrap()
+            .prepare_vpn_endpoint(Some(next_endpoint), 51821)
+            .await
+            .unwrap();
+    };
+    tokio::select! {
+        result = axum::serve(listener, router).into_future() => panic!("simulator stopped: {result:?}"),
+        () = with_test_server(addr, run) => {}
+    }
+}
+
+#[laravel::test(app = fixture)]
+async fn pre_migration_enforce_direct_routes_and_live_coexist_ingress(app: Application) {
+    let s = state(&app).await;
+    seed(&s).await;
+    let now = Utc::now();
+    let legacy_direct_uuid = "9414e0d7-4436-4037-9dd8-6eaf47dce591";
+    let edge_remote = make_remote(UUID, "192.0.2.3", "2001:db8::1", "10.12.0.4", vec![]);
+    let legacy_direct_remote = make_remote(
+        legacy_direct_uuid,
+        "192.0.2.41",
+        "2001:db8::41",
+        "10.12.0.41",
+        vec![],
+    );
+    let router = Router::new()
+        .merge(simulator_for(UUID, edge_remote.clone()))
+        .merge(simulator_for(
+            legacy_direct_uuid,
+            legacy_direct_remote.clone(),
+        ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let run = async {
+        seed_vpn(&s).await;
+        call(
+            &s,
+            Method::PUT,
+            ROOT,
+            Some(json!({"manage_firewalls": true})),
+        )
+        .await;
+        let defaults = orbit_proto::RoleSettings::default();
+        seed_managed_node(
+            &s,
+            ManagedNode {
+                node: "legacy-direct",
+                ip: "192.0.2.41",
+                wg: "10.44.0.41",
+                key_byte: 41,
+                roles: &["app-prod"],
+                settings: &defaults,
+                mode: "enforce",
+            },
+        )
+        .await;
+        for node in ["edge", "legacy-direct"] {
+            report_peer_for(&s, node).await;
+        }
+        let direct_pub = db::routes::insert(
+            &db::routes::NewRoute {
+                domain: "legacy-direct.example.test".into(),
+                publication: "public".into(),
+                node: "legacy-direct".into(),
+                instance_id: None,
+                web_root: None,
+                upstream: Some("http://10.253.0.10:8080".into()),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        db::routes::set_status(direct_pub, "active", now)
+            .await
+            .unwrap();
+
+        // 1. Live coexist ingress (pre-migration row public_web = NULL, 80/443 QUIC false):
+        //    reconciles cleanly, keeps TCP 80/443 and QUIC false intact, and records Ingress approval (1).
+        let edge_review = preview(&s).await;
+        assert_transport(&edge_review);
+        select(&s, &edge_review, false).await;
+        tick().await;
+        db::sql("UPDATE upcloud_firewalls SET public_web=NULL WHERE node='edge'")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        let edge_writes_before = edge_remote.lock().unwrap().writes.len();
+        tick().await;
+        assert_eq!(edge_remote.lock().unwrap().writes.len(), edge_writes_before);
+        let edge_flag: Option<i64> =
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='edge'")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap();
+        assert_eq!(edge_flag, Some(1));
+        {
+            let rules = &edge_remote.lock().unwrap().rules;
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r["protocol"] == "tcp" && r["destination_port_start"] == "80")
+            );
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r["protocol"] == "tcp" && r["destination_port_start"] == "443")
+            );
+            assert!(
+                !rules
+                    .iter()
+                    .any(|r| r["protocol"] == "udp" && r["destination_port_start"] == "443")
+            );
+        }
+
+        // 2. New preview on enforce DirectRoutes without web STILL refuses (no new unapproved openings).
+        let legacy_direct_profile = json!({
+            "uuid": legacy_direct_uuid,
+            "public_ip": "192.0.2.41",
+            "mode": "enforce",
+            "ssh_via_tunnel": true,
+            "udp_returns": [
+                {"source": "203.0.113.53", "source_port": 53, "local_start": 40000, "local_end": 60999}
+            ]
+        });
+        assert_eq!(
+            code(
+                &call(
+                    &s,
+                    Method::POST,
+                    &format!("{ROOT}/firewalls/legacy-direct/preview"),
+                    Some(legacy_direct_profile.clone()),
+                )
+                .await
+                .1
+            ),
+            "upcloud.unsafe"
+        );
+
+        // 3. Pre-migration owned enforce selection (public_web = NULL, no web field) with settled
+        //    direct public route: preserves public 80/443 TCP + QUIC, persists LegacyEnforceDirect (3),
+        //    survives repeated reconciliations and drift repair, tightens to private when route is removed,
+        //    and refuses silent re-opening if a direct public route is added back later.
+        db::sql(
+            "INSERT INTO upcloud_firewalls(node,uuid,selection,profile,approvals,public_web,status)
+             VALUES ('legacy-direct',?1,'legacy-direct-sel',?2,'{}',NULL,'configuration_matches')",
+        )
+        .unwrap()
+        .bind(legacy_direct_uuid)
+        .bind(legacy_direct_profile.to_string())
+        .statement()
+        .await
+        .unwrap();
+        tick().await;
+        {
+            let rules = &legacy_direct_remote.lock().unwrap().rules;
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r["protocol"] == "tcp" && r["destination_port_start"] == "80")
+            );
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r["protocol"] == "tcp" && r["destination_port_start"] == "443")
+            );
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r["protocol"] == "udp" && r["destination_port_start"] == "443")
+            );
+        }
+        let flag_after_migration: Option<i64> =
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='legacy-direct'")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap();
+        assert_eq!(flag_after_migration, Some(3));
+
+        // Repeated reconciliation keeps matching with zero errors and repairs drift.
+        let writes_after_first = legacy_direct_remote.lock().unwrap().writes.len();
+        tick().await;
+        assert_eq!(
+            legacy_direct_remote.lock().unwrap().writes.len(),
+            writes_after_first
+        );
+        let show_steady = call(
+            &s,
+            Method::GET,
+            &format!("{ROOT}/firewalls/legacy-direct"),
+            None,
+        )
+        .await
+        .1;
+        assert_eq!(
+            show_steady["data"]["selection"]["status"],
+            "configuration_matches"
+        );
+        // Simulate external drift dropping port 443: reconcile restores it.
+        legacy_direct_remote
+            .lock()
+            .unwrap()
+            .rules
+            .retain(|r| r["destination_port_start"] != "443");
+        tick().await;
+        assert!(
+            legacy_direct_remote
+                .lock()
+                .unwrap()
+                .rules
+                .iter()
+                .any(|r| r["protocol"] == "tcp" && r["destination_port_start"] == "443")
+        );
+
+        // Transition back to private: deleting the last direct public route tightens UpCloud and locks private (0).
+        db::routes::delete(direct_pub).await.unwrap();
+        tick().await;
+        assert!(
+            !has_any_web_port(&legacy_direct_remote.lock().unwrap().rules),
+            "removing last direct public route must tighten migrated enforce selection"
+        );
+        let flag_after_private: Option<i64> =
+            db::sql("SELECT public_web FROM upcloud_firewalls WHERE node='legacy-direct'")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap();
+        assert_eq!(flag_after_private, Some(0));
+
+        // Re-adding a direct public route after becoming private MUST refuse (never silently re-open).
+        let writes_before_reopen = legacy_direct_remote.lock().unwrap().writes.len();
+        let direct_pub2 = db::routes::insert(
+            &db::routes::NewRoute {
+                domain: "legacy-direct-again.example.test".into(),
+                publication: "public".into(),
+                node: "legacy-direct".into(),
+                instance_id: None,
+                web_root: None,
+                upstream: Some("http://10.253.0.10:8080".into()),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        db::routes::set_status(direct_pub2, "active", now)
+            .await
+            .unwrap();
+        tick().await;
+        let show_refused = call(
+            &s,
+            Method::GET,
+            &format!("{ROOT}/firewalls/legacy-direct"),
+            None,
+        )
+        .await
+        .1;
+        assert_eq!(
+            show_refused["data"]["selection"]["last_error"],
+            "upcloud.unsafe"
+        );
+        assert_eq!(
+            legacy_direct_remote.lock().unwrap().writes.len(),
+            writes_before_reopen
+        );
     };
     tokio::select! {
         result = axum::serve(listener, router).into_future() => panic!("simulator stopped: {result:?}"),

@@ -1,0 +1,88 @@
+command: upcloud:firewall:select
+chart: upcloud/select
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: select-requires-valid-preview-without-provider
+    batch: fresh-fleet
+    exclusive: true
+    summary: Check UpCloud selection admission, validation and stale preview refusal without contacting UpCloud.
+    covers:
+      - "Disabled extension refuses selection with 409 extension.disabled"
+      - "Malformed preview IDs and unknown fields fail with 422 validation.failed"
+      - "Unissued preview IDs fail with 409 upcloud.stale over HTTP and MCP without granting ownership"
+      - "No provider calls occur and the Node stays unselected"
+    setup:
+      - api: {method: POST, path: extensions/upcloud/disable, expect: {status: 200}}
+    act:
+      - api:
+          method: PUT
+          path: upcloud/firewalls/app-prod
+          body: {preview_id: "00000000-0000-4000-8000-000000000001"}
+          expect: {status: 409, code: extension.disabled, request: none}
+      - api: {method: POST, path: extensions/upcloud/enable, expect: {status: 200}}
+      - api:
+          method: PUT
+          path: upcloud
+          body: {token: "synthetic-proof-only"}
+          expect: {status: 200, request: none}
+      - api:
+          method: PUT
+          path: upcloud/firewalls/app-prod
+          body: {preview_id: "not-a-uuid"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PUT
+          path: upcloud/firewalls/app-prod
+          body: {preview_id: "00000000-0000-4000-8000-000000000001", unexpected: true}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PUT
+          path: upcloud/firewalls/app-prod
+          body: {preview_id: "00000000-0000-4000-8000-000000000001"}
+          expect: {status: 409, code: upcloud.stale, request: none}
+      - api:
+          method: PUT
+          path: upcloud
+          body: {manage_firewalls: true}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.manage_firewalls, equals: true}
+      - mcp:
+          tool: upcloud-firewall-select
+          arguments: {node: app-prod, preview_id: "00000000-0000-4000-8000-000000000001", adopt: false}
+          expect: {status: 409, code: upcloud.stale, request: none}
+      - api:
+          method: PUT
+          path: upcloud
+          body: {manage_firewalls: false}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.manage_firewalls, equals: false}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: upcloud
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.connection, equals: unverified}
+              - {path: data.manage_firewalls, equals: false}
+              - {path: data.nodes, equals: []}
+      - mcp:
+          tool: upcloud-firewall-show
+          arguments: {node: app-prod}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.selected, equals: false}
