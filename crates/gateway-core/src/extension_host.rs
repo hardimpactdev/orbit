@@ -224,6 +224,12 @@ pub trait Resources: Send + Sync + 'static {
         image: String,
     ) -> BoxFuture<'_, HostResult<OperationFacts>>;
 
+    fn process_reconcile_docker(
+        &self,
+        id: i64,
+        process: DockerProcess,
+    ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
+
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>>;
 
     fn route_create(&self, route: RouteCreate) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>>;
@@ -794,6 +800,14 @@ impl<S: Resources> Host for GatewayHost<S> {
         image: String,
     ) -> BoxFuture<'_, HostResult<OperationFacts>> {
         self.resources.process_update_image(id, image)
+    }
+
+    fn process_reconcile_docker(
+        &self,
+        id: i64,
+        process: DockerProcess,
+    ) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        self.resources.process_reconcile_docker(id, process)
     }
 
     fn process_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<OperationFacts>> {

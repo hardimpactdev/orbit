@@ -154,7 +154,8 @@ sequenceDiagram
       B->>N: Converge the native exporter
       N-->>B: Journaled exporter receipt
       B-->>GW: Deliver receipt
-      %%> - reconciles or enrolls host exporters, preserves external, legacy Docker, and disabled selections, and logs failures without changing node convergence results
+      %%> - reconciles or enrolls host exporters, preserves external, Docker, and disabled selections, and logs failures without changing node convergence results
+      %%> - when Docker is reachable, creates or repairs a missing, stopped, or failed cAdvisor Process with the private WireGuard `/healthz` Docker `HEALTHCHECK`, while leaving an already active running cAdvisor Process and its stored spec unchanged (use `metrics:exporter:enable` to reconcile a running cAdvisor whose spec differs)
     end
     alt every item passes
       %% path: succeeded

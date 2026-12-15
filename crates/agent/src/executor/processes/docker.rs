@@ -143,7 +143,9 @@ impl DockerInput {
             check.validate().map_err(|e| invalid(&e.to_string()))?;
         }
         if let Some(startup) = &self.startup
-            && (!startup.valid_files() || (startup.host_network && !self.ports.is_empty()))
+            && (!startup.valid_files()
+                || !startup.valid_healthcheck()
+                || (startup.host_network && !self.ports.is_empty()))
         {
             return Err(invalid("startup"));
         }
@@ -504,6 +506,10 @@ fn order(
                 .startup
                 .as_ref()
                 .and_then(|startup| startup.host_inspection),
+            healthcheck_command: input
+                .startup
+                .as_ref()
+                .and_then(|startup| startup.healthcheck_command.clone()),
             environment: input
                 .environment
                 .iter()
@@ -1374,6 +1380,7 @@ mod tests {
             files: BTreeMap::new(),
             host_network: false,
             host_inspection: None,
+            healthcheck_command: None,
         });
         unready.health_check = Some(
             serde_json::from_value(json!({
@@ -2237,6 +2244,106 @@ mod tests {
         assert!(env_files(&dir, 7).is_empty());
         assert!(!dir.join("7").exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_healthcheck_command_flows_to_spec_changes_hash_and_reconciles_idempotently() {
+        let dir = std::env::temp_dir().join(format!("orbit-docker-{}", uuid::Uuid::new_v4()));
+        let (prefix, env) = place(&dir);
+        let place = Place {
+            prefix: &prefix,
+            environment_dir: &env,
+            on_demand: false,
+        };
+        let mut legacy: DockerInput = serde_json::from_value(json!({
+            "process_id": 2963,
+            "name": "metrics-cadvisor-fixture",
+            "runtime": "docker",
+            "image": OLD,
+            "start": true,
+            "startup": {
+                "command": ["--listen_ip=10.44.0.3", "--port=19102"],
+                "files": {},
+                "host_network": true,
+                "host_inspection": "cgroups"
+            }
+        }))
+        .unwrap();
+        let legacy_order = order(
+            &legacy,
+            "orbit-process-2963-metrics-cadvisor-fixture",
+            false,
+            "orbit",
+        )
+        .unwrap();
+        assert_eq!(legacy_order.spec.healthcheck_command, None);
+
+        let healthcheck_cmd = vec![
+            "wget".into(),
+            "-q".into(),
+            "-O".into(),
+            "/dev/null".into(),
+            "http://10.44.0.3:19102/healthz".into(),
+        ];
+        let mut fixed = legacy.clone();
+        fixed.startup.as_mut().unwrap().healthcheck_command = Some(healthcheck_cmd.clone());
+        let fixed_order = order(
+            &fixed,
+            "orbit-process-2963-metrics-cadvisor-fixture",
+            false,
+            "orbit",
+        )
+        .unwrap();
+        assert_eq!(fixed_order.spec.healthcheck_command, Some(healthcheck_cmd));
+        assert_ne!(
+            legacy_order.spec.labels.get(SPEC),
+            fixed_order.spec.labels.get(SPEC),
+            "adding startup.healthcheck_command must change orbit.process.spec"
+        );
+
+        let world = Rc::new(World::default());
+        let engine = Fake(world.clone());
+        create(&engine, &place, &legacy).unwrap();
+
+        // Negative: unhealthy replacement (e.g. unreachable private healthz) rolls back.
+        *world.health.borrow_mut() = vec!["starting", "unhealthy"];
+        let err = update(
+            &engine,
+            &place,
+            &fixed,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "process.upgrade_rolled_back", "{err}");
+
+        // Positive: healthy replacement applies and commits, and a repeat update is unchanged.
+        *world.health.borrow_mut() = vec!["starting", "healthy"];
+        let applied = update(
+            &engine,
+            &place,
+            &fixed,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(applied["outcome"], "applied");
+        assert!(world.log.borrow().ends_with(&["commit".to_string()]));
+
+        let repeat = update(
+            &engine,
+            &place,
+            &fixed,
+            &Counted::default(),
+            Timing::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(repeat["outcome"], "unchanged");
+
+        // Negative: invalid startup.healthcheck_command is refused by validation.
+        legacy.startup.as_mut().unwrap().healthcheck_command = Some(vec![]);
+        assert_eq!(legacy.validate().unwrap_err().code(), "process.invalid");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

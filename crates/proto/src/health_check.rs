@@ -40,6 +40,17 @@ impl std::fmt::Display for HealthCheckError {
 
 impl std::error::Error for HealthCheckError {}
 
+/// Whether `command` is a valid exec-form health check command: 1 to 64 non-empty single-line
+/// arguments of at most 4096 bytes, with the executable as an absolute path or bare program name.
+pub fn valid_command(command: &[String]) -> bool {
+    !command.is_empty()
+        && command.len() <= MAX_COMMAND_ARGS
+        && command
+            .iter()
+            .all(|a| !a.is_empty() && a.len() <= MAX_ARG_BYTES && !a.contains(['\0', '\r', '\n']))
+        && (command[0].starts_with('/') || !command[0].contains('/'))
+}
+
 impl HealthCheck {
     /// Checks `command` (1 to 64 non-empty single-line arguments of at most 4096 bytes, executable
     /// an absolute path or bare program name) and `timeout_seconds` (1 to 120 when set).
@@ -49,14 +60,7 @@ impl HealthCheck {
     /// Returns [`HealthCheckError::Command`] or [`HealthCheckError::TimeoutSeconds`] when a field
     /// violates the shared contract.
     pub fn validate(&self) -> Result<(), HealthCheckError> {
-        if self.command.is_empty()
-            || self.command.len() > MAX_COMMAND_ARGS
-            || self
-                .command
-                .iter()
-                .any(|a| a.is_empty() || a.len() > MAX_ARG_BYTES || a.contains(['\0', '\r', '\n']))
-            || (!self.command[0].starts_with('/') && self.command[0].contains('/'))
-        {
+        if !valid_command(&self.command) {
             return Err(HealthCheckError::Command);
         }
         if self

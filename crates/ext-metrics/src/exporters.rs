@@ -33,6 +33,12 @@ pub(super) enum Exporter {
     Cadvisor,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunningProcess {
+    Keep,
+    ReconcileSpec,
+}
+
 impl Exporter {
     pub(super) const ALL: [Self; 2] = [Self::Node, Self::Cadvisor];
 
@@ -64,7 +70,7 @@ impl Exporter {
 
     fn spec(self, placement: &Exporters) -> DockerProcess {
         let address = self.address(placement.address);
-        let (image, command, inspection, volumes) = match self {
+        let (image, command, inspection, volumes, healthcheck_command) = match self {
             Self::Node => (
                 "prom/node-exporter@sha256:3ac34ce007accad95afed72149e0d2b927b7e42fd1c866149b945b84737c62c3",
                 vec![
@@ -73,6 +79,7 @@ impl Exporter {
                 ],
                 HostInspection::Filesystem,
                 vec![],
+                None,
             ),
             Self::Cadvisor => (
                 "ghcr.io/google/cadvisor@sha256:763aecf1c32c2be8a1a75f9abfc2fc461005c9dbbaa39cb356b354aac1296dbe",
@@ -91,6 +98,15 @@ impl Exporter {
                         read_only: true,
                     })
                     .collect(),
+                // cAdvisor's image healthcheck.sh probes localhost, which refuses connections when
+                // listening only on the node's private WireGuard address.
+                Some(vec![
+                    "wget".into(),
+                    "-q".into(),
+                    "-O".into(),
+                    "/dev/null".into(),
+                    format!("http://{address}/healthz"),
+                ]),
             ),
         };
         DockerProcess {
@@ -108,6 +124,7 @@ impl Exporter {
                 files: BTreeMap::new(),
                 host_network: true,
                 host_inspection: Some(inspection),
+                healthcheck_command,
             }),
         }
     }
@@ -185,7 +202,16 @@ pub(super) async fn enable(
             let existing = store::node_exporters(&db, &node).await?;
             match mode {
                 ExporterMode::Host => {
-                    converge_host(&*job_host, &db, &facts, existing, address, port).await
+                    converge_host(
+                        &*job_host,
+                        &db,
+                        &facts,
+                        existing,
+                        address,
+                        port,
+                        RunningProcess::ReconcileSpec,
+                    )
+                    .await
                 }
                 ExporterMode::Docker => {
                     install_docker(&*job_host, &db, &node, existing, address).await
@@ -303,7 +329,11 @@ async fn install_docker(
     }
     store::select_exporters(db, &selected).await?;
     for exporter in Exporter::ALL {
-        ensure_process(host, &selected, exporter).await?;
+        let running = match exporter {
+            Exporter::Node => RunningProcess::Keep,
+            Exporter::Cadvisor => RunningProcess::ReconcileSpec,
+        };
+        ensure_process(host, &selected, exporter, running).await?;
     }
     Ok(())
 }
@@ -341,6 +371,7 @@ async fn converge_host(
     existing: Option<Exporters>,
     address: Ipv4Addr,
     port: u16,
+    running_cadvisor: RunningProcess,
 ) -> HostResult<()> {
     let node = &facts.name;
     let mut selected = placement(node, address, ExporterMode::Host, port);
@@ -385,7 +416,7 @@ async fn converge_host(
     }
     if result.docker_available {
         remove_process(host, &selected, Exporter::Node).await?;
-        ensure_process(host, &selected, Exporter::Cadvisor).await?;
+        ensure_process(host, &selected, Exporter::Cadvisor, running_cadvisor).await?;
     } else {
         for exporter in Exporter::ALL {
             if let Err(error) = remove_process(host, &selected, exporter).await {
@@ -473,14 +504,25 @@ pub(super) async fn auto_enroll(host: &dyn Host, node: &str) -> HostResult<()> {
         return Ok(());
     }
     let port = existing.as_ref().map_or(NODE_EXPORTER_PORT, |row| row.port);
-    converge_host(host, &db, &facts, existing, address, port).await
+    converge_host(
+        host,
+        &db,
+        &facts,
+        existing,
+        address,
+        port,
+        RunningProcess::Keep,
+    )
+    .await
 }
 
 async fn ensure_process(
     host: &dyn Host,
     placement: &Exporters,
     exporter: Exporter,
+    running: RunningProcess,
 ) -> HostResult<()> {
+    let desired = exporter.spec(placement);
     if let Some(process) = host
         .process(&placement.node, &exporter.name(placement))
         .await?
@@ -488,11 +530,16 @@ async fn ensure_process(
         if process.status == "active"
             && host.docker_process_state(&process).await?.as_deref() == Some("running")
         {
+            if running == RunningProcess::ReconcileSpec
+                && let Some(operation) = host.process_reconcile_docker(process.id, desired).await?
+            {
+                settled(host, operation).await?;
+            }
             return Ok(());
         }
         settled(host, host.process_destroy(process.id).await?).await?;
     }
-    settled(host, host.process_create(exporter.spec(placement)).await?).await?;
+    settled(host, host.process_create(desired).await?).await?;
     if !is_registered(host, placement, exporter).await? {
         return Err(Refusal::conflict(
             "metrics.exporter_not_running",
@@ -670,7 +717,14 @@ pub(super) async fn is_registered(
 
 #[cfg(test)]
 mod tests {
-    use super::{DOCKER_PORT, EnableBody, ExporterMode, NODE_EXPORTER_PORT};
+    use std::net::Ipv4Addr;
+
+    use orbit_extension::HostInspection;
+
+    use super::{
+        CADVISOR_PORT, DOCKER_PORT, EnableBody, Exporter, ExporterMode, Exporters,
+        NODE_EXPORTER_PORT,
+    };
 
     #[test]
     fn enable_body_defaults_to_host_and_accepts_explicit_legacy_modes() {
@@ -697,5 +751,74 @@ mod tests {
         ] {
             assert!(EnableBody::parse(body.as_bytes()).is_err(), "{body}");
         }
+    }
+
+    #[test]
+    fn cadvisor_spec_targets_assigned_private_healthz_while_node_exporter_is_unchanged() {
+        let placement = Exporters {
+            node: "services".into(),
+            deployment: "fixture".into(),
+            address: Ipv4Addr::new(10, 44, 0, 3),
+            enabled: true,
+            mode: ExporterMode::Host,
+            port: NODE_EXPORTER_PORT,
+            docker_available: true,
+            caddy_metrics_port: None,
+        };
+        let cadvisor = Exporter::Cadvisor.spec(&placement);
+        assert_eq!(
+            cadvisor.image,
+            "ghcr.io/google/cadvisor@sha256:763aecf1c32c2be8a1a75f9abfc2fc461005c9dbbaa39cb356b354aac1296dbe"
+        );
+        assert_eq!(cadvisor.ports, []);
+        assert!(cadvisor.health_check.is_none());
+        let startup = cadvisor.startup.expect("cadvisor startup");
+        assert!(startup.host_network);
+        assert_eq!(startup.host_inspection, Some(HostInspection::Cgroups));
+        assert_eq!(
+            startup.command.as_deref(),
+            Some(
+                [
+                    "--listen_ip=10.44.0.3".to_owned(),
+                    format!("--port={CADVISOR_PORT}"),
+                    "--enable_metrics=cpu,memory".to_owned(),
+                    "--store_container_labels=false".to_owned(),
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(
+            startup.healthcheck_command,
+            Some(vec![
+                "wget".into(),
+                "-q".into(),
+                "-O".into(),
+                "/dev/null".into(),
+                format!("http://10.44.0.3:{CADVISOR_PORT}/healthz"),
+            ])
+        );
+        assert!(startup.valid_healthcheck());
+
+        let relocated = Exporters {
+            address: Ipv4Addr::new(10, 44, 0, 99),
+            ..placement
+        };
+        assert_eq!(
+            Exporter::Cadvisor
+                .spec(&relocated)
+                .startup
+                .unwrap()
+                .healthcheck_command,
+            Some(vec![
+                "wget".into(),
+                "-q".into(),
+                "-O".into(),
+                "/dev/null".into(),
+                format!("http://10.44.0.99:{CADVISOR_PORT}/healthz"),
+            ])
+        );
+
+        let node = Exporter::Node.spec(&relocated);
+        assert_eq!(node.startup.unwrap().healthcheck_command, None);
     }
 }

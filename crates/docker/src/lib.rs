@@ -12,7 +12,7 @@ use bollard::container::{LogOutput, StartContainerResult, StopContainerResult};
 use bollard::errors::Error;
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::models::{
-    ContainerCreateBody, HostConfig, HostConfigCgroupnsModeEnum, HostConfigLogConfig,
+    ContainerCreateBody, HealthConfig, HostConfig, HostConfigCgroupnsModeEnum, HostConfigLogConfig,
     Mount as EngineMount, MountBindOptions, MountBindOptionsPropagationEnum, MountType,
     PortBinding, RestartPolicy as EngineRestart, RestartPolicyNameEnum, VolumeCreateRequest,
 };
@@ -218,6 +218,8 @@ pub struct Spec {
     pub ports: Vec<Port>,
     /// Restart policy.
     pub restart: Restart,
+    /// Override for Docker's own `HEALTHCHECK` test command (`CMD`), inheriting image timing.
+    pub healthcheck_command: Option<Vec<String>>,
 }
 
 impl fmt::Debug for Spec {
@@ -931,6 +933,21 @@ fn create_body(spec: Spec) -> Result<ContainerCreateBody> {
             ..Default::default()
         }]);
     }
+    let healthcheck = match spec.healthcheck_command {
+        None => None,
+        Some(command) => {
+            if !orbit_proto::health_check::valid_command(&command) {
+                return Err(Failure::new("docker.input_invalid"));
+            }
+            let mut test = Vec::with_capacity(command.len() + 1);
+            test.push("CMD".into());
+            test.extend(command);
+            Some(HealthConfig {
+                test: Some(test),
+                ..Default::default()
+            })
+        }
+    };
     Ok(ContainerCreateBody {
         image: Some(spec.image),
         cmd: spec.command,
@@ -939,6 +956,7 @@ fn create_body(spec: Spec) -> Result<ContainerCreateBody> {
         env: Some(spec.environment),
         labels: Some(spec.labels.into_iter().collect()),
         exposed_ports: Some(ports.keys().cloned().collect()),
+        healthcheck,
         host_config: Some(HostConfig {
             mounts: Some(mounts),
             port_bindings: Some(ports),

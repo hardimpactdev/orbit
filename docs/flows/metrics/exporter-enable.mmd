@@ -25,15 +25,36 @@ sequenceDiagram
     N-->>G: Prometheus or OpenMetrics text
     Note over G: Record the host exporter selection
     opt Docker is reachable
-      G->>N: Reconcile Docker Processes through sealed orders
-      N->>D: Keep or create cAdvisor on port 19102
-      N->>D: Remove the Docker node_exporter if present
+      G->>N: Remove Docker node_exporter Process if present
+      N->>D: Remove Docker node_exporter container if present
+      alt Active running cAdvisor matches desired spec
+        Note over G: Skip cAdvisor update · desired spec and WireGuard /healthz probe already match
+      else Active running cAdvisor spec differs
+        G->>N: In-place sealed process.update order for existing cAdvisor Process
+        %%> Triggered only by explicit `metrics:exporter:enable` calls when the stored active cAdvisor spec differs from the desired spec, such as adding the private WireGuard `http://<wireguard_ip>:19102/healthz` Docker `HEALTHCHECK`. Automatic post-converge hooks (`node:add`, `node:converge`) leave an already active running cAdvisor Process and its stored spec unchanged.
+        N->>D: Park current container, start replacement with WireGuard /healthz HEALTHCHECK, verify stability and Docker health
+        alt Candidate passes stability and Docker health check
+          D-->>N: Running and healthy
+          N-->>G: Journaled receipt (applied) · remove parked container
+          Note over G: Commit updated cAdvisor spec · keep Process active
+        else Candidate fails startup or Docker health check
+          N->>D: Restore parked container and verify its health
+          N--xG: process.upgrade_rolled_back or process.rollback_failed
+          %%> `process.upgrade_rolled_back` restores the previous container and keeps the Process `active` with its previous spec when the restored container passes checks. If restore fails or the restored previous container fails Docker health check (for example an already-unhealthy container), the agent returns `process.rollback_failed` and marks the Process `failed`. Either error fails `metrics.exporter_enable` with `metrics.child_failed`.
+          Note over G: Keep previous spec · fail Operation with metrics.child_failed
+        end
+      else Missing, stopped, or failed cAdvisor
+        G->>N: Destroy non-running cAdvisor Process if present, then sealed process.create order
+        N->>D: Create and start cAdvisor on port 19102 with WireGuard /healthz HEALTHCHECK
+      end
     end
   else external
     G->>N: Probe HTTP /metrics on the registered WireGuard address
     N-->>G: Prometheus or OpenMetrics text
   else docker
-    G->>N: Converge node_exporter and cAdvisor Processes on Linux
-    N->>D: Reconcile both containers
+    G->>N: Converge node_exporter (port 19100) and cAdvisor (port 19102) Processes on Linux
+    N->>D: Keep active running node_exporter or recreate if missing, stopped, or failed
+    N->>D: Reconcile cAdvisor using the same spec check, in-place process.update, rollback, or create flow
+    %%> Explicit `metrics:exporter:enable` in Docker mode preserves active running `node_exporter` and reconciles `cAdvisor` with the same rules as explicit host mode: skip when the active spec matches, run in-place `process.update` with rollback or `process.rollback_failed` when the spec differs (such as a missing private WireGuard `/healthz` probe), or recreate via `process.create` when missing, stopped, or failed.
   end
   Note over G: Settle the Operation
