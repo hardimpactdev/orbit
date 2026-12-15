@@ -986,7 +986,7 @@ fn requested_efforts(options: &Value) -> Vec<&str> {
 /// Refuses an effort that the selected Codex model does not list in the Station's current
 /// provider listing, the one `orchestrator_capabilities` reads. A model that is not listed, or
 /// whose descriptor has no effort choices, is left to the engine and the provider as before.
-fn check_codex_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
+pub(super) fn check_codex_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
     let (Some(instance), Some(model)) = (
         selection["instanceId"].as_str(),
         selection["model"].as_str(),

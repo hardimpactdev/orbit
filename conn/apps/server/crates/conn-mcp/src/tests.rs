@@ -2769,6 +2769,7 @@ impl conn_engine::EngineHost for CredentialHost {
 
 mod delegate_worktree;
 mod feature_ports;
+mod idle_configure;
 mod membership;
 mod peers;
 mod thread_send;
