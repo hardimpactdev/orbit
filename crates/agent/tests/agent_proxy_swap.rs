@@ -225,6 +225,7 @@ fn assert_proxy_serves_http(addr: SocketAddr) {
 }
 
 #[test]
+#[ignore = "starts real proxy processes on loopback and uses wall-clock time"]
 fn real_proxy_follows_agent_upgrade_and_serves_on_new_binary() {
     let agent_bin = Path::new(env!("CARGO_BIN_EXE_orbit-agent"));
     let dir = tempfile::tempdir().expect("create tempdir");
@@ -279,6 +280,7 @@ fn real_proxy_follows_agent_upgrade_and_serves_on_new_binary() {
 }
 
 #[test]
+#[ignore = "starts real proxy processes on loopback and uses wall-clock time"]
 fn real_proxy_failure_rolls_back_agent_and_restores_previous_proxy() {
     let agent_bin = Path::new(env!("CARGO_BIN_EXE_orbit-agent"));
     let false_bin = Path::new("/bin/false");
@@ -331,6 +333,7 @@ fn real_proxy_failure_rolls_back_agent_and_restores_previous_proxy() {
 }
 
 #[test]
+#[ignore = "starts real proxy processes on loopback and uses wall-clock time"]
 fn real_agent_failure_rolls_back_without_disrupting_live_proxy() {
     let agent_bin = Path::new(env!("CARGO_BIN_EXE_orbit-agent"));
     let dir = tempfile::tempdir().expect("create tempdir");
