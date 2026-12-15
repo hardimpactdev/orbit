@@ -65,9 +65,12 @@ write access. Only the signing Mac needs the Developer ID identity.
   `release-lib.mjs`, never treated as GitHub-hosted). That job routes to the fixed self-hosted
   label `orbit-mini-vm` only when `vars.ORBIT_MINI_VM_ENABLED == 'true'` on `hardimpactdev/orbit`
   for trusted human same-repo pull requests (`OWNER`, `MEMBER`, `COLLABORATOR`, or the verified
-  human account ID `18613261` matching PR author, actor and triggering actor) or human pushes to
-  `main`, and falls back to
-  GitHub-hosted `xcode-27` for forks, untrusted users, bots (including Dependabot), `merge_group`,
+  human account ID `18613261` matching PR author, actor and triggering actor), same-repo pull
+  requests authored and triggered by the official `orbit-nckrtl[bot]` GitHub App (immutable bot
+  user ID `331678173`, `type: Bot`, matching PR author, actor, `actor_id`, `triggering_actor` and
+  `sender`), or human pushes to `main`, and falls back to
+  GitHub-hosted `xcode-27` for forks, untrusted users, all other bots (including Dependabot),
+  mismatched triggers, automated pushes (including pushes by `orbit-nckrtl[bot]`), `merge_group`,
   `workflow_dispatch`, other events, alternate repositories, missing metadata or flag off. No
   workflow names the signing Mac's runner (`conn-mac-release`), and the only jobs on the reviewed
   non-hosted list are Orbit's nightly Core YAML job and `ci.yml` `macos-agent` (neither runs on
