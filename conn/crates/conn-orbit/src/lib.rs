@@ -78,8 +78,9 @@ pub use realtime::{
     OrbitRealtimeEvent, TasksFollower, TasksLiveStatus, follow_orbit_tasks, orbit_realtime_event,
 };
 pub use tasks::{
-    InsightsPeriod, OrbitEnvironment, TaskDetail, TaskInsights, TaskInsightsQuery, TaskLane,
-    TaskSummary, TasksListQuery, TasksPage,
+    HubTaskState, InsightsPeriod, OrbitEnvironment, TaskAction, TaskDetail, TaskInsights,
+    TaskInsightsQuery, TaskLane, TaskPower, TaskReadinessIssue, TaskSetup, TaskStartWaiting,
+    TaskStation, TaskSummary, TaskTodoReadiness, TasksListQuery, TasksPage,
 };
 pub use thread_start::{
     ORBIT_CLONE_WORKSPACE, OrbitBranch, OrbitBranchInstance, OrbitBranchPullRequest,

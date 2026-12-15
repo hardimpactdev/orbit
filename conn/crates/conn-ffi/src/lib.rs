@@ -60,21 +60,22 @@ pub use crate::model_picker::{
 pub use crate::offline::{FfiPromptMarker, OfflineReader};
 pub use crate::orbit::{
     FfiAgentRole, FfiAgentState, FfiAttentionKind, FfiChangeTone, FfiConversationRef,
-    FfiDeliverable, FfiImplementerMode, FfiInsightCard, FfiInsightId, FfiInsightTrendPoint,
-    FfiInsightsPeriod, FfiOrbitAppearance, FfiOrbitAppearanceMode, FfiOrbitBoundProfile,
-    FfiOrbitBranch, FfiOrbitBranchInstance, FfiOrbitBranchPullRequest, FfiOrbitBranchSelection,
-    FfiOrbitBranches, FfiOrbitConnectFailure, FfiOrbitConnectOutcome, FfiOrbitCustomTheme,
-    FfiOrbitEnvironment, FfiOrbitInstanceNameCheck, FfiOrbitInstanceNameReason, FfiOrbitMe,
-    FfiOrbitPowerState, FfiOrbitProfile, FfiOrbitProfileSettings, FfiOrbitProject,
-    FfiOrbitProjectCheck, FfiOrbitProjectCheckStatus, FfiOrbitProjectTarget, FfiOrbitReservation,
-    FfiOrbitReservationState, FfiOrbitSession, FfiOrbitTargetStatus, FfiOrbitThemeSlot,
-    FfiOrbitThemeSlotSource, FfiOrbitWorkspace, FfiPullRequestState, FfiStartedOrbitThread,
-    FfiStatusTone, FfiSubtask, FfiSubtaskCounts, FfiSubtaskStatus, FfiTaskAgent, FfiTaskAttention,
-    FfiTaskBoardLane, FfiTaskDetail, FfiTaskEnvironmentState, FfiTaskInsightsStrip,
-    FfiTaskLabelTone, FfiTaskLane, FfiTaskMetrics, FfiTaskProject, FfiTaskPullRequest,
-    FfiTaskStatus, FfiTaskSummary, FfiTaskWorkspace, FfiTasksBoard, FfiTasksBoardQuery,
-    FfiTasksLiveStatus, OrbitCore, OrbitListener, orbit_derive_instance_name,
-    orbit_workspace_matches_project,
+    FfiDeliverable, FfiHubTaskState, FfiImplementerMode, FfiInsightCard, FfiInsightId,
+    FfiInsightTrendPoint, FfiInsightsPeriod, FfiOrbitAppearance, FfiOrbitAppearanceMode,
+    FfiOrbitBoundProfile, FfiOrbitBranch, FfiOrbitBranchInstance, FfiOrbitBranchPullRequest,
+    FfiOrbitBranchSelection, FfiOrbitBranches, FfiOrbitConnectFailure, FfiOrbitConnectOutcome,
+    FfiOrbitCustomTheme, FfiOrbitEnvironment, FfiOrbitInstanceNameCheck,
+    FfiOrbitInstanceNameReason, FfiOrbitMe, FfiOrbitPowerState, FfiOrbitProfile,
+    FfiOrbitProfileSettings, FfiOrbitProject, FfiOrbitProjectCheck, FfiOrbitProjectCheckStatus,
+    FfiOrbitProjectTarget, FfiOrbitReservation, FfiOrbitReservationState, FfiOrbitSession,
+    FfiOrbitTargetStatus, FfiOrbitThemeSlot, FfiOrbitThemeSlotSource, FfiOrbitWorkspace,
+    FfiPullRequestState, FfiStartedOrbitThread, FfiStatusTone, FfiSubtask, FfiSubtaskCounts,
+    FfiSubtaskStatus, FfiTaskAction, FfiTaskAgent, FfiTaskAttention, FfiTaskBoardLane,
+    FfiTaskDetail, FfiTaskEnvironmentState, FfiTaskInsightsStrip, FfiTaskLabelTone, FfiTaskLane,
+    FfiTaskMetrics, FfiTaskPower, FfiTaskProject, FfiTaskPullRequest, FfiTaskReadinessIssue,
+    FfiTaskSetup, FfiTaskStartWaiting, FfiTaskStation, FfiTaskStatus, FfiTaskSummary,
+    FfiTaskTodoReadiness, FfiTaskWorkspace, FfiTasksBoard, FfiTasksBoardQuery, FfiTasksLiveStatus,
+    OrbitCore, OrbitListener, orbit_derive_instance_name, orbit_workspace_matches_project,
 };
 pub use crate::phone_tasks::{
     FfiPhoneNotice, FfiPhoneTaskLane, FfiPhoneTaskRow, FfiPhoneTasks, FfiPhoneTasksView,
@@ -140,6 +141,12 @@ const _: () = {
     assert_send_sync::<FfiOrbitReservation>();
     assert_send_sync::<FfiOrbitProjectTarget>();
     assert_send_sync::<FfiStartedOrbitThread>();
+    assert_send_sync::<FfiHubTaskState>();
+    assert_send_sync::<FfiTaskTodoReadiness>();
+    assert_send_sync::<FfiTaskStartWaiting>();
     assert_send_sync::<FfiTasksBoard>();
     assert_send_sync::<FfiTaskDetail>();
+    assert_send_sync::<FfiPhoneTasks>();
+    assert_send_sync::<FfiPhoneTaskRow>();
+    assert_send_sync::<FfiPhoneTasksView>();
 };

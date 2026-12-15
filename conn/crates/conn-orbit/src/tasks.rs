@@ -124,13 +124,118 @@ pub struct TaskNode {
     pub name: String,
 }
 
+/// Power of the task's reserved Instance as reported by Hub.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPower {
+    /// The Instance is awake.
+    Awake,
+    /// The Instance is asleep.
+    Asleep,
+    /// No reliable Instance record, or an unrecognised value.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Setup of the task's reserved Instance as reported by Hub.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskSetup {
+    /// Creation has finished.
+    Ready,
+    /// Creation is pending, failed, or the Instance is being removed.
+    NotReady,
+    /// No reliable setup record, or an unrecognised value.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Station availability for the task's persisted conversations according to Hub.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStation {
+    /// Power or setup prevents access.
+    Unavailable,
+    /// Online Node, ready Instance, and matching Conn environment.
+    Usable,
+    /// Missing, stale, mismatched, or unrecognised evidence.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Recognised lifecycle transitions offered by Hub on a task read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAction {
+    /// Move a ready backlog task to todo.
+    MoveToTodo,
+    /// Start or retry the task.
+    Start,
+    /// Complete reviewed work.
+    Complete,
+    /// Cancel the task.
+    Cancel,
+}
+
+/// Authoritative read-only Hub snapshot for a task.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubTaskState {
+    #[serde(default, deserialize_with = "lenient_default")]
+    pub power: TaskPower,
+    #[serde(default, deserialize_with = "lenient_default")]
+    pub setup: TaskSetup,
+    #[serde(default, deserialize_with = "lenient_default")]
+    pub station: TaskStation,
+    #[serde(default, deserialize_with = "lenient_actions")]
+    pub available_actions: Vec<TaskAction>,
+}
+
+impl HubTaskState {
+    /// Whether Hub confirmed the task's Instance is awake, setup is ready, and Station is usable.
+    #[must_use]
+    pub fn is_station_ready(&self) -> bool {
+        self.power == TaskPower::Awake
+            && self.setup == TaskSetup::Ready
+            && self.station == TaskStation::Usable
+    }
+}
+
+/// One reason a backlog task cannot move to todo yet, as reported by Hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReadinessIssue {
+    pub code: String,
+    pub message: String,
+}
+
+/// Whether a backlog task meets the Hub todo brief contract, and any blocking issues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskTodoReadiness {
+    pub ready: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    pub issues: Vec<TaskReadinessIssue>,
+}
+
+/// Why a requested task start is waiting in Hub (for example a seed refresh or VM queue).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStartWaiting {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskWorkspace {
     pub instance_id: i64,
     pub name: String,
     /// The Instance status; `removing` and `removed` mean the copy is disposed.
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_enum")]
     pub power_state: Option<PowerState>,
     pub node: Option<TaskNode>,
     #[serde(default)]
@@ -169,7 +274,7 @@ pub struct SubtaskCounts {
     pub cancelled: i64,
 }
 
-/// One row of `GET /conn/tasks`.
+/// One row of `GET /api/v1/tasks` (or legacy `GET /conn/tasks`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskSummary {
     pub id: i64,
@@ -177,10 +282,30 @@ pub struct TaskSummary {
     pub status: TaskStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub needs_attention: bool,
     #[serde(default)]
     pub attention: Option<TaskAttention>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_todo_readiness"
+    )]
+    pub todo_readiness: Option<TaskTodoReadiness>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_start_waiting"
+    )]
+    pub start_waiting: Option<TaskStartWaiting>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_hub_state"
+    )]
+    pub hub: Option<HubTaskState>,
     pub project: TaskProject,
-    /// `None` before the task starts, or after its copy was removed.
+    /// `None` before the task starts, after its copy was removed, or when inventory is absent.
     #[serde(default)]
     pub workspace: Option<TaskWorkspace>,
     #[serde(default)]
@@ -416,19 +541,28 @@ impl<'de> Deserialize<'de> for TaskDetail {
 fn normalise_omega_task(value: &Value) -> Value {
     let mut value = value.clone();
     if let Some(attention) = value.get_mut("attention")
-        && let Some(reason) = attention["reason"]
-            .as_str()
-            .filter(|_| attention.get("kind").is_none())
+        && let Some(obj) = attention.as_object_mut()
+        && !obj.contains_key("kind")
+        && (obj.contains_key("reason") || obj.contains_key("message") || obj.contains_key("since"))
     {
+        let reason = obj.get("reason").and_then(Value::as_str);
         let kind = match reason {
-            "agent_question" => "question",
-            "approval" => "direction",
+            Some("agent_question") => "question",
+            Some("approval") => "direction",
             _ => "failure",
         };
-        let message = attention["message"].clone();
-        attention["kind"] = json!(kind);
+        for key in ["reason", "message", "since"] {
+            if let Some(field) = obj.get(key)
+                && !field.is_null()
+                && !field.is_string()
+            {
+                obj.insert(key.to_owned(), Value::Null);
+            }
+        }
+        let message = obj.get("message").cloned().unwrap_or(Value::Null);
+        obj.insert("kind".to_owned(), json!(kind));
         if kind == "question" {
-            attention["question"] = message;
+            obj.insert("question".to_owned(), message);
         }
     }
     if value.get("subtask_counts").is_none()
@@ -490,6 +624,15 @@ fn normalise_detail(value: &Value) -> Value {
     value
 }
 
+fn finalize_summary(mut summary: TaskSummary, raw: &Value) -> TaskSummary {
+    let explicit_needs_attention = raw.get("needs_attention").is_some_and(|v| !v.is_null());
+    if !explicit_needs_attention && summary.attention.is_some() {
+        summary.needs_attention = true;
+    }
+    summary.sanitize_hub_actions();
+    summary
+}
+
 /// Decodes a task object, and names the failing field by its path from the object.
 fn decode_detail(value: &Value) -> Result<TaskDetail, String> {
     let value = &normalise_detail(value);
@@ -502,6 +645,7 @@ fn decode_detail(value: &Value) -> Result<TaskDetail, String> {
         }
     };
     let summary: TaskSummary = serde_path_to_error::deserialize(value).map_err(failure)?;
+    let summary = finalize_summary(summary, value);
     let body: DetailBody = serde_path_to_error::deserialize(value).map_err(failure)?;
     Ok(TaskDetail {
         summary,
@@ -592,6 +736,121 @@ where
 {
     let value = Option::<Value>::deserialize(deserializer)?;
     Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// A field that may be missing, null, wrong-typed, or an unknown literal reads as its default.
+fn lenient_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + DeserializeOwned,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default())
+}
+
+/// A boolean field that may be missing, null, or wrong-typed reads as `false`.
+fn lenient_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(Value::as_bool).unwrap_or(false))
+}
+
+/// Recognised Hub action literals in wire order, deduplicated; unknown or invalid entries grant nothing.
+fn lenient_actions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<TaskAction>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(items) = value.as_ref().and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut actions = Vec::with_capacity(items.len());
+    for item in items {
+        if let Ok(action) = serde_json::from_value::<TaskAction>(item.clone())
+            && !actions.contains(&action)
+        {
+            actions.push(action);
+        }
+    }
+    Ok(actions)
+}
+
+/// Decodes the optional `hub` object; absent, null, or non-object values yield `None`.
+fn lenient_hub_state<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<HubTaskState>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(value) = value.filter(Value::is_object) else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// Decodes `todo_readiness`; absent, null, or malformed objects yield `None` so invalid data
+/// never establishes backlog readiness.
+fn lenient_todo_readiness<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TaskTodoReadiness>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(obj) = value.as_ref().and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(raw_ready) = obj.get("ready").and_then(Value::as_bool) else {
+        return Ok(None);
+    };
+    let issues = match obj.get("issues") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(rows)) => {
+            let mut parsed = Vec::with_capacity(rows.len());
+            for row in rows {
+                let Ok(issue) = serde_json::from_value::<TaskReadinessIssue>(row.clone()) else {
+                    if raw_ready {
+                        return Ok(None);
+                    }
+                    continue;
+                };
+                parsed.push(issue);
+            }
+            parsed
+        }
+        Some(_) => return Ok(None),
+    };
+    Ok(Some(TaskTodoReadiness {
+        ready: raw_ready && issues.is_empty(),
+        issues,
+    }))
+}
+
+/// Decodes `start_waiting`; absent, null, or malformed objects yield `None`.
+fn lenient_start_waiting<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TaskStartWaiting>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    let Some(obj) = value.as_ref().and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(code) = obj
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(message) = obj.get("message").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let since = obj
+        .get("since")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let position = obj.get("position").and_then(Value::as_i64);
+    Ok(Some(TaskStartWaiting {
+        code: code.to_owned(),
+        message: message.to_owned(),
+        since,
+        position,
+    }))
 }
 
 /// A list of rows decoded one by one: a row off the contract is left out, not the whole list.
@@ -841,7 +1100,12 @@ pub fn decode_tasks_page(json: &Value) -> Option<TasksPage> {
     };
     let tasks: Vec<TaskSummary> = rows
         .iter()
-        .filter_map(|row| serde_json::from_value(normalise_omega_task(row)).ok())
+        .filter_map(|row| {
+            let normalised = normalise_omega_task(row);
+            serde_json::from_value::<TaskSummary>(normalised.clone())
+                .ok()
+                .map(|summary| finalize_summary(summary, &normalised))
+        })
         .collect();
     Some(TasksPage {
         skipped: rows.len() - tasks.len(),
@@ -868,7 +1132,10 @@ pub fn try_decode_task_detail(json: &Value) -> Result<TaskDetail, String> {
 
 /// A task-create result, `{ data: <task> }`: its list-row fields, whatever else it carries.
 pub fn decode_task_created(json: &Value) -> Option<TaskSummary> {
-    serde_json::from_value(normalise_omega_task(json.get("data")?)).ok()
+    let normalised = normalise_omega_task(json.get("data")?);
+    serde_json::from_value::<TaskSummary>(normalised.clone())
+        .ok()
+        .map(|summary| finalize_summary(summary, &normalised))
 }
 
 /// The Gateway's error envelope, loosely: only the code and message matter.
@@ -1104,27 +1371,137 @@ impl TaskSummary {
     }
 
     pub fn label(&self) -> Option<TaskLabel> {
-        task_label(self.status, self.attention.as_ref())
+        if self.attention.is_some() {
+            return task_label(self.status, self.attention.as_ref());
+        }
+        if self.needs_attention
+            && !matches!(
+                self.status,
+                TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Completed
+            )
+        {
+            return Some(TaskLabel {
+                label: "Blocked",
+                tone: TaskLabelTone::Destructive,
+            });
+        }
+        task_label(self.status, None)
+    }
+
+    /// Whether `action` is coherent with this task's current lifecycle, instance binding, and
+    /// backlog readiness facts.
+    #[must_use]
+    pub fn allows_hub_action(&self, action: TaskAction) -> bool {
+        match action {
+            TaskAction::MoveToTodo => {
+                self.status == TaskStatus::Backlog
+                    && self
+                        .todo_readiness
+                        .as_ref()
+                        .is_some_and(|readiness| readiness.ready && readiness.issues.is_empty())
+            }
+            TaskAction::Start => {
+                self.status == TaskStatus::Todo
+                    || (matches!(self.status, TaskStatus::Running | TaskStatus::Reviewing)
+                        && self.instance_id.is_some())
+            }
+            TaskAction::Complete => self.status == TaskStatus::WaitingForReview,
+            TaskAction::Cancel => !matches!(
+                self.status,
+                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+            ),
+        }
+    }
+
+    /// Current recognised actions explicitly allowed by Hub and coherent with this task's facts.
+    #[must_use]
+    pub fn allowed_hub_actions(&self) -> Vec<TaskAction> {
+        let Some(hub) = &self.hub else {
+            return Vec::new();
+        };
+        let mut actions = Vec::with_capacity(hub.available_actions.len());
+        for &action in &hub.available_actions {
+            if self.allows_hub_action(action) && !actions.contains(&action) {
+                actions.push(action);
+            }
+        }
+        actions
+    }
+
+    pub(crate) fn sanitize_hub_actions(&mut self) {
+        let actions = self.allowed_hub_actions();
+        if let Some(hub) = self.hub.as_mut() {
+            hub.available_actions = actions;
+        }
     }
 
     pub fn environment(&self) -> TaskEnvironment {
+        let trimmed_env_id = |workspace: &TaskWorkspace| -> Option<String> {
+            workspace
+                .conn_environment_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        };
+        let is_disposed_status =
+            |status: &str| matches!(status, "removing" | "removed" | "destroying");
+
+        if let Some(hub) = &self.hub {
+            if self.workspace.is_none()
+                && self.instance_id.is_none()
+                && matches!(self.lane(), TaskLane::Backlog | TaskLane::Todo)
+            {
+                return TaskEnvironment::NotStarted;
+            }
+            if self
+                .workspace
+                .as_ref()
+                .is_some_and(|workspace| is_disposed_status(&workspace.status))
+            {
+                return TaskEnvironment::Disposed;
+            }
+            if hub.power == TaskPower::Asleep {
+                return TaskEnvironment::Stopped;
+            }
+            if self.workspace.is_none()
+                && self.instance_id.is_none()
+                && self.lane() == TaskLane::Done
+            {
+                return TaskEnvironment::Disposed;
+            }
+            if hub.is_station_ready()
+                && let Some(workspace) = &self.workspace
+                && workspace.status == "active"
+                && let Some(environment_id) = trimmed_env_id(workspace)
+            {
+                return TaskEnvironment::Ready { environment_id };
+            }
+            return TaskEnvironment::Unreachable;
+        }
+
+        // Legacy / pre-2E responses without an authoritative `hub` block.
         let Some(workspace) = &self.workspace else {
             return match self.lane() {
-                TaskLane::Backlog | TaskLane::Todo => TaskEnvironment::NotStarted,
-                _ => TaskEnvironment::Disposed,
+                TaskLane::Backlog | TaskLane::Todo if self.instance_id.is_none() => {
+                    TaskEnvironment::NotStarted
+                }
+                TaskLane::Done if self.instance_id.is_none() => TaskEnvironment::Disposed,
+                _ => TaskEnvironment::Unreachable,
             };
         };
-        if workspace.status == "removing" || workspace.status == "removed" {
+        if is_disposed_status(&workspace.status) {
             return TaskEnvironment::Disposed;
         }
         if workspace.power_state == Some(PowerState::Stopped) {
             return TaskEnvironment::Stopped;
         }
-        match &workspace.conn_environment_id {
+        if workspace.status != "active" || workspace.power_state != Some(PowerState::Running) {
+            return TaskEnvironment::Unreachable;
+        }
+        match trimmed_env_id(workspace) {
             None => TaskEnvironment::Unreachable,
-            Some(id) => TaskEnvironment::Ready {
-                environment_id: id.clone(),
-            },
+            Some(environment_id) => TaskEnvironment::Ready { environment_id },
         }
     }
 }
@@ -1357,5 +1734,292 @@ mod tests {
         assert_eq!(page.skipped, 2);
         let detail = try_decode_task_detail(&json!({ "data": odd_state })).expect("detail");
         assert_eq!(detail.summary.pull_request.map(|p| p.number), Some(1));
+    }
+
+    fn hub_task_row() -> Value {
+        json!({
+            "id": 42,
+            "parent_id": null,
+            "project": { "id": 7, "slug": "shop", "name": "shop", "code": "SHO" },
+            "instance_id": 81,
+            "start_waiting": null,
+            "title": "Example",
+            "brief": "**Problem:**\n- Broken.\n\n**Expected outcome:**\n- Fixed.\n\n**Guardrails:**\n- Must hold: scope.",
+            "status": "running",
+            "needs_attention": false,
+            "attention": null,
+            "deliverables": [{ "id": "tests", "type": "command", "description": "Pass", "command": "cargo test" }],
+            "subtasks": [],
+            "todo_readiness": null,
+            "created_at": "2026-12-07T10:00:00Z",
+            "updated_at": "2026-12-07T10:00:00Z",
+            "hub": {
+                "power": "awake",
+                "setup": "ready",
+                "station": "usable",
+                "available_actions": ["start", "cancel"]
+            }
+        })
+    }
+
+    #[test]
+    fn decodes_hub_2e_facts_identically_across_list_and_detail() {
+        let mut row = hub_task_row();
+        row["status"] = json!("backlog");
+        row["instance_id"] = Value::Null;
+        row["todo_readiness"] = json!({ "ready": true, "issues": [] });
+        row["hub"] = json!({
+            "power": "unknown",
+            "setup": "unknown",
+            "station": "unknown",
+            "available_actions": ["move_to_todo", "cancel"]
+        });
+
+        let page = decode_tasks_page(&json!({ "data": [row.clone()], "meta": {} })).expect("page");
+        let detail = try_decode_task_detail(&json!({ "data": row })).expect("detail");
+        assert_eq!(page.skipped, 0);
+        assert_eq!(page.tasks[0], detail.summary);
+        assert_eq!(detail.summary.environment(), TaskEnvironment::NotStarted);
+        assert_eq!(
+            detail.summary.todo_readiness,
+            Some(TaskTodoReadiness {
+                ready: true,
+                issues: Vec::new()
+            })
+        );
+        assert_eq!(
+            detail.summary.hub,
+            Some(HubTaskState {
+                power: TaskPower::Unknown,
+                setup: TaskSetup::Unknown,
+                station: TaskStation::Unknown,
+                available_actions: vec![TaskAction::MoveToTodo, TaskAction::Cancel],
+            })
+        );
+
+        let mut waiting = hub_task_row();
+        waiting["status"] = json!("todo");
+        waiting["instance_id"] = Value::Null;
+        waiting["start_waiting"] = json!({
+            "code": "instance.default_seed_in_flight",
+            "message": "Refreshing.",
+            "since": "2026-12-07T10:00:00Z",
+            "position": 1
+        });
+        waiting["hub"] = json!({
+            "power": "unknown",
+            "setup": "unknown",
+            "station": "unknown",
+            "available_actions": ["start", "cancel"]
+        });
+        let page =
+            decode_tasks_page(&json!({ "data": [waiting.clone()], "meta": {} })).expect("page");
+        let detail = try_decode_task_detail(&json!({ "data": waiting })).expect("detail");
+        assert_eq!(page.tasks[0], detail.summary);
+        assert_eq!(
+            detail.summary.start_waiting,
+            Some(TaskStartWaiting {
+                code: "instance.default_seed_in_flight".to_owned(),
+                message: "Refreshing.".to_owned(),
+                since: Some("2026-12-07T10:00:00Z".to_owned()),
+                position: Some(1),
+            })
+        );
+    }
+
+    #[test]
+    fn preserves_unknowns_filters_stale_actions_and_grants_nothing_from_absent_or_invalid_fields() {
+        // Future Hub enum literals degrade to Unknown while preserving recognised recovery actions.
+        let mut future_hub = hub_task_row();
+        future_hub["hub"] = json!({
+            "power": "warming",
+            "setup": "pending",
+            "station": "degraded",
+            "available_actions": ["start", "future_action", "cancel", "start"]
+        });
+        let decoded = try_decode_task_detail(&json!({ "data": future_hub }))
+            .expect("future hub")
+            .summary;
+        assert_eq!(
+            decoded.hub,
+            Some(HubTaskState {
+                power: TaskPower::Unknown,
+                setup: TaskSetup::Unknown,
+                station: TaskStation::Unknown,
+                available_actions: vec![TaskAction::Start, TaskAction::Cancel],
+            })
+        );
+        assert_eq!(decoded.environment(), TaskEnvironment::Unreachable);
+
+        // Stale actions contradicting running status grant nothing.
+        let mut stale_actions = hub_task_row();
+        stale_actions["hub"]["available_actions"] = json!(["complete", "move_to_todo"]);
+        let decoded = try_decode_task_detail(&json!({ "data": stale_actions }))
+            .expect("stale actions")
+            .summary;
+        assert!(decoded.hub.expect("hub").available_actions.is_empty());
+
+        // Backlog stale move_to_todo is stripped when todo_readiness is false or absent;
+        // absent available_actions never invents permissions even when ready is true.
+        let mut backlog_blocked = hub_task_row();
+        backlog_blocked["status"] = json!("backlog");
+        backlog_blocked["instance_id"] = Value::Null;
+        backlog_blocked["todo_readiness"] = json!({
+            "ready": false,
+            "issues": [{ "code": "tasks.brief_invalid", "message": "Missing section." }]
+        });
+        backlog_blocked["hub"]["available_actions"] = json!(["move_to_todo", "cancel"]);
+        let decoded = try_decode_task_detail(&json!({ "data": backlog_blocked }))
+            .expect("backlog stale")
+            .summary;
+        assert_eq!(
+            decoded.hub.expect("hub").available_actions,
+            vec![TaskAction::Cancel]
+        );
+
+        let mut backlog_no_readiness = hub_task_row();
+        backlog_no_readiness["status"] = json!("backlog");
+        backlog_no_readiness["instance_id"] = Value::Null;
+        backlog_no_readiness
+            .as_object_mut()
+            .unwrap()
+            .remove("todo_readiness");
+        backlog_no_readiness["hub"]["available_actions"] = json!(["move_to_todo", "cancel"]);
+        let decoded = try_decode_task_detail(&json!({ "data": backlog_no_readiness }))
+            .expect("backlog no readiness")
+            .summary;
+        assert_eq!(decoded.todo_readiness, None);
+        assert_eq!(
+            decoded.hub.expect("hub").available_actions,
+            vec![TaskAction::Cancel]
+        );
+
+        let mut backlog_no_actions = hub_task_row();
+        backlog_no_actions["status"] = json!("backlog");
+        backlog_no_actions["instance_id"] = Value::Null;
+        backlog_no_actions["todo_readiness"] = json!({ "ready": true, "issues": [] });
+        backlog_no_actions["hub"]
+            .as_object_mut()
+            .unwrap()
+            .remove("available_actions");
+        let decoded = try_decode_task_detail(&json!({ "data": backlog_no_actions }))
+            .expect("backlog no actions")
+            .summary;
+        assert!(decoded.hub.expect("hub").available_actions.is_empty());
+
+        // Contradictory todo_readiness (ready: true with issues) clamps to ready: false.
+        let mut contradictory = hub_task_row();
+        contradictory["status"] = json!("backlog");
+        contradictory["instance_id"] = Value::Null;
+        contradictory["todo_readiness"] = json!({
+            "ready": true,
+            "issues": [{ "code": "tasks.brief_invalid", "message": "Still missing." }]
+        });
+        contradictory["hub"]["available_actions"] = json!(["move_to_todo", "cancel"]);
+        let decoded = try_decode_task_detail(&json!({ "data": contradictory }))
+            .expect("contradictory")
+            .summary;
+        assert!(!decoded.todo_readiness.as_ref().expect("readiness").ready);
+        assert_eq!(
+            decoded.hub.expect("hub").available_actions,
+            vec![TaskAction::Cancel]
+        );
+
+        // Invalid non-object hub, todo_readiness, start_waiting, needs_attention grant nothing.
+        let mut invalid = hub_task_row();
+        invalid["hub"] = json!("usable");
+        invalid["todo_readiness"] = json!("yes");
+        invalid["start_waiting"] = json!(123);
+        invalid["needs_attention"] = json!("yes");
+        let decoded = try_decode_task_detail(&json!({ "data": invalid }))
+            .expect("invalid optional fields")
+            .summary;
+        assert_eq!(decoded.hub, None);
+        assert_eq!(decoded.todo_readiness, None);
+        assert_eq!(decoded.start_waiting, None);
+        assert!(!decoded.needs_attention);
+    }
+
+    #[test]
+    fn preserves_independent_attention_and_legacy_unknown_power_without_inventing_ready() {
+        let mut flag_only = hub_task_row();
+        flag_only["needs_attention"] = json!(true);
+        flag_only["attention"] = Value::Null;
+        let decoded = try_decode_task_detail(&json!({ "data": flag_only }))
+            .expect("flag only")
+            .summary;
+        assert!(decoded.needs_attention);
+        assert_eq!(decoded.attention, None);
+        assert_eq!(decoded.label().map(|l| l.label), Some("Blocked"));
+
+        let mut start_failed = hub_task_row();
+        start_failed["needs_attention"] = json!(true);
+        start_failed["attention"] = json!({
+            "reason": "start_failed",
+            "message": null,
+            "since": "2026-12-07T10:00:00Z"
+        });
+        let decoded = try_decode_task_detail(&json!({ "data": start_failed }))
+            .expect("start failed")
+            .summary;
+        let att = decoded.attention.expect("attention");
+        assert_eq!(att.kind, AttentionKind::Failure);
+        assert_eq!(att.reason.as_deref(), Some("start_failed"));
+        assert_eq!(att.message, None);
+        assert_eq!(att.since.as_deref(), Some("2026-12-07T10:00:00Z"));
+
+        // Legacy unknown power_state decodes identically on list and detail, and never yields Ready.
+        let mut legacy = hub_task_row();
+        legacy.as_object_mut().unwrap().remove("hub");
+        legacy["workspace"] = json!({
+            "instance_id": 81,
+            "name": "work",
+            "status": "active",
+            "power_state": "hibernating",
+            "conn_environment_id": "env-81"
+        });
+        let page =
+            decode_tasks_page(&json!({ "data": [legacy.clone()], "meta": {} })).expect("page");
+        let detail = try_decode_task_detail(&json!({ "data": legacy })).expect("detail");
+        assert_eq!(page.skipped, 0);
+        assert_eq!(page.tasks[0], detail.summary);
+        assert_eq!(detail.summary.environment(), TaskEnvironment::Unreachable);
+
+        // Missing legacy power or empty environment ID never yields Ready.
+        let mut no_power = legacy.clone();
+        no_power["workspace"]
+            .as_object_mut()
+            .unwrap()
+            .remove("power_state");
+        assert_eq!(
+            try_decode_task_detail(&json!({ "data": no_power }))
+                .expect("no power")
+                .summary
+                .environment(),
+            TaskEnvironment::Unreachable
+        );
+
+        let mut empty_id = legacy;
+        empty_id["workspace"]["power_state"] = json!("running");
+        empty_id["workspace"]["conn_environment_id"] = json!("   ");
+        assert_eq!(
+            try_decode_task_detail(&json!({ "data": empty_id }))
+                .expect("empty id")
+                .summary
+                .environment(),
+            TaskEnvironment::Unreachable
+        );
+
+        // Minimal legacy active row with no workspace is Unreachable, not confirmed Disposed.
+        let minimal = json!({
+            "id": 42,
+            "project": { "id": 7, "slug": "shop", "name": "shop", "code": "SHO" },
+            "status": "running",
+            "title": "Minimal"
+        });
+        let decoded = try_decode_task_detail(&json!({ "data": minimal }))
+            .expect("minimal")
+            .summary;
+        assert_eq!(decoded.environment(), TaskEnvironment::Unreachable);
     }
 }
