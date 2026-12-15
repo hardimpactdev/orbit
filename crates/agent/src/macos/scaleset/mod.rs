@@ -1,18 +1,32 @@
 //! Native macOS Technician module for bounded opt-in GitHub Actions Scale Set execution.
 //!
 //! Enforces disabled-by-default admission on trusted headless Apple Silicon (`arm64`) hosts under
-//! the dedicated unprivileged `ci-runner` (UID 503) account, with fixed two host-wide slots across
-//! all projects irrespective of VM count (a third job fails immediately with `ci.slots_exhausted`
-//! so it waits upstream).
+//! a root (`euid 0`) controller spawning jobs exclusively as the dedicated unprivileged `ci-runner`
+//! (UID 503) account, with fixed two host-wide slots across all projects irrespective of VM count
+//! (a third job fails immediately with `ci.slots_exhausted` so it waits upstream).
+//!
+//! # Security Boundaries & Limits
+//!
+//! - **Single unprivileged account (`ci-runner`, UID 503):** No additional accounts are created.
+//!   Because both host-wide slots execute as UID 503, there is **no OS security boundary or
+//!   isolation between concurrent jobs** on the same host. Per-job `work`, `home`, `tmp`, `cache`,
+//!   and staged `runner` directories prevent accidental workspace/cache/diagnostic collisions only;
+//!   bare-host execution is strictly restricted to trusted workloads on a dedicated trusted host.
+//! - **Secret exposure limits:** The one-use JIT configuration is handed from the root controller
+//!   to the bootstrap entrypoint solely over an anonymous stdin pipe (never in `argv`, initial
+//!   bootstrap `envp`, logs, or durable Orbit files). However, GitHub Actions Runner 2.339.0 reads
+//!   `ACTIONS_RUNNER_INPUT_JITCONFIG` from the environment, so once exported by the bootstrap
+//!   before `exec`, it resides in the runner child's `envp` until the runner clears it and is
+//!   subject to same-UID 503 visibility on the host.
+//! - **Disabled / fail-closed production bootstrap:** Production macOS Runner 2.339.0 bootstrap has
+//!   not been verified on Apple Silicon macOS hardware yet. Actual macOS activation has no runtime
+//!   wiring AND [`SystemHost::verify_production_bootstrap`] fails closed unconditionally.
 //!
 //! This module owns no shared wire types, no Incus identity, and no secondary scheduler or GitHub
-//! registration. Central integration constructs [`JobAssignment`] by borrowing the common wire
-//! subset (`order_id`, `run_id`, `runner_name`, [`ProtectedJitConfig`], [`JobTimeouts`]), calls
-//! [`NativeRunner::execute`], routes `operation.cancel` to [`NativeRunner::cancel_order`], and
-//! runs [`NativeRunner::recover_on_startup`] when the macOS daemon starts.
+//! registration.
 
-// On Linux this module builds only for its offline tests, leaving macOS-only entry points unused.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+// Module is kept disabled with no runtime activation path on macOS and builds for offline tests on Linux.
+#![allow(dead_code, unused_imports)]
 
 mod host;
 mod policy;
@@ -23,13 +37,16 @@ mod system;
 mod tests;
 mod types;
 
-pub use host::{Host, ProcessGroupState, ProcessSignal, SignalOutcome, SpawnSpec, SpawnedProcess};
+pub use host::{
+    Host, HostLock, ProcessGroupState, ProcessSignal, RunnerProcessesState, SignalOutcome,
+    SpawnSpec, SpawnedProcess,
+};
 pub use policy::{
     HostArch, HostOs, HostProfile, HostTrust, NativeExecution, NativeRunnerConfig, RunnerAccount,
     SessionMode,
 };
 pub use runtime::NativeRunner;
-pub use system::{RUNNER_PATH, SystemHost};
+pub use system::{CANONICAL_HOST_LOCK_PATH, RUNNER_PATH, SystemHost};
 pub use types::{
     CancelOutcome, DEFAULT_CLEANUP_TIMEOUT_SECONDS, DEFAULT_JOB_TIMEOUT_SECONDS, HOST_SLOT_COUNT,
     HostSlotSnapshot, JIT_CONFIG_ENV_VAR, JobAssignment, JobDirs, JobOutcome, JobTimeouts,

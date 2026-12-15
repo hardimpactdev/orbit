@@ -4,7 +4,8 @@
 //! This module intentionally defines **no wire `Serialize`/`Deserialize` request or response
 //! types** and **no Incus container/image identity**. The central integration layer owns shared
 //! `orbit_proto` wire contracts and constructs [`JobAssignment`] by borrowing the common
-//! platform-neutral fields (`run_id`, `runner_name`, protected JIT config, and timeouts).
+//! platform-neutral fields (`order_id`, `run_id`, `runner_name`, protected JIT config, and
+//! timeouts).
 
 use std::error::Error;
 use std::fmt;
@@ -17,7 +18,7 @@ use orbit_proto::{ActionError, is_order_id, rpc};
 /// Fixed host-wide native macOS Scale Set slot count across all projects, irrespective of VM count.
 pub const HOST_SLOT_COUNT: usize = 2;
 
-/// Required dedicated unprivileged macOS runner account name.
+/// Required dedicated unprivileged macOS runner account name (no additional accounts are created).
 pub const RUNNER_USER: &str = "ci-runner";
 
 /// Required dedicated unprivileged macOS runner account UID.
@@ -44,15 +45,41 @@ pub const JIT_CONFIG_ENV_VAR: &str = "ACTIONS_RUNNER_INPUT_JITCONFIG";
 
 /// Reference protected root-owned macOS bootstrap script contract.
 ///
-/// The Technician never places the JIT config in `argv`, initial `envp`, or any file on disk.
-/// Instead it writes the single-line JIT config over an anonymous stdin pipe to the verified
-/// root-owned entrypoint, which reads stdin, exports [`JIT_CONFIG_ENV_VAR`], closes stdin, and
-/// `exec`s the pinned runner binary.
+/// The root controller stages a private per-job copy of the pinned root-owned runner bundle into
+/// `ORBIT_CI_RUNNER_DIR` (`<jobs_root>/<slot>/<run_id>/runner`) with absolute executable
+/// `ORBIT_CI_RUNNER_EXEC` (`<runner>/run.sh`). The controller never places the JIT config in
+/// `argv`, initial bootstrap `envp`, or any file on disk; instead it writes the single-line JIT
+/// config over an anonymous stdin pipe to this entrypoint, which reads stdin, exports
+/// [`JIT_CONFIG_ENV_VAR`], closes stdin, changes into the private staged runner directory, and
+/// `exec`s the absolute staged runner executable.
+///
+/// # Secret Exposure Limits
+///
+/// Because GitHub Actions Runner 2.339.0 reads `ACTIONS_RUNNER_INPUT_JITCONFIG` from the process
+/// environment, exporting it places the token in the runner child's `envp` until the runner clears
+/// it. Because both host-wide slots run under UID 503 (`ci-runner`), concurrent jobs share an OS
+/// security boundary and are not isolated from each other.
 pub const MACOS_BOOTSTRAP_CONTRACT: &str = r#"#!/bin/sh
 set -eu
 umask 077
-if [ ! -x ./run.sh ]; then
-    echo "orbit-ci-macos-bootstrap: runner ./run.sh missing or not executable" >&2
+runner_dir="${ORBIT_CI_RUNNER_DIR:?missing ORBIT_CI_RUNNER_DIR}"
+runner_exec="${ORBIT_CI_RUNNER_EXEC:?missing ORBIT_CI_RUNNER_EXEC}"
+case "$runner_dir" in
+    /*) ;;
+    *)
+        echo "orbit-ci-macos-bootstrap: ORBIT_CI_RUNNER_DIR must be absolute" >&2
+        exit 66
+        ;;
+esac
+case "$runner_exec" in
+    "$runner_dir"/*) ;;
+    *)
+        echo "orbit-ci-macos-bootstrap: runner executable outside staged runner dir" >&2
+        exit 66
+        ;;
+esac
+if [ ! -f "$runner_exec" ] || [ ! -x "$runner_exec" ]; then
+    echo "orbit-ci-macos-bootstrap: staged runner executable missing or not executable" >&2
     exit 65
 fi
 IFS= read -r jit_config || [ -n "${jit_config:-}" ]
@@ -62,7 +89,8 @@ if [ -z "${jit_config:-}" ]; then
 fi
 export ACTIONS_RUNNER_INPUT_JITCONFIG="$jit_config"
 unset jit_config
-exec ./run.sh </dev/null
+cd "$runner_dir"
+exec "$runner_exec" </dev/null
 "#;
 
 /// One of the two fixed host-wide native macOS Scale Set slots.
@@ -256,7 +284,7 @@ pub struct JobOutcome {
     pub slot: SlotId,
     /// Exit code of the unprivileged runner process (`0` on normal completion).
     pub exit_code: i64,
-    /// Always `true` on `Ok(JobOutcome)`: a slot is never released until process-group and
+    /// Always `true` on `Ok(JobOutcome)`: a slot is never released until process-group, pipe, and
     /// directory absence are verified.
     pub cleanup_verified: bool,
     /// Bounded, secret-redacted tail of runner stdout and stderr diagnostics.
@@ -291,7 +319,8 @@ pub enum SlotStatus {
         pgid: Option<i32>,
         started_at: DateTime<Utc>,
     },
-    /// Slot had uncertain teardown or crash state and is durably quarantined until verified clear.
+    /// Slot had uncertain teardown, escaped-pipe, or crash state and is durably quarantined until
+    /// positive absence verification clears it.
     Quarantined {
         order_id: Option<String>,
         run_id: Option<String>,
@@ -364,7 +393,10 @@ pub struct StartupRecoveryReport {
     pub slots: [(SlotId, SlotRecoveryOutcome); HOST_SLOT_COUNT],
 }
 
-/// Private per-job directories created strictly under the job's isolated root.
+/// Separate per-job directories created under `<jobs_root>/<slot>/<run_id>` (mode `0700`).
+///
+/// These directories prevent workspace/temp/cache/diagnostic collisions between jobs; they do not
+/// provide OS security isolation between concurrent jobs running under the same UID 503 account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobDirs {
     pub root: PathBuf,
@@ -372,6 +404,8 @@ pub struct JobDirs {
     pub home: PathBuf,
     pub tmp: PathBuf,
     pub cache: PathBuf,
+    /// Private per-job staged copy of the pinned root-owned runner bundle (`runner/run.sh`).
+    pub runner: PathBuf,
 }
 
 /// Typed failure returned by native macOS Scale Set execution, cancellation, or recovery.
@@ -384,15 +418,22 @@ pub enum ScalesetError {
     Disabled,
     /// Host is not explicitly marked trusted for native execution.
     UntrustedHost,
+    /// Production macOS Runner 2.339.0 bootstrap is not verified/supported yet (fail-closed).
+    UnsupportedProductionBootstrap(String),
+    /// Canonical host-wide exclusive lock is already held by another controller instance or cannot
+    /// be acquired safely.
+    HostLockContended(String),
+    /// One-time startup recovery was already executed or jobs have already been admitted.
+    RecoveryRefused(String),
     /// Host OS is not macOS.
     UnsupportedOs(String),
     /// Host architecture is not Apple Silicon ARM64.
     UnsupportedArch(String),
     /// Host is not headless (interactive console session active or console state unreadable).
     NotHeadless(String),
-    /// Dedicated `ci-runner` UID 503 account is missing, misconfigured, or privileged.
+    /// Dedicated `ci-runner` UID 503 account or root controller check failed.
     InvalidRunnerAccount(String),
-    /// Configured runner entrypoint or host installation failed trust verification.
+    /// Configured runner entrypoint, runner source bundle, or jobs path failed trust verification.
     UntrustedRunnerInstall(String),
     /// Both host-wide slots are occupied (active or quarantined); third job waits upstream.
     SlotsFull { active: usize, quarantined: usize },
@@ -411,7 +452,7 @@ pub enum ScalesetError {
         quarantined_slot: Option<SlotId>,
         output_tail: String,
     },
-    /// Runner process failed to start (e.g. spawn error or directory preparation failure).
+    /// Runner process failed to start (e.g. spawn error or directory/staging preparation failure).
     StartupFailed {
         cleanup_verified: bool,
         quarantined_slot: Option<SlotId>,
@@ -423,8 +464,8 @@ pub enum ScalesetError {
         quarantined_slot: Option<SlotId>,
         detail: String,
     },
-    /// Runner finished, but process-group or directory absence could not be verified; slot is
-    /// durably quarantined.
+    /// Runner finished, but process-group, open-pipe, or directory absence could not be verified;
+    /// slot is durably quarantined.
     CleanupUnverified {
         slot: SlotId,
         exit_code: Option<i64>,
@@ -442,6 +483,9 @@ impl ScalesetError {
             Self::InvalidInput(_) => "ci.scaleset_input_invalid",
             Self::Disabled => "ci.macos_native_disabled",
             Self::UntrustedHost => "ci.macos_untrusted_host",
+            Self::UnsupportedProductionBootstrap(_) => "ci.macos_bootstrap_unsupported",
+            Self::HostLockContended(_) => "ci.scaleset_lock_held",
+            Self::RecoveryRefused(_) => "ci.scaleset_recovery_refused",
             Self::UnsupportedOs(_) => "ci.macos_unsupported_host",
             Self::UnsupportedArch(_) => "ci.macos_unsupported_arch",
             Self::NotHeadless(_) => "ci.macos_not_headless",
@@ -508,6 +552,9 @@ impl ScalesetError {
             Self::InvalidInput(_)
             | Self::Disabled
             | Self::UntrustedHost
+            | Self::UnsupportedProductionBootstrap(_)
+            | Self::HostLockContended(_)
+            | Self::RecoveryRefused(_)
             | Self::UnsupportedOs(_)
             | Self::UnsupportedArch(_)
             | Self::NotHeadless(_)
@@ -571,6 +618,21 @@ impl fmt::Display for ScalesetError {
             Self::UntrustedHost => {
                 f.write_str("native macOS CI Scale Set runner requires a trusted host")
             }
+            Self::UnsupportedProductionBootstrap(detail) => {
+                write!(
+                    f,
+                    "native macOS CI runner production bootstrap unsupported: {detail}"
+                )
+            }
+            Self::HostLockContended(detail) => {
+                write!(
+                    f,
+                    "canonical host-wide CI runner lock unavailable: {detail}"
+                )
+            }
+            Self::RecoveryRefused(detail) => {
+                write!(f, "CI runner startup recovery refused: {detail}")
+            }
             Self::UnsupportedOs(os) => {
                 write!(f, "native macOS CI runner requires macOS host (found {os})")
             }
@@ -589,7 +651,7 @@ impl fmt::Display for ScalesetError {
             Self::InvalidRunnerAccount(detail) => {
                 write!(
                     f,
-                    "native macOS CI runner requires dedicated {RUNNER_USER} UID {RUNNER_UID}: {detail}"
+                    "native macOS CI runner requires root controller and dedicated {RUNNER_USER} UID {RUNNER_UID}: {detail}"
                 )
             }
             Self::UntrustedRunnerInstall(detail) => {

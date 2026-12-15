@@ -1,4 +1,5 @@
-//! Disabled-by-default admission policy for trusted headless ARM64 macOS `ci-runner` (UID 503).
+//! Disabled-by-default admission policy for trusted headless ARM64 macOS root controller +
+//! `ci-runner` (UID 503) jobs.
 
 use std::path::PathBuf;
 
@@ -55,7 +56,7 @@ pub struct HostProfile {
     pub os: HostOs,
     pub arch: HostArch,
     pub session: SessionMode,
-    /// Current effective UID of the Technician process (`0` for root LaunchDaemon).
+    /// Current effective UID of the Technician controller process (must be `0`, root LaunchDaemon).
     pub effective_uid: u32,
     /// Stable per-boot identifier (e.g. `kern.bootsessionuuid` on macOS) used during crash
     /// recovery to distinguish live same-boot PGIDs from dead previous-boot PGIDs.
@@ -85,10 +86,14 @@ pub struct NativeRunnerConfig {
     pub trust: HostTrust,
     /// Configured `primary_user` of the Mac, if any; `ci-runner` must never alias it.
     pub primary_user: Option<String>,
-    /// Verified root-owned entrypoint that reads the one-use JIT config from stdin and execs the
-    /// pinned GitHub Actions runner binary without placing secrets in `argv` or initial `envp`.
+    /// Verified root-owned bootstrap entrypoint that reads the one-use JIT config from stdin and
+    /// execs the job's privately staged absolute runner executable.
     pub runner_entrypoint: PathBuf,
-    /// Root directory under which per-slot, per-job private `work`/`home`/`tmp`/`cache` folders
+    /// Pinned, read-only, root-owned runner bundle directory (containing `run.sh`) copied into a
+    /// private per-job directory before each run. Never executed directly as a shared writable
+    /// install.
+    pub runner_source_dir: PathBuf,
+    /// Root directory under which per-slot, per-job `work`/`home`/`tmp`/`cache`/`runner` folders
     /// are created and removed.
     pub jobs_root: PathBuf,
     /// Admissible execution and cleanup timeout bounds.
@@ -102,6 +107,7 @@ impl Default for NativeRunnerConfig {
             trust: HostTrust::Untrusted,
             primary_user: None,
             runner_entrypoint: PathBuf::from("/usr/local/libexec/orbit-ci-macos-bootstrap"),
+            runner_source_dir: PathBuf::from("/usr/local/share/orbit-ci-macos-runner/2.339.0"),
             jobs_root: PathBuf::from("/Library/Application Support/Orbit/agent/scaleset-jobs"),
             timeout_bounds: TimeoutBounds::default(),
         }
@@ -112,7 +118,8 @@ impl Default for NativeRunnerConfig {
 ///
 /// # Errors
 ///
-/// Denies execution when disabled, untrusted, or when `primary_user` aliases [`RUNNER_USER`].
+/// Denies execution when disabled, untrusted, when `primary_user` aliases [`RUNNER_USER`], or when
+/// required paths are not absolute.
 pub fn verify_config(config: &NativeRunnerConfig) -> Result<(), ScalesetError> {
     if config.execution != NativeExecution::Enabled {
         return Err(ScalesetError::Disabled);
@@ -139,16 +146,22 @@ pub fn verify_config(config: &NativeRunnerConfig) -> Result<(), ScalesetError> {
             "runner_entrypoint must be an absolute path".into(),
         ));
     }
+    if !config.runner_source_dir.is_absolute() {
+        return Err(ScalesetError::UntrustedRunnerInstall(
+            "runner_source_dir must be an absolute path".into(),
+        ));
+    }
     Ok(())
 }
 
-/// Verifies that the probed host is a headless ARM64 macOS host capable of running strictly as
-/// `ci-runner` UID 503.
+/// Verifies that the probed host is a headless ARM64 macOS host running under a root (`euid 0`)
+/// controller so jobs can drop privileges to `ci-runner` (UID 503) without sharing the controller's
+/// UID.
 ///
 /// # Errors
 ///
 /// Denies any non-macOS OS, non-ARM64 architecture, interactive/unknown console session, or
-/// daemon UID that cannot safely run as UID 503.
+/// non-root controller UID (including UID 503).
 pub fn verify_host_profile(profile: &HostProfile) -> Result<(), ScalesetError> {
     match &profile.os {
         HostOs::MacOs => {}
@@ -171,9 +184,9 @@ pub fn verify_host_profile(profile: &HostProfile) -> Result<(), ScalesetError> {
             )));
         }
     }
-    if profile.effective_uid != 0 && profile.effective_uid != RUNNER_UID {
+    if profile.effective_uid != 0 {
         return Err(ScalesetError::InvalidRunnerAccount(format!(
-            "agent effective uid {} cannot drop privileges to {RUNNER_USER} uid {RUNNER_UID}",
+            "controller effective uid {} must be root (0) to isolate controller state from {RUNNER_USER} uid {RUNNER_UID}",
             profile.effective_uid
         )));
     }

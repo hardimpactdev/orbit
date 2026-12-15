@@ -1,29 +1,39 @@
 //! Real Unix/macOS [`Host`] implementation and shared local subprocess/filesystem primitives.
 //!
-//! All process-group spawning, signal delivery, privilege dropping, private directory creation,
-//! symlink-safe recursive cleanup, and process-group inspection live here. Offline tests inject
-//! a test [`Host`] that reuses the exact local Unix subprocess and directory helpers without
+//! All canonical host-wide locking, process-group spawning, signal delivery, privilege dropping,
+//! descriptor-relative `O_NOFOLLOW` directory setup/staging/cleanup, and process-group inspection
+//! live here. Offline tests inject a test [`Host`] that reuses these exact Unix primitives without
 //! requiring macOS hardware or root privileges.
 
-use std::ffi::{CStr, CString};
-use std::fs::{self, DirBuilder};
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::{self, File};
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
 
 use super::host::{
-    Host, ProcessGroupState, ProcessSignal, SignalOutcome, SpawnSpec, SpawnedProcess,
+    Host, HostLock, ProcessGroupState, ProcessSignal, RunnerProcessesState, SignalOutcome,
+    SpawnSpec, SpawnedProcess,
 };
 use super::policy::{HostArch, HostOs, HostProfile, RunnerAccount, SessionMode};
-use super::types::{JobDirs, SlotId};
+use super::types::{JobDirs, RUNNER_UID, SlotId};
 
 /// Standard non-secret `PATH` for native macOS CI runner execution.
 pub const RUNNER_PATH: &str =
     "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Canonical root-owned host-wide exclusive lock file on macOS (resolved through real `/private/var/run`
+/// with zero symlinks), independent of any controller's `state_dir`.
+pub const CANONICAL_HOST_LOCK_PATH: &str = "/private/var/run/orbit-ci-scaleset.lock";
+
+/// Maximum directory nesting depth permitted during runner bundle verification, staging, and cleanup.
+const MAX_TREE_DEPTH: usize = 32;
 
 /// Production [`Host`] backed by real macOS/Unix syscalls.
 #[derive(Debug, Clone, Copy, Default)]
@@ -38,6 +48,23 @@ impl SystemHost {
 }
 
 impl Host for SystemHost {
+    fn acquire_host_lock(&self) -> Result<HostLock, String> {
+        if effective_uid() != 0 {
+            return Err(format!(
+                "native macOS scaleset controller requires root (euid 0), found euid {}",
+                effective_uid()
+            ));
+        }
+        acquire_local_host_lock(Path::new(CANONICAL_HOST_LOCK_PATH), true)
+    }
+
+    fn verify_production_bootstrap(&self) -> Result<(), String> {
+        Err(
+            "official GitHub Actions Runner 2.339.0 macOS arm64 bootstrap is unverified on real macOS hardware and remains fail-closed"
+                .into(),
+        )
+    }
+
     fn probe_host(&self) -> Result<HostProfile, String> {
         let os = if cfg!(target_os = "macos") {
             HostOs::MacOs
@@ -66,7 +93,24 @@ impl Host for SystemHost {
     }
 
     fn verify_runner_entrypoint(&self, path: &Path) -> Result<PathBuf, String> {
-        verify_local_entrypoint(path, effective_uid() == 0)
+        if effective_uid() != 0 {
+            return Err("root controller required to verify production runner entrypoint".into());
+        }
+        verify_local_entrypoint(path, true)
+    }
+
+    fn verify_runner_source(&self, source_dir: &Path) -> Result<PathBuf, String> {
+        if effective_uid() != 0 {
+            return Err("root controller required to verify production runner source".into());
+        }
+        verify_local_runner_source(source_dir, true)
+    }
+
+    fn verify_jobs_root(&self, jobs_root: &Path) -> Result<(), String> {
+        if effective_uid() != 0 {
+            return Err("root controller required to verify production jobs root".into());
+        }
+        verify_local_jobs_root(jobs_root, true)
     }
 
     fn prepare_job_dirs(
@@ -74,14 +118,49 @@ impl Host for SystemHost {
         jobs_root: &Path,
         slot: SlotId,
         run_id: &str,
+        runner_source_dir: &Path,
         account: &RunnerAccount,
     ) -> Result<JobDirs, String> {
-        let chown_to = (effective_uid() == 0).then_some((account.uid, account.gid));
-        prepare_local_job_dirs(jobs_root, slot, run_id, chown_to)
+        if effective_uid() != 0 {
+            return Err("root controller required to prepare production job directories".into());
+        }
+        if account.uid != RUNNER_UID {
+            return Err(format!(
+                "refusing to prepare job directories for uid {} (expected {RUNNER_UID})",
+                account.uid
+            ));
+        }
+        prepare_local_job_dirs(
+            jobs_root,
+            slot,
+            run_id,
+            runner_source_dir,
+            Some((account.uid, account.gid)),
+            true,
+        )
     }
 
     fn spawn_runner(&self, spec: &SpawnSpec) -> io::Result<SpawnedProcess> {
-        spawn_local_unix_runner(spec, effective_uid() == 0)
+        if effective_uid() != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "native macOS scaleset controller requires root (euid 0) to drop privileges",
+            ));
+        }
+        if spec.account.uid != RUNNER_UID {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to spawn native macOS CI job as uid {} (expected {RUNNER_UID})",
+                    spec.account.uid
+                ),
+            ));
+        }
+        spawn_local_unix_runner(spec, true)
+    }
+
+    fn process_start_time(&self, pid: u32) -> Option<u64> {
+        local_process_start_time(pid)
     }
 
     fn signal_process_group(
@@ -92,16 +171,38 @@ impl Host for SystemHost {
         signal_local_pgid(pgid, signal)
     }
 
-    fn inspect_process_group(&self, pgid: i32, expected_uid: u32) -> ProcessGroupState {
-        inspect_local_pgid(pgid, expected_uid)
+    fn inspect_process_group_live(
+        &self,
+        pgid: i32,
+        leader_pid: u32,
+        expected_uid: u32,
+    ) -> ProcessGroupState {
+        inspect_local_pgid_live(pgid, leader_pid, expected_uid)
+    }
+
+    fn inspect_process_group(
+        &self,
+        pgid: i32,
+        expected_uid: u32,
+        expected_leader: Option<(u32, u64)>,
+    ) -> ProcessGroupState {
+        inspect_local_pgid(pgid, expected_uid, expected_leader)
+    }
+
+    fn inspect_runner_processes(&self, expected_uid: u32) -> RunnerProcessesState {
+        inspect_local_runner_processes(expected_uid)
     }
 
     fn remove_job_dir(&self, path: &Path) -> Result<(), String> {
-        remove_local_job_dir(path)
+        remove_local_job_dir(path, effective_uid() == 0)
     }
 
     fn path_exists(&self, path: &Path) -> Result<bool, String> {
-        local_path_exists(path)
+        local_path_exists(path, effective_uid() == 0)
+    }
+
+    fn slot_dir_is_empty(&self, jobs_root: &Path, slot: SlotId) -> Result<bool, String> {
+        local_slot_dir_is_empty(jobs_root, slot, effective_uid() == 0)
     }
 }
 
@@ -110,6 +211,89 @@ impl Host for SystemHost {
 pub(crate) fn effective_uid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and always succeeds.
     unsafe { libc::geteuid() }
+}
+
+/// Acquires an exclusive non-blocking `flock` on `lock_path` using descriptor-relative
+/// `O_NOFOLLOW` parent traversal and inode identity verification.
+pub(crate) fn acquire_local_host_lock(
+    lock_path: &Path,
+    require_root_owned: bool,
+) -> Result<HostLock, String> {
+    if !lock_path.is_absolute() {
+        return Err("host lock path must be absolute".into());
+    }
+    let parent = lock_path
+        .parent()
+        .ok_or_else(|| "host lock path has no parent directory".to_owned())?;
+    let file_name = lock_path
+        .file_name()
+        .ok_or_else(|| "host lock path has no file name".to_owned())?;
+    let file_cstr = os_str_to_cstring(file_name)?;
+
+    let parent_fd = open_verified_dir_chain(parent, require_root_owned, true)?;
+    let flags = libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `parent_fd` is a valid open directory fd, `file_cstr` is NUL-terminated, and mode
+    // is passed as `c_uint` per C variadic promotion rules on both Linux and Darwin.
+    let raw_fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            file_cstr.as_ptr(),
+            flags,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(format!(
+            "open host lock {}: {}",
+            lock_path.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `raw_fd >= 0` was just created by `openat` and is uniquely owned here.
+    let lock_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let fd_stat = fstat_fd(lock_fd.as_raw_fd())
+        .map_err(|err| format!("fstat host lock {}: {err}", lock_path.display()))?;
+    if (fd_stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!(
+            "host lock {} is not a regular file",
+            lock_path.display()
+        ));
+    }
+    if require_root_owned && fd_stat.st_uid != 0 {
+        return Err(format!(
+            "host lock {} must be owned by root (found uid {})",
+            lock_path.display(),
+            fd_stat.st_uid
+        ));
+    }
+    fchmod_fd(lock_fd.as_raw_fd(), 0o600)
+        .map_err(|err| format!("fchmod host lock {}: {err}", lock_path.display()))?;
+
+    // SAFETY: `lock_fd` is a valid open file descriptor.
+    let flock_rc = unsafe { libc::flock(lock_fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if flock_rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Err(format!(
+                "exclusive host-wide lock {} is already held by another controller",
+                lock_path.display()
+            ));
+        }
+        return Err(format!("flock {}: {err}", lock_path.display()));
+    }
+
+    // Verify the locked inode is still the exact directory entry at `lock_path` (no unlink race).
+    let path_stat = fstatat_nofollow(parent_fd.as_raw_fd(), &file_cstr)
+        .map_err(|err| format!("verify locked inode {}: {err}", lock_path.display()))?;
+    if path_stat.st_dev != fd_stat.st_dev || path_stat.st_ino != fd_stat.st_ino {
+        return Err(format!(
+            "host lock {} changed inode during lock acquisition",
+            lock_path.display()
+        ));
+    }
+
+    let file = File::from(lock_fd);
+    Ok(HostLock::new(file, lock_path.to_path_buf()))
 }
 
 /// Probes whether `/dev/console` indicates a headless macOS host (owned by root, UID 0).
@@ -181,7 +365,7 @@ fn macos_boot_session_uuid() -> Result<String, String> {
             io::Error::last_os_error()
         ));
     }
-    let bytes = &buf[..len];
+    let bytes = &buf[..len.min(buf.len())];
     let nul = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let uuid = std::str::from_utf8(&bytes[..nul])
         .map_err(|_| "kern.bootsessionuuid is not valid UTF-8")?
@@ -354,10 +538,264 @@ fn user_groups(login: &CString, base_gid: u32) -> Result<Vec<u32>, String> {
     }
 }
 
-/// Verifies that `path` is a regular, non-symlink, executable, non-group/world-writable file.
+// ---------------------------------------------------------------------------
+// Descriptor-relative O_NOFOLLOW filesystem primitives (zero path-following)
+// ---------------------------------------------------------------------------
+
+fn os_str_to_cstring(name: &OsStr) -> Result<CString, String> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.contains(&b'/') {
+        return Err("invalid path component".into());
+    }
+    CString::new(bytes).map_err(|_| "path component contains NUL byte".into())
+}
+
+fn path_segments(path: &Path) -> Result<Vec<CString>, String> {
+    if !path.is_absolute() {
+        return Err(format!("path {} must be absolute", path.display()));
+    }
+    let mut segs = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(seg) => segs.push(os_str_to_cstring(seg)?),
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "path {} must be canonical without '.' or '..' components",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(segs)
+}
+
+fn open_root_dir() -> Result<OwnedFd, String> {
+    // SAFETY: opening `"/"` with read-only directory flags; NUL-terminated literal.
+    let fd = unsafe {
+        libc::open(
+            c"/".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!("open /: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: `fd >= 0` was just returned by `open`.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_dir_at_nofollow(parent_fd: RawFd, name: &CStr) -> io::Result<OwnedFd> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `parent_fd` is a valid directory fd and `name` is NUL-terminated.
+    let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd >= 0` was just returned by `openat`.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
+    let mut st = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `st` is valid writable storage for `fstat`.
+    let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` returned 0 and initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+fn fstatat_nofollow(dir_fd: RawFd, name: &CStr) -> io::Result<libc::stat> {
+    let mut st = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `st` is valid writable storage and `name` is NUL-terminated.
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstatat` returned 0 and initialized `st`.
+    Ok(unsafe { st.assume_init() })
+}
+
+fn fchmod_fd(fd: RawFd, mode: u32) -> io::Result<()> {
+    // SAFETY: `fd` is a valid open file descriptor.
+    let rc = unsafe { libc::fchmod(fd, mode as libc::mode_t) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn fchown_fd(fd: RawFd, uid: u32, gid: u32) -> io::Result<()> {
+    // SAFETY: `fd` is a valid open file descriptor.
+    let rc = unsafe { libc::fchown(fd, uid as libc::uid_t, gid as libc::gid_t) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn mode_bits(mode: libc::mode_t) -> u32 {
+    u32::from(mode) & 0o7777
+}
+
+#[cfg(not(target_os = "macos"))]
+#[inline]
+fn mode_bits(mode: libc::mode_t) -> u32 {
+    mode & 0o7777
+}
+
+fn verify_dir_stat(
+    st: &libc::stat,
+    display_path: &Path,
+    require_root_owned: bool,
+    strict_leaf_perms: bool,
+) -> Result<(), String> {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(format!("{} is not a directory", display_path.display()));
+    }
+    let mode = mode_bits(st.st_mode);
+    if require_root_owned {
+        if st.st_uid != 0 {
+            return Err(format!(
+                "directory {} must be owned by root (found uid {})",
+                display_path.display(),
+                st.st_uid
+            ));
+        }
+        if mode & 0o022 != 0 {
+            return Err(format!(
+                "directory {} must not be group- or world-writable (mode {:04o})",
+                display_path.display(),
+                mode
+            ));
+        }
+    } else if (strict_leaf_perms || (mode & 0o1000 == 0)) && (mode & 0o022 != 0) {
+        return Err(format!(
+            "directory {} must not be group- or world-writable (mode {:04o})",
+            display_path.display(),
+            mode
+        ));
+    }
+    Ok(())
+}
+
+/// Walks every directory component of `path` from `/` using `O_NOFOLLOW | O_DIRECTORY`, refusing
+/// symlinks, non-directories, and unsafe ancestor permissions/ownership.
+fn open_verified_dir_chain(
+    path: &Path,
+    require_root_owned: bool,
+    strict_leaf_perms: bool,
+) -> Result<OwnedFd, String> {
+    match open_verified_dir_chain_opt(path, require_root_owned, strict_leaf_perms)? {
+        Some(fd) => Ok(fd),
+        None => Err(format!("directory {} does not exist", path.display())),
+    }
+}
+
+/// Like [`open_verified_dir_chain`], returning `Ok(None)` when any component is absent (`ENOENT`).
+fn open_verified_dir_chain_opt(
+    path: &Path,
+    require_root_owned: bool,
+    strict_leaf_perms: bool,
+) -> Result<Option<OwnedFd>, String> {
+    let segs = path_segments(path)?;
+    let mut cur = open_root_dir()?;
+    let mut built = PathBuf::from("/");
+    let last_idx = segs.len().saturating_sub(1);
+
+    for (idx, seg) in segs.iter().enumerate() {
+        built.push(OsStr::from_bytes(seg.as_bytes()));
+        let next = match open_dir_at_nofollow(cur.as_raw_fd(), seg) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+                return Err(format!(
+                    "refusing symlink or non-directory ancestor {}",
+                    built.display()
+                ));
+            }
+            Err(err) => return Err(format!("open directory {}: {err}", built.display())),
+        };
+        let st = fstat_fd(next.as_raw_fd())
+            .map_err(|err| format!("fstat {}: {err}", built.display()))?;
+        verify_dir_stat(
+            &st,
+            &built,
+            require_root_owned,
+            strict_leaf_perms && idx == last_idx,
+        )?;
+        cur = next;
+    }
+    Ok(Some(cur))
+}
+
+/// Walks `path` from `/` using `O_NOFOLLOW | O_DIRECTORY`, creating missing trailing directories
+/// via `mkdirat` + `openat(O_NOFOLLOW | O_DIRECTORY)` + `fchmod`, while enforcing ownership and
+/// non-symlink invariants on every component.
+fn ensure_verified_dir_chain(
+    path: &Path,
+    create_mode: u32,
+    require_root_owned: bool,
+) -> Result<OwnedFd, String> {
+    let segs = path_segments(path)?;
+    let mut cur = open_root_dir()?;
+    let mut built = PathBuf::from("/");
+    let last_idx = segs.len().saturating_sub(1);
+
+    for (idx, seg) in segs.iter().enumerate() {
+        built.push(OsStr::from_bytes(seg.as_bytes()));
+        let next = match open_dir_at_nofollow(cur.as_raw_fd(), seg) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // SAFETY: `cur` is a valid open directory fd and `seg` is NUL-terminated.
+                let rc = unsafe {
+                    libc::mkdirat(cur.as_raw_fd(), seg.as_ptr(), create_mode as libc::mode_t)
+                };
+                if rc != 0 {
+                    let mk_err = io::Error::last_os_error();
+                    if mk_err.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(format!("mkdirat {}: {mk_err}", built.display()));
+                    }
+                }
+                let fd = open_dir_at_nofollow(cur.as_raw_fd(), seg)
+                    .map_err(|e| format!("open created directory {}: {e}", built.display()))?;
+                fchmod_fd(fd.as_raw_fd(), create_mode)
+                    .map_err(|e| format!("fchmod {}: {e}", built.display()))?;
+                fd
+            }
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+                return Err(format!(
+                    "refusing symlink or non-directory {}",
+                    built.display()
+                ));
+            }
+            Err(err) => return Err(format!("open directory {}: {err}", built.display())),
+        };
+        let st = fstat_fd(next.as_raw_fd())
+            .map_err(|err| format!("fstat {}: {err}", built.display()))?;
+        verify_dir_stat(&st, &built, require_root_owned, idx == last_idx)?;
+        cur = next;
+    }
+    Ok(cur)
+}
+
+/// Verifies via descriptor-relative `O_NOFOLLOW` traversal that `path` and all of its ancestors
+/// are trusted non-symlink directories, and that `path` itself is a regular, executable,
+/// non-group/world-writable, non-setuid/setgid file.
 ///
-/// When `require_root_owner` is true (root LaunchDaemon on macOS), also requires the entrypoint
-/// and its parent directory to be owned by root (`uid == 0`).
+/// When `require_root_owner` is true (root LaunchDaemon on macOS), also requires every ancestor
+/// and the entrypoint itself to be owned by root (`uid == 0`).
 pub(crate) fn verify_local_entrypoint(
     path: &Path,
     require_root_owner: bool,
@@ -365,134 +803,545 @@ pub(crate) fn verify_local_entrypoint(
     if !path.is_absolute() {
         return Err("runner entrypoint must be an absolute path".into());
     }
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| format!("stat runner entrypoint {}: {err}", path.display()))?;
-    if meta.file_type().is_symlink() {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "runner entrypoint must have a parent directory".to_owned())?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "runner entrypoint must name a file".to_owned())?;
+    let file_cstr = os_str_to_cstring(file_name)?;
+
+    let parent_fd = open_verified_dir_chain(parent, require_root_owner, true)?;
+    // SAFETY: `parent_fd` is a valid directory fd and `file_cstr` is NUL-terminated.
+    let raw_fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            file_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(format!(
+                "runner entrypoint {} must not be a symlink",
+                path.display()
+            ));
+        }
+        return Err(format!("open runner entrypoint {}: {err}", path.display()));
+    }
+    // SAFETY: `raw_fd >= 0` was just opened by `openat`.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let st = fstat_fd(fd.as_raw_fd())
+        .map_err(|err| format!("fstat runner entrypoint {}: {err}", path.display()))?;
+    verify_executable_file_stat(&st, path, require_root_owner)?;
+    Ok(path.to_path_buf())
+}
+
+fn verify_executable_file_stat(
+    st: &libc::stat,
+    display_path: &Path,
+    require_root_owner: bool,
+) -> Result<(), String> {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(format!(
-            "runner entrypoint {} must not be a symlink",
-            path.display()
+            "runner executable {} must be a regular file",
+            display_path.display()
         ));
     }
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "runner entrypoint {} must be a regular file",
-            path.display()
-        ));
-    }
-    let mode = meta.permissions().mode();
+    let mode = mode_bits(st.st_mode);
     if mode & 0o111 == 0 {
         return Err(format!(
-            "runner entrypoint {} is not executable",
-            path.display()
+            "runner executable {} is not executable",
+            display_path.display()
         ));
     }
     if mode & 0o022 != 0 {
         return Err(format!(
-            "runner entrypoint {} must not be group- or world-writable (mode {:04o})",
-            path.display(),
-            mode & 0o7777
+            "runner executable {} must not be group- or world-writable (mode {:04o})",
+            display_path.display(),
+            mode
         ));
     }
-    if require_root_owner && meta.uid() != 0 {
+    if mode & 0o6000 != 0 {
         return Err(format!(
-            "runner entrypoint {} must be owned by root (found uid {})",
-            path.display(),
-            meta.uid()
+            "runner executable {} must not have setuid/setgid bits (mode {:04o})",
+            display_path.display(),
+            mode
         ));
     }
-    if let Some(parent) = path.parent() {
-        let parent_meta = fs::symlink_metadata(parent)
-            .map_err(|err| format!("stat entrypoint parent {}: {err}", parent.display()))?;
-        let parent_mode = parent_meta.permissions().mode();
-        if parent_mode & 0o022 != 0 {
-            return Err(format!(
-                "runner entrypoint parent {} must not be group- or world-writable (mode {:04o})",
-                parent.display(),
-                parent_mode & 0o7777
-            ));
-        }
-        if require_root_owner && parent_meta.uid() != 0 {
-            return Err(format!(
-                "runner entrypoint parent {} must be owned by root (found uid {})",
-                parent.display(),
-                parent_meta.uid()
-            ));
-        }
+    if require_root_owner && st.st_uid != 0 {
+        return Err(format!(
+            "runner executable {} must be owned by root (found uid {})",
+            display_path.display(),
+            st.st_uid
+        ));
     }
-    Ok(path.to_path_buf())
+    Ok(())
 }
 
-/// Creates fresh private `0700` `work`/`home`/`tmp`/`cache` directories under
-/// `<jobs_root>/<slot>/<run_id>`, refusing symlinks and pre-existing job directories.
+/// Verifies via descriptor-relative `O_NOFOLLOW` traversal that `jobs_root` and every existing
+/// ancestor from `/` are real non-symlink directories with safe ownership and permissions.
+pub(crate) fn verify_local_jobs_root(
+    jobs_root: &Path,
+    require_root_owned: bool,
+) -> Result<(), String> {
+    let _ = open_verified_dir_chain_opt(jobs_root, require_root_owned, true)?;
+    Ok(())
+}
+
+/// Verifies via descriptor-relative `O_NOFOLLOW` traversal that `source_dir` is a pinned,
+/// non-symlink, non-group/world-writable runner bundle directory containing a valid executable
+/// `run.sh` and containing no symlinks, special files, or group/world-writable entries.
+pub(crate) fn verify_local_runner_source(
+    source_dir: &Path,
+    require_root_owner: bool,
+) -> Result<PathBuf, String> {
+    let dir_fd = open_verified_dir_chain(source_dir, require_root_owner, true)?;
+    let run_sh = source_dir.join("run.sh");
+    // SAFETY: `dir_fd` is a valid open directory fd and `c"run.sh"` is NUL-terminated.
+    let raw_run = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c"run.sh".as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_run < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(format!(
+                "runner source {} must not be a symlink",
+                run_sh.display()
+            ));
+        }
+        return Err(format!("open runner source {}: {err}", run_sh.display()));
+    }
+    // SAFETY: `raw_run >= 0` was just returned by `openat`.
+    let run_fd = unsafe { OwnedFd::from_raw_fd(raw_run) };
+    let run_st =
+        fstat_fd(run_fd.as_raw_fd()).map_err(|err| format!("fstat {}: {err}", run_sh.display()))?;
+    verify_executable_file_stat(&run_st, &run_sh, require_root_owner)?;
+
+    audit_source_tree_nofollow(dir_fd.as_raw_fd(), source_dir, require_root_owner, 0)?;
+    Ok(source_dir.to_path_buf())
+}
+
+fn audit_source_tree_nofollow(
+    dir_fd: RawFd,
+    display_dir: &Path,
+    require_root_owner: bool,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(format!(
+            "runner source {} exceeds maximum directory depth {MAX_TREE_DEPTH}",
+            display_dir.display()
+        ));
+    }
+    let names = read_dir_entry_names(dir_fd)
+        .map_err(|err| format!("read runner source {}: {err}", display_dir.display()))?;
+    for name in names {
+        let child_display = display_dir.join(OsStr::from_bytes(name.as_bytes()));
+        let st = fstatat_nofollow(dir_fd, &name)
+            .map_err(|err| format!("fstatat {}: {err}", child_display.display()))?;
+        let ftype = st.st_mode & libc::S_IFMT;
+        let mode = mode_bits(st.st_mode);
+        if mode & 0o022 != 0 {
+            return Err(format!(
+                "runner source entry {} must not be group- or world-writable (mode {:04o})",
+                child_display.display(),
+                mode
+            ));
+        }
+        if mode & 0o6000 != 0 {
+            return Err(format!(
+                "runner source entry {} must not have setuid/setgid bits (mode {:04o})",
+                child_display.display(),
+                mode
+            ));
+        }
+        if require_root_owner && st.st_uid != 0 {
+            return Err(format!(
+                "runner source entry {} must be owned by root (found uid {})",
+                child_display.display(),
+                st.st_uid
+            ));
+        }
+        match ftype {
+            libc::S_IFREG => {}
+            libc::S_IFDIR => {
+                let sub_fd = open_dir_at_nofollow(dir_fd, &name)
+                    .map_err(|err| format!("open {}: {err}", child_display.display()))?;
+                audit_source_tree_nofollow(
+                    sub_fd.as_raw_fd(),
+                    &child_display,
+                    require_root_owner,
+                    depth + 1,
+                )?;
+            }
+            libc::S_IFLNK => {
+                return Err(format!(
+                    "runner source {} must not contain symlinks",
+                    child_display.display()
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "runner source {} contains unsupported non-regular entry",
+                    child_display.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Creates fresh `0700` `work`/`home`/`tmp`/`cache`/`runner` directories under
+/// `<jobs_root>/<slot>/<run_id>` using descriptor-relative `O_NOFOLLOW` operations, stages a
+/// private per-job copy of `runner_source_dir` into `runner`, and applies `fchown` strictly on
+/// open descriptors after staging completes.
 pub(crate) fn prepare_local_job_dirs(
     jobs_root: &Path,
     slot: SlotId,
     run_id: &str,
+    runner_source_dir: &Path,
     chown_to: Option<(u32, u32)>,
+    require_root_owned: bool,
 ) -> Result<JobDirs, String> {
-    if !jobs_root.is_absolute() {
-        return Err("jobs_root must be absolute".into());
-    }
     let traversal_mode = if chown_to.is_some() { 0o711 } else { 0o700 };
-    ensure_real_dir(jobs_root, traversal_mode)?;
+    let jobs_fd = ensure_verified_dir_chain(jobs_root, traversal_mode, require_root_owned)?;
 
-    let slot_dir = jobs_root.join(slot.label());
-    ensure_real_dir(&slot_dir, traversal_mode)?;
+    let slot_name = CString::new(slot.label()).map_err(|_| "invalid slot label")?;
+    let slot_dir_path = jobs_root.join(slot.label());
+    let slot_fd = ensure_dir_at_nofollow(
+        jobs_fd.as_raw_fd(),
+        &slot_name,
+        &slot_dir_path,
+        traversal_mode,
+        require_root_owned,
+    )?;
 
-    let root = slot_dir.join(run_id);
-    // Atomic single-level create: refuses pre-existing directory or symlink at `root`.
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&root)
-        .map_err(|err| format!("create private job dir {}: {err}", root.display()))?;
+    let run_cstr = CString::new(run_id).map_err(|_| "invalid run_id")?;
+    let root = slot_dir_path.join(run_id);
+
+    // Atomic single-level create: refuses pre-existing directory, file, or symlink at `root`.
+    // SAFETY: `slot_fd` is a valid directory fd and `run_cstr` is NUL-terminated.
+    let mk_rc = unsafe { libc::mkdirat(slot_fd.as_raw_fd(), run_cstr.as_ptr(), 0o700) };
+    if mk_rc != 0 {
+        return Err(format!(
+            "create private job dir {}: {}",
+            root.display(),
+            io::Error::last_os_error()
+        ));
+    }
 
     let result = (|| -> Result<JobDirs, String> {
-        let dirs = JobDirs {
+        let root_fd = open_dir_at_nofollow(slot_fd.as_raw_fd(), &run_cstr)
+            .map_err(|err| format!("open private job dir {}: {err}", root.display()))?;
+        let root_st = fstat_fd(root_fd.as_raw_fd())
+            .map_err(|err| format!("fstat private job dir {}: {err}", root.display()))?;
+        if root_st.st_uid != effective_uid() {
+            return Err(format!(
+                "newly created job dir {} has unexpected owner uid {}",
+                root.display(),
+                root_st.st_uid
+            ));
+        }
+        fchmod_fd(root_fd.as_raw_fd(), 0o700)
+            .map_err(|err| format!("fchmod {}: {err}", root.display()))?;
+
+        let work_fd = create_private_subdir_at(root_fd.as_raw_fd(), c"work", &root.join("work"))?;
+        let home_fd = create_private_subdir_at(root_fd.as_raw_fd(), c"home", &root.join("home"))?;
+        let tmp_fd = create_private_subdir_at(root_fd.as_raw_fd(), c"tmp", &root.join("tmp"))?;
+        let cache_fd =
+            create_private_subdir_at(root_fd.as_raw_fd(), c"cache", &root.join("cache"))?;
+        let runner_fd =
+            create_private_subdir_at(root_fd.as_raw_fd(), c"runner", &root.join("runner"))?;
+
+        // Stage a private per-job copy of the pinned runner bundle while `root_fd` is still owned
+        // by the controller (`0700`), before handing ownership to `ci-runner`.
+        let src_fd = open_verified_dir_chain(runner_source_dir, require_root_owned, true)?;
+        stage_runner_tree_nofollow(
+            src_fd.as_raw_fd(),
+            runner_fd.as_raw_fd(),
+            runner_source_dir,
+            chown_to,
+            require_root_owned,
+            0,
+        )?;
+
+        if let Some((uid, gid)) = chown_to {
+            for (fd, label) in [
+                (&work_fd, "work"),
+                (&home_fd, "home"),
+                (&tmp_fd, "tmp"),
+                (&cache_fd, "cache"),
+                (&runner_fd, "runner"),
+                (&root_fd, "root"),
+            ] {
+                fchown_fd(fd.as_raw_fd(), uid, gid)
+                    .map_err(|err| format!("fchown job {label} to {uid}:{gid}: {err}"))?;
+            }
+        }
+
+        Ok(JobDirs {
             work: root.join("work"),
             home: root.join("home"),
             tmp: root.join("tmp"),
             cache: root.join("cache"),
+            runner: root.join("runner"),
             root: root.clone(),
-        };
-        for sub in [&dirs.work, &dirs.home, &dirs.tmp, &dirs.cache] {
-            DirBuilder::new()
-                .mode(0o700)
-                .create(sub)
-                .map_err(|err| format!("create private dir {}: {err}", sub.display()))?;
-        }
-        if let Some((uid, gid)) = chown_to {
-            for dir in [&dirs.root, &dirs.work, &dirs.home, &dirs.tmp, &dirs.cache] {
-                std::os::unix::fs::chown(dir, Some(uid), Some(gid))
-                    .map_err(|err| format!("chown {} to {uid}:{gid}: {err}", dir.display()))?;
-            }
-        }
-        Ok(dirs)
+        })
     })();
 
     if result.is_err() {
-        let _ = remove_local_job_dir(&root);
+        let _ = remove_entry_at_nofollow(slot_fd.as_raw_fd(), &run_cstr, 0);
     }
     result
 }
 
-fn ensure_real_dir(path: &Path, mode: u32) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!("refusing symlink directory {}", path.display()));
+fn ensure_dir_at_nofollow(
+    parent_fd: RawFd,
+    name: &CStr,
+    display_path: &Path,
+    mode: u32,
+    require_root_owned: bool,
+) -> Result<OwnedFd, String> {
+    let fd = match open_dir_at_nofollow(parent_fd, name) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // SAFETY: `parent_fd` is a valid directory fd and `name` is NUL-terminated.
+            let rc = unsafe { libc::mkdirat(parent_fd, name.as_ptr(), mode as libc::mode_t) };
+            if rc != 0 {
+                let mk_err = io::Error::last_os_error();
+                if mk_err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(format!("mkdirat {}: {mk_err}", display_path.display()));
+                }
             }
-            if !meta.file_type().is_dir() {
-                return Err(format!("{} exists and is not a directory", path.display()));
-            }
-            Ok(())
+            open_dir_at_nofollow(parent_fd, name)
+                .map_err(|e| format!("open {}: {e}", display_path.display()))?
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => DirBuilder::new()
-            .recursive(true)
-            .mode(mode)
-            .create(path)
-            .map_err(|e| format!("create {}: {e}", path.display())),
-        Err(err) => Err(format!("stat {}: {err}", path.display())),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+            return Err(format!(
+                "refusing symlink or non-directory {}",
+                display_path.display()
+            ));
+        }
+        Err(err) => return Err(format!("open {}: {err}", display_path.display())),
+    };
+    let st = fstat_fd(fd.as_raw_fd())
+        .map_err(|err| format!("fstat {}: {err}", display_path.display()))?;
+    verify_dir_stat(&st, display_path, require_root_owned, true)?;
+    fchmod_fd(fd.as_raw_fd(), mode)
+        .map_err(|err| format!("fchmod {}: {err}", display_path.display()))?;
+    Ok(fd)
+}
+
+fn create_private_subdir_at(
+    parent_fd: RawFd,
+    name: &CStr,
+    display_path: &Path,
+) -> Result<OwnedFd, String> {
+    // SAFETY: `parent_fd` is a valid directory fd and `name` is NUL-terminated.
+    let rc = unsafe { libc::mkdirat(parent_fd, name.as_ptr(), 0o700) };
+    if rc != 0 {
+        return Err(format!(
+            "mkdirat {}: {}",
+            display_path.display(),
+            io::Error::last_os_error()
+        ));
     }
+    let fd = open_dir_at_nofollow(parent_fd, name)
+        .map_err(|err| format!("open {}: {err}", display_path.display()))?;
+    fchmod_fd(fd.as_raw_fd(), 0o700)
+        .map_err(|err| format!("fchmod {}: {err}", display_path.display()))?;
+    Ok(fd)
+}
+
+fn stage_runner_tree_nofollow(
+    src_dir_fd: RawFd,
+    dst_dir_fd: RawFd,
+    display_src: &Path,
+    chown_to: Option<(u32, u32)>,
+    require_root_owned: bool,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(format!(
+            "runner source {} exceeds maximum staging depth {MAX_TREE_DEPTH}",
+            display_src.display()
+        ));
+    }
+    let names = read_dir_entry_names(src_dir_fd)
+        .map_err(|err| format!("read runner source {}: {err}", display_src.display()))?;
+    for name in names {
+        let child_src = display_src.join(OsStr::from_bytes(name.as_bytes()));
+        let st = fstatat_nofollow(src_dir_fd, &name)
+            .map_err(|err| format!("fstatat {}: {err}", child_src.display()))?;
+        let ftype = st.st_mode & libc::S_IFMT;
+        let mode = mode_bits(st.st_mode);
+        if mode & 0o022 != 0 || mode & 0o6000 != 0 {
+            return Err(format!(
+                "refusing unsafe runner source entry {} (mode {:04o})",
+                child_src.display(),
+                mode
+            ));
+        }
+        if require_root_owned && st.st_uid != 0 {
+            return Err(format!(
+                "runner source entry {} must be owned by root (found uid {})",
+                child_src.display(),
+                st.st_uid
+            ));
+        }
+
+        match ftype {
+            libc::S_IFREG => {
+                // SAFETY: `src_dir_fd` is a valid directory fd and `name` is NUL-terminated.
+                let raw_in = unsafe {
+                    libc::openat(
+                        src_dir_fd,
+                        name.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if raw_in < 0 {
+                    return Err(format!(
+                        "open runner source file {}: {}",
+                        child_src.display(),
+                        io::Error::last_os_error()
+                    ));
+                }
+                // SAFETY: `raw_in >= 0` was just returned by `openat`.
+                let mut src_file = File::from(unsafe { OwnedFd::from_raw_fd(raw_in) });
+                let in_st = fstat_fd(src_file.as_raw_fd())
+                    .map_err(|err| format!("fstat {}: {err}", child_src.display()))?;
+                if (in_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    return Err(format!(
+                        "runner source {} changed type during staging",
+                        child_src.display()
+                    ));
+                }
+                let dst_mode = if (mode_bits(in_st.st_mode) & 0o111) != 0 {
+                    0o700
+                } else {
+                    0o600
+                };
+                // SAFETY: `dst_dir_fd` is a valid directory fd, `name` is NUL-terminated, and
+                // `dst_mode` is promoted to `c_uint` for variadic `openat`.
+                let raw_out = unsafe {
+                    libc::openat(
+                        dst_dir_fd,
+                        name.as_ptr(),
+                        libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_WRONLY
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        dst_mode as libc::c_uint,
+                    )
+                };
+                if raw_out < 0 {
+                    return Err(format!(
+                        "create staged runner file {}: {}",
+                        child_src.display(),
+                        io::Error::last_os_error()
+                    ));
+                }
+                // SAFETY: `raw_out >= 0` was just returned by `openat`.
+                let mut dst_file = File::from(unsafe { OwnedFd::from_raw_fd(raw_out) });
+                io::copy(&mut src_file, &mut dst_file).map_err(|err| {
+                    format!("copy staged runner file {}: {err}", child_src.display())
+                })?;
+                fchmod_fd(dst_file.as_raw_fd(), dst_mode)
+                    .map_err(|err| format!("fchmod staged file {}: {err}", child_src.display()))?;
+                if let Some((uid, gid)) = chown_to {
+                    fchown_fd(dst_file.as_raw_fd(), uid, gid).map_err(|err| {
+                        format!("fchown staged file {}: {err}", child_src.display())
+                    })?;
+                }
+            }
+            libc::S_IFDIR => {
+                let sub_src = open_dir_at_nofollow(src_dir_fd, &name)
+                    .map_err(|err| format!("open source dir {}: {err}", child_src.display()))?;
+                let sub_dst = create_private_subdir_at(dst_dir_fd, &name, &child_src)?;
+                stage_runner_tree_nofollow(
+                    sub_src.as_raw_fd(),
+                    sub_dst.as_raw_fd(),
+                    &child_src,
+                    chown_to,
+                    require_root_owned,
+                    depth + 1,
+                )?;
+                if let Some((uid, gid)) = chown_to {
+                    fchown_fd(sub_dst.as_raw_fd(), uid, gid).map_err(|err| {
+                        format!("fchown staged dir {}: {err}", child_src.display())
+                    })?;
+                }
+            }
+            libc::S_IFLNK => {
+                return Err(format!(
+                    "refusing symlink {} inside runner source bundle",
+                    child_src.display()
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "refusing special file {} inside runner source bundle",
+                    child_src.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads all child entry names (excluding `.` and `..`) from an open directory file descriptor
+/// using `dup` + `fdopendir` + `readdir`.
+fn read_dir_entry_names(dir_fd: RawFd) -> io::Result<Vec<CString>> {
+    // SAFETY: `dir_fd` is a valid open directory file descriptor; `dup` yields an independent fd
+    // whose ownership is transferred to `fdopendir` / `closedir`.
+    let dup_fd = unsafe { libc::dup(dir_fd) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `dup_fd` is a valid newly duplicated directory fd; `fdopendir` takes ownership on success.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so we still own `dup_fd` and must close it.
+        unsafe { libc::close(dup_fd) };
+        return Err(err);
+    }
+
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid non-null `DIR*` returned by `fdopendir`.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let _guard = DirGuard(dirp);
+
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: `dirp` is a valid open `DIR*`.
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: `entry` is non-null and `d_name` is a NUL-terminated C string inside `dirent`.
+        let cname = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = cname.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(cname.to_owned());
+    }
+    Ok(names)
 }
 
 /// Spawns `spec` in its own dedicated process group (`pgid == pid`) with a cleared environment
@@ -574,6 +1423,47 @@ unsafe fn set_single_group(gid: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Captures a stable per-process start timestamp token for PID-reuse detection.
+pub(crate) fn local_process_start_time(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let pid_i32 = libc::c_int::try_from(pid).ok()?;
+        let info_size =
+            libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
+        let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        // SAFETY: `info` has size `info_size` matching `PROC_PIDTBSDINFO`.
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid_i32,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast::<libc::c_void>(),
+                info_size,
+            )
+        };
+        if got < info_size {
+            return None;
+        }
+        // SAFETY: `proc_pidinfo` initialized `info` (`got >= info_size`).
+        let info = unsafe { info.assume_init() };
+        Some(
+            info.pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(info.pbi_start_tvusec),
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        parse_linux_stat(&stat).map(|parsed| parsed.starttime)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Sends `signal` to Unix process group `-pgid`.
 pub(crate) fn signal_local_pgid(pgid: i32, signal: ProcessSignal) -> Result<SignalOutcome, String> {
     if pgid <= 1 {
@@ -595,8 +1485,37 @@ pub(crate) fn signal_local_pgid(pgid: i32, signal: ProcessSignal) -> Result<Sign
     Err(format!("kill(-{pgid}, {sig}) failed: {err}"))
 }
 
-/// Inspects process group `pgid` and verifies ownership against `expected_uid`.
-pub(crate) fn inspect_local_pgid(pgid: i32, expected_uid: u32) -> ProcessGroupState {
+/// Inspects non-zombie members of `pgid` while `leader_pid` is still unreaped (pinning `pgid`).
+pub(crate) fn inspect_local_pgid_live(
+    pgid: i32,
+    leader_pid: u32,
+    expected_uid: u32,
+) -> ProcessGroupState {
+    if pgid <= 1 {
+        return ProcessGroupState::Uncertain(format!("invalid process group {pgid}"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        inspect_macos_pgid_owners(pgid, expected_uid, Some(leader_pid), None)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        inspect_linux_pgid_owners(pgid, expected_uid, Some(leader_pid), None)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (leader_pid, expected_uid);
+        ProcessGroupState::Uncertain("unsupported OS for process-group owner inspection".into())
+    }
+}
+
+/// Inspects process group `pgid` and verifies ownership against `expected_uid` (and rejects
+/// recycled leader PIDs when `expected_leader` is supplied).
+pub(crate) fn inspect_local_pgid(
+    pgid: i32,
+    expected_uid: u32,
+    expected_leader: Option<(u32, u64)>,
+) -> ProcessGroupState {
     if pgid <= 1 {
         return ProcessGroupState::Uncertain(format!("invalid process group {pgid}"));
     }
@@ -615,25 +1534,47 @@ pub(crate) fn inspect_local_pgid(pgid: i32, expected_uid: u32) -> ProcessGroupSt
 
     #[cfg(target_os = "macos")]
     {
-        inspect_macos_pgid_owners(pgid, expected_uid)
+        inspect_macos_pgid_owners(pgid, expected_uid, None, expected_leader)
     }
     #[cfg(target_os = "linux")]
     {
-        inspect_linux_pgid_owners(pgid, expected_uid)
+        inspect_linux_pgid_owners(pgid, expected_uid, None, expected_leader)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = expected_uid;
+        let _ = (expected_uid, expected_leader);
         ProcessGroupState::Uncertain("unsupported OS for process-group owner inspection".into())
     }
 }
 
+/// Scans all host processes to positively determine whether any process owned by `expected_uid`
+/// exists on the host.
+pub(crate) fn inspect_local_runner_processes(expected_uid: u32) -> RunnerProcessesState {
+    #[cfg(target_os = "macos")]
+    {
+        inspect_macos_runner_processes(expected_uid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        inspect_linux_runner_processes(expected_uid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = expected_uid;
+        RunnerProcessesState::Uncertain("unsupported OS for host-wide runner process scan".into())
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn inspect_macos_pgid_owners(pgid: i32, expected_uid: u32) -> ProcessGroupState {
+fn inspect_macos_pgid_owners(
+    pgid: i32,
+    expected_uid: u32,
+    ignore_zombie_leader: Option<u32>,
+    expected_leader: Option<(u32, u64)>,
+) -> ProcessGroupState {
     // SAFETY: probing required buffer size for `proc_listpgrppids`.
     let bytes = unsafe { libc::proc_listpgrppids(pgid, ptr::null_mut(), 0) };
     if bytes <= 0 {
-        // Re-check `kill(-pgid, 0)` in case the group exited right between the two calls.
         // SAFETY: `kill(-pgid, 0)` probes existence only.
         let rc = unsafe { libc::kill(-pgid, 0) };
         if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
@@ -662,7 +1603,8 @@ fn inspect_macos_pgid_owners(pgid: i32, expected_uid: u32) -> ProcessGroupState 
         ));
     }
     let found = (usize::try_from(filled).unwrap_or(0) / pid_size).min(pids.len());
-    let mut verified = 0_usize;
+    let mut verified_live = 0_usize;
+    let mut saw_zombie_leader = false;
     let info_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
     for &pid in &pids[..found] {
         if pid <= 0 {
@@ -702,10 +1644,30 @@ fn inspect_macos_pgid_owners(pgid: i32, expected_uid: u32) -> ProcessGroupState 
                 info.pbi_uid
             ));
         }
-        verified += 1;
+        if let Some((lpid, lstart)) = expected_leader
+            && info.pbi_pid == lpid
+        {
+            let observed = info
+                .pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(info.pbi_start_tvusec);
+            if observed != lstart {
+                return ProcessGroupState::Uncertain(format!(
+                    "leader pid {lpid} in pgid {pgid} was recycled (start_time {observed} != {lstart})"
+                ));
+            }
+        }
+        if ignore_zombie_leader == Some(info.pbi_pid) && info.pbi_status == libc::SZOMB {
+            saw_zombie_leader = true;
+            continue;
+        }
+        verified_live += 1;
     }
-    if verified > 0 {
+    if verified_live > 0 {
         return ProcessGroupState::OwnedAlive;
+    }
+    if saw_zombie_leader {
+        return ProcessGroupState::Absent;
     }
     // SAFETY: `kill(-pgid, 0)` probes existence only.
     let rc = unsafe { libc::kill(-pgid, 0) };
@@ -718,28 +1680,102 @@ fn inspect_macos_pgid_owners(pgid: i32, expected_uid: u32) -> ProcessGroupState 
     }
 }
 
+#[cfg(target_os = "macos")]
+fn inspect_macos_runner_processes(expected_uid: u32) -> RunnerProcessesState {
+    // SAFETY: querying current process count with null buffer.
+    let count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
+    if count <= 0 {
+        return RunnerProcessesState::Uncertain(format!(
+            "proc_listallpids count failed ({count}): {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let cap = usize::try_from(count).unwrap_or(0).saturating_add(64);
+    let mut pids = vec![0 as libc::pid_t; cap];
+    let buf_bytes = libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::pid_t>())
+        .unwrap_or(libc::c_int::MAX);
+    // SAFETY: `pids` is writable for `buf_bytes`.
+    let filled =
+        unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<libc::c_void>(), buf_bytes) };
+    if filled < 0 {
+        return RunnerProcessesState::Uncertain(format!(
+            "proc_listallpids read failed ({filled}): {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let found = usize::try_from(filled).unwrap_or(0).min(pids.len());
+    let info_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
+    for &pid in &pids[..found] {
+        if pid <= 0 {
+            continue;
+        }
+        let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        // SAFETY: `info` has size `info_size` matching `PROC_PIDTBSDINFO`.
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast::<libc::c_void>(),
+                info_size,
+            )
+        };
+        if got < info_size {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return RunnerProcessesState::Uncertain(format!(
+                "proc_pidinfo({pid}) failed ({got}/{info_size}): {err}"
+            ));
+        }
+        // SAFETY: `proc_pidinfo` initialized `info` (`got >= info_size`).
+        let info = unsafe { info.assume_init() };
+        if info.pbi_uid == expected_uid
+            || info.pbi_ruid == expected_uid
+            || info.pbi_svuid == expected_uid
+        {
+            return RunnerProcessesState::SomeAlive;
+        }
+    }
+    RunnerProcessesState::None
+}
+
 #[cfg(target_os = "linux")]
-fn inspect_linux_pgid_owners(pgid: i32, expected_uid: u32) -> ProcessGroupState {
+struct LinuxStat {
+    state: char,
+    pgrp: i32,
+    starttime: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_linux_pgid_owners(
+    pgid: i32,
+    expected_uid: u32,
+    ignore_zombie_leader: Option<u32>,
+    expected_leader: Option<(u32, u64)>,
+) -> ProcessGroupState {
     let Ok(entries) = fs::read_dir("/proc") else {
         return ProcessGroupState::Uncertain("cannot read /proc".into());
     };
-    let mut verified = 0_usize;
+    let mut verified_live = 0_usize;
+    let mut saw_zombie_leader = false;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+        let Ok(pid_u32) = name_str.parse::<u32>() else {
             continue;
-        }
+        };
         let proc_dir = entry.path();
         let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) else {
             continue;
         };
-        let Some(pgrp) = parse_linux_stat_pgrp(&stat) else {
+        let Some(parsed) = parse_linux_stat(&stat) else {
             continue;
         };
-        if pgrp != pgid {
+        if parsed.pgrp != pgid {
             continue;
         }
         let status = match fs::read_to_string(proc_dir.join("status")) {
@@ -761,10 +1797,26 @@ fn inspect_linux_pgid_owners(pgid: i32, expected_uid: u32) -> ProcessGroupState 
                 "pid {name_str} in pgid {pgid} has uid ({ruid},{euid},{suid}), expected {expected_uid}"
             ));
         }
-        verified += 1;
+        if let Some((lpid, lstart)) = expected_leader
+            && pid_u32 == lpid
+            && parsed.starttime != lstart
+        {
+            return ProcessGroupState::Uncertain(format!(
+                "leader pid {lpid} in pgid {pgid} was recycled (starttime {} != {lstart})",
+                parsed.starttime
+            ));
+        }
+        if ignore_zombie_leader == Some(pid_u32) && parsed.state == 'Z' {
+            saw_zombie_leader = true;
+            continue;
+        }
+        verified_live += 1;
     }
-    if verified > 0 {
+    if verified_live > 0 {
         return ProcessGroupState::OwnedAlive;
+    }
+    if saw_zombie_leader {
+        return ProcessGroupState::Absent;
     }
     // Re-check `kill(-pgid, 0)` in case the process exited while scanning `/proc`.
     // SAFETY: `kill(-pgid, 0)` probes existence only.
@@ -779,14 +1831,58 @@ fn inspect_linux_pgid_owners(pgid: i32, expected_uid: u32) -> ProcessGroupState 
 }
 
 #[cfg(target_os = "linux")]
-fn parse_linux_stat_pgrp(stat: &str) -> Option<i32> {
-    // Format: `<pid> (<comm>) <state> <ppid> <pgrp> ...` — `comm` may contain spaces or `)`.
+fn inspect_linux_runner_processes(expected_uid: u32) -> RunnerProcessesState {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return RunnerProcessesState::Uncertain("cannot read /proc".into());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let status = match fs::read_to_string(entry.path().join("status")) {
+            Ok(status) => status,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            Err(err) => {
+                return RunnerProcessesState::Uncertain(format!(
+                    "cannot read /proc/{name_str}/status: {err}"
+                ));
+            }
+        };
+        let Some((ruid, euid, suid)) = parse_linux_status_uids(&status) else {
+            return RunnerProcessesState::Uncertain(format!("cannot parse Uid for pid {name_str}"));
+        };
+        if ruid == expected_uid || euid == expected_uid || suid == expected_uid {
+            return RunnerProcessesState::SomeAlive;
+        }
+    }
+    RunnerProcessesState::None
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_stat(stat: &str) -> Option<LinuxStat> {
+    // Format: `<pid> (<comm>) <state> <ppid> <pgrp> ... <starttime>` (`comm` may contain spaces/parens).
+    // After `)`, 0-indexed fields are: 0=state(3), 1=ppid(4), 2=pgrp(5), ..., 19=starttime(22).
     let close = stat.rfind(')')?;
     let after = stat.get(close + 1..)?.trim_start();
     let mut fields = after.split_ascii_whitespace();
-    let _state = fields.next()?;
+    let state = fields.next()?.chars().next()?;
     let _ppid = fields.next()?;
-    fields.next()?.parse::<i32>().ok()
+    let pgrp = fields.next()?.parse::<i32>().ok()?;
+    let starttime = fields.nth(16)?.parse::<u64>().ok()?;
+    Some(LinuxStat {
+        state,
+        pgrp,
+        starttime,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -799,43 +1895,123 @@ fn parse_linux_status_uids(status: &str) -> Option<(u32, u32, u32)> {
     Some((ruid, euid, suid))
 }
 
-/// Recursively removes `path` without following symlinks, making read-only subdirectories
-/// owner-writable before descending so Go/Cargo/readonly job caches are deleted cleanly.
-pub(crate) fn remove_local_job_dir(path: &Path) -> Result<(), String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(format!("stat {}: {err}", path.display())),
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return fs::remove_file(path).map_err(|err| format!("remove {}: {err}", path.display()));
+/// Recursively removes `path` using descriptor-relative `O_NOFOLLOW` operations (`openat`,
+/// `fchmod`, `fdopendir`, `fstatat(AT_SYMLINK_NOFOLLOW)`, `unlinkat`). Never follows symlinks in
+/// ancestors or inside the directory tree, and never calls path-based `chmod` or `remove_dir_all`.
+pub(crate) fn remove_local_job_dir(path: &Path, require_root_owned: bool) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!("job dir {} must be absolute", path.display()));
     }
-    remove_dir_recursive(path)
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("job dir {} has no parent", path.display()))?;
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| format!("job dir {} has no leaf name", path.display()))?;
+    let leaf_cstr = os_str_to_cstring(leaf)?;
+
+    let Some(parent_fd) = open_verified_dir_chain_opt(parent, require_root_owned, false)? else {
+        return Ok(());
+    };
+    remove_entry_at_nofollow(parent_fd.as_raw_fd(), &leaf_cstr, 0)
+        .map_err(|err| format!("remove {}: {err}", path.display()))
 }
 
-fn remove_dir_recursive(dir: &Path) -> Result<(), String> {
-    // Ensure owner rwx so we can list and unlink read-only entries created by the job.
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    let entries = fs::read_dir(dir).map_err(|err| format!("read_dir {}: {err}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("read_dir entry in {}: {err}", dir.display()))?;
-        let child = entry.path();
-        let meta = fs::symlink_metadata(&child)
-            .map_err(|err| format!("stat {}: {err}", child.display()))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            fs::remove_file(&child).map_err(|err| format!("remove {}: {err}", child.display()))?;
-        } else {
-            remove_dir_recursive(&child)?;
+fn remove_entry_at_nofollow(parent_fd: RawFd, name: &CStr, depth: usize) -> Result<(), String> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(format!("directory nesting exceeds limit {MAX_TREE_DEPTH}"));
+    }
+    let st = match fstatat_nofollow(parent_fd, name) {
+        Ok(st) => st,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("fstatat {:?}: {err}", name)),
+    };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        // SAFETY: `parent_fd` is a valid directory fd and `name` is NUL-terminated.
+        let rc = unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(format!("unlinkat {:?}: {err}", name));
+            }
+        }
+        return Ok(());
+    }
+
+    let dir_fd = match open_dir_at_nofollow(parent_fd, name) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) => {
+            // Entry was swapped to a symlink or non-directory concurrently; unlink without following.
+            // SAFETY: `parent_fd` is a valid directory fd and `name` is NUL-terminated.
+            let rc = unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) };
+            if rc != 0 {
+                let uerr = io::Error::last_os_error();
+                if uerr.kind() != io::ErrorKind::NotFound {
+                    return Err(format!("unlinkat raced entry {:?}: {uerr}", name));
+                }
+            }
+            return Ok(());
+        }
+        Err(err) => return Err(format!("openat {:?}: {err}", name)),
+    };
+
+    // Make the already-opened directory fd owner-rwx (never by path) so read-only subtrees
+    // (such as Go/Cargo module caches) can be listed and unlinked safely.
+    let _ = fchmod_fd(dir_fd.as_raw_fd(), 0o700);
+    let entries = read_dir_entry_names(dir_fd.as_raw_fd())
+        .map_err(|err| format!("readdir {:?}: {err}", name))?;
+    for child in entries {
+        remove_entry_at_nofollow(dir_fd.as_raw_fd(), &child, depth + 1)?;
+    }
+    drop(dir_fd);
+
+    // SAFETY: `parent_fd` is a valid directory fd and `name` is NUL-terminated.
+    let rc = unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(format!("unlinkat(AT_REMOVEDIR) {:?}: {err}", name));
         }
     }
-    fs::remove_dir(dir).map_err(|err| format!("remove_dir {}: {err}", dir.display()))
+    Ok(())
 }
 
-/// Returns whether `path` exists on disk without following symlinks.
-pub(crate) fn local_path_exists(path: &Path) -> Result<bool, String> {
-    match fs::symlink_metadata(path) {
+/// Returns whether `path` exists on disk without following symlinks in ancestors or leaf.
+pub(crate) fn local_path_exists(path: &Path, require_root_owned: bool) -> Result<bool, String> {
+    if !path.is_absolute() {
+        return Err(format!("path {} must be absolute", path.display()));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("path {} has no parent", path.display()))?;
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| format!("path {} has no leaf name", path.display()))?;
+    let leaf_cstr = os_str_to_cstring(leaf)?;
+
+    let Some(parent_fd) = open_verified_dir_chain_opt(parent, require_root_owned, false)? else {
+        return Ok(false);
+    };
+    match fstatat_nofollow(parent_fd.as_raw_fd(), &leaf_cstr) {
         Ok(_) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(format!("stat {}: {err}", path.display())),
+        Err(err) => Err(format!("fstatat {}: {err}", path.display())),
     }
+}
+
+/// Returns whether `jobs_root/<slot>` is absent or contains zero entries (without following
+/// symlinks).
+pub(crate) fn local_slot_dir_is_empty(
+    jobs_root: &Path,
+    slot: SlotId,
+    require_root_owned: bool,
+) -> Result<bool, String> {
+    let slot_dir = jobs_root.join(slot.label());
+    let Some(fd) = open_verified_dir_chain_opt(&slot_dir, require_root_owned, false)? else {
+        return Ok(true);
+    };
+    let entries = read_dir_entry_names(fd.as_raw_fd())
+        .map_err(|err| format!("read slot dir {}: {err}", slot_dir.display()))?;
+    Ok(entries.is_empty())
 }

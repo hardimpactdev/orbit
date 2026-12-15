@@ -13,6 +13,30 @@ use serde::{Deserialize, Serialize};
 
 use super::types::SlotId;
 
+/// Process-absence proof requirement for clearing a quarantined slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub(crate) enum QuarantineScope {
+    /// Exact PGID was recorded and no escaped-descendant or open-pipe uncertainty was observed.
+    /// Clearing on the same boot requires positive absence of `pgid`; clearing after a verified
+    /// reboot requires only directory absence.
+    KnownPgid {
+        pgid: i32,
+        boot_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leader: Option<(u32, u64)>,
+    },
+    /// Either startup crashed before a PGID was persisted (`Starting`) or an escaped descendant
+    /// kept pipes open outside the job's PGID on `boot_id`. Clearing on the same boot is refused
+    /// unless no other slot is active and host-wide inspection positively proves zero `ci-runner`
+    /// UID 503 processes exist.
+    UnknownProcessSameBoot { boot_id: String },
+    /// Corrupt or unreadable durable slot state where neither boot nor PGID is known.
+    /// Clearing requires zero active slots, positive host-wide absence of `ci-runner` UID 503
+    /// processes, and an empty/absent slot directory.
+    UnknownBoot,
+}
+
 /// Durable record for one host-wide slot (`slots/slot-{0,1}.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -21,7 +45,8 @@ pub(crate) enum SlotRecord {
     ///
     /// Finding this record on startup recovery is inherently uncertain (the crash could have
     /// occurred right after `fork`/`exec` and before recording the PGID), so startup recovery
-    /// fails closed by transitioning the slot to [`SlotRecord::Quarantined`].
+    /// fails closed by transitioning the slot to [`SlotRecord::Quarantined`] with
+    /// [`QuarantineScope::UnknownProcessSameBoot`].
     Starting {
         order_id: String,
         run_id: String,
@@ -38,17 +63,19 @@ pub(crate) enum SlotRecord {
         boot_id: String,
         pid: u32,
         pgid: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process_start_time: Option<u64>,
         job_dir: PathBuf,
         started_at: DateTime<Utc>,
     },
     /// Slot cleanup or crash recovery could not verify absence; slot stays unusable across
-    /// restarts until explicit verification confirms both process-group and directory absence.
+    /// restarts until explicit verification satisfies [`QuarantineScope`] and confirms directory
+    /// absence.
     Quarantined {
         order_id: Option<String>,
         run_id: Option<String>,
         runner_name: Option<String>,
-        boot_id: Option<String>,
-        pgid: Option<i32>,
+        scope: QuarantineScope,
         job_dir: Option<PathBuf>,
         reason: String,
         quarantined_at: DateTime<Utc>,

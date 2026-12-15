@@ -1,18 +1,22 @@
 //! Fixed two-slot host-wide native macOS GitHub Actions Scale Set runtime.
 //!
 //! Enforces:
-//! - Disabled-by-default trusted headless ARM64 `ci-runner` (UID 503) admission
+//! - Disabled-by-default trusted headless ARM64 macOS root (`euid 0`) controller spawning jobs
+//!   exclusively as `ci-runner` (UID 503), with fail-closed production bootstrap verification
+//! - Canonical root-owned host-wide exclusive `flock` across processes regardless of `state_dir`
+//! - One-time startup recovery that cannot kill active jobs or run after admission begins
 //! - Fixed two host-wide slots (`Slot0`, `Slot1`) across all projects irrespective of VM count;
 //!   a third concurrent assignment fails immediately (`ci.slots_exhausted`) so it waits upstream
-//! - Private per-job `work`, `home`, `tmp`, and `cache` directories (`0700`)
-//! - Safe child process groups with private zeroized stdin secret handoff (never in logs, `argv`,
-//!   initial `envp`, or persistent files)
-//! - Independent per-order cancellation and pre-start cancellation fencing
-//! - Verified process-group and directory absence before slot release, durable uncertain slot
-//!   quarantine, and safe restart/replay handling
+//! - Separate per-job `work`, `home`, `tmp`, `cache`, and privately staged `runner` directories
+//!   (`0700`, created and removed via descriptor-relative `O_NOFOLLOW` operations; hygiene/collision
+//!   avoidance only — concurrent UID-503 jobs share an OS security boundary)
+//! - Bounded waits, bounded stdin handoff, bounded `poll`-driven pipe draining, pre-reap PGID
+//!   teardown (preventing signals to recycled PIDs), and durable quarantine of escaped pipe
+//!   holders or uncertain cleanup state
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -24,26 +28,38 @@ use chrono::{DateTime, Utc};
 use orbit_proto::is_order_id;
 use zeroize::Zeroizing;
 
-use super::host::{Host, ProcessGroupState, ProcessSignal, SpawnSpec, SpawnedProcess};
+use super::host::{
+    Host, HostLock, ProcessGroupState, ProcessSignal, RunnerProcessesState, SpawnSpec,
+    SpawnedProcess,
+};
 use super::policy::{
     NativeRunnerConfig, RunnerAccount, verify_config, verify_host_profile, verify_runner_account,
 };
-use super::state::{DurableStore, LedgerRecord, RunRecordError, SlotLoad, SlotRecord};
+use super::state::{
+    DurableStore, LedgerRecord, QuarantineScope, RunRecordError, SlotLoad, SlotRecord,
+};
 use super::system::{RUNNER_PATH, SystemHost};
 use super::types::{
     CancelOutcome, HOST_SLOT_COUNT, HostSlotSnapshot, JobAssignment, JobDirs, JobOutcome,
-    MAX_OUTPUT_TAIL_BYTES, RUNNER_USER, ScalesetError, SlotId, SlotRecoveryOutcome, SlotStatus,
-    StartupRecoveryReport,
+    MAX_OUTPUT_TAIL_BYTES, RUNNER_UID, RUNNER_USER, ScalesetError, SlotId, SlotRecoveryOutcome,
+    SlotStatus, StartupRecoveryReport,
 };
 
 /// Grace period after `SIGTERM` before escalating to `SIGKILL` (capped by `cleanup / 4`).
 const MAX_SIGTERM_GRACE: Duration = Duration::from_secs(2);
 
-/// Maximum time waited for stdout/stderr reader threads to close after the process group is
-/// killed. Guards against an escaped grandchild holding pipe FDs open.
+/// Maximum time waited for stdout/stderr reader threads to observe EOF after the process group is
+/// killed. If any pipe remains open past this bound, an escaped descendant is assumed and the slot
+/// is durably quarantined.
 const PIPE_CLOSE_GRACE: Duration = Duration::from_millis(250);
 
-/// Interval between ownership/absence probes while waiting for kernel process-group teardown.
+/// Maximum time allowed for the private stdin JIT-config write before aborting the writer thread.
+const STDIN_WRITE_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// Poll slice used by pipe reader/writer threads so shutdown/cancellation is always bounded.
+const IO_POLL_SLICE_MS: libc::c_int = 25;
+
+/// Interval between ownership/absence probes and `try_wait` checks during bounded teardown.
 const ABSENCE_PROBE_INTERVAL: Duration = Duration::from_millis(15);
 
 /// Cleanup budget used during startup recovery when tearing down a verified-owned leftover PGID.
@@ -67,7 +83,8 @@ impl NativeRunner<SystemHost> {
     ///
     /// Existing durable slot records are loaded immediately so any quarantined or unrecovered
     /// slot remains closed until [`Self::recover_on_startup`] or [`Self::try_clear_quarantine`]
-    /// verifies it clean.
+    /// verifies it clean. Production execution remains disabled and fail-closed on
+    /// [`SystemHost::verify_production_bootstrap`].
     #[must_use]
     pub fn new(state_dir: &Path, config: NativeRunnerConfig) -> Self {
         Self::with_host(state_dir, config, SystemHost::new())
@@ -96,22 +113,68 @@ impl<H: Host> NativeRunner<H> {
         state.snapshot()
     }
 
+    /// Ensures this controller holds the canonical host-wide exclusive lock across processes
+    /// regardless of `state_dir`.
+    fn ensure_host_lock(&self) -> Result<(), ScalesetError> {
+        let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
+        if state.host_lock.is_some() {
+            return Ok(());
+        }
+        let lock = self
+            .host
+            .acquire_host_lock()
+            .map_err(ScalesetError::HostLockContended)?;
+        state.host_lock = Some(lock);
+        Ok(())
+    }
+
     /// Reconciles durable slot records left behind by a previous process lifetime.
     ///
-    /// - Already-quarantined slots stay quarantined.
-    /// - `Starting` slots (crash before PGID recorded) and corrupt slot files fail closed into
-    ///   durable quarantine.
-    /// - `Active` slots from a prior boot (different `boot_id`) clean up their `job_dir` and
-    ///   release only after directory absence is verified.
-    /// - `Active` slots from the same boot verify `ci-runner` UID 503 ownership before signalling;
-    ///   uncertain ownership or unverified teardown fails closed into durable quarantine.
-    pub fn recover_on_startup(&self) -> StartupRecoveryReport {
+    /// - Acquires the canonical host-wide exclusive lock before touching any durable slot state.
+    /// - Runs at most once before any job is admitted; any late call after startup or while jobs
+    ///   have been admitted is refused with [`ScalesetError::RecoveryRefused`] and never touches
+    ///   or kills active jobs.
+    /// - Already-quarantined slots stay quarantined with their original scope.
+    /// - `Starting` slots (crash before PGID recorded) fail closed into durable
+    ///   [`QuarantineScope::UnknownProcessSameBoot`], and corrupt slot files fail closed into
+    ///   [`QuarantineScope::UnknownBoot`].
+    /// - `Active` slots from a prior boot (different `boot_id`) clean up their `job_dir` via
+    ///   descriptor-relative nofollow removal and release only after directory absence is
+    ///   verified.
+    /// - `Active` slots from the same boot verify `ci-runner` UID 503 ownership and leader start
+    ///   time before every signal; uncertain ownership or recycled PIDs are never signalled and
+    ///   fail closed into durable quarantine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScalesetError::HostLockContended`] if another controller holds the canonical host
+    /// lock, or [`ScalesetError::RecoveryRefused`] if startup recovery already ran or jobs have
+    /// already been admitted.
+    pub fn recover_on_startup(&self) -> Result<StartupRecoveryReport, ScalesetError> {
+        self.ensure_host_lock()?;
+
+        {
+            let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
+            if state.phase != LifecyclePhase::Fresh
+                || state
+                    .slots
+                    .iter()
+                    .any(|entry| matches!(entry, SlotEntry::Active(_)))
+            {
+                return Err(ScalesetError::RecoveryRefused(
+                    "startup recovery is one-time only and cannot run after startup or while jobs are active"
+                        .into(),
+                ));
+            }
+            state.phase = LifecyclePhase::Recovering;
+        }
+
         let boot_id = self.host.probe_host().ok().map(|p| p.boot_id);
-        let runner_uid = self
+        let verified_runner_uid = self
             .host
             .probe_runner_account(RUNNER_USER)
             .ok()
-            .flatten()
+            .and_then(|acct| verify_runner_account(acct).ok())
             .map(|a| a.uid);
 
         let mut outcomes = [
@@ -120,11 +183,16 @@ impl<H: Host> NativeRunner<H> {
         ];
 
         for slot in SlotId::ALL {
-            let outcome = self.recover_single_slot(slot, boot_id.as_deref(), runner_uid);
+            let outcome = self.recover_single_slot(slot, boot_id.as_deref(), verified_runner_uid);
             outcomes[slot.index()] = (slot, outcome);
         }
 
-        StartupRecoveryReport { slots: outcomes }
+        {
+            let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
+            state.phase = LifecyclePhase::Running;
+        }
+
+        Ok(StartupRecoveryReport { slots: outcomes })
     }
 
     fn recover_single_slot(
@@ -143,15 +211,22 @@ impl<H: Host> NativeRunner<H> {
             }
             SlotLoad::Corrupt(detail) => {
                 let reason = format!("corrupt durable slot state: {detail}");
-                self.quarantine_slot_record(slot, None, None, None, None, None, None, &reason);
+                self.quarantine_slot_record(
+                    slot,
+                    None,
+                    None,
+                    None,
+                    QuarantineScope::UnknownBoot,
+                    None,
+                    &reason,
+                );
                 SlotRecoveryOutcome::Quarantined { reason }
             }
             SlotLoad::Present(SlotRecord::Quarantined {
                 order_id,
                 run_id,
                 runner_name,
-                boot_id,
-                pgid,
+                scope,
                 job_dir,
                 reason,
                 quarantined_at,
@@ -161,8 +236,7 @@ impl<H: Host> NativeRunner<H> {
                     order_id,
                     run_id,
                     runner_name,
-                    boot_id,
-                    pgid,
+                    scope,
                     job_dir,
                     reason: reason.clone(),
                     quarantined_at,
@@ -185,8 +259,7 @@ impl<H: Host> NativeRunner<H> {
                     Some(order_id),
                     Some(run_id),
                     Some(runner_name),
-                    Some(boot_id),
-                    None,
+                    QuarantineScope::UnknownProcessSameBoot { boot_id },
                     Some(job_dir),
                     &reason,
                 );
@@ -197,7 +270,9 @@ impl<H: Host> NativeRunner<H> {
                 run_id,
                 runner_name,
                 boot_id,
+                pid,
                 pgid,
+                process_start_time,
                 job_dir,
                 ..
             }) => self.recover_active_slot(
@@ -206,7 +281,9 @@ impl<H: Host> NativeRunner<H> {
                 &run_id,
                 &runner_name,
                 &boot_id,
+                pid,
                 pgid,
+                process_start_time,
                 &job_dir,
                 current_boot_id,
                 runner_uid,
@@ -216,7 +293,7 @@ impl<H: Host> NativeRunner<H> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal helper unpacks the durable Active slot fields during startup recovery"
+        reason = "internal helper unpacks durable Active slot fields during startup recovery"
     )]
     fn recover_active_slot(
         &self,
@@ -225,11 +302,20 @@ impl<H: Host> NativeRunner<H> {
         run_id: &str,
         runner_name: &str,
         record_boot_id: &str,
+        pid: u32,
         pgid: i32,
+        process_start_time: Option<u64>,
         job_dir: &Path,
         current_boot_id: Option<&str>,
         runner_uid: Option<u32>,
     ) -> SlotRecoveryOutcome {
+        let leader = process_start_time.map(|t| (pid, t));
+        let scope = QuarantineScope::KnownPgid {
+            pgid,
+            boot_id: record_boot_id.to_owned(),
+            leader,
+        };
+
         let same_boot = match current_boot_id {
             Some(cur) if !cur.is_empty() => cur == record_boot_id,
             _ => {
@@ -241,8 +327,7 @@ impl<H: Host> NativeRunner<H> {
                     Some(order_id.to_owned()),
                     Some(run_id.to_owned()),
                     Some(runner_name.to_owned()),
-                    Some(record_boot_id.to_owned()),
-                    Some(pgid),
+                    scope,
                     Some(job_dir.to_path_buf()),
                     &reason,
                 );
@@ -253,15 +338,14 @@ impl<H: Host> NativeRunner<H> {
         if same_boot {
             let Some(uid) = runner_uid else {
                 let reason = format!(
-                    "cannot verify {RUNNER_USER} ownership for leftover pgid {pgid} during startup recovery"
+                    "cannot verify {RUNNER_USER} uid {RUNNER_UID} ownership for leftover pgid {pgid} during startup recovery"
                 );
                 self.quarantine_slot_record(
                     slot,
                     Some(order_id.to_owned()),
                     Some(run_id.to_owned()),
                     Some(runner_name.to_owned()),
-                    Some(record_boot_id.to_owned()),
-                    Some(pgid),
+                    scope,
                     Some(job_dir.to_path_buf()),
                     &reason,
                 );
@@ -269,14 +353,13 @@ impl<H: Host> NativeRunner<H> {
             };
 
             let deadline = Instant::now() + STARTUP_RECOVERY_CLEANUP_BUDGET;
-            if let Err(reason) = self.verify_or_kill_owned_pgid(pgid, uid, deadline) {
+            if let Err(reason) = self.verify_or_kill_recovery_pgid(pgid, uid, leader, deadline) {
                 self.quarantine_slot_record(
                     slot,
                     Some(order_id.to_owned()),
                     Some(run_id.to_owned()),
                     Some(runner_name.to_owned()),
-                    Some(record_boot_id.to_owned()),
-                    Some(pgid),
+                    scope,
                     Some(job_dir.to_path_buf()),
                     &reason,
                 );
@@ -290,8 +373,7 @@ impl<H: Host> NativeRunner<H> {
                 Some(order_id.to_owned()),
                 Some(run_id.to_owned()),
                 Some(runner_name.to_owned()),
-                Some(record_boot_id.to_owned()),
-                Some(pgid),
+                scope,
                 Some(job_dir.to_path_buf()),
                 &reason,
             );
@@ -305,8 +387,7 @@ impl<H: Host> NativeRunner<H> {
                 Some(order_id.to_owned()),
                 Some(run_id.to_owned()),
                 Some(runner_name.to_owned()),
-                Some(record_boot_id.to_owned()),
-                Some(pgid),
+                scope,
                 Some(job_dir.to_path_buf()),
                 &reason,
             );
@@ -322,20 +403,30 @@ impl<H: Host> NativeRunner<H> {
         }
     }
 
-    /// Explicitly attempts to clear a quarantined slot after verifying that any recorded process
-    /// group (on the same boot) is absent and any recorded job directory is removed and absent.
+    /// Explicitly attempts to clear a quarantined slot after positively proving absence according
+    /// to its [`QuarantineScope`] and verifying directory absence.
     ///
-    /// Never signals uncertain processes; returns an error and leaves the slot quarantined if
-    /// absence cannot be verified.
+    /// - Never clears a same-boot `Starting`, escaped-pipe, or unknown-PGID quarantine unless zero
+    ///   other slots are active AND host-wide inspection positively proves zero `ci-runner`
+    ///   (UID 503) processes exist (or a verified reboot occurred).
+    /// - Never signals uncertain processes; returns an error and leaves the slot quarantined if
+    ///   positive absence cannot be proved.
     ///
     /// # Errors
     ///
-    /// Returns [`ScalesetError::CleanupUnverified`] if process-group or directory absence still
-    /// cannot be verified, or [`ScalesetError::StateError`] on persistence failure.
+    /// Returns [`ScalesetError::HostLockContended`] if another controller holds the canonical host
+    /// lock, [`ScalesetError::CleanupUnverified`] if positive absence cannot be proved, or
+    /// [`ScalesetError::StateError`] on persistence/probe failure.
     pub fn try_clear_quarantine(&self, slot: SlotId) -> Result<(), ScalesetError> {
-        let entry = {
+        self.ensure_host_lock()?;
+
+        let (entry, any_active) = {
             let state = self.state.lock().expect("scaleset runtime lock poisoned");
-            match &state.slots[slot.index()] {
+            let active = state
+                .slots
+                .iter()
+                .any(|s| matches!(s, SlotEntry::Active(_)));
+            let entry = match &state.slots[slot.index()] {
                 SlotEntry::Quarantined(entry) => entry.clone(),
                 SlotEntry::Free => return Ok(()),
                 SlotEntry::Active(_) => {
@@ -343,41 +434,107 @@ impl<H: Host> NativeRunner<H> {
                         "{slot} is currently active, not quarantined"
                     )));
                 }
-            }
+            };
+            (entry, active)
         };
 
-        if let Some(pgid) = entry.pgid {
-            let current_boot = self.host.probe_host().ok().map(|p| p.boot_id);
-            let same_boot = match (current_boot.as_deref(), entry.boot_id.as_deref()) {
-                (Some(cur), Some(rec)) => cur == rec,
-                _ => true,
-            };
-            if same_boot {
-                let uid = self
-                    .host
-                    .probe_runner_account(RUNNER_USER)
-                    .ok()
-                    .flatten()
-                    .map_or(super::types::RUNNER_UID, |a| a.uid);
-                match self.host.inspect_process_group(pgid, uid) {
-                    ProcessGroupState::Absent => {}
-                    ProcessGroupState::OwnedAlive => {
-                        return Err(ScalesetError::CleanupUnverified {
+        let current_boot = self
+            .host
+            .probe_host()
+            .map_err(|err| ScalesetError::CleanupUnverified {
+                slot,
+                exit_code: None,
+                detail: format!("cannot probe host boot_id to verify quarantine clear: {err}"),
+            })?
+            .boot_id;
+        if current_boot.trim().is_empty() {
+            return Err(ScalesetError::CleanupUnverified {
+                slot,
+                exit_code: None,
+                detail: "host boot_id is empty; cannot verify quarantine clear".into(),
+            });
+        }
+
+        let requires_zero_active_at_commit = match &entry.scope {
+            QuarantineScope::KnownPgid {
+                pgid,
+                boot_id,
+                leader,
+            } => {
+                if current_boot == *boot_id {
+                    let acct = self.host.probe_runner_account(RUNNER_USER).map_err(|err| {
+                        ScalesetError::CleanupUnverified {
                             slot,
                             exit_code: None,
-                            detail: format!("process group {pgid} is still alive"),
-                        });
-                    }
-                    ProcessGroupState::Uncertain(detail) => {
-                        return Err(ScalesetError::CleanupUnverified {
+                            detail: format!("cannot verify {RUNNER_USER} account: {err}"),
+                        }
+                    })?;
+                    let acct = verify_runner_account(acct).map_err(|err| {
+                        ScalesetError::CleanupUnverified {
                             slot,
                             exit_code: None,
-                            detail: format!("process group {pgid} absence uncertain: {detail}"),
-                        });
+                            detail: format!(
+                                "invalid runner account during quarantine clear: {err}"
+                            ),
+                        }
+                    })?;
+                    match self.host.inspect_process_group(*pgid, acct.uid, *leader) {
+                        ProcessGroupState::Absent => false,
+                        ProcessGroupState::OwnedAlive => {
+                            return Err(ScalesetError::CleanupUnverified {
+                                slot,
+                                exit_code: None,
+                                detail: format!("process group {pgid} is still alive"),
+                            });
+                        }
+                        ProcessGroupState::Uncertain(detail) => {
+                            return Err(ScalesetError::CleanupUnverified {
+                                slot,
+                                exit_code: None,
+                                detail: format!("process group {pgid} absence uncertain: {detail}"),
+                            });
+                        }
                     }
+                } else {
+                    // Verified reboot: every process from `boot_id` is positively absent.
+                    false
                 }
             }
-        }
+            QuarantineScope::UnknownProcessSameBoot { boot_id } => {
+                if current_boot == *boot_id {
+                    self.require_positive_host_wide_runner_absence(slot, any_active)?;
+                    true
+                } else {
+                    // Verified reboot: every process from `boot_id` is positively absent.
+                    false
+                }
+            }
+            QuarantineScope::UnknownBoot => {
+                self.require_positive_host_wide_runner_absence(slot, any_active)?;
+                if entry.job_dir.is_none() {
+                    match self.host.slot_dir_is_empty(&self.config.jobs_root, slot) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(ScalesetError::CleanupUnverified {
+                                slot,
+                                exit_code: None,
+                                detail: format!(
+                                    "slot directory for {slot} is not empty after corrupt state"
+                                ),
+                            });
+                        }
+                        Err(err) => {
+                            return Err(ScalesetError::CleanupUnverified {
+                                slot,
+                                exit_code: None,
+                                detail: format!("cannot verify empty slot directory: {err}"),
+                            });
+                        }
+                    }
+                }
+                true
+            }
+        };
 
         if let Some(job_dir) = &entry.job_dir
             && let Err(detail) = self.remove_and_verify_dir_absent(job_dir)
@@ -389,14 +546,74 @@ impl<H: Host> NativeRunner<H> {
             });
         }
 
+        let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
+        if requires_zero_active_at_commit
+            && state
+                .slots
+                .iter()
+                .any(|s| matches!(s, SlotEntry::Active(_)))
+        {
+            return Err(ScalesetError::CleanupUnverified {
+                slot,
+                exit_code: None,
+                detail:
+                    "another slot became active while verifying unknown-PGID quarantine absence"
+                        .into(),
+            });
+        }
         self.store
             .clear_slot(slot)
             .map_err(ScalesetError::StateError)?;
-        let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
         if matches!(state.slots[slot.index()], SlotEntry::Quarantined(_)) {
             state.slots[slot.index()] = SlotEntry::Free;
         }
         Ok(())
+    }
+
+    fn require_positive_host_wide_runner_absence(
+        &self,
+        slot: SlotId,
+        any_active: bool,
+    ) -> Result<(), ScalesetError> {
+        if any_active {
+            return Err(ScalesetError::CleanupUnverified {
+                slot,
+                exit_code: None,
+                detail: "cannot positively prove unknown/escaped process absence on the same boot while another slot is active"
+                    .into(),
+            });
+        }
+        let acct = self.host.probe_runner_account(RUNNER_USER).map_err(|err| {
+            ScalesetError::CleanupUnverified {
+                slot,
+                exit_code: None,
+                detail: format!("cannot verify {RUNNER_USER} account: {err}"),
+            }
+        })?;
+        let acct = verify_runner_account(acct).map_err(|err| ScalesetError::CleanupUnverified {
+            slot,
+            exit_code: None,
+            detail: format!("invalid runner account for host-wide absence proof: {err}"),
+        })?;
+        match self.host.inspect_runner_processes(acct.uid) {
+            RunnerProcessesState::None => Ok(()),
+            RunnerProcessesState::SomeAlive => Err(ScalesetError::CleanupUnverified {
+                slot,
+                exit_code: None,
+                detail: format!(
+                    "processes owned by {RUNNER_USER} (uid {}) are still alive on this boot; refusing to clear unknown-PGID quarantine",
+                    acct.uid
+                ),
+            }),
+            RunnerProcessesState::Uncertain(detail) => Err(ScalesetError::CleanupUnverified {
+                slot,
+                exit_code: None,
+                detail: format!(
+                    "cannot positively prove absence of {RUNNER_USER} (uid {}) processes on this boot: {detail}",
+                    acct.uid
+                ),
+            }),
+        }
     }
 
     /// Signals cancellation for one exact `order_id`, or durably fences it if it has not started.
@@ -448,15 +665,21 @@ impl<H: Host> NativeRunner<H> {
     /// # Errors
     ///
     /// Returns a typed [`ScalesetError`] on invalid input, disabled/untrusted/unsupported host,
-    /// full slots (`ci.slots_exhausted`, third waits upstream), replay refusal, cancellation,
-    /// startup failure, timeout, execution failure, or unverified cleanup (which durably
-    /// quarantines the slot).
+    /// unverified production bootstrap, host-lock contention, full slots (`ci.slots_exhausted`,
+    /// third waits upstream), replay refusal, cancellation, startup failure, timeout, execution
+    /// failure, or unverified cleanup (which durably quarantines the slot).
     pub fn execute(&self, assignment: JobAssignment<'_>) -> Result<JobOutcome, ScalesetError> {
         assignment
             .validate(&self.config.timeout_bounds)
             .map_err(|msg| ScalesetError::InvalidInput(msg.to_owned()))?;
 
         verify_config(&self.config)?;
+
+        self.host
+            .verify_production_bootstrap()
+            .map_err(ScalesetError::UnsupportedProductionBootstrap)?;
+
+        self.ensure_host_lock()?;
 
         let profile = self
             .host
@@ -475,9 +698,17 @@ impl<H: Host> NativeRunner<H> {
             .verify_runner_entrypoint(&self.config.runner_entrypoint)
             .map_err(ScalesetError::UntrustedRunnerInstall)?;
 
+        let runner_source = self
+            .host
+            .verify_runner_source(&self.config.runner_source_dir)
+            .map_err(ScalesetError::UntrustedRunnerInstall)?;
+
+        self.host
+            .verify_jobs_root(&self.config.jobs_root)
+            .map_err(ScalesetError::UntrustedRunnerInstall)?;
+
         let claim = self.claim_slot(&assignment, &profile.boot_id)?;
 
-        // Prepare private per-job work/home/tmp/cache directories.
         if claim.cancel.is_cancelled() {
             return self.abort_before_spawn(claim, None, PreSpawnAbort::Cancelled);
         }
@@ -485,6 +716,7 @@ impl<H: Host> NativeRunner<H> {
             &self.config.jobs_root,
             claim.slot,
             assignment.run_id,
+            &runner_source,
             &account,
         ) {
             Ok(dirs) => dirs,
@@ -514,23 +746,31 @@ impl<H: Host> NativeRunner<H> {
             }
         };
 
-        // Persist Active{pid, pgid} durably before waiting.
-        if let Err(err) = self.record_active_pgid(&claim, &job_dirs, spawned.pid, spawned.pgid) {
+        let start_time = self.host.process_start_time(spawned.pid);
+        let leader = start_time.map(|t| (spawned.pid, t));
+
+        // Persist Active{pid, pgid, start_time} durably before waiting.
+        if let Err(err) =
+            self.record_active_pgid(&claim, &job_dirs, spawned.pid, spawned.pgid, start_time)
+        {
             let cleanup_deadline = Instant::now() + assignment.timeouts.cleanup;
             let mut spawned = spawned;
-            let _ = self
-                .host
-                .signal_process_group(spawned.pgid, ProcessSignal::Kill);
-            let _ = spawned.child.wait();
-            let cleanup = self.verify_and_clean_after_reap(
+            let pre_reap = self
+                .kill_pgid_before_reap(spawned.pgid, spawned.pid, account.uid, cleanup_deadline)
+                .err();
+            let reaped = bounded_try_wait(&mut spawned.child, cleanup_deadline);
+            let cleanup = self.finalize_post_reap_cleanup(
                 spawned.pgid,
                 account.uid,
+                leader,
                 &job_dirs.root,
-                cleanup_deadline,
+                pre_reap,
+                reaped.is_ok(),
+                false,
+                &claim.boot_id,
             );
             return self.settle_execution_failure(
                 claim,
-                Some(spawned.pgid),
                 job_dirs.root,
                 cleanup,
                 FailedRun::StartupFailed(format!("persist active slot state: {err}")),
@@ -538,36 +778,32 @@ impl<H: Host> NativeRunner<H> {
         }
 
         let run_result = self.drive_process(spawned, &assignment, &claim.cancel, account.uid);
-        let cleanup_deadline = Instant::now() + assignment.timeouts.cleanup;
-        let cleanup = self.verify_and_clean_after_reap(
+        let cleanup = self.finalize_post_reap_cleanup(
             run_result.pgid,
             account.uid,
+            leader,
             &job_dirs.root,
-            cleanup_deadline,
+            run_result.pre_reap_error,
+            run_result.child_reaped,
+            run_result.escaped_pipe_open,
+            &claim.boot_id,
         );
 
         let redacted_tail =
             redact_runner_output(&run_result.raw_output, assignment.jit_config.expose());
 
         match run_result.stop {
-            RunStop::Exited(exit_code) => self.settle_normal_exit(
-                claim,
-                run_result.pgid,
-                job_dirs.root,
-                cleanup,
-                exit_code,
-                redacted_tail,
-            ),
+            RunStop::Exited(exit_code) => {
+                self.settle_normal_exit(claim, job_dirs.root, cleanup, exit_code, redacted_tail)
+            }
             RunStop::Cancelled => self.settle_execution_failure(
                 claim,
-                Some(run_result.pgid),
                 job_dirs.root,
                 cleanup,
                 FailedRun::Cancelled("cancelled by order".into()),
             ),
             RunStop::TimedOut => self.settle_execution_failure(
                 claim,
-                Some(run_result.pgid),
                 job_dirs.root,
                 cleanup,
                 FailedRun::TimedOut {
@@ -577,7 +813,6 @@ impl<H: Host> NativeRunner<H> {
             ),
             RunStop::WaitFailed(detail) => self.settle_execution_failure(
                 claim,
-                Some(run_result.pgid),
                 job_dirs.root,
                 cleanup,
                 FailedRun::ExecFailed(detail),
@@ -595,6 +830,12 @@ impl<H: Host> NativeRunner<H> {
         boot_id: &str,
     ) -> Result<SlotClaim, ScalesetError> {
         let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
+
+        if state.phase == LifecyclePhase::Recovering {
+            return Err(ScalesetError::StateError(
+                "cannot admit jobs while startup recovery is running".into(),
+            ));
+        }
 
         // Refuse duplicate in-flight order_id or run_id.
         if state.active_cancels.contains_key(assignment.order_id) {
@@ -729,6 +970,9 @@ impl<H: Host> NativeRunner<H> {
             )
             .map_err(ScalesetError::StateError)?;
 
+        // Once any job is admitted, one-time startup recovery is permanently closed.
+        state.phase = LifecyclePhase::Running;
+
         let cancel = Arc::new(OrderCancelHandle::new());
         state.slots[slot.index()] = SlotEntry::Active(ActiveEntry {
             order_id: assignment.order_id.to_owned(),
@@ -758,6 +1002,7 @@ impl<H: Host> NativeRunner<H> {
         job_dirs: &JobDirs,
         pid: u32,
         pgid: i32,
+        process_start_time: Option<u64>,
     ) -> Result<(), String> {
         self.store.save_slot(
             claim.slot,
@@ -768,6 +1013,7 @@ impl<H: Host> NativeRunner<H> {
                 boot_id: claim.boot_id.clone(),
                 pid,
                 pgid,
+                process_start_time,
                 job_dir: job_dirs.root.clone(),
                 started_at: claim.started_at,
             },
@@ -792,7 +1038,10 @@ impl<H: Host> NativeRunner<H> {
         let cleanup_ok = match dir_result {
             Ok(()) => self.release_slot(&claim, None),
             Err(err) => {
-                self.quarantine_claim(&claim, None, maybe_dir.clone(), &err);
+                let scope = QuarantineScope::UnknownProcessSameBoot {
+                    boot_id: claim.boot_id.clone(),
+                };
+                self.quarantine_claim(&claim, scope, maybe_dir.clone(), &err);
                 Err(err)
             }
         };
@@ -825,40 +1074,51 @@ impl<H: Host> NativeRunner<H> {
         mut spawned: SpawnedProcess,
         assignment: &JobAssignment<'_>,
         cancel: &Arc<OrderCancelHandle>,
-        _runner_uid: u32,
+        runner_uid: u32,
     ) -> DrivenProcess {
         let pgid = spawned.pgid;
         let pid = spawned.pid;
         let (tx, inbox) = mpsc::channel::<WaitEvent>();
+        let stop_io = Arc::new(AtomicBool::new(false));
+        let run_deadline = Instant::now() + assignment.timeouts.run;
 
-        // Feed the one-use JIT config over the private anonymous stdin pipe, then close and wipe.
-        let stdin_handle = spawned.child.stdin.take().map(|mut pipe| {
+        // Feed the one-use JIT config over the private anonymous stdin pipe with bounded poll/write,
+        // then close and zeroize the buffer.
+        let stdin_handle = spawned.child.stdin.take().map(|pipe| {
             let secret_line =
                 Zeroizing::new(format!("{}\n", assignment.jit_config.expose()).into_bytes());
-            thread::spawn(move || {
-                let _ = pipe.write_all(&secret_line);
-                drop(pipe);
-                drop(secret_line);
-            })
+            let stop_stdin = Arc::clone(&stop_io);
+            let stdin_deadline = run_deadline.min(Instant::now() + STDIN_WRITE_MAX_WAIT);
+            spawn_bounded_stdin_writer(pipe, secret_line, stop_stdin, stdin_deadline)
         });
 
         let stdout_buf = Arc::new(Mutex::new(BoundedTail::new(MAX_OUTPUT_TAIL_BYTES)));
         let stderr_buf = Arc::new(Mutex::new(BoundedTail::new(MAX_OUTPUT_TAIL_BYTES)));
+        let stop_draining = Arc::new(AtomicBool::new(false));
         let mut open_pipes = 0_usize;
 
         let stdout_handle = spawned.child.stdout.take().map(|pipe| {
             open_pipes += 1;
-            spawn_pipe_drainer(pipe, Arc::clone(&stdout_buf), tx.clone())
+            spawn_bounded_pipe_drainer(
+                pipe,
+                Arc::clone(&stdout_buf),
+                tx.clone(),
+                Arc::clone(&stop_draining),
+            )
         });
         let stderr_handle = spawned.child.stderr.take().map(|pipe| {
             open_pipes += 1;
-            spawn_pipe_drainer(pipe, Arc::clone(&stderr_buf), tx.clone())
+            spawn_bounded_pipe_drainer(
+                pipe,
+                Arc::clone(&stderr_buf),
+                tx.clone(),
+                Arc::clone(&stop_draining),
+            )
         });
 
         let exit_watcher = spawn_exit_watcher(pid, tx.clone());
         cancel.attach_sender(tx);
 
-        let run_deadline = Instant::now() + assignment.timeouts.run;
         let mut child_exited = false;
         let stop_reason = wait_until_done(
             &inbox,
@@ -868,9 +1128,9 @@ impl<H: Host> NativeRunner<H> {
             &mut open_pipes,
         );
 
-        // Terminate the process group cleanly before reaping the direct child. Because the direct
-        // child has not been reaped yet, `pgid` remains reserved by its zombie and cannot be
-        // recycled to an unrelated process.
+        // Terminate the entire process group BEFORE reaping `spawned.child`. Because `spawned.child`
+        // has not been reaped yet, `pgid == pid` stays pinned by its zombie and cannot be recycled
+        // by the kernel to an unrelated process.
         let cleanup_deadline = Instant::now() + assignment.timeouts.cleanup;
         match stop_reason {
             WaitStop::Cancelled | WaitStop::TimedOut => {
@@ -897,7 +1157,13 @@ impl<H: Host> NativeRunner<H> {
             }
         }
 
-        // Wait briefly for output pipes to close now that the process group has been signalled.
+        // Verify all other members of `pgid` are dead BEFORE reaping the leader zombie so we never
+        // send a signal after `pgid` could be recycled.
+        let pre_reap_error = self
+            .kill_pgid_before_reap(pgid, pid, runner_uid, cleanup_deadline)
+            .err();
+
+        // Wait bounded for stdout/stderr pipes to reach EOF after the process group is dead.
         let pipe_until = (Instant::now() + PIPE_CLOSE_GRACE).min(cleanup_deadline);
         while (!child_exited || open_pipes > 0) && Instant::now() < pipe_until {
             let remain = pipe_until.saturating_duration_since(Instant::now());
@@ -909,19 +1175,36 @@ impl<H: Host> NativeRunner<H> {
             }
         }
 
+        // Drain any already-queued PipeClosed notifications before deciding whether a pipe leaked.
+        while let Ok(ev) = inbox.try_recv() {
+            if let WaitEvent::PipeClosed = ev {
+                open_pipes = open_pipes.saturating_sub(1);
+            }
+        }
+
+        let escaped_pipe_open = open_pipes > 0;
+
+        // Always stop and join bounded I/O helper threads so no thread or read FD leaks.
+        stop_io.store(true, Ordering::Release);
+        stop_draining.store(true, Ordering::Release);
         cancel.detach_sender();
-        let wait_status = spawned.child.wait();
-        let _ = exit_watcher.join();
+
         if let Some(handle) = stdin_handle {
             let _ = handle.join();
         }
-        if open_pipes == 0 {
-            if let Some(handle) = stdout_handle {
-                let _ = handle.join();
-            }
-            if let Some(handle) = stderr_handle {
-                let _ = handle.join();
-            }
+        if let Some(handle) = stdout_handle {
+            let _ = handle.join();
+        }
+        if let Some(handle) = stderr_handle {
+            let _ = handle.join();
+        }
+
+        // Reap `spawned.child` strictly with bounded `try_wait()` (never unbounded `wait()`).
+        let wait_status = bounded_try_wait(&mut spawned.child, cleanup_deadline);
+        let child_reaped = wait_status.is_ok();
+        if child_reaped {
+            // `waitid(P_PID, pid, ..., WEXITED | WNOWAIT)` already returned or returns immediately.
+            let _ = exit_watcher.join();
         }
 
         let stdout = stdout_buf
@@ -953,7 +1236,7 @@ impl<H: Host> NativeRunner<H> {
                         .unwrap_or(-1);
                     RunStop::Exited(code)
                 }
-                Err(err) => RunStop::WaitFailed(format!("wait on runner process failed: {err}")),
+                Err(detail) => RunStop::WaitFailed(detail),
             },
         };
 
@@ -961,29 +1244,149 @@ impl<H: Host> NativeRunner<H> {
             pgid,
             stop,
             raw_output,
+            pre_reap_error,
+            child_reaped,
+            escaped_pipe_open,
         }
     }
 
-    fn verify_and_clean_after_reap(
+    /// Terminates and verifies absence of all non-zombie members of `pgid` WHILE `leader_pid` is
+    /// still unreaped (pinning `pgid` in the kernel so it cannot be recycled).
+    fn kill_pgid_before_reap(
         &self,
         pgid: i32,
+        leader_pid: u32,
         runner_uid: u32,
-        job_dir: &Path,
         deadline: Instant,
     ) -> Result<(), String> {
-        self.verify_or_kill_owned_pgid(pgid, runner_uid, deadline)?;
-        self.remove_and_verify_dir_absent(job_dir)
+        loop {
+            match self
+                .host
+                .inspect_process_group_live(pgid, leader_pid, runner_uid)
+            {
+                ProcessGroupState::Absent => return Ok(()),
+                ProcessGroupState::Uncertain(detail) => {
+                    return Err(format!(
+                        "pre-reap process group {pgid} state uncertain: {detail}"
+                    ));
+                }
+                ProcessGroupState::OwnedAlive => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "process group {pgid} still had live members at cleanup deadline"
+                        ));
+                    }
+                    if let Err(err) = self.host.signal_process_group(pgid, ProcessSignal::Kill) {
+                        return Err(format!("SIGKILL process group {pgid}: {err}"));
+                    }
+                    let step = ABSENCE_PROBE_INTERVAL
+                        .min(deadline.saturating_duration_since(Instant::now()));
+                    if !step.is_zero() {
+                        thread::sleep(step);
+                    }
+                }
+            }
+        }
     }
 
-    fn verify_or_kill_owned_pgid(
+    /// Post-reap verification and directory cleanup.
+    ///
+    /// Strictly read-only on `pgid` (NEVER sends signals after the leader is reaped, eliminating
+    /// any risk of signalling a recycled PGID or unrelated job).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "combines bounded pre-reap, reap, pipe, post-reap, and directory verification into one typed outcome"
+    )]
+    fn finalize_post_reap_cleanup(
         &self,
         pgid: i32,
         runner_uid: u32,
+        leader: Option<(u32, u64)>,
+        job_dir: &Path,
+        pre_reap_error: Option<String>,
+        child_reaped: bool,
+        escaped_pipe_open: bool,
+        boot_id: &str,
+    ) -> Result<(), CleanupFailure> {
+        let known_scope = QuarantineScope::KnownPgid {
+            pgid,
+            boot_id: boot_id.to_owned(),
+            leader,
+        };
+        let unknown_scope = QuarantineScope::UnknownProcessSameBoot {
+            boot_id: boot_id.to_owned(),
+        };
+
+        if escaped_pipe_open {
+            // An escaped descendant (e.g. `setsid`) outside `pgid` held stdout/stderr open past
+            // `PIPE_CLOSE_GRACE`. Still attempt best-effort directory removal only if `pgid` is
+            // absent, but unconditionally quarantine with `UnknownProcessSameBoot` so the slot
+            // cannot be cleared on this boot without positive host-wide absence proof.
+            return Err(CleanupFailure {
+                scope: unknown_scope,
+                detail: "escaped descendant held stdout/stderr pipe open past cleanup grace; slot quarantined"
+                    .into(),
+            });
+        }
+
+        if !child_reaped {
+            return Err(CleanupFailure {
+                scope: known_scope,
+                detail: format!(
+                    "runner child in process group {pgid} did not terminate before cleanup deadline"
+                ),
+            });
+        }
+
+        if let Some(detail) = pre_reap_error {
+            return Err(CleanupFailure {
+                scope: known_scope,
+                detail,
+            });
+        }
+
+        // Read-only post-reap verification: never signal after reap!
+        match self.host.inspect_process_group(pgid, runner_uid, leader) {
+            ProcessGroupState::Absent => {}
+            ProcessGroupState::OwnedAlive => {
+                return Err(CleanupFailure {
+                    scope: known_scope,
+                    detail: format!(
+                        "process group {pgid} still observed alive after reap; refusing to signal potentially recycled PGID"
+                    ),
+                });
+            }
+            ProcessGroupState::Uncertain(detail) => {
+                return Err(CleanupFailure {
+                    scope: known_scope,
+                    detail: format!("process group {pgid} state uncertain after reap: {detail}"),
+                });
+            }
+        }
+
+        self.remove_and_verify_dir_absent(job_dir)
+            .map_err(|detail| CleanupFailure {
+                scope: known_scope,
+                detail,
+            })
+    }
+
+    /// Startup-recovery-only teardown of an orphaned same-boot PGID (runs under the exclusive host
+    /// lock with zero active slots). Re-verifies ownership and leader start time before every
+    /// signal so recycled PIDs or non-runner processes are never signalled.
+    fn verify_or_kill_recovery_pgid(
+        &self,
+        pgid: i32,
+        runner_uid: u32,
+        expected_leader: Option<(u32, u64)>,
         deadline: Instant,
     ) -> Result<(), String> {
         let mut sent_term = false;
         loop {
-            match self.host.inspect_process_group(pgid, runner_uid) {
+            match self
+                .host
+                .inspect_process_group(pgid, runner_uid, expected_leader)
+            {
                 ProcessGroupState::Absent => return Ok(()),
                 ProcessGroupState::Uncertain(detail) => {
                     return Err(format!("process group {pgid} state uncertain: {detail}"));
@@ -991,7 +1394,7 @@ impl<H: Host> NativeRunner<H> {
                 ProcessGroupState::OwnedAlive => {
                     if Instant::now() >= deadline {
                         return Err(format!(
-                            "process group {pgid} still alive after cleanup deadline"
+                            "process group {pgid} still alive after startup recovery deadline"
                         ));
                     }
                     let sig = if !sent_term {
@@ -1031,9 +1434,8 @@ impl<H: Host> NativeRunner<H> {
     fn settle_normal_exit(
         &self,
         claim: SlotClaim,
-        pgid: i32,
         job_dir: std::path::PathBuf,
-        cleanup: Result<(), String>,
+        cleanup: Result<(), CleanupFailure>,
         exit_code: i64,
         output_tail: String,
     ) -> Result<JobOutcome, ScalesetError> {
@@ -1046,7 +1448,10 @@ impl<H: Host> NativeRunner<H> {
                     output_tail,
                 }),
                 Err(err) => {
-                    self.quarantine_claim(&claim, Some(pgid), Some(job_dir), &err);
+                    let scope = QuarantineScope::UnknownProcessSameBoot {
+                        boot_id: claim.boot_id.clone(),
+                    };
+                    self.quarantine_claim(&claim, scope, Some(job_dir), &err);
                     Err(ScalesetError::CleanupUnverified {
                         slot: claim.slot,
                         exit_code: Some(exit_code),
@@ -1054,12 +1459,12 @@ impl<H: Host> NativeRunner<H> {
                     })
                 }
             },
-            Err(detail) => {
-                self.quarantine_claim(&claim, Some(pgid), Some(job_dir), &detail);
+            Err(failure) => {
+                self.quarantine_claim(&claim, failure.scope, Some(job_dir), &failure.detail);
                 Err(ScalesetError::CleanupUnverified {
                     slot: claim.slot,
                     exit_code: Some(exit_code),
-                    detail,
+                    detail: failure.detail,
                 })
             }
         }
@@ -1068,21 +1473,23 @@ impl<H: Host> NativeRunner<H> {
     fn settle_execution_failure(
         &self,
         claim: SlotClaim,
-        pgid: Option<i32>,
         job_dir: std::path::PathBuf,
-        cleanup: Result<(), String>,
+        cleanup: Result<(), CleanupFailure>,
         failure: FailedRun,
     ) -> Result<JobOutcome, ScalesetError> {
         let (cleanup_verified, quarantined_slot) = match cleanup {
             Ok(()) => match self.release_slot(&claim, None) {
                 Ok(()) => (true, None),
                 Err(err) => {
-                    self.quarantine_claim(&claim, pgid, Some(job_dir), &err);
+                    let scope = QuarantineScope::UnknownProcessSameBoot {
+                        boot_id: claim.boot_id.clone(),
+                    };
+                    self.quarantine_claim(&claim, scope, Some(job_dir), &err);
                     (false, Some(claim.slot))
                 }
             },
             Err(err) => {
-                self.quarantine_claim(&claim, pgid, Some(job_dir), &err);
+                self.quarantine_claim(&claim, err.scope, Some(job_dir), &err.detail);
                 (false, Some(claim.slot))
             }
         };
@@ -1137,7 +1544,7 @@ impl<H: Host> NativeRunner<H> {
     fn quarantine_claim(
         &self,
         claim: &SlotClaim,
-        pgid: Option<i32>,
+        scope: QuarantineScope,
         job_dir: Option<std::path::PathBuf>,
         reason: &str,
     ) {
@@ -1157,8 +1564,7 @@ impl<H: Host> NativeRunner<H> {
             Some(claim.order_id.clone()),
             Some(claim.run_id.clone()),
             Some(claim.runner_name.clone()),
-            Some(claim.boot_id.clone()),
-            pgid,
+            scope,
             job_dir,
             reason,
         );
@@ -1176,8 +1582,7 @@ impl<H: Host> NativeRunner<H> {
         order_id: Option<String>,
         run_id: Option<String>,
         runner_name: Option<String>,
-        boot_id: Option<String>,
-        pgid: Option<i32>,
+        scope: QuarantineScope,
         job_dir: Option<std::path::PathBuf>,
         reason: &str,
     ) {
@@ -1186,8 +1591,7 @@ impl<H: Host> NativeRunner<H> {
             order_id: order_id.clone(),
             run_id: run_id.clone(),
             runner_name: runner_name.clone(),
-            boot_id: boot_id.clone(),
-            pgid,
+            scope: scope.clone(),
             job_dir: job_dir.clone(),
             reason: reason.to_owned(),
             quarantined_at,
@@ -1204,8 +1608,7 @@ impl<H: Host> NativeRunner<H> {
             order_id,
             run_id,
             runner_name,
-            boot_id,
-            pgid,
+            scope,
             job_dir,
             reason: reason.to_owned(),
             quarantined_at,
@@ -1213,7 +1616,8 @@ impl<H: Host> NativeRunner<H> {
     }
 }
 
-/// Builds a secret-free [`SpawnSpec`] with strictly isolated per-job paths and allowlisted env.
+/// Builds a secret-free [`SpawnSpec`] with separate per-job paths, private staged runner paths,
+/// and allowlisted environment variables.
 fn build_spawn_spec(
     entrypoint: std::path::PathBuf,
     assignment: &JobAssignment<'_>,
@@ -1221,11 +1625,20 @@ fn build_spawn_spec(
     dirs: &JobDirs,
     account: &RunnerAccount,
 ) -> SpawnSpec {
+    let runner_exec = dirs.runner.join("run.sh");
     let mut env = BTreeMap::new();
     env.insert("HOME".into(), dirs.home.to_string_lossy().into_owned());
     env.insert("TMPDIR".into(), dirs.tmp.to_string_lossy().into_owned());
     env.insert("TEMP".into(), dirs.tmp.to_string_lossy().into_owned());
     env.insert("TMP".into(), dirs.tmp.to_string_lossy().into_owned());
+    env.insert(
+        "RUNNER_TEMP".into(),
+        dirs.tmp.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "RUNNER_TOOL_CACHE".into(),
+        dirs.cache.to_string_lossy().into_owned(),
+    );
     env.insert(
         "XDG_CACHE_HOME".into(),
         dirs.cache.to_string_lossy().into_owned(),
@@ -1258,6 +1671,14 @@ fn build_spawn_spec(
         "ORBIT_CI_CACHE_DIR".into(),
         dirs.cache.to_string_lossy().into_owned(),
     );
+    env.insert(
+        "ORBIT_CI_RUNNER_DIR".into(),
+        dirs.runner.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "ORBIT_CI_RUNNER_EXEC".into(),
+        runner_exec.to_string_lossy().into_owned(),
+    );
     env.insert("ORBIT_CI_RUN_ID".into(), assignment.run_id.to_owned());
     env.insert(
         "ORBIT_CI_RUNNER_NAME".into(),
@@ -1284,6 +1705,12 @@ fn build_spawn_spec(
 pub(crate) fn redact_runner_output(text: &str, jit_config: &str) -> String {
     let without_jit = orbit_redact::redact_values(text, &[jit_config.to_owned()]);
     orbit_redact::redact_tail_bytes(&without_jit, MAX_OUTPUT_TAIL_BYTES)
+}
+
+#[derive(Debug)]
+struct CleanupFailure {
+    scope: QuarantineScope,
+    detail: String,
 }
 
 #[derive(Debug)]
@@ -1329,6 +1756,9 @@ struct DrivenProcess {
     pgid: i32,
     stop: RunStop,
     raw_output: String,
+    pre_reap_error: Option<String>,
+    child_reaped: bool,
+    escaped_pipe_open: bool,
 }
 
 struct SlotClaim {
@@ -1381,6 +1811,13 @@ impl OrderCancelHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecyclePhase {
+    Fresh,
+    Recovering,
+    Running,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveEntry {
     order_id: String,
@@ -1395,11 +1832,19 @@ struct QuarantineEntry {
     order_id: Option<String>,
     run_id: Option<String>,
     runner_name: Option<String>,
-    boot_id: Option<String>,
-    pgid: Option<i32>,
+    scope: QuarantineScope,
     job_dir: Option<std::path::PathBuf>,
     reason: String,
     quarantined_at: DateTime<Utc>,
+}
+
+impl QuarantineEntry {
+    fn recorded_pgid(&self) -> Option<i32> {
+        match &self.scope {
+            QuarantineScope::KnownPgid { pgid, .. } => Some(*pgid),
+            QuarantineScope::UnknownProcessSameBoot { .. } | QuarantineScope::UnknownBoot => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1410,6 +1855,8 @@ enum SlotEntry {
 }
 
 struct RuntimeState {
+    host_lock: Option<HostLock>,
+    phase: LifecyclePhase,
     slots: [SlotEntry; HOST_SLOT_COUNT],
     active_cancels: HashMap<String, Arc<OrderCancelHandle>>,
 }
@@ -1427,8 +1874,7 @@ impl RuntimeState {
                     order_id: None,
                     run_id: None,
                     runner_name: None,
-                    boot_id: None,
-                    pgid: None,
+                    scope: QuarantineScope::UnknownBoot,
                     job_dir: None,
                     reason: format!("corrupt durable slot state: {detail}"),
                     quarantined_at: Utc::now(),
@@ -1437,8 +1883,7 @@ impl RuntimeState {
                     order_id,
                     run_id,
                     runner_name,
-                    boot_id,
-                    pgid,
+                    scope,
                     job_dir,
                     reason,
                     quarantined_at,
@@ -1446,8 +1891,7 @@ impl RuntimeState {
                     order_id,
                     run_id,
                     runner_name,
-                    boot_id,
-                    pgid,
+                    scope,
                     job_dir,
                     reason,
                     quarantined_at,
@@ -1463,8 +1907,7 @@ impl RuntimeState {
                     order_id: Some(order_id),
                     run_id: Some(run_id),
                     runner_name: Some(runner_name),
-                    boot_id: Some(boot_id),
-                    pgid: None,
+                    scope: QuarantineScope::UnknownProcessSameBoot { boot_id },
                     job_dir: Some(job_dir),
                     reason: "unrecovered starting slot from prior process lifetime".into(),
                     quarantined_at: started_at,
@@ -1474,16 +1917,20 @@ impl RuntimeState {
                     run_id,
                     runner_name,
                     boot_id,
+                    pid,
                     pgid,
+                    process_start_time,
                     job_dir,
                     started_at,
-                    ..
                 }) => SlotEntry::Quarantined(QuarantineEntry {
                     order_id: Some(order_id),
                     run_id: Some(run_id),
                     runner_name: Some(runner_name),
-                    boot_id: Some(boot_id),
-                    pgid: Some(pgid),
+                    scope: QuarantineScope::KnownPgid {
+                        pgid,
+                        boot_id,
+                        leader: process_start_time.map(|t| (pid, t)),
+                    },
                     job_dir: Some(job_dir),
                     reason: "unrecovered active slot awaiting startup recovery".into(),
                     quarantined_at: started_at,
@@ -1491,6 +1938,8 @@ impl RuntimeState {
             };
         }
         Self {
+            host_lock: None,
+            phase: LifecyclePhase::Fresh,
             slots,
             active_cancels: HashMap::new(),
         }
@@ -1509,7 +1958,7 @@ impl RuntimeState {
             SlotEntry::Quarantined(q) => SlotStatus::Quarantined {
                 order_id: q.order_id.clone(),
                 run_id: q.run_id.clone(),
-                pgid: q.pgid,
+                pgid: q.recorded_pgid(),
                 job_dir: q.job_dir.clone(),
                 reason: q.reason.clone(),
                 quarantined_at: q.quarantined_at,
@@ -1561,27 +2010,152 @@ impl BoundedTail {
     }
 }
 
-fn spawn_pipe_drainer<R: io::Read + Send + 'static>(
+fn set_nonblocking(fd: libc::c_int) {
+    // SAFETY: `fcntl(F_GETFL)` / `fcntl(F_SETFL)` on a valid open pipe file descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+/// Writes the zeroized JIT config to the child's stdin pipe using non-blocking I/O + `poll()`,
+/// guaranteeing bounded exit even if the child ignores stdin or an escaped descendant inherits it.
+fn spawn_bounded_stdin_writer(
+    mut pipe: std::process::ChildStdin,
+    secret_line: Zeroizing<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    deadline: Instant,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let fd = pipe.as_raw_fd();
+        set_nonblocking(fd);
+        let mut written = 0_usize;
+        while written < secret_line.len() && !stop.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to 1 valid `pollfd` struct.
+            let rc = unsafe { libc::poll(&raw mut pfd, 1, IO_POLL_SLICE_MS) };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                continue;
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                break;
+            }
+            match pipe.write(&secret_line[written..]) {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+        drop(pipe);
+        drop(secret_line);
+    })
+}
+
+/// Drains a child stdout/stderr pipe using `poll()` with short slices so an escaped descendant
+/// holding the write end open can never block or leak the drainer thread.
+fn spawn_bounded_pipe_drainer<R: io::Read + std::os::fd::AsRawFd + Send + 'static>(
     mut reader: R,
     tail: Arc<Mutex<BoundedTail>>,
     tx: Sender<WaitEvent>,
+    stop: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
+        let fd = reader.as_raw_fd();
+        set_nonblocking(fd);
         let mut chunk = [0_u8; 4096];
-        loop {
+        let mut saw_eof = false;
+        while !stop.load(Ordering::Acquire) {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to 1 valid `pollfd` struct.
+            let rc = unsafe { libc::poll(&raw mut pfd, 1, IO_POLL_SLICE_MS) };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                saw_eof = true;
+                break;
+            }
+            if rc == 0 {
+                continue;
+            }
             match reader.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => {
+                    saw_eof = true;
+                    break;
+                }
                 Ok(n) => {
                     tail.lock()
                         .expect("output tail lock poisoned")
                         .push(&chunk[..n]);
                 }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                        saw_eof = true;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    saw_eof = true;
+                    break;
+                }
             }
         }
-        let _ = tx.send(WaitEvent::PipeClosed);
+        if saw_eof {
+            let _ = tx.send(WaitEvent::PipeClosed);
+        }
     })
+}
+
+/// Reaps `child` with strictly bounded `try_wait()` polling up to `deadline`.
+fn bounded_try_wait(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> Result<std::process::ExitStatus, String> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting to reap runner child process".into());
+                }
+                let step =
+                    ABSENCE_PROBE_INTERVAL.min(deadline.saturating_duration_since(Instant::now()));
+                if !step.is_zero() {
+                    thread::sleep(step);
+                }
+            }
+            Err(err) => return Err(format!("try_wait on runner process failed: {err}")),
+        }
+    }
 }
 
 /// Watches for child exit via `waitid(P_PID, pid, ..., WEXITED | WNOWAIT)` without reaping it,
@@ -1592,7 +2166,7 @@ fn spawn_exit_watcher(pid: u32, tx: Sender<WaitEvent>) -> thread::JoinHandle<()>
         loop {
             // SAFETY: `siginfo_t` is plain old data; all zeros is valid.
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // SAFETY: `info` is valid and writable; `WNOWAIT` leaves child waitable for `Child::wait`.
+            // SAFETY: `info` is valid and writable; `WNOWAIT` leaves child waitable for `try_wait`.
             let rc = unsafe {
                 libc::waitid(
                     libc::P_PID,
