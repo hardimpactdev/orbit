@@ -828,6 +828,7 @@ mod tests {
                 ])
                 .env(CHILD, "1")
                 .env("PATH", "/usr/bin:/bin")
+                .env_remove("CODEX_HOME")
                 .env_remove("__MISE_DIFF")
                 .output()
                 .unwrap();
@@ -857,7 +858,10 @@ exit 1
             .unwrap();
         }
         let config = CodexConfig::default().with_instance(Some(&json!({
-            "environment":[{"name":"HOME","value":dir}]
+            "environment":[
+                {"name":"HOME","value":dir},
+                {"name":"CODEX_HOME","value":dir.join(".codex")},
+            ]
         })));
         let provider = crate::CodexProvider::new("codex".into(), config);
         let (inbox, _events) = tokio::sync::mpsc::channel(8);
@@ -992,6 +996,7 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
         .unwrap();
         let entry = json!({"environment":[
             {"name":"HOME","value":dir},
+            {"name":"CODEX_HOME","value":dir.join(".codex")},
             {"name":"PATH","value":"/missing"},
         ]});
         let config = CodexConfig::default().with_instance(Some(&entry));
@@ -1214,10 +1219,17 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
             instance_env: vec![("OPENAI_BASE_URL".into(), "http://router".into())].into(),
             ..CodexConfig::default()
         };
-        let spec = launch_spec(&config, None, false);
-        let path = conn_support::login_env::var_os("PATH").unwrap();
-        let home = std::env::var("HOME").unwrap();
-        let expected_path = format!("{}:{home}/.local/bin", path.to_string_lossy());
+        let expected_path = "/usr/bin:/bin:/home/ada/.local/bin".to_owned();
+        let host_without_java = |name: &str| match name {
+            "PATH" => Some("/usr/bin:/bin".into()),
+            "HOME" => Some("/home/ada".into()),
+            _ => None,
+        };
+        let spec = app_server_spec(
+            &config,
+            None,
+            env_with_login(&config, false, host_without_java),
+        );
         assert_eq!(spec.program, PathBuf::from("codex"));
         assert_eq!(
             spec.args,
@@ -1251,16 +1263,55 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
                 "JAVA_HOME"
             ]
         );
-        let from_env = launch_spec(&config, Some("--disable bar"), true);
+        let from_env = app_server_spec(
+            &config,
+            Some("--disable bar"),
+            env_with_login(&config, true, host_without_java),
+        );
         assert_eq!(
             from_env.env_set,
             [
                 ("OPENAI_BASE_URL".into(), "http://router".into()),
-                ("PATH".into(), expected_path)
+                ("PATH".into(), expected_path.clone())
             ],
             "a host originator wins, as the TS spread lets it"
         );
         assert_eq!(&from_env.args[3..], ["--disable", "bar"]);
+
+        let host_with_java = |name: &str| match name {
+            "PATH" => Some("/usr/bin:/bin".into()),
+            "HOME" => Some("/home/ada".into()),
+            "JAVA_HOME" => Some("/usr/lib/jvm/temurin-17-jdk-amd64".into()),
+            _ => None,
+        };
+        let with_java = app_server_spec(
+            &config,
+            None,
+            env_with_login(&config, false, host_with_java),
+        );
+        assert_eq!(
+            with_java.env_set,
+            [
+                (
+                    "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".into(),
+                    "T3 Code".into()
+                ),
+                ("OPENAI_BASE_URL".into(), "http://router".into()),
+                ("PATH".into(), expected_path),
+                (
+                    "JAVA_HOME".into(),
+                    "/usr/lib/jvm/temurin-17-jdk-amd64".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            with_java.env_remove,
+            [
+                "CONN_LARAVEL_APP_KEY",
+                "CONN_LARAVEL_APP_PREVIOUS_KEYS",
+                "__MISE_DIFF"
+            ]
+        );
     }
 
     /// `buildCodexTurnStartParams`: MCP app context goes in `additionalContext` as quoted user

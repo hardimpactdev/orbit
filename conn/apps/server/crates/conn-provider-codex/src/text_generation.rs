@@ -700,6 +700,7 @@ echo "$step $PATH $CODEX_INTERNAL_ORIGINATOR_OVERRIDE" >> "$HOME/launches"
             "config":{"launchArgs":"--strict-config"},
             "environment":[
                 {"name":"HOME","value":dir},
+                {"name":"CODEX_HOME","value":dir.join(".codex")},
                 {"name":"PATH","value":"/missing"},
                 {"name":launch::ORIGINATOR_ENV,"value":"instance"}
             ]
