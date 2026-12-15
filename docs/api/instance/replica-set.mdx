@@ -15,7 +15,9 @@ curl -X POST -H 'Content-Type: application/json' \
 
 Both nodes need an active managed Linux `app-dev` role in the same Cluster. The source needs a recorded private LAN address. Both nodes must have a direct Ethernet route to each other. The destination uses its local address for the route to the source. If the destination records a LAN address, it must match. This check leaves Cluster settings unchanged. Nested copies also require the destination to have applied its nested fleet settings.
 
-For each transfer the source agent opens a temporary TLS listener on its LAN address. It tries 16 TCP ports starting at the Incus peer port (normally 8444 through 8459), skipping occupied ports and Caddy listeners. The first port moves up if Caddy reserves it. Only the selected destination can connect, and only for the offered snapshot. Admission closes once the migration websockets connect or after 90 seconds. The agent leaves Incus listener settings untouched.
+For each transfer the source agent opens a temporary TLS listener on its LAN address. It tries 16 TCP ports starting at the Incus peer port (normally 8444 through 8459), skipping occupied ports and Caddy listeners. The first port moves up if Caddy reserves it. Only the selected destination can connect, and only for the offered snapshot. Admission closes once the control and filesystem WebSockets connect or after 90 seconds.
+
+The destination agent verifies the source certificate from the sealed offer and connects each WebSocket to the matching local Incus operation. Both nodes keep their Incus project restrictions and listener settings. The destination needs no inbound port for replication.
 
 When Orbit enforces the firewall it grants temporary access to the destination address. On shared hosts the existing firewall must allow the destination to reach a free port in that range. Simultaneous pulls each need a free port.
 

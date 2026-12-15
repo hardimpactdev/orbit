@@ -1,4 +1,4 @@
-//! Sealed Incus snapshot pull. Neither peer receives authority over the other's Incus
+//! Sealed Incus snapshot relay. Neither peer receives authority over the other's Incus
 //! project. The only reachable object is the one offered by the source for this generation.
 use super::{
     Context, FLAVOR,
@@ -337,15 +337,37 @@ impl Store {
         let ticket: Ticket = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         let (url, body) = self.pull_request(p, part, &ticket, &offer.operation)?;
         route(p.source_ip, p.destination_ip)?;
-        self.local
-            .change("POST", &url, Some(&body), None, deadline(7000))
-            .map_err(|e| {
+        self.receive(&ticket, &url, &body, deadline(7000))
+    }
+
+    fn receive(
+        &self,
+        ticket: &Ticket,
+        url: &str,
+        body: &Value,
+        until: Instant,
+    ) -> Result<(), ActionError> {
+        let (operation, secrets) = self.local.migration_sink(url, body, until).map_err(|e| {
+            ActionError::coded(
+                e.code,
+                format_args!("Incus could not open the {:?} receiver.", ticket.part),
+            )
+        })?;
+        let result = relay::bridge(ticket, &operation, &secrets, until).and_then(|()| {
+            self.local.finish_migration(&operation, until).map_err(|e| {
                 ActionError::coded(
                     e.code,
-                    format_args!("Incus could not receive the {part:?} snapshot."),
+                    format_args!("Incus could not receive the {:?} snapshot.", ticket.part),
                 )
-            })?;
-        Ok(())
+            })
+        });
+        if result.is_err() {
+            // A failed handshake can leave Incus waiting for a socket that will never arrive.
+            let _ = self
+                .local
+                .change::<Value>("DELETE", &operation, None, None, deadline(10));
+        }
+        result
     }
 
     fn pull_request(
@@ -788,11 +810,12 @@ impl Ticket {
         {
             return Err(invalid());
         }
+        relay::validate_secrets(&self.secrets)?;
+        // Restricted projects accept a push receiver. Keep the remote operation,
+        // certificate and secrets in the agent, out of the local Incus request.
         Ok(
-            json!({"type":"migration","mode":"pull","refresh":false,"live":false,
-            "instance_only":true,"volume_only":true,"certificate":self.certificate,
-            "operation":format!("https://{}:{}{}",p.source_ip,self.port,operation),
-            "secrets":self.secrets}),
+            json!({"type":"migration","mode":"push","refresh":false,"live":false,
+            "instance_only":true,"volume_only":true}),
         )
     }
 }
