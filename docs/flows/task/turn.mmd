@@ -1,6 +1,7 @@
 sequenceDiagram
   %% command: task:turn
   %% kind: tasks.turn
+  %% not built yet: the private preview of an interactive Linux web task (see `task/start`); today an interactive task runs only on a macOS runner
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -28,6 +29,7 @@ sequenceDiagram
       G->>D: Read recorded turn state<br/>pending · accepted · completed
       %%> What it does:
       %%> - if the recorded follow-up turn is still unacknowledged (`Turn::Pending`), resends the exact same `request_id` (`clientRequestId`) to Conn and atomically replays any Conn observations buffered for that `(thread_id, run_id)`; if already accepted or completed, returns its recorded `run_id` and `thread_id` without starting a second turn
+      %%> - a lost reply is recovered this way: replaying the same `request_id` and prompt never starts a second turn, copy or preview
       G-->>C: Operation succeeded<br/>deduplicated true
     else new follow-up turn
       G->>D: Save pending turn on the same implementer agent<br/>request_id · prompt hash only · attention cleared
@@ -35,6 +37,8 @@ sequenceDiagram
       %%> - persists only `request_id` and `prompt_sha256` (never the follow-up prompt text) before contacting Conn so a replay uses the exact same `clientRequestId` without overwriting an unresolved dispatch
       %%> - clears the previous turn's candidate commit until this turn writes a new delivery receipt
       G->>I: Send prompt to the existing Conn thread<br/>same Instance · same agent · clientRequestId
+      %%> What it does:
+      %%> - the turn edits the same copy, thread and branch; an interactive web task's preview keeps its URL and serves the copy's working tree as the agent edits it, with no new Route, deploy or publication
       alt Conn refuses or times out
         I--xG: Turn delivery failed
         G->>D: Mark agent failed and flag turn_failed<br/>Instance and thread kept
@@ -44,6 +48,8 @@ sequenceDiagram
         G->>D: Record accepted turn and replay buffered observations<br/>agent working or settled · last_run_id · task.updated
         G-->>C: Operation succeeded<br/>task_id · agent_id · thread_id · run_id
         Note over G,I: Turn finishes later via Conn observation<br/>returns to interactive idle · no automatic check, review, publish or cleanup
+        %%> Result:
+        %%> - in interactive idle the copy and its preview stay up (the copy may sleep and wakes on the next request to the preview, as any development Instance); nothing is pushed, opened, merged or torn down before `task:finish`
       end
     end
   end

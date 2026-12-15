@@ -7,6 +7,10 @@ description: "Start a task by kicking off tasks.provision and the Conn Server ev
 
 Start a `todo` task, or retry the publication of an approved task. The Gateway admits an Operation and returns HTTP `202 Accepted` with `poll_after_seconds`.
 
+<Note>
+Interactive tasks on Linux with a private preview are being built. Until then, an interactive task needs a macOS runner (`422 tasks.macos_runner_required`), `task:start` takes no `destination`, and `interactive.preview` is absent.
+</Note>
+
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
 ```
@@ -23,7 +27,12 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
 - **No retry for other failures**: Any other clone refusal or a failed copy ends the wait. An automatic resume that fails this way flags the task `needs_attention` with reason `start_failed`. Start the task again or cancel it. When an automatic resume gets its copy but the implementer's first turn cannot be handed off, the task keeps its Instance and needs attention with reason `turn_failed` instead.
 - **What reopens a wait**: After a change commits, core signals the tasks extension when a Project's default ends a create or deploy, when its automatic deployment's tick result changes (for example from `deploying` to `up_to_date`), when its automatic deployment is turned on or off or its merge check changes, or when [`instance:promote`](/api/instance/promote) makes another Instance the default (a promotion or a rollback). Each signal only rechecks clone admission, so a failed refresh or a seed behind the branch keeps the task waiting. A resumed `tasks.provision` records the same `waiting` or started result as a requested start.
 - **Cancellation**: `task:cancel` removes the reservation and any wait, so a cancelled task never resumes.
-- **Interactive tasks**: A task with `mode: interactive` requires a macOS runner on the task or its Project (`422 tasks.macos_runner_required`) and never falls back to a Linux Instance. After its first turn finishes, it pauses in interactive idle (`interactive.phase: idle`) until [`task:turn`](/api/task/turn) sends a follow-up edit or [`task:finish`](/api/task/finish) hands the candidate to check and review.
+- **Interactive tasks**: A task with `mode: interactive` and a macOS runner on the task or its Project always starts on that runner and never falls back to a Linux Instance. Without a macOS runner, it starts on Linux only when its Project is web-serving (any type except `laravel-package` and `node-package`); otherwise `422 tasks.macos_runner_required`. After its first turn finishes, it pauses in interactive idle (`interactive.phase: idle`) until [`task:turn`](/api/task/turn) sends a follow-up edit or [`task:finish`](/api/task/finish) hands the candidate to check and review.
+- **Linux placement**: An interactive Linux task gets a restricted, writable copy of the Project's development `default`. By default the copy runs on the default's node. Pass `destination: { "node": "<node>" }` to place it on another Linux node in the default's Cluster that holds a current, enabled and ready [replica](/api/instance/replica-list). Core checks the replica's generation, version, readiness and Cluster when it creates the copy, and never falls back to another node. `destination` is refused for an automated task or a task with a macOS runner (`422 validation.failed`).
+- **Stable placement**: The first start records the destination node and the source default's Instance on the task's reservation. Every retry and resumed start uses that record. A start that names another node is refused (`409 tasks.destination_conflict`). When the Project's default is no longer the recorded Instance (after [`instance:promote`](/api/instance/promote)), the start fails with `tasks.destination_stale` and does not retry. Cancel the task and start a new one.
+- **Replica refresh**: While the destination's replica is enabled and refreshing, the start waits like a refreshing default: `start_waiting.code` is `instance.default_seed_in_flight` and the reason is `replica_refreshing`. When the refresh ends, successfully or not, core signals that copy admission may have reopened, and the start rechecks the same node. A disabled replica, a node outside the default's Cluster, a stale replica with no refresh running, or an offline node fails the start with `instance.default_elsewhere` and `details.reason` instead of waiting.
+- **Private preview**: An interactive Linux task's copy serves a private HTTPS preview at `https://{reserved name}.{private suffix}` (such as `https://task-42-<uuid>.orbit`). The domain uses the task's stable reserved Instance name under the Gateway's configured private suffix, so it is the same on every retry. Core reserves it as the copy's own private `app` Route when it creates the copy, and publishes it before the copy is active. Its certificate chains to the [Fleet Root CA](/concepts/certificates), and it answers only on the private fleet network. `interactive.preview.url` and `result.preview_url` appear only once the copy is active and its Route is live. A domain that another Route already holds fails the start with `route.domain_conflict`. No copy is made and no other domain is tried. A failed copy withdraws its Route with it.
+- **No credentials**: The copy is restricted like every task copy. The task gets no GitHub credentials, and nothing is pushed, opened or merged before [`task:finish`](/api/task/finish).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-start` when `tasks` is enabled.
 
 ## Flow
@@ -39,4 +48,8 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
 | `409` | `extension.disabled` | The `tasks` extension switch is off. |
 | `409` | `extension.busy` | Another start, cancel, complete, publication or merge step holds the task. |
 | `409` | `tasks.not_ready` | The task is not startable, and is not a `waiting_for_review` task flagged `publish_failed`. |
-| `422` | `validation.failed` | Invalid request. |
+| `409` | `tasks.destination_conflict` | The start names a `destination` node other than the one an earlier start recorded. `details.node` names the recorded node. |
+| `422` | `tasks.macos_runner_required` | An interactive task has no macOS runner and its Project is not web-serving. |
+| `422` | `validation.failed` | Invalid request, or `destination` sent for an automated task or a task with a macOS runner. |
+
+The Operation fails without retrying with `tasks.destination_stale` when the Project's default is no longer the recorded source, with `instance.default_elsewhere` when the recorded destination holds no usable replica, and with `route.domain_conflict` when another Route holds the preview domain.
