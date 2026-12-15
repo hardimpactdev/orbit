@@ -44,7 +44,7 @@ sequenceDiagram
               alt Valid PolarReceipt::Prepared
                 Note over G: Validate receipt against order and persist `prepared` step in operation_steps
               else Settled transient error or agent operation.interrupted
-                Note over G: Record prepare-transient-<n> · advance to prepare-<n+1> (max 288)<br/>polar.unavailable · polar.busy · polar.session_unavailable · operation.interrupted · bounded backoff
+                Note over G: Record prepare-settled-transient-<n> · advance to prepare-<n+1> (max 288)<br/>polar.unavailable · polar.busy · polar.session_unavailable · operation.interrupted · bounded backoff
               else Uncertain timeout or transport failure
                 Note over G: Keep exact prepare-<n> order ID (max 16 uncertain replays)<br/>nick at_most_once journal answers without duplicate work
               else Permanent failure or bad receipt
@@ -73,10 +73,10 @@ sequenceDiagram
               Note over G: Verify receipt matches `prepared` metadata · record `delivered` step and audit<br/>Settle Operation succeeded with redacted receipt only
               G-->>O: Succeeded<br/>Delivered receipt persisted in SQLite · artifact bytes stay private on nick
             else Settled transient error
-              Note over G: Record deliver-transient-<n> · advance to deliver-<n+1> (max 288)<br/>polar.unavailable · polar.busy · polar.session_unavailable · bounded backoff
+              Note over G: Record deliver-settled-transient-<n> · advance to deliver-<n+1> (max 288)<br/>polar.unavailable · polar.busy · polar.session_unavailable · bounded backoff
             else Agent operation.interrupted
               alt First interrupted deliver (no `deliver-interrupted-recovery` step yet)
-                Note over G: Record `deliver-interrupted-recovery` + deliver-transient-<n><br/>Allow at most ONE bounded recovery step deliver-<n+1> through nick worker ledger (never blindly re-sign)
+                Note over G: Record `deliver-interrupted-recovery` + deliver-settled-transient-<n><br/>Allow at most ONE bounded recovery step deliver-<n+1> through nick worker ledger (never blindly re-sign)
               else Interrupted again during recovery
                 G--xO: Settle failed permanently<br/>polar.deliver_failed (refuses further automatic retries)
               end
