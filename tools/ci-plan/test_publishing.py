@@ -37,19 +37,26 @@ def jobs(name):
     return yaml.safe_load((WORKFLOWS / name).read_text())["jobs"]
 
 
-def simulate_ci(outputs, *, event="push", ref="refs/heads/main"):
+def simulate_ci(outputs, *, event="push", ref="refs/heads/main", repo="hardimpactdev/orbit"):
     """ci.yml on GitHub for a plan's outputs: every selected check passes, the rest skip, then
-    each release job runs exactly when its own `if:` holds. Returns the Required checks needs."""
+    each release and Apple signing-input job runs exactly when its own `if:` holds. Returns the
+    Required checks needs."""
     selected = json.loads(outputs["selected"])
     needs = {"plan": {"result": "success"}}
     needs |= {job: {"result": "success" if job in selected else "skipped"} for job in CHECK_JOBS}
     needs["verdict"] = {"result": "success" if not gate.verdict(needs, selected, proved=False, event=event,
                                                                 checks_only=True) else "failure"}
-    context = {"github.event_name": event, "github.ref": ref,
+    enriched = {
+        "apple_sign_station": False,
+        "apple_sign_technician": False,
+        "apple_sign_commander": False,
+        **outputs,
+    }
+    context = {"github.event_name": event, "github.ref": ref, "github.repository": repo,
                **{f"needs.plan.outputs.{k}": (json.dumps(v) if isinstance(v, bool) else str(v))
-                  for k, v in outputs.items()}}
+                  for k, v in enriched.items()}}
     workflow = jobs("ci.yml")
-    for job in gate.RELEASE_JOBS:
+    for job in (*gate.RELEASE_JOBS, *gate.APPLE_SIGNING_JOBS):
         for dependency, entry in needs.items():
             context[f"needs.{dependency}.result"] = entry["result"]
         runs = evaluate(workflow[job]["if"], context)
@@ -57,10 +64,13 @@ def simulate_ci(outputs, *, event="push", ref="refs/heads/main"):
     return needs
 
 
-def required(needs, outputs, *, event="push"):
-    return gate.verdict(needs, json.loads(outputs["selected"]), proved=False, event=event,
+def required(needs, outputs, *, event="push", ref="refs/heads/main", repo="hardimpactdev/orbit"):
+    return gate.verdict(needs, json.loads(outputs["selected"]), proved=False, event=event, ref=ref, repo=repo,
                         gateway_changed=outputs["gateway_changed"], agent_changed=outputs["agent_changed"],
-                        publish=outputs["publish"])
+                        publish=outputs["publish"],
+                        apple_sign_station=outputs.get("apple_sign_station", False),
+                        apple_sign_technician=outputs.get("apple_sign_technician", False),
+                        apple_sign_commander=outputs.get("apple_sign_commander", False))
 
 
 class PublishingSwitchTests(unittest.TestCase):
@@ -192,6 +202,59 @@ class WorkflowPublicationTests(unittest.TestCase):
         self.assertTrue(evaluate("always() && needs.a-b.result == 'success'", context))
         self.assertFalse(evaluate("${{ needs.a-b.result != 'success' || github.ref == 'x' }}", context))
         self.assertTrue(evaluate("!(needs.missing.result == 'success')", context))
+
+    def test_apple_signing_inputs_simulated_across_events_repos_and_targets(self):
+        base = {
+            "selected": json.dumps(["rust"]),
+            "releases": "[]",
+            "gateway_changed": False,
+            "agent_changed": False,
+            "publish": True,
+            "apple_sign_station": False,
+            "apple_sign_technician": False,
+            "apple_sign_commander": False,
+        }
+        # Station-only main push runs apple-signing-inputs, skips builds-main release jobs.
+        station = base | {"apple_sign_station": True}
+        needs = simulate_ci(station)
+        self.assertEqual(needs["apple-signing-inputs"]["result"], "success")
+        self.assertTrue(all(needs[j]["result"] == "skipped" for j in gate.RELEASE_JOBS))
+        self.assertEqual(required(needs, station), [])
+
+        # Technician main push runs release jobs + apple-signing-inputs when publish=True.
+        tech = base | {"releases": '["orbit-agent"]', "agent_changed": True, "apple_sign_technician": True}
+        needs = simulate_ci(tech)
+        self.assertEqual(needs["apple-signing-inputs"]["result"], "success")
+        self.assertEqual(needs["release-agent-darwin"]["result"], "success")
+        self.assertEqual(required(needs, tech), [])
+
+        # Technician with publish=False skips release-agent-darwin and apple-signing-inputs.
+        tech_off = tech | {"publish": False}
+        needs = simulate_ci(tech_off)
+        self.assertEqual(needs["release-agent-darwin"]["result"], "skipped")
+        self.assertEqual(needs["apple-signing-inputs"]["result"], "skipped")
+        self.assertEqual(required(needs, tech_off), [])
+
+        # Commander-only main push runs apple-signing-inputs (readiness packaging).
+        cmd = base | {"apple_sign_commander": True}
+        needs = simulate_ci(cmd)
+        self.assertEqual(needs["apple-signing-inputs"]["result"], "success")
+        self.assertEqual(required(needs, cmd), [])
+
+        # Non-main, PR, merge_group, dispatch, tag, or fork repo NEVER run apple-signing-inputs.
+        all_targets = tech | {"apple_sign_station": True, "apple_sign_commander": True}
+        for event, ref, repo in (
+            ("pull_request", "refs/pull/1/merge", "hardimpactdev/orbit"),
+            ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1", "hardimpactdev/orbit"),
+            ("workflow_dispatch", "refs/heads/main", "hardimpactdev/orbit"),
+            ("push", "refs/heads/feature", "hardimpactdev/orbit"),
+            ("push", "refs/tags/conn-server-v0.7.7", "hardimpactdev/orbit"),
+            ("push", "refs/heads/main", "fork/orbit"),
+        ):
+            with self.subTest(event=event, ref=ref, repo=repo):
+                needs = simulate_ci(all_targets, event=event, ref=ref, repo=repo)
+                self.assertEqual(needs["apple-signing-inputs"]["result"], "skipped")
+                self.assertEqual(required(needs, all_targets, event=event, ref=ref, repo=repo), [])
 
 
 if __name__ == "__main__":

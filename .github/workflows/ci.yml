@@ -79,6 +79,9 @@ jobs:
       releases: ${{ steps.plan.outputs.releases }}
       gateway_changed: ${{ steps.plan.outputs.gateway_changed }}
       agent_changed: ${{ steps.plan.outputs.agent_changed }}
+      apple_sign_station: ${{ steps.apple_signing_plan.outputs.apple_sign_station }}
+      apple_sign_technician: ${{ steps.apple_signing_plan.outputs.apple_sign_technician }}
+      apple_sign_commander: ${{ steps.apple_signing_plan.outputs.apple_sign_commander }}
       publish: ${{ steps.plan.outputs.publish }}
       proved: ${{ steps.plan.outputs.proved }}
       tree: ${{ steps.plan.outputs.tree }}
@@ -131,6 +134,18 @@ jobs:
             python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" >> "$GITHUB_OUTPUT"
           else
             echo "proved=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Plan Apple signing inputs
+        id: apple_signing_plan
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          RUSTUP_AUTO_INSTALL: "1"
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == hardimpactdev/orbit && -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
+            python3 tools/ci-plan/apple_signing_plan.py "$PUSH_BEFORE" | tee -a "$GITHUB_OUTPUT"
+          else
+            printf 'apple_sign_station=false\napple_sign_technician=false\napple_sign_commander=false\n' >> "$GITHUB_OUTPUT"
           fi
 
   rust:
@@ -747,10 +762,33 @@ jobs:
           BINARIES: ${{ needs.plan.outputs.releases }}
         run: python3 tools/ci-plan/github.py publish assets "$GITHUB_SHA" "$BINARIES"
 
+  apple-signing-inputs:
+    name: Apple signing inputs
+    needs: [plan, verdict, release-agent-darwin]
+    if: >-
+      always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/orbit'
+      && needs.plan.result == 'success' && needs.verdict.result == 'success'
+      && (needs.plan.outputs.apple_sign_station == 'true'
+      || (needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true')
+      || needs.plan.outputs.apple_sign_commander == 'true')
+      && ((needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success')
+      || ((needs.plan.outputs.apple_sign_technician != 'true' || needs.plan.outputs.agent_changed != 'true' || needs.plan.outputs.publish != 'true') && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')))
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/apple-signing-inputs.yml
+    with:
+      station: ${{ needs.plan.outputs.apple_sign_station == 'true' }}
+      technician: ${{ needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success' }}
+      commander: ${{ needs.plan.outputs.apple_sign_commander == 'true' }}
+
   required:
     name: Required checks
     if: always()
-    needs: [plan, rust, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, verdict, release-binaries, release-agent-darwin, publish]
+    needs: [plan, rust, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -760,16 +798,22 @@ jobs:
           sparse-checkout: tools/ci-plan
       # Every selected job succeeded and every other job was skipped: a failed, cancelled,
       # skipped or absent selected job fails, and so does a job that ran unselected. Checks
-      # verdict must have passed, and the release jobs ran exactly when a main push needs them.
+      # verdict must have passed, and the release and Apple signing-input jobs ran exactly when
+      # a main push needs them.
       - name: Verify every stage
         env:
           NEEDS: ${{ toJSON(needs) }}
           SELECTED: ${{ needs.plan.outputs.selected }}
           PROVED: ${{ needs.plan.outputs.proved }}
           EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
           GATEWAY_CHANGED: ${{ needs.plan.outputs.gateway_changed }}
           AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
           PUBLISH: ${{ needs.plan.outputs.publish }}
+          APPLE_SIGN_STATION: ${{ needs.plan.outputs.apple_sign_station }}
+          APPLE_SIGN_TECHNICIAN: ${{ needs.plan.outputs.apple_sign_technician }}
+          APPLE_SIGN_COMMANDER: ${{ needs.plan.outputs.apple_sign_commander }}
         run: python3 tools/ci-plan/gate.py
       - name: Record the tested trees
         if: >-

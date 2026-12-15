@@ -113,6 +113,8 @@ RELEASE_WORKFLOWS = {
     ".github/workflows/ci.yml": {
         "release-binaries": (HUB, TECHNICIAN_LINUX), "release-agent-darwin": (TECHNICIAN_DARWIN,)},
     ".github/workflows/conn-server-release.yml": {"linux": (STATION_LINUX,), "macos": (STATION_DARWIN,)},
+    ".github/workflows/apple-signing-inputs.yml": {
+        "build-station": (STATION_DARWIN,), "build-commander": (COMMANDER_MACOS,)},
 }
 # The exporter that writes docs/openapi.json: in no product's Cargo graph.
 EXPORTER = "contracts/gateway-openapi/"

@@ -124,6 +124,8 @@ class RealSourceTests(unittest.TestCase):
             ("ci.yml", "release-agent-darwin"): "cargo build --locked --release -p orbit-agent",
             ("conn-server-release.yml", "linux"): "node tools/release-tarball.mjs --out dist",
             ("conn-server-release.yml", "macos"): "release-tarball.mjs --platform macos-arm64",
+            ("apple-signing-inputs.yml", "build-station"): "release-tarball.mjs --platform macos-arm64",
+            ("apple-signing-inputs.yml", "build-commander"): "scripts/bundle-app.sh --unsigned-release",
         }
         for workflow, jobs in rs.RELEASE_WORKFLOWS.items():
             blocks = rs.workflow_blocks((ROOT / workflow).read_text())

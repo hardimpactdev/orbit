@@ -64,6 +64,7 @@ SERVER_WIDE_PREFIXES = ("conn/apps/server/rust-toolchain.toml", "conn/apps/serve
 # The CI definitions and the selector. A change here runs every check, cold.
 TRUSTED_PREFIXES = (
     ".github/workflows/ci.yml",
+    ".github/workflows/apple-signing-inputs.yml",
     ".github/workflows/conn-server-checks.yml",
     ".github/workflows/conn-server-ci.yml",
     ".github/workflows/conn-gpui-checks.yml",
