@@ -178,6 +178,24 @@ impl Provider for ClaudeProvider {
         })
     }
 
+    /// A Claude selection takes effect at the next turn (`turnScopedSelectionTransition`).
+    /// An explicit effort the chosen model does not offer is refused here, before the thread
+    /// stores it: the turn would run at the model's default instead.
+    fn plan_selection_transition(
+        &self,
+        input: &conn_provider::SelectionTransitionInput,
+    ) -> conn_provider::SelectionTransitionPlan {
+        let target = conn_contract::to_json(&input.target);
+        match self
+            .config
+            .custom_models
+            .unsupported_effort(&target, &self.config.model_manifest)
+        {
+            Some(reason) => conn_provider::SelectionTransitionPlan::Reject { reason },
+            None => conn_provider::SelectionTransitionPlan::ApplyOnNextTurn,
+        }
+    }
+
     fn server_provider_entry(&self, checked_at: &str) -> Option<Value> {
         let probed = lock(&self.status).clone();
         Some(probed.unwrap_or_else(|| pending_entry(self.instance_id.as_str(), checked_at)))
@@ -576,6 +594,183 @@ mod tests {
         assert!(
             decoded.is_ok(),
             "the entry decodes as a ServerProvider: {decoded:?}"
+        );
+    }
+
+    /// A configured instance with the status probe off: the bundled catalog, no process.
+    fn probe_free_provider(instance: &str, entry: Option<&Value>) -> ClaudeProvider {
+        let config = ClaudeConfig {
+            status_probe: false,
+            ..ClaudeConfig::default()
+        };
+        let host = helper::claude_host(config.helper.clone(), DRIVER);
+        ClaudeProvider::for_instance(instance.into(), config, entry, &host)
+    }
+
+    /// The effort choices the instance's entry offers for `slug`.
+    fn offered_efforts(provider: &ClaudeProvider, slug: &str) -> Vec<String> {
+        let entry = provider
+            .server_provider_entry("2026-11-23T00:00:00.000Z")
+            .unwrap();
+        let model = entry["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["slug"] == slug)
+            .cloned()
+            .unwrap_or_else(|| panic!("{slug} is listed"));
+        model["capabilities"]["optionDescriptors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == "effort")
+            .and_then(|d| d["options"].as_array())
+            .map(|options| {
+                options
+                    .iter()
+                    .filter_map(|o| o["id"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A change of the next turn's model or effort on an existing session of one instance.
+    /// Claude has no other transition than the next turn, so it refuses only an explicit
+    /// effort the chosen model does not offer, before the thread stores it.
+    #[test]
+    fn rejects_unsupported_claude_effort_on_correction() {
+        use conn_provider::{SelectionTransitionInput, SelectionTransitionPlan};
+        const INSTANCE: &str = "claude_work";
+        let entry = json!({"driver": "claudeAgent", "config": {"customModels": [
+            "local-free",
+            {"slug": "max-only", "name": "Max Only", "capabilities": {"optionDescriptors": [
+                {"id": "effort", "label": "Reasoning", "type": "select",
+                    "options": [{"id": "max", "label": "Max", "isDefault": true}]}]}}]}});
+        let provider = probe_free_provider(INSTANCE, Some(&entry));
+        assert_eq!(provider.instance_id().as_str(), INSTANCE);
+
+        // The fixture's choices are model-specific.
+        let opus = offered_efforts(&provider, "claude-opus-5-5");
+        let sonnet = offered_efforts(&provider, "claude-sonnet-4-6");
+        for effort in ["medium", "high", "xhigh", "ultrathink"] {
+            assert!(opus.iter().any(|e| e == effort), "{effort}: {opus:?}");
+        }
+        assert!(!opus.iter().any(|e| e == "minimal"), "{opus:?}");
+        assert!(sonnet.iter().any(|e| e == "high"), "{sonnet:?}");
+        assert!(!sonnet.iter().any(|e| e == "xhigh"), "{sonnet:?}");
+
+        let selection = |model: &str, options: Value| -> conn_contract::ModelSelection {
+            from_json(json!({"instanceId": INSTANCE, "model": model, "options": options})).unwrap()
+        };
+        let effort = |value: &str| json!([{"id": "effort", "value": value}]);
+        let plan = |current: &conn_contract::ModelSelection,
+                    target: conn_contract::ModelSelection| {
+            provider.plan_selection_transition(&SelectionTransitionInput {
+                current: current.clone(),
+                target,
+                session_capabilities: capabilities(),
+            })
+        };
+        let high = selection("claude-opus-5-5", effort("high"));
+
+        // The refused correction names the model, the value and what the caller can choose.
+        let refused = plan(&high, selection("claude-opus-5-5", effort("minimal")));
+        let SelectionTransitionPlan::Reject { reason } = &refused else {
+            panic!("an unsupported effort is refused, not saved: {refused:?}");
+        };
+        assert!(reason.contains("claude-opus-5-5"), "{reason}");
+        assert!(reason.contains("minimal"), "{reason}");
+        assert!(reason.contains("medium"), "{reason}");
+
+        // A supported correction against the same stored selection takes the next turn.
+        assert_eq!(
+            plan(&high, selection("claude-opus-5-5", effort("medium"))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        let medium = selection("claude-opus-5-5", effort("medium"));
+        assert_eq!(
+            plan(&medium, selection("claude-opus-5-5", effort("high"))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+
+        // Model-specific: xhigh is Opus 5.5's, not Sonnet 4.6's.
+        assert_eq!(
+            plan(&high, selection("claude-opus-5-5", effort("xhigh"))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        let refused = plan(&high, selection("claude-sonnet-4-6", effort("xhigh")));
+        let SelectionTransitionPlan::Reject { reason } = &refused else {
+            panic!("Sonnet 4.6 has no xhigh: {refused:?}");
+        };
+        assert!(reason.contains("claude-sonnet-4-6"), "{reason}");
+        assert!(reason.contains("xhigh"), "{reason}");
+        assert!(reason.contains("high"), "{reason}");
+
+        // A recognized alias resolves to its catalog model.
+        assert_eq!(
+            plan(&high, selection("opus", effort("high"))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        let refused = plan(&high, selection("opus", effort("minimal")));
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("opus") && reason.contains("claude-opus-5-5")),
+            "{refused:?}"
+        );
+
+        // Omitted effort, the prompt-injected ultrathink and Ultracode keep their behavior.
+        for target in [
+            selection("claude-opus-5-5", json!([])),
+            selection("claude-sonnet-4-6", json!([])),
+            from_json(json!({"instanceId": INSTANCE, "model": "claude-sonnet-4-6"})).unwrap(),
+            selection("claude-opus-5-5", json!([{"id": "effort", "value": null}])),
+            selection("claude-opus-5-5", effort("ultrathink")),
+            selection("claude-sonnet-4-6", effort("ultrathink")),
+            selection("claude-opus-5-5", effort("ultracode")),
+            selection(
+                "claude-opus-5-5",
+                json!([{"id": "effort", "value": "high"}, {"id": "ultracode", "value": true}]),
+            ),
+            selection(
+                "claude-opus-5-5",
+                json!([{"id": "ultracode", "value": true}]),
+            ),
+        ] {
+            assert_eq!(
+                plan(&high, target.clone()),
+                SelectionTransitionPlan::ApplyOnNextTurn,
+                "{target:?}"
+            );
+        }
+
+        // The legacy Ultracode effort needs the model's Ultracode toggle.
+        let refused = plan(&high, selection("claude-sonnet-4-6", effort("ultracode")));
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("claude-sonnet-4-6") && reason.contains("ultracode")),
+            "{refused:?}"
+        );
+
+        // Models without an authoritative list: unresolved, custom without capabilities,
+        // and a catalog model with no effort selector.
+        for model in ["claude-next-unknown", "local-free", "claude-haiku-4-5"] {
+            assert_eq!(
+                plan(&high, selection(model, effort("minimal"))),
+                SelectionTransitionPlan::ApplyOnNextTurn,
+                "{model}"
+            );
+        }
+
+        // A custom model's own choices are authoritative.
+        assert_eq!(
+            plan(&high, selection("max-only", effort("max"))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        let refused = plan(&high, selection("max-only", effort("low")));
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("max-only") && reason.contains("low") && reason.contains("max")),
+            "{refused:?}"
         );
     }
 
