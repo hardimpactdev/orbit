@@ -35,6 +35,10 @@ const SEND_AGENT: &str = "orbit:send-agent";
 const SEND_CREDENTIALS: &str = "orbit:send-credentials";
 const SEND_WIREGUARD: &str = "orbit:send-wireguard";
 const WIREGUARD_PUBLIC_KEY: &str = "orbit:wireguard-public-key ";
+const CLOCK_STATUS: &str = "orbit:clock ";
+
+/// Maximum acceptable host clock skew in seconds before SSH bootstrap refuses provisioning.
+pub const MAX_BOOTSTRAP_SKEW_SECS: i64 = 15;
 
 /// How long the SSH step may take, the agent copy included.
 const BUDGET: Duration = Duration::from_secs(5 * 60);
@@ -167,6 +171,7 @@ impl SshBootstrap {
             agent,
             seed_len: nats_seed.len(),
             wireguard_len: wg_bytes.as_ref().map(Vec::len),
+            gateway_epoch: chrono::Utc::now().timestamp(),
         });
         let mut sends = vec![
             (SEND_CREDENTIALS, Payload::Bytes(nats_seed.as_bytes())),
@@ -196,8 +201,39 @@ impl SshBootstrap {
         if wireguard_peer.is_some() {
             result["wireguard_public_key"] = json!(wireguard_public_key(&lines)?);
         }
+        if let Some(clock) = clock_status(&lines) {
+            result["clock"] = clock;
+        }
         Ok(result)
     }
+}
+
+fn clock_status(lines: &[&str]) -> Option<Value> {
+    let raw = lines
+        .iter()
+        .rev()
+        .find_map(|line| line.strip_prefix(CLOCK_STATUS))?;
+    let mut skew: Option<i64> = None;
+    let mut synchronized: Option<Value> = None;
+    let mut service: Option<&str> = None;
+    for token in raw.split_whitespace() {
+        if let Some(v) = token.strip_prefix("skew=") {
+            skew = v.parse::<i64>().ok();
+        } else if let Some(v) = token.strip_prefix("synchronized=") {
+            synchronized = Some(match v {
+                "yes" => json!(true),
+                "no" => json!(false),
+                _ => Value::Null,
+            });
+        } else if let Some(v) = token.strip_prefix("service=") {
+            service = Some(v);
+        }
+    }
+    Some(json!({
+        "skew_seconds": skew,
+        "synchronized": synchronized.unwrap_or(Value::Null),
+        "service": service,
+    }))
 }
 
 fn wireguard_public_key<'a>(lines: &[&'a str]) -> Result<&'a str, String> {
@@ -306,6 +342,8 @@ pub struct Script<'a> {
     pub seed_len: usize,
     /// The length of the WireGuard peer JSON, when this node needs a tunnel.
     pub wireguard_len: Option<usize>,
+    /// Gateway UTC Unix timestamp at SSH bootstrap start, used for the read-only host clock check.
+    pub gateway_epoch: i64,
 }
 
 /// POSIX shell helpers ported from `apps/agent/src/commands/node_bootstrap.rs` and `os_release.rs`
@@ -354,6 +392,69 @@ check_ubuntu() {
     echo "node.bootstrap_os_unsupported: Node operating system [$os_id/$os_code] is not supported." >&2
     exit 1
   fi
+}
+probe_clock() {
+  clock_synced="unknown"
+  clock_svc="unknown"
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active -q chrony.service 2>/dev/null; then
+      clock_svc="chrony"
+      if command -v chronyc >/dev/null 2>&1; then
+        tr=$(chronyc -n -c tracking 2>/dev/null || true)
+        if [ -n "$tr" ]; then
+          st=$(printf '%s\n' "$tr" | head -n 1 | cut -d, -f3)
+          lp=$(printf '%s\n' "$tr" | head -n 1 | cut -d, -f14)
+          case "$st" in
+            ""|*[!0-9]*) ;;
+            *)
+              if [ "$st" -ge 1 ] && [ "$st" -le 15 ] && [ "$lp" != "Not synchronised" ] && [ "$lp" != "Not synchronized" ]; then
+                clock_synced="yes"
+              else
+                clock_synced="no"
+              fi
+              ;;
+          esac
+        fi
+      fi
+    elif systemctl is-active -q systemd-timesyncd.service 2>/dev/null; then
+      clock_svc="systemd-timesyncd"
+    elif systemctl is-active -q ntpd.service 2>/dev/null; then
+      clock_svc="ntpd"
+    elif systemctl is-active -q ntpsec.service 2>/dev/null; then
+      clock_svc="ntpsec"
+    elif systemctl is-active -q openntpd.service 2>/dev/null; then
+      clock_svc="openntpd"
+    elif command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt -c >/dev/null 2>&1; then
+      clock_svc="host"
+    else
+      clock_svc="none"
+    fi
+  elif command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt -c >/dev/null 2>&1; then
+    clock_svc="host"
+  fi
+  if [ "$clock_synced" = "unknown" ] && command -v timedatectl >/dev/null 2>&1; then
+    td=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
+    case "$td" in
+      yes|no) clock_synced="$td" ;;
+    esac
+  fi
+}
+check_clock() {
+  gw_epoch="$1"
+  max_skew="$2"
+  if [ -n "${ORBIT_TEST_CLOCK_EPOCH:-}" ]; then
+    node_epoch="$ORBIT_TEST_CLOCK_EPOCH"
+  else
+    node_epoch=$(date -u +%s)
+  fi
+  skew=$((node_epoch - gw_epoch))
+  [ "$skew" -lt 0 ] && skew=$((-skew))
+  probe_clock
+  if [ "$skew" -gt "$max_skew" ]; then
+    echo "node.bootstrap_clock_skew: Node clock differs from Gateway by ${skew}s (max ${max_skew}s, synchronized=${clock_synced}, service=${clock_svc}). Establish trustworthy NTP sync on the host before enrolling with Orbit; Orbit will not modify host time services or step the system clock." >&2
+    exit 1
+  fi
+  printf '%s%s\n' 'orbit:clock ' "skew=${skew} synchronized=${clock_synced} service=${clock_svc}"
 }
 check_account_identity() {
   if [ "$2" -eq 0 ]; then
@@ -465,8 +566,9 @@ put() {{
   mv -f "$tmp" "$1"
 }}
 
-# Verify supported Ubuntu release before any host mutation.
+# Verify supported Ubuntu release and host clock before any host mutation.
 check_ubuntu /etc/os-release
+check_clock {gateway_epoch} {max_skew}
 
 # The login user, reused when it exists. Refuse uid 0, unsafe homes and symlinks before writing.
 id -u "$u" >/dev/null 2>&1 || useradd --create-home --home-dir "/home/$u" --shell /bin/bash "$u"
@@ -557,6 +659,8 @@ echo {done}
         env = quote(&env),
         unit = quote(&unit),
         done = DONE,
+        gateway_epoch = s.gateway_epoch,
+        max_skew = MAX_BOOTSTRAP_SKEW_SECS,
     )
 }
 
@@ -681,6 +785,7 @@ mod tests {
             agent: &agent(),
             seed_len: 58,
             wireguard_len: None,
+            gateway_epoch: 1_765_800_000,
         })
     }
 
@@ -1048,6 +1153,7 @@ mod tests {
             agent: &agent(),
             seed_len: 58,
             wireguard_len: Some(123),
+            gateway_epoch: 1_765_800_000,
         });
         assert!(out.contains(
             "ORBIT_AGENT_UNIT=orbit-alt-agent.service\nORBIT_WIREGUARD_INTERFACE=orbit'"
@@ -1117,5 +1223,117 @@ mod tests {
         assert_eq!(agent.size, 3);
         assert_eq!(agent.sha256, format!("{:x}", Sha256::digest(b"bin")));
         assert!(Agent::read(&dir.path().join("missing")).await.is_err());
+    }
+
+    #[test]
+    fn bootstrap_clock_check_runs_before_mutations_enforces_threshold_and_never_mutates() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let rendered = render();
+        let os_pos = rendered.find("check_ubuntu /etc/os-release").unwrap();
+        let clock_pos = rendered.find("check_clock 1765800000 15").unwrap();
+        let user_pos = rendered.find("useradd --create-home").unwrap();
+        assert!(os_pos < clock_pos && clock_pos < user_pos);
+        // Strictly read-only: no service starts, clock steps, or polling sleeps inside check_clock.
+        let check_clock_fn = rendered
+            .split("check_clock() {")
+            .nth(1)
+            .unwrap()
+            .split("check_account_identity() {")
+            .next()
+            .unwrap();
+        for forbidden in [
+            "systemctl start",
+            "systemctl restart",
+            "systemctl enable",
+            "makestep",
+            "set-time",
+            "set-ntp",
+            "date -s",
+            "sleep ",
+        ] {
+            assert!(
+                !check_clock_fn.contains(forbidden),
+                "bootstrap clock check must stay read-only, found {forbidden:?}"
+            );
+        }
+
+        // Run check_clock with fake read-only/mutation-trapping binaries in PATH.
+        let dir = tempfile::tempdir().unwrap();
+        let mut_log = dir.path().join("mutations.log");
+        let write_bin = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_bin(
+            "systemctl",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"is-active\" ]; then exit 1; fi\necho \"systemctl $*\" >> {}\nexit 99\n",
+                quote(&mut_log.to_string_lossy())
+            ),
+        );
+        write_bin(
+            "timedatectl",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"show\" ]; then echo \"no\"; exit 0; fi\necho \"timedatectl $*\" >> {}\nexit 99\n",
+                quote(&mut_log.to_string_lossy())
+            ),
+        );
+        write_bin(
+            "chronyc",
+            &format!(
+                "#!/bin/sh\necho \"chronyc $*\" >> {}\nexit 99\n",
+                quote(&mut_log.to_string_lossy())
+            ),
+        );
+        write_bin("systemd-detect-virt", "#!/bin/sh\nexit 1\n");
+
+        let run_clock = |node_epoch: i64| {
+            let script = format!("set -eu\n{BOOTSTRAP_GUARDS}\ncheck_clock 1765800000 15\n");
+            let path = format!(
+                "{}:{}",
+                dir.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("PATH", path)
+                .env("ORBIT_TEST_CLOCK_EPOCH", node_epoch.to_string())
+                .output()
+                .unwrap()
+        };
+
+        // Within threshold (+/-15s) succeeds and emits parseable orbit:clock line.
+        for offset in [-15_i64, 0, 15] {
+            let out = run_clock(1_765_800_000 + offset);
+            assert!(
+                out.status.success(),
+                "offset={offset} stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<&str> = stdout.lines().collect();
+            let parsed = clock_status(&lines).expect("clock status line");
+            assert_eq!(parsed["skew_seconds"], offset.abs());
+            assert_eq!(parsed["synchronized"], false);
+            assert_eq!(parsed["service"], "none");
+        }
+
+        // Beyond threshold (+/-16s) fails closed with node.bootstrap_clock_skew and zero mutations.
+        for offset in [-16_i64, 16] {
+            let out = run_clock(1_765_800_000 + offset);
+            assert!(!out.status.success(), "offset={offset} must fail");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("node.bootstrap_clock_skew"),
+                "offset={offset} stderr={stderr}"
+            );
+        }
+        assert!(
+            !mut_log.exists(),
+            "check_clock invoked a mutating command: {:?}",
+            std::fs::read_to_string(&mut_log)
+        );
     }
 }

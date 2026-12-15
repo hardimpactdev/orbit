@@ -1024,14 +1024,16 @@ export const HOSTED_EXPRESSIONS = [
  * The single reviewed non-hosted `runs-on` exception for a workflow with a `pull_request` trigger:
  * `.github/workflows/ci.yml`'s read-only Rust `macos-agent` check may route to the dedicated
  * `orbit-mini-vm` runner only under this exact expression (enabled on `hardimpactdev/orbit` for
- * trusted human same-repo PRs or human pushes to `main`, falling back to `xcode-27` otherwise).
- * Never treated as GitHub-hosted: `hostedRunsOn` stays false and `selfHostedJobs` still reports it.
+ * trusted human same-repo PRs, same-repo PRs authored and triggered by the official
+ * `orbit-nckrtl[bot]` GitHub App user ID 331678173, or human pushes to `main`, falling back to
+ * `xcode-27` otherwise). Never treated as GitHub-hosted: `hostedRunsOn` stays false and
+ * `selfHostedJobs` still reports it.
  */
 export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze({
   workflow: ".github/workflows/ci.yml",
   job: "macos-agent",
   runsOn:
-    "${{ vars.ORBIT_MINI_VM_ENABLED == 'true' && github.repository == 'hardimpactdev/orbit' && github.actor != '' && !endsWith(github.actor, '[bot]') && github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && github.event.sender.type == 'User' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'User' && github.event.pull_request.user.login != '' && !endsWith(github.event.pull_request.user.login, '[bot]') && (github.event.pull_request.author_association == 'OWNER' || github.event.pull_request.author_association == 'MEMBER' || github.event.pull_request.author_association == 'COLLABORATOR' || (github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor)))) && 'orbit-mini-vm' || 'xcode-27' }}",
+    "${{ vars.ORBIT_MINI_VM_ENABLED == 'true' && github.repository == 'hardimpactdev/orbit' && ((github.actor != '' && !endsWith(github.actor, '[bot]') && github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && github.event.sender.type == 'User' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'User' && github.event.pull_request.user.login != '' && !endsWith(github.event.pull_request.user.login, '[bot]') && (github.event.pull_request.author_association == 'OWNER' || github.event.pull_request.author_association == 'MEMBER' || github.event.pull_request.author_association == 'COLLABORATOR' || (github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor))))) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot' && github.event.pull_request.user.login == 'orbit-nckrtl[bot]' && github.event.pull_request.user.id == 331678173 && github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && github.triggering_actor == 'orbit-nckrtl[bot]' && github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173)) && 'orbit-mini-vm' || 'xcode-27' }}",
 });
 
 /** A job that calls a reusable workflow in the same repository's `.github/workflows`. */

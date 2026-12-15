@@ -121,7 +121,9 @@ async fn seed(s: &TestState) {
             "node":"edge","observed_at":now,"settings":"s","tools":{},
             "roles":{"ingress":{"planned":"abc","applied":"abc","drift":[]}},
             "role_settings":orbit_proto::RoleSettings::default().digest(),
-            "firewall":{"mode":"coexist","detected_mode":"coexist","in_sync":true}
+            "firewall":{"mode":"coexist","detected_mode":"coexist","in_sync":true},
+            "time":{"service":"chrony","synchronized":true,"source_kind":"local","public_sources":[],"problems":[]},
+            "dns":{"resolver":"systemd-resolved","public_upstreams":[{"address":"203.0.113.53","port":53}],"local_port_start":40000,"local_port_end":60999,"problems":[]}
         }))
         .unwrap(),
         now,
@@ -851,7 +853,9 @@ async fn seed_managed_node(s: &TestState, spec: ManagedNode<'_>) {
             "node": spec.node, "observed_at": now, "settings": "s", "tools": {},
             "roles": observed_roles,
             "role_settings": spec.settings.digest(),
-            "firewall": {"mode": spec.mode, "detected_mode": spec.mode, "in_sync": true}
+            "firewall": {"mode": spec.mode, "detected_mode": spec.mode, "in_sync": true},
+            "time": {"service": "chrony", "synchronized": true, "source_kind": "local", "public_sources": [], "problems": []},
+            "dns": {"resolver": "systemd-resolved", "public_upstreams": [{"address": "203.0.113.53", "port": 53}], "local_port_start": 40000, "local_port_end": 60999, "problems": []}
         }))
         .unwrap(),
         now,
@@ -2489,6 +2493,323 @@ async fn pre_migration_enforce_direct_routes_and_live_coexist_ingress(app: Appli
         assert_eq!(
             legacy_direct_remote.lock().unwrap().writes.len(),
             writes_before_reopen
+        );
+    };
+    tokio::select! {
+        result = axum::serve(listener, router).into_future() => panic!("simulator stopped: {result:?}"),
+        () = with_test_server(addr, run) => {}
+    }
+}
+
+#[laravel::test(app = fixture)]
+async fn udp_return_validation_simulator_four_resolvers_four_ntp_rotation_and_legacy_recovery(
+    app: Application,
+) {
+    let s = state(&app).await;
+    seed(&s).await;
+
+    let edge_remote = make_remote(UUID, "192.0.2.3", "2001:db8::1", "10.12.0.4", vec![]);
+    let prod_uuid = "66666666-6666-4666-8666-666666666666";
+    let remote = make_remote(prod_uuid, "192.0.2.66", "2001:db8::66", "10.0.0.66", vec![]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new()
+        .merge(simulator_for(UUID, edge_remote))
+        .merge(simulator_for(prod_uuid, remote.clone()));
+
+    let run = async {
+        seed_vpn(&s).await;
+        let (status, _) = call(
+            &s,
+            Method::PUT,
+            ROOT,
+            Some(json!({"manage_firewalls": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let settings = orbit_proto::RoleSettings::default();
+        seed_managed_node(
+            &s,
+            ManagedNode {
+                node: "app-prod-priv",
+                ip: "192.0.2.66",
+                wg: "10.44.0.66",
+                key_byte: 66,
+                roles: &["app-prod"],
+                settings: &settings,
+                mode: "enforce",
+            },
+        )
+        .await;
+
+        let set_telemetry = |time: Value, dns: Value| {
+            let now = Utc::now();
+            let mut state = s.node_states.fresh("app-prod-priv", now).unwrap();
+            state.observed_at = now;
+            state.time = serde_json::from_value(time).unwrap();
+            state.dns = serde_json::from_value(dns).unwrap();
+            s.node_states.record(state, now);
+        };
+
+        let dns_four = json!({
+            "resolver": "systemd-resolved",
+            "public_upstreams": [
+                {"address": "94.237.127.9", "port": 53},
+                {"address": "94.237.40.9", "port": 53},
+                {"address": "2a04:3540:53::1", "port": 53},
+                {"address": "2a04:3544:53::1", "port": 53}
+            ],
+            "local_port_start": 32768,
+            "local_port_end": 60999,
+            "problems": []
+        });
+        let time_four_fixed = json!({
+            "service": "chrony",
+            "synchronized": true,
+            "offset_micros": -95,
+            "stratum": 3,
+            "reference": "162.159.200.1",
+            "reachable_sources": 4,
+            "total_sources": 4,
+            "source_kind": "fixed",
+            "public_sources": [
+                {"address": "162.159.200.1", "port": 123},
+                {"address": "162.159.200.123", "port": 123},
+                {"address": "2606:4700:f1::1", "port": 123},
+                {"address": "2606:4700:f1::123", "port": 123}
+            ],
+            "local_port_start": 32768,
+            "local_port_end": 60999,
+            "problems": []
+        });
+        set_telemetry(time_four_fixed.clone(), dns_four.clone());
+        let base_returns = vec![
+            json!({"source": "94.237.127.9", "source_port": 53, "local_start": 32768, "local_end": 60999}),
+            json!({"source": "94.237.40.9", "source_port": 53, "local_start": 32768, "local_end": 60999}),
+            json!({"source": "2a04:3540:53::1", "source_port": 53, "local_start": 32768, "local_end": 60999}),
+            json!({"source": "2a04:3544:53::1", "source_port": 53, "local_start": 32768, "local_end": 60999}),
+            json!({"source": "162.159.200.1", "source_port": 123, "local_start": 32768, "local_end": 60999}),
+            json!({"source": "162.159.200.123", "source_port": 123, "local_start": 32768, "local_end": 60999}),
+            json!({"source": "2606:4700:f1::1", "source_port": 123, "local_start": 32768, "local_end": 60999}),
+            json!({"source": "2606:4700:f1::123", "source_port": 123, "local_start": 32768, "local_end": 60999}),
+        ];
+        let preview_path = format!("{ROOT}/firewalls/app-prod-priv/preview");
+        let node_path = format!("{ROOT}/firewalls/app-prod-priv");
+        let make_profile = |returns: Vec<Value>| {
+            json!({
+                "uuid": prod_uuid,
+                "public_ip": "192.0.2.66",
+                "mode": "enforce",
+                "ssh_via_tunnel": true,
+                "udp_returns": returns
+            })
+        };
+
+        // 1. Missing IP / family (drop one IPv6 NTP source).
+        let mut missing_v6 = base_returns.clone();
+        missing_v6.pop();
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &preview_path,
+            Some(make_profile(missing_v6)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{res}");
+        assert_eq!(code(&res), "upcloud.unsafe");
+        assert_eq!(
+            res["error"]["details"]["udp_return_coverage"]["status"],
+            "uncovered"
+        );
+        assert_eq!(
+            res["error"]["details"]["udp_return_coverage"]["gaps"][0]["kind"],
+            "uncovered_upstream"
+        );
+        assert_eq!(
+            res["error"]["details"]["udp_return_coverage"]["gaps"][0]["address"],
+            "2606:4700:f1::123"
+        );
+
+        // 2. Wrong IP (replace a DNS resolver with a different IP).
+        let mut wrong_ip = base_returns.clone();
+        wrong_ip[0]["source"] = json!("1.1.1.1");
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &preview_path,
+            Some(make_profile(wrong_ip)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(code(&res), "upcloud.unsafe");
+        assert_eq!(
+            res["error"]["details"]["udp_return_coverage"]["gaps"][0]["address"],
+            "94.237.127.9"
+        );
+
+        // 3. Wrong remote UDP port (1230 instead of 123).
+        let mut wrong_port = base_returns.clone();
+        wrong_port[4]["source_port"] = json!(1230);
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &preview_path,
+            Some(make_profile(wrong_port)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(
+            res["error"]["details"]["udp_return_coverage"]["gaps"][0]["kind"],
+            "uncovered_source_port"
+        );
+
+        // 4. Narrow local port range (40000..60999 instead of 32768..60999).
+        let mut narrow_range = base_returns.clone();
+        narrow_range[1]["local_start"] = json!(40000);
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &preview_path,
+            Some(make_profile(narrow_range)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(
+            res["error"]["details"]["udp_return_coverage"]["gaps"][0]["kind"],
+            "uncovered_local_port_range"
+        );
+
+        // 5. Rotating NTP pool is refused even when all 4 current IPs are present.
+        let mut rotating_time = time_four_fixed.clone();
+        rotating_time["source_kind"] = json!("rotating");
+        set_telemetry(rotating_time, dns_four.clone());
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &preview_path,
+            Some(make_profile(base_returns.clone())),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{res}");
+        assert_eq!(
+            res["error"]["details"]["udp_return_coverage"]["gaps"][0]["kind"],
+            "rotating_time_sources"
+        );
+
+        // 6. Missing telemetry (old agent) refuses fresh preview with Incomplete coverage.
+        set_telemetry(Value::Null, Value::Null);
+        let (st, res) = call(
+            &s,
+            Method::POST,
+            &preview_path,
+            Some(make_profile(base_returns.clone())),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{res}");
+        assert_eq!(
+            res["error"]["details"]["udp_return_coverage"]["status"],
+            "incomplete"
+        );
+        assert!(remote.lock().unwrap().writes.is_empty());
+
+        // 7. Restore fixed telemetry and select with a manual old+new rotation superset.
+        set_telemetry(time_four_fixed.clone(), dns_four.clone());
+        let mut superset = base_returns.clone();
+        superset.push(json!({"source": "198.51.100.123", "source_port": 123, "local_start": 32768, "local_end": 60999}));
+        superset.push(json!({"source": "203.0.113.53", "source_port": 53, "local_start": 32768, "local_end": 60999}));
+        let (st, review) = call(
+            &s,
+            Method::POST,
+            &preview_path,
+            Some(make_profile(superset)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{review}");
+        assert_eq!(review["data"]["udp_return_coverage"]["status"], "covered");
+        assert!(
+            review["data"]["udp_return_coverage"]["gaps"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let (st, selected) = call(
+            &s,
+            Method::PUT,
+            &node_path,
+            Some(json!({"preview_id": review["data"]["preview_id"], "adopt": false})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{selected}");
+        assert_eq!(selected["data"]["udp_return_coverage"]["status"], "covered");
+
+        // Verify all 10 explicit UDP return rules (8 observed + 2 manual rotation extras) are
+        // written verbatim and #185 private app-prod gains zero public web ports.
+        let rules = remote.lock().unwrap().rules.clone();
+        assert!(
+            !has_any_web_port(&rules),
+            "private app-prod gained web ports: {rules:?}"
+        );
+        assert!(rules.iter().any(|r| {
+            r["source_address_start"] == "198.51.100.123"
+                && r["source_port_start"] == "123"
+                && r["destination_port_start"] == "32768"
+                && r["destination_port_end"] == "60999"
+        }));
+        assert!(rules.iter().any(|r| {
+            r["source_address_start"] == "203.0.113.53"
+                && r["source_port_start"] == "53"
+                && r["destination_port_start"] == "32768"
+                && r["destination_port_end"] == "60999"
+        }));
+
+        // 8. Telemetry loss on an already-selected Node:
+        //    - show reports incomplete coverage honestly (never silent success),
+        //    - drift recovery still restores the full manual chain without narrowing,
+        //    - VPN rotation (prepare_vpn) is NOT blocked by missing telemetry,
+        //    - private app-prod still never gains public web ports.
+        set_telemetry(Value::Null, Value::Null);
+        let (st, shown) = call(&s, Method::GET, &node_path, None).await;
+        assert_eq!(st, StatusCode::OK, "{shown}");
+        assert_eq!(shown["data"]["udp_return_coverage"]["status"], "incomplete");
+        assert_eq!(
+            shown["data"]["udp_return_coverage"]["gaps"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let before_chain = remote.lock().unwrap().rules.clone();
+        remote.lock().unwrap().rules.clear();
+        tick().await;
+        assert_eq!(
+            remote.lock().unwrap().rules,
+            before_chain,
+            "telemetry loss must never narrow or mutate an owned chain"
+        );
+        assert!(!has_any_web_port(&remote.lock().unwrap().rules));
+
+        // VPN endpoint staging succeeds even while DNS/time telemetry is missing.
+        let (st, vpn_res) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/vpn",
+            Some(json!({"endpoint": "198.51.100.2:51821", "listen_port": 51821})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{vpn_res}");
+        assert_eq!(
+            code(&vpn_res),
+            "upcloud.transition",
+            "missing telemetry must not block VPN staging with upcloud.unsafe: {vpn_res}"
+        );
+        assert!(
+            remote.lock().unwrap().rules.iter().any(|r| {
+                r["source_address_start"] == "198.51.100.2" && r["source_port_start"] == "51821"
+            }),
+            "staged VPN hub rule must be written despite missing DNS/time telemetry"
         );
     };
     tokio::select! {

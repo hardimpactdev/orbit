@@ -1,4 +1,5 @@
-# Swamp proof cases for `project` family CRUD: `project:create`, `project:list`, `project:show`, `project:update`, `project:destroy`.
+# Swamp proof cases for `project` family CRUD: `project:create`, `project:list`, `project:show`, `project:update`, `project:destroy`,
+# including the one-way conversion of a generic Project to a repository Project through `project:update`.
 command: project:create
 commands:
   - project:list
@@ -224,3 +225,356 @@ cases:
           path: projects/proof-crud-proj
           expect: {status: 404, code: not_found, request: none}
       - unchanged: {since: act, what: [operations]}
+
+  - id: generic-project-converts-in-place-and-refusals-change-nothing
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "PATCH /projects/{project} on a generic Project with name, code and instructions stays an ordinary generic update"
+      - "an open task refuses a complete conversion with 409 project.type_in_use while the Tasks extension is disabled, after every other check passed"
+      - "a conversion missing type, repository_url, source_access, default_branch or root returns 422 validation.failed"
+      - "a lone repository_url or a repository type alone never converts a generic Project (422 validation.failed)"
+      - "an invalid root, URL, source access, branch or type, and gh_cli with a non-github.com URL return 422 validation.failed"
+      - "name, slug, instructions, mail, nested_fleet or task_orchestration alongside a conversion return 422 validation.failed; code returns 422 project.code_update_separate"
+      - "another spelling of a repository another Project owns returns 409 project.repository_identity_conflict"
+      - "every refusal leaves project:show identical, the Document folder at its revision and the tasks as they were"
+      - "once its tasks have ended the conversion succeeds with Tasks disabled and keeps id, slug, code, name, instructions, created_at, task_orchestration, Documents and ended tasks"
+      - "repeating the conversion returns 200 with the same Project and leaves one Project"
+      - "a repository Project never becomes generic again (422 validation.failed)"
+    summary: >-
+      A generic Project with a Document, a task_orchestration setting and tasks refuses every incomplete, mixed,
+      conflicting or busy conversion without a change, then becomes a monorepo in place, keeps its identity and data
+      across a retry, and refuses the reverse.
+    setup:
+      - api: {method: POST, path: extensions/factory/disable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/documents/enable, expect: {status: 200}}
+      - project_fixture:
+          as: owner
+          slug: proof-conv-owner
+          type: laravel-package
+          repository_url: https://github.com/proof-org/conv-owned.git
+      - project_fixture: {as: vault, slug: proof-conv-vault, type: generic}
+    stages:
+      - act:
+          # An ordinary generic update keeps its existing behavior.
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: {name: Proof Vault, code: PCV, instructions: "Keep notes short."}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.type, equals: generic}
+                  - {path: data.name, equals: Proof Vault}
+                  - {path: data.code, equals: PCV}
+                  - {path: data.repository_url, is_null: true}
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: {task_orchestration: {reviewer_agent: per_subtask}}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_orchestration.reviewer_agent, equals: per_subtask}
+          - api:
+              method: POST
+              path: "projects/${vault.slug}/documents"
+              body: {kind: folder, name: Notes}
+              save:
+                data.id: folder_id
+                data.revision: folder_rev
+              expect: {status: 201, request: none}
+          - api:
+              method: POST
+              path: tasks
+              body: {project_id: "${vault.id}", title: Proof ended task, brief: Ends before the conversion.}
+              save:
+                data.id: ended_task
+              expect: {status: 201, request: none}
+          - api:
+              method: POST
+              path: tasks
+              body: {project_id: "${vault.id}", title: Proof open task, brief: Holds the Project until it ends.}
+              save:
+                data.id: open_task
+              expect: {status: 201, request: none}
+          - api:
+              method: POST
+              path: "tasks/${ended_task}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${vault.slug}"
+              save:
+                data: before
+                data.code: before_code
+                data.name: before_name
+                data.created_at: before_created_at
+                data.task_orchestration: before_orchestration
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.type, equals: generic}
+                  - {path: data.instructions, equals: "Keep notes short."}
+      - act:
+          # A complete, valid conversion passes every validation and is refused last by the open task, which the
+          # Tasks extension reports through the extension boundary even while it is disabled.
+          - api: {method: POST, path: extensions/tasks/disable, expect: {status: 200}}
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: &conversion
+                type: monorepo
+                repository_url: "https://github.com/proof-org/conv-vault.git"
+                source_access: github_app
+                default_branch: main
+                root: Mac
+              expect: {status: 409, code: project.type_in_use, request: none}
+          - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+          # Each conversion field is required.
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: {repository_url: "https://github.com/proof-org/conv-vault.git", source_access: github_app, default_branch: main, root: Mac}
+              expect: &invalid {status: 422, code: validation.failed, request: none}
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: {type: monorepo, source_access: github_app, default_branch: main, root: Mac}
+              expect: *invalid
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: {type: monorepo, repository_url: "https://github.com/proof-org/conv-vault.git", default_branch: main, root: Mac}
+              expect: *invalid
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: {type: monorepo, repository_url: "https://github.com/proof-org/conv-vault.git", source_access: github_app, root: Mac}
+              expect: *invalid
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: {type: monorepo, repository_url: "https://github.com/proof-org/conv-vault.git", source_access: github_app, default_branch: main}
+              expect: *invalid
+          # A repository URL or a repository type alone never attaches a repository.
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: {repository_url: "https://github.com/proof-org/conv-vault.git"}
+              expect: *invalid
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: {type: monorepo}
+              expect: *invalid
+          # Each field follows the project:create rules.
+          - api: {method: PATCH, path: "projects/${vault.slug}", body: {<<: *conversion, root: "."}, expect: *invalid}
+          - api: {method: PATCH, path: "projects/${vault.slug}", body: {<<: *conversion, root: "../Mac"}, expect: *invalid}
+          - api: {method: PATCH, path: "projects/${vault.slug}", body: {<<: *conversion, repository_url: "ftp://example.com/vault.git"}, expect: *invalid}
+          - api: {method: PATCH, path: "projects/${vault.slug}", body: {<<: *conversion, source_access: token}, expect: *invalid}
+          - api: {method: PATCH, path: "projects/${vault.slug}", body: {<<: *conversion, default_branch: "bad..branch"}, expect: *invalid}
+          - api: {method: PATCH, path: "projects/${vault.slug}", body: {<<: *conversion, type: not-a-type}, expect: *invalid}
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: {<<: *conversion, repository_url: "https://gitlab.com/proof-org/conv-vault.git", source_access: gh_cli}
+              expect: *invalid
+          # Every other field waits for its own request; code keeps its own refusal.
+          - api: {method: PATCH, path: "projects/${vault.slug}", body: {<<: *conversion, name: Renamed}, expect: *invalid}
+          - api: {method: PATCH, path: "projects/${vault.slug}", body: {<<: *conversion, slug: proof-conv-other}, expect: *invalid}
+          - api: {method: PATCH, path: "projects/${vault.slug}", body: {<<: *conversion, instructions: Other.}, expect: *invalid}
+          - api: {method: PATCH, path: "projects/${vault.slug}", body: {<<: *conversion, mail: project}, expect: *invalid}
+          - api: {method: PATCH, path: "projects/${vault.slug}", body: {<<: *conversion, nested_fleet: null}, expect: *invalid}
+          - api: {method: PATCH, path: "projects/${vault.slug}", body: {<<: *conversion, task_orchestration: null}, expect: *invalid}
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: {<<: *conversion, code: PCW}
+              expect: {status: 422, code: project.code_update_separate, request: none}
+          # The same repository under another spelling belongs to proof-conv-owner.
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: {<<: *conversion, repository_url: "git@github.com:proof-org/conv-owned"}
+              expect: {status: 409, code: project.repository_identity_conflict, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${vault.slug}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, equals: "${before}"}
+          - api:
+              method: GET
+              path: "projects/${vault.slug}/documents/${folder_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: Notes}
+                  - {path: data.revision, equals: "${folder_rev}"}
+          - api:
+              method: GET
+              path: "tasks/${open_task}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: backlog}
+      - act:
+          # Once the last task has ended the conversion goes through, still with Tasks disabled.
+          - api:
+              method: POST
+              path: "tasks/${open_task}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api: {method: POST, path: extensions/tasks/disable, expect: {status: 200}}
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: *conversion
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.id, equals: "${vault.id}"}
+                  - {path: data.type, equals: monorepo}
+          - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${vault.slug}"
+              save:
+                data.id: converted_id
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.id, equals: "${vault.id}"}
+                  - {path: data.slug, equals: "${vault.slug}"}
+                  - {path: data.code, equals: "${before_code}"}
+                  - {path: data.name, equals: "${before_name}"}
+                  - {path: data.instructions, equals: "Keep notes short."}
+                  - {path: data.created_at, equals: "${before_created_at}"}
+                  - {path: data.task_orchestration, equals: "${before_orchestration}"}
+                  - {path: data.type, equals: monorepo}
+                  - {path: data.repository_url, equals: "https://github.com/proof-org/conv-vault.git"}
+                  - {path: data.source_access, equals: github_app}
+                  - {path: data.default_branch, equals: main}
+                  - {path: data.root, equals: Mac}
+          - api:
+              method: GET
+              path: "projects/${vault.slug}/documents/${folder_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, equals: Notes}
+                  - {path: data.revision, equals: "${folder_rev}"}
+          - api:
+              method: GET
+              path: "tasks/${ended_task}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.project.id, equals: "${vault.id}"}
+          - api:
+              method: GET
+              path: "tasks/${open_task}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.project.id, equals: "${vault.id}"}
+      - act:
+          # A retry is an ordinary update of the repository Project; the reverse stays refused.
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: *conversion
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.id, equals: "${vault.id}"}
+                  - {path: data.type, equals: monorepo}
+          - api:
+              method: PATCH
+              path: "projects/${vault.slug}"
+              body: {type: generic}
+              expect: *invalid
+        expect:
+          - api:
+              method: GET
+              path: "projects/${vault.slug}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.id, equals: "${converted_id}"}
+                  - {path: data.type, equals: monorepo}
+                  - {path: data.repository_url, equals: "https://github.com/proof-org/conv-vault.git"}
+                  - {path: data.root, equals: Mac}
+          - sqlite_facts:
+              query: "SELECT id FROM projects WHERE slug = 'proof-conv-vault' OR repository_url = 'https://github.com/proof-org/conv-vault.git'"
+              expect:
+                - {path: count, equals: 1}
+          - unchanged: {since: act, what: [operations]}
+
+  - id: generic-project-conversion-refused-while-assigned-to-a-node
+    batch: enrolled-nodes
+    covers:
+      - "a conversion of a generic Project assigned to a node returns 409 project.type_in_use and changes nothing"
+    summary: A generic Project assigned to app-dev refuses a complete conversion with 409 project.type_in_use and reads back unchanged.
+    setup:
+      - project_fixture: {as: machine, slug: proof-conv-machine, type: generic, node: app-dev}
+    stages:
+      - act:
+          - api:
+              method: GET
+              path: "projects/${machine.slug}"
+              save:
+                data: assigned
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.node, equals: app-dev}
+        expect: []
+      - act:
+          - api:
+              method: PATCH
+              path: "projects/${machine.slug}"
+              body:
+                type: monorepo
+                repository_url: "https://github.com/proof-org/conv-machine.git"
+                source_access: github_app
+                default_branch: main
+                root: Mac
+              expect: {status: 409, code: project.type_in_use, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${machine.slug}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, equals: "${assigned}"}

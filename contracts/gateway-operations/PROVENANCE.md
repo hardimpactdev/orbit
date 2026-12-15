@@ -18,6 +18,7 @@
   - `crates/ext-conn/src/profiles.rs` `caller_view` and `summary`: `{"data": {"name", "profile"}}`, `profile` an object with `id`, `name`, `settings_version` and `updated_at`, or `null` before the node binds. The shared fixture `contracts/conn-me.json` holds both answers. `PUT /conn/me/profile` answers the same body; its document slot stays hand-written.
   - `crates/gateway/src/api/extensions.rs` `RequireEnabledExtension`: `409 extension.disabled` while the `conn` extension is off.
 - `KernelObservation` is the Linux kernel observation in `orbit_proto::state::NodeState`. The Gateway uses it in `Node`, `node.updated` and `NodeMaintenanceReceipt`. The exporter derives only this shared component for those records.
+- `TimeObservation` and `DnsObservation` are the read-only Linux time synchronization and public DNS upstream observations in `orbit_proto::state::NodeState`. The Gateway uses them in `Node` (including `doctor`) and `node.updated`, and `ext-upcloud` reads them to validate explicit `udp_returns` coverage.
 - Not documented: `500 internal`, which any database failure answers (`impl From<laravel::Error> for ApiError`). The document documents a 500 only where the code is stable.
 
 ## Dependencies

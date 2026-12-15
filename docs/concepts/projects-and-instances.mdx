@@ -29,6 +29,8 @@ A Project holds the shared identity and defaults that every Instance of a reposi
 
 A `generic` Project holds no repository, branch, or web root—it groups work tied to a machine rather than a Git repo. All other types require a repository URL and relative root.
 
+A `generic` Project that starts to track a repository can be converted in place with [`project:update`](/api/project/update#converting-a-generic-project). It keeps its ID, slug, code, Documents, task history, and settings. Conversion runs only while the Project has no assigned node, Instances, or unfinished tasks, and a repository Project never becomes `generic`.
+
 ### Project endpoints
 
 | Endpoint | Purpose |

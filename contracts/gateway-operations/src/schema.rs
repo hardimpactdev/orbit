@@ -6,14 +6,18 @@
 
 use schemars::SchemaGenerator;
 
-use crate::{ConnMe, ErrorBody, HeldSession, KernelObservation, OperationRecord, wire::Data};
+use crate::{
+    ConnMe, DnsObservation, ErrorBody, HeldSession, KernelObservation, OperationRecord,
+    TimeObservation, wire::Data,
+};
 
-/// Register the operations' answer schemas and the kernel component shared by the
-/// hand-written Node and maintenance receipt schemas.
+/// Register the operations' answer schemas and the shared Node observation components.
 pub fn register(generator: &mut SchemaGenerator) {
     generator.subschema_for::<HeldSession>();
     generator.subschema_for::<Data<OperationRecord>>();
     generator.subschema_for::<ErrorBody>();
     generator.subschema_for::<ConnMe>();
     generator.subschema_for::<KernelObservation>();
+    generator.subschema_for::<TimeObservation>();
+    generator.subschema_for::<DnsObservation>();
 }

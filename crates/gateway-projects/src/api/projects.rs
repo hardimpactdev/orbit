@@ -15,6 +15,8 @@ pub mod source;
 pub mod teardown_steps;
 
 #[cfg(test)]
+mod conversion_tests;
+#[cfg(test)]
 mod project_schedule_specs;
 #[cfg(test)]
 mod tests;
@@ -529,18 +531,17 @@ fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiErro
         .optional_str("type", &b.kind)
         .and_then(|t| e.parse::<ProjectType>("type", t))
     {
-        if t.has_repository() == stored_kind.has_repository() {
+        if t.has_repository() || !stored_kind.has_repository() {
             kind = t;
         } else {
-            e.add(
-                "type",
-                "a Project cannot change between generic and a repository type",
-            );
+            e.add("type", "a repository Project cannot become generic");
         }
     }
     f.kind = kind.as_str().to_owned();
 
-    if !stored_kind.has_repository() {
+    if converts(stored_kind, kind) {
+        check_conversion_members(&mut e, b);
+    } else if !stored_kind.has_repository() {
         for (field, v) in [
             ("slug", &b.slug),
             ("repository_url", &b.repository_url),
@@ -618,6 +619,73 @@ fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiErro
     Ok(f)
 }
 
+/// Whether an update turns a `generic` Project into a repository Project. The reverse is never allowed.
+fn converts(from: ProjectType, to: ProjectType) -> bool {
+    !from.has_repository() && to.has_repository()
+}
+
+/// Whether the body asks to convert the stored `generic` Project, so extension settings and
+/// `nested_fleet` can be refused before anything is written.
+fn requests_conversion(p: &Project, b: &UpdateBody) -> bool {
+    let stored: ProjectType = p.kind.parse().expect("stored type is valid");
+    b.kind
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(|t| t.parse::<ProjectType>().ok())
+        .is_some_and(|t| converts(stored, t))
+}
+
+/// A conversion sends the type with every source field, and nothing but `code`, which
+/// [`validate_update`] refuses on its own with `project.code_update_separate`.
+fn check_conversion_members(e: &mut Errors, b: &UpdateBody) {
+    for (field, v) in [
+        ("repository_url", &b.repository_url),
+        ("source_access", &b.source_access),
+        ("default_branch", &b.default_branch),
+        ("root", &b.root),
+    ] {
+        if v.is_none() {
+            e.add(field, "is required to convert a generic Project");
+        }
+    }
+    for (field, v) in [
+        ("name", &b.name),
+        ("slug", &b.slug),
+        ("instructions", &b.instructions),
+        ("mail", &b.mail),
+        ("php_version", &b.php_version),
+        ("bun_version", &b.bun_version),
+    ] {
+        if v.is_some() {
+            e.add(field, "change it in a separate request from the conversion");
+        }
+    }
+}
+
+/// Refuses a conversion while anything runs on the Project: an assigned node, an Instance in any
+/// state, or extension records such as tasks that have not ended. Extensions answer even while disabled.
+async fn check_conversion_in_use(p: &Project) -> ApiResult<()> {
+    let in_use = |reason: String| {
+        Err(ApiError::conflict(
+            "project.type_in_use",
+            format!(
+                "project {} {reason}; convert it once nothing runs on it",
+                p.slug
+            ),
+        ))
+    };
+    if let Some(node) = &p.node {
+        return in_use(format!("is assigned to node {node}"));
+    }
+    if idb::count_for_project(p.id).await? > 0 {
+        return in_use("has Instances".to_owned());
+    }
+    for extension in crate::extensions::registry().iter() {
+        extension.converting_project(p.id).await?;
+    }
+    Ok(())
+}
+
 async fn update(
     Path(project): Path<String>,
     body: Result<Json<StrictValue>, JsonRejection>,
@@ -641,6 +709,19 @@ async fn update(
                 "project.update_required",
                 "provide at least one Project update",
             ));
+        }
+        if requests_conversion(&p, &body) {
+            let other = nested.as_ref().map(|_| "nested_fleet").or_else(|| {
+                settings
+                    .first()
+                    .and_then(|(_, c)| c.keys().next().map(String::as_str))
+            });
+            if let Some(field) = other {
+                return Err(ApiError::validation(
+                    field,
+                    "change it in a separate request from the conversion",
+                ));
+            }
         }
         let updated = if body.is_empty() {
             p
@@ -737,6 +818,11 @@ async fn update_core_fields(p: &Project, body: &UpdateBody) -> ApiResult<Project
             "project.repository_identity_conflict",
             "the repository is already owned by another Project",
         ));
+    }
+    let stored: ProjectType = p.kind.parse().expect("stored type is valid");
+    let next: ProjectType = f.kind.parse().expect("validated type");
+    if converts(stored, next) {
+        check_conversion_in_use(p).await?;
     }
     check_instances(p, &f, body).await?;
     Ok(pdb::update_project(p.id, &f, Utc::now()).await?)

@@ -14773,7 +14773,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Selection and ten most recent change snapshots without provider comments."
+            "description": "Selection, live udp_return_coverage status, and ten most recent change snapshots without provider comments."
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
@@ -14899,6 +14899,7 @@
                   },
                   "udp_returns": {
                     "type": "array",
+                    "description": "Explicit public UDP reply rules. Fresh preview and selection validate coverage against the Node's observed public DNS and fixed NTP upstreams and local UDP source ports; manual supersets for rotations are preserved.",
                     "minItems": 1,
                     "maxItems": 1000,
                     "items": {
@@ -23822,6 +23823,214 @@
         },
         "description": "Linux kernel observation. Null means unknown. The OS reboot flag is independent."
       },
+      "ObservedUdpEndpoint": {
+        "type": "object",
+        "required": [
+          "address",
+          "port"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "Canonical numeric IPv4 or IPv6 literal."
+          },
+          "port": {
+            "type": "integer",
+            "description": "Remote UDP port (such as 53 for DNS or 123 for NTP)."
+          }
+        },
+        "description": "One observed public UDP upstream endpoint (canonical numeric IP literal and remote UDP port)."
+      },
+      "TimeSourceKind": {
+        "type": "string",
+        "enum": [
+          "fixed",
+          "rotating",
+          "mixed",
+          "local"
+        ],
+        "description": "How a Node's active time service selects its NTP sources."
+      },
+      "TimeObservation": {
+        "type": "object",
+        "required": [
+          "service",
+          "synchronized",
+          "offset_micros",
+          "stratum",
+          "reference",
+          "reachable_sources",
+          "total_sources",
+          "source_kind",
+          "public_sources",
+          "local_port_start",
+          "local_port_end",
+          "problems",
+          "observed_at"
+        ],
+        "properties": {
+          "service": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Active time synchronization service (`chrony`, `systemd-timesyncd`, `host`, `none`, or another detected daemon name)."
+          },
+          "synchronized": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the system clock is currently synchronized."
+          },
+          "offset_micros": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Signed system clock offset in microseconds when reliably reported by the time daemon."
+          },
+          "stratum": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Current NTP stratum (1 to 15 when synchronized)."
+          },
+          "reference": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Currently reachable selected NTP reference address or name, or null when none or unknown."
+          },
+          "reachable_sources": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Count of configured time sources currently reachable."
+          },
+          "total_sources": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Total count of configured time sources."
+          },
+          "source_kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TimeSourceKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether configured NTP sources are fixed numeric IPs, rotating pools/hostnames, mixed, or local-only."
+          },
+          "public_sources": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Active public NTP source endpoints (IPv4 and IPv6) with remote UDP ports, or null when evidence is unavailable.",
+            "items": {
+              "$ref": "#/components/schemas/ObservedUdpEndpoint"
+            }
+          },
+          "local_port_start": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Lower bound of the effective local UDP source port range for NTP queries (equal to `local_port_end` when Chrony pins `acquisitionport`)."
+          },
+          "local_port_end": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Upper bound of the effective local UDP source port range for NTP queries."
+          },
+          "problems": {
+            "type": "array",
+            "description": "Diagnostic warning codes observed on this Node.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC time of the local observation (RFC 3339)."
+          }
+        },
+        "description": "Linux time synchronization observation. Null fields mean unknown or unavailable."
+      },
+      "DnsObservation": {
+        "type": "object",
+        "required": [
+          "resolver",
+          "public_upstreams",
+          "local_port_start",
+          "local_port_end",
+          "problems",
+          "observed_at"
+        ],
+        "properties": {
+          "resolver": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Active host resolver source (`systemd-resolved` or `resolv.conf`), or null if unknown."
+          },
+          "public_upstreams": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Active public DNS upstream endpoints (IPv4 and IPv6), excluding loopback stubs, LAN/private addresses, and tunnel or split-DNS-only links. Null means evidence is unavailable.",
+            "items": {
+              "$ref": "#/components/schemas/ObservedUdpEndpoint"
+            }
+          },
+          "local_port_start": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Lower bound of the host's local UDP source port range for DNS queries."
+          },
+          "local_port_end": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Upper bound of the host's local UDP source port range for DNS queries."
+          },
+          "problems": {
+            "type": "array",
+            "description": "Diagnostic warning codes observed for DNS upstream detection.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC time of the local observation (RFC 3339)."
+          }
+        },
+        "description": "Linux public DNS upstream observation. Null fields mean unknown or unavailable."
+      },
       "Node": {
         "type": "object",
         "required": [
@@ -23846,6 +24055,26 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/KernelObservation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "time": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TimeObservation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dns": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DnsObservation"
               },
               {
                 "type": "null"
