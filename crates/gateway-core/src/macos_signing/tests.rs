@@ -1313,3 +1313,979 @@ async fn interruption_and_cancellation_preserve_codes_on_failure_and_replay_with
     );
     assert_eq!(agent.runs().len(), 2);
 }
+
+const UNSIGNED_TAR_GZ: &[u8] = b"\x1f\x8b\x08\x00unsigned-orbit-agent-darwin-arm64-tar-gz";
+const SIGNED_TAR_GZ: &[u8] = b"\x1f\x8b\x08\x00signed-orbit-agent-darwin-arm64-tar-gz-verified";
+const SIGNED_AGENT_BIN: &[u8] = b"\xcf\xfa\xed\xfesigned-orbit-agent-macho-fixture";
+
+fn approved_technician(bytes: &[u8]) -> ApprovedBinaryRelease {
+    ApprovedBinaryRelease::new(
+        BinaryTarget::DarwinTechnician,
+        APPROVED_REPOSITORY,
+        SAMPLE_COMMIT,
+        sha256_hex(bytes),
+    )
+    .expect("valid approved Darwin Technician release")
+}
+
+fn sample_technician_request(key: &str) -> SignArtifactRequest {
+    SignArtifactRequest::new(approved_technician(UNSIGNED_TAR_GZ), key).expect("valid request")
+}
+
+fn sample_station_artifact_request(key: &str) -> SignArtifactRequest {
+    SignArtifactRequest::new(approved_station(UNSIGNED_ZIP), key).expect("valid request")
+}
+
+type UnifiedSignHandler =
+    dyn Fn(&Agent, &str, &SignOrder) -> Result<Value, ActionError> + Send + Sync;
+
+fn make_unified_agent(
+    handler: impl Fn(&Agent, &str, &SignOrder) -> Result<Value, ActionError> + Send + Sync + 'static,
+) -> Arc<Agent> {
+    let slot: Arc<Mutex<Option<Arc<Agent>>>> = Arc::new(Mutex::new(None));
+    let slot_for_cb = Arc::clone(&slot);
+    let handler: Arc<UnifiedSignHandler> = Arc::new(handler);
+    let agent = Agent::new_with_node(move |node, kind, params| {
+        assert_eq!(kind, action::MACOS_APP_SIGN, "unexpected action kind");
+        let order: SignOrder =
+            serde_json::from_value(params.clone()).expect("Hub sent valid SignOrder");
+        order.validate().expect("Hub SignOrder validates");
+        let agent = slot_for_cb
+            .lock()
+            .expect("agent slot")
+            .clone()
+            .expect("agent registered");
+        handler(&agent, node, &order)
+    });
+    *slot.lock().expect("agent slot") = Some(Arc::clone(&agent));
+    agent
+}
+
+fn happy_unified_mini_handler(
+    prefix: &'static str,
+    signed_zip: &'static [u8],
+    signed_tar_gz: &'static [u8],
+) -> impl Fn(&Agent, &str, &SignOrder) -> Result<Value, ActionError> + Send + Sync + 'static {
+    move |agent, node, order| {
+        assert_eq!(node, SIGNING_HOST);
+        let in_bucket = object::in_bucket(prefix, node);
+        let out_bucket = object::out_bucket(prefix, node);
+        match order {
+            SignOrder::App(app) => {
+                let input_bytes = agent
+                    .get_object(&in_bucket, app.input.object.as_str())
+                    .expect("Hub staged unsigned ZIP in mini in-bucket");
+                assert_eq!(input_bytes.len() as u64, app.input.bytes);
+                assert_eq!(sha256_hex(&input_bytes), app.input.sha256);
+
+                agent.put_object(&out_bucket, app.output_object.as_str(), signed_zip.to_vec());
+                let receipt = AppSignReceipt {
+                    bundle: app.bundle,
+                    bundle_id: app.expected_bundle_id.clone(),
+                    team_id: TRUSTED_TEAM_ID.into(),
+                    signed_helpers: app.helpers.clone(),
+                    sha256: sha256_hex(signed_zip),
+                    bytes: signed_zip.len() as u64,
+                    output: OutputObjectRef {
+                        bucket: out_bucket,
+                        object: app.output_object.clone(),
+                    },
+                };
+                Ok(serde_json::to_value(receipt).expect("serialize app receipt"))
+            }
+            SignOrder::Binary(bin) => {
+                let input_bytes = agent
+                    .get_object(&in_bucket, bin.input.object.as_str())
+                    .expect("Hub staged unsigned tar.gz in mini in-bucket");
+                assert_eq!(input_bytes.len() as u64, bin.input.bytes);
+                assert_eq!(sha256_hex(&input_bytes), bin.input.sha256);
+
+                agent.put_object(
+                    &out_bucket,
+                    bin.output_object.as_str(),
+                    signed_tar_gz.to_vec(),
+                );
+                let receipt = BinarySignReceipt {
+                    binary: bin.binary,
+                    binary_name: bin.binary.binary_name().into(),
+                    identifier: bin.expected_identifier.clone(),
+                    team_id: TRUSTED_TEAM_ID.into(),
+                    source_commit: bin.source_commit.clone(),
+                    binary_sha256: sha256_hex(SIGNED_AGENT_BIN),
+                    binary_bytes: SIGNED_AGENT_BIN.len() as u64,
+                    sha256: sha256_hex(signed_tar_gz),
+                    bytes: signed_tar_gz.len() as u64,
+                    output: OutputObjectRef {
+                        bucket: out_bucket,
+                        object: bin.output_object.clone(),
+                    },
+                };
+                Ok(serde_json::to_value(receipt).expect("serialize binary receipt"))
+            }
+        }
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+fn file_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::symlink_metadata(path)
+        .expect("lstat")
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+#[test]
+fn darwin_technician_policy_and_binding_validation_keep_commander_refused() {
+    let tech = BinaryTarget::DarwinTechnician.policy();
+    assert_eq!(tech.id, "darwin-technician");
+    assert_eq!(tech.repository, "hardimpactdev/orbit");
+    assert_eq!(tech.signing_node, "mini");
+    assert_eq!(tech.team_id, "9SVJ4SYB9B");
+    assert_eq!(tech.certificate_class, "Developer ID Application");
+    assert_eq!(tech.binary, ApprovedBinary::DarwinTechnician);
+    assert_eq!(tech.binary_name(), "orbit-agent");
+    assert_eq!(tech.identifier(), "dev.hardimpact.orbit-agent");
+    assert!(tech.is_release_signing_enabled());
+    assert!(BinaryTarget::DarwinTechnician.is_release_signing_enabled());
+    tech.verify_requirements()
+        .expect("darwin technician policy valid");
+    assert_eq!(
+        tech.designated_requirement(),
+        r#"anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
+    );
+
+    let digest = sha256_hex(UNSIGNED_TAR_GZ);
+    let ok = ApprovedBinaryRelease::new(
+        BinaryTarget::DarwinTechnician,
+        APPROVED_REPOSITORY,
+        SAMPLE_COMMIT,
+        digest.clone(),
+    )
+    .expect("valid technician binding");
+    assert_eq!(ok.source_commit(), SAMPLE_COMMIT);
+    assert_eq!(ok.expected_input_sha256(), &digest);
+
+    let wrong_repo = ApprovedBinaryRelease::new(
+        BinaryTarget::DarwinTechnician,
+        "evil/orbit",
+        SAMPLE_COMMIT,
+        digest.clone(),
+    )
+    .unwrap_err();
+    assert_eq!(wrong_repo.code(), error_code::POLICY_VIOLATION);
+
+    for bad_commit in ["", "abc123", &"A".repeat(40), &"g".repeat(40)] {
+        let err = ApprovedBinaryRelease::new(
+            BinaryTarget::DarwinTechnician,
+            APPROVED_REPOSITORY,
+            bad_commit,
+            digest.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), error_code::VALIDATION_FAILED);
+    }
+
+    // Commander stays explicitly refused pending its CEF proof.
+    let commander_err = ApprovedRelease::new(
+        ReleaseTarget::Commander,
+        APPROVED_REPOSITORY,
+        "0.7.8",
+        SAMPLE_COMMIT,
+        sha256_hex(UNSIGNED_ZIP),
+    )
+    .unwrap_err();
+    assert_eq!(commander_err.code(), error_code::POLICY_VIOLATION);
+    assert_eq!(
+        commander_err.http_status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn darwin_technician_ephemeral_signing_verifies_receipt_rejects_wrong_format_and_preserves_410_repeat(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    // Wrong archive magic (ZIP fed to Technician, or gzip fed to Station) refuses before staging.
+    let zip_as_tech =
+        SignArtifactRequest::new(approved_technician(UNSIGNED_ZIP), "tech-wrong-format")
+            .expect("req");
+    let err = sign_artifact_bytes(&s, &caller, zip_as_tech, UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+    assert_eq!(err.http_status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let gz_as_station =
+        SignArtifactRequest::new(approved_station(UNSIGNED_TAR_GZ), "station-wrong-format")
+            .expect("req");
+    let err = sign_artifact_bytes(&s, &caller, gz_as_station, UNSIGNED_TAR_GZ)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+    assert_eq!(agent.runs().len(), 0);
+    assert_eq!(agent.stored_object_count(), 0);
+
+    // Darwin Technician happy path over shared macos.app_sign transport.
+    let req = sample_technician_request("technician-ephemeral-1");
+    let signed = sign_artifact_bytes(&s, &caller, req.clone(), UNSIGNED_TAR_GZ)
+        .await
+        .expect("technician signing succeeds");
+    assert_eq!(signed.operation.status, Status::Succeeded);
+    assert_eq!(signed.operation.node, SIGNING_HOST);
+    assert_eq!(signed.operation.kind, action::MACOS_APP_SIGN);
+    assert_eq!(signed.archive, SIGNED_TAR_GZ);
+    assert_eq!(signed.identifier(), "dev.hardimpact.orbit-agent");
+    assert_eq!(signed.team_id(), TRUSTED_TEAM_ID);
+    assert_eq!(signed.sha256(), &sha256_hex(SIGNED_TAR_GZ));
+    assert_eq!(signed.bytes(), SIGNED_TAR_GZ.len() as u64);
+    let bin_receipt = signed.binary_receipt().expect("expected BinarySignReceipt");
+    assert_eq!(bin_receipt.binary, ApprovedBinary::DarwinTechnician);
+    assert_eq!(bin_receipt.binary_name, "orbit-agent");
+    assert_eq!(bin_receipt.source_commit, SAMPLE_COMMIT);
+    assert_eq!(bin_receipt.binary_sha256, sha256_hex(SIGNED_AGENT_BIN));
+    assert_eq!(bin_receipt.binary_bytes, SIGNED_AGENT_BIN.len() as u64);
+    assert_eq!(agent.stored_object_count(), 0);
+
+    // Wire order is flat BinarySignOrder with no bundle/release_version and no raw bytes anywhere.
+    let sent_params = &agent.runs()[0].params;
+    assert_eq!(sent_params["binary"], json!("darwin_technician"));
+    assert_eq!(
+        sent_params["expected_identifier"],
+        json!("dev.hardimpact.orbit-agent")
+    );
+    assert!(sent_params.get("bundle").is_none());
+    assert!(sent_params.get("release_version").is_none());
+    crate::testing::assert_operations_hold_none_of(&["unsigned-orbit-agent", "signed-orbit-agent"])
+        .await;
+
+    // Ephemeral repeat returns 410 artifact_not_retained with typed BinarySignReceipt.
+    let repeat_err = sign_artifact_bytes(&s, &caller, req.clone(), UNSIGNED_TAR_GZ)
+        .await
+        .unwrap_err();
+    assert_eq!(repeat_err.code(), error_code::ARTIFACT_NOT_RETAINED);
+    assert_eq!(repeat_err.http_status(), StatusCode::GONE);
+    let SignError::BinaryArtifactNotRetained { operation, receipt } = repeat_err else {
+        panic!("expected BinaryArtifactNotRetained");
+    };
+    assert_eq!(operation.id, signed.operation.id);
+    assert_eq!(receipt.as_deref(), Some(bin_receipt));
+    assert_eq!(agent.runs().len(), 1);
+
+    // Calling retained signing against an ephemeral-only succeeded key also fails closed with 410.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = dir.path().join("private-store");
+    let err = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_TAR_GZ, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::ARTIFACT_NOT_RETAINED);
+    assert_eq!(err.http_status(), StatusCode::GONE);
+    assert!(
+        !store.exists(),
+        "replay against non-retained key must not create storage root"
+    );
+    assert_eq!(agent.runs().len(), 1);
+
+    // Reusing the same key for Station conflicts (409 operation.idempotency_conflict).
+    let station_conflict = sign_artifact_bytes(
+        &s,
+        &caller,
+        sample_station_artifact_request("technician-ephemeral-1"),
+        UNSIGNED_ZIP,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(station_conflict.code(), "operation.idempotency_conflict");
+    assert_eq!(station_conflict.http_status(), StatusCode::CONFLICT);
+    assert_eq!(agent.runs().len(), 1);
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn darwin_technician_bad_receipts_and_non_gzip_output_are_rejected_and_cleaned_up(
+    app: Application,
+) {
+    let tampered: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let tampered_cb = Arc::clone(&tampered);
+    let bad_output: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let bad_output_cb = Arc::clone(&bad_output);
+
+    let agent = make_unified_agent(move |agent, node, order| {
+        let SignOrder::Binary(bin) = order else {
+            panic!("expected BinarySignOrder");
+        };
+        let out_bucket = object::out_bucket("orbit", node);
+        let out_bytes = bad_output_cb
+            .lock()
+            .expect("bad_output")
+            .clone()
+            .unwrap_or_else(|| SIGNED_TAR_GZ.to_vec());
+        agent.put_object(&out_bucket, bin.output_object.as_str(), out_bytes.clone());
+        let mut receipt = json!({
+            "binary": bin.binary,
+            "binary_name": "orbit-agent",
+            "identifier": "dev.hardimpact.orbit-agent",
+            "team_id": TRUSTED_TEAM_ID,
+            "source_commit": bin.source_commit,
+            "binary_sha256": sha256_hex(SIGNED_AGENT_BIN),
+            "binary_bytes": SIGNED_AGENT_BIN.len(),
+            "sha256": sha256_hex(&out_bytes),
+            "bytes": out_bytes.len(),
+            "output": {
+                "bucket": out_bucket,
+                "object": bin.output_object,
+            }
+        });
+        if let Some(patch) = tampered_cb.lock().expect("tamper").clone() {
+            if patch.get("_replace").is_some() {
+                receipt = patch["_replace"].clone();
+            } else {
+                for (k, v) in patch.as_object().expect("patch object") {
+                    receipt[k] = v.clone();
+                }
+            }
+        }
+        Ok(receipt)
+    });
+
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let bad_cases = [
+        ("wrong-team", json!({"team_id": "EVILTEAM00"})),
+        ("wrong-identifier", json!({"identifier": "com.evil.agent"})),
+        ("wrong-binary-name", json!({"binary_name": "evil-agent"})),
+        ("wrong-commit", json!({"source_commit": OTHER_COMMIT})),
+        ("zero-binary-bytes", json!({"binary_bytes": 0})),
+        ("zero-bytes", json!({"bytes": 0})),
+        ("extra-field", json!({"unexpected": "boom"})),
+        (
+            "app-receipt-for-binary-order",
+            json!({
+                "_replace": {
+                    "bundle": "station",
+                    "bundle_id": "com.nckrtl.conn-server",
+                    "team_id": TRUSTED_TEAM_ID,
+                    "signed_helpers": [],
+                    "sha256": sha256_hex(SIGNED_TAR_GZ),
+                    "bytes": SIGNED_TAR_GZ.len(),
+                    "output": {
+                        "bucket": "orbit-out-mini",
+                        "object": "sign-out-00000001"
+                    }
+                }
+            }),
+        ),
+    ];
+
+    for (case, patch) in bad_cases {
+        *tampered.lock().expect("tamper") = Some(patch);
+        let err = sign_artifact_bytes(
+            &s,
+            &caller,
+            sample_technician_request(&format!("tech-bad-receipt-{case}")),
+            UNSIGNED_TAR_GZ,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), error_code::BAD_RECEIPT, "case {case}: {err}");
+        assert_eq!(
+            agent.stored_object_count(),
+            0,
+            "case {case}: must clean up both transfer objects"
+        );
+    }
+
+    // Valid receipt matching non-gzip output bytes is rejected with OUTPUT_MISMATCH.
+    *tampered.lock().expect("tamper") = None;
+    *bad_output.lock().expect("bad_output") = Some(b"PK\x03\x04not-a-tar-gz".to_vec());
+    let err = sign_artifact_bytes(
+        &s,
+        &caller,
+        sample_technician_request("tech-non-gzip-output"),
+        UNSIGNED_TAR_GZ,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    assert_eq!(err.http_status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(agent.stored_object_count(), 0);
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn retained_signing_persists_owner_only_files_replays_station_and_technician_and_preserves_ephemeral_410(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("hub-private-signing");
+
+    // 1. Retained Agent Station signing + durable replay.
+    let station_req = sample_station_artifact_request("retained-station-1");
+    let first =
+        sign_artifact_retained_bytes(&s, &caller, station_req.clone(), UNSIGNED_ZIP, &store)
+            .await
+            .expect("retained station signing succeeds");
+    assert_eq!(first.outcome, RetainedOutcome::Signed);
+    assert_eq!(first.signed.archive, SIGNED_ZIP);
+    assert_eq!(first.signed.operation.status, Status::Succeeded);
+    assert_eq!(
+        first
+            .signed
+            .operation
+            .result
+            .as_ref()
+            .and_then(|r| r.get("retained")),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(agent.runs().len(), 1);
+    assert_eq!(agent.stored_object_count(), 0);
+
+    // Paths are keyed strictly by Hub-generated Operation UUID, never idempotency key.
+    assert_eq!(
+        first.retained.directory,
+        store.join(first.signed.operation.id.to_string())
+    );
+    assert_eq!(file_mode(&store) & 0o077, 0);
+    assert_eq!(file_mode(&first.retained.directory), 0o700);
+    assert_eq!(file_mode(&first.retained.artifact), 0o600);
+    assert_eq!(file_mode(&first.retained.checksum), 0o600);
+    assert_eq!(file_mode(&first.retained.binding), 0o600);
+    assert_eq!(
+        std::fs::read(&first.retained.artifact).expect("read artifact"),
+        SIGNED_ZIP
+    );
+    assert_eq!(
+        std::fs::read_to_string(&first.retained.checksum).expect("read checksum"),
+        format!("{}  signed.zip\n", first.signed.sha256())
+    );
+    crate::testing::assert_operations_hold_none_of(&["unsigned-app-bundle", "signed-app-bundle"])
+        .await;
+
+    // Durable same-input retry loads authenticated verified bytes without touching mini.
+    let replayed =
+        sign_artifact_retained_bytes(&s, &caller, station_req.clone(), UNSIGNED_ZIP, &store)
+            .await
+            .expect("retained station replay succeeds");
+    assert_eq!(replayed.outcome, RetainedOutcome::Replayed);
+    assert_eq!(replayed.signed.operation.id, first.signed.operation.id);
+    assert_eq!(replayed.signed.receipt, first.signed.receipt);
+    assert_eq!(replayed.signed.archive, SIGNED_ZIP);
+    assert_eq!(replayed.retained, first.retained);
+    assert_eq!(
+        agent.runs().len(),
+        1,
+        "durable replay must never re-dispatch to mini"
+    );
+
+    // Original ephemeral entry point still returns 410 artifact_not_retained even when retained!
+    let ephemeral_err = sign_release_bytes(
+        &s,
+        &caller,
+        sample_request("retained-station-1"),
+        UNSIGNED_ZIP,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(ephemeral_err.code(), error_code::ARTIFACT_NOT_RETAINED);
+    assert_eq!(ephemeral_err.http_status(), StatusCode::GONE);
+    assert_eq!(agent.runs().len(), 1);
+
+    // 2. Retained Darwin Technician signing + durable replay.
+    let tech_req = sample_technician_request("retained-tech-1");
+    let tech_first =
+        sign_artifact_retained_bytes(&s, &caller, tech_req.clone(), UNSIGNED_TAR_GZ, &store)
+            .await
+            .expect("retained technician signing succeeds");
+    assert_eq!(tech_first.outcome, RetainedOutcome::Signed);
+    assert_eq!(tech_first.signed.archive, SIGNED_TAR_GZ);
+    assert_eq!(
+        tech_first.retained.artifact,
+        tech_first.retained.directory.join("signed.tar.gz")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tech_first.retained.checksum).expect("read tech checksum"),
+        format!("{}  signed.tar.gz\n", tech_first.signed.sha256())
+    );
+    assert_eq!(agent.runs().len(), 2);
+
+    let tech_replay = sign_artifact_retained_bytes(&s, &caller, tech_req, UNSIGNED_TAR_GZ, &store)
+        .await
+        .expect("retained technician replay succeeds");
+    assert_eq!(tech_replay.outcome, RetainedOutcome::Replayed);
+    assert_eq!(
+        tech_replay.signed.operation.id,
+        tech_first.signed.operation.id
+    );
+    assert_eq!(tech_replay.signed.receipt, tech_first.signed.receipt);
+    assert_eq!(tech_replay.signed.archive, SIGNED_TAR_GZ);
+    assert_eq!(agent.runs().len(), 2);
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn retained_signing_disconnect_settles_and_allows_durable_same_input_replay(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("disconnect-store");
+    let req = sample_technician_request("retained-disconnect-1");
+
+    agent.hold_kind(action::MACOS_APP_SIGN);
+
+    let s_bg = s.clone();
+    let caller_bg = caller.clone();
+    let req_bg = req.clone();
+    let store_bg = store.clone();
+    let handle = laravel::task::spawn(async move {
+        sign_artifact_retained_bytes(&s_bg, &caller_bg, req_bg, UNSIGNED_TAR_GZ, &store_bg).await
+    });
+
+    agent.wait_for_held_receipt().await;
+
+    // Drop caller future while mini is signing (simulates lost response / client disconnect).
+    handle.abort();
+    let _ = handle.await;
+
+    let rec = idb::find(
+        &caller.idempotency_scope,
+        action::MACOS_APP_SIGN,
+        "retained-disconnect-1",
+    )
+    .await
+    .expect("lookup")
+    .expect("recorded key");
+
+    // Release mini so the detached Operation finishes retaining to disk and settles `succeeded`.
+    s.bus.release_held();
+    let settled = operations::wait_settled(&s, rec.operation_id, Duration::from_secs(5))
+        .await
+        .expect("detached operation settles");
+    assert_eq!(settled.status, Status::Succeeded);
+    assert_eq!(agent.stored_object_count(), 0);
+
+    let mini_lock = Key::new(ResourceKind::MacosSigning, SIGNING_HOST);
+    assert!(
+        s.locks
+            .wait_until(Some(Duration::from_secs(5)), || {
+                if s.locks.held(&mini_lock) {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .is_ok()
+    );
+
+    // Durable retry after lost response safely loads verified bytes without re-dispatching.
+    let replayed = sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_TAR_GZ, &store)
+        .await
+        .expect("replay after disconnect succeeds");
+    assert_eq!(replayed.outcome, RetainedOutcome::Replayed);
+    assert_eq!(replayed.signed.operation.id, rec.operation_id);
+    assert_eq!(replayed.signed.archive, SIGNED_TAR_GZ);
+    assert_eq!(agent.runs().len(), 1);
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn retained_signing_refuses_unsafe_storage_roots_and_settles_failed_without_redispatch_on_disk_error(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Syntactically invalid storage_root paths refuse with 422 before touching mini.
+    let parent_escape = temp.path().join("../escape");
+    let dot_segment = temp.path().join("./orbit");
+    for bad_root in [
+        Path::new("relative/store"),
+        Path::new("/"),
+        parent_escape.as_path(),
+        dot_segment.as_path(),
+    ] {
+        let err = sign_artifact_retained_bytes(
+            &s,
+            &caller,
+            sample_technician_request("bad-root-syntax"),
+            UNSIGNED_TAR_GZ,
+            bad_root,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.code(),
+            error_code::VALIDATION_FAILED,
+            "root {bad_root:?}: {err}"
+        );
+    }
+
+    // 2. Symlink, regular file, and group/world-readable storage_root refuse before dispatch.
+    let real_dir = temp.path().join("real-dir");
+    std::fs::create_dir(&real_dir).expect("mkdir");
+    set_mode(&real_dir, 0o700);
+    let link_root = temp.path().join("link-root");
+    std::os::unix::fs::symlink(&real_dir, &link_root).expect("symlink");
+
+    let file_root = temp.path().join("file-root");
+    std::fs::write(&file_root, b"not a dir").expect("write");
+
+    let loose_root = temp.path().join("loose-root");
+    std::fs::create_dir(&loose_root).expect("mkdir");
+    set_mode(&loose_root, 0o755);
+
+    for bad_root in [&link_root, &file_root, &loose_root] {
+        let err = sign_artifact_retained_bytes(
+            &s,
+            &caller,
+            sample_technician_request("bad-root-fs"),
+            UNSIGNED_TAR_GZ,
+            bad_root,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.code(),
+            error_code::OUTPUT_FAILED,
+            "root {bad_root:?}: {err}"
+        );
+    }
+    assert_eq!(agent.runs().len(), 0);
+    assert_eq!(crate::testing::operation_count().await, 0);
+
+    // 3. Disk / permission failure DURING retention (after mini signs, BEFORE settling success)
+    //    settles the Operation as `failed` (`macos_signing.output_failed`), cleans up NATS objects,
+    //    and a subsequent retry NEVER re-dispatches to mini even after disk is restored!
+    let midflight_store = temp.path().join("midflight-store");
+    std::fs::create_dir(&midflight_store).expect("mkdir");
+    set_mode(&midflight_store, 0o700);
+
+    agent.hold_kind(action::MACOS_APP_SIGN);
+    let req = sample_technician_request("disk-fail-midflight-1");
+    let s_bg = s.clone();
+    let caller_bg = caller.clone();
+    let req_bg = req.clone();
+    let store_bg = midflight_store.clone();
+    let handle = laravel::task::spawn(async move {
+        sign_artifact_retained_bytes(&s_bg, &caller_bg, req_bg, UNSIGNED_TAR_GZ, &store_bg).await
+    });
+
+    agent.wait_for_held_receipt().await;
+
+    // Make storage_root read-only (0500) so `persist_retained` fails when mini returns!
+    set_mode(&midflight_store, 0o500);
+    s.bus.release_held();
+
+    let err = handle.await.expect("task join").unwrap_err();
+    set_mode(&midflight_store, 0o700);
+
+    assert_eq!(err.code(), error_code::OUTPUT_FAILED);
+    assert_eq!(err.http_status(), StatusCode::BAD_GATEWAY);
+    let SignError::OperationFailed { operation, .. } = err else {
+        panic!("expected OperationFailed on mid-flight retention failure");
+    };
+    assert_eq!(operation.status, Status::Failed);
+    assert_eq!(agent.runs().len(), 1);
+    assert_eq!(agent.stored_object_count(), 0);
+
+    // Retry with same key MUST return stored `macos_signing.output_failed` and NEVER re-dispatch.
+    let retry_err =
+        sign_artifact_retained_bytes(&s, &caller, req, UNSIGNED_TAR_GZ, &midflight_store)
+            .await
+            .unwrap_err();
+    assert_eq!(retry_err.code(), error_code::OUTPUT_FAILED);
+    assert_eq!(retry_err.http_status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        agent.runs().len(),
+        1,
+        "retry after retention failure must never re-dispatch to mini"
+    );
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn retained_signing_fails_closed_on_tamper_symlinks_permissions_hardlinks_missing_files_and_swaps(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("tamper-store");
+    let req_a = sample_station_artifact_request("tamper-station-a");
+    let signed_a = sign_artifact_retained_bytes(&s, &caller, req_a.clone(), UNSIGNED_ZIP, &store)
+        .await
+        .expect("initial retained signing succeeds");
+    assert_eq!(agent.runs().len(), 1);
+
+    let orig_artifact = std::fs::read(&signed_a.retained.artifact).expect("read artifact");
+    let orig_checksum = std::fs::read(&signed_a.retained.checksum).expect("read checksum");
+    let orig_binding = std::fs::read(&signed_a.retained.binding).expect("read binding");
+
+    let restore = || {
+        let _ = std::fs::remove_dir_all(&signed_a.retained.directory);
+        std::fs::create_dir(&signed_a.retained.directory).expect("mkdir");
+        set_mode(&signed_a.retained.directory, 0o700);
+        std::fs::write(&signed_a.retained.artifact, &orig_artifact).expect("write artifact");
+        set_mode(&signed_a.retained.artifact, 0o600);
+        std::fs::write(&signed_a.retained.checksum, &orig_checksum).expect("write checksum");
+        set_mode(&signed_a.retained.checksum, 0o600);
+        std::fs::write(&signed_a.retained.binding, &orig_binding).expect("write binding");
+        set_mode(&signed_a.retained.binding, 0o600);
+    };
+
+    // 1. Same-length bit flip in retained signed artifact -> OUTPUT_MISMATCH.
+    let mut flipped = orig_artifact.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0x01;
+    std::fs::write(&signed_a.retained.artifact, &flipped).expect("write flipped");
+    set_mode(&signed_a.retained.artifact, 0o600);
+    let err = sign_artifact_retained_bytes(&s, &caller, req_a.clone(), UNSIGNED_ZIP, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    assert_eq!(agent.runs().len(), 1);
+    restore();
+
+    // 2. Truncated artifact -> OUTPUT_MISMATCH.
+    std::fs::write(
+        &signed_a.retained.artifact,
+        &orig_artifact[..orig_artifact.len() - 2],
+    )
+    .expect("write truncated");
+    set_mode(&signed_a.retained.artifact, 0o600);
+    let err = sign_artifact_retained_bytes(&s, &caller, req_a.clone(), UNSIGNED_ZIP, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    restore();
+
+    // 3. Tampered checksum sidecar -> OUTPUT_MISMATCH.
+    std::fs::write(
+        &signed_a.retained.checksum,
+        format!("{}  signed.zip\n", "0".repeat(64)),
+    )
+    .expect("write bad checksum");
+    set_mode(&signed_a.retained.checksum, 0o600);
+    let err = sign_artifact_retained_bytes(&s, &caller, req_a.clone(), UNSIGNED_ZIP, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    restore();
+
+    // 4. Tampered binding.json (changed metadata + injected unknown field + injected receipt field).
+    for mutate in [
+        Box::new(|v: &mut Value| {
+            v["release_version"] = json!("9.9.9");
+        }) as Box<dyn Fn(&mut Value)>,
+        Box::new(|v: &mut Value| {
+            v["extra_top_level"] = json!("evil");
+        }),
+        Box::new(|v: &mut Value| {
+            v["receipt"]["extra_receipt_field"] = json!("evil");
+        }),
+    ] {
+        let mut parsed: Value = serde_json::from_slice(&orig_binding).expect("parse binding");
+        mutate(&mut parsed);
+        std::fs::write(
+            &signed_a.retained.binding,
+            serde_json::to_vec(&parsed).expect("serialize"),
+        )
+        .expect("write bad binding");
+        set_mode(&signed_a.retained.binding, 0o600);
+        let err = sign_artifact_retained_bytes(&s, &caller, req_a.clone(), UNSIGNED_ZIP, &store)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+        restore();
+    }
+
+    // 5. Symlink replacing retained artifact -> OUTPUT_MISMATCH.
+    let decoy = temp.path().join("decoy.zip");
+    std::fs::write(&decoy, &orig_artifact).expect("write decoy");
+    set_mode(&decoy, 0o600);
+    std::fs::remove_file(&signed_a.retained.artifact).expect("rm artifact");
+    std::os::unix::fs::symlink(&decoy, &signed_a.retained.artifact).expect("symlink artifact");
+    let err = sign_artifact_retained_bytes(&s, &caller, req_a.clone(), UNSIGNED_ZIP, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    restore();
+
+    // 6. Hardlinked retained artifact (nlink == 2) -> OUTPUT_MISMATCH.
+    let hardlink = temp.path().join("hardlink.zip");
+    std::fs::hard_link(&signed_a.retained.artifact, &hardlink).expect("hardlink");
+    let err = sign_artifact_retained_bytes(&s, &caller, req_a.clone(), UNSIGNED_ZIP, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    std::fs::remove_file(&hardlink).expect("rm hardlink");
+    restore();
+
+    // 7. Loose permissions (0644 on artifact, 0755 on op dir, 0755 on storage root) -> OUTPUT_MISMATCH.
+    set_mode(&signed_a.retained.artifact, 0o644);
+    let err = sign_artifact_retained_bytes(&s, &caller, req_a.clone(), UNSIGNED_ZIP, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    restore();
+
+    set_mode(&signed_a.retained.directory, 0o755);
+    let err = sign_artifact_retained_bytes(&s, &caller, req_a.clone(), UNSIGNED_ZIP, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    restore();
+
+    set_mode(&store, 0o755);
+    let err = sign_artifact_retained_bytes(&s, &caller, req_a.clone(), UNSIGNED_ZIP, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    set_mode(&store, 0o700);
+
+    // 8. Missing file or wrong storage_root -> OUTPUT_UNAVAILABLE without re-dispatch.
+    std::fs::remove_file(&signed_a.retained.artifact).expect("rm artifact");
+    let err = sign_artifact_retained_bytes(&s, &caller, req_a.clone(), UNSIGNED_ZIP, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_UNAVAILABLE);
+    restore();
+
+    let wrong_store = temp.path().join("missing-other-store");
+    let err = sign_artifact_retained_bytes(&s, &caller, req_a.clone(), UNSIGNED_ZIP, &wrong_store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_UNAVAILABLE);
+    assert!(!wrong_store.exists());
+
+    // 9. Cross-operation directory swap (place op B's valid files into op A's UUID dir) -> OUTPUT_MISMATCH.
+    let req_b = sample_station_artifact_request("tamper-station-b");
+    let signed_b = sign_artifact_retained_bytes(&s, &caller, req_b, UNSIGNED_ZIP, &store)
+        .await
+        .expect("second signing succeeds");
+    assert_eq!(agent.runs().len(), 2);
+
+    std::fs::remove_dir_all(&signed_a.retained.directory).expect("rm dir a");
+    std::fs::rename(&signed_b.retained.directory, &signed_a.retained.directory)
+        .expect("swap b into a");
+    let err = sign_artifact_retained_bytes(&s, &caller, req_a, UNSIGNED_ZIP, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    assert_eq!(
+        agent.runs().len(),
+        2,
+        "tampered/swapped retained files must never trigger re-dispatch"
+    );
+}
+
+#[test]
+fn retained_persistence_refuses_overwriting_changed_bytes_and_allows_identical_entry() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("no-overwrite-store");
+    let op_id = Uuid::new_v4();
+
+    let make_binding = |bytes: &[u8]| {
+        let receipt = SignReceipt::Binary(BinarySignReceipt {
+            binary: ApprovedBinary::DarwinTechnician,
+            binary_name: "orbit-agent".into(),
+            identifier: "dev.hardimpact.orbit-agent".into(),
+            team_id: TRUSTED_TEAM_ID.into(),
+            source_commit: SAMPLE_COMMIT.into(),
+            binary_sha256: sha256_hex(SIGNED_AGENT_BIN),
+            binary_bytes: SIGNED_AGENT_BIN.len() as u64,
+            sha256: sha256_hex(bytes),
+            bytes: bytes.len() as u64,
+            output: OutputObjectRef {
+                bucket: "orbit-out-mini".into(),
+                object: ObjectKey::parse("sign-out-00000001").expect("key"),
+            },
+        });
+        RetainedBinding {
+            schema_version: BINDING_SCHEMA_VERSION,
+            operation_id: op_id,
+            caller_scope: "10.44.0.1 2026-01-01".into(),
+            idempotency_key: "overwrite-test-1".into(),
+            fingerprint: "a".repeat(64),
+            policy: "darwin-technician".into(),
+            target: RetainedTarget::DarwinTechnician,
+            repository: APPROVED_REPOSITORY.into(),
+            release_version: None,
+            source_commit: SAMPLE_COMMIT.into(),
+            input_sha256: sha256_hex(UNSIGNED_TAR_GZ),
+            input_bytes: UNSIGNED_TAR_GZ.len() as u64,
+            artifact_filename: "signed.tar.gz".into(),
+            receipt,
+        }
+    };
+
+    let binding_1 = make_binding(SIGNED_TAR_GZ);
+    let paths =
+        retention::persist_retained(&store, &binding_1, SIGNED_TAR_GZ, ArchiveFormat::TarGz)
+            .expect("initial persist succeeds");
+
+    // Re-persisting identical authenticated bytes succeeds idempotently.
+    let again =
+        retention::persist_retained(&store, &binding_1, SIGNED_TAR_GZ, ArchiveFormat::TarGz)
+            .expect("identical persist is idempotent");
+    assert_eq!(again, paths);
+
+    // Attempting to persist different bytes into the same operation_id slot MUST fail closed
+    // without overwriting the existing bytes!
+    let other_tar_gz = b"\x1f\x8b\x08\x00different-signed-orbit-agent-bytes";
+    let binding_2 = make_binding(other_tar_gz);
+    let err = retention::persist_retained(&store, &binding_2, other_tar_gz, ArchiveFormat::TarGz)
+        .unwrap_err();
+    assert!(
+        err.contains("refusing to overwrite"),
+        "expected no-overwrite refusal, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&paths.artifact).expect("original artifact preserved"),
+        SIGNED_TAR_GZ
+    );
+}
