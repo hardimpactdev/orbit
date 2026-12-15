@@ -9,7 +9,7 @@ use conn_contract::{
     OrchestrationV2ConversationMessage as ConversationMessage,
     OrchestrationV2DomainEvent as DomainEvent, OrchestrationV2LinkRequestStatus as LinkStatus,
     OrchestrationV2PendingRuntimeRequestSummaryKind as RuntimeRequestKind,
-    OrchestrationV2PlanStepStatus as PlanStepStatus,
+    OrchestrationV2PlanStepStatus as PlanStepStatus, OrchestrationV2ProviderGoal as ProviderGoal,
     OrchestrationV2ProviderThread as ProviderThread,
     OrchestrationV2ProviderThreadContextUsage as ProviderThreadContextUsage,
     OrchestrationV2ProviderTurn as ProviderTurn,
@@ -438,6 +438,7 @@ pub struct ThreadContextWindowSnapshot {
 struct TrackedProviderThread {
     id: String,
     context_usage: Option<ProviderThreadContextUsage>,
+    goal: Option<Option<ProviderGoal>>,
     updated_at: String,
 }
 
@@ -894,6 +895,27 @@ impl ThreadState {
         self.thread.as_deref()
     }
 
+    fn active_provider_thread(&self) -> Option<&TrackedProviderThread> {
+        self.active_provider_thread_id
+            .as_deref()
+            .and_then(|id| self.provider_threads.get(id))
+    }
+
+    /// The active provider thread's current Station goal, when set.
+    #[must_use]
+    pub fn goal(&self) -> Option<&ProviderGoal> {
+        self.goal_field().flatten()
+    }
+
+    /// The active provider thread's wire-level goal field: `None` when omitted or when no active
+    /// provider thread is known, `Some(None)` when explicitly cleared to `null`, and
+    /// `Some(Some(goal))` when present.
+    #[must_use]
+    pub fn goal_field(&self) -> Option<Option<&ProviderGoal>> {
+        self.active_provider_thread()
+            .and_then(|pt| pt.goal.as_ref().map(Option::as_ref))
+    }
+
     /// What the agent wrote just before it asked question `entry_id`: the markdown of the last
     /// assistant message of the same run and provider turn that comes before it, or `None` when
     /// that message has no text (Conn's `contextMessageIds.at(-1)`).
@@ -1120,10 +1142,7 @@ impl ThreadState {
     /// `latestProviderTurnTokenUsage` + `deriveLatestContextWindowSnapshot`.
     #[must_use]
     pub fn context_window(&self) -> Option<ThreadContextWindowSnapshot> {
-        let active_provider_thread = self
-            .active_provider_thread_id
-            .as_deref()
-            .and_then(|id| self.provider_threads.get(id));
+        let active_provider_thread = self.active_provider_thread();
 
         // 1. Newest live `provider_turn.token_usage` on the active provider thread.
         let mut latest_turn_usage: Option<(&ProviderTurnTokenUsage, Option<i64>)> = None;
@@ -1203,6 +1222,7 @@ impl ThreadState {
         let next = TrackedProviderThread {
             id: pt.id.clone(),
             context_usage: pt.context_usage.clone().flatten(),
+            goal: pt.goal.clone(),
             updated_at: pt.updated_at.clone(),
         };
         let changed = self.provider_threads.get(&pt.id) != Some(&next);
@@ -1579,8 +1599,9 @@ impl ThreadState {
 
     /// Applies one `subscribeThread` stream item.
     ///
-    /// Returns `true` when timeline entries, the `working` state or
-    /// [`Self::pending_requests`] changed.
+    /// Returns `true` when timeline entries, the `working` state,
+    /// [`Self::pending_requests`], or tracked provider metadata (such as context usage or
+    /// [`Self::goal`]) changed.
     pub fn apply(&mut self, item: ThreadStreamItem) -> bool {
         self.revision = next_revision();
         match item {
@@ -2040,15 +2061,19 @@ impl ThreadState {
             }
             DomainEvent::CheckpointCaptured(ev) => self.record_checkpoint(&ev.payload),
             DomainEvent::ProviderThreadUpdated(ev) => {
-                if self.active_provider_thread_id.is_none()
+                let active_changed = if self.active_provider_thread_id.is_none()
                     || matches!(
                         ev.payload.status,
                         conn_contract::OrchestrationV2ProviderThreadStatus::Active
-                    )
-                {
+                    ) {
+                    let changed =
+                        self.active_provider_thread_id.as_deref() != Some(ev.payload.id.as_str());
                     self.active_provider_thread_id = Some(ev.payload.id.clone());
-                }
-                self.record_provider_thread(&ev.payload)
+                    changed
+                } else {
+                    false
+                };
+                self.record_provider_thread(&ev.payload) || active_changed
             }
             DomainEvent::ProviderTurnUpdated(ev) => self.record_provider_turn(&ev.payload),
             DomainEvent::SubagentUpdated(ev) => {
@@ -2071,11 +2096,25 @@ impl ThreadState {
                 self.clear_deleted()
             }
             // The thread's own record changed (model, provider, title, ...): keep it current. The
-            // timeline is unchanged.
+            // timeline is unchanged unless switching the active provider thread changed the goal.
             DomainEvent::ThreadArchived(ev) => {
-                self.active_provider_thread_id.clone_from(&ev.payload.active_provider_thread_id);
+                let goal_changed =
+                    if self.active_provider_thread_id == ev.payload.active_provider_thread_id {
+                        false
+                    } else {
+                        let before = self.active_provider_thread().and_then(|pt| pt.goal.as_ref());
+                        let after = ev
+                            .payload
+                            .active_provider_thread_id
+                            .as_deref()
+                            .and_then(|id| self.provider_threads.get(id))
+                            .and_then(|pt| pt.goal.as_ref());
+                        before != after
+                    };
+                self.active_provider_thread_id
+                    .clone_from(&ev.payload.active_provider_thread_id);
                 self.thread = Some(Box::new(ev.payload));
-                false
+                goal_changed
             }
             // Projection metadata events that do not directly add or alter timeline entries.
             DomainEvent::ThreadCreated(_)
@@ -4119,6 +4158,7 @@ mod timing_tests {
                     auto_compact_threshold: Some(160_000),
                     cost: None,
                 }),
+                goal: None,
                 updated_at: "2026-11-22T12:00:00.000Z".to_owned(),
             },
         );
@@ -4180,6 +4220,7 @@ mod timing_tests {
             TrackedProviderThread {
                 id: "pt-1".to_owned(),
                 context_usage: None,
+                goal: None,
                 updated_at: "2026-11-22T12:00:00.000Z".to_owned(),
             },
         );
@@ -4250,6 +4291,262 @@ mod timing_tests {
         assert_eq!(state.question_context("q-empty"), None);
         assert_eq!(state.question_context("q-no-run"), None);
         assert_eq!(state.question_context("missing"), None);
+    }
+
+    #[test]
+    fn goal_retains_lifecycle_explicit_null_omission_and_active_provider_switch() {
+        use conn_contract::OrchestrationV2ProviderGoalStatus as GoalStatus;
+        use serde_json::json;
+
+        let frames: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/thread_turn_stream.json"))
+                .expect("fixture decodes");
+        let mut snap = frames[0].clone();
+        let tid = snap["projection"]["thread"]["id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let active_pt = "provider-thread:codex:t1";
+        let fixed_ts = "2027-01-15T08:00:00.000Z";
+        let make_pt = |id: &str, status: &str, goal: Option<serde_json::Value>| {
+            let mut row = json!({
+                "id": id,
+                "driver": "codex",
+                "providerInstanceId": "codex",
+                "providerSessionId": "provider-session:t1:run:t1:1",
+                "appThreadId": tid,
+                "ownerNodeId": null,
+                "nativeThreadRef": null,
+                "nativeConversationHeadRef": null,
+                "status": status,
+                "firstRunOrdinal": 1,
+                "lastRunOrdinal": 1,
+                "handoffIds": [],
+                "forkedFrom": null,
+                "createdAt": fixed_ts,
+                "updatedAt": fixed_ts,
+            });
+            if let Some(goal) = goal {
+                row["goal"] = goal;
+            }
+            row
+        };
+        let pt_event = |seq: i64, id: &str, status: &str, goal: Option<serde_json::Value>| {
+            serde_json::from_value::<ThreadStreamItem>(json!({
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": format!("event:{seq}"),
+                    "type": "provider-thread.updated",
+                    "threadId": tid,
+                    "providerInstanceId": "codex",
+                    "occurredAt": fixed_ts,
+                    "payload": make_pt(id, status, goal),
+                }
+            }))
+            .expect("provider-thread.updated decodes")
+        };
+        let goal_json = |objective: &str, status: &str| {
+            json!({
+                "objective": objective,
+                "status": status,
+                "tokensUsed": 12,
+                "tokenBudget": null,
+                "timeUsedSeconds": 3,
+            })
+        };
+
+        let mut state = ThreadState::new(&tid);
+        assert_eq!(state.goal(), None);
+        assert_eq!(state.goal_field(), None);
+
+        // Old/initial snapshot omitting `goal` on providerThreads: no invented goal.
+        snap["snapshotSequence"] = json!(20);
+        snap["projection"]["thread"]["activeProviderThreadId"] = json!(active_pt);
+        snap["projection"]["providerThreads"] = json!([make_pt(active_pt, "idle", None)]);
+        snap["projection"]["runs"] = json!([]);
+        assert!(state.apply(serde_json::from_value(snap.clone()).expect("snapshot decodes")));
+        assert_eq!(state.sequence, Some(20));
+        assert!(!state.working);
+        assert_eq!(state.goal(), None);
+        assert_eq!(state.goal_field(), None);
+        let initial_entries = state.entries.clone();
+
+        // Alpha active -> Beta active (objective-only edit, identical timestamps) -> paused -> complete.
+        for (seq, objective, status_wire, status_enum) in [
+            (21, "Alpha", "active", GoalStatus::Active),
+            (22, "Beta", "active", GoalStatus::Active),
+            (23, "Beta", "paused", GoalStatus::Paused),
+            (24, "Beta", "complete", GoalStatus::Complete),
+        ] {
+            let rev = state.revision;
+            assert!(
+                state.apply(pt_event(
+                    seq,
+                    active_pt,
+                    "idle",
+                    Some(goal_json(objective, status_wire)),
+                )),
+                "seq {seq} ({objective}/{status_wire}) should signal change"
+            );
+            assert_ne!(state.revision, rev);
+            assert_eq!(state.sequence, Some(seq));
+            assert!(!state.working);
+            assert_eq!(state.entries, initial_entries);
+            let g = state.goal().expect("goal retained");
+            assert_eq!(g.objective, objective);
+            assert_eq!(g.status, status_enum);
+            assert_eq!(state.goal_field(), Some(Some(g)));
+        }
+
+        // Duplicate identical payload returns false without dropping goal.
+        assert!(!state.apply(pt_event(
+            24,
+            active_pt,
+            "idle",
+            Some(goal_json("Beta", "complete")),
+        )));
+        assert_eq!(state.goal().map(|g| g.objective.as_str()), Some("Beta"));
+
+        // Explicit null clear at seq 25: cleared stays cleared and preserves explicit null.
+        assert!(state.apply(pt_event(
+            25,
+            active_pt,
+            "idle",
+            Some(serde_json::Value::Null)
+        )));
+        assert_eq!(state.goal(), None);
+        assert_eq!(state.goal_field(), Some(None));
+        assert!(!state.apply(pt_event(
+            25,
+            active_pt,
+            "idle",
+            Some(serde_json::Value::Null)
+        )));
+        assert_eq!(state.goal_field(), Some(None));
+
+        // Valid new Gamma after clear is accepted.
+        assert!(state.apply(pt_event(
+            26,
+            active_pt,
+            "idle",
+            Some(goal_json("Gamma", "active")),
+        )));
+        assert_eq!(state.goal().map(|g| g.objective.as_str()), Some("Gamma"));
+        assert_eq!(state.goal().map(|g| g.status), Some(GoalStatus::Active));
+
+        // Replacement row omitting `goal` drops Gamma to absent, distinct from explicit null.
+        assert!(state.apply(pt_event(27, active_pt, "idle", None)));
+        assert_eq!(state.goal(), None);
+        assert_eq!(state.goal_field(), None);
+
+        // Re-set Gamma on active provider thread; an idle update on a retired provider thread must
+        // not overwrite the active goal.
+        assert!(state.apply(pt_event(
+            28,
+            active_pt,
+            "idle",
+            Some(goal_json("Gamma", "active")),
+        )));
+        assert!(state.apply(pt_event(
+            29,
+            "provider-thread:codex:retired",
+            "idle",
+            Some(goal_json("Alpha", "active")),
+        )));
+        assert_eq!(state.goal().map(|g| g.objective.as_str()), Some("Gamma"));
+
+        // Switching activeProviderThreadId via thread.* updates active goal and signals change.
+        let mut thread_record = snap["projection"]["thread"].clone();
+        thread_record["activeProviderThreadId"] = serde_json::Value::Null;
+        assert!(
+            state.apply(
+                serde_json::from_value(json!({
+                    "kind": "event",
+                    "sequence": 30,
+                    "event": {
+                        "id": "event:30",
+                        "type": "thread.provider-switched",
+                        "threadId": tid,
+                        "occurredAt": fixed_ts,
+                        "payload": thread_record,
+                    }
+                }))
+                .expect("thread.provider-switched decodes")
+            )
+        );
+        assert_eq!(state.goal(), None);
+        assert_eq!(state.goal_field(), None);
+
+        // Restoring activeProviderThreadId brings Gamma back; title-only edit does not signal.
+        thread_record["activeProviderThreadId"] = json!(active_pt);
+        assert!(
+            state.apply(
+                serde_json::from_value(json!({
+                    "kind": "event",
+                    "sequence": 31,
+                    "event": {
+                        "id": "event:31",
+                        "type": "thread.metadata-updated",
+                        "threadId": tid,
+                        "occurredAt": fixed_ts,
+                        "payload": thread_record,
+                    }
+                }))
+                .expect("thread.metadata-updated decodes")
+            )
+        );
+        assert_eq!(state.goal().map(|g| g.objective.as_str()), Some("Gamma"));
+
+        thread_record["title"] = json!("Renamed");
+        assert!(
+            !state.apply(
+                serde_json::from_value(json!({
+                    "kind": "event",
+                    "sequence": 32,
+                    "event": {
+                        "id": "event:32",
+                        "type": "thread.metadata-updated",
+                        "threadId": tid,
+                        "occurredAt": fixed_ts,
+                        "payload": thread_record,
+                    }
+                }))
+                .expect("title update decodes")
+            )
+        );
+        assert_eq!(state.goal().map(|g| g.objective.as_str()), Some("Gamma"));
+
+        // Activating a new provider thread with explicit null clears active goal.
+        assert!(state.apply(pt_event(
+            33,
+            "provider-thread:codex:next",
+            "active",
+            Some(serde_json::Value::Null),
+        )));
+        assert_eq!(state.goal(), None);
+        assert_eq!(state.goal_field(), Some(None));
+
+        // Thread deletion wipes retained provider goal state.
+        assert!(
+            state.apply(
+                serde_json::from_value(json!({
+                    "kind": "event",
+                    "sequence": 34,
+                    "event": {
+                        "id": "event:34",
+                        "type": "thread.deleted",
+                        "threadId": tid,
+                        "occurredAt": fixed_ts,
+                        "payload": thread_record,
+                    }
+                }))
+                .expect("thread.deleted decodes")
+            )
+        );
+        assert!(state.deleted);
+        assert_eq!(state.goal(), None);
+        assert_eq!(state.goal_field(), None);
     }
 }
 

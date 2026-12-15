@@ -3244,4 +3244,308 @@ mod tests {
             "incremental_vacuum shrank page_count from {pages_before} to {pages_after}"
         );
     }
+
+    /// Open-thread detail and its open-only `ThreadRecord` fallback retain Station goals across
+    /// between-turn updates, cached reopens, delayed/superseded opens, reconnects, missed updates,
+    /// cold snapshot restores, and history seeks, while cleared goals stay cleared and superseded
+    /// streams cannot resurrect stale goals.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn goal_replay_retains_updates_reopen_recovery_and_guards_stale_streams() {
+        use conn_contract::OrchestrationV2ProviderGoalStatus as GoalStatus;
+        use conn_state::thread_details::ThreadRecord;
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("goal-replay.sqlite3");
+        let fixture = stream("thread_turn_stream.json");
+        let base_snap = fixture[0].clone();
+        let tid = base_snap["projection"]["thread"]["id"]
+            .as_str()
+            .unwrap_or("t1")
+            .to_owned();
+        let active_pt = "provider-thread:codex:t1";
+        let fixed_ts = "2027-01-15T08:00:00.000Z";
+
+        let goal_json = |objective: &str, status: &str| {
+            json!({
+                "objective": objective,
+                "status": status,
+                "tokensUsed": 12,
+                "tokenBudget": null,
+                "timeUsedSeconds": 3,
+            })
+        };
+        let make_pt = |goal: Option<Value>| {
+            let mut row = json!({
+                "id": active_pt,
+                "driver": "codex",
+                "providerInstanceId": "codex",
+                "providerSessionId": "provider-session:t1:run:t1:1",
+                "appThreadId": tid,
+                "ownerNodeId": null,
+                "nativeThreadRef": null,
+                "nativeConversationHeadRef": null,
+                "status": "idle",
+                "firstRunOrdinal": 1,
+                "lastRunOrdinal": 1,
+                "handoffIds": [],
+                "forkedFrom": null,
+                "createdAt": fixed_ts,
+                "updatedAt": fixed_ts,
+            });
+            if let Some(goal) = goal {
+                row["goal"] = goal;
+            }
+            row
+        };
+        let make_snapshot = |seq: i64, goal: Option<Value>| -> Item {
+            let mut snap = base_snap.clone();
+            snap["snapshotSequence"] = json!(seq);
+            snap["projection"]["thread"]["activeProviderThreadId"] = json!(active_pt);
+            snap["projection"]["providerThreads"] = json!([make_pt(goal)]);
+            snap["projection"]["runs"] = json!([]);
+            from_json(snap).unwrap_or_else(|e| panic!("snapshot: {e}"))
+        };
+        let make_pt_event = |seq: i64, goal: Option<Value>| -> Item {
+            from_json(json!({
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": format!("event:{seq}"),
+                    "type": "provider-thread.updated",
+                    "threadId": tid,
+                    "providerInstanceId": "codex",
+                    "occurredAt": fixed_ts,
+                    "payload": make_pt(goal),
+                }
+            }))
+            .unwrap_or_else(|e| panic!("event: {e}"))
+        };
+        let sync_item = || -> Item {
+            from_json(json!({ "kind": "synchronized" })).unwrap_or_else(|e| panic!("sync: {e}"))
+        };
+        let empty_shell = ShellState::default();
+        let open_goal = |e: &Engine| {
+            let state = e.thread(&tid).unwrap_or_else(|| panic!("held thread"));
+            let record = ThreadRecord::resolve(&empty_shell, Some(state), &tid)
+                .unwrap_or_else(|| panic!("open fallback"));
+            assert!(matches!(record, ThreadRecord::Open(_)) && record.listed().is_none());
+            (
+                state.goal().cloned(),
+                state.goal_field().map(|goal| goal.cloned()),
+                record.goal().cloned(),
+                record.goal_field().map(|goal| goal.cloned()),
+            )
+        };
+
+        // 1. Empty cold start -> initial snapshot omitting `goal` (old-snapshot compatible).
+        let mut e = engine(&path, Settings::default()).await;
+        open(&mut e, &tid).await;
+        let g = e.sub_generation[&tid];
+        assert!(e.handle_for(&tid, Some(g), make_snapshot(20, None)));
+        assert!(!e.handle_for(&tid, Some(g), sync_item()));
+        let (sg, sf, rg, rf) = open_goal(&e);
+        assert_eq!(sg, None);
+        assert_eq!(sf, None);
+        assert_eq!(rg, None);
+        assert_eq!(rf, None);
+
+        // 2. Live between-turn lifecycle at fixed timestamps: Alpha -> Beta -> paused -> complete -> clear.
+        for (seq, wire, expected_obj, expected_status, explicit_null) in [
+            (
+                21,
+                Some(goal_json("Alpha", "active")),
+                Some("Alpha"),
+                Some(GoalStatus::Active),
+                false,
+            ),
+            (
+                22,
+                Some(goal_json("Beta", "active")),
+                Some("Beta"),
+                Some(GoalStatus::Active),
+                false,
+            ),
+            (
+                23,
+                Some(goal_json("Beta", "paused")),
+                Some("Beta"),
+                Some(GoalStatus::Paused),
+                false,
+            ),
+            (
+                24,
+                Some(goal_json("Beta", "complete")),
+                Some("Beta"),
+                Some(GoalStatus::Complete),
+                false,
+            ),
+            (25, Some(Value::Null), None, None, true),
+        ] {
+            let g = e.sub_generation[&tid];
+            assert!(
+                e.handle_for(&tid, Some(g), make_pt_event(seq, wire)),
+                "goal update at seq {seq} must signal change"
+            );
+            let (sg, sf, rg, rf) = open_goal(&e);
+            assert_eq!(sg, rg);
+            assert_eq!(sf, rf);
+            assert_eq!(sg.as_ref().map(|x| x.objective.as_str()), expected_obj);
+            assert_eq!(sg.as_ref().map(|x| x.status), expected_status);
+            if explicit_null {
+                assert_eq!(sf, Some(None));
+            }
+        }
+        settle(&e, &tid).await;
+        drop(e);
+
+        // 3. Cached reopen after clear (peek + Engine::open + synchronized-only reconnect): cleared stays cleared.
+        let peeked = peek(&path, "env", Some(&tid))
+            .await
+            .thread
+            .unwrap_or_else(|| panic!("peeked thread"));
+        assert_eq!(peeked.sequence, Some(25));
+        assert_eq!(peeked.goal(), None);
+        assert_eq!(peeked.goal_field(), Some(None));
+
+        let mut e = engine(&path, Settings::default()).await;
+        open(&mut e, &tid).await;
+        assert_eq!(e.source(&tid), Some("device"));
+        let g = e.sub_generation[&tid];
+        assert!(!e.handle_for(&tid, Some(g), sync_item()));
+        let (sg, sf, rg, rf) = open_goal(&e);
+        assert_eq!(sg, None);
+        assert_eq!(sf, Some(None));
+        assert_eq!(rg, None);
+        assert_eq!(rf, Some(None));
+
+        // 4. Snapshot recovery back to paused (23), reopen with obsolete device ticket refused
+        //    and buffered missed clear (25) replayed once the valid ticket finishes.
+        let g = e.sub_generation[&tid];
+        assert!(e.handle_for(
+            &tid,
+            Some(g),
+            make_snapshot(23, Some(goal_json("Beta", "paused"))),
+        ));
+        let (sg, _, rg, _) = open_goal(&e);
+        assert_eq!(sg.as_ref().map(|x| x.objective.as_str()), Some("Beta"));
+        assert_eq!(sg.as_ref().map(|x| x.status), Some(GoalStatus::Paused));
+        assert_eq!(sg, rg);
+        settle(&e, &tid).await;
+        drop(e);
+
+        let mut e = engine(&path, Settings::default()).await;
+        let obsolete = e
+            .open_thread(&tid)
+            .unwrap_or_else(|| panic!("first open"))
+            .await
+            .unwrap_or_else(|err| panic!("first read: {err}"))
+            .unwrap_or_else(|| panic!("first window"));
+        e.close_thread(&tid);
+        let valid = e
+            .open_thread(&tid)
+            .unwrap_or_else(|| panic!("second open"))
+            .await
+            .unwrap_or_else(|err| panic!("second read: {err}"))
+            .unwrap_or_else(|| panic!("second window"));
+        assert!(
+            !e.finish_open(&tid, Some(obsolete)),
+            "obsolete ticket ignored"
+        );
+        let g = e.sub_generation[&tid];
+        // Buffered missed clear + synchronized arrive while the valid device read is pending.
+        assert!(!e.handle_for(&tid, Some(g), make_pt_event(25, Some(Value::Null))));
+        assert!(!e.handle_for(&tid, Some(g), sync_item()));
+        assert!(e.finish_open(&tid, Some(valid)));
+        let (sg, sf, rg, rf) = open_goal(&e);
+        assert_eq!(sg, None);
+        assert_eq!(sf, Some(None));
+        assert_eq!(rg, None);
+        assert_eq!(rf, Some(None));
+
+        // 5. Superseded stream generation cannot resurrect stale Alpha after clear.
+        let old_gen = e.sub_generation[&tid];
+        assert!(e.resubscribe(&tid));
+        let rev_before = e.thread(&tid).unwrap_or_else(|| panic!("held")).revision;
+        assert!(!e.handle_for(
+            &tid,
+            Some(old_gen),
+            make_pt_event(21, Some(goal_json("Alpha", "active"))),
+        ));
+        assert_eq!(
+            e.thread(&tid).unwrap_or_else(|| panic!("held")).revision,
+            rev_before
+        );
+        let (sg, sf, _, _) = open_goal(&e);
+        assert_eq!(sg, None);
+        assert_eq!(sf, Some(None));
+
+        // 6. Valid new Gamma after clear is accepted.
+        let g = e.sub_generation[&tid];
+        assert!(e.handle_for(
+            &tid,
+            Some(g),
+            make_pt_event(26, Some(goal_json("Gamma", "active"))),
+        ));
+        let (sg, _, rg, _) = open_goal(&e);
+        assert_eq!(sg.as_ref().map(|x| x.objective.as_str()), Some("Gamma"));
+        assert_eq!(sg, rg);
+
+        // 7. Delayed latest history page cannot undo seq 27 replacement row omitting `goal`.
+        let page = e
+            .latest(&tid)
+            .unwrap_or_else(|| panic!("latest read"))
+            .await
+            .unwrap_or_else(|err| panic!("latest page: {err}"));
+        assert!(e.handle_for(&tid, Some(g), make_pt_event(27, None)));
+        assert!(e.finish_seek(&tid, page));
+        let (sg, sf, rg, rf) = open_goal(&e);
+        assert_eq!(sg, None);
+        assert_eq!(sf, None);
+        assert_eq!(rg, None);
+        assert_eq!(rf, None);
+        settle(&e, &tid).await;
+        drop(e);
+
+        // 8. Cold restore on a fresh SQLite file recovers paused (23) then clear (25).
+        let cold_path = dir.path().join("cold-goal-replay.sqlite3");
+        let mut cold = engine(&cold_path, Settings::default()).await;
+        open(&mut cold, &tid).await;
+        let cg = cold.sub_generation[&tid];
+        assert!(cold.handle_for(
+            &tid,
+            Some(cg),
+            make_snapshot(23, Some(goal_json("Beta", "paused"))),
+        ));
+        let (sg, _, rg, _) = open_goal(&cold);
+        assert_eq!(sg.as_ref().map(|x| x.objective.as_str()), Some("Beta"));
+        assert_eq!(sg.as_ref().map(|x| x.status), Some(GoalStatus::Paused));
+        assert_eq!(sg, rg);
+        assert!(cold.handle_for(&tid, Some(cg), make_snapshot(25, Some(Value::Null))));
+        let (sg, sf, rg, rf) = open_goal(&cold);
+        assert_eq!(sg, None);
+        assert_eq!(sf, Some(None));
+        assert_eq!(rg, None);
+        assert_eq!(rf, Some(None));
+
+        // 9. Missed-updates catch-up: Alpha (21) -> missed edit -> paused (23), and initial (20) -> full gap -> clear (25).
+        assert!(cold.handle_for(
+            &tid,
+            Some(cg),
+            make_snapshot(21, Some(goal_json("Alpha", "active"))),
+        ));
+        assert!(cold.handle_for(
+            &tid,
+            Some(cg),
+            make_pt_event(23, Some(goal_json("Beta", "paused"))),
+        ));
+        let (sg, _, _, _) = open_goal(&cold);
+        assert_eq!(sg.as_ref().map(|x| x.objective.as_str()), Some("Beta"));
+        assert_eq!(sg.as_ref().map(|x| x.status), Some(GoalStatus::Paused));
+
+        assert!(cold.handle_for(&tid, Some(cg), make_snapshot(20, None)));
+        assert!(cold.handle_for(&tid, Some(cg), make_pt_event(25, Some(Value::Null))));
+        let (sg, sf, _, _) = open_goal(&cold);
+        assert_eq!(sg, None);
+        assert_eq!(sf, Some(None));
+    }
 }
