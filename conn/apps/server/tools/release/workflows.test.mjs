@@ -129,6 +129,15 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
     reviewed.runsOn.replace("vars.ORBIT_MINI_VM_ENABLED == 'true' && ", ""),
     reviewed.runsOn.replace("&& !endsWith(github.actor, '[bot]') ", ""),
     reviewed.runsOn.replace("|| github.event.pull_request.author_association == 'COLLABORATOR'", "|| github.event.pull_request.author_association == 'CONTRIBUTOR'"),
+    reviewed.runsOn.replace(" && github.actor_id == '18613261'", ""),
+    reviewed.runsOn.replace(" && github.triggering_actor == github.actor", ""),
+    reviewed.runsOn.replace("github.event.pull_request.user.id == 18613261 && ", ""),
+    reviewed.runsOn.replaceAll("18613261", "99999999"),
+    reviewed.runsOn.replace(
+      "github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor",
+      "github.event.pull_request.user.login == github.actor && github.triggering_actor == github.actor",
+    ),
+    reviewed.runsOn.replace("&& github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' ", ""),
     reviewed.runsOn.replace("github.event_name == 'push'", "(github.event_name == 'push' || github.event_name == 'merge_group')"),
     reviewed.runsOn.replace("'orbit-mini-vm'", "'other-vm'"),
   ]) {

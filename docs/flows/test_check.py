@@ -39,7 +39,7 @@ class ChartSyntax(unittest.TestCase):
             with self.subTest(arrow=arrow):
                 found = self.problems(f'  G{arrow}A: dropped\n')
                 self.assertEqual(len(found), 1, found)
-                self.assertIn(f'arrow `{arrow}` is not drawn by docs/flow.js', found[0])
+                self.assertIn(f'arrow `{arrow}` is not drawn by docs/sequence-diagram.js', found[0])
                 self.assertTrue(found[0].startswith('docs/flows/test/chart.mmd:4: '), found[0])
 
     def test_an_undeclared_participant_is_named(self):
@@ -67,9 +67,9 @@ def check_chart(path: Path) -> list[str]:
 
 class Renderer(unittest.TestCase):
     def test_the_lists_come_from_the_renderer_and_the_stylesheet(self):
-        source = (build.DOCS / 'flow.js').read_text()
+        source = (build.DOCS / 'sequence-diagram.js').read_text()
         self.assertEqual(check.renderer_arrows(source), ARROWS)
-        self.assertLessEqual({'gateway', 'server', 'terminal', 'workflow', 'database'}, check.renderer_icons(source))
+        self.assertLessEqual({'gateway', 'server', 'terminal', 'workflow', 'database', 'cloud', 'desktop', 'mobile', 'browser', 'lsp'}, check.renderer_icons(source))
         tones = check.stylesheet_tones((build.DOCS / 'flow.css').read_text())
         self.assertLessEqual({'gray', 'blue', 'green', 'amber', 'purple', 'indigo', 'teal', 'red'}, tones)
 

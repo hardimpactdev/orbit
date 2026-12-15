@@ -245,7 +245,10 @@ jobs:
       && !endsWith(github.event.pull_request.user.login, '[bot]')
       && (github.event.pull_request.author_association == 'OWNER'
       || github.event.pull_request.author_association == 'MEMBER'
-      || github.event.pull_request.author_association == 'COLLABORATOR')))
+      || github.event.pull_request.author_association == 'COLLABORATOR'
+      || (github.event.pull_request.user.id == 18613261
+      && github.actor_id == '18613261'
+      && github.triggering_actor == github.actor))))
       && 'orbit-mini-vm' || 'xcode-27'
       }}
     timeout-minutes: 30
@@ -275,6 +278,12 @@ jobs:
             || github.event.pull_request.author_association == 'MEMBER'
             || github.event.pull_request.author_association == 'COLLABORATOR'
             }}
+          ROUTE_PR_ACCOUNT_MATCH: >-
+            ${{
+            github.event.pull_request.user.id == 18613261
+            && github.actor_id == '18613261'
+            && github.triggering_actor == github.actor
+            }}
         run: |
           set -euo pipefail
           os="$(sw_vers -productVersion)"
@@ -288,7 +297,7 @@ jobs:
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $tools"
           echo "orbit-mini-vm routing: flag=${ROUTE_FLAG_ENABLED:-unset} repo=${ROUTE_REPO_MATCH:-unset} actor=${ROUTE_ACTOR_HUMAN:-unset} triggering_actor=${ROUTE_TRIGGERING_ACTOR_HUMAN:-unset} sender_user=${ROUTE_SENDER_USER:-unset}"
           echo "orbit-mini-vm event: push_main=${ROUTE_EVENT_PUSH_MAIN:-unset} pull_request=${ROUTE_EVENT_PR:-unset}"
-          echo "orbit-mini-vm pr: same_head_repo=${ROUTE_PR_SAME_REPO:-unset} human_user=${ROUTE_PR_HUMAN_USER:-unset} trusted_assoc=${ROUTE_PR_TRUSTED_ASSOC:-unset}"
+          echo "orbit-mini-vm pr: same_head_repo=${ROUTE_PR_SAME_REPO:-unset} human_user=${ROUTE_PR_HUMAN_USER:-unset} trusted_assoc=${ROUTE_PR_TRUSTED_ASSOC:-unset} account_match=${ROUTE_PR_ACCOUNT_MATCH:-unset}"
           [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::macos-agent requires macOS 27 with the macOS 27 SDK"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

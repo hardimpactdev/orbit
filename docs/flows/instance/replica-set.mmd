@@ -31,7 +31,8 @@ sequenceDiagram
       G->>N: Check the exact source seed and destination eligibility
       N->>T: Verify a directly connected Ethernet route to the recorded source LAN address
       %%> Use the route-selected private address for this transfer only. A recorded destination address must match. Neither Node changes Cluster settings.
-      %%> Refuse insufficient pool or memory capacity (instance.replica_capacity) and address conflicts.
+      T->>T: Check free pool space and nested memory against host RAM
+      %%> Require 40 GiB plus the inner volume alongside retained generations. For a nested replica use the smaller of the Project memory request and the destination's applied nested_memory_cap_gib, or the request alone when unset. Refuse missing RAM, a limit at or above host RAM or insufficient space (instance.replica_capacity). Refuse address conflicts. A stale settings report blocks admission (instance.nested_fleet_unavailable).
       N->>S: Identify the container snapshot and its attached inner snapshot when nested
       G->>D: Record generation, source and destination for cleanup before allocating storage
       G->>S: Hold the source against deployment while cloning both halves locally

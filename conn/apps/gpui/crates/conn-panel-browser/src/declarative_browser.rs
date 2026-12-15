@@ -24,7 +24,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use conn_client::Connection;
 use conn_panel_proto::{
     BrowserCmd, ColorScheme, HostSlotKind, IconName, MenuItem, PanelInbound, PanelOutbound,
     UiEventKind, UiNode, decode_line, encode_line,
@@ -370,7 +369,6 @@ impl Drop for ChildSession {
 pub struct DeclarativeBrowserPanel {
     card_clip: conn_ui::chrome::CardClip,
     tokens: Tokens,
-    connection: Option<Connection>,
     environment_id: Option<String>,
     annotator_environment: Option<String>,
     history_project: Option<String>,
@@ -423,17 +421,15 @@ impl fmt::Debug for DeclarativeBrowserPanel {
 impl DeclarativeBrowserPanel {
     pub fn new(
         tokens: Tokens,
-        connection: Option<Connection>,
         card_clip: conn_ui::chrome::CardClip,
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        Self::new_with_binary(tokens, connection, card_clip, None, cx)
+        Self::new_with_binary(tokens, card_clip, None, cx)
     }
 
     fn new_with_binary(
         tokens: Tokens,
-        connection: Option<Connection>,
         card_clip: conn_ui::chrome::CardClip,
         binary_override: Option<PathBuf>,
         cx: &mut Context<'_, Self>,
@@ -446,7 +442,6 @@ impl DeclarativeBrowserPanel {
         let mut panel = Self {
             card_clip,
             tokens,
-            connection,
             environment_id: None,
             annotator_environment: None,
             history_project: None,
@@ -505,16 +500,6 @@ impl DeclarativeBrowserPanel {
         if let Some(child) = &self.child {
             child.send(msg);
         }
-    }
-
-    pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
-        self.connection = connection.clone();
-        for entry in self.surfaces.values() {
-            entry
-                .browser
-                .update(cx, |b, cx| b.set_connection(connection.clone(), cx));
-        }
-        cx.notify();
     }
 
     /// Linked threads can own a browser on a different environment from the toolbar.
@@ -685,9 +670,7 @@ impl DeclarativeBrowserPanel {
         cx: &mut Context<'_, Self>,
     ) -> Entity<BrowserPanel> {
         let tokens = self.tokens.clone();
-        let connection = self.connection.clone();
-        let browser =
-            cx.new(|cx| BrowserPanel::new(tokens, connection, self.card_clip.clone(), window, cx));
+        let browser = cx.new(|cx| BrowserPanel::new(tokens, self.card_clip.clone(), window, cx));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(
@@ -1875,10 +1858,7 @@ impl DeclarativeBrowserPanel {
                 }
                 row.into_any_element()
             }
-            UiNode::PillGroup {
-                accent_when_annotating,
-                children,
-            } => self.render_pill_group(*accent_when_annotating, children, window, cx),
+            UiNode::PillGroup { children, .. } => self.render_pill_group(children, window, cx),
             UiNode::Spacer => div().flex_1().into_any_element(),
             UiNode::Divider => div()
                 .w(px(1.0))
@@ -1967,20 +1947,14 @@ impl DeclarativeBrowserPanel {
 
     fn render_pill_group(
         &mut self,
-        accent_when_annotating: bool,
         children: &[UiNode],
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let control_bg = to_hsla(self.tokens.shell_control);
         let default_border = to_hsla(self.tokens.shell_divider_header);
-        let primary = to_hsla(self.tokens.primary);
 
         let active_browser = self.active_browser();
-        let annotating = accent_when_annotating
-            && active_browser
-                .as_ref()
-                .is_some_and(|browser| browser.read(cx).is_annotating());
         let has_annotations_slot = children.iter().any(|child| {
             matches!(
                 child,
@@ -1999,7 +1973,7 @@ impl DeclarativeBrowserPanel {
             .rounded(px(9999.0))
             .bg(control_bg)
             .border_1()
-            .border_color(if annotating { primary } else { default_border });
+            .border_color(default_border);
 
         for child in children {
             pill = pill.child(self.render_node(child, false, window, cx));
@@ -2786,7 +2760,6 @@ mod tests {
                     cx.new(|cx| {
                         DeclarativeBrowserPanel::new_with_binary(
                             tokens.clone(),
-                            None,
                             Default::default(),
                             Some(PathBuf::from("/nonexistent/conn-browser-panel-test")),
                             cx,
@@ -3006,7 +2979,6 @@ mod tests {
                     cx.new(|cx| {
                         DeclarativeBrowserPanel::new_with_binary(
                             tokens.clone(),
-                            None,
                             Default::default(),
                             Some(PathBuf::from("/nonexistent/conn-browser-panel-test")),
                             cx,
@@ -3224,7 +3196,6 @@ mod tests {
                     cx.new(|cx| {
                         DeclarativeBrowserPanel::new_with_binary(
                             tokens.clone(),
-                            None,
                             Default::default(),
                             Some(PathBuf::from("/nonexistent/conn-browser-panel-test")),
                             cx,

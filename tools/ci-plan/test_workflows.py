@@ -4,6 +4,7 @@ reads a secret or runs on a self-hosted runner except ci.yml's reviewed macos-ag
 the moved Conn workflows read their files from conn/."""
 
 from pathlib import Path
+import math
 import re
 import stat
 import subprocess
@@ -40,19 +41,77 @@ MACOS_AGENT_MINI_VM_RUNS_ON = (
     " && !endsWith(github.event.pull_request.user.login, '[bot]')"
     " && (github.event.pull_request.author_association == 'OWNER'"
     " || github.event.pull_request.author_association == 'MEMBER'"
-    " || github.event.pull_request.author_association == 'COLLABORATOR')))"
+    " || github.event.pull_request.author_association == 'COLLABORATOR'"
+    " || (github.event.pull_request.user.id == 18613261"
+    " && github.actor_id == '18613261'"
+    " && github.triggering_actor == github.actor))))"
     " && 'orbit-mini-vm' || 'xcode-27' }}"
 )
 
 
-class _GHText(str):
-    """GitHub Actions string comparison is case-insensitive."""
+class _GHValue:
+    """GitHub Actions expression value: case-insensitive strings and mixed-type numeric coercion."""
+
+    def __init__(self, value):
+        self.value = value
+
+    @staticmethod
+    def _to_number(value):
+        if value is None:
+            return 0.0
+        if isinstance(value, bool):
+            return 1.0 if value else 0.0
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped == "":
+                return 0.0
+            try:
+                return float(stripped)
+            except ValueError:
+                return math.nan
+        return math.nan
+
+    def __bool__(self):
+        v = self.value
+        if v is None:
+            return False
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, (int, float)):
+            return v != 0 and not math.isnan(v)
+        return bool(v)
 
     def __eq__(self, other):
-        return str.lower(self) == str.lower(other) if isinstance(other, str) else False
+        a = self.value
+        b = other.value if isinstance(other, _GHValue) else other
+        if a is None and b is None:
+            return True
+        if isinstance(a, bool) and isinstance(b, bool):
+            return a is b
+        if (
+            isinstance(a, (int, float))
+            and not isinstance(a, bool)
+            and isinstance(b, (int, float))
+            and not isinstance(b, bool)
+        ):
+            return float(a) == float(b)
+        if isinstance(a, str) and isinstance(b, str):
+            return a.lower() == b.lower()
+        na, nb = self._to_number(a), self._to_number(b)
+        return not (math.isnan(na) or math.isnan(nb)) and na == nb
 
     def __ne__(self, other):
         return not self.__eq__(other)
+
+    def __str__(self):
+        v = self.value
+        if v is None:
+            return ""
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        return str(v)
 
 
 _GH_EXPR_PART = re.compile(
@@ -63,7 +122,7 @@ _GH_EXPR_PART = re.compile(
 
 
 def eval_github_expression(expression, context):
-    """Evaluate a GitHub Actions expression with case-insensitive string equality and endsWith."""
+    """Evaluate a GitHub Actions expression with case-insensitive/numeric equality and endsWith."""
     text = expression.strip()
     if text.startswith("${{") and text.endswith("}}"):
         text = text[3:-2].strip()
@@ -71,21 +130,21 @@ def eval_github_expression(expression, context):
     def replace(match):
         token = match.group(0)
         if token.startswith("'"):
-            return f"_GHText({token})"
+            return f"_GHValue({token})"
         if token == "&&":
             return " and "
         if token == "||":
             return " or "
         if token == "!":
             return " not "
-        return f"_GHText({context.get(token, '')!r})"
+        return f"_GHValue({context.get(token)!r})"
 
     translated = _GH_EXPR_PART.sub(replace, text)
     return eval(
         translated,
         {"__builtins__": {}},
         {
-            "_GHText": _GHText,
+            "_GHValue": _GHValue,
             "always": lambda: True,
             "endsWith": lambda value, suffix: str(value).lower().endswith(str(suffix).lower()),
         },
@@ -352,6 +411,18 @@ class WorkflowTests(unittest.TestCase):
             MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& !endsWith(github.actor, '[bot]') ", ""),
             MACOS_AGENT_MINI_VM_RUNS_ON.replace("|| github.event.pull_request.author_association == 'COLLABORATOR'",
                                                 "|| github.event.pull_request.author_association == 'CONTRIBUTOR'"),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace(" && github.actor_id == '18613261'", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace(" && github.triggering_actor == github.actor", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("github.event.pull_request.user.id == 18613261 && ", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("18613261", "99999999"),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace(
+                "github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor",
+                "github.event.pull_request.user.login == github.actor && github.triggering_actor == github.actor",
+            ),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace(
+                "&& github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' ",
+                "",
+            ),
             MACOS_AGENT_MINI_VM_RUNS_ON.replace("github.event_name == 'push'",
                                                 "(github.event_name == 'push' || github.event_name == 'merge_group')"),
             MACOS_AGENT_MINI_VM_RUNS_ON.replace("github.event_name == 'push'",
@@ -359,6 +430,7 @@ class WorkflowTests(unittest.TestCase):
             MACOS_AGENT_MINI_VM_RUNS_ON.replace("'orbit-mini-vm'", "'self-hosted'"),
         ):
             with self.subTest(bad=bad):
+                self.assertNotEqual(bad, MACOS_AGENT_MINI_VM_RUNS_ON)
                 self.assertIsNotNone(runner_policy_problem("ci.yml", "macos-agent", bad))
 
     def test_macos_agent_mini_vm_routing_positive_and_negative(self):
@@ -372,21 +444,32 @@ class WorkflowTests(unittest.TestCase):
             "vars.ORBIT_MINI_VM_ENABLED": "true",
             "github.repository": "hardimpactdev/orbit",
             "github.event_name": "pull_request",
-            "github.actor": "nckrtl",
-            "github.triggering_actor": "nckrtl",
+            "github.actor": "maintainer",
+            "github.actor_id": "42424242",
+            "github.triggering_actor": "maintainer",
             "github.event.sender.type": "User",
             "github.event.pull_request.head.repo.full_name": "hardimpactdev/orbit",
             "github.event.pull_request.user.type": "User",
-            "github.event.pull_request.user.login": "nckrtl",
+            "github.event.pull_request.user.login": "maintainer",
+            "github.event.pull_request.user.id": 42424242,
             "github.event.pull_request.author_association": "OWNER",
+        }
+        verified_id_pr = pr_base | {
+            "github.actor": "verified-human",
+            "github.actor_id": "18613261",
+            "github.triggering_actor": "verified-human",
+            "github.event.pull_request.user.login": "verified-human",
+            "github.event.pull_request.user.id": 18613261,
+            "github.event.pull_request.author_association": "CONTRIBUTOR",
         }
         push_base = {
             "vars.ORBIT_MINI_VM_ENABLED": "true",
             "github.repository": "hardimpactdev/orbit",
             "github.event_name": "push",
             "github.ref": "refs/heads/main",
-            "github.actor": "nckrtl",
-            "github.triggering_actor": "nckrtl",
+            "github.actor": "maintainer",
+            "github.actor_id": "42424242",
+            "github.triggering_actor": "maintainer",
             "github.event.sender.type": "User",
         }
 
@@ -394,6 +477,20 @@ class WorkflowTests(unittest.TestCase):
         for association in ("OWNER", "MEMBER", "COLLABORATOR"):
             ctx = pr_base | {"github.event.pull_request.author_association": association}
             self.assertEqual(str(eval_github_expression(expr, ctx)), "orbit-mini-vm", association)
+        for association in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"):
+            ctx = verified_id_pr | {"github.event.pull_request.author_association": association}
+            self.assertEqual(str(eval_github_expression(expr, ctx)), "orbit-mini-vm", f"verified id {association}")
+        self.assertEqual(
+            str(eval_github_expression(
+                expr,
+                {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.author_association"},
+            )),
+            "orbit-mini-vm",
+        )
+        self.assertEqual(
+            str(eval_github_expression(expr, verified_id_pr | {"github.triggering_actor": "VERIFIED-HUMAN"})),
+            "orbit-mini-vm",
+        )
         self.assertEqual(str(eval_github_expression(expr, push_base)), "orbit-mini-vm")
 
         # Negative cases -> xcode-27
@@ -402,16 +499,26 @@ class WorkflowTests(unittest.TestCase):
             ("flag empty (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": ""}),
             ("flag false (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
             ("flag 1 (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": "1"}),
+            ("flag false (verified id PR)", verified_id_pr | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
+            ("flag missing (verified id PR)", {k: v for k, v in verified_id_pr.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
             ("flag false (push)", push_base | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
             ("flag missing (push)", {k: v for k, v in push_base.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
             ("alternate repo (PR)", pr_base | {
                 "github.repository": "other-org/orbit",
                 "github.event.pull_request.head.repo.full_name": "other-org/orbit",
             }),
+            ("alternate repo (verified id PR)", verified_id_pr | {
+                "github.repository": "other-org/orbit",
+                "github.event.pull_request.head.repo.full_name": "other-org/orbit",
+            }),
             ("alternate repo (push)", push_base | {"github.repository": "other-org/orbit"}),
             ("fork repo name", pr_base | {"github.event.pull_request.head.repo.full_name": "outsider/orbit"}),
+            ("fork repo name (verified id)", verified_id_pr | {"github.event.pull_request.head.repo.full_name": "outsider/orbit"}),
             ("deleted fork / missing head repo", {
                 k: v for k, v in pr_base.items() if k != "github.event.pull_request.head.repo.full_name"
+            }),
+            ("deleted fork / missing head repo (verified id)", {
+                k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.head.repo.full_name"
             }),
             ("outsider CONTRIBUTOR", pr_base | {"github.event.pull_request.author_association": "CONTRIBUTOR"}),
             ("outsider FIRST_TIME_CONTRIBUTOR", pr_base | {
@@ -423,6 +530,35 @@ class WorkflowTests(unittest.TestCase):
             ("missing author_association", {
                 k: v for k, v in pr_base.items() if k != "github.event.pull_request.author_association"
             }),
+            ("verified id wrong PR author id", verified_id_pr | {"github.event.pull_request.user.id": 18613262}),
+            ("verified id absent PR author id", {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.user.id"}),
+            ("verified id zero PR author id", verified_id_pr | {"github.event.pull_request.user.id": 0}),
+            ("verified id wrong actor_id", verified_id_pr | {"github.actor_id": "18613262"}),
+            ("verified id leading-zero actor_id", verified_id_pr | {"github.actor_id": "018613261"}),
+            ("verified id absent actor_id", {k: v for k, v in verified_id_pr.items() if k != "github.actor_id"}),
+            ("verified id empty actor_id", verified_id_pr | {"github.actor_id": ""}),
+            ("verified id different triggering_actor", verified_id_pr | {"github.triggering_actor": "other-human"}),
+            ("verified id different actor and actor_id", verified_id_pr | {
+                "github.actor": "other-human",
+                "github.actor_id": "99999999",
+                "github.triggering_actor": "other-human",
+            }),
+            ("verified id actor on other author PR", verified_id_pr | {
+                "github.event.pull_request.user.login": "other-human",
+                "github.event.pull_request.user.id": 99999999,
+            }),
+            ("arbitrary matching non-exception account", verified_id_pr | {
+                "github.event.pull_request.user.id": 99999999,
+                "github.actor_id": "99999999",
+            }),
+            ("verified id bot sender", verified_id_pr | {"github.event.sender.type": "Bot"}),
+            ("verified id bot PR user type", verified_id_pr | {"github.event.pull_request.user.type": "Bot"}),
+            ("verified id bot actor suffix", verified_id_pr | {
+                "github.actor": "dependabot[bot]",
+                "github.triggering_actor": "dependabot[bot]",
+            }),
+            ("verified id bot PR author suffix", verified_id_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
+            ("verified id pull_request_target", verified_id_pr | {"github.event_name": "pull_request_target"}),
             ("dependabot PR", pr_base | {
                 "github.actor": "dependabot[bot]",
                 "github.triggering_actor": "dependabot[bot]",
@@ -473,6 +609,24 @@ class WorkflowTests(unittest.TestCase):
         for label, ctx in negatives:
             with self.subTest(label):
                 self.assertEqual(str(eval_github_expression(expr, ctx)), "xcode-27", label)
+
+        # Boolean-only account_match diagnostic agrees with the verified-account guard.
+        env_step = self.jobs["macos-agent"]["steps"][0]
+        account_match_expr = env_step["env"]["ROUTE_PR_ACCOUNT_MATCH"]
+        self.assertIn("account_match=${ROUTE_PR_ACCOUNT_MATCH:-unset}", env_step["run"])
+        self.assertIs(eval_github_expression(account_match_expr, verified_id_pr), True)
+        for label, ctx in (
+            ("non-exception PR", pr_base),
+            ("wrong PR author id", verified_id_pr | {"github.event.pull_request.user.id": 18613262}),
+            ("absent PR author id", {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.user.id"}),
+            ("wrong actor_id", verified_id_pr | {"github.actor_id": "18613262"}),
+            ("absent actor_id", {k: v for k, v in verified_id_pr.items() if k != "github.actor_id"}),
+            ("different triggering_actor", verified_id_pr | {"github.triggering_actor": "other-human"}),
+            ("push event", push_base),
+            ("empty metadata", {}),
+        ):
+            with self.subTest(diagnostic=label):
+                self.assertIs(eval_github_expression(account_match_expr, ctx), False, label)
 
     def test_macos_agent_job_invariants_clt_toolchain_isolation_and_nonzero_tests(self):
         job = self.jobs["macos-agent"]

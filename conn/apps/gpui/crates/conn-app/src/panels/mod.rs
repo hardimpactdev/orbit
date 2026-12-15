@@ -710,11 +710,9 @@ impl RightPanel {
             return panel.clone();
         }
         let tokens = self.tokens.clone();
-        let connection = self.connection.clone();
         let panel = cx.new(|cx| {
             declarative_browser::DeclarativeBrowserPanel::new(
                 tokens,
-                connection,
                 self.card_clip.clone(),
                 window,
                 cx,
@@ -899,9 +897,7 @@ impl RightPanel {
             return browser;
         }
         let tokens = self.tokens.clone();
-        let connection = self.connection.clone();
-        let browser =
-            cx.new(|cx| BrowserPanel::new(tokens, connection, self.card_clip.clone(), window, cx));
+        let browser = cx.new(|cx| BrowserPanel::new(tokens, self.card_clip.clone(), window, cx));
         cx.subscribe(
             &browser,
             move |_, _, action: &annotations::AnnotationAction, cx| {
@@ -2519,12 +2515,6 @@ impl RightPanel {
     pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
         if let Some(diff) = &self.diff {
             diff.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
-        }
-        for (_, browser) in &self.browsers {
-            browser.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
-        }
-        if let Some(panel) = &self.declarative_browser {
-            panel.update(cx, |p, cx| p.set_connection(connection.clone(), cx));
         }
         if let Some(device) = &self.device {
             device.update(cx, |p, cx| p.set_connection(connection.clone(), cx));

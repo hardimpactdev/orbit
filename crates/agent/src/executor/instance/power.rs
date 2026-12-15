@@ -601,7 +601,10 @@ fn wake_container_with_ready(
                 // The file and the dev servers follow the domain before any visitor reaches the app.
                 apply_dev_env(ctx, instance_id, &project, &name, env)?;
             }
-            if env.is_some() || websocket_env.is_some() {
+            // A frozen Instance was skipped by app-dev. Reconcile before releasing held visits.
+            let bridge_changed = wake.probe != WebProbe::NotConfigured
+                && super::php_bridge::existing(&ctx.roles.prefix, &project, &name, true)?;
+            if env.is_some() || websocket_env.is_some() || bridge_changed {
                 resume(strict_probe)?;
             }
             Ok((how, outcome.receipt))

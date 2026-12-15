@@ -1,5 +1,6 @@
-//! The Browser toolbar's single Annotations button and the popover it opens: the Annotate
-//! switch, the status dot on the numbered circle, and the `Cmd/Ctrl+Shift+A` shortcut.
+//! The Browser toolbar's single Annotations button and the queue popover it opens: historical
+//! queue access, status dots on numbered circles, and no in-page browser Annotate mode or
+//! browser-specific shortcut interception.
 
 use conn_contract::AnnotationStatus;
 use conn_contract::support::JsNumber;
@@ -132,14 +133,6 @@ fn focus_page(cx: &mut TestAppContext, window: AnyWindowHandle, page: &Page) {
     });
 }
 
-fn switch_checked(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str) -> Option<bool> {
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.find_by_label(label).checked()
-    })
-    .expect("the window is alive")
-}
-
 #[gpui_kit::test]
 fn one_toolbar_button_opens_the_annotations_popover(cx: &mut TestAppContext) {
     let (window, _app, page) = mount_browser(cx, queue(), true);
@@ -162,9 +155,11 @@ fn one_toolbar_button_opens_the_annotations_popover(cx: &mut TestAppContext) {
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find_by_label("Annotations queue").is_some());
-        // The popover has no "Annotate page" button; the mode is a switch.
+        // Browser capture belongs to standalone macOS Annotator: no in-page Annotate button or switch.
         assert!(window.try_find_by_label("Annotate page").is_none());
-        assert!(window.try_find_by_label("Annotate").is_some());
+        assert!(window.try_find_by_label("Annotate").is_none());
+        assert!(window.try_find("annotations-annotate-row").is_none());
+        assert!(window.try_find("annotations-annotate-switch").is_none());
     });
 
     click(cx, window, BUTTON);
@@ -175,88 +170,46 @@ fn one_toolbar_button_opens_the_annotations_popover(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_annotate_switch_turns_annotation_mode_on_and_off(cx: &mut TestAppContext) {
+fn the_browser_popover_exposes_historical_queue_without_an_annotate_switch(
+    cx: &mut TestAppContext,
+) {
     let (window, _app, page) = mount_browser(cx, queue(), true);
     open_popover(cx, window, &page);
-    assert_eq!(switch_checked(cx, window, "Annotate"), Some(false));
-
-    click(cx, window, "annotations-annotate-switch");
-    assert!(
-        state(cx, &page, |a| a.annotating),
-        "the switch starts the mode"
-    );
-    assert!(
-        state(cx, &page, |a| a.queue_open),
-        "the popover stays open to show the switch"
-    );
-    assert_eq!(switch_checked(cx, window, "Annotate"), Some(true));
-
-    // The row toggles too, once per click.
-    click(cx, window, "annotations-annotate-row");
     assert!(!state(cx, &page, |a| a.annotating));
-    assert_eq!(switch_checked(cx, window, "Annotate"), Some(false));
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(ann_id("ann-badge", "done")).is_some());
+        assert!(window.try_find(ann_id("ann-badge", "wait")).is_some());
+        assert!(window.try_find(ann_id("ann-badge", "work")).is_some());
+        assert!(window.try_find(ann_id("ann-badge", "ask")).is_some());
+        assert!(window.try_find("annotations-annotate-row").is_none());
+        assert!(window.try_find("annotations-annotate-switch").is_none());
+        assert!(window.try_find("annotations-watch-row").is_none());
+        assert!(window.try_find("ann-queue-send-waiting").is_none());
+    });
 }
 
 #[gpui_kit::test]
-fn the_shortcut_toggles_annotation_mode_and_the_switch_follows(cx: &mut TestAppContext) {
+fn browser_focus_does_not_intercept_annotation_shortcuts(cx: &mut TestAppContext) {
     let (window, _app, page) = mount_browser(cx, queue(), true);
     open_popover(cx, window, &page);
     focus_page(cx, window, &page);
 
-    // Option makes it another chord: T3's toggle excludes it.
-    let _ = cx.update_window(window, |_, window, cx| {
-        window.key_down("cmd-alt-shift-a", false, cx);
-        window.render_frame(cx);
-    });
-    assert!(
-        !state(cx, &page, |a| a.annotating),
-        "Cmd+Option+Shift+A is not the shortcut"
-    );
-
-    let _ = cx.update_window(window, |_, window, cx| {
-        window.key_down("cmd-shift-a", false, cx);
-        window.render_frame(cx);
-    });
-    assert!(
-        state(cx, &page, |a| a.annotating),
-        "Cmd+Shift+A turns it on"
-    );
-    assert_eq!(switch_checked(cx, window, "Annotate"), Some(true));
-
-    let _ = cx.update_window(window, |_, window, cx| {
-        window.key_down("ctrl-shift-a", false, cx);
-        window.render_frame(cx);
-    });
-    assert!(
-        !state(cx, &page, |a| a.annotating),
-        "Ctrl+Shift+A turns it off"
-    );
-    assert_eq!(switch_checked(cx, window, "Annotate"), Some(false));
-
-    // A held key does not repeat the toggle.
-    let _ = cx.update_window(window, |_, window, cx| {
-        window.key_down("cmd-shift-a", true, cx);
-    });
-    assert!(!state(cx, &page, |a| a.annotating));
-}
-
-/// One switch is left, Annotate, below the list. Watch is gone: a pin queues in its thread
-/// on its own.
-#[gpui_kit::test]
-fn the_annotate_switch_sits_alone_below_the_list(cx: &mut TestAppContext) {
-    let (window, _app, page) = mount_browser(cx, queue(), true);
-    open_popover(cx, window, &page);
-    let _ = cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        let annotate = window.find("annotations-annotate-row").bounds();
-        let last_row = window.find(ann_id("ann-badge", "ask")).bounds();
-        assert!(window.try_find("annotations-watch-row").is_none());
-        assert!(window.try_find("ann-queue-send-waiting").is_none());
+    for chord in [
+        "cmd-shift-a",
+        "ctrl-shift-a",
+        "cmd-alt-a",
+        "cmd-alt-shift-a",
+    ] {
+        let _ = cx.update_window(window, |_, window, cx| {
+            window.key_down(chord, false, cx);
+            window.render_frame(cx);
+        });
         assert!(
-            last_row.bottom() < annotate.top(),
-            "the list is above the switch"
+            !state(cx, &page, |a| a.annotating),
+            "{chord} must not activate an in-page browser annotation mode"
         );
-    });
+    }
 }
 
 #[gpui_kit::test]
@@ -319,7 +272,7 @@ fn the_toolbar_button_shows_the_waiting_count_and_stays_one_button(cx: &mut Test
         assert_eq!(window.find_all_by_label("Annotations").len(), 1);
     });
     open_popover(cx, window, &page);
-    // Nothing queued: the empty state points at the switch, not at the removed button.
+    // Nothing queued: the empty state stays clean with no in-page Annotate switch.
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
@@ -327,7 +280,8 @@ fn the_toolbar_button_shows_the_waiting_count_and_stays_one_button(cx: &mut Test
             2,
             "button and heading"
         );
-        assert!(window.try_find_by_label("Annotate").is_some());
+        assert!(window.try_find_by_label("Annotate").is_none());
+        assert!(window.try_find("annotations-annotate-row").is_none());
     });
 }
 

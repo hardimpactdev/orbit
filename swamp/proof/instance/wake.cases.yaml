@@ -84,3 +84,37 @@ cases:
             json:
               - {path: data.status, equals: active}
               - {path: data.power, equals: awake}
+
+  - id: development-php-bridge-on-wake
+    batch: service-fleet
+    exclusive: true
+    covers: [main, php-runtime]
+    timeout: 1200
+    summary: A development web Instance whose bridge vanished before sleep recovers on wake.
+    setup:
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            mkdir -p /srv/workspace/public
+            echo '<?php echo defined("PHP_DATA_BRIDGE_VERSION") ? PHP_DATA_BRIDGE_VERSION : "off";' > /srv/workspace/public/index.php
+            rm /etc/orbit/php-data-bridge/*.tar.gz
+      - api:
+          method: POST
+          path: "instances/${inst.id}/sleep"
+          operation_seconds: 180
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    act:
+      - api:
+          method: POST
+          path: "instances/${inst.id}/wake"
+          operation_seconds: 180
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            test "$(curl --noproxy '*' -fsS http://127.0.0.1:8080/)" = 0.3.1

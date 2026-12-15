@@ -9,7 +9,8 @@
 //   manifest        --zip F --version V --tag T --commit C --repository R --run-id I --run-attempt A --out F
 //   check-manifest  --manifest F --zip F --version V --tag T --commit C --repository R
 //   check-tree      DIR --manifest F               an extracted bundle equals the manifest exactly
-//   compare-signed  --manifest F --signed-zip F --stripped-unsigned SHA --stripped-signed SHA
+//   compare-signed  --manifest F --signed-zip F --unsigned-exe F --signed-exe F
+//                   --stripped-unsigned F --stripped-signed F
 //   check-signature --details F --identifier ID (--team T | --adhoc)
 //   requirement                                     prints the release's designated requirement
 //   check-requirement --file F                      `codesign -d -r-` output embeds exactly it
@@ -155,10 +156,14 @@ try {
     case "compare-signed": {
       const manifest = JSON.parse(NodeFS.readFileSync(need("manifest"), "utf8"));
       const signed = Release.entries(Release.zipMembers(NodeFS.readFileSync(need("signed-zip"))));
-      const problems = Release.signedProblems(manifest.entries, signed, {
-        strippedDigests: { unsigned: need("stripped-unsigned"), signed: need("stripped-signed") },
+      const executable = (side) => ({
+        original: NodeFS.readFileSync(need(`${side}-exe`)),
+        stripped: NodeFS.readFileSync(need(`stripped-${side}`)),
       });
-      report(problems, `ok the signed bundle is the unsigned one plus its signature`);
+      const pair = { unsigned: executable("unsigned"), signed: executable("signed") };
+      const problems = Release.signedProblems(manifest.entries, signed, pair);
+      report(problems, "ok the signed bundle is the unsigned one plus its signature");
+      if (!pair.unsigned.stripped.equals(pair.signed.stripped)) console.log("ok verified __LINKEDIT.vmsize rounding");
       break;
     }
     case "check-signature": {
