@@ -638,6 +638,15 @@ impl<H: Host> NativeRunner<H> {
                                 detail: format!("process group {pgid} is still alive"),
                             });
                         }
+                        ProcessGroupState::OwnedZombieOnly => {
+                            return Err(ScalesetError::CleanupUnverified {
+                                slot,
+                                exit_code: None,
+                                detail: format!(
+                                    "process group {pgid} still has unreaped zombie members"
+                                ),
+                            });
+                        }
                         ProcessGroupState::Uncertain(detail) => {
                             return Err(ScalesetError::CleanupUnverified {
                                 slot,
@@ -919,9 +928,14 @@ impl<H: Host> NativeRunner<H> {
             self.set_active_pgid_state(
                 claim.slot,
                 &claim.run_id,
-                ActivePgid::Drained(spawned.pgid),
+                ActivePgid::Reaping(spawned.pgid),
             );
             let reaped = bounded_try_wait(&mut spawned.child, cleanup_deadline);
+            self.set_active_pgid_state(
+                claim.slot,
+                &claim.run_id,
+                ActivePgid::Drained(spawned.pgid),
+            );
             let cleanup = self.finalize_post_reap_cleanup(
                 claim.slot,
                 spawned.pgid,
@@ -1381,12 +1395,14 @@ impl<H: Host> NativeRunner<H> {
             let _ = handle.join();
         }
 
-        // Mark PGID as drained BEFORE reaping `spawned.child`, so sibling slots performing
-        // host-wide detached-process accounting never treat a releasing/reaping PGID as pinned.
-        self.set_active_pgid_state(slot, run_id, ActivePgid::Drained(pgid));
+        // Mark PGID as `Reaping` BEFORE reaping `spawned.child` so sibling slots neither treat
+        // a releasing PGID as pinned nor mistake this leader's momentary unreaped zombie for an
+        // unaccounted process, then transition to `Drained` immediately once `try_wait` returns.
+        self.set_active_pgid_state(slot, run_id, ActivePgid::Reaping(pgid));
 
         // Reap `spawned.child` strictly with bounded `try_wait()` (never unbounded `wait()`).
         let wait_status = bounded_try_wait(&mut spawned.child, cleanup_deadline);
+        self.set_active_pgid_state(slot, run_id, ActivePgid::Drained(pgid));
         let child_reaped = wait_status.is_ok();
         if child_reaped {
             // `waitid(P_PID, pid, ..., WEXITED | WNOWAIT)` already returned or returns immediately.
@@ -1457,6 +1473,21 @@ impl<H: Host> NativeRunner<H> {
                         "pre-reap process group {pgid} state uncertain: {detail}"
                     ));
                 }
+                ProcessGroupState::OwnedZombieOnly => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "process group {pgid} still had unreaped zombie members at cleanup deadline"
+                        ));
+                    }
+                    // All non-leader members are already zombies awaiting parent/`init` reap; do
+                    // not call `kill(-pgid, SIGKILL)` (on macOS XNU `killpg1`, signalling a
+                    // zombie-only group returns `EPERM`).
+                    let step = ABSENCE_PROBE_INTERVAL
+                        .min(deadline.saturating_duration_since(Instant::now()));
+                    if !step.is_zero() {
+                        thread::sleep(step);
+                    }
+                }
                 ProcessGroupState::OwnedAlive => {
                     if Instant::now() >= deadline {
                         return Err(format!(
@@ -1464,7 +1495,25 @@ impl<H: Host> NativeRunner<H> {
                         ));
                     }
                     if let Err(err) = self.host.signal_process_group(pgid, ProcessSignal::Kill) {
-                        return Err(format!("SIGKILL process group {pgid}: {err}"));
+                        // On macOS XNU (`killpg1`), `kill(-pgid, SIGKILL)` returns `EPERM` if the
+                        // last live member became a zombie or exited after our ownership check
+                        // while the unreaped zombie leader still pins `pgid`. Re-inspect without
+                        // ever equating `EPERM` with `Absent`.
+                        match self
+                            .host
+                            .inspect_process_group_live(pgid, leader_pid, runner_uid)
+                        {
+                            ProcessGroupState::Absent => return Ok(()),
+                            ProcessGroupState::OwnedZombieOnly => {}
+                            ProcessGroupState::OwnedAlive => {
+                                return Err(format!("SIGKILL process group {pgid}: {err}"));
+                            }
+                            ProcessGroupState::Uncertain(detail) => {
+                                return Err(format!(
+                                    "SIGKILL process group {pgid}: {err} ({detail})"
+                                ));
+                            }
+                        }
                     }
                     let step = ABSENCE_PROBE_INTERVAL
                         .min(deadline.saturating_duration_since(Instant::now()));
@@ -1547,6 +1596,14 @@ impl<H: Host> NativeRunner<H> {
                     ),
                 });
             }
+            ProcessGroupState::OwnedZombieOnly => {
+                return Err(CleanupFailure {
+                    scope: known_scope,
+                    detail: format!(
+                        "process group {pgid} still had unreaped zombie members after reap; refusing to free slot"
+                    ),
+                });
+            }
             ProcessGroupState::Uncertain(detail) => {
                 return Err(CleanupFailure {
                     scope: known_scope,
@@ -1585,7 +1642,7 @@ impl<H: Host> NativeRunner<H> {
         loop {
             let pinned_siblings: Vec<(SlotId, String, i32)> = {
                 let state = self.state.lock().expect("scaleset runtime lock poisoned");
-                let mut spawning_sibling = false;
+                let mut transient_sibling = false;
                 let mut pinned = Vec::new();
                 for other in SlotId::ALL {
                     if other == slot {
@@ -1593,7 +1650,9 @@ impl<H: Host> NativeRunner<H> {
                     }
                     if let SlotEntry::Active(active) = &state.slots[other.index()] {
                         match active.pgid {
-                            ActivePgid::Spawning => spawning_sibling = true,
+                            ActivePgid::Spawning | ActivePgid::Reaping(_) => {
+                                transient_sibling = true;
+                            }
                             ActivePgid::Pinned(pgid) => {
                                 pinned.push((other, active.run_id.clone(), pgid));
                             }
@@ -1601,13 +1660,13 @@ impl<H: Host> NativeRunner<H> {
                         }
                     }
                 }
-                if spawning_sibling {
+                if transient_sibling {
                     drop(state);
                     let now = Instant::now();
                     if now >= deadline {
                         return Err(CleanupFailure {
                             scope: unknown_scope(),
-                            detail: "overlapping slot remained in Spawning state past cleanup deadline; cannot verify absence of detached runner processes".into(),
+                            detail: "overlapping slot remained in Spawning/Reaping state past cleanup deadline; cannot verify absence of detached runner processes".into(),
                         });
                     }
                     let step = ABSENCE_PROBE_INTERVAL.min(deadline.saturating_duration_since(now));
@@ -1662,7 +1721,7 @@ impl<H: Host> NativeRunner<H> {
                         SlotId::ALL.into_iter().filter(|&o| o != slot).any(|other| {
                             match &state.slots[other.index()] {
                                 SlotEntry::Active(active) => match active.pgid {
-                                    ActivePgid::Spawning => true,
+                                    ActivePgid::Spawning | ActivePgid::Reaping(_) => true,
                                     ActivePgid::Pinned(pgid) => {
                                         !pinned_siblings.iter().any(|(s, r, p)| {
                                             *s == other && *r == active.run_id && *p == pgid
@@ -1719,6 +1778,25 @@ impl<H: Host> NativeRunner<H> {
                 ProcessGroupState::Uncertain(detail) => {
                     return Err(format!("process group {pgid} state uncertain: {detail}"));
                 }
+                ProcessGroupState::OwnedZombieOnly => {
+                    if expected_leader.is_none() {
+                        return Err(format!(
+                            "process group {pgid} has unreaped zombies on same boot without recorded leader start time; refusing to assume identity or free slot"
+                        ));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "process group {pgid} still had unreaped zombie members after startup recovery deadline"
+                        ));
+                    }
+                    // Already dead; wait bounded for parent/`init` reap without calling `kill`
+                    // (on macOS XNU `killpg1`, signalling a zombie-only group returns `EPERM`).
+                    let step = ABSENCE_PROBE_INTERVAL
+                        .min(deadline.saturating_duration_since(Instant::now()));
+                    if !step.is_zero() {
+                        thread::sleep(step);
+                    }
+                }
                 ProcessGroupState::OwnedAlive => {
                     if expected_leader.is_none() {
                         return Err(format!(
@@ -1737,7 +1815,21 @@ impl<H: Host> NativeRunner<H> {
                         ProcessSignal::Kill
                     };
                     if let Err(err) = self.host.signal_process_group(pgid, sig) {
-                        return Err(format!("signal process group {pgid}: {err}"));
+                        match self
+                            .host
+                            .inspect_process_group(pgid, runner_uid, expected_leader)
+                        {
+                            ProcessGroupState::Absent => return Ok(()),
+                            ProcessGroupState::OwnedZombieOnly => {}
+                            ProcessGroupState::OwnedAlive => {
+                                return Err(format!("signal process group {pgid}: {err}"));
+                            }
+                            ProcessGroupState::Uncertain(detail) => {
+                                return Err(format!(
+                                    "signal process group {pgid}: {err} ({detail})"
+                                ));
+                            }
+                        }
                     }
                     let step = ABSENCE_PROBE_INTERVAL
                         .min(deadline.saturating_duration_since(Instant::now()));
@@ -2182,6 +2274,7 @@ enum ActivePgid {
     PreSpawn,
     Spawning,
     Pinned(i32),
+    Reaping(i32),
     Drained(i32),
 }
 
@@ -2189,7 +2282,7 @@ impl ActivePgid {
     fn recorded(self) -> Option<i32> {
         match self {
             Self::PreSpawn | Self::Spawning => None,
-            Self::Pinned(pgid) | Self::Drained(pgid) => Some(pgid),
+            Self::Pinned(pgid) | Self::Reaping(pgid) | Self::Drained(pgid) => Some(pgid),
         }
     }
 }

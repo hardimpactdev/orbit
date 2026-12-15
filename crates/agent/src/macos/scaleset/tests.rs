@@ -26,13 +26,16 @@ use super::policy::{
 };
 use super::runtime::NativeRunner;
 use super::state::{DurableStore, LedgerRecord, SlotRecord};
+#[cfg(target_os = "macos")]
+use super::system::inspect_macos_test_scoped_processes;
 use super::system::{
     LIBPROC_MAX_PIDS, LibprocLimits, MACOS_SZOMB, MacosBsdInfo, MacosPidInfoError, MacosProcOps,
     SystemHost, acquire_local_host_lock, effective_uid, inspect_local_pgid,
     inspect_local_pgid_live, inspect_macos_pgid_owners_with, inspect_macos_runner_processes_with,
-    local_path_exists, local_process_start_time, local_slot_dir_is_empty, prepare_local_job_dirs,
-    remove_local_job_dir, signal_local_pgid, spawn_local_unix_runner, verify_local_entrypoint,
-    verify_local_jobs_root, verify_local_runner_source,
+    local_path_exists, local_process_start_time, local_slot_dir_is_empty, macos_path_within_roots,
+    parse_macos_procargs2_env_matches, prepare_local_job_dirs, remove_local_job_dir,
+    restore_writable_tree_nofollow, signal_local_pgid, spawn_local_unix_runner,
+    verify_local_entrypoint, verify_local_jobs_root, verify_local_runner_source,
 };
 use super::types::{
     CancelOutcome, JobAssignment, JobDirs, JobTimeouts, MACOS_BOOTSTRAP_CONTRACT,
@@ -48,6 +51,8 @@ struct FakeHostState {
     lock_path: PathBuf,
     fail_spawn: Option<String>,
     fail_remove_dir: Option<String>,
+    fail_signal_sequence: Vec<Option<String>>,
+    force_inspect_sequence: Vec<ProcessGroupState>,
     force_inspect_state: Option<ProcessGroupState>,
     force_post_reap_inspect_state: Option<ProcessGroupState>,
     force_runner_processes_state: Option<RunnerProcessesState>,
@@ -86,6 +91,8 @@ impl OfflineUnixHost {
                 lock_path,
                 fail_spawn: None,
                 fail_remove_dir: None,
+                fail_signal_sequence: Vec::new(),
+                force_inspect_sequence: Vec::new(),
                 force_inspect_state: None,
                 force_post_reap_inspect_state: None,
                 force_runner_processes_state: None,
@@ -191,11 +198,18 @@ impl Host for OfflineUnixHost {
         pgid: i32,
         signal: ProcessSignal,
     ) -> Result<SignalOutcome, String> {
-        self.inner
-            .lock()
-            .expect("fake host lock")
-            .signaled_pgids
-            .push((pgid, signal));
+        let injected_err = {
+            let mut guard = self.inner.lock().expect("fake host lock");
+            guard.signaled_pgids.push((pgid, signal));
+            if !guard.fail_signal_sequence.is_empty() {
+                guard.fail_signal_sequence.remove(0)
+            } else {
+                None
+            }
+        };
+        if let Some(err) = injected_err {
+            return Err(err);
+        }
         signal_local_pgid(pgid, signal)
     }
 
@@ -206,8 +220,13 @@ impl Host for OfflineUnixHost {
         _expected_uid: u32,
     ) -> ProcessGroupState {
         let (forced, real_uid) = {
-            let guard = self.inner.lock().expect("fake host lock");
-            (guard.force_inspect_state.clone(), guard.real_process_uid)
+            let mut guard = self.inner.lock().expect("fake host lock");
+            let next = if !guard.force_inspect_sequence.is_empty() {
+                Some(guard.force_inspect_sequence.remove(0))
+            } else {
+                guard.force_inspect_state.clone()
+            };
+            (next, guard.real_process_uid)
         };
         if let Some(state) = forced {
             return state;
@@ -222,9 +241,14 @@ impl Host for OfflineUnixHost {
         expected_leader: Option<(u32, u64)>,
     ) -> ProcessGroupState {
         let (forced, forced_post, real_uid) = {
-            let guard = self.inner.lock().expect("fake host lock");
+            let mut guard = self.inner.lock().expect("fake host lock");
+            let next = if !guard.force_inspect_sequence.is_empty() {
+                Some(guard.force_inspect_sequence.remove(0))
+            } else {
+                guard.force_inspect_state.clone()
+            };
             (
-                guard.force_inspect_state.clone(),
+                next,
                 guard.force_post_reap_inspect_state.clone(),
                 guard.real_process_uid,
             )
@@ -278,10 +302,89 @@ impl Host for OfflineUnixHost {
     }
 }
 
-/// Canonicalized temp directory root so `O_NOFOLLOW` traversal has zero symlink ancestors on both
-/// Linux and macOS (where `/var` -> `/private/var`).
-fn canonical_root(tmp: &TempDir) -> PathBuf {
-    fs::canonicalize(tmp.path()).expect("canonicalize tempdir")
+/// Panic-safe canonicalized temp directory whose `Drop` restores `0700` permissions on real
+/// directories strictly via `O_NOFOLLOW` traversal before `TempDir` removes the tree.
+///
+/// Prevents read-only test fixtures (`0500` `external-sentinel/`, `work/ro-sub/`, `slots/`) from
+/// failing `TempDir::drop` or leaking permission-denied files into CI teardown on test panic,
+/// while never following or modifying symlink targets.
+struct TestTempDir {
+    root: PathBuf,
+    _tmp: TempDir,
+}
+
+impl TestTempDir {
+    fn new() -> Self {
+        let tmp = TempDir::new().expect("create tempdir");
+        let root = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+        Self { root, _tmp: tmp }
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        restore_writable_tree_nofollow(&self.root);
+    }
+}
+
+/// Kills a detached test helper process recorded in `pid_file` on drop (including unwind),
+/// preventing orphan helper processes from outliving a panicked test.
+struct PidFileKillGuard(PathBuf);
+
+impl Drop for PidFileKillGuard {
+    fn drop(&mut self) {
+        let Ok(raw) = fs::read_to_string(&self.0) else {
+            return;
+        };
+        let Ok(pid) = raw.trim().parse::<i32>() else {
+            return;
+        };
+        if pid > 1 {
+            // SAFETY: terminating our own detached test helper process created in this test.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            let _ = wait_until_pid_absent(pid, Duration::from_secs(2));
+        }
+    }
+}
+
+/// Kills and reaps a directly spawned test helper [`std::process::Child`] on drop.
+struct ChildKillGuard(std::process::Child);
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Portable POSIX/macOS shell snippet spawning a new-session (`setsid`) detached `sleep 30`
+/// helper that writes its PID to `pid_file` before sleeping.
+fn detached_setsid_shell_cmd(pid_file: &Path, close_stdio: bool) -> String {
+    let redir = if close_stdio {
+        "</dev/null >/dev/null 2>&1 &"
+    } else {
+        "</dev/null &"
+    };
+    let path = pid_file.display();
+    format!(
+        r#"if command -v setsid >/dev/null 2>&1; then
+    setsid sh -c 'echo $$ > "{path}"; exec sleep 30' {redir}
+elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, time
+os.setsid()
+with open("{path}", "w") as f:
+    f.write(str(os.getpid()))
+time.sleep(30)' {redir}
+else
+    perl -MPOSIX=setsid -e 'POSIX::setsid(); open(my $fh, ">", "{path}") or die; print $fh $$; close($fh); sleep 30;' {redir}
+fi"#
+    )
 }
 
 fn host_lock_path(root: &Path) -> PathBuf {
@@ -380,8 +483,8 @@ fn sample_assignment<'a>(
 
 #[test]
 fn disabled_by_default_untrusted_and_production_bootstrap_fail_closed() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let script = write_script(&root, "runner.sh", "#!/bin/sh\nexit 0\n");
     let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
     let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
@@ -437,8 +540,8 @@ fn disabled_by_default_untrusted_and_production_bootstrap_fail_closed() {
 
 #[test]
 fn unsupported_os_arch_session_account_root_controller_install_and_input_are_denied() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let script = write_script(&root, "runner.sh", "#!/bin/sh\nexit 0\n");
     let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
     let jit = ProtectedJitConfig::try_new("eyJ0b2tlbiI6InZhbGlkIn0=").unwrap();
@@ -637,8 +740,8 @@ fn unsupported_os_arch_session_account_root_controller_install_and_input_are_den
 
 #[test]
 fn two_host_wide_slots_overlap_third_waits_upstream_and_reuses_released_slot() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let gate_dir = root.join("gates");
     fs::create_dir_all(&gate_dir).unwrap();
     let release_a = gate_dir.join("release-a");
@@ -734,8 +837,8 @@ fi
 
 #[test]
 fn separate_per_job_dirs_prevent_collisions_and_readonly_files_cleaned_nofollow() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let report_dir = root.join("reports");
     fs::create_dir_all(&report_dir).unwrap();
     let release = report_dir.join("release");
@@ -840,8 +943,8 @@ exit 0
 
 #[test]
 fn private_jit_secret_via_stdin_never_in_argv_initial_env_logs_errors_or_disk() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let canary = "CANARY_JIT_SECRET_987654321_XYZ";
     let jit = ProtectedJitConfig::try_new(canary).unwrap();
     let assignment = sample_assignment("ord-secret-1", "run-secret-1", jit);
@@ -943,8 +1046,8 @@ fn assert_no_file_contains(root: &Path, needle: &str) {
 
 #[test]
 fn selective_order_cancellation_kills_only_target_process_group_and_grandchild() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let gate_dir = root.join("cancel-gates");
     fs::create_dir_all(&gate_dir).unwrap();
     let release_b = gate_dir.join("release-b");
@@ -1052,8 +1155,8 @@ fi
 
 #[test]
 fn failed_startup_cleans_up_and_releases_slot() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let script = write_script(&root, "ok.sh", "#!/bin/sh\nIFS= read -r _\nexit 0\n");
     let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
     let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
@@ -1082,8 +1185,8 @@ fn failed_startup_cleans_up_and_releases_slot() {
 
 #[test]
 fn timeout_kills_sigterm_ignoring_process_group_and_releases_slot() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let pid_file = root.join("timeout-grandchild.pid");
     let script_body = format!(
         r#"#!/bin/sh
@@ -1141,8 +1244,8 @@ sleep 60
 
 #[test]
 fn normal_exit_kills_stray_grandchild_before_release() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let pid_file = root.join("stray-grandchild.pid");
     let script_body = format!(
         r#"#!/bin/sh
@@ -1182,8 +1285,8 @@ exit 0
 
 #[test]
 fn unverified_cleanup_durably_quarantines_slot_across_restart_and_limits_capacity() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let gate_dir = root.join("q-gates");
     fs::create_dir_all(&gate_dir).unwrap();
     let release_slot1 = gate_dir.join("release-slot1");
@@ -1298,8 +1401,8 @@ exit 0
 
 #[test]
 fn startup_recovery_handles_active_starting_uncertain_recycled_reboot_corrupt_and_replay() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let script = write_script(&root, "ok.sh", "#!/bin/sh\nIFS= read -r _\nexit 0\n");
     let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
 
@@ -1410,8 +1513,8 @@ fn startup_recovery_handles_active_starting_uncertain_recycled_reboot_corrupt_an
             .stderr(Stdio::null());
         use std::os::unix::process::CommandExt as _;
         cmd.process_group(0);
-        let mut unrelated = cmd.spawn().unwrap();
-        let pid = unrelated.id();
+        let mut unrelated = ChildKillGuard(cmd.spawn().unwrap());
+        let pid = unrelated.0.id();
         let pgid = i32::try_from(pid).unwrap();
         let actual_start = local_process_start_time(pid).unwrap_or(100);
         let wrong_recorded_start = actual_start.saturating_add(999_999);
@@ -1447,9 +1550,9 @@ fn startup_recovery_handles_active_starting_uncertain_recycled_reboot_corrupt_an
             "must NEVER signal a recycled leader PID: {:?}",
             host.signaled_pgids()
         );
-        // Clean up our test subprocess.
-        let _ = unrelated.kill();
-        let _ = unrelated.wait();
+        // Clean up our test subprocess explicitly (also guarded on panic by `ChildKillGuard`).
+        let _ = unrelated.0.kill();
+        let _ = unrelated.0.wait();
     }
 
     // Case C: Active slot with Uncertain PGID ownership -> NEVER signalled, transitions to quarantine.
@@ -1568,8 +1671,8 @@ fn startup_recovery_handles_active_starting_uncertain_recycled_reboot_corrupt_an
 
 #[test]
 fn two_controller_instances_are_excluded_by_canonical_host_lock_regardless_of_state_dir() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let shared_lock = host_lock_path(&root);
     let script = write_script(&root, "ok.sh", "#!/bin/sh\nIFS= read -r _\nexit 0\n");
     let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
@@ -1622,8 +1725,8 @@ fn two_controller_instances_are_excluded_by_canonical_host_lock_regardless_of_st
 
 #[test]
 fn late_startup_recovery_is_refused_and_cannot_kill_active_jobs() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let gate_dir = root.join("late-rec-gates");
     fs::create_dir_all(&gate_dir).unwrap();
     let release = gate_dir.join("release");
@@ -1689,8 +1792,8 @@ exit 0
 
 #[test]
 fn starting_and_corrupt_quarantine_cannot_clear_on_same_boot_without_positive_absence_proof() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let script = write_script(&root, "ok.sh", "#!/bin/sh\nIFS= read -r _\nexit 0\n");
     let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
     let state_dir = root.join("starting-q-state");
@@ -1768,21 +1871,19 @@ fn starting_and_corrupt_quarantine_cannot_clear_on_same_boot_without_positive_ab
 
 #[test]
 fn escaped_pipe_holder_is_bounded_and_durably_quarantines_slot() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let escaped_pid_file = root.join("escaped-holder.pid");
+    let _escaped_guard = PidFileKillGuard(escaped_pid_file.clone());
 
     // Spawn a descendant in a NEW session (`setsid`) so it escapes the job's process group while
     // intentionally keeping stdout open (`sleep 30`).
+    let spawn_detached = detached_setsid_shell_cmd(&escaped_pid_file, false);
     let script_body = format!(
         r#"#!/bin/sh
 set -eu
 IFS= read -r _jit
-if command -v setsid >/dev/null 2>&1; then
-    setsid sh -c 'echo $$ > "{pid_file}"; exec sleep 30' </dev/null &
-else
-    python3 -c 'import os, time; os.setsid(); open("{pid_file}", "w").write(str(os.getpid())); time.sleep(30)' </dev/null &
-fi
+{spawn_detached}
 while [ ! -s "{pid_file}" ]; do sleep 0.01; done
 echo "leader-exiting-with-escaped-pipe-holder"
 exit 0
@@ -1846,8 +1947,8 @@ exit 0
 
 #[test]
 fn post_reap_alive_pgid_is_never_signalled_and_quarantines_slot() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let script = write_script(&root, "quick.sh", "#!/bin/sh\nIFS= read -r _\nexit 0\n");
     let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
     let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
@@ -1883,8 +1984,8 @@ fn post_reap_alive_pgid_is_never_signalled_and_quarantines_slot() {
 #[test]
 fn descriptor_relative_nofollow_refuses_symlinks_in_ancestors_source_and_never_follows_during_cleanup()
  {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let jit = ProtectedJitConfig::try_new("jit-symlink-test").unwrap();
 
     // 1. Symlink ancestor of runner_entrypoint is refused.
@@ -1990,8 +2091,8 @@ exit 0
 
 #[test]
 fn real_bootstrap_contract_stages_private_per_job_runner_and_runs_absolute_executable() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let report_dir = root.join("stage-reports");
     fs::create_dir_all(&report_dir).unwrap();
     let release = report_dir.join("release");
@@ -2164,12 +2265,20 @@ fn inspect_test_scoped_processes(
     RunnerProcessesState::None
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn inspect_test_scoped_processes(
+    jobs_roots: &HashSet<PathBuf>,
+    allowed_pgids: &[i32],
+) -> RunnerProcessesState {
+    inspect_macos_test_scoped_processes(jobs_roots, allowed_pgids)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn inspect_test_scoped_processes(
     _jobs_roots: &HashSet<PathBuf>,
     _allowed_pgids: &[i32],
 ) -> RunnerProcessesState {
-    RunnerProcessesState::None
+    RunnerProcessesState::Uncertain("unsupported OS for test-scoped process scan".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -2315,7 +2424,8 @@ fn darwin_libproc_handles_1_to_3_pids_and_zombie_leader_with_pid_count_units() {
         ProcessGroupState::Absent
     );
     // Same zombie leader during post-reap / startup recovery (`ignore_zombie_leader = None`) ->
-    // OwnedAlive (zombie still pins the PGID until reaped).
+    // OwnedZombieOnly (zombie still pins the PGID until reaped, so not absent yet, and must not
+    // be signalled because Darwin `killpg1` returns `EPERM` on zombie-only groups).
     assert_eq!(
         inspect_macos_pgid_owners_with(
             &ops_1_zomb,
@@ -2325,7 +2435,7 @@ fn darwin_libproc_handles_1_to_3_pids_and_zombie_leader_with_pid_count_units() {
             Some((7000, 10_000)),
             limits
         ),
-        ProcessGroupState::OwnedAlive
+        ProcessGroupState::OwnedZombieOnly
     );
 
     // 2 PIDs (zombie leader + 1 live grandchild) -> OwnedAlive!
@@ -2591,21 +2701,19 @@ fn darwin_libproc_bounded_retry_on_truncation_overflow_and_zero_return_fails_clo
 
 #[test]
 fn fully_detached_setsid_with_closed_pipes_quarantines_without_signalling_unknown_pid() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let detached_pid_file = root.join("detached-closed-pipes.pid");
+    let _detached_guard = PidFileKillGuard(detached_pid_file.clone());
 
     // Spawn a fully detached `setsid` descendant that ALSO closes stdin, stdout, and stderr
     // (`</dev/null >/dev/null 2>&1`), so both PGID teardown and pipe-EOF checks look clean.
+    let spawn_detached = detached_setsid_shell_cmd(&detached_pid_file, true);
     let script_body = format!(
         r#"#!/bin/sh
 set -eu
 IFS= read -r _jit
-if command -v setsid >/dev/null 2>&1; then
-    setsid sh -c 'echo $$ > "{pid_file}"; exec sleep 30' </dev/null >/dev/null 2>&1 &
-else
-    python3 -c 'import os, time; os.setsid(); open("{pid_file}", "w").write(str(os.getpid())); time.sleep(30)' </dev/null >/dev/null 2>&1 &
-fi
+{spawn_detached}
 while [ ! -s "{pid_file}" ]; do sleep 0.01; done
 echo "leader-exited-cleanly-with-detached-daemon"
 exit 0
@@ -2700,23 +2808,21 @@ exit 0
 
 #[test]
 fn overlapping_trusted_jobs_conservatively_quarantine_ambiguous_detached_setsid() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let gate_dir = root.join("overlap-detached-gates");
     fs::create_dir_all(&gate_dir).unwrap();
     let detached_pid_file = gate_dir.join("detached-a.pid");
+    let _detached_guard = PidFileKillGuard(detached_pid_file.clone());
     let release_b = gate_dir.join("release-b");
 
+    let spawn_detached = detached_setsid_shell_cmd(&detached_pid_file, true);
     let script_body = format!(
         r#"#!/bin/sh
 set -eu
 IFS= read -r _jit
 if [ "$ORBIT_CI_RUN_ID" = "run-det-a" ]; then
-    if command -v setsid >/dev/null 2>&1; then
-        setsid sh -c 'echo $$ > "{pid_file}"; exec sleep 30' </dev/null >/dev/null 2>&1 &
-    else
-        python3 -c 'import os, time; os.setsid(); open("{pid_file}", "w").write(str(os.getpid())); time.sleep(30)' </dev/null >/dev/null 2>&1 &
-    fi
+{spawn_detached}
     while [ ! -s "{pid_file}" ]; do sleep 0.01; done
     touch "{gate}/ready-a"
     while [ ! -f "{gate}/ready-b" ]; do sleep 0.02; done
@@ -2806,9 +2912,10 @@ fi
 
 #[test]
 fn failed_quarantine_persistence_leaving_active_record_recovers_fail_closed_without_signalling() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let detached_pid_file = root.join("persist-fail-detached.pid");
+    let _detached_guard = PidFileKillGuard(detached_pid_file.clone());
     let gate_dir = root.join("persist-gates");
     fs::create_dir_all(&gate_dir).unwrap();
     let ready = gate_dir.join("ready");
@@ -2817,15 +2924,12 @@ fn failed_quarantine_persistence_leaving_active_record_recovers_fail_closed_with
     // Case 1: `slots/` becomes read-only (`0500`) after `Active` is persisted, so
     // `save_slot(Quarantined)` fails leaving `SlotRecord::Active` on disk while `orders/` records
     // `Finished { cleanup_verified: false }`.
+    let spawn_detached = detached_setsid_shell_cmd(&detached_pid_file, true);
     let script_body = format!(
         r#"#!/bin/sh
 set -eu
 IFS= read -r _jit
-if command -v setsid >/dev/null 2>&1; then
-    setsid sh -c 'echo $$ > "{pid_file}"; exec sleep 30' </dev/null >/dev/null 2>&1 &
-else
-    python3 -c 'import os, time; os.setsid(); open("{pid_file}", "w").write(str(os.getpid())); time.sleep(30)' </dev/null >/dev/null 2>&1 &
-fi
+{spawn_detached}
 while [ ! -s "{pid_file}" ]; do sleep 0.01; done
 touch "{ready}"
 while [ ! -f "{release}" ]; do sleep 0.02; done
@@ -3024,8 +3128,8 @@ exit 0
 
 #[test]
 fn cancel_order_by_non_lock_holder_is_refused_and_cannot_fence_or_disturb_active_controller() {
-    let tmp = TempDir::new().unwrap();
-    let root = canonical_root(&tmp);
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
     let gate_dir = root.join("cancel-lock-gates");
     fs::create_dir_all(&gate_dir).unwrap();
     let release = gate_dir.join("release");
@@ -3102,4 +3206,365 @@ exit 0
         .unwrap();
     assert_eq!(out_unblocked.exit_code, 0);
     assert!(out_unblocked.cleanup_verified);
+}
+
+#[test]
+fn darwin_zombie_only_and_eperm_signal_race_fail_closed_correctly() {
+    let pgid = 7100;
+    let limits = LibprocLimits::pgrp_default();
+
+    // 1. Zombie leader + zombie non-leader grandchild -> `OwnedZombieOnly` (not `Absent`, not `OwnedAlive`).
+    let ops_zombie_grandchild = FakeMacosLibproc::new(
+        vec![7100, 7101],
+        vec![7100, 7101],
+        vec![
+            bsd_info(7100, 7100, RUNNER_UID, MACOS_SZOMB, 10_000),
+            bsd_info(7101, 7100, RUNNER_UID, MACOS_SZOMB, 10_050),
+        ],
+    );
+    assert_eq!(
+        inspect_macos_pgid_owners_with(
+            &ops_zombie_grandchild,
+            pgid,
+            RUNNER_UID,
+            Some(7100),
+            None,
+            limits,
+        ),
+        ProcessGroupState::OwnedZombieOnly
+    );
+
+    // 2. Zero verified members + `kill(-pgid, 0) == EPERM` MUST fail closed to `Uncertain`, NEVER `Absent`.
+    let mut ops_eperm = FakeMacosLibproc::new(vec![], vec![], vec![]);
+    ops_eperm.probe_pgrp = (0, 0);
+    ops_eperm.kill_zero = Err(libc::EPERM);
+    assert!(matches!(
+        inspect_macos_pgid_owners_with(&ops_eperm, pgid, RUNNER_UID, None, None, limits),
+        ProcessGroupState::Uncertain(_)
+    ));
+
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
+    let script = write_script(&root, "quick.sh", "#!/bin/sh\nIFS= read -r _\nexit 0\n");
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+    let jit = ProtectedJitConfig::try_new("jit-zombie-race").unwrap();
+
+    // 3. Pre-reap `OwnedZombieOnly` -> waits passively without sending extra signals until `Absent`.
+    {
+        let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        host.mutate(|s| {
+            s.force_inspect_sequence = vec![
+                ProcessGroupState::OwnedZombieOnly,
+                ProcessGroupState::OwnedZombieOnly,
+                ProcessGroupState::Absent,
+            ];
+        });
+        let runner = NativeRunner::with_host(
+            &root.join("state-zombie-wait"),
+            test_config(&root, script.clone(), source.clone()),
+            host.clone(),
+        );
+        let out = runner
+            .execute(sample_assignment("ord-zwait", "run-zwait", jit))
+            .expect("zombie-only pre-reap clears once reaped");
+        assert_eq!(out.exit_code, 0);
+        assert!(out.cleanup_verified);
+        // Only the single initial pre-reap SIGKILL from `drive_process`; zero signals while `OwnedZombieOnly`.
+        assert_eq!(host.signaled_pgids().len(), 1);
+    }
+
+    // 4. Pre-reap persistent `OwnedZombieOnly` past deadline -> fails closed and quarantines slot.
+    {
+        let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        host.mutate(|s| s.force_inspect_state = Some(ProcessGroupState::OwnedZombieOnly));
+        let runner = NativeRunner::with_host(
+            &root.join("state-zombie-stuck"),
+            test_config(&root, script.clone(), source.clone()),
+            host.clone(),
+        );
+        let err = runner
+            .execute(JobAssignment {
+                order_id: "ord-zstuck",
+                run_id: "run-zstuck",
+                runner_name: "runner-zstuck",
+                jit_config: jit,
+                timeouts: JobTimeouts {
+                    run: Duration::from_secs(5),
+                    cleanup: Duration::from_millis(60),
+                },
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "ci.runner_cleanup_unverified");
+        assert_eq!(err.quarantined_slot(), Some(SlotId::Slot0));
+        // `try_clear_quarantine` also refuses `OwnedZombieOnly`.
+        assert!(runner.try_clear_quarantine(SlotId::Slot0).is_err());
+    }
+
+    // 5. `signal_process_group` EPERM race during both `kill_pgid_before_reap` and startup recovery:
+    //    - succeeds ONLY if immediate re-inspection proves `Absent`
+    //    - fails closed if immediate re-inspection still sees `OwnedAlive` or `Uncertain`
+    {
+        // Pre-reap Case A: 1st inspect `OwnedAlive` -> loop SIGKILL hits EPERM -> re-inspect `Absent` -> succeeds.
+        let host_ok = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        host_ok.mutate(|s| {
+            s.force_inspect_sequence =
+                vec![ProcessGroupState::OwnedAlive, ProcessGroupState::Absent];
+            s.fail_signal_sequence = vec![
+                None,
+                Some("kill(-pgid, 9) failed: Operation not permitted".into()),
+            ];
+        });
+        let runner_ok = NativeRunner::with_host(
+            &root.join("state-prereap-eperm-ok"),
+            test_config(&root, script.clone(), source.clone()),
+            host_ok,
+        );
+        let out_ok = runner_ok
+            .execute(sample_assignment(
+                "ord-prereap-eperm-ok",
+                "run-prereap-eperm-ok",
+                jit,
+            ))
+            .expect("pre-reap EPERM race recovers when re-inspection proves Absent");
+        assert_eq!(out_ok.exit_code, 0);
+        assert!(out_ok.cleanup_verified);
+        drop(runner_ok);
+
+        // Pre-reap Case B: 1st inspect `OwnedAlive` -> loop SIGKILL hits EPERM -> re-inspect STILL
+        // `OwnedAlive` -> MUST fail closed and quarantine!
+        let host_fail = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        host_fail.mutate(|s| {
+            s.force_inspect_sequence =
+                vec![ProcessGroupState::OwnedAlive, ProcessGroupState::OwnedAlive];
+            s.fail_signal_sequence = vec![
+                None,
+                Some("kill(-pgid, 9) failed: Operation not permitted".into()),
+            ];
+        });
+        let runner_fail = NativeRunner::with_host(
+            &root.join("state-prereap-eperm-fail"),
+            test_config(&root, script.clone(), source.clone()),
+            host_fail,
+        );
+        let err_fail = runner_fail
+            .execute(sample_assignment(
+                "ord-prereap-eperm-fail",
+                "run-prereap-eperm-fail",
+                jit,
+            ))
+            .unwrap_err();
+        assert_eq!(err_fail.code(), "ci.runner_cleanup_unverified");
+        assert_eq!(err_fail.quarantined_slot(), Some(SlotId::Slot0));
+        drop(runner_fail);
+
+        // Recovery Case A: `OwnedAlive` -> signal EPERM -> re-inspect `Absent` -> recovers cleanly.
+        let rec_state_ok = root.join("state-rec-eperm-ok");
+        let rec_dir_ok = root.join("jobs/slot-0/run-rec-eperm-ok");
+        fs::create_dir_all(&rec_dir_ok).unwrap();
+        let store_ok = DurableStore::new(&rec_state_ok);
+        store_ok
+            .save_slot(
+                SlotId::Slot0,
+                &SlotRecord::Active {
+                    order_id: "ord-rec-eperm-ok".into(),
+                    run_id: "run-rec-eperm-ok".into(),
+                    runner_name: "runner-rec".into(),
+                    boot_id: "boot-test-1".into(),
+                    pid: 412_345,
+                    pgid: 412_345,
+                    process_start_time: Some(55_555),
+                    job_dir: rec_dir_ok,
+                    started_at: Utc::now(),
+                },
+            )
+            .unwrap();
+        let rec_host_ok = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        rec_host_ok.mutate(|s| {
+            s.force_inspect_sequence =
+                vec![ProcessGroupState::OwnedAlive, ProcessGroupState::Absent];
+            s.fail_signal_sequence = vec![Some(
+                "kill(-412345, 15) failed: Operation not permitted".into(),
+            )];
+            s.force_runner_processes_state = Some(RunnerProcessesState::None);
+        });
+        let rec_runner_ok = NativeRunner::with_host(
+            &rec_state_ok,
+            test_config(&root, script.clone(), source.clone()),
+            rec_host_ok,
+        );
+        let rep_ok = rec_runner_ok.recover_on_startup().unwrap();
+        assert_eq!(
+            rep_ok.slots[0],
+            (
+                SlotId::Slot0,
+                SlotRecoveryOutcome::RecoveredToFree {
+                    run_id: "run-rec-eperm-ok".into(),
+                }
+            )
+        );
+        drop(rec_runner_ok);
+
+        // Recovery Case B: `OwnedAlive` -> signal EPERM -> re-inspect STILL `OwnedAlive` -> MUST quarantine!
+        let rec_state_fail = root.join("state-rec-eperm-fail");
+        let rec_dir_fail = root.join("jobs/slot-0/run-rec-eperm-fail");
+        fs::create_dir_all(&rec_dir_fail).unwrap();
+        let store_fail = DurableStore::new(&rec_state_fail);
+        store_fail
+            .save_slot(
+                SlotId::Slot0,
+                &SlotRecord::Active {
+                    order_id: "ord-rec-eperm-fail".into(),
+                    run_id: "run-rec-eperm-fail".into(),
+                    runner_name: "runner-rec".into(),
+                    boot_id: "boot-test-1".into(),
+                    pid: 412_346,
+                    pgid: 412_346,
+                    process_start_time: Some(55_556),
+                    job_dir: rec_dir_fail,
+                    started_at: Utc::now(),
+                },
+            )
+            .unwrap();
+        let rec_host_fail = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        rec_host_fail.mutate(|s| {
+            s.force_inspect_sequence =
+                vec![ProcessGroupState::OwnedAlive, ProcessGroupState::OwnedAlive];
+            s.fail_signal_sequence = vec![Some(
+                "kill(-412346, 15) failed: Operation not permitted".into(),
+            )];
+        });
+        let rec_runner_fail = NativeRunner::with_host(
+            &rec_state_fail,
+            test_config(&root, script.clone(), source.clone()),
+            rec_host_fail,
+        );
+        let rep_fail = rec_runner_fail.recover_on_startup().unwrap();
+        assert!(matches!(
+            rep_fail.slots[0],
+            (SlotId::Slot0, SlotRecoveryOutcome::Quarantined { .. })
+        ));
+    }
+
+    // 6. Post-reap `OwnedZombieOnly` fails closed and quarantines without signalling.
+    {
+        let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        host.mutate(|s| s.force_post_reap_inspect_state = Some(ProcessGroupState::OwnedZombieOnly));
+        let runner = NativeRunner::with_host(
+            &root.join("state-post-reap-zombie"),
+            test_config(&root, script, source),
+            host.clone(),
+        );
+        let err = runner
+            .execute(sample_assignment("ord-prz", "run-prz", jit))
+            .unwrap_err();
+        assert_eq!(err.code(), "ci.runner_cleanup_unverified");
+        assert_eq!(err.quarantined_slot(), Some(SlotId::Slot0));
+        assert_eq!(host.signaled_pgids().len(), 1);
+    }
+}
+
+#[test]
+fn macos_test_scoped_parsers_match_cwd_boundaries_and_procargs2_envp() {
+    let roots = vec![b"/private/var/folders/test/jobs".to_vec()];
+    assert!(macos_path_within_roots(
+        b"/private/var/folders/test/jobs",
+        &roots
+    ));
+    assert!(macos_path_within_roots(
+        b"/private/var/folders/test/jobs/slot-0/run-1/work",
+        &roots
+    ));
+    assert!(!macos_path_within_roots(
+        b"/private/var/folders/test/jobs2/slot-0/run-1/work",
+        &roots
+    ));
+    assert!(!macos_path_within_roots(
+        b"/private/var/folders/test",
+        &roots
+    ));
+
+    let env_prefixes = vec![b"ORBIT_CI_WORK_DIR=/private/var/folders/test/jobs/".to_vec()];
+
+    // Build a realistic XNU `KERN_PROCARGS2` payload: `argc` (i32), `exec_path`, alignment NULs,
+    // `argc` NUL-terminated `argv` strings, then `envp` strings.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&2_i32.to_ne_bytes());
+    payload.extend_from_slice(b"/bin/sleep\0\0\0\0");
+    payload.extend_from_slice(b"sleep\x0030\0");
+    payload.extend_from_slice(b"PATH=/usr/bin:/bin\0");
+    payload
+        .extend_from_slice(b"ORBIT_CI_WORK_DIR=/private/var/folders/test/jobs/slot-0/run-1/work\0");
+    assert!(parse_macos_procargs2_env_matches(&payload, &env_prefixes));
+
+    // SIP `omit_env_vars` truncated buffer (ends immediately after `argv`) cleanly returns `false`.
+    let mut sip_truncated = Vec::new();
+    sip_truncated.extend_from_slice(&2_i32.to_ne_bytes());
+    sip_truncated.extend_from_slice(b"/usr/bin/python3\0\0\0");
+    sip_truncated.extend_from_slice(b"python3\0-c\0");
+    assert!(!parse_macos_procargs2_env_matches(
+        &sip_truncated,
+        &env_prefixes
+    ));
+
+    // Non-matching prefix boundary (`jobs2`) returns `false`.
+    let mut wrong_root = Vec::new();
+    wrong_root.extend_from_slice(&1_i32.to_ne_bytes());
+    wrong_root.extend_from_slice(b"/bin/sh\0\0");
+    wrong_root.extend_from_slice(b"sh\0");
+    wrong_root.extend_from_slice(
+        b"ORBIT_CI_WORK_DIR=/private/var/folders/test/jobs2/slot-0/run-1/work\0",
+    );
+    assert!(!parse_macos_procargs2_env_matches(
+        &wrong_root,
+        &env_prefixes
+    ));
+
+    // Short / malformed / negative `argc` buffers return `false` without panicking.
+    assert!(!parse_macos_procargs2_env_matches(&[], &env_prefixes));
+    assert!(!parse_macos_procargs2_env_matches(&[1, 2], &env_prefixes));
+    assert!(!parse_macos_procargs2_env_matches(
+        &(-1_i32).to_ne_bytes(),
+        &env_prefixes
+    ));
+}
+
+#[test]
+fn test_temp_dir_restores_readonly_fixtures_nofollow_without_touching_external_symlink() {
+    let outer = TestTempDir::new();
+    let external = outer.path().join("external-sentinel");
+    fs::create_dir_all(&external).unwrap();
+    let precious = external.join("precious.txt");
+    fs::write(&precious, b"intact").unwrap();
+    fs::set_permissions(&external, fs::Permissions::from_mode(0o500)).unwrap();
+
+    // Inner `TestTempDir` simulates a panicked test that left read-only `work/ro-sub` (0500) +
+    // `file` (0444) AND a symlink pointing at the external `0500` sentinel directory.
+    let inner_path = {
+        let inner = TestTempDir::new();
+        let ro_sub = inner.path().join("work/ro-sub");
+        fs::create_dir_all(&ro_sub).unwrap();
+        let ro_file = ro_sub.join("file");
+        fs::write(&ro_file, b"readonly").unwrap();
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o500)).unwrap();
+        std::os::unix::fs::symlink(&external, inner.path().join("work/link-to-external")).unwrap();
+        inner.path().to_path_buf()
+    };
+
+    // Inner `TestTempDir::drop` restored `work/ro-sub` and removed the entire inner tree cleanly.
+    assert!(
+        !inner_path.exists(),
+        "inner TestTempDir leaked after drop: {}",
+        inner_path.display()
+    );
+    // External sentinel stayed 0500 and its file remained untouched!
+    assert_eq!(
+        fs::symlink_metadata(&external)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o500
+    );
+    assert_eq!(fs::read(&precious).unwrap(), b"intact");
 }
