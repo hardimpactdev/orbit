@@ -307,16 +307,21 @@ jobs:
         if: runner.environment != 'github-hosted'
         run: |
           set -euo pipefail
-          : "${RUNNER_TEMP:?RUNNER_TEMP must be set}"
-          work_root="$(mktemp -d "${RUNNER_TEMP%/}/orbit-mini-vm-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
+          export LC_ALL=C
+          umask 077
+          work_re='^/tmp/om\.[A-Za-z0-9]{8}$'
+          work_root="$(mktemp -d /tmp/om.XXXXXXXX)"
+          trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
+          [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] || { echo "::error::Unexpected Mini VM work directory: $work_root" >&2; exit 1; }
           chmod 700 "$work_root"
-          mkdir -p "$work_root/target" "$work_root/tmp"
+          mkdir -m 700 "$work_root/target" "$work_root/tmp"
           {
             echo "CARGO_BUILD_JOBS=2"
             echo "CARGO_TARGET_DIR=$work_root/target"
             echo "TMPDIR=$work_root/tmp"
             echo "ORBIT_MINI_VM_WORK_DIR=$work_root"
           } >> "$GITHUB_ENV"
+          trap - EXIT
       - name: Verify pinned Rust toolchain
         run: |
           set -euo pipefail
@@ -352,9 +357,14 @@ jobs:
         if: always() && runner.environment != 'github-hosted' && env.ORBIT_MINI_VM_WORK_DIR != ''
         run: |
           set -euo pipefail
-          if [[ -n "${ORBIT_MINI_VM_WORK_DIR:-}" && -n "${RUNNER_TEMP:-}" && "$ORBIT_MINI_VM_WORK_DIR" == "${RUNNER_TEMP%/}/orbit-mini-vm-"* ]]; then
-            rm -rf "$ORBIT_MINI_VM_WORK_DIR"
-          fi
+          export LC_ALL=C
+          work_root="${ORBIT_MINI_VM_WORK_DIR:-}"
+          [[ -n "$work_root" ]] || exit 0
+          work_re='^/tmp/om\.[A-Za-z0-9]{8}$'
+          [[ "$work_root" =~ $work_re && ! -L "$work_root" ]] || { echo "::error::Refusing unsafe Mini VM work directory: $work_root" >&2; exit 1; }
+          [[ -e "$work_root" ]] || exit 0
+          [[ -d "$work_root" && -O "$work_root" ]] || { echo "::error::Refusing unsafe Mini VM work directory: $work_root" >&2; exit 1; }
+          rm -rf -- "$work_root"
 
   macos-ipc:
     name: macOS IPC

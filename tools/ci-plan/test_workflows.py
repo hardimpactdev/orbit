@@ -5,7 +5,9 @@ the moved Conn workflows read their files from conn/."""
 
 from pathlib import Path
 import math
+import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -666,7 +668,7 @@ class WorkflowTests(unittest.TestCase):
                 proc = subprocess.run(["bash", "-c", env_step["run"]], env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, expect_rc, (label, proc.stdout, proc.stderr))
 
-        # VM isolation limits Cargo parallelism to 2, isolates target/tmp under RUNNER_TEMP, and cleans up.
+        # VM isolation limits Cargo parallelism to 2, isolates target/tmp under /tmp, and cleans up.
         iso = by_name["Isolate Mini VM work and temp directories"]
         self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
         self.assertIn("CARGO_BUILD_JOBS=2", iso["run"])
@@ -675,13 +677,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("ORBIT_MINI_VM_WORK_DIR=", iso["run"])
         cleanup = by_name["Clean up Mini VM work and temp directories"]
         self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_MINI_VM_WORK_DIR != ''")
-        self.assertIn('rm -rf "$ORBIT_MINI_VM_WORK_DIR"', cleanup["run"])
+        self.assertIn('rm -rf -- "$work_root"', cleanup["run"])
         for runner_env, expect_iso in (("self-hosted", True), ("github-hosted", False), ("", True)):
             self.assertEqual(bool(eval_github_expression(iso["if"], {"runner.environment": runner_env})), expect_iso)
             self.assertEqual(
                 bool(eval_github_expression(cleanup["if"], {
                     "runner.environment": runner_env,
-                    "env.ORBIT_MINI_VM_WORK_DIR": "/tmp/orbit-mini-vm-1",
+                    "env.ORBIT_MINI_VM_WORK_DIR": "/tmp/om.12345678",
                 })),
                 expect_iso,
             )
@@ -716,6 +718,59 @@ class WorkflowTests(unittest.TestCase):
                 proc = subprocess.run(["bash", "-c", f'log="$1"; {awk_match.group(1)}', "_", str(log)],
                                       capture_output=True, text=True, check=True)
                 self.assertEqual(proc.stdout.strip(), expected_count)
+
+    def test_macos_agent_mini_vm_short_private_work_root(self):
+        steps = {s.get("name"): s for s in self.jobs["macos-agent"]["steps"] if s.get("name")}
+        iso, cleanup = steps["Isolate Mini VM work and temp directories"], steps["Clean up Mini VM work and temp directories"]
+        self.assertTrue(cleanup["if"].startswith("always() && "))
+        fixtures = []
+        try:
+            with tempfile.TemporaryDirectory() as sandbox:
+                long_runner_temp = Path(sandbox) / "Users/runner/actions-runner/_work/_temp" / ("r" * 40)
+                long_runner_temp.mkdir(parents=True)
+                gh_env = Path(sandbox) / "github_env"
+                gh_env.write_text("")
+                sibling = Path(subprocess.check_output(["mktemp", "-d", "/tmp/om.XXXXXXXX"], text=True).strip())
+                fixtures.append(sibling)
+
+                setup = subprocess.run(["bash", "-c", iso["run"]], capture_output=True, text=True,
+                                       env={"PATH": "/usr/bin:/bin", "RUNNER_TEMP": str(long_runner_temp), "GITHUB_ENV": str(gh_env)})
+                self.assertEqual(setup.returncode, 0, (setup.stdout, setup.stderr))
+                exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
+                work_dir = Path(exported["ORBIT_MINI_VM_WORK_DIR"])
+                fixtures.append(work_dir)
+
+                self.assertEqual(exported["CARGO_BUILD_JOBS"], "2")
+                self.assertEqual(exported["CARGO_TARGET_DIR"], str(work_dir / "target"))
+                self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
+                self.assertRegex(str(work_dir), r"^/tmp/om\.[A-Za-z0-9]{8}$")
+                self.assertFalse(work_dir.is_symlink())
+                for d in (work_dir, work_dir / "target", work_dir / "tmp"):
+                    self.assertEqual(stat.S_IMODE(os.lstat(d).st_mode), 0o700, d)
+                self.assertGreater(len(f"{long_runner_temp}/tmp/.tmpXXXXXX/missing.sock".encode()), 103)
+                self.assertLessEqual(len(f"/private{exported['TMPDIR']}/.tmpXXXXXX/missing.sock".encode()), 103)
+
+                (work_dir / "target/artifact").write_text("x")
+                (work_dir / "tmp/artifact").write_text("x")
+                for val in (str(work_dir), str(work_dir), ""):
+                    res = subprocess.run(["bash", "-c", cleanup["run"]], capture_output=True, text=True,
+                                         env={"PATH": "/usr/bin:/bin", "ORBIT_MINI_VM_WORK_DIR": val})
+                    self.assertEqual(res.returncode, 0, (val, res.stdout, res.stderr))
+                self.assertFalse(work_dir.exists())
+                self.assertTrue(sibling.is_dir())
+
+                symlink = Path(subprocess.check_output(["mktemp", "-d", "/tmp/om.XXXXXXXX"], text=True).strip())
+                symlink.rmdir()
+                symlink.symlink_to(sibling)
+                fixtures.append(symlink)
+                for bad in ("/tmp", "/tmp/om.1234567", f"/tmp/om.12345678/../{sibling.name}", str(symlink)):
+                    res = subprocess.run(["bash", "-c", cleanup["run"]], capture_output=True, text=True,
+                                         env={"PATH": "/usr/bin:/bin", "ORBIT_MINI_VM_WORK_DIR": bad})
+                    self.assertNotEqual(res.returncode, 0, (bad, res.stdout, res.stderr))
+                    self.assertTrue(sibling.is_dir(), bad)
+        finally:
+            for p in fixtures:
+                p.unlink(missing_ok=True) if (p.is_symlink() or p.is_file()) else shutil.rmtree(p, ignore_errors=True)
 
     def test_apple_jobs_run_on_macos_27_and_target_27(self):
         """Only the latest Apple releases: every GitHub-hosted Apple job runs on xcode-27 (GitHub's GA
