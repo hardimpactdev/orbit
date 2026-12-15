@@ -701,22 +701,24 @@ fn dispatch_order_with(
             ),
         },
         action::MACOS_APP_SIGN => match signing_objects {
-            Some(objects) => {
-                let host_state = macos_signing_host_state(ctx);
-                let runner = app_sign::SystemToolRunner {
-                    cancel: signing_controls.cancel.clone(),
-                };
-                match app_sign::run_with_controls(
-                    &host_state,
-                    objects,
-                    &runner,
-                    params,
-                    &signing_controls,
-                ) {
-                    Ok(output) => ActionResult::success(run_id, output),
-                    Err(err) => ActionResult::failure(run_id, err),
+            Some(objects) => match macos_signing_host_state(ctx) {
+                Ok(host_state) => {
+                    let runner = app_sign::SystemToolRunner {
+                        cancel: signing_controls.cancel.clone(),
+                    };
+                    match app_sign::run_with_controls(
+                        &host_state,
+                        objects,
+                        &runner,
+                        params,
+                        &signing_controls,
+                    ) {
+                        Ok(output) => ActionResult::success(run_id, output),
+                        Err(err) => ActionResult::failure(run_id, err),
+                    }
                 }
-            }
+                Err(err) => ActionResult::failure(run_id, err),
+            },
             None => ActionResult::failure(
                 run_id,
                 ActionError::coded(
@@ -745,9 +747,9 @@ fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Val
     }
 }
 
-/// Snapshots this macOS host's identity, effective uid, active console uid, and resolved
-/// unprivileged `primary_user` for `macos.app_sign`.
-fn macos_signing_host_state(ctx: &MacContext) -> app_sign::HostState {
+/// Snapshots and validates this macOS host's identity, actual root effective uid, active console
+/// uid, and resolved distinct non-root `primary_user` for `macos.app_sign`.
+fn macos_signing_host_state(ctx: &MacContext) -> Result<app_sign::HostState, ActionError> {
     let primary_user = ctx
         .primary_user
         .as_deref()
@@ -761,15 +763,7 @@ fn macos_signing_host_state(ctx: &MacContext) -> app_sign::HostState {
                 home,
             }
         });
-    let effective_uid = host::effective_uid();
-    app_sign::HostState {
-        node: ctx.node.clone(),
-        is_macos: cfg!(target_os = "macos"),
-        effective_uid,
-        console_uid: host::console_uid(),
-        primary_user,
-        chown_scratch: effective_uid == 0,
-    }
+    app_sign::HostState::from_live_host(ctx.node.clone(), host::console_uid(), primary_user)
 }
 
 /// The uid VMPal commands run as: the `primary_user` under the root daemon, none in a developer's own run.
@@ -1558,6 +1552,56 @@ mod tests {
         assert_eq!(
             result.error_code.as_deref(),
             Some(orbit_proto::macos_signing::error_code::INPUT_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn macos_app_sign_refuses_non_root_agent_at_host_state_construction_before_storage() {
+        if host::is_root() {
+            return;
+        }
+        struct PanicObjects;
+        impl app_sign::ObjectChannel for PanicObjects {
+            fn out_bucket(&self) -> String {
+                panic!("object storage must not be touched when host state is refused");
+            }
+            fn download(
+                &self,
+                _: &str,
+                _: &std::path::Path,
+                _: u64,
+            ) -> Result<(u64, String), String> {
+                panic!("object download must not run when host state is refused");
+            }
+            fn upload(
+                &self,
+                _: &str,
+                _: &std::path::Path,
+                _: u64,
+            ) -> Result<(u64, String), String> {
+                panic!("object upload must not run when host state is refused");
+            }
+        }
+        let mut mini_ctx = ctx();
+        mini_ctx.node = orbit_proto::macos_signing::SIGNING_HOST.into();
+        let err = macos_signing_host_state(&mini_ctx)
+            .expect_err("non-root agent must fail host state construction");
+        assert_eq!(
+            err.code(),
+            orbit_proto::macos_signing::error_code::SESSION_UNAVAILABLE
+        );
+        let result = dispatch_order_with(
+            &mini_ctx,
+            action::MACOS_APP_SIGN,
+            &json!({}),
+            None,
+            Some(&PanicObjects),
+            app_sign::RunControls::default(),
+        );
+        assert!(!result.ok);
+        assert_eq!(
+            result.error_code.as_deref(),
+            Some(orbit_proto::macos_signing::error_code::SESSION_UNAVAILABLE)
         );
     }
 

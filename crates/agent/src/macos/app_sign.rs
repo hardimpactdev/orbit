@@ -110,24 +110,50 @@ pub(crate) struct SigningUser {
     pub(crate) home: PathBuf,
 }
 
-/// Host identity and session state inspected before touching object storage or host tools.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HostState {
-    pub(crate) node: String,
-    pub(crate) is_macos: bool,
-    pub(crate) effective_uid: u32,
-    pub(crate) console_uid: Option<u32>,
-    pub(crate) primary_user: Option<SigningUser>,
-    pub(crate) chown_scratch: bool,
+fn current_effective_uid() -> u32 {
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    unsafe { libc::geteuid() }
 }
 
-/// How system tools must execute for the authorized `primary_user`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PrivilegeMode {
-    /// Agent runs as root under system launchd; must enter GUI context and drop to `primary_user`.
-    DropToPrimaryUser,
-    /// Agent is already running as the exact unprivileged logged-in `primary_user`.
-    AlreadyPrimaryUser,
+/// Host identity and session state inspected before touching object storage or host tools.
+///
+/// In production builds, [`HostState::from_live_host`] is the only constructor: it reads the
+/// process's real effective UID (`geteuid(2)`), requires macOS on `mini` under the root
+/// LaunchDaemon (`euid == 0`), and enforces a distinct active non-root `primary_user` with
+/// mandatory privilege drop. Simulated host states and unprivileged filesystem hooks exist only
+/// under `#[cfg(test)]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostState {
+    node: String,
+    is_macos: bool,
+    effective_uid: u32,
+    console_uid: Option<u32>,
+    primary_user: Option<SigningUser>,
+    #[cfg(test)]
+    simulate_unprivileged_fs: bool,
+}
+
+impl HostState {
+    /// Snapshots and validates live host state directly from the OS (`geteuid(2)` and
+    /// `cfg!(target_os = "macos")`), enforcing actual effective UID 0 and a distinct active
+    /// non-root `primary_user`.
+    pub(crate) fn from_live_host(
+        node: String,
+        console_uid: Option<u32>,
+        primary_user: Option<SigningUser>,
+    ) -> Result<Self, ActionError> {
+        let state = Self {
+            node,
+            is_macos: cfg!(target_os = "macos"),
+            effective_uid: current_effective_uid(),
+            console_uid,
+            primary_user,
+            #[cfg(test)]
+            simulate_unprivileged_fs: false,
+        };
+        authorize_host(&state)?;
+        Ok(state)
+    }
 }
 
 /// Captured result of one fixed system tool invocation.
@@ -320,36 +346,37 @@ impl ObjectChannel for JetStreamObjectChannel {
     }
 }
 
-/// Permission policy for one signing scratch hierarchy.
+/// Permission policy for the root-owned signing scratch hierarchy.
+///
+/// Production always uses `ROOT_SCRATCH_PERMS`: root owns the workspace root and `in/` (`0o710`
+/// root:`gid`) and seals every input/baseline/output artifact `0o440` root:`gid` so `primary_user`
+/// has read/traverse only and can never `chmod` or replace approved bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ScratchPermissions {
-    /// Mode for the root-owned workspace root (`0o710` root:G when dropping uid, `0o700` else).
+    /// Mode for the root-owned workspace root (`0o710` root:`gid`).
     root_dir_mode: u32,
-    /// Mode for the root-owned immutable input/baseline directory (`0o710` root:G, `0o700` else).
+    /// Mode for the root-owned immutable input/baseline directory (`0o710` root:`gid`).
     in_dir_mode: u32,
-    /// Mode for immutable files in `in/` (`0o440` root:G when dropping uid, `0o400` else).
+    /// Mode for immutable files in `in/` (`0o440` root:`gid`).
     in_file_mode: u32,
-    /// Mode for private directories owned by the signing user (`0o700`).
+    /// Mode for private directories owned by the signing user (`0o700` `uid`:`gid`).
     user_dir_mode: u32,
 }
 
-const fn scratch_permissions(dropping_privileges: bool) -> ScratchPermissions {
-    if dropping_privileges {
-        ScratchPermissions {
-            root_dir_mode: 0o710,
-            in_dir_mode: 0o710,
-            in_file_mode: 0o440,
-            user_dir_mode: 0o700,
-        }
-    } else {
-        ScratchPermissions {
-            root_dir_mode: 0o700,
-            in_dir_mode: 0o700,
-            in_file_mode: 0o400,
-            user_dir_mode: 0o700,
-        }
-    }
-}
+const ROOT_SCRATCH_PERMS: ScratchPermissions = ScratchPermissions {
+    root_dir_mode: 0o710,
+    in_dir_mode: 0o710,
+    in_file_mode: 0o440,
+    user_dir_mode: 0o700,
+};
+
+#[cfg(test)]
+const TEST_SIMULATED_SCRATCH_PERMS: ScratchPermissions = ScratchPermissions {
+    root_dir_mode: 0o700,
+    in_dir_mode: 0o700,
+    in_file_mode: 0o400,
+    user_dir_mode: 0o700,
+};
 
 struct DirStream(NonNull<libc::DIR>);
 
@@ -743,10 +770,12 @@ fn run_cleanup_as_user(user: &SigningUser, tool: &str, args: &[&str]) {
 }
 
 /// Private per-order temporary directory tree, split into an immutable root-owned `in/` hierarchy
-/// and isolated user-owned `user/` + `tmp/` directories.
+/// (`0o710` root:`gid`, files `0o440` root:`gid`) and isolated `primary_user`-owned `user/` +
+/// `tmp/` directories (`0o700` `uid`:`gid`).
 ///
-/// Under `DropToPrimaryUser` (`cleanup_user.is_some()`), root never performs writes, copies,
-/// `chmod`, or recursive deletes inside `user/` or `tmp/`.
+/// In production builds, the service must run as actual effective UID 0 with a distinct non-root
+/// `signing_user`, and root never performs writes, copies, `chmod`, or recursive deletes inside
+/// `user/` or `tmp/`. Unprivileged filesystem simulation exists only under `#[cfg(test)]`.
 struct SigningScratch {
     root_path: PathBuf,
     root_fd: OwnedFd,
@@ -763,13 +792,45 @@ struct SigningScratch {
     out_zip: PathBuf,
     verify_dir: PathBuf,
     compare_dir: PathBuf,
-    cleanup_user: Option<SigningUser>,
-    expected_user_uid: Option<u32>,
+    signing_user: SigningUser,
+    #[cfg(test)]
+    simulate_unprivileged_fs: bool,
 }
 
 impl SigningScratch {
-    fn new(cleanup_user: Option<SigningUser>) -> Result<Self, String> {
-        let perms = scratch_permissions(cleanup_user.is_some());
+    /// Creates a production root-owned scratch hierarchy, enforcing actual effective UID 0 and a
+    /// distinct non-root `signing_user`.
+    fn new(signing_user: SigningUser) -> Result<Self, String> {
+        if current_effective_uid() != 0 {
+            return Err(
+                "signing workspace requires root effective uid 0; refusing non-root scratch creation"
+                    .to_owned(),
+            );
+        }
+        if signing_user.uid == 0 {
+            return Err("signing user must be non-root".to_owned());
+        }
+        Self::create_with_perms(
+            signing_user,
+            ROOT_SCRATCH_PERMS,
+            #[cfg(test)]
+            false,
+        )
+    }
+
+    #[cfg(test)]
+    fn new_simulated(signing_user: SigningUser) -> Result<Self, String> {
+        if signing_user.uid == 0 {
+            return Err("signing user must be non-root".to_owned());
+        }
+        Self::create_with_perms(signing_user, TEST_SIMULATED_SCRATCH_PERMS, true)
+    }
+
+    fn create_with_perms(
+        signing_user: SigningUser,
+        perms: ScratchPermissions,
+        #[cfg(test)] simulate_unprivileged_fs: bool,
+    ) -> Result<Self, String> {
         let dir = tempfile::Builder::new()
             .prefix("orbit-sign-")
             .tempdir_in(SCRATCH_PARENT)
@@ -786,33 +847,36 @@ impl SigningScratch {
                 .map_err(|_| "failed to create signing input directory".to_owned())?;
             fchmod_fd(in_fd.as_fd(), perms.in_dir_mode)
                 .map_err(|_| "failed to set permissions on signing input directory".to_owned())?;
-            if let Some(user) = &cleanup_user {
-                fchown_fd(in_fd.as_fd(), None, Some(user.gid))
-                    .map_err(|_| "failed to set group on signing input directory".to_owned())?;
-            }
-
             let user_fd = mkdir_and_open_child_dir(root_fd.as_fd(), "user", 0o700)
                 .map_err(|_| "failed to create signing user directory".to_owned())?;
             fchmod_fd(user_fd.as_fd(), perms.user_dir_mode)
                 .map_err(|_| "failed to set permissions on signing user directory".to_owned())?;
-            if let Some(user) = &cleanup_user {
-                fchown_fd(user_fd.as_fd(), Some(user.uid), Some(user.gid))
-                    .map_err(|_| "failed to set owner on signing user directory".to_owned())?;
-            }
-
             let tmp_fd = mkdir_and_open_child_dir(root_fd.as_fd(), "tmp", 0o700)
                 .map_err(|_| "failed to create signing temp directory".to_owned())?;
             fchmod_fd(tmp_fd.as_fd(), perms.user_dir_mode)
                 .map_err(|_| "failed to set permissions on signing temp directory".to_owned())?;
-            if let Some(user) = &cleanup_user {
-                fchown_fd(tmp_fd.as_fd(), Some(user.uid), Some(user.gid))
-                    .map_err(|_| "failed to set owner on signing temp directory".to_owned())?;
+
+            #[cfg(not(test))]
+            {
+                apply_root_scratch_ownership(
+                    root_fd.as_fd(),
+                    in_fd.as_fd(),
+                    user_fd.as_fd(),
+                    tmp_fd.as_fd(),
+                    &signing_user,
+                )?;
+            }
+            #[cfg(test)]
+            if !simulate_unprivileged_fs {
+                apply_root_scratch_ownership(
+                    root_fd.as_fd(),
+                    in_fd.as_fd(),
+                    user_fd.as_fd(),
+                    tmp_fd.as_fd(),
+                    &signing_user,
+                )?;
             }
 
-            if let Some(user) = &cleanup_user {
-                fchown_fd(root_fd.as_fd(), None, Some(user.gid))
-                    .map_err(|_| "failed to set group on signing workspace root".to_owned())?;
-            }
             fchmod_fd(root_fd.as_fd(), perms.root_dir_mode)
                 .map_err(|_| "failed to set traversal mode on signing workspace root".to_owned())?;
 
@@ -824,7 +888,6 @@ impl SigningScratch {
             let out_zip = out_dir.join("signed.zip");
             let verify_dir = user_dir.join("verify");
             let compare_dir = user_dir.join("compare");
-            let expected_user_uid = cleanup_user.as_ref().map(|user| user.uid);
             Ok(Self {
                 in_zip: in_dir.join("input.zip"),
                 sealed_out_zip: in_dir.join("signed.zip"),
@@ -841,8 +904,9 @@ impl SigningScratch {
                 out_zip,
                 verify_dir,
                 compare_dir,
-                cleanup_user,
-                expected_user_uid,
+                signing_user,
+                #[cfg(test)]
+                simulate_unprivileged_fs,
             })
         })();
         if res.is_err()
@@ -857,6 +921,17 @@ impl SigningScratch {
         res
     }
 
+    fn expected_user_uid(&self) -> Option<u32> {
+        #[cfg(not(test))]
+        {
+            Some(self.signing_user.uid)
+        }
+        #[cfg(test)]
+        {
+            (!self.simulate_unprivileged_fs).then_some(self.signing_user.uid)
+        }
+    }
+
     fn in_file_path(&self, name: &str) -> PathBuf {
         self.in_dir.join(name)
     }
@@ -869,13 +944,27 @@ impl SigningScratch {
     fn seal_in_file_fd(&self, file: &File) -> Result<(), String> {
         file.sync_all()
             .map_err(|_| "failed to sync immutable workspace file".to_owned())?;
-        let perms = scratch_permissions(self.cleanup_user.is_some());
-        if let Some(user) = &self.cleanup_user {
-            fchown_fd(file.as_fd(), None, Some(user.gid))
+        #[cfg(not(test))]
+        {
+            fchown_fd(file.as_fd(), None, Some(self.signing_user.gid))
                 .map_err(|_| "failed to set group on immutable workspace file".to_owned())?;
+            fchmod_fd(file.as_fd(), ROOT_SCRATCH_PERMS.in_file_mode)
+                .map_err(|_| "failed to set read-only mode on immutable workspace file".to_owned())
         }
-        fchmod_fd(file.as_fd(), perms.in_file_mode)
-            .map_err(|_| "failed to set read-only mode on immutable workspace file".to_owned())
+        #[cfg(test)]
+        {
+            if !self.simulate_unprivileged_fs {
+                fchown_fd(file.as_fd(), None, Some(self.signing_user.gid))
+                    .map_err(|_| "failed to set group on immutable workspace file".to_owned())?;
+                fchmod_fd(file.as_fd(), ROOT_SCRATCH_PERMS.in_file_mode).map_err(|_| {
+                    "failed to set read-only mode on immutable workspace file".to_owned()
+                })
+            } else {
+                fchmod_fd(file.as_fd(), TEST_SIMULATED_SCRATCH_PERMS.in_file_mode).map_err(|_| {
+                    "failed to set read-only mode on immutable workspace file".to_owned()
+                })
+            }
+        }
     }
 
     fn seal_in_file(&self, name: &str) -> Result<(), String> {
@@ -898,19 +987,20 @@ impl SigningScratch {
         let Some((last, parents)) = rel_components.split_last() else {
             return Err("empty user workspace relative path".to_owned());
         };
+        let expected_uid = self.expected_user_uid();
         let mut current: Option<OwnedFd> = None;
         for component in parents {
             let parent_fd = current
                 .as_ref()
                 .map_or_else(|| self.user_fd.as_fd(), OwnedFd::as_fd);
-            let next = open_child_dir_nofollow(parent_fd, component, self.expected_user_uid)
+            let next = open_child_dir_nofollow(parent_fd, component, expected_uid)
                 .map_err(|_| "refused unsafe directory in signing workspace".to_owned())?;
             current = Some(next);
         }
         let parent_fd = current
             .as_ref()
             .map_or_else(|| self.user_fd.as_fd(), OwnedFd::as_fd);
-        open_child_file_nofollow(parent_fd, last, self.expected_user_uid, true)
+        open_child_file_nofollow(parent_fd, last, expected_uid, true)
             .map_err(|_| "refused unsafe or redirected file in signing workspace".to_owned())
     }
 
@@ -989,6 +1079,50 @@ fn read_bounded_file(mut file: File, st: &libc::stat, limit: u64) -> Result<Vec<
     Ok(out)
 }
 
+fn apply_root_scratch_ownership(
+    root_fd: BorrowedFd<'_>,
+    in_fd: BorrowedFd<'_>,
+    user_fd: BorrowedFd<'_>,
+    tmp_fd: BorrowedFd<'_>,
+    signing_user: &SigningUser,
+) -> Result<(), String> {
+    fchown_fd(in_fd, None, Some(signing_user.gid))
+        .map_err(|_| "failed to set group on signing input directory".to_owned())?;
+    fchown_fd(user_fd, Some(signing_user.uid), Some(signing_user.gid))
+        .map_err(|_| "failed to set owner on signing user directory".to_owned())?;
+    fchown_fd(tmp_fd, Some(signing_user.uid), Some(signing_user.gid))
+        .map_err(|_| "failed to set owner on signing temp directory".to_owned())?;
+    fchown_fd(root_fd, None, Some(signing_user.gid))
+        .map_err(|_| "failed to set group on signing workspace root".to_owned())
+}
+
+impl SigningScratch {
+    fn cleanup_user_dirs_as_signing_user(&self) {
+        if (!dir_is_empty_fd(self.user_fd.as_fd()) || !dir_is_empty_fd(self.tmp_fd.as_fd()))
+            && let (Some(user_str), Some(tmp_str)) = (self.user_dir.to_str(), self.tmp_dir.to_str())
+        {
+            run_cleanup_as_user(
+                &self.signing_user,
+                CHMOD_PATH,
+                &["-R", "u+rwx", user_str, tmp_str],
+            );
+            run_cleanup_as_user(&self.signing_user, RM_PATH, &["-rf", user_str, tmp_str]);
+        }
+        let user_removed = unlink_at(self.root_fd.as_fd(), "user", libc::AT_REMOVEDIR).is_ok();
+        let tmp_removed = unlink_at(self.root_fd.as_fd(), "tmp", libc::AT_REMOVEDIR).is_ok();
+        if user_removed && tmp_removed {
+            let _ = fs::remove_dir(&self.root_path);
+        } else {
+            // Never recurse as root into non-empty user-owned directories; lock down root_fd.
+            let _ = fchown_fd(self.root_fd.as_fd(), Some(0), Some(0));
+            let _ = fchmod_fd(self.root_fd.as_fd(), 0o700);
+            tracing::warn!(
+                "signing workspace user directories remained non-empty after user cleanup; refused privileged recursion"
+            );
+        }
+    }
+}
+
 impl Drop for SigningScratch {
     fn drop(&mut self) {
         // 1. Root cleans only its own immutable `in/` directory via the held dirfd.
@@ -996,26 +1130,11 @@ impl Drop for SigningScratch {
         let _ = unlink_at(self.root_fd.as_fd(), "in", libc::AT_REMOVEDIR);
 
         // 2. Clean user-owned `user/` and `tmp/` without any privileged recursive writes/chmods.
-        if let Some(user) = &self.cleanup_user {
-            if (!dir_is_empty_fd(self.user_fd.as_fd()) || !dir_is_empty_fd(self.tmp_fd.as_fd()))
-                && let (Some(user_str), Some(tmp_str)) =
-                    (self.user_dir.to_str(), self.tmp_dir.to_str())
-            {
-                run_cleanup_as_user(user, CHMOD_PATH, &["-R", "u+rwx", user_str, tmp_str]);
-                run_cleanup_as_user(user, RM_PATH, &["-rf", user_str, tmp_str]);
-            }
-            let user_removed = unlink_at(self.root_fd.as_fd(), "user", libc::AT_REMOVEDIR).is_ok();
-            let tmp_removed = unlink_at(self.root_fd.as_fd(), "tmp", libc::AT_REMOVEDIR).is_ok();
-            if user_removed && tmp_removed {
-                let _ = fs::remove_dir(&self.root_path);
-            } else {
-                // Never recurse as root into non-empty user-owned directories; lock down root_fd.
-                let _ = fchown_fd(self.root_fd.as_fd(), Some(0), Some(0));
-                let _ = fchmod_fd(self.root_fd.as_fd(), 0o700);
-                tracing::warn!(
-                    "signing workspace user directories remained non-empty after user cleanup; refused privileged recursion"
-                );
-            }
+        #[cfg(not(test))]
+        self.cleanup_user_dirs_as_signing_user();
+        #[cfg(test)]
+        if !self.simulate_unprivileged_fs {
+            self.cleanup_user_dirs_as_signing_user();
         } else {
             remove_dir_contents_nofollow_fd(self.user_fd.as_fd());
             remove_dir_contents_nofollow_fd(self.tmp_fd.as_fd());
@@ -1026,10 +1145,9 @@ impl Drop for SigningScratch {
     }
 }
 
-/// Validates host, node identity, configured `primary_user`, and active GUI console session.
-pub(crate) fn authorize_host(
-    state: &HostState,
-) -> Result<(&SigningUser, PrivilegeMode), ActionError> {
+/// Validates host, node identity, actual root daemon execution (`effective_uid == 0`),
+/// distinct non-root `primary_user`, and active GUI console session.
+pub(crate) fn authorize_host(state: &HostState) -> Result<&SigningUser, ActionError> {
     if !state.is_macos {
         return Err(ActionError::coded(
             error_code::HOST_REFUSED,
@@ -1042,6 +1160,27 @@ pub(crate) fn authorize_host(
             format!(
                 "macos.app_sign is restricted to host {SIGNING_HOST}, refusing node {}",
                 state.node
+            ),
+        ));
+    }
+    #[cfg(not(test))]
+    {
+        let actual_euid = current_effective_uid();
+        if actual_euid != 0 {
+            return Err(ActionError::coded(
+                error_code::SESSION_UNAVAILABLE,
+                format!(
+                    "macos.app_sign requires the root LaunchDaemon (effective uid 0), refusing agent uid {actual_euid}"
+                ),
+            ));
+        }
+    }
+    if state.effective_uid != 0 {
+        return Err(ActionError::coded(
+            error_code::SESSION_UNAVAILABLE,
+            format!(
+                "macos.app_sign requires the root LaunchDaemon (effective uid 0), refusing agent uid {}",
+                state.effective_uid
             ),
         ));
     }
@@ -1063,52 +1202,36 @@ pub(crate) fn authorize_host(
             "configured primary_user is not the active logged-in GUI console user",
         ));
     }
-    let mode = if state.effective_uid == 0 {
-        PrivilegeMode::DropToPrimaryUser
-    } else if state.effective_uid == user.uid {
-        PrivilegeMode::AlreadyPrimaryUser
-    } else {
-        return Err(ActionError::coded(
-            error_code::SESSION_UNAVAILABLE,
-            format!(
-                "agent uid {} does not match root or configured primary_user uid {}",
-                state.effective_uid, user.uid
-            ),
-        ));
-    };
-    Ok((user, mode))
+    Ok(user)
 }
 
-/// Builds the fixed, shell-free argv for invoking one macOS system tool as `primary_user` with a
-/// sealed environment inside the active GUI session.
+/// Builds the fixed, shell-free argv for invoking one macOS system tool as `primary_user`
+/// via mandatory privilege drop inside the active GUI session with a sealed environment.
 pub(crate) fn build_tool_argv(
-    mode: PrivilegeMode,
     user: &SigningUser,
     tmp_dir: &Path,
     tool: &str,
     args: &[&str],
 ) -> Vec<String> {
     let mut argv = Vec::with_capacity(args.len() + 20);
-    if mode == PrivilegeMode::DropToPrimaryUser {
-        argv.extend(
-            [
-                LAUNCHCTL_PATH,
-                "asuser",
-                &user.uid.to_string(),
-                SUDO_PATH,
-                "-n",
-                "-H",
-                "-u",
-                &format!("#{}", user.uid),
-                "--",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        );
-    }
+    argv.extend(
+        [
+            LAUNCHCTL_PATH,
+            "asuser",
+            &user.uid.to_string(),
+            SUDO_PATH,
+            "-n",
+            "-H",
+            "-u",
+            &format!("#{}", user.uid),
+            "--",
+            ENV_PATH,
+            "-i",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
     argv.extend([
-        ENV_PATH.to_owned(),
-        "-i".to_owned(),
         format!("HOME={}", user.home.display()),
         format!("USER={}", user.name),
         format!("LOGNAME={}", user.name),
@@ -1643,18 +1766,15 @@ fn scan_user_extracted_bundle(
     user_subdir: &str,
     bundle_name: &str,
 ) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
-    let subdir_fd = open_child_dir_nofollow(
-        scratch.user_fd.as_fd(),
-        user_subdir,
-        scratch.expected_user_uid,
-    )
-    .map_err(|_| {
-        ActionError::coded(
-            error_code::VERIFY_FAILED,
-            "refused unsafe extracted directory in signing workspace",
-        )
-    })?;
-    scan_extracted_bundle_fd(subdir_fd.as_fd(), bundle_name, scratch.expected_user_uid)
+    let expected_uid = scratch.expected_user_uid();
+    let subdir_fd = open_child_dir_nofollow(scratch.user_fd.as_fd(), user_subdir, expected_uid)
+        .map_err(|_| {
+            ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "refused unsafe extracted directory in signing workspace",
+            )
+        })?;
+    scan_extracted_bundle_fd(subdir_fd.as_fd(), bundle_name, expected_uid)
         .map_err(|err| err.with_code(error_code::VERIFY_FAILED))
 }
 
@@ -3007,11 +3127,11 @@ fn verify_no_entitlements(stdout: &str) -> Result<(), ActionError> {
     }
 }
 
-/// Shared execution context for invoking fixed macOS system tools as `primary_user`.
+/// Shared execution context for invoking fixed macOS system tools as `primary_user`
+/// via mandatory privilege drop.
 #[derive(Clone, Copy)]
 struct ToolContext<'a> {
     runner: &'a dyn ToolRunner,
-    mode: PrivilegeMode,
     user: &'a SigningUser,
     tmp_dir: &'a Path,
 }
@@ -3039,7 +3159,7 @@ impl ToolContext<'_> {
         failure_code: &'static str,
         context: &str,
     ) -> Result<ToolOutput, ActionError> {
-        let argv = build_tool_argv(self.mode, self.user, self.tmp_dir, tool, args);
+        let argv = build_tool_argv(self.user, self.tmp_dir, tool, args);
         let out = self.runner.run(&argv, timeout).map_err(|err| match err {
             ToolRunError::Cancelled => orbit_proto::rpc::cancelled(),
             ToolRunError::Failed(detail) => {
@@ -3197,20 +3317,25 @@ fn run_with_controls_inner(
         ));
     }
 
-    let (user, mode) = authorize_host(host)?;
+    let user = authorize_host(host)?;
 
     let _lock = SIGNING_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     check_not_fenced(controls)?;
 
-    let cleanup_user =
-        (mode == PrivilegeMode::DropToPrimaryUser && host.chown_scratch).then(|| user.clone());
-    let scratch = SigningScratch::new(cleanup_user)
+    #[cfg(not(test))]
+    let scratch = SigningScratch::new(user.clone())
         .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
+    #[cfg(test)]
+    let scratch = if host.simulate_unprivileged_fs {
+        SigningScratch::new_simulated(user.clone())
+    } else {
+        SigningScratch::new(user.clone())
+    }
+    .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
     let tools = ToolContext {
         runner,
-        mode,
         user,
         tmp_dir: &scratch.tmp_dir,
     };
@@ -4098,13 +4223,14 @@ mod tests {
                 gid: 20,
                 home: PathBuf::from("/Users/signer"),
             }),
-            chown_scratch: false,
+            simulate_unprivileged_fs: true,
         }
     }
 
     struct FakeObjects {
         in_bucket: BTreeMap<String, Vec<u8>>,
         out_bucket: RefCell<BTreeMap<String, Vec<u8>>>,
+        download_calls: RefCell<usize>,
     }
 
     impl FakeObjects {
@@ -4114,6 +4240,7 @@ mod tests {
             Self {
                 in_bucket,
                 out_bucket: RefCell::new(BTreeMap::new()),
+                download_calls: RefCell::new(0),
             }
         }
     }
@@ -4124,6 +4251,7 @@ mod tests {
         }
 
         fn download(&self, object: &str, dest: &Path, limit: u64) -> Result<(u64, String), String> {
+            *self.download_calls.borrow_mut() += 1;
             let data = self
                 .in_bucket
                 .get(object)
@@ -4840,13 +4968,12 @@ mod tests {
 
         // 5. Full verify_signed_executables check over a multi-executable bundle (main + helper)
         // rejects when the helper changed even if the main executable is clean.
-        let scratch = SigningScratch::new(None).unwrap();
-        fs::create_dir(&scratch.compare_dir).unwrap();
         let host = mini_root_host();
         let user = host.primary_user.as_ref().unwrap();
+        let scratch = SigningScratch::new_simulated(user.clone()).unwrap();
+        fs::create_dir(&scratch.compare_dir).unwrap();
         let tools = ToolContext {
             runner: &FakeRunner::new(),
-            mode: PrivilegeMode::AlreadyPrimaryUser,
             user,
             tmp_dir: &scratch.tmp_dir,
         };
@@ -5134,6 +5261,15 @@ mod tests {
                 },
                 error_code::SESSION_UNAVAILABLE,
             ),
+            // Signing user's own UID (same-user path) MUST be refused to preserve root-owned
+            // baseline immutability.
+            (
+                HostState {
+                    effective_uid: 501,
+                    ..mini_root_host()
+                },
+                error_code::SESSION_UNAVAILABLE,
+            ),
             (
                 HostState {
                     effective_uid: 502,
@@ -5149,7 +5285,32 @@ mod tests {
             let err = run(&host, &objects, &runner, &params).expect_err("must refuse");
             assert_eq!(err.code(), want_code, "host={host:?} err={err}");
             assert!(runner.calls.borrow().is_empty(), "no tool may run");
+            assert_eq!(
+                *objects.download_calls.borrow(),
+                0,
+                "input object storage must not be read"
+            );
             assert!(objects.out_bucket.borrow().is_empty());
+        }
+
+        // Live host state constructor enforces real OS effective UID 0 (and macOS).
+        if current_effective_uid() != 0 {
+            let live_user = mini_root_host().primary_user;
+            let live_err =
+                HostState::from_live_host(SIGNING_HOST.to_owned(), Some(501), live_user.clone())
+                    .expect_err("non-root live host construction must fail closed");
+            let expected_code = if cfg!(target_os = "macos") {
+                error_code::SESSION_UNAVAILABLE
+            } else {
+                error_code::HOST_REFUSED
+            };
+            assert_eq!(live_err.code(), expected_code);
+
+            // Production root scratch constructor also fails closed when euid != 0.
+            assert!(
+                SigningScratch::new(live_user.unwrap()).is_err(),
+                "production SigningScratch::new must refuse non-root execution"
+            );
         }
     }
 
@@ -5517,19 +5678,12 @@ mod tests {
 
     #[test]
     fn workspace_hierarchy_keeps_input_immutable_and_cleanup_never_follows_symlinks() {
-        // 1. Permission policy keeps root + in/ immutable to the signing user (traverse/read only)
-        // when dropping privileges, while keeping user/ and tmp/ private 0700.
-        let drop_perms = scratch_permissions(true);
-        assert_eq!(drop_perms.root_dir_mode, 0o710);
-        assert_eq!(drop_perms.in_dir_mode, 0o710);
-        assert_eq!(drop_perms.in_file_mode, 0o440);
-        assert_eq!(drop_perms.user_dir_mode, 0o700);
-
-        let same_user_perms = scratch_permissions(false);
-        assert_eq!(same_user_perms.root_dir_mode, 0o700);
-        assert_eq!(same_user_perms.in_dir_mode, 0o700);
-        assert_eq!(same_user_perms.in_file_mode, 0o400);
-        assert_eq!(same_user_perms.user_dir_mode, 0o700);
+        // 1. Production permission policy always keeps root + in/ immutable to the signing user
+        // (traverse/read only), while keeping user/ and tmp/ private 0700.
+        assert_eq!(ROOT_SCRATCH_PERMS.root_dir_mode, 0o710);
+        assert_eq!(ROOT_SCRATCH_PERMS.in_dir_mode, 0o710);
+        assert_eq!(ROOT_SCRATCH_PERMS.in_file_mode, 0o440);
+        assert_eq!(ROOT_SCRATCH_PERMS.user_dir_mode, 0o700);
 
         // 2. Cleanup argv drops privileges non-interactively with sealed env and no shell.
         let host = mini_root_host();
@@ -5547,8 +5701,8 @@ mod tests {
                 .any(|a| a.ends_with("/sh") || a.ends_with("/bash"))
         );
 
-        // 3. Staged input file in `in/` is sealed read-only (`0o400` in same-user mode) and
-        // rejects write opens; mutable subdirs under `user/` are not pre-created by root.
+        // 3. Staged input file in `in/` is sealed read-only and rejects write opens; mutable
+        // subdirs under `user/` are not pre-created by root.
         let external = tempfile::tempdir().unwrap();
         let external_protected = external.path().join("protected");
         fs::create_dir(&external_protected).unwrap();
@@ -5558,7 +5712,7 @@ mod tests {
 
         let scratch_root;
         {
-            let scratch = SigningScratch::new(None).unwrap();
+            let scratch = SigningScratch::new_simulated(user.clone()).unwrap();
             scratch_root = scratch.root_path.clone();
             assert!(!scratch.work_dir.exists());
             assert!(!scratch.out_dir.exists());
@@ -5748,18 +5902,45 @@ mod tests {
     #[test]
     fn maps_in_flight_bounded_command_cancellation_to_rpc_cancelled() {
         // 1. Direct real `SystemToolRunner` + `ToolContext::run` regression: cancel a live running
-        // `BoundedCommand` subprocess mid-flight and verify it maps to `orbit_proto::rpc::cancelled()`
-        // rather than `failure_code`.
+        // `BoundedCommand` subprocess mid-flight and verify `ToolContext::run` always prepends
+        // mandatory privilege drop and maps `ToolRunError::Cancelled` to
+        // `orbit_proto::rpc::cancelled()` rather than `failure_code`.
+        struct SleepCancelBridge {
+            real: SystemToolRunner,
+        }
+        impl ToolRunner for SleepCancelBridge {
+            fn run(&self, argv: &[String], timeout: Duration) -> Result<ToolOutput, ToolRunError> {
+                assert_eq!(
+                    &argv[..11],
+                    [
+                        LAUNCHCTL_PATH,
+                        "asuser",
+                        "501",
+                        SUDO_PATH,
+                        "-n",
+                        "-H",
+                        "-u",
+                        "#501",
+                        "--",
+                        ENV_PATH,
+                        "-i"
+                    ]
+                );
+                let sleep_argv = vec![sleep_binary_path().to_owned(), "30".to_owned()];
+                self.real.run(&sleep_argv, timeout)
+            }
+        }
         let cancel = Arc::new(AtomicBool::new(false));
-        let runner = SystemToolRunner {
-            cancel: Some(Arc::clone(&cancel)),
+        let bridge = SleepCancelBridge {
+            real: SystemToolRunner {
+                cancel: Some(Arc::clone(&cancel)),
+            },
         };
         let host = mini_root_host();
         let user = host.primary_user.as_ref().unwrap();
-        let scratch = SigningScratch::new(None).unwrap();
+        let scratch = SigningScratch::new_simulated(user.clone()).unwrap();
         let tools = ToolContext {
-            runner: &runner,
-            mode: PrivilegeMode::AlreadyPrimaryUser,
+            runner: &bridge,
             user,
             tmp_dir: &scratch.tmp_dir,
         };
@@ -5772,8 +5953,8 @@ mod tests {
         });
         let direct_err = tools
             .run(
-                sleep_binary_path(),
-                &["30"],
+                CODESIGN_PATH,
+                &["--force"],
                 SIGN_TOOL_TIMEOUT,
                 error_code::SIGN_FAILED,
                 "codesign bundle",
