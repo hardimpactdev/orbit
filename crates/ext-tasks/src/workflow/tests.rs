@@ -659,3 +659,86 @@ async fn reconcile_flags_an_unpublished_merge_round(_app: Application) {
         .unwrap();
     assert_eq!(recovery_of(group.id).await, Recovery::None);
 }
+
+fn agent_with_profile(role: Role, provider: &str, model: &str, effort: &str) -> Agent {
+    Agent {
+        id: 1,
+        scope_id: 1,
+        role,
+        scope: AgentScope::PerSubtask,
+        provider: provider.into(),
+        model: model.into(),
+        effort: effort.into(),
+        state: "idle".into(),
+        environment_id: None,
+        conversation_id: None,
+        created_at: "2026-12-15T00:00:00Z".into(),
+        usage: None,
+        line_diff: None,
+        scope_status: TaskStatus::Running,
+    }
+}
+
+#[test]
+fn role_profiles_default_to_opus_medium_implementer_and_high_reviewer() {
+    assert_eq!(
+        Role::Implementer.profile(),
+        ("claudeAgent", "claude-opus-5-5", "medium")
+    );
+    assert_eq!(
+        Role::Reviewer.profile(),
+        ("claudeAgent", "claude-opus-5-5", "high")
+    );
+}
+
+#[test]
+fn agent_target_maps_effort_option_key_by_provider() {
+    let implementer = agent_with_profile(
+        Role::Implementer,
+        "claudeAgent",
+        "claude-opus-5-5",
+        "medium",
+    );
+    assert_eq!(
+        implementer.target("Fix checkout"),
+        TaskTurnTarget::New {
+            title: "Implementer agent · Fix checkout".into(),
+            model: TaskTurnModel {
+                instance_id: "claudeAgent".into(),
+                model: "claude-opus-5-5".into(),
+                options: [("effort".into(), ModelOption::Text("medium".into()))].into(),
+            },
+        }
+    );
+
+    let reviewer = agent_with_profile(Role::Reviewer, "claudeAgent", "claude-opus-5-5", "high");
+    assert_eq!(
+        reviewer.target("Fix checkout"),
+        TaskTurnTarget::New {
+            title: "Reviewer agent · Fix checkout".into(),
+            model: TaskTurnModel {
+                instance_id: "claudeAgent".into(),
+                model: "claude-opus-5-5".into(),
+                options: [("effort".into(), ModelOption::Text("high".into()))].into(),
+            },
+        }
+    );
+
+    let persisted_codex = agent_with_profile(Role::Implementer, "codex", "gpt-6.2-sol", "high");
+    assert_eq!(
+        persisted_codex.target("Fix checkout"),
+        TaskTurnTarget::New {
+            title: "Implementer agent · Fix checkout".into(),
+            model: TaskTurnModel {
+                instance_id: "codex".into(),
+                model: "gpt-6.2-sol".into(),
+                options: [("reasoningEffort".into(), ModelOption::Text("high".into()))].into(),
+            },
+        }
+    );
+}
+
+#[test]
+fn required_models_deduplicates_shared_role_models() {
+    assert_eq!(required_models(), vec!["claude-opus-5-5"]);
+}
