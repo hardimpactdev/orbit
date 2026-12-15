@@ -1450,3 +1450,637 @@ async fn accepted_codex_effort_replays_after_the_model_drops_it() {
     );
     assert_eq!(s.work(&mut c, &[&thread, &idle_thread]).await, before);
 }
+
+/// The custom Claude instance the Claude launch tests list, with its own fake provider.
+const CLAUDE_INSTANCE: &str = "claude-work";
+
+/// A Claude model as the Station lists it: its `effort` choices (`None` lists no option
+/// descriptors), and the boolean Ultracode toggle when `toggle` is set.
+fn claude_model(slug: &str, efforts: Option<&[&str]>, toggle: bool) -> Value {
+    let mut model = json!({"slug": slug, "name": slug, "isCustom": true});
+    let Some(efforts) = efforts else {
+        return model;
+    };
+    let choices: Vec<Value> = efforts
+        .iter()
+        .map(|e| json!({"id": e, "label": e}))
+        .collect();
+    let mut descriptors =
+        vec![json!({"id": "effort", "label": "Effort", "type": "select", "options": choices})];
+    if toggle {
+        descriptors.push(json!({"id": "ultracode", "label": "Ultracode", "type": "boolean"}));
+    }
+    model["capabilities"] = json!({"optionDescriptors": descriptors});
+    model
+}
+
+/// A Station with one ready Claude instance, [`CLAUDE_INSTANCE`], on an isolated fake
+/// provider: the same harness as [`CodexStation`], with a `claudeAgent` driver.
+struct ClaudeStation(CodexStation);
+
+fn claude_station(name: &str, models: Vec<Value>) -> ClaudeStation {
+    let models = Arc::new(std::sync::Mutex::new(models));
+    let provider = FakeProvider::new(CLAUDE_INSTANCE);
+    let (sessions, calls) = (provider.sessions.clone(), provider.calls.clone());
+    let listed = models.clone();
+    let f = fixture_listing(
+        name,
+        None,
+        vec![Arc::new(provider)],
+        Arc::new(move || {
+            let models = listed.lock().unwrap().clone();
+            vec![listing(
+                CLAUDE_INSTANCE,
+                "claudeAgent",
+                "authenticated",
+                json!(models),
+            )]
+        }),
+        None,
+        None,
+    );
+    ClaudeStation(CodexStation {
+        f,
+        models,
+        sessions,
+        calls,
+    })
+}
+
+impl ClaudeStation {
+    async fn work(&self, c: &mut Client<'_>, threads: &[&str]) -> Work {
+        self.0.work(c, threads).await
+    }
+
+    /// The model's options as `orchestrator_capabilities` offers them, by option id.
+    async fn advertised(&self, c: &mut Client<'_>, model: &str, option: &str) -> Vec<Value> {
+        let listed = c.ok("orchestrator_capabilities", json!({})).await;
+        let provider = listed["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["providerInstanceId"] == CLAUDE_INSTANCE)
+            .unwrap_or_else(|| panic!("{CLAUDE_INSTANCE} is not offered: {listed}"))
+            .clone();
+        assert_eq!(provider["driverKind"], "claudeAgent", "{provider}");
+        let model = provider["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == model)
+            .unwrap_or_else(|| panic!("{model} is not offered: {provider}"))
+            .clone();
+        model["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|o| o["id"] == option)
+            .map(|o| o["values"].as_array().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    /// The fake provider's turn starts for `run`.
+    fn starts_of(&self, run: &Value) -> Vec<String> {
+        let run = run.as_str().unwrap_or_default();
+        self.0
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.starts_with("start ") && call.ends_with(run))
+            .cloned()
+            .collect()
+    }
+}
+
+fn claude_launch(key: &str, model: &str, options: Value, message: Option<&str>) -> Value {
+    let mut launch = json!({
+        "projectId": project_id(), "title": key, "clientRequestId": key,
+        "modelSelection": {"instanceId": CLAUDE_INSTANCE, "model": model, "options": options},
+    });
+    if let Some(message) = message {
+        launch["message"] = json!(message);
+    }
+    launch
+}
+
+fn claude_selection(model: &str, options: Value) -> Value {
+    json!({"instanceId": CLAUDE_INSTANCE, "model": model, "options": options})
+}
+
+/// A launch that must be refused. A launch that went through instead is waited for, and its
+/// stored effort, run and fake turn start are reported in the failure.
+async fn refused_launch(s: &ClaudeStation, c: &mut Client<'_>, launch: Value) -> (String, String) {
+    let reply = c
+        .request(
+            "tools/call",
+            json!({"name": "conn_thread_launch", "arguments": launch}),
+        )
+        .await;
+    if reply["result"]["isError"] == true {
+        let failure: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        return (
+            failure["code"].as_str().unwrap().to_owned(),
+            failure["message"].as_str().unwrap().to_owned(),
+        );
+    }
+    let launched = reply["result"]["structuredContent"].clone();
+    if !launched["runId"].is_null() {
+        settle(c, &launched).await;
+    }
+    let saved = projection_of(&s.0.f, launched["threadId"].as_str().unwrap()).await;
+    panic!(
+        "the launch {launch} was not refused: thread {} stored {}, run {} ran with {}, fake starts {:?}",
+        launched["threadId"],
+        saved["thread"]["modelSelection"],
+        launched["runId"],
+        saved["runs"][0]["modelSelection"],
+        s.starts_of(&launched["runId"]),
+    );
+}
+
+/// A Claude effort that the capped model no longer offers is refused before any thread, run
+/// or turn exists, in each accepted option form, and the same request ID then launches the
+/// corrected choice once.
+#[tokio::test(flavor = "current_thread")]
+async fn claude_launch_rejects_stale_effort() {
+    let opus = "claude-opus-5-5";
+    let s = claude_station(
+        "claude-effort",
+        vec![claude_model(opus, Some(&["low", "medium", "high"]), false)],
+    );
+    let mut c = Client::open(&s.0.f.service, client(true)).await;
+    assert_eq!(
+        s.advertised(&mut c, opus, "effort").await,
+        vec![json!("low"), json!("medium"), json!("high")]
+    );
+
+    let before = s.work(&mut c, &[]).await;
+    for (options, message) in [
+        (json!({"effort": "xhigh"}), Some("hello")),
+        (json!({" effort ": " xhigh "}), Some("hello")),
+        (json!([{"id": "effort", "value": "xhigh"}]), Some("hello")),
+        (
+            json!([{"id": "effort", "value": "xhigh"}, {"id": "effort", "value": "high"}]),
+            Some("hello"),
+        ),
+        // A fresh idle thread is refused too.
+        (json!({"effort": "xhigh"}), None),
+    ] {
+        let (code, message) = refused_launch(
+            &s,
+            &mut c,
+            claude_launch("stale-1", opus, options.clone(), message),
+        )
+        .await;
+        assert_eq!(code, "invalid_request", "{options}: {message}");
+        for word in [
+            CLAUDE_INSTANCE,
+            opus,
+            "\"xhigh\"",
+            "low, medium, high",
+            "orchestrator_capabilities",
+        ] {
+            assert!(
+                message.contains(word),
+                "{options}: {word} missing: {message}"
+            );
+        }
+        assert_eq!(s.work(&mut c, &[]).await, before, "{options} started work");
+    }
+
+    // The refusal did not take the request ID: the corrected request launches once.
+    let corrected = claude_launch("stale-1", opus, json!({"effort": "high"}), Some("hello"));
+    let launched = c.ok("conn_thread_launch", corrected.clone()).await;
+    settle(&mut c, &launched).await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    let high = claude_selection(opus, json!([{"id": "effort", "value": "high"}]));
+    assert_eq!(launched["modelSelection"], high);
+    let saved = projection_of(&s.0.f, &thread).await;
+    assert_eq!(saved["thread"]["modelSelection"], high);
+    assert_eq!(saved["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["runs"][0]["id"], launched["runId"]);
+    assert_eq!(saved["runs"][0]["modelSelection"], high);
+    assert_eq!(s.starts_of(&launched["runId"]).len(), 1);
+    let after = s.work(&mut c, &[&thread]).await;
+    assert_eq!(
+        after,
+        Work {
+            threads: before.threads + 1,
+            runs: vec![1],
+            sessions: before.sessions + 1,
+            starts: before.starts + 1,
+        }
+    );
+    // Its retry replays the run and starts nothing.
+    let again = c.ok("conn_thread_launch", corrected).await;
+    assert_eq!(
+        (&again["threadId"], &again["runId"]),
+        (&launched["threadId"], &launched["runId"])
+    );
+    assert_eq!(s.work(&mut c, &[&thread]).await, after);
+}
+
+/// Each accepted option form keeps its translation: a map's trimmed key and value, an array's
+/// first effort entry, an exact custom model slug. What the gate does not check still launches
+/// as before.
+#[tokio::test(flavor = "current_thread")]
+async fn claude_launch_checks_each_option_form_and_leaves_the_rest() {
+    let opus = "claude-opus-5-5";
+    let custom = "acme-opus-tuned";
+    let s = claude_station(
+        "claude-effort-forms",
+        vec![
+            claude_model(opus, Some(&["low", "medium", "high"]), false),
+            claude_model(custom, Some(&["low", "high"]), false),
+            claude_model("no-descriptors", None, false),
+            claude_model("empty-choices", Some(&[]), false),
+            json!({"slug": "wrong-type", "name": "wrong-type", "capabilities": {"optionDescriptors": [
+                {"id": "effort", "label": "Effort", "type": "select", "options": {"low": true}}]}}),
+            json!({"slug": "boolean-effort", "name": "boolean-effort", "capabilities": {"optionDescriptors": [
+                {"id": "effort", "label": "Effort", "type": "boolean"}]}}),
+        ],
+    );
+    let mut c = Client::open(&s.0.f.service, client(true)).await;
+    assert_eq!(
+        s.advertised(&mut c, custom, "effort").await,
+        vec![json!("low"), json!("high")]
+    );
+
+    // Choice IDs that are not usable text break the listing's schema, so this model joins it
+    // only after the listing was read.
+    s.0.models.lock().unwrap().push(
+        json!({"slug": "unusable-ids", "name": "unusable-ids", "capabilities": {"optionDescriptors": [
+                {"id": "effort", "label": "Effort", "type": "select", "options": [{"id": 1}, {"id": " "}]}]}})
+    );
+    // The exact custom slug is checked against its own choices.
+    let before = s.work(&mut c, &[]).await;
+    let (code, message) = refused_launch(
+        &s,
+        &mut c,
+        claude_launch(
+            "form-custom",
+            custom,
+            json!({"effort": "medium"}),
+            Some("hello"),
+        ),
+    )
+    .await;
+    assert_eq!(code, "invalid_request", "{message}");
+    for word in [custom, "\"medium\"", "low, high"] {
+        assert!(message.contains(word), "{word} missing: {message}");
+    }
+    assert_eq!(s.work(&mut c, &[]).await, before);
+
+    for (key, model, options, stored) in [
+        (
+            "form-map",
+            opus,
+            json!({" effort ": " medium "}),
+            json!([{"id": "effort", "value": "medium"}]),
+        ),
+        (
+            "form-array",
+            opus,
+            json!([{"id": "effort", "value": "high"}, {"id": "effort", "value": "xhigh"}]),
+            json!([{"id": "effort", "value": "high"}, {"id": "effort", "value": "xhigh"}]),
+        ),
+        (
+            "form-custom",
+            custom,
+            json!({"effort": "high"}),
+            json!([{"id": "effort", "value": "high"}]),
+        ),
+        // Omitted, blank and non-text efforts, and models without a usable effort list.
+        ("omitted", opus, json!({}), json!([])),
+        (
+            "blank",
+            opus,
+            json!([{"id": "effort", "value": " "}]),
+            json!([{"id": "effort", "value": " "}]),
+        ),
+        ("not-text", opus, json!({"effort": 3}), json!([])),
+        (
+            "unlisted",
+            "Claude-Opus-5-5",
+            json!({"effort": "xhigh"}),
+            json!([{"id": "effort", "value": "xhigh"}]),
+        ),
+        (
+            "no-descriptors",
+            "no-descriptors",
+            json!({"effort": "xhigh"}),
+            json!([{"id": "effort", "value": "xhigh"}]),
+        ),
+        (
+            "empty-choices",
+            "empty-choices",
+            json!({"effort": "xhigh"}),
+            json!([{"id": "effort", "value": "xhigh"}]),
+        ),
+        (
+            "wrong-type",
+            "wrong-type",
+            json!({"effort": "xhigh"}),
+            json!([{"id": "effort", "value": "xhigh"}]),
+        ),
+        (
+            "unusable-ids",
+            "unusable-ids",
+            json!({"effort": "xhigh"}),
+            json!([{"id": "effort", "value": "xhigh"}]),
+        ),
+        (
+            "boolean-effort",
+            "boolean-effort",
+            json!({"effort": "xhigh"}),
+            json!([{"id": "effort", "value": "xhigh"}]),
+        ),
+    ] {
+        let launched = c
+            .ok(
+                "conn_thread_launch",
+                claude_launch(key, model, options, Some("hello")),
+            )
+            .await;
+        settle(&mut c, &launched).await;
+        let saved = projection_of(&s.0.f, launched["threadId"].as_str().unwrap()).await;
+        assert_eq!(
+            saved["runs"][0]["modelSelection"],
+            claude_selection(model, stored),
+            "{key}"
+        );
+        assert_eq!(s.starts_of(&launched["runId"]).len(), 1, "{key}");
+    }
+}
+
+/// An advertised effort outside the standard levels launches as given: the thread and its
+/// first run keep it unchanged.
+#[tokio::test(flavor = "current_thread")]
+async fn claude_launch_keeps_an_advertised_nonstandard_effort() {
+    let custom = "acme-opus-tuned";
+    let s = claude_station(
+        "claude-effort-custom-choice",
+        vec![claude_model(
+            custom,
+            Some(&["low", "medium", "high", "research-focus"]),
+            false,
+        )],
+    );
+    let mut c = Client::open(&s.0.f.service, client(true)).await;
+    assert!(
+        s.advertised(&mut c, custom, "effort")
+            .await
+            .contains(&json!("research-focus"))
+    );
+    let before = s.work(&mut c, &[]).await;
+    let launched = c
+        .ok(
+            "conn_thread_launch",
+            claude_launch(
+                "research",
+                custom,
+                json!({"effort": "research-focus"}),
+                Some("hello"),
+            ),
+        )
+        .await;
+    settle(&mut c, &launched).await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    let research = claude_selection(custom, json!([{"id": "effort", "value": "research-focus"}]));
+    let saved = projection_of(&s.0.f, &thread).await;
+    assert_eq!(saved["thread"]["modelSelection"], research);
+    assert_eq!(saved["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["runs"][0]["id"], launched["runId"]);
+    assert_eq!(saved["runs"][0]["modelSelection"], research);
+    assert_eq!(s.starts_of(&launched["runId"]).len(), 1);
+    assert_eq!(
+        s.work(&mut c, &[&thread]).await,
+        Work {
+            threads: before.threads + 1,
+            runs: vec![1],
+            sessions: before.sessions + 1,
+            starts: before.starts + 1,
+        }
+    );
+}
+
+/// What was accepted or refused while the model offered xhigh replays unchanged after a cap
+/// drops it. New work with xhigh, a fresh launch or an idle launch's first message, is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn accepted_claude_effort_replays_after_a_cap() {
+    let opus = "claude-opus-5-5";
+    let full = ["low", "medium", "high", "xhigh", "max"];
+    let s = claude_station(
+        "claude-effort-cap",
+        vec![claude_model(opus, Some(&full), false)],
+    );
+    let mut c = Client::open(&s.0.f.service, client(true)).await;
+    let xhigh = json!({"effort": "xhigh"});
+    let xhigh_options = json!([{"id": "effort", "value": "xhigh"}]);
+
+    let first = claude_launch("cap-run", opus, xhigh.clone(), Some("hello"));
+    let launched = c.ok("conn_thread_launch", first.clone()).await;
+    settle(&mut c, &launched).await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    // An idle launch with no first message yet.
+    let idle = claude_launch("cap-idle", opus, xhigh.clone(), None);
+    let idle_launched = c.ok("conn_thread_launch", idle.clone()).await;
+    assert!(idle_launched["runId"].is_null(), "{idle_launched}");
+    let idle_thread = idle_launched["threadId"].as_str().unwrap().to_owned();
+    // The engine refuses an idle Claude thread's `/goal pause`, and a new thread's, and
+    // records it.
+    let goal = claude_launch("cap-goal", opus, xhigh.clone(), None);
+    let goal_thread = c.ok("conn_thread_launch", goal).await["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let goal_pause = claude_launch("cap-goal", opus, xhigh.clone(), Some("/goal pause"));
+    let (code, recorded) = c.failure("conn_thread_launch", goal_pause.clone()).await;
+    assert_eq!(code, "invalid_request", "{recorded}");
+    assert!(recorded.contains("cannot be paused"), "{recorded}");
+    let fresh_pause = claude_launch("cap-goal-new", opus, xhigh.clone(), Some("/goal pause"));
+    let (code, fresh_recorded) = c.failure("conn_thread_launch", fresh_pause.clone()).await;
+    assert_eq!(code, "invalid_request", "{fresh_recorded}");
+    assert!(
+        fresh_recorded.contains("cannot be paused"),
+        "{fresh_recorded}"
+    );
+
+    s.0.models.lock().unwrap()[0] = claude_model(opus, Some(&["low", "medium", "high"]), false);
+    assert_eq!(
+        s.advertised(&mut c, opus, "effort").await,
+        vec![json!("low"), json!("medium"), json!("high")]
+    );
+    let threads = [thread.as_str(), idle_thread.as_str(), goal_thread.as_str()];
+    let before = s.work(&mut c, &threads).await;
+    assert_eq!(before.runs, vec![1, 0, 0]);
+    let idle_saved = projection_of(&s.0.f, &idle_thread).await;
+
+    // The accepted launch replays its thread, run and run selection.
+    let replay = c.ok("conn_thread_launch", first).await;
+    assert_eq!(
+        (&replay["threadId"], &replay["runId"]),
+        (&launched["threadId"], &launched["runId"])
+    );
+    let saved = projection_of(&s.0.f, &thread).await;
+    assert_eq!(saved["runs"][0]["id"], launched["runId"]);
+    assert_eq!(
+        saved["runs"][0]["modelSelection"],
+        claude_selection(opus, xhigh_options.clone())
+    );
+    assert_eq!(s.work(&mut c, &threads).await, before);
+
+    // A fresh launch and a fresh idle thread with xhigh are refused.
+    for message in [Some("hello"), None] {
+        let (code, message) = refused_launch(
+            &s,
+            &mut c,
+            claude_launch("cap-new", opus, xhigh.clone(), message),
+        )
+        .await;
+        assert_eq!(code, "invalid_request", "{message}");
+        assert!(message.contains("\"xhigh\""), "{message}");
+        assert_eq!(s.work(&mut c, &threads).await, before);
+    }
+
+    // The recorded refusals replay with their own reason, not an effort error.
+    for (launch, reason) in [(goal_pause, &recorded), (fresh_pause, &fresh_recorded)] {
+        let (code, message) = c.failure("conn_thread_launch", launch).await;
+        assert_eq!(code, "invalid_request", "{message}");
+        assert!(
+            message.ends_with(&format!("previously rejected: {reason}")),
+            "{message}"
+        );
+        assert!(!message.contains("does not support"), "{message}");
+        assert_eq!(s.work(&mut c, &threads).await, before);
+    }
+
+    // The idle launch replays without a message, unchecked.
+    let idle_replay = c.ok("conn_thread_launch", idle).await;
+    assert_eq!(idle_replay["threadId"], idle_launched["threadId"]);
+    assert!(idle_replay["runId"].is_null(), "{idle_replay}");
+    assert_eq!(s.work(&mut c, &threads).await, before);
+
+    // Its first message would start a run: xhigh is refused and the idle thread stays as it was.
+    let (code, message) = refused_launch(
+        &s,
+        &mut c,
+        claude_launch("cap-idle", opus, xhigh.clone(), Some("hello")),
+    )
+    .await;
+    assert_eq!(code, "invalid_request", "{message}");
+    assert!(message.contains("\"xhigh\""), "{message}");
+    assert_eq!(s.work(&mut c, &threads).await, before);
+    assert_eq!(projection_of(&s.0.f, &idle_thread).await, idle_saved);
+
+    // The same ID corrected to high starts its one run.
+    let corrected = c
+        .ok(
+            "conn_thread_launch",
+            claude_launch("cap-idle", opus, json!({"effort": "high"}), Some("hello")),
+        )
+        .await;
+    settle(&mut c, &corrected).await;
+    assert_eq!(corrected["threadId"], idle_launched["threadId"]);
+    let idle_after = projection_of(&s.0.f, &idle_thread).await;
+    assert_eq!(idle_after["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(idle_after["runs"][0]["id"], corrected["runId"]);
+    assert_eq!(
+        idle_after["runs"][0]["modelSelection"],
+        claude_selection(opus, json!([{"id": "effort", "value": "high"}]))
+    );
+    assert_eq!(s.starts_of(&corrected["runId"]).len(), 1);
+    assert_eq!(
+        s.work(&mut c, &threads).await,
+        Work {
+            threads: before.threads,
+            runs: vec![1, 1, 0],
+            sessions: before.sessions + 1,
+            starts: before.starts + 1,
+        }
+    );
+}
+
+/// Ultrathink and the boolean Ultracode option pass where advertised, and the legacy
+/// `ultracode` effort where the model has the toggle. Without the toggle that legacy effort
+/// is refused, and the toggle never admits an effort the model does not offer.
+#[tokio::test(flavor = "current_thread")]
+async fn claude_launch_keeps_special_effort_controls() {
+    let ultra = "opus-ultra";
+    let capped = "opus-capped";
+    let s = claude_station(
+        "claude-effort-special",
+        vec![
+            claude_model(
+                ultra,
+                Some(&["low", "medium", "high", "xhigh", "ultrathink"]),
+                true,
+            ),
+            claude_model(capped, Some(&["low", "medium", "high"]), false),
+        ],
+    );
+    let mut c = Client::open(&s.0.f.service, client(true)).await;
+    assert_eq!(
+        s.advertised(&mut c, ultra, "ultracode").await,
+        vec![json!(false), json!(true)]
+    );
+
+    for (key, options, stored) in [
+        (
+            "ultrathink",
+            json!({"effort": "ultrathink"}),
+            json!([{"id": "effort", "value": "ultrathink"}]),
+        ),
+        (
+            "toggle",
+            json!([{"id": "effort", "value": "xhigh"}, {"id": "ultracode", "value": true}]),
+            json!([{"id": "effort", "value": "xhigh"}, {"id": "ultracode", "value": true}]),
+        ),
+        (
+            "legacy",
+            json!({"effort": "ultracode"}),
+            json!([{"id": "effort", "value": "ultracode"}]),
+        ),
+    ] {
+        let launched = c
+            .ok(
+                "conn_thread_launch",
+                claude_launch(key, ultra, options, Some("hello")),
+            )
+            .await;
+        settle(&mut c, &launched).await;
+        let saved = projection_of(&s.0.f, launched["threadId"].as_str().unwrap()).await;
+        assert_eq!(
+            saved["runs"][0]["modelSelection"],
+            claude_selection(ultra, stored),
+            "{key}"
+        );
+        assert_eq!(s.starts_of(&launched["runId"]).len(), 1, "{key}");
+    }
+
+    let before = s.work(&mut c, &[]).await;
+    for (model, options, refused) in [
+        (
+            ultra,
+            json!([{"id": "effort", "value": "max"}, {"id": "ultracode", "value": true}]),
+            "max",
+        ),
+        (capped, json!({"effort": "ultracode"}), "ultracode"),
+        (capped, json!({"effort": "ultrathink"}), "ultrathink"),
+    ] {
+        let (code, message) = refused_launch(
+            &s,
+            &mut c,
+            claude_launch("special-refused", model, options.clone(), Some("hello")),
+        )
+        .await;
+        assert_eq!(code, "invalid_request", "{options}: {message}");
+        assert!(
+            message.contains(&format!("\"{refused}\"")),
+            "{options}: {message}"
+        );
+        assert_eq!(s.work(&mut c, &[]).await, before, "{options} started work");
+    }
+}

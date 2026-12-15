@@ -856,13 +856,14 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
     // An instance the settings do not enable is refused by the engine's dispatch with T3's
     // text (`ThreadManagementProviderInstanceDisabledError`); T3 checks nothing else here.
     let model_selection = normalize_selection(model_selection);
-    // A caller's own Codex effort must be one the model lists now, before new work starts.
-    // A delegate launch keeps its own admission.
+    // A caller's own Codex or Claude effort must be one the model lists now, before new work
+    // starts. A delegate launch keeps its own admission.
     if args.get("modelSelection").is_some()
         && !args.get("delegatedFrom").is_some_and(Value::is_object)
         && starts_new_work(cx, &command_id, str_arg(args, "message").is_some()).await?
     {
         check_codex_effort(cx, &model_selection)?;
+        check_claude_launch_effort(cx, &model_selection)?;
     }
     let runtime_mode = resolve_runtime_mode(&limits.runtime_mode, str_arg(args, "runtimeMode"))?;
     let interaction_mode =
@@ -1028,6 +1029,82 @@ fn check_codex_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
         )),
         None => Ok(()),
     }
+}
+
+/// Claude's effort option, as its model descriptors name it.
+const CLAUDE_EFFORT: &str = "effort";
+
+/// The effort a Claude turn reads from a selection: the first `effort` entry the engine
+/// stores (an option map becomes entries with trimmed keys and values, blank text and
+/// non-text values other than booleans dropped), trimmed as the provider trims it. `None`
+/// when that entry is not text or is blank: the provider's default then applies.
+fn requested_claude_effort(options: &Value) -> Option<&str> {
+    let value = match options {
+        Value::Array(list) => list
+            .iter()
+            .find(|o| o["id"] == CLAUDE_EFFORT)?
+            .get("value")?,
+        Value::Object(map) => map.iter().find_map(|(id, v)| {
+            let kept = v.is_boolean() || v.as_str().is_some_and(|s| !s.trim().is_empty());
+            (id.trim() == CLAUDE_EFFORT && kept).then_some(v)
+        })?,
+        _ => return None,
+    };
+    Some(value.as_str()?.trim()).filter(|v| !v.is_empty())
+}
+
+/// Refuses a launch's Claude effort that the selected model does not offer in the Station's
+/// current provider listing, the one `orchestrator_capabilities` reads. Only an enabled
+/// `claudeAgent` instance and a model listed under its exact slug with a populated effort
+/// select are checked. The legacy `ultracode` effort passes where the model has the Ultracode
+/// toggle, which the provider turns it into.
+fn check_claude_launch_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
+    let (Some(instance), Some(model)) = (
+        selection["instanceId"].as_str(),
+        selection["model"].as_str(),
+    ) else {
+        return Ok(());
+    };
+    let Some(requested) = requested_claude_effort(&selection["options"]) else {
+        return Ok(());
+    };
+    let providers = (cx.config().providers)();
+    let Some(provider) = providers
+        .iter()
+        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
+        .filter(|p| p["driver"] == "claudeAgent")
+    else {
+        return Ok(());
+    };
+    let Some(descriptors) = provider["models"]
+        .as_array()
+        .and_then(|models| models.iter().find(|m| m["slug"] == model))
+        .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())
+    else {
+        return Ok(());
+    };
+    let allowed: Vec<&str> = descriptors
+        .iter()
+        .find(|d| d["id"] == CLAUDE_EFFORT && d["type"] == "select")
+        .and_then(|d| d["options"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["id"].as_str())
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    let toggle = descriptors
+        .iter()
+        .any(|d| d["id"] == "ultracode" && d["type"] == "boolean");
+    if allowed.is_empty() || allowed.contains(&requested) || (requested == "ultracode" && toggle) {
+        return Ok(());
+    }
+    Err(fail(
+        "invalid_request",
+        format!(
+            "Model {model} on Claude instance {instance} does not support {CLAUDE_EFFORT} \"{requested}\". Choose one of: {}. orchestrator_capabilities lists each model's current options.",
+            allowed.join(", ")
+        ),
+    ))
 }
 
 /// TS `assertProjectWorktree`: an `existing_worktree` launch binds only one of the project's
