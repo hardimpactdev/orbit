@@ -118,7 +118,13 @@ cases:
             ssh_via_tunnel: true
             udp_returns:
               - {source: "203.0.113.53", source_port: 53, local_start: 40000, local_end: 60999}
-          expect: {status: 404, code: not_found, request: none}
+          is_error: true
+          expect:
+            status: 200
+            code: not_found
+            request: none
+            json:
+              - {path: status, equals: 404}
     expect:
       - unchanged: {since: act, what: [operations]}
       - api:

@@ -56,7 +56,13 @@ cases:
       - mcp:
           tool: upcloud-firewall-select
           arguments: {node: app-prod, preview_id: "00000000-0000-4000-8000-000000000001", adopt: false}
-          expect: {status: 409, code: upcloud.stale, request: none}
+          is_error: true
+          expect:
+            status: 200
+            code: upcloud.stale
+            request: none
+            json:
+              - {path: status, equals: 409}
       - api:
           method: PUT
           path: upcloud
