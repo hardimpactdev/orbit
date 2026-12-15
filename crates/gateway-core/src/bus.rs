@@ -550,6 +550,8 @@ pub mod fake {
         receipt_held: Notify,
         /// Each object the Gateway moved between buckets, as `<from> -> <to>: <name>` ([`crate::objects`]).
         objects: Mutex<Vec<String>>,
+        /// In-memory object bytes keyed by `(bucket, name)` for offline transfer tests.
+        object_store: Mutex<HashMap<(String, String), Vec<u8>>>,
     }
 
     /// An empty reply to a call of `kind`.
@@ -605,7 +607,57 @@ pub mod fake {
                 pending: Mutex::default(),
                 receipt_held: Notify::new(),
                 objects: Mutex::default(),
+                object_store: Mutex::default(),
             })
+        }
+
+        /// Stores object `name` in `bucket` inside the fake agent's in-memory object store.
+        pub fn put_object(&self, bucket: &str, name: &str, bytes: Vec<u8>) {
+            self.object_store
+                .lock()
+                .expect("fake agent lock poisoned")
+                .insert((bucket.to_owned(), name.to_owned()), bytes);
+        }
+
+        /// Reads a clone of object `name` from `bucket` without removing it.
+        pub fn get_object(&self, bucket: &str, name: &str) -> Option<Vec<u8>> {
+            self.object_store
+                .lock()
+                .expect("fake agent lock poisoned")
+                .get(&(bucket.to_owned(), name.to_owned()))
+                .cloned()
+        }
+
+        /// Removes and returns object `name` from `bucket`.
+        pub fn take_object(&self, bucket: &str, name: &str) -> Option<Vec<u8>> {
+            self.object_store
+                .lock()
+                .expect("fake agent lock poisoned")
+                .remove(&(bucket.to_owned(), name.to_owned()))
+        }
+
+        /// Deletes object `name` from `bucket` in the fake agent's in-memory object store.
+        pub fn delete_object(&self, bucket: &str, name: &str) {
+            self.object_store
+                .lock()
+                .expect("fake agent lock poisoned")
+                .remove(&(bucket.to_owned(), name.to_owned()));
+        }
+
+        /// Whether object `name` currently exists in `bucket`.
+        pub fn has_object(&self, bucket: &str, name: &str) -> bool {
+            self.object_store
+                .lock()
+                .expect("fake agent lock poisoned")
+                .contains_key(&(bucket.to_owned(), name.to_owned()))
+        }
+
+        /// Returns the number of objects currently stored across all buckets.
+        pub fn stored_object_count(&self) -> usize {
+            self.object_store
+                .lock()
+                .expect("fake agent lock poisoned")
+                .len()
         }
 
         /// Records an object move between buckets in place of the object store.

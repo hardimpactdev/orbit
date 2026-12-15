@@ -19,11 +19,13 @@ libc.workspace = true
 nkeys.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 orbit-http = { path = "../http" }
 # Portable: Linux Incus containers and macOS VMPal clones relay model requests through it.
 orbit-ai-forwarder = { path = "../ai-forwarder" }
@@ -47,7 +49,6 @@ orbit-incus = { path = "../incus" }
 orbit-power = { path = "../power" }
 orbit-proxy = { path = "../proxy" }
 hmac.workspace = true
-sha2.workspace = true
 tokio = { workspace = true, features = ["process", "fs"] }
 rustix = { version = "1", features = ["fs", "net"] }
 regex.workspace = true

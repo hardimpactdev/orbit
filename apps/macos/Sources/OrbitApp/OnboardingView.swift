@@ -292,8 +292,7 @@ struct OnboardingView: View {
                         busy = true
                         defer { busy = false }
                         do {
-                            _ = try await state.readyDaemon()
-                            try await state.importAndConnectNetwork(id: id, name: connectionName, config: file.content)
+                            try await state.saveAndConnect(id: id, name: connectionName, config: file.content)
                             actionError = nil
                             await probeGateway()
                         } catch {

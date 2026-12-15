@@ -71,6 +71,7 @@
               "concepts/nodes-and-roles",
               "concepts/node-maintenance",
               "concepts/fleet-releases",
+              "concepts/macos-release-signing",
               "concepts/projects-and-instances",
               "concepts/production-instances",
               "concepts/processes",

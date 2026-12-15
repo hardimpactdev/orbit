@@ -5,6 +5,7 @@ pub(crate) mod agent_assets;
 pub(crate) mod automation;
 mod backup;
 mod install;
+pub(crate) mod macos_signing;
 pub(crate) mod records;
 mod swap;
 

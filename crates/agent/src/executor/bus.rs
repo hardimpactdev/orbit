@@ -355,6 +355,7 @@ impl OrderHandler for LinuxOrderHandler {
         delivery: &D,
         claim: &Self::Claim,
         resuming: bool,
+        _expires_at: chrono::DateTime<chrono::Utc>,
         request: ActionRequest,
         ack_wait: Duration,
     ) -> (ActionResult, Option<Self::After>) {

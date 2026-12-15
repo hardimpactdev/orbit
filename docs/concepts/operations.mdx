@@ -67,6 +67,7 @@ For each step of an Operation, the Gateway sends one whole-action order to the t
 | 62 minutes | `database.import` (the load's 60-minute hard limit and 2 minutes to pull the order and send the receipt) |
 | 10 minutes | `database_user.create` |
 | 15 minutes | `database_server.create` |
+| 16 minutes 30 seconds | `macos.app_sign` (600-second signing budget, two 180-second transfers, and 30-second delivery margin; see [macOS release signing](/concepts/macos-release-signing)) |
 | 15 minutes plus 5 per database and login | `database.create`, `database.register`, `database.test_clean`, `database.destroy` |
 | 30 minutes | `node.setup`, `role.add`, `role.remove`, `node.converge`, `tool.*`, `project.source`, `instance.rollback`, `instance.transfer_restore`, `process.install_instance_definitions` |
 | 90 minutes | `instance.create`, `instance.setup`, `instance.deploy`, `instance.destroy` (each runs a step list: up to 900 seconds a step and 3,600 seconds a list) |

@@ -34,6 +34,7 @@ pub mod instance_check;
 pub mod instance_publish;
 pub mod jetstream;
 pub mod kv;
+pub mod macos_signing;
 pub mod maintenance;
 pub mod managed;
 pub mod metrics;
@@ -603,6 +604,9 @@ pub mod action {
     /// Runs one disposable unprivileged Incus CI Scale Set runner with a sealed one-use JIT config
     /// ([`super::scaleset::RunRequest`]), then verifies identity-checked container cleanup.
     pub const CI_SCALESET_RUN: &str = "ci.scaleset_run";
+    /// Signs one Gateway-approved macOS `.app` ZIP on `mini` via shared JetStream object channels
+    /// ([`super::macos_signing::AppSignOrder`] -> [`super::macos_signing::AppSignReceipt`]).
+    pub const MACOS_APP_SIGN: &str = "macos.app_sign";
 
     /// Every action kind the Gateway sends to an agent.
     pub const ALL: &[&str] = &[
@@ -696,6 +700,7 @@ pub mod action {
         INSTANCE_SPLIT_WEB_DEPLOY,
         INSTANCE_SPLIT_WORKER_CUTOVER,
         CI_SCALESET_RUN,
+        MACOS_APP_SIGN,
     ];
 }
 

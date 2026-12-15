@@ -92,6 +92,121 @@ pub async fn put_for_node(
     put_in(&state.nats, &state.subject_prefix, node, name, data).await
 }
 
+/// Streams `data` (bounded to `1..=limit` bytes) into node `node`'s in-bucket as `name`, computes its
+/// immutable size and SHA-256, and verifies the stored object metadata matches before returning.
+///
+/// Any failed, empty, oversized, or mismatched upload removes the object from the bucket.
+pub async fn put_verified_for_node(
+    state: &AppState,
+    node: &str,
+    name: &str,
+    data: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: u64,
+) -> Result<object::Written, String> {
+    use data_encoding::HEXLOWER;
+    use sha2::{Digest as _, Sha256};
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    if !object::is_out_name(name) {
+        return Err(format!("object name {name} is not one valid subject token"));
+    }
+    if limit == 0 {
+        return Err("object transfer limit must be positive".into());
+    }
+
+    let target = object::in_bucket(&state.subject_prefix, node);
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if let Some(agent) = state.bus.agent() {
+        use tokio::io::AsyncReadExt as _;
+        let mut bytes = Vec::new();
+        data.take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| format!("read object {name}: {error}"))?;
+        if bytes.is_empty() || bytes.len() as u64 > limit {
+            return Err(format!("object {name} must hold 1 to {limit} bytes"));
+        }
+        let sha256 = HEXLOWER.encode(&Sha256::digest(&bytes));
+        let len = bytes.len() as u64;
+        agent.put_object(&target, name, bytes);
+        agent.object_moved(format!("{target}: {name} ({len} bytes)"));
+        return Ok(object::Written { bytes: len, sha256 });
+    }
+
+    struct BoundedHasher<'a, R> {
+        inner: &'a mut R,
+        limit: u64,
+        bytes: u64,
+        sha256: Sha256,
+        too_large: bool,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for BoundedHasher<'_, R> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let before = buf.filled().len();
+            match Pin::new(&mut *this.inner).poll_read(cx, buf) {
+                Poll::Ready(Ok(())) => {
+                    let added = &buf.filled()[before..];
+                    this.bytes = this.bytes.saturating_add(added.len() as u64);
+                    if this.bytes > this.limit {
+                        this.too_large = true;
+                        return Poll::Ready(Err(io::Error::other("object exceeds transfer limit")));
+                    }
+                    this.sha256.update(added);
+                    Poll::Ready(Ok(()))
+                }
+                other => other,
+            }
+        }
+    }
+
+    let store = bucket(&state.nats, target.clone()).await?;
+    let mut reader = BoundedHasher {
+        inner: data,
+        limit,
+        bytes: 0,
+        sha256: Sha256::new(),
+        too_large: false,
+    };
+    if let Err(err) = put(&store, name, &mut reader).await {
+        if reader.too_large {
+            return Err(format!("object {name} must hold 1 to {limit} bytes"));
+        }
+        return Err(err);
+    }
+    if reader.bytes == 0 {
+        drop_object(&store, name).await;
+        return Err(format!("object {name} must hold 1 to {limit} bytes"));
+    }
+    let written = object::Written {
+        bytes: reader.bytes,
+        sha256: HEXLOWER.encode(&reader.sha256.finalize()),
+    };
+    let info = store
+        .info(name)
+        .await
+        .map_err(|e| format!("read object {name} in {target}: {e}"))?;
+    let expected = Expected {
+        bytes: written.bytes,
+        sha256: &written.sha256,
+    };
+    if !holds_expected(&info, name, expected) {
+        drop_object(&store, name).await;
+        return Err(format!(
+            "stored object {name} in {target} does not match the uploaded size and digest"
+        ));
+    }
+    Ok(written)
+}
+
 pub async fn put_in(
     nats: &async_nats::Client,
     prefix: &str,
@@ -354,11 +469,138 @@ fn written_by_node(
     Ok(())
 }
 
+/// Why [`take_verified_node_object`] rejected an object from a node's out-bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TakeVerifiedError {
+    /// The object was not found in the node's out-bucket or could not be read.
+    Unavailable(String),
+    /// The object metadata failed node-ownership validation or exceeded the allowed transfer limit.
+    Refused(String),
+    /// The object's recorded or actual byte length or SHA-256 digest did not match `expected`.
+    Mismatch(String),
+}
+
+impl std::fmt::Display for TakeVerifiedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(msg) | Self::Refused(msg) | Self::Mismatch(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for TakeVerifiedError {}
+
+/// Takes one bounded object from the authenticated source node's out-bucket, verifying ownership metadata,
+/// exact byte length, and actual SHA-256 digest of the downloaded bytes. Always deletes the object from the
+/// out-bucket, even when verification fails.
+pub async fn take_verified_node_object(
+    state: &AppState,
+    node: &str,
+    name: &str,
+    expected: Expected<'_>,
+    limit: u64,
+) -> Result<Vec<u8>, TakeVerifiedError> {
+    use data_encoding::HEXLOWER;
+    use sha2::{Digest as _, Sha256};
+    use tokio::io::AsyncReadExt as _;
+
+    if !object::is_out_name(name) {
+        return Err(TakeVerifiedError::Refused(format!(
+            "object name {name} is not one valid subject token"
+        )));
+    }
+    if expected.bytes == 0 || expected.bytes > limit {
+        return Err(TakeVerifiedError::Refused(format!(
+            "expected object size {} must be within 1..={limit}",
+            expected.bytes
+        )));
+    }
+    if expected.sha256.len() != 64
+        || !expected
+            .sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(TakeVerifiedError::Refused(
+            "expected SHA-256 must be 64 lowercase hexadecimal characters".into(),
+        ));
+    }
+
+    let source = object::out_bucket(&state.subject_prefix, node);
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if let Some(agent) = state.bus.agent() {
+        let Some(bytes) = agent.take_object(&source, name) else {
+            return Err(TakeVerifiedError::Unavailable(format!(
+                "object {name} is missing from {source}"
+            )));
+        };
+        agent.object_moved(format!("{source} -> taken: {name}"));
+        if bytes.len() as u64 > limit {
+            return Err(TakeVerifiedError::Refused(
+                "the node's object exceeds the transfer limit".into(),
+            ));
+        }
+        let actual_sha = HEXLOWER.encode(&Sha256::digest(&bytes));
+        if bytes.len() as u64 != expected.bytes
+            || !crate::api::constant_time_eq(actual_sha.as_bytes(), expected.sha256.as_bytes())
+        {
+            return Err(TakeVerifiedError::Mismatch(format!(
+                "object {name} in {source} did not match expected size/digest"
+            )));
+        }
+        return Ok(bytes);
+    }
+
+    let store = bucket(&state.nats, source.clone())
+        .await
+        .map_err(TakeVerifiedError::Unavailable)?;
+    let info = store
+        .info(name)
+        .await
+        .map_err(|error| TakeVerifiedError::Unavailable(format!("read object {name}: {error}")))?;
+    let result = async {
+        written_by_node(&info, &source, name).map_err(TakeVerifiedError::Refused)?;
+        if info.size as u64 > limit {
+            return Err(TakeVerifiedError::Refused(
+                "the node's object exceeds the transfer limit".into(),
+            ));
+        }
+        if !holds_expected(&info, name, expected) {
+            return Err(TakeVerifiedError::Mismatch(format!(
+                "object {name} in {source} metadata did not match expected size/digest"
+            )));
+        }
+        let mut bytes = Vec::new();
+        let reader = store
+            .get(name)
+            .await
+            .map_err(|error| TakeVerifiedError::Unavailable(error.to_string()))?;
+        reader
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| TakeVerifiedError::Unavailable(error.to_string()))?;
+        let actual_sha = HEXLOWER.encode(&Sha256::digest(&bytes));
+        if bytes.len() as u64 != expected.bytes
+            || !crate::api::constant_time_eq(actual_sha.as_bytes(), expected.sha256.as_bytes())
+        {
+            return Err(TakeVerifiedError::Mismatch(format!(
+                "object {name} in {source} bytes did not match expected size/digest"
+            )));
+        }
+        Ok(bytes)
+    }
+    .await;
+    drop_object(&store, name).await;
+    result
+}
+
 /// Deletes object `name` from `place`; a failure is only logged, as the object leaves after [`MAX_AGE`] anyway.
 pub async fn delete(state: &AppState, place: Place<'_>, name: &str) {
     let source = place.bucket(&state.subject_prefix);
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
+        agent.delete_object(&source, name);
         agent.object_moved(format!("{source} -> deleted: {name}"));
         return;
     }

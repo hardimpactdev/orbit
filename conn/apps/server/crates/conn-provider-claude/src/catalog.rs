@@ -142,6 +142,70 @@ impl CustomModels {
             selection,
         )
     }
+
+    /// Why `selection` names an effort its model does not offer, or `None`. [`Self::compile`]
+    /// would run such an effort at the model's default. The model resolves as `compile`
+    /// resolves it. Nothing is refused without an explicit effort, or for a model that has no
+    /// known effort list (unresolved, custom without capabilities, no effort selector).
+    pub(crate) fn unsupported_effort(
+        &self,
+        selection: &Value,
+        manifest: &conn_provider::LiveManifest,
+    ) -> Option<String> {
+        let requested = selection["model"].as_str().unwrap_or("default").trim();
+        let selections = selection["options"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let effort = raw_option(selections, "effort")?.as_str()?.trim();
+        if effort.is_empty() {
+            return None;
+        }
+        let custom_only = self
+            .slugs()
+            .any(|slug| slug.eq_ignore_ascii_case(requested))
+            && !current_provider_models(manifest, 0)
+                .iter()
+                .any(|m| m["slug"] == requested);
+        let catalog;
+        let (slug, caps) = if custom_only {
+            let custom = self.0.iter().find(|m| m.slug == requested)?;
+            (custom.slug.as_str(), custom.capabilities.as_ref()?)
+        } else {
+            catalog = selection_catalog(manifest);
+            let models = catalog["providerModels"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let entry = catalog_model(models, requested)?;
+            (entry["slug"].as_str()?, &entry["capabilities"])
+        };
+        let descriptors = caps["optionDescriptors"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let offered: Vec<&str> = descriptors
+            .iter()
+            .find(|d| d["id"] == "effort" && d["type"] == "select")?["options"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(|o| o["id"].as_str())
+            .collect();
+        let legacy_ultracode = effort == "ultracode"
+            && descriptors
+                .iter()
+                .any(|d| d["id"] == "ultracode" && d["type"] == "boolean");
+        if offered.is_empty() || offered.contains(&effort) || legacy_ultracode {
+            return None;
+        }
+        let named = if requested == slug {
+            format!("`{slug}`")
+        } else {
+            format!("`{slug}` (requested as `{requested}`)")
+        };
+        Some(format!(
+            "Claude model {named} does not offer effort `{effort}`. Choose one of: {}.",
+            offered.join(", ")
+        ))
+    }
 }
 
 /// Catalog entries for turn mapping. Runtime fields stay private to the adapter.
@@ -489,14 +553,16 @@ pub fn provider_models() -> Vec<Value> {
 /// Compiles a contract `ModelSelection` (as JSON) against the catalog the picker shows
 /// ([`current`]): the accepted manifest's, else the bundled one.
 pub fn compile(selection: &Value, manifest: &conn_provider::LiveManifest) -> Compiled {
-    match manifest
+    compile_resolved(&selection_catalog(manifest), selection)
+}
+
+/// The catalog selections compile against: the accepted manifest's, else the bundled one.
+fn selection_catalog(manifest: &conn_provider::LiveManifest) -> Value {
+    manifest
         .provider_catalog("claudeAgent")
         .flatten()
         .and_then(|section| resolve(&section, 0))
-    {
-        Some(resolved) => compile_resolved(&resolved, selection),
-        None => compile_resolved(&catalog_json(), selection),
-    }
+        .unwrap_or_else(catalog_json)
 }
 
 /// Outside the catalog: a known effort level passes, no option descriptors apply, and an

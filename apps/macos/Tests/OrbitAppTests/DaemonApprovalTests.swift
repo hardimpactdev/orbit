@@ -58,6 +58,7 @@ private func sampleStatus() throws -> AgentStatus {
     let result = try await OrbitState.readyDaemon(
         status: { expected },
         externalInstalled: { false },
+        registrationEligibility: { .eligible },
         approveBundledDaemon: { approvals += 1 }
     )
     #expect(result == expected)
@@ -76,6 +77,7 @@ private func sampleStatus() throws -> AgentStatus {
             return expected
         },
         externalInstalled: { true },
+        registrationEligibility: { Issue.record("managed install consulted eligibility"); return .eligible },
         approveBundledDaemon: { approvals += 1 },
         timeout: .seconds(2),
         pollInterval: .milliseconds(5)
@@ -87,6 +89,7 @@ private func sampleStatus() throws -> AgentStatus {
         _ = try await OrbitState.readyDaemon(
             status: { throw AgentClientError.socketUnavailable("/var/run/orbit-agent.sock") },
             externalInstalled: { true },
+            registrationEligibility: { Issue.record("managed install consulted eligibility"); return .eligible },
             approveBundledDaemon: { approvals += 1 },
             timeout: .milliseconds(50),
             pollInterval: .milliseconds(5)
@@ -110,6 +113,7 @@ private func sampleStatus() throws -> AgentStatus {
             return expected
         },
         externalInstalled: { false },
+        registrationEligibility: { .eligible },
         approveBundledDaemon: { approvals += 1 },
         timeout: .seconds(2),
         pollInterval: .milliseconds(5)

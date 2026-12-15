@@ -17,6 +17,15 @@ use uuid::Uuid;
 
 use super::{Encrypted, Operation, Result, encrypt, sql, time, ts};
 
+/// Whether `key` is a valid Orbit `Idempotency-Key` (1 to 128 ASCII chars from `A-Za-z0-9._:-`).
+#[must_use]
+pub fn is_valid_key(key: &str) -> bool {
+    (1..=128).contains(&key.len())
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
 /// A pending receipt for a synchronous Cluster command.
 #[derive(Clone)]
 pub struct ClusterKey {
