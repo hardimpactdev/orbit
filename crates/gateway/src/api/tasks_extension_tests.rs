@@ -2267,6 +2267,9 @@ mod publish;
 #[path = "tasks_runner_tests.rs"]
 mod runner;
 
+#[path = "tasks_project_conversion_tests.rs"]
+mod project_conversion;
+
 #[path = "tasks_vm_queue_tests.rs"]
 mod vm_queue;
 
