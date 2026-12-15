@@ -120,7 +120,7 @@ pub(crate) struct SigningUser {
     pub(crate) home: PathBuf,
 }
 
-fn current_effective_uid() -> u32 {
+pub(crate) fn current_effective_uid() -> u32 {
     // SAFETY: `geteuid` is always safe to call and has no preconditions.
     unsafe { libc::geteuid() }
 }
@@ -466,7 +466,7 @@ fn fstatat_nofollow(dir_fd: BorrowedFd<'_>, name: &str) -> io::Result<libc::stat
     fstatat_nofollow_cstr(dir_fd, &c_name)
 }
 
-fn fchmod_fd(fd: BorrowedFd<'_>, mode: u32) -> io::Result<()> {
+pub(crate) fn fchmod_fd(fd: BorrowedFd<'_>, mode: u32) -> io::Result<()> {
     #[allow(clippy::unnecessary_cast)]
     let raw_mode = mode as libc::mode_t;
     // SAFETY: `fd` is a valid borrowed file descriptor.
@@ -490,7 +490,7 @@ fn fchown_fd(fd: BorrowedFd<'_>, uid: Option<u32>, gid: Option<u32>) -> io::Resu
     }
 }
 
-fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
+pub(crate) fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
     use std::os::unix::ffi::OsStrExt as _;
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
@@ -544,7 +544,7 @@ fn open_child_dir_nofollow_cstr(
     Ok(fd)
 }
 
-fn open_child_dir_nofollow(
+pub(crate) fn open_child_dir_nofollow(
     parent_fd: BorrowedFd<'_>,
     name: &str,
     expected_uid: Option<u32>,
@@ -569,7 +569,7 @@ fn mkdir_and_open_child_dir(
     open_child_dir_nofollow_cstr(parent_fd, &c_name, None)
 }
 
-fn open_child_file_nofollow(
+pub(crate) fn open_child_file_nofollow(
     parent_fd: BorrowedFd<'_>,
     name: &str,
     expected_uid: Option<u32>,
@@ -786,19 +786,19 @@ fn run_cleanup_as_user(user: &SigningUser, tool: &str, args: &[&str]) {
 /// In production builds, the service must run as actual effective UID 0 with a distinct non-root
 /// `signing_user`, and root never performs writes, copies, `chmod`, or recursive deletes inside
 /// `user/` or `tmp/`. Unprivileged filesystem simulation exists only under `#[cfg(test)]`.
-struct SigningScratch {
-    root_path: PathBuf,
+pub(crate) struct SigningScratch {
+    pub(crate) root_path: PathBuf,
     root_fd: OwnedFd,
     in_dir: PathBuf,
     in_fd: OwnedFd,
-    user_dir: PathBuf,
+    pub(crate) user_dir: PathBuf,
     user_fd: OwnedFd,
-    tmp_dir: PathBuf,
+    pub(crate) tmp_dir: PathBuf,
     tmp_fd: OwnedFd,
     in_zip: PathBuf,
     sealed_out_zip: PathBuf,
-    work_dir: PathBuf,
-    out_dir: PathBuf,
+    pub(crate) work_dir: PathBuf,
+    pub(crate) out_dir: PathBuf,
     out_zip: PathBuf,
     verify_dir: PathBuf,
     compare_dir: PathBuf,
@@ -810,7 +810,7 @@ struct SigningScratch {
 impl SigningScratch {
     /// Creates a production root-owned scratch hierarchy, enforcing actual effective UID 0 and a
     /// distinct non-root `signing_user`.
-    fn new(signing_user: SigningUser) -> Result<Self, String> {
+    pub(crate) fn new(signing_user: SigningUser) -> Result<Self, String> {
         if current_effective_uid() != 0 {
             return Err(
                 "signing workspace requires root effective uid 0; refusing non-root scratch creation"
@@ -829,7 +829,7 @@ impl SigningScratch {
     }
 
     #[cfg(test)]
-    fn new_simulated(signing_user: SigningUser) -> Result<Self, String> {
+    pub(crate) fn new_simulated(signing_user: SigningUser) -> Result<Self, String> {
         if signing_user.uid == 0 {
             return Err("signing user must be non-root".to_owned());
         }
@@ -942,16 +942,16 @@ impl SigningScratch {
         }
     }
 
-    fn in_file_path(&self, name: &str) -> PathBuf {
+    pub(crate) fn in_file_path(&self, name: &str) -> PathBuf {
         self.in_dir.join(name)
     }
 
-    fn create_in_file(&self, name: &str) -> Result<File, String> {
+    pub(crate) fn create_in_file(&self, name: &str) -> Result<File, String> {
         create_new_file_at(self.in_fd.as_fd(), name, 0o600)
             .map_err(|_| "failed to create immutable workspace file".to_owned())
     }
 
-    fn seal_in_file_fd(&self, file: &File) -> Result<(), String> {
+    pub(crate) fn seal_in_file_fd(&self, file: &File) -> Result<(), String> {
         file.sync_all()
             .map_err(|_| "failed to sync immutable workspace file".to_owned())?;
         #[cfg(not(test))]
@@ -977,18 +977,18 @@ impl SigningScratch {
         }
     }
 
-    fn seal_in_file(&self, name: &str) -> Result<(), String> {
+    pub(crate) fn seal_in_file(&self, name: &str) -> Result<(), String> {
         let (file, _) = open_child_file_nofollow(self.in_fd.as_fd(), name, None, true)
             .map_err(|_| "failed to open staged input file for sealing".to_owned())?;
         self.seal_in_file_fd(&file)
     }
 
-    fn open_in_file(&self, name: &str) -> Result<(File, libc::stat), String> {
+    pub(crate) fn open_in_file(&self, name: &str) -> Result<(File, libc::stat), String> {
         open_child_file_nofollow(self.in_fd.as_fd(), name, None, true)
             .map_err(|_| "failed to open immutable workspace file".to_owned())
     }
 
-    fn read_in_file(&self, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+    pub(crate) fn read_in_file(&self, name: &str, limit: u64) -> Result<Vec<u8>, String> {
         let (file, st) = self.open_in_file(name)?;
         read_bounded_file(file, &st, limit)
     }
@@ -1021,7 +1021,7 @@ impl SigningScratch {
 
     /// Streams one regular, non-symlink, single-link, user-owned file from `user/` into an
     /// immutable root-owned file under `in/`, returning `(bytes, sha256_hex)`.
-    fn seal_user_file_to_in(
+    pub(crate) fn seal_user_file_to_in(
         &self,
         rel_components: &[&str],
         in_name: &str,
@@ -2036,7 +2036,7 @@ fn hash_and_inspect_reader<R: io::Read>(
 
 /// Thin 64-bit little-endian arm64 Mach-O (`MH_MAGIC_64` + `CPU_TYPE_ARM64`), matching Station's
 /// `release-lib.mjs` `isArm64MachO`.
-fn is_arm64_macho(bytes: &[u8]) -> bool {
+pub(crate) fn is_arm64_macho(bytes: &[u8]) -> bool {
     bytes.len() >= 8
         && u32_le(bytes, 0) == Some(0xfeed_facf)
         && u32_le(bytes, 4) == Some(0x0100_000c)
@@ -2535,7 +2535,7 @@ fn scan_user_extracted_binary(
     })
 }
 
-fn is_macho_header(bytes: &[u8]) -> bool {
+pub(crate) fn is_macho_header(bytes: &[u8]) -> bool {
     if bytes.len() < 4 {
         return false;
     }
@@ -3178,7 +3178,9 @@ fn verify_signed_executables(
 
 /// Parses top-level `<key>...</key><string>...</string>` pairs from an XML property list while
 /// safely skipping nested `<dict>`/`<array>` values (such as `CFBundleURLTypes`).
-fn parse_top_level_plist_strings(xml: &str) -> Result<BTreeMap<String, String>, ActionError> {
+pub(crate) fn parse_top_level_plist_strings(
+    xml: &str,
+) -> Result<BTreeMap<String, String>, ActionError> {
     let mut s = xml.trim();
     let Some(plist_start) = s.find("<plist") else {
         return Err(ActionError::coded(
@@ -3641,7 +3643,7 @@ struct ToolContext<'a> {
 
 /// Detects macOS Security.framework non-interactive Keychain refusal patterns in captured tool
 /// output without exposing the raw tool text in errors or logs.
-fn is_keychain_interaction_refused(out: &ToolOutput) -> bool {
+pub(crate) fn is_keychain_interaction_refused(out: &ToolOutput) -> bool {
     let check = |text: &str| {
         let lower = text.to_ascii_lowercase();
         lower.contains("errsecinteractionnotallowed")
@@ -3750,7 +3752,7 @@ fn verify_signed_target(
 }
 
 /// Checks whether this signing order has been cancelled via `operation.cancel` or expired.
-fn check_not_fenced(controls: &RunControls) -> Result<(), ActionError> {
+pub(crate) fn check_not_fenced(controls: &RunControls) -> Result<(), ActionError> {
     if controls
         .cancel
         .as_ref()
@@ -4528,7 +4530,7 @@ fn run_binary_sign_body(
 }
 
 /// Strips control characters and caps untrusted labels included in diagnostics.
-fn bounded_label(raw: &str, max_bytes: usize) -> String {
+pub(crate) fn bounded_label(raw: &str, max_bytes: usize) -> String {
     let clean: String = raw
         .chars()
         .map(|ch| if ch.is_control() { '?' } else { ch })
@@ -4537,7 +4539,7 @@ fn bounded_label(raw: &str, max_bytes: usize) -> String {
 }
 
 /// Sanitizes and strictly bounds any error message leaving `macos.app_sign`.
-fn sanitize_error(err: ActionError) -> ActionError {
+pub(crate) fn sanitize_error(err: ActionError) -> ActionError {
     err.map_message(|text| {
         let redacted = orbit_redact::redact_credentials(&text);
         let single_line: String = redacted
@@ -4573,7 +4575,7 @@ fn path_str<'a>(path: &'a Path, code: &'static str) -> Result<&'a str, ActionErr
         .ok_or_else(|| ActionError::coded(code, "workspace path is not valid UTF-8"))
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         use std::fmt::Write as _;
@@ -4582,7 +4584,7 @@ fn hex_digest(bytes: &[u8]) -> String {
     out
 }
 
-fn u32_le(buf: &[u8], offset: usize) -> Option<u32> {
+pub(crate) fn u32_le(buf: &[u8], offset: usize) -> Option<u32> {
     let slice = buf.get(offset..offset + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
@@ -4592,7 +4594,7 @@ fn u32_be(buf: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn u64_le(buf: &[u8], offset: usize) -> Option<u64> {
+pub(crate) fn u64_le(buf: &[u8], offset: usize) -> Option<u64> {
     let slice = buf.get(offset..offset + 8)?;
     Some(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
