@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::{
     SLUG, paused,
-    policy::{Approvals, Profile},
+    policy::{Approvals, Profile, WebApproval},
     provider::Policy,
     stale, storage,
 };
@@ -24,6 +24,7 @@ pub(super) struct Selection {
     pub id: String,
     pub profile: Profile,
     pub approvals: Option<Approvals>,
+    pub web_approval: WebApproval,
 }
 
 fn missing() -> Refusal {
@@ -209,12 +210,23 @@ pub(super) async fn pending(node: String, id: String) -> HostResult<(Selection, 
             id,
             profile,
             approvals: None,
+            web_approval: WebApproval::Unrecorded,
         },
         row.try_get(1).map_err(storage)?,
     ))
 }
 
-pub(super) async fn own(s: &Selection, generation: &str, approvals: &Approvals) -> HostResult<()> {
+pub(super) async fn own(
+    s: &Selection,
+    generation: &str,
+    approvals: &Approvals,
+    web_approval: WebApproval,
+) -> HostResult<()> {
+    let public_web = match web_approval {
+        WebApproval::Public => 1i64,
+        WebApproval::Private => 0i64,
+        WebApproval::Unrecorded => return Err(stale()),
+    };
     orbit_extension::transaction(storage, async {
         let consumed = sql("DELETE FROM upcloud_previews WHERE node=?1 AND nonce=?2 AND expires>unixepoch()
             AND EXISTS (SELECT 1 FROM upcloud_settings WHERE manage AND generation=?3)")
@@ -239,8 +251,8 @@ pub(super) async fn own(s: &Selection, generation: &str, approvals: &Approvals) 
             return Err(Refusal::conflict("upcloud.bound", "Deselect the existing Node binding first."));
         }
         sql(
-            "INSERT INTO upcloud_firewalls(node,uuid,selection,profile,approvals,status) VALUES (?1,?2,?3,?4,?5,'pending')
-            ON CONFLICT(node) DO UPDATE SET selection=excluded.selection,profile=excluded.profile,approvals=excluded.approvals,status='pending',
+            "INSERT INTO upcloud_firewalls(node,uuid,selection,profile,approvals,public_web,status) VALUES (?1,?2,?3,?4,?5,?6,'pending')
+            ON CONFLICT(node) DO UPDATE SET selection=excluded.selection,profile=excluded.profile,approvals=excluded.approvals,public_web=excluded.public_web,status='pending',
             last_error=NULL,checked_at=NULL,submitted_at=NULL,staged_hub=NULL,staged_at=NULL",
         )
         .map_err(storage)?
@@ -249,6 +261,7 @@ pub(super) async fn own(s: &Selection, generation: &str, approvals: &Approvals) 
         .bind(&s.id)
         .bind(json!(s.profile).to_string())
         .bind(json!(approvals).to_string())
+        .bind(public_web)
         .statement()
         .await
         .map_err(storage)?;
@@ -258,21 +271,38 @@ pub(super) async fn own(s: &Selection, generation: &str, approvals: &Approvals) 
 }
 
 pub(super) async fn selected(node: Option<&str>) -> laravel::Result<Vec<Selection>> {
-    sql("SELECT node,selection,profile,approvals FROM upcloud_firewalls WHERE (?1 IS NULL OR node=?1)
+    sql("SELECT node,selection,profile,approvals,public_web FROM upcloud_firewalls WHERE (?1 IS NULL OR node=?1)
         AND EXISTS(SELECT 1 FROM upcloud_settings WHERE manage)")?
     .bind(node)
     .select()
     .await?
     .iter()
     .map(|r| {
+        let web_approval = match r.try_get::<Option<i64>>(4)? {
+            Some(1) => WebApproval::Public,
+            Some(0) => WebApproval::Private,
+            None => WebApproval::Unrecorded,
+            Some(_) => return Err(laravel::Error::msg("invalid UpCloud public_web flag")),
+        };
         Ok(Selection {
             node: r.try_get(0)?,
             id: r.try_get(1)?,
             profile: serde_json::from_str(&r.try_get::<String>(2)?).map_err(|_| laravel::Error::msg("invalid UpCloud profile"))?,
             approvals: Some(serde_json::from_str(&r.try_get::<String>(3)?).map_err(|_| laravel::Error::msg("invalid UpCloud approvals"))?),
+            web_approval,
         })
     })
     .collect()
+}
+
+pub(super) async fn lock_private_web(s: &Selection) -> HostResult<()> {
+    sql("UPDATE upcloud_firewalls SET public_web=0 WHERE selection=?1 AND (public_web IS NULL OR public_web!=0)")
+        .map_err(storage)?
+        .bind(&s.id)
+        .statement()
+        .await
+        .map_err(storage)?;
+    Ok(())
 }
 
 pub(super) async fn guard(s: &Selection, generation: &str) -> HostResult<()> {

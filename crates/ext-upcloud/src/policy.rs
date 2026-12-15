@@ -33,6 +33,25 @@ use crate::{
     storage,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PublicExposure {
+    None,
+    Ingress,
+    DirectRoutes,
+}
+
+/// Whether an existing selection approved opening public web ports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WebApproval {
+    /// Preview, unconsumed selection, or pre-migration row.
+    Unrecorded,
+    /// Approved with no public web ports; refuses silent broadening.
+    Private,
+    /// Approved with public web ports.
+    Public,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Profile {
@@ -46,9 +65,9 @@ pub(super) struct Profile {
     public_allow_ids: BTreeSet<i64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Web {
+pub(super) struct Web {
     http: NonZeroU16,
     https: NonZeroU16,
     quic: bool,
@@ -128,10 +147,21 @@ pub(super) struct Scope {
 pub(super) struct HostPolicy {
     pub node: Node,
     pub hub: SocketAddr,
+    pub exposure: PublicExposure,
     operators: Vec<(Rule, Option<IpNet>)>,
     web: Option<Web>,
     ssh: u16,
     tunnel: IpNet,
+}
+
+impl HostPolicy {
+    pub(super) fn web_approval(&self) -> WebApproval {
+        if self.web.is_some() {
+            WebApproval::Public
+        } else {
+            WebApproval::Private
+        }
+    }
 }
 
 pub(super) fn vpn_error() -> Refusal {
@@ -222,7 +252,103 @@ async fn peer_endpoint(
     Ok(socket)
 }
 
-pub(super) async fn observe(name: &str, profile: &Profile) -> HostResult<HostPolicy> {
+pub(super) fn resolve_web(
+    mode: PolicyMode,
+    exposure: PublicExposure,
+    ports: NodePorts,
+    profile_web: Option<&Web>,
+    approved: WebApproval,
+) -> HostResult<Option<Web>> {
+    let web = match (mode, exposure, profile_web) {
+        (PolicyMode::Enforce, PublicExposure::Ingress, None) => Some(Web {
+            http: NonZeroU16::new(ports.http).ok_or_else(unsafe_plan)?,
+            https: NonZeroU16::new(ports.https).ok_or_else(unsafe_plan)?,
+            quic: true,
+        }),
+        (
+            PolicyMode::Coexist | PolicyMode::Enforce,
+            PublicExposure::Ingress | PublicExposure::DirectRoutes,
+            Some(w),
+        ) if w.http.get() == ports.http && w.https.get() == ports.https => Some(*w),
+        (_, PublicExposure::None, None) => None,
+        _ => return Err(unsafe_plan()),
+    };
+    if web.is_some() && approved == WebApproval::Private {
+        return Err(unsafe_plan());
+    }
+    if web.as_ref().is_some_and(|w| {
+        w.http == w.https
+            || [w.http.get(), w.https.get()]
+                .iter()
+                .any(|p| [22, ports.ssh].contains(p))
+    }) {
+        return Err(unsafe_plan());
+    }
+    Ok(web)
+}
+
+async fn observe_exposure(
+    name: &str,
+    node: &Node,
+    observed: &orbit_proto::state::NodeState,
+) -> HostResult<PublicExposure> {
+    let caddy_role = |s: &str| matches!(s, "app-dev" | "app-prod" | "ingress" | "websocket");
+    let has_caddy = node.roles.iter().any(|r| caddy_role(&r.role));
+    let has_ingress = node.roles.iter().any(|r| r.role == "ingress");
+    if node
+        .roles
+        .iter()
+        .filter(|r| caddy_role(&r.role))
+        .any(|r| !observed.roles.contains_key(&r.role))
+        || observed
+            .roles
+            .keys()
+            .any(|role| caddy_role(role) && !node.roles.iter().any(|r| r.role == *role))
+        || observed
+            .roles
+            .iter()
+            .any(|(role, state)| caddy_role(role) && !state.in_sync())
+    {
+        return Err(host_error());
+    }
+    let ingress_relocating = db::routes::ingress_leaving(name).await.map_err(storage)?
+        || !db::routes::staged_ingress_routes(name)
+            .await
+            .map_err(storage)?
+            .is_empty();
+    if ingress_relocating {
+        return Err(host_error());
+    }
+    if has_ingress {
+        return Ok(PublicExposure::Ingress);
+    }
+    let node_routes = db::routes::on_node(name).await.map_err(storage)?;
+    let public_route_in_flight = node_routes
+        .iter()
+        .any(|r| r.publication == "public" && matches!(r.status.as_str(), "pending" | "removing"))
+        || db::routes::public_operation_running(name)
+            .await
+            .map_err(storage)?;
+    if public_route_in_flight {
+        return Err(host_error());
+    }
+    if node_routes
+        .iter()
+        .any(|r| r.publication == "public" && r.status == "active")
+    {
+        if !has_caddy {
+            return Err(host_error());
+        }
+        return Ok(PublicExposure::DirectRoutes);
+    }
+    Ok(PublicExposure::None)
+}
+
+pub(super) async fn observe(
+    name: &str,
+    profile: &Profile,
+    approved: WebApproval,
+) -> HostResult<HostPolicy> {
     let node = db::get_node(name)
         .await
         .map_err(storage)?
@@ -272,50 +398,8 @@ pub(super) async fn observe(name: &str, profile: &Profile) -> HostResult<HostPol
         &rules::node_add_input(name).await.map_err(storage)?,
         &node.settings,
     );
-    let web_role = |s: &str| matches!(s, "app-dev" | "app-prod" | "ingress" | "websocket");
-    let serves = node.roles.iter().any(|r| web_role(&r.role));
-    if node
-        .roles
-        .iter()
-        .filter(|r| web_role(&r.role))
-        .any(|r| !observed.roles.contains_key(&r.role))
-        || observed
-            .roles
-            .keys()
-            .any(|name| web_role(name) && !node.roles.iter().any(|r| r.role == *name))
-        || observed
-            .roles
-            .iter()
-            .any(|(name, role)| web_role(name) && !role.in_sync())
-    {
-        return Err(host_error());
-    }
-    let web = match (fw.mode, serves, &profile.web) {
-        (PolicyMode::Enforce, true, None) => Some(Web {
-            http: NonZeroU16::new(ports.http).ok_or_else(unsafe_plan)?,
-            https: NonZeroU16::new(ports.https).ok_or_else(unsafe_plan)?,
-            quic: true,
-        }),
-        (PolicyMode::Coexist, true, Some(w))
-            if w.http.get() == ports.http && w.https.get() == ports.https =>
-        {
-            Some(Web {
-                http: w.http,
-                https: w.https,
-                quic: w.quic,
-            })
-        }
-        (_, false, None) => None,
-        _ => return Err(unsafe_plan()),
-    };
-    if web.as_ref().is_some_and(|w| {
-        w.http == w.https
-            || [w.http.get(), w.https.get()]
-                .iter()
-                .any(|p| [22, ports.ssh].contains(p))
-    }) {
-        return Err(unsafe_plan());
-    }
+    let exposure = observe_exposure(name, &node, &observed).await?;
+    let web = resolve_web(fw.mode, exposure, ports, profile.web.as_ref(), approved)?;
     let report = operations::call(&state, name, &FirewallList {})
         .await
         .map_err(|_| host_error())?;
@@ -330,6 +414,7 @@ pub(super) async fn observe(name: &str, profile: &Profile) -> HostResult<HostPol
     Ok(HostPolicy {
         node,
         hub,
+        exposure,
         operators: public_operators(operators, tunnel)?,
         web,
         ssh: ports.ssh,
@@ -593,5 +678,204 @@ impl HostPolicy {
             return Err(unsafe_plan());
         }
         Ok(Policy::desired(chain))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ports(http: u16, https: u16) -> NodePorts {
+        NodePorts {
+            http,
+            https,
+            ..NodePorts::default()
+        }
+    }
+
+    fn web_tcp(http: u16, https: u16) -> Web {
+        Web {
+            http: NonZeroU16::new(http).expect("non-zero HTTP port"),
+            https: NonZeroU16::new(https).expect("non-zero HTTPS port"),
+            quic: false,
+        }
+    }
+
+    fn web_quic(http: u16, https: u16) -> Web {
+        Web {
+            http: NonZeroU16::new(http).expect("non-zero HTTP port"),
+            https: NonZeroU16::new(https).expect("non-zero HTTPS port"),
+            quic: true,
+        }
+    }
+
+    #[test]
+    fn private_exposure_omits_web_ports_and_refuses_explicit_web_overrides() {
+        for (mode, p) in [
+            (PolicyMode::Enforce, ports(8480, 8443)),
+            (PolicyMode::Enforce, ports(8480, 9443)),
+            (PolicyMode::Coexist, ports(8480, 8443)),
+        ] {
+            for approval in [
+                WebApproval::Unrecorded,
+                WebApproval::Private,
+                WebApproval::Public,
+            ] {
+                assert_eq!(
+                    resolve_web(mode, PublicExposure::None, p, None, approval).unwrap(),
+                    None,
+                    "mode={mode:?} ports={p:?} approval={approval:?}"
+                );
+            }
+            let override_web = web_tcp(p.http, p.https);
+            let err = resolve_web(
+                mode,
+                PublicExposure::None,
+                p,
+                Some(&override_web),
+                WebApproval::Unrecorded,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "upcloud.unsafe");
+        }
+    }
+
+    #[test]
+    fn ingress_preserves_coexist_and_enforce_and_blocks_private_broadening() {
+        let p = ports(80, 443);
+        let coexist_web = web_tcp(80, 443);
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Coexist,
+                PublicExposure::Ingress,
+                p,
+                Some(&coexist_web),
+                WebApproval::Unrecorded,
+            )
+            .unwrap(),
+            Some(coexist_web)
+        );
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Coexist,
+                PublicExposure::Ingress,
+                p,
+                None,
+                WebApproval::Unrecorded,
+            )
+            .unwrap_err()
+            .code,
+            "upcloud.unsafe"
+        );
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Enforce,
+                PublicExposure::Ingress,
+                p,
+                None,
+                WebApproval::Unrecorded,
+            )
+            .unwrap(),
+            Some(web_quic(80, 443))
+        );
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Enforce,
+                PublicExposure::Ingress,
+                p,
+                Some(&coexist_web),
+                WebApproval::Public,
+            )
+            .unwrap(),
+            Some(coexist_web)
+        );
+        // Previously private selection must refuse silent broadening when ingress is added.
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Enforce,
+                PublicExposure::Ingress,
+                p,
+                None,
+                WebApproval::Private,
+            )
+            .unwrap_err()
+            .code,
+            "upcloud.unsafe"
+        );
+        // Mismatched ports and SSH collisions fail closed.
+        let wrong_ports = web_tcp(8480, 8443);
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Coexist,
+                PublicExposure::Ingress,
+                p,
+                Some(&wrong_ports),
+                WebApproval::Unrecorded,
+            )
+            .unwrap_err()
+            .code,
+            "upcloud.unsafe"
+        );
+        let ssh_collision = NodePorts {
+            ssh: 2222,
+            http: 2222,
+            https: 443,
+            ..NodePorts::default()
+        };
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Enforce,
+                PublicExposure::Ingress,
+                ssh_collision,
+                None,
+                WebApproval::Unrecorded,
+            )
+            .unwrap_err()
+            .code,
+            "upcloud.unsafe"
+        );
+    }
+
+    #[test]
+    fn direct_public_routes_require_explicit_web_approval_and_never_auto_open() {
+        let p = ports(80, 443);
+        let explicit = web_tcp(80, 443);
+        for mode in [PolicyMode::Enforce, PolicyMode::Coexist] {
+            assert_eq!(
+                resolve_web(
+                    mode,
+                    PublicExposure::DirectRoutes,
+                    p,
+                    None,
+                    WebApproval::Unrecorded,
+                )
+                .unwrap_err()
+                .code,
+                "upcloud.unsafe"
+            );
+            assert_eq!(
+                resolve_web(
+                    mode,
+                    PublicExposure::DirectRoutes,
+                    p,
+                    Some(&explicit),
+                    WebApproval::Unrecorded,
+                )
+                .unwrap(),
+                Some(explicit)
+            );
+            assert_eq!(
+                resolve_web(
+                    mode,
+                    PublicExposure::DirectRoutes,
+                    p,
+                    Some(&explicit),
+                    WebApproval::Private,
+                )
+                .unwrap_err()
+                .code,
+                "upcloud.unsafe"
+            );
+        }
     }
 }

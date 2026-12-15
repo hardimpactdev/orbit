@@ -68,6 +68,7 @@ pub(super) async fn preview(
         id: Uuid::new_v4().to_string(),
         profile: parse(&body)?,
         approvals: None,
+        web_approval: crate::policy::WebApproval::Unrecorded,
     };
     Ok(data(sync::preview(&*host, &s).await?))
 }
@@ -82,9 +83,9 @@ pub(super) struct Confirmation {
 
 pub(super) async fn select(host: Inject<dyn Host>, Path(node): Path<String>, body: Bytes) -> Reply {
     let confirmation: Confirmation = parse(&body)?;
-    let (s, fingerprint) = store::pending(node, confirmation.preview_id.to_string()).await?;
+    let (mut s, fingerprint) = store::pending(node, confirmation.preview_id.to_string()).await?;
     Ok(data(
-        sync::select(&*host, &s, &fingerprint, &confirmation).await?,
+        sync::select(&*host, &mut s, &fingerprint, &confirmation).await?,
     ))
 }
 

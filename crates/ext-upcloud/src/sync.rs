@@ -14,6 +14,7 @@ use crate::{
 struct Plan {
     inventory: Inventory,
     scope: policy::Scope,
+    web_approval: policy::WebApproval,
     before: Policy,
     desired: Policy,
     fingerprint: String,
@@ -21,7 +22,7 @@ struct Plan {
 
 async fn inspect(s: &Selection, c: &Credentials) -> HostResult<Plan> {
     s.profile.validate()?;
-    let host = policy::observe(&s.node, &s.profile).await?;
+    let host = policy::observe(&s.node, &s.profile, s.web_approval).await?;
     let read = provider::read(&c.token, &s.profile, &host.node).await;
     store::connection(
         &c.generation,
@@ -39,6 +40,7 @@ async fn inspect(s: &Selection, c: &Credentials) -> HostResult<Plan> {
     Ok(Plan {
         inventory,
         scope,
+        web_approval: host.web_approval(),
         before,
         desired,
         fingerprint,
@@ -65,6 +67,7 @@ fn fingerprint(
         host.node.wireguard_ip,
         host.hub,
         host.node.lan_ip,
+        host.exposure,
         inventory,
         before,
         desired
@@ -74,7 +77,7 @@ fn fingerprint(
 
 // Provider reads can be slow. Do not write after a concurrent role or operator change.
 async fn guard_write(s: &Selection, c: &Credentials, plan: &Plan) -> HostResult<()> {
-    let host = policy::observe(&s.node, &s.profile).await?;
+    let host = policy::observe(&s.node, &s.profile, s.web_approval).await?;
     let scope = host.scope(&s.profile, Some(&plan.scope.approvals))?;
     let desired = host.compile(&s.profile, &plan.inventory, &scope, store::staged(s).await?)?;
     if fingerprint(s, &scope, &host, &plan.inventory, &plan.before, &desired) != plan.fingerprint {
@@ -101,7 +104,7 @@ pub(super) async fn preview(host: &dyn Host, s: &Selection) -> HostResult<Value>
 
 pub(super) async fn select(
     host: &dyn Host,
-    s: &Selection,
+    s: &mut Selection,
     fingerprint: &str,
     confirmation: &crate::api::Confirmation,
 ) -> HostResult<Value> {
@@ -124,7 +127,8 @@ pub(super) async fn select(
             "Confirm full ownership of the existing UpCloud policy.",
         ));
     }
-    store::own(s, &c.generation, &plan.scope.approvals).await?;
+    store::own(s, &c.generation, &plan.scope.approvals, plan.web_approval).await?;
+    s.web_approval = plan.web_approval;
     reconcile(s, &c, Some(plan)).await.map_err(|error| {
         if error.code == "upcloud.paused" {
             error
@@ -175,6 +179,11 @@ async fn reconcile(s: &Selection, c: &Credentials, preview: Option<Plan>) -> Hos
         store::guard(s, &c.generation).await?;
         store::pending_allows(s, &plan.scope.pending).await?;
         if plan.before.matches(&plan.desired) {
+            if plan.web_approval == policy::WebApproval::Private
+                && s.web_approval != policy::WebApproval::Private
+            {
+                store::lock_private_web(s).await?;
+            }
             return store::status(s, "configuration_matches", None).await;
         }
         let change = store::snapshot(s, &plan.before, &plan.desired).await?;
@@ -186,6 +195,11 @@ async fn reconcile(s: &Selection, c: &Credentials, preview: Option<Plan>) -> Hos
         )
         .await?;
         applied?;
+        if plan.web_approval == policy::WebApproval::Private
+            && s.web_approval != policy::WebApproval::Private
+        {
+            store::lock_private_web(s).await?;
+        }
         store::status(s, "submitted", None).await
     }
     .await;
@@ -247,7 +261,7 @@ pub(super) async fn prepare_vpn(endpoint: Option<&str>, port: u16) -> HostResult
         let _hold = host.lock(SLUG, &s.profile.uuid).await?;
         let c = store::credentials().await?;
         store::guard(&s, &c.generation).await?;
-        let current = policy::observe(&s.node, &s.profile).await?;
+        let current = policy::observe(&s.node, &s.profile, s.web_approval).await?;
         if current.hub != next {
             store::stage(&s, next).await?;
             reconcile(&s, &c, None).await?;
