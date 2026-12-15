@@ -1,0 +1,6013 @@
+//! `macos.app_sign`: fail-closed macOS `.app` release signing on `mini`.
+//!
+//! Runs under the root system LaunchDaemon, requires a configured unprivileged `primary_user` who
+//! is the active logged-in GUI console user, and drops privileges via `/bin/launchctl asuser <uid>`
+//! and `/usr/bin/sudo -n -H -u #<uid> -- /usr/bin/env -i ...` before any untrusted archive
+//! handling or signing. Never shells out, never reads private keys, never modifies keychains or
+//! credentials, and removes its private scratch workspace on every exit path.
+//!
+//! ## Scope
+//!
+//! Agent Station (`ApprovedBundle::Station`) is the sole operable release signing target.
+//! Commander (`ApprovedBundle::ConnGpui`) is retained in the shared protocol schema to preserve
+//! unsigned packaging preparation, while release signing execution is explicitly refused pending
+//! owner decision because Commander's on-demand CEF framework is incompatible with hardened
+//! runtime under the current no-entitlements policy.
+//!
+//! ## Non-interactive Keychain and GUI session limits
+//!
+//! Entering `primary_user`'s session via `launchctl asuser <uid>` + `sudo -n` (verified against
+//! `/dev/console` and `/bin/launchctl managername == "Aqua"`) proves the subprocess runs inside
+//! `primary_user`'s live Aqua GUI bootstrap domain without interactive elevation, **but cannot by
+//! itself unlock a locked login keychain or grant private-key ACL access**. Because this agent
+//! never stores keychain passwords, never runs `security unlock-keychain`, and never alters
+//! keychain settings or key partition lists, headless signing on `mini` requires operator-prepared
+//! host state: `primary_user` must hold an active GUI login session with an unlocked login keychain
+//! whose Developer ID private key already allows non-interactive `/usr/bin/codesign` access.
+//!
+//! When that session or non-interactive Keychain access is unavailable, signing fails closed with
+//! `macos_signing.session_unavailable` (no interactive prompt when non-`Aqua` or on
+//! `errSecInteractionNotAllowed`, and a process-group `SIGKILL` at `SIGN_TOOL_TIMEOUT` if macOS
+//! blocks on a GUI prompt).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, CString};
+use std::fs::{self, File};
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use orbit_proto::ActionError;
+use orbit_proto::macos_signing::{
+    AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper, MAX_ARCHIVE_BYTES,
+    MAX_ARCHIVE_ENTRIES, MAX_EXTRACTED_BYTES, OutputObjectRef, SIGNING_HOST, Sha256Hex,
+    TRANSFER_TIMEOUT, TRUSTED_TEAM_ID, error_code,
+};
+use orbit_proto::object;
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+use zip::CompressionMethod;
+use zip::read::{ArchiveOffset, Config as ZipConfig, ZipArchive, ZipReadOptions};
+
+/// Fixed system tool paths on macOS. No `PATH` lookup, no shell, no scripts.
+pub(crate) const LAUNCHCTL_PATH: &str = "/bin/launchctl";
+pub(crate) const SUDO_PATH: &str = "/usr/bin/sudo";
+pub(crate) const ENV_PATH: &str = "/usr/bin/env";
+pub(crate) const MKDIR_PATH: &str = "/bin/mkdir";
+pub(crate) const CP_PATH: &str = "/bin/cp";
+pub(crate) const CHMOD_PATH: &str = "/bin/chmod";
+pub(crate) const RM_PATH: &str = "/bin/rm";
+pub(crate) const DITTO_PATH: &str = "/usr/bin/ditto";
+pub(crate) const SECURITY_PATH: &str = "/usr/bin/security";
+pub(crate) const CODESIGN_PATH: &str = "/usr/bin/codesign";
+pub(crate) const PLUTIL_PATH: &str = "/usr/bin/plutil";
+const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Bounded timeouts for individual fixed system tool invocations.
+const QUICK_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+const SIGN_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
+const ARCHIVE_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
+const CLEANUP_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest ZIP central directory + EOCD tail accepted before inspecting entries.
+const MAX_CENTRAL_DIR_BYTES: u64 = 32 * 1024 * 1024;
+/// Hard byte cap on any diagnostic error message returned by `macos.app_sign`.
+const MAX_DIAGNOSTIC_BYTES: usize = 256;
+const TOOL_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+
+/// World-traversable parent for private `0700` per-order workspaces owned by `primary_user`.
+/// Root's `/var/folders/.../T` on macOS is `0700 root:wheel` and unreachable after dropping uid.
+#[cfg(target_os = "macos")]
+const SCRATCH_PARENT: &str = "/private/tmp";
+#[cfg(not(target_os = "macos"))]
+const SCRATCH_PARENT: &str = "/tmp";
+
+/// Serialize signing orders on `mini` to avoid concurrent keychain/codesign contention.
+static SIGNING_LOCK: Mutex<()> = Mutex::new(());
+
+/// Per-order fencing controls passed from the JetStream order consumer into `macos.app_sign`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RunControls {
+    /// Cancellation flag raised by `rpc::CancelOrder`.
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
+    /// Order expiry deadline; stale orders are refused before signing and before upload.
+    pub(crate) expires_at: Option<DateTime<Utc>>,
+}
+
+/// Configured unprivileged signing user on `mini`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SigningUser {
+    pub(crate) name: String,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) home: PathBuf,
+}
+
+fn current_effective_uid() -> u32 {
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+/// Host identity and session state inspected before touching object storage or host tools.
+///
+/// In production builds, [`HostState::from_live_host`] is the only constructor: it reads the
+/// process's real effective UID (`geteuid(2)`), requires macOS on `mini` under the root
+/// LaunchDaemon (`euid == 0`), and enforces a distinct active non-root `primary_user` with
+/// mandatory privilege drop. Simulated host states and unprivileged filesystem hooks exist only
+/// under `#[cfg(test)]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HostState {
+    node: String,
+    is_macos: bool,
+    effective_uid: u32,
+    console_uid: Option<u32>,
+    primary_user: Option<SigningUser>,
+    #[cfg(test)]
+    simulate_unprivileged_fs: bool,
+}
+
+impl HostState {
+    /// Snapshots and validates live host state directly from the OS (`geteuid(2)` and
+    /// `cfg!(target_os = "macos")`), enforcing actual effective UID 0 and a distinct active
+    /// non-root `primary_user`.
+    pub(crate) fn from_live_host(
+        node: String,
+        console_uid: Option<u32>,
+        primary_user: Option<SigningUser>,
+    ) -> Result<Self, ActionError> {
+        let state = Self {
+            node,
+            is_macos: cfg!(target_os = "macos"),
+            effective_uid: current_effective_uid(),
+            console_uid,
+            primary_user,
+            #[cfg(test)]
+            simulate_unprivileged_fs: false,
+        };
+        authorize_host(&state)?;
+        Ok(state)
+    }
+}
+
+/// Captured result of one fixed system tool invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolOutput {
+    pub(crate) success: bool,
+    pub(crate) code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+/// Failure returned when invoking a bounded system tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ToolRunError {
+    /// The order's cancellation flag stopped the command before or during execution.
+    Cancelled,
+    /// The command could not start, timed out, exceeded its output limit, or failed to wait.
+    Failed(String),
+}
+
+/// Executes one fixed argv vector without a shell, with bounded time and output and null stdin.
+pub(crate) trait ToolRunner {
+    fn run(&self, argv: &[String], timeout: Duration) -> Result<ToolOutput, ToolRunError>;
+}
+
+/// Real bounded command runner backed by `orbit_command::BoundedCommand`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SystemToolRunner {
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
+}
+
+impl ToolRunner for SystemToolRunner {
+    fn run(&self, argv: &[String], timeout: Duration) -> Result<ToolOutput, ToolRunError> {
+        let mut cmd = orbit_command::BoundedCommand::from_argv(argv, timeout)
+            .ok_or_else(|| ToolRunError::Failed("empty tool command".to_owned()))?;
+        cmd.output_limit(TOOL_OUTPUT_LIMIT)
+            .on_overflow(orbit_command::Overflow::Kill);
+        if let Some(cancel) = &self.cancel {
+            cmd.cancel_on(Arc::clone(cancel));
+        }
+        match cmd.run() {
+            Ok(out) => Ok(ToolOutput {
+                success: out.success(),
+                code: out.code(),
+                stdout: out.stdout_lossy(),
+                stderr: out.stderr_lossy(),
+            }),
+            Err(orbit_command::Error::Cancelled(_)) => Err(ToolRunError::Cancelled),
+            Err(orbit_command::Error::TimedOut(_)) => Err(ToolRunError::Failed(format!(
+                "command timed out after {}s",
+                timeout.as_secs()
+            ))),
+            Err(orbit_command::Error::OutputLimit(_)) => Err(ToolRunError::Failed(
+                "command output exceeded limit".to_owned(),
+            )),
+            Err(orbit_command::Error::Spawn(_) | orbit_command::Error::Wait(_)) => {
+                Err(ToolRunError::Failed("command execution failed".to_owned()))
+            }
+            Err(_) => Err(ToolRunError::Failed("command failed".to_owned())),
+        }
+    }
+}
+
+/// Shared NATS JetStream object channels for `macos.app_sign` (in-bucket read, out-bucket write).
+pub(crate) trait ObjectChannel {
+    /// Returns the out-bucket name (`<prefix>-out-<node>`) reported in the receipt.
+    fn out_bucket(&self) -> String;
+
+    /// Streams `object` from `<prefix>-in-<node>` into `dest`, capping at `limit` bytes, returning
+    /// `(bytes_written, sha256_hex)`.
+    fn download(&self, object: &str, dest: &Path, limit: u64) -> Result<(u64, String), String>;
+
+    /// Streams `src` into `<prefix>-out-<node>` under `object`, capping at `limit` bytes, returning
+    /// `(bytes_written, sha256_hex)`.
+    fn upload(&self, object: &str, src: &Path, limit: u64) -> Result<(u64, String), String>;
+}
+
+/// Synchronous file adapter for `orbit_proto::object::write_once` without requiring `tokio`'s `fs`
+/// feature.
+struct SyncFileReader(File);
+
+impl tokio::io::AsyncRead for SyncFileReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let slice = buf.initialize_unfilled();
+        match self.0.read(slice) {
+            Ok(n) => {
+                buf.advance(n);
+                Poll::Ready(Ok(()))
+            }
+            Err(err) => Poll::Ready(Err(err)),
+        }
+    }
+}
+
+/// Real JetStream object channel bridging the blocking order thread to NATS in/out buckets.
+pub(crate) struct JetStreamObjectChannel {
+    pub(crate) client: async_nats::Client,
+    pub(crate) runtime: tokio::runtime::Handle,
+    pub(crate) prefix: String,
+    pub(crate) node: String,
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<JetStreamObjectChannel>();
+    assert_send_sync::<SystemToolRunner>();
+    assert_send_sync::<RunControls>();
+};
+
+impl ObjectChannel for JetStreamObjectChannel {
+    fn out_bucket(&self) -> String {
+        object::out_bucket(&self.prefix, &self.node)
+    }
+
+    fn download(&self, name: &str, dest: &Path, limit: u64) -> Result<(u64, String), String> {
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dest)
+            .map_err(|_| "failed to create local input archive file".to_owned())?;
+        let mut reader = object::Reader::new(self.client.clone(), &self.prefix, &self.node, name);
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        self.runtime.block_on(async {
+            tokio::time::timeout(TRANSFER_TIMEOUT, async {
+                while let Some(chunk) = reader
+                    .next()
+                    .await
+                    .map_err(|_| "failed to read input archive from object relay".to_owned())?
+                {
+                    total = total
+                        .checked_add(chunk.len() as u64)
+                        .ok_or_else(|| "input archive size overflow".to_owned())?;
+                    if total > limit {
+                        return Err(format!("input archive exceeded limit of {limit} bytes"));
+                    }
+                    hasher.update(&chunk);
+                    out.write_all(&chunk)
+                        .map_err(|_| "failed to write local input archive".to_owned())?;
+                }
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|_| "input archive download timed out".to_owned())?
+        })?;
+        out.sync_all()
+            .map_err(|_| "failed to sync local input archive".to_owned())?;
+        Ok((total, hex_digest(&hasher.finalize())))
+    }
+
+    fn upload(&self, name: &str, src: &Path, limit: u64) -> Result<(u64, String), String> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(src)
+            .map_err(|_| "failed to open signed archive before upload".to_owned())?;
+        let meta = file
+            .metadata()
+            .map_err(|_| "failed to stat signed archive before upload".to_owned())?;
+        if !meta.file_type().is_file() {
+            return Err("signed archive is not a regular file".into());
+        }
+        if meta.len() == 0 || meta.len() > limit {
+            return Err(format!(
+                "signed archive size {} is outside 1..={limit}",
+                meta.len()
+            ));
+        }
+        let mut reader = SyncFileReader(file);
+        let js = async_nats::jetstream::new(self.client.clone());
+        let bucket = self.out_bucket();
+        let written = self.runtime.block_on(async {
+            tokio::time::timeout(
+                TRANSFER_TIMEOUT,
+                object::write_once(&js, &bucket, name, &mut reader, limit),
+            )
+            .await
+            .map_err(|_| "signed archive upload timed out".to_owned())?
+            .map_err(|_| {
+                "signed archive upload failed (output key conflict or transport error; send a fresh signing order)".to_owned()
+            })
+        })?;
+        Ok((written.bytes, written.sha256))
+    }
+}
+
+/// Permission policy for the root-owned signing scratch hierarchy.
+///
+/// Production always uses `ROOT_SCRATCH_PERMS`: root owns the workspace root and `in/` (`0o710`
+/// root:`gid`) and seals every input/baseline/output artifact `0o440` root:`gid` so `primary_user`
+/// has read/traverse only and can never `chmod` or replace approved bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScratchPermissions {
+    /// Mode for the root-owned workspace root (`0o710` root:`gid`).
+    root_dir_mode: u32,
+    /// Mode for the root-owned immutable input/baseline directory (`0o710` root:`gid`).
+    in_dir_mode: u32,
+    /// Mode for immutable files in `in/` (`0o440` root:`gid`).
+    in_file_mode: u32,
+    /// Mode for private directories owned by the signing user (`0o700` `uid`:`gid`).
+    user_dir_mode: u32,
+}
+
+const ROOT_SCRATCH_PERMS: ScratchPermissions = ScratchPermissions {
+    root_dir_mode: 0o710,
+    in_dir_mode: 0o710,
+    in_file_mode: 0o440,
+    user_dir_mode: 0o700,
+};
+
+#[cfg(test)]
+const TEST_SIMULATED_SCRATCH_PERMS: ScratchPermissions = ScratchPermissions {
+    root_dir_mode: 0o700,
+    in_dir_mode: 0o700,
+    in_file_mode: 0o400,
+    user_dir_mode: 0o700,
+};
+
+struct DirStream(NonNull<libc::DIR>);
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an open `DIR*` returned by `fdopendir` and closed once here.
+        unsafe {
+            libc::closedir(self.0.as_ptr());
+        }
+    }
+}
+
+fn clear_errno() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: `__error` returns a valid thread-local `errno` pointer on macOS.
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: `__errno_location` returns a valid thread-local `errno` pointer on Linux.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+fn validate_single_component(name: &str) -> io::Result<CString> {
+    if name.is_empty() || matches!(name, "." | "..") || name.contains('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid path component",
+        ));
+    }
+    CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path component contains NUL"))
+}
+
+fn stat_mode_bits(st: &libc::stat) -> u32 {
+    #[allow(clippy::unnecessary_cast)]
+    {
+        (st.st_mode as u32) & 0o7777
+    }
+}
+
+fn fstat_fd(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
+    // SAFETY: `libc::stat` is plain old data; all zeros is valid before `fstat` populates it.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid borrowed descriptor and `st` is writable.
+    let rc = unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) };
+    if rc == 0 {
+        Ok(st)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn fstatat_nofollow_cstr(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
+    // SAFETY: `libc::stat` is plain old data; all zeros is valid before `fstatat` populates it.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is a valid borrowed directory fd, `name` is NUL-terminated, and `st` is writable.
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            name.as_ptr(),
+            &raw mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        Ok(st)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn fstatat_nofollow(dir_fd: BorrowedFd<'_>, name: &str) -> io::Result<libc::stat> {
+    let c_name = validate_single_component(name)?;
+    fstatat_nofollow_cstr(dir_fd, &c_name)
+}
+
+fn fchmod_fd(fd: BorrowedFd<'_>, mode: u32) -> io::Result<()> {
+    #[allow(clippy::unnecessary_cast)]
+    let raw_mode = mode as libc::mode_t;
+    // SAFETY: `fd` is a valid borrowed file descriptor.
+    let rc = unsafe { libc::fchmod(fd.as_raw_fd(), raw_mode) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn fchown_fd(fd: BorrowedFd<'_>, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
+    let raw_uid = uid.unwrap_or(libc::uid_t::MAX);
+    let raw_gid = gid.unwrap_or(libc::gid_t::MAX);
+    // SAFETY: `fd` is a valid borrowed file descriptor; `MAX` encodes `(id_t)-1` (unchanged).
+    let rc = unsafe { libc::fchown(fd.as_raw_fd(), raw_uid, raw_gid) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    // SAFETY: `c_path` is a valid NUL-terminated path; flags prohibit following trailing symlinks.
+    let raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly opened valid descriptor exclusively owned here.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn open_child_dir_nofollow_cstr(
+    parent_fd: BorrowedFd<'_>,
+    name: &CStr,
+    expected_uid: Option<u32>,
+) -> io::Result<OwnedFd> {
+    // SAFETY: `parent_fd` is a valid directory fd and `name` is NUL-terminated.
+    let raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly opened valid descriptor exclusively owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let st = fstat_fd(fd.as_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a directory",
+        ));
+    }
+    if let Some(uid) = expected_uid
+        && st.st_uid != uid
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "directory owner mismatch",
+        ));
+    }
+    Ok(fd)
+}
+
+fn open_child_dir_nofollow(
+    parent_fd: BorrowedFd<'_>,
+    name: &str,
+    expected_uid: Option<u32>,
+) -> io::Result<OwnedFd> {
+    let c_name = validate_single_component(name)?;
+    open_child_dir_nofollow_cstr(parent_fd, &c_name, expected_uid)
+}
+
+fn mkdir_and_open_child_dir(
+    parent_fd: BorrowedFd<'_>,
+    name: &str,
+    mode: u32,
+) -> io::Result<OwnedFd> {
+    let c_name = validate_single_component(name)?;
+    #[allow(clippy::unnecessary_cast)]
+    let raw_mode = mode as libc::mode_t;
+    // SAFETY: `parent_fd` is a valid directory fd and `c_name` is a single NUL-terminated component.
+    let rc = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c_name.as_ptr(), raw_mode) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    open_child_dir_nofollow_cstr(parent_fd, &c_name, None)
+}
+
+fn open_child_file_nofollow(
+    parent_fd: BorrowedFd<'_>,
+    name: &str,
+    expected_uid: Option<u32>,
+    require_single_link: bool,
+) -> io::Result<(File, libc::stat)> {
+    let c_name = validate_single_component(name)?;
+    // SAFETY: `parent_fd` is a valid directory fd and `c_name` is a single NUL-terminated component.
+    // `O_NOFOLLOW | O_NONBLOCK` prevents symlink traversal and blocking on FIFOs before `fstat`.
+    let raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly opened valid descriptor exclusively owned by `File`.
+    let file = unsafe { File::from_raw_fd(raw) };
+    let st = fstat_fd(file.as_fd())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    if require_single_link && st.st_nlink != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "hardlinked file is not permitted",
+        ));
+    }
+    if let Some(uid) = expected_uid
+        && st.st_uid != uid
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file owner mismatch",
+        ));
+    }
+    Ok((file, st))
+}
+
+fn create_new_file_at(parent_fd: BorrowedFd<'_>, name: &str, mode: u32) -> io::Result<File> {
+    let c_name = validate_single_component(name)?;
+    let raw_mode: libc::c_uint = mode;
+    // SAFETY: `parent_fd` is a valid directory fd, `c_name` is a single NUL-terminated component,
+    // and `raw_mode` matches C variadic promotion for `mode_t` on both Linux and macOS arm64.
+    let raw = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            raw_mode,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly opened valid descriptor exclusively owned by `File`.
+    Ok(unsafe { File::from_raw_fd(raw) })
+}
+
+fn unlink_at_cstr(parent_fd: BorrowedFd<'_>, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: `parent_fd` is a valid directory fd and `name` is NUL-terminated.
+    let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), name.as_ptr(), flags) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn unlink_at(parent_fd: BorrowedFd<'_>, name: &str, flags: libc::c_int) -> io::Result<()> {
+    let c_name = validate_single_component(name)?;
+    unlink_at_cstr(parent_fd, &c_name, flags)
+}
+
+fn read_dir_cstrings_fd(dir_fd: BorrowedFd<'_>) -> io::Result<Vec<CString>> {
+    // SAFETY: `dir_fd` is a valid open directory fd; `F_DUPFD_CLOEXEC` creates a private dup for `fdopendir`.
+    let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `dup_fd` is a valid owned directory fd transferred to `fdopendir` on success.
+    let raw_dir = unsafe { libc::fdopendir(dup_fd) };
+    let Some(dir_ptr) = NonNull::new(raw_dir) else {
+        let err = io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so `dup_fd` is still owned by us and must be closed.
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(err);
+    };
+    let stream = DirStream(dir_ptr);
+    // Reset shared open-file-description directory cursor so repeated scans start at entry 0.
+    // SAFETY: `stream.0` is an active open `DIR*`.
+    unsafe {
+        libc::rewinddir(stream.0.as_ptr());
+    }
+    let mut names = Vec::new();
+    loop {
+        clear_errno();
+        // SAFETY: `stream.0` is an active open `DIR*` exclusively owned by this loop.
+        let entry = unsafe { libc::readdir(stream.0.as_ptr()) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(err);
+            }
+            break;
+        }
+        // SAFETY: `entry` is non-null and `d_name` is a NUL-terminated C string inside `dirent`.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
+fn read_dir_names_fd(dir_fd: BorrowedFd<'_>) -> io::Result<Vec<String>> {
+    let raw = read_dir_cstrings_fd(dir_fd)?;
+    let mut names = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let s = entry.into_string().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "directory contains non-UTF-8 filename",
+            )
+        })?;
+        names.push(s);
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn dir_is_empty_fd(dir_fd: BorrowedFd<'_>) -> bool {
+    matches!(read_dir_cstrings_fd(dir_fd), Ok(entries) if entries.is_empty())
+}
+
+/// Removes all entries inside `dir_fd` using `openat(..., O_NOFOLLOW | O_DIRECTORY)` and
+/// `unlinkat`, never following symlinks or calling path-based `chmod`.
+///
+/// Only called on root-owned immutable directories (`in/`) or when the agent itself is unprivileged.
+fn remove_dir_contents_nofollow_fd(dir_fd: BorrowedFd<'_>) {
+    let Ok(entries) = read_dir_cstrings_fd(dir_fd) else {
+        return;
+    };
+    for name in entries {
+        let Ok(st) = fstatat_nofollow_cstr(dir_fd, &name) else {
+            continue;
+        };
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            if let Ok(child_fd) = open_child_dir_nofollow_cstr(dir_fd, &name, None) {
+                let _ = fchmod_fd(child_fd.as_fd(), 0o700);
+                remove_dir_contents_nofollow_fd(child_fd.as_fd());
+            }
+            let _ = unlink_at_cstr(dir_fd, &name, libc::AT_REMOVEDIR);
+        } else {
+            let _ = unlink_at_cstr(dir_fd, &name, 0);
+        }
+    }
+}
+
+/// Builds the fixed, shell-free argv for cleaning up user-owned scratch directories as
+/// `primary_user` without running privileged recursive writes or `chmod`s inside user paths.
+pub(crate) fn build_cleanup_argv(user: &SigningUser, tool: &str, args: &[&str]) -> Vec<String> {
+    let mut argv = Vec::with_capacity(args.len() + 16);
+    argv.extend(
+        [
+            SUDO_PATH,
+            "-n",
+            "-H",
+            "-u",
+            &format!("#{}", user.uid),
+            "--",
+            ENV_PATH,
+            "-i",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    argv.extend([
+        format!("HOME={}", user.home.display()),
+        format!("USER={}", user.name),
+        format!("LOGNAME={}", user.name),
+        format!("PATH={SYSTEM_PATH}"),
+        "LANG=C".to_owned(),
+        "LC_ALL=C".to_owned(),
+        tool.to_owned(),
+    ]);
+    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    argv
+}
+
+fn run_cleanup_as_user(user: &SigningUser, tool: &str, args: &[&str]) {
+    let argv = build_cleanup_argv(user, tool, args);
+    let Some(mut cmd) = orbit_command::BoundedCommand::from_argv(&argv, CLEANUP_TOOL_TIMEOUT)
+    else {
+        return;
+    };
+    cmd.output_limit(TOOL_OUTPUT_LIMIT)
+        .on_overflow(orbit_command::Overflow::Kill);
+    let _ = cmd.run();
+}
+
+/// Private per-order temporary directory tree, split into an immutable root-owned `in/` hierarchy
+/// (`0o710` root:`gid`, files `0o440` root:`gid`) and isolated `primary_user`-owned `user/` +
+/// `tmp/` directories (`0o700` `uid`:`gid`).
+///
+/// In production builds, the service must run as actual effective UID 0 with a distinct non-root
+/// `signing_user`, and root never performs writes, copies, `chmod`, or recursive deletes inside
+/// `user/` or `tmp/`. Unprivileged filesystem simulation exists only under `#[cfg(test)]`.
+struct SigningScratch {
+    root_path: PathBuf,
+    root_fd: OwnedFd,
+    in_dir: PathBuf,
+    in_fd: OwnedFd,
+    user_dir: PathBuf,
+    user_fd: OwnedFd,
+    tmp_dir: PathBuf,
+    tmp_fd: OwnedFd,
+    in_zip: PathBuf,
+    sealed_out_zip: PathBuf,
+    work_dir: PathBuf,
+    out_dir: PathBuf,
+    out_zip: PathBuf,
+    verify_dir: PathBuf,
+    compare_dir: PathBuf,
+    signing_user: SigningUser,
+    #[cfg(test)]
+    simulate_unprivileged_fs: bool,
+}
+
+impl SigningScratch {
+    /// Creates a production root-owned scratch hierarchy, enforcing actual effective UID 0 and a
+    /// distinct non-root `signing_user`.
+    fn new(signing_user: SigningUser) -> Result<Self, String> {
+        if current_effective_uid() != 0 {
+            return Err(
+                "signing workspace requires root effective uid 0; refusing non-root scratch creation"
+                    .to_owned(),
+            );
+        }
+        if signing_user.uid == 0 {
+            return Err("signing user must be non-root".to_owned());
+        }
+        Self::create_with_perms(
+            signing_user,
+            ROOT_SCRATCH_PERMS,
+            #[cfg(test)]
+            false,
+        )
+    }
+
+    #[cfg(test)]
+    fn new_simulated(signing_user: SigningUser) -> Result<Self, String> {
+        if signing_user.uid == 0 {
+            return Err("signing user must be non-root".to_owned());
+        }
+        Self::create_with_perms(signing_user, TEST_SIMULATED_SCRATCH_PERMS, true)
+    }
+
+    fn create_with_perms(
+        signing_user: SigningUser,
+        perms: ScratchPermissions,
+        #[cfg(test)] simulate_unprivileged_fs: bool,
+    ) -> Result<Self, String> {
+        let dir = tempfile::Builder::new()
+            .prefix("orbit-sign-")
+            .tempdir_in(SCRATCH_PARENT)
+            .map_err(|_| "failed to create signing workspace".to_owned())?;
+        let root_path = dir.keep();
+        let res = (|| -> Result<Self, String> {
+            let root_fd = open_dir_nofollow(&root_path)
+                .map_err(|_| "failed to open signing workspace root".to_owned())?;
+            // Keep workspace root 0700 while creating and assigning child directories.
+            fchmod_fd(root_fd.as_fd(), 0o700)
+                .map_err(|_| "failed to lock signing workspace root".to_owned())?;
+
+            let in_fd = mkdir_and_open_child_dir(root_fd.as_fd(), "in", 0o700)
+                .map_err(|_| "failed to create signing input directory".to_owned())?;
+            fchmod_fd(in_fd.as_fd(), perms.in_dir_mode)
+                .map_err(|_| "failed to set permissions on signing input directory".to_owned())?;
+            let user_fd = mkdir_and_open_child_dir(root_fd.as_fd(), "user", 0o700)
+                .map_err(|_| "failed to create signing user directory".to_owned())?;
+            fchmod_fd(user_fd.as_fd(), perms.user_dir_mode)
+                .map_err(|_| "failed to set permissions on signing user directory".to_owned())?;
+            let tmp_fd = mkdir_and_open_child_dir(root_fd.as_fd(), "tmp", 0o700)
+                .map_err(|_| "failed to create signing temp directory".to_owned())?;
+            fchmod_fd(tmp_fd.as_fd(), perms.user_dir_mode)
+                .map_err(|_| "failed to set permissions on signing temp directory".to_owned())?;
+
+            #[cfg(not(test))]
+            {
+                apply_root_scratch_ownership(
+                    root_fd.as_fd(),
+                    in_fd.as_fd(),
+                    user_fd.as_fd(),
+                    tmp_fd.as_fd(),
+                    &signing_user,
+                )?;
+            }
+            #[cfg(test)]
+            if !simulate_unprivileged_fs {
+                apply_root_scratch_ownership(
+                    root_fd.as_fd(),
+                    in_fd.as_fd(),
+                    user_fd.as_fd(),
+                    tmp_fd.as_fd(),
+                    &signing_user,
+                )?;
+            }
+
+            fchmod_fd(root_fd.as_fd(), perms.root_dir_mode)
+                .map_err(|_| "failed to set traversal mode on signing workspace root".to_owned())?;
+
+            let in_dir = root_path.join("in");
+            let user_dir = root_path.join("user");
+            let tmp_dir = root_path.join("tmp");
+            let work_dir = user_dir.join("work");
+            let out_dir = user_dir.join("out");
+            let out_zip = out_dir.join("signed.zip");
+            let verify_dir = user_dir.join("verify");
+            let compare_dir = user_dir.join("compare");
+            Ok(Self {
+                in_zip: in_dir.join("input.zip"),
+                sealed_out_zip: in_dir.join("signed.zip"),
+                root_path: root_path.clone(),
+                root_fd,
+                in_dir,
+                in_fd,
+                user_dir,
+                user_fd,
+                tmp_dir,
+                tmp_fd,
+                work_dir,
+                out_dir,
+                out_zip,
+                verify_dir,
+                compare_dir,
+                signing_user,
+                #[cfg(test)]
+                simulate_unprivileged_fs,
+            })
+        })();
+        if res.is_err()
+            && let Ok(root_fd) = open_dir_nofollow(&root_path)
+        {
+            let _ = fchmod_fd(root_fd.as_fd(), 0o700);
+            let _ = unlink_at(root_fd.as_fd(), "in", libc::AT_REMOVEDIR);
+            let _ = unlink_at(root_fd.as_fd(), "user", libc::AT_REMOVEDIR);
+            let _ = unlink_at(root_fd.as_fd(), "tmp", libc::AT_REMOVEDIR);
+            let _ = fs::remove_dir(&root_path);
+        }
+        res
+    }
+
+    fn expected_user_uid(&self) -> Option<u32> {
+        #[cfg(not(test))]
+        {
+            Some(self.signing_user.uid)
+        }
+        #[cfg(test)]
+        {
+            (!self.simulate_unprivileged_fs).then_some(self.signing_user.uid)
+        }
+    }
+
+    fn in_file_path(&self, name: &str) -> PathBuf {
+        self.in_dir.join(name)
+    }
+
+    fn create_in_file(&self, name: &str) -> Result<File, String> {
+        create_new_file_at(self.in_fd.as_fd(), name, 0o600)
+            .map_err(|_| "failed to create immutable workspace file".to_owned())
+    }
+
+    fn seal_in_file_fd(&self, file: &File) -> Result<(), String> {
+        file.sync_all()
+            .map_err(|_| "failed to sync immutable workspace file".to_owned())?;
+        #[cfg(not(test))]
+        {
+            fchown_fd(file.as_fd(), None, Some(self.signing_user.gid))
+                .map_err(|_| "failed to set group on immutable workspace file".to_owned())?;
+            fchmod_fd(file.as_fd(), ROOT_SCRATCH_PERMS.in_file_mode)
+                .map_err(|_| "failed to set read-only mode on immutable workspace file".to_owned())
+        }
+        #[cfg(test)]
+        {
+            if !self.simulate_unprivileged_fs {
+                fchown_fd(file.as_fd(), None, Some(self.signing_user.gid))
+                    .map_err(|_| "failed to set group on immutable workspace file".to_owned())?;
+                fchmod_fd(file.as_fd(), ROOT_SCRATCH_PERMS.in_file_mode).map_err(|_| {
+                    "failed to set read-only mode on immutable workspace file".to_owned()
+                })
+            } else {
+                fchmod_fd(file.as_fd(), TEST_SIMULATED_SCRATCH_PERMS.in_file_mode).map_err(|_| {
+                    "failed to set read-only mode on immutable workspace file".to_owned()
+                })
+            }
+        }
+    }
+
+    fn seal_in_file(&self, name: &str) -> Result<(), String> {
+        let (file, _) = open_child_file_nofollow(self.in_fd.as_fd(), name, None, true)
+            .map_err(|_| "failed to open staged input file for sealing".to_owned())?;
+        self.seal_in_file_fd(&file)
+    }
+
+    fn open_in_file(&self, name: &str) -> Result<(File, libc::stat), String> {
+        open_child_file_nofollow(self.in_fd.as_fd(), name, None, true)
+            .map_err(|_| "failed to open immutable workspace file".to_owned())
+    }
+
+    fn read_in_file(&self, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+        let (file, st) = self.open_in_file(name)?;
+        read_bounded_file(file, &st, limit)
+    }
+
+    fn open_user_file(&self, rel_components: &[&str]) -> Result<(File, libc::stat), String> {
+        let Some((last, parents)) = rel_components.split_last() else {
+            return Err("empty user workspace relative path".to_owned());
+        };
+        let expected_uid = self.expected_user_uid();
+        let mut current: Option<OwnedFd> = None;
+        for component in parents {
+            let parent_fd = current
+                .as_ref()
+                .map_or_else(|| self.user_fd.as_fd(), OwnedFd::as_fd);
+            let next = open_child_dir_nofollow(parent_fd, component, expected_uid)
+                .map_err(|_| "refused unsafe directory in signing workspace".to_owned())?;
+            current = Some(next);
+        }
+        let parent_fd = current
+            .as_ref()
+            .map_or_else(|| self.user_fd.as_fd(), OwnedFd::as_fd);
+        open_child_file_nofollow(parent_fd, last, expected_uid, true)
+            .map_err(|_| "refused unsafe or redirected file in signing workspace".to_owned())
+    }
+
+    fn read_user_file(&self, rel_components: &[&str], limit: u64) -> Result<Vec<u8>, String> {
+        let (file, st) = self.open_user_file(rel_components)?;
+        read_bounded_file(file, &st, limit)
+    }
+
+    /// Streams one regular, non-symlink, single-link, user-owned file from `user/` into an
+    /// immutable root-owned file under `in/`, returning `(bytes, sha256_hex)`.
+    fn seal_user_file_to_in(
+        &self,
+        rel_components: &[&str],
+        in_name: &str,
+        limit: u64,
+    ) -> Result<(u64, String), String> {
+        let (mut src, st) = self.open_user_file(rel_components)?;
+        let declared_len =
+            u64::try_from(st.st_size).map_err(|_| "signed archive has invalid size".to_owned())?;
+        if declared_len == 0 || declared_len > limit {
+            return Err(format!(
+                "signed archive size {declared_len} is outside 1..={limit}"
+            ));
+        }
+        let mut dst = self.create_in_file(in_name)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = src
+                .read(&mut buf)
+                .map_err(|_| "failed to read signed archive".to_owned())?;
+            if n == 0 {
+                break;
+            }
+            total = total
+                .checked_add(n as u64)
+                .ok_or_else(|| "signed archive size overflow".to_owned())?;
+            if total > limit {
+                return Err(format!("signed archive exceeded {limit} bytes"));
+            }
+            hasher.update(&buf[..n]);
+            dst.write_all(&buf[..n])
+                .map_err(|_| "failed to seal signed archive".to_owned())?;
+        }
+        if total == 0 {
+            return Err("signed archive is empty".to_owned());
+        }
+        self.seal_in_file_fd(&dst)?;
+        Ok((total, hex_digest(&hasher.finalize())))
+    }
+}
+
+fn read_bounded_file(mut file: File, st: &libc::stat, limit: u64) -> Result<Vec<u8>, String> {
+    let declared = u64::try_from(st.st_size).map_err(|_| "invalid file size".to_owned())?;
+    if declared > limit {
+        return Err(format!("file exceeded {limit} byte limit"));
+    }
+    let mut out = Vec::with_capacity(usize::try_from(declared).unwrap_or(0).min(1024 * 1024));
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|_| "failed to read workspace file".to_owned())?;
+        if n == 0 {
+            break;
+        }
+        let next_len = (out.len() as u64)
+            .checked_add(n as u64)
+            .ok_or_else(|| "file size overflow".to_owned())?;
+        if next_len > limit {
+            return Err(format!("file exceeded {limit} byte limit"));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+fn apply_root_scratch_ownership(
+    root_fd: BorrowedFd<'_>,
+    in_fd: BorrowedFd<'_>,
+    user_fd: BorrowedFd<'_>,
+    tmp_fd: BorrowedFd<'_>,
+    signing_user: &SigningUser,
+) -> Result<(), String> {
+    fchown_fd(in_fd, None, Some(signing_user.gid))
+        .map_err(|_| "failed to set group on signing input directory".to_owned())?;
+    fchown_fd(user_fd, Some(signing_user.uid), Some(signing_user.gid))
+        .map_err(|_| "failed to set owner on signing user directory".to_owned())?;
+    fchown_fd(tmp_fd, Some(signing_user.uid), Some(signing_user.gid))
+        .map_err(|_| "failed to set owner on signing temp directory".to_owned())?;
+    fchown_fd(root_fd, None, Some(signing_user.gid))
+        .map_err(|_| "failed to set group on signing workspace root".to_owned())
+}
+
+impl SigningScratch {
+    fn cleanup_user_dirs_as_signing_user(&self) {
+        if (!dir_is_empty_fd(self.user_fd.as_fd()) || !dir_is_empty_fd(self.tmp_fd.as_fd()))
+            && let (Some(user_str), Some(tmp_str)) = (self.user_dir.to_str(), self.tmp_dir.to_str())
+        {
+            run_cleanup_as_user(
+                &self.signing_user,
+                CHMOD_PATH,
+                &["-R", "u+rwx", user_str, tmp_str],
+            );
+            run_cleanup_as_user(&self.signing_user, RM_PATH, &["-rf", user_str, tmp_str]);
+        }
+        let user_removed = unlink_at(self.root_fd.as_fd(), "user", libc::AT_REMOVEDIR).is_ok();
+        let tmp_removed = unlink_at(self.root_fd.as_fd(), "tmp", libc::AT_REMOVEDIR).is_ok();
+        if user_removed && tmp_removed {
+            let _ = fs::remove_dir(&self.root_path);
+        } else {
+            // Never recurse as root into non-empty user-owned directories; lock down root_fd.
+            let _ = fchown_fd(self.root_fd.as_fd(), Some(0), Some(0));
+            let _ = fchmod_fd(self.root_fd.as_fd(), 0o700);
+            tracing::warn!(
+                "signing workspace user directories remained non-empty after user cleanup; refused privileged recursion"
+            );
+        }
+    }
+}
+
+impl Drop for SigningScratch {
+    fn drop(&mut self) {
+        // 1. Root cleans only its own immutable `in/` directory via the held dirfd.
+        remove_dir_contents_nofollow_fd(self.in_fd.as_fd());
+        let _ = unlink_at(self.root_fd.as_fd(), "in", libc::AT_REMOVEDIR);
+
+        // 2. Clean user-owned `user/` and `tmp/` without any privileged recursive writes/chmods.
+        #[cfg(not(test))]
+        self.cleanup_user_dirs_as_signing_user();
+        #[cfg(test)]
+        if !self.simulate_unprivileged_fs {
+            self.cleanup_user_dirs_as_signing_user();
+        } else {
+            remove_dir_contents_nofollow_fd(self.user_fd.as_fd());
+            remove_dir_contents_nofollow_fd(self.tmp_fd.as_fd());
+            let _ = unlink_at(self.root_fd.as_fd(), "user", libc::AT_REMOVEDIR);
+            let _ = unlink_at(self.root_fd.as_fd(), "tmp", libc::AT_REMOVEDIR);
+            let _ = fs::remove_dir(&self.root_path);
+        }
+    }
+}
+
+/// Validates host, node identity, actual root daemon execution (`effective_uid == 0`),
+/// distinct non-root `primary_user`, and active GUI console session.
+pub(crate) fn authorize_host(state: &HostState) -> Result<&SigningUser, ActionError> {
+    if !state.is_macos {
+        return Err(ActionError::coded(
+            error_code::HOST_REFUSED,
+            "macos.app_sign runs on macOS only",
+        ));
+    }
+    if state.node != SIGNING_HOST {
+        return Err(ActionError::coded(
+            error_code::HOST_REFUSED,
+            format!(
+                "macos.app_sign is restricted to host {SIGNING_HOST}, refusing node {}",
+                state.node
+            ),
+        ));
+    }
+    #[cfg(not(test))]
+    {
+        let actual_euid = current_effective_uid();
+        if actual_euid != 0 {
+            return Err(ActionError::coded(
+                error_code::SESSION_UNAVAILABLE,
+                format!(
+                    "macos.app_sign requires the root LaunchDaemon (effective uid 0), refusing agent uid {actual_euid}"
+                ),
+            ));
+        }
+    }
+    if state.effective_uid != 0 {
+        return Err(ActionError::coded(
+            error_code::SESSION_UNAVAILABLE,
+            format!(
+                "macos.app_sign requires the root LaunchDaemon (effective uid 0), refusing agent uid {}",
+                state.effective_uid
+            ),
+        ));
+    }
+    let Some(user) = state.primary_user.as_ref() else {
+        return Err(ActionError::coded(
+            error_code::SESSION_UNAVAILABLE,
+            "configured unprivileged primary_user is required; root signing is refused",
+        ));
+    };
+    if user.uid == 0 || user.name.is_empty() || !user.home.is_absolute() {
+        return Err(ActionError::coded(
+            error_code::SESSION_UNAVAILABLE,
+            "primary_user must resolve to a valid non-root account with an absolute home directory",
+        ));
+    }
+    if state.console_uid != Some(user.uid) {
+        return Err(ActionError::coded(
+            error_code::SESSION_UNAVAILABLE,
+            "configured primary_user is not the active logged-in GUI console user",
+        ));
+    }
+    Ok(user)
+}
+
+/// Builds the fixed, shell-free argv for invoking one macOS system tool as `primary_user`
+/// via mandatory privilege drop inside the active GUI session with a sealed environment.
+pub(crate) fn build_tool_argv(
+    user: &SigningUser,
+    tmp_dir: &Path,
+    tool: &str,
+    args: &[&str],
+) -> Vec<String> {
+    let mut argv = Vec::with_capacity(args.len() + 20);
+    argv.extend(
+        [
+            LAUNCHCTL_PATH,
+            "asuser",
+            &user.uid.to_string(),
+            SUDO_PATH,
+            "-n",
+            "-H",
+            "-u",
+            &format!("#{}", user.uid),
+            "--",
+            ENV_PATH,
+            "-i",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    argv.extend([
+        format!("HOME={}", user.home.display()),
+        format!("USER={}", user.name),
+        format!("LOGNAME={}", user.name),
+        format!("PATH={SYSTEM_PATH}"),
+        "LANG=C".to_owned(),
+        "LC_ALL=C".to_owned(),
+        format!("TMPDIR={}", tmp_dir.display()),
+        tool.to_owned(),
+    ]);
+    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    argv
+}
+
+/// Resolved Developer ID Application identity hash for [`TRUSTED_TEAM_ID`].
+///
+/// Deliberately retains only the 40-char SHA-1 fingerprint so personal certificate display labels
+/// never enter logs, receipts, or error diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SigningIdentity {
+    sha1: String,
+}
+
+/// Parses `security find-identity -v -p codesigning` output and requires exactly one unambiguous
+/// valid `Developer ID Application: ... (9SVJ4SYB9B)` identity.
+fn resolve_signing_identity(output: &str) -> Result<SigningIdentity, ActionError> {
+    let suffix = format!(" ({TRUSTED_TEAM_ID})");
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let Some((_, after_idx)) = line.split_once(')') else {
+            continue;
+        };
+        let rest = after_idx.trim_start();
+        let Some((hash, after_hash)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let quoted = after_hash.trim();
+        // Reject lines with trailing error markers such as `(CSSMERR_TP_CERT_REVOKED)`.
+        let Some(label) = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+            continue;
+        };
+        if label.contains('"') {
+            continue;
+        }
+        let Some(subject) = label.strip_prefix("Developer ID Application: ") else {
+            continue;
+        };
+        let Some(org) = subject.strip_suffix(&suffix) else {
+            continue;
+        };
+        if org.trim().is_empty() {
+            continue;
+        }
+        found.insert(hash.to_ascii_uppercase());
+    }
+    let count = found.len();
+    let mut iter = found.into_iter();
+    match (iter.next(), iter.next()) {
+        (None, _) => Err(ActionError::coded(
+            error_code::IDENTITY_UNAVAILABLE,
+            format!(
+                "no valid Developer ID Application identity for team {TRUSTED_TEAM_ID} in active user session"
+            ),
+        )),
+        (Some(sha1), None) => Ok(SigningIdentity { sha1 }),
+        (Some(_), Some(_)) => Err(ActionError::coded(
+            error_code::IDENTITY_UNAVAILABLE,
+            format!(
+                "found {count} distinct Developer ID Application identities for team {TRUSTED_TEAM_ID}; refusing ambiguous signing"
+            ),
+        )),
+    }
+}
+
+struct ZipCaptureTarget<'a> {
+    bundle_rel: &'a str,
+    in_file_name: &'a str,
+}
+
+/// Checks an immutable ZIP archive under `in/` for structure, entry bounds, local/central header
+/// consistency, Unix modes, and path containment, while streaming every file entry to build an
+/// authoritative baseline inventory directly from the verified archive (never from a user-writable
+/// directory). Selected entries (`capture_targets`) are streamed into immutable root-owned files
+/// under `in/`.
+fn inspect_and_baseline_zip(
+    scratch: &SigningScratch,
+    in_zip_name: &str,
+    bundle_name: &str,
+    expect_signed: bool,
+    capture_targets: &[ZipCaptureTarget<'_>],
+) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
+    let err_code = if expect_signed {
+        error_code::VERIFY_FAILED
+    } else {
+        error_code::ARCHIVE_INVALID
+    };
+    let (file, st) = scratch
+        .open_in_file(in_zip_name)
+        .map_err(|_| ActionError::coded(err_code, "failed to open zip archive"))?;
+    let file_len = u64::try_from(st.st_size)
+        .map_err(|_| ActionError::coded(err_code, "failed to stat zip archive"))?;
+    if !(22..=MAX_ARCHIVE_BYTES).contains(&file_len) {
+        return Err(ActionError::coded(
+            err_code,
+            format!("zip archive length {file_len} is out of bounds"),
+        ));
+    }
+
+    let config = ZipConfig {
+        archive_offset: ArchiveOffset::Known(0),
+    };
+    let mut archive = ZipArchive::with_config(config, file)
+        .map_err(|_| ActionError::coded(err_code, "not a valid plain zip archive"))?;
+    let entry_count = archive.len();
+    if entry_count == 0 || entry_count > MAX_ARCHIVE_ENTRIES {
+        return Err(ActionError::coded(
+            err_code,
+            format!("zip entry count {entry_count} outside 1..={MAX_ARCHIVE_ENTRIES}"),
+        ));
+    }
+    if file_len.saturating_sub(archive.central_directory_start()) > MAX_CENTRAL_DIR_BYTES {
+        return Err(ActionError::coded(
+            err_code,
+            "zip central directory exceeds size cap",
+        ));
+    }
+    if archive.has_duplicate_names() {
+        return Err(ActionError::coded(
+            err_code,
+            "zip archive contains duplicate entry names",
+        ));
+    }
+    if archive
+        .has_overlapping_entries()
+        .map_err(|_| ActionError::coded(err_code, "corrupt zip entry offsets"))?
+    {
+        return Err(ActionError::coded(
+            err_code,
+            "zip archive contains overlapping entries",
+        ));
+    }
+
+    let mut total_uncompressed = 0u64;
+    let mut seen_lower = BTreeSet::new();
+    let mut has_code_resources = false;
+    let mut inventory: BTreeMap<String, TreeEntry> = BTreeMap::new();
+    let bundle_prefix = format!("{bundle_name}/");
+    let code_sig_prefix = format!("{bundle_name}/Contents/_CodeSignature");
+    let code_resources_path = format!("{code_sig_prefix}/CodeResources");
+
+    for index in 0..entry_count {
+        let (name, is_dir, perm, uncompressed_size) = {
+            let entry = archive
+                .by_index_raw(index)
+                .map_err(|_| ActionError::coded(err_code, "corrupt zip archive entry"))?;
+            let raw_name = entry
+                .name()
+                .map_err(|_| ActionError::coded(err_code, "zip entry path is not valid UTF-8"))?;
+            let safe_name = bounded_label(&raw_name, 96);
+            if entry.encrypted() {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: encrypted zip members are not accepted"),
+                ));
+            }
+            if !matches!(
+                entry.compression(),
+                CompressionMethod::Stored | CompressionMethod::Deflated
+            ) {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: unsupported zip compression method"),
+                ));
+            }
+            if entry.system() != zip::System::Unix {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: zip member lacks Unix file mode"),
+                ));
+            }
+            // Read raw external_attributes directly: `ZipFile::unix_mode()` clears 0o7000
+            // (setuid/setgid/sticky), which we must reject before extraction.
+            let unix_mode = entry.external_attributes() >> 16;
+            if entry.is_symlink() {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: symlink zip members are not accepted"),
+                ));
+            }
+            let file_type = unix_mode & 0o170_000;
+            let is_dir = match file_type {
+                0o100_000 => false,
+                0o040_000 => true,
+                0o120_000 => {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!("{safe_name}: symlink zip members are not accepted"),
+                    ));
+                }
+                _ => {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!("{safe_name}: unsupported zip member file type 0o{file_type:o}"),
+                    ));
+                }
+            };
+            let perm = unix_mode & 0o7777;
+            if perm & 0o7000 != 0 {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: setuid/setgid/sticky mode 0o{perm:o} is not accepted"),
+                ));
+            }
+            if perm & 0o022 != 0 {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: group/world-writable mode 0o{perm:o} is not accepted"),
+                ));
+            }
+            if !is_dir && (perm & 0o444) != 0o444 {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: file mode 0o{perm:o} is not readable"),
+                ));
+            }
+            let size = entry.size();
+            if is_dir && size != 0 {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: directory member carries non-zero data"),
+                ));
+            }
+            if !is_dir && raw_name.ends_with('/') {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: regular file member ends with '/'"),
+                ));
+            }
+            if entry.enclosed_name().is_none() {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: unsafe zip member path"),
+                ));
+            }
+            (raw_name.into_owned(), is_dir, perm, size)
+        };
+
+        let normalized = validate_member_path(&name, bundle_name, is_dir)
+            .map_err(|err| err.with_code(err_code))?;
+        if !seen_lower.insert(normalized.to_ascii_lowercase()) {
+            return Err(ActionError::coded(
+                err_code,
+                format!(
+                    "{}: duplicate or case-colliding zip entry",
+                    bounded_label(normalized, 96)
+                ),
+            ));
+        }
+
+        if !expect_signed
+            && (normalized == code_sig_prefix
+                || normalized.starts_with(&format!("{code_sig_prefix}/")))
+        {
+            return Err(ActionError::coded(
+                err_code,
+                "unsigned input must not contain Contents/_CodeSignature",
+            ));
+        }
+        if !is_dir && normalized == code_resources_path {
+            has_code_resources = true;
+        }
+
+        let mut consistent = archive
+            .by_index_with_options(
+                index,
+                ZipReadOptions::new().enforce_header_consistency(true),
+            )
+            .map_err(|_| {
+                ActionError::coded(
+                    err_code,
+                    "zip local header disagrees with central directory",
+                )
+            })?;
+
+        if normalized == bundle_name {
+            if !is_dir {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{bundle_name} is not a real directory"),
+                ));
+            }
+            check_unix_mode(bundle_name, perm, true).map_err(|err| err.with_code(err_code))?;
+            continue;
+        }
+
+        let Some(rel) = normalized.strip_prefix(&bundle_prefix) else {
+            return Err(ActionError::coded(
+                err_code,
+                format!(
+                    "{}: member sits outside {bundle_name}/",
+                    bounded_label(normalized, 96)
+                ),
+            ));
+        };
+
+        // Ensure every implicit parent directory is recorded in `inventory` and never collides
+        // with a regular file entry.
+        let mut cursor = 0usize;
+        while let Some(slash) = rel[cursor..].find('/') {
+            let parent = &rel[..cursor + slash];
+            match inventory.get(parent) {
+                Some(TreeEntry {
+                    kind: EntryKind::Dir,
+                    ..
+                }) => {}
+                Some(_) => {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!(
+                            "{}: zip entry collides with file at ancestor path",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
+                }
+                None => {
+                    if inventory.len() >= MAX_ARCHIVE_ENTRIES {
+                        return Err(ActionError::coded(
+                            err_code,
+                            format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
+                        ));
+                    }
+                    inventory.insert(
+                        parent.to_owned(),
+                        TreeEntry {
+                            kind: EntryKind::Dir,
+                            mode: 0o755,
+                        },
+                    );
+                }
+            }
+            cursor += slash + 1;
+        }
+
+        if is_dir {
+            check_unix_mode(rel, perm, true).map_err(|err| err.with_code(err_code))?;
+            match inventory.get_mut(rel) {
+                Some(TreeEntry {
+                    kind: EntryKind::Dir,
+                    mode,
+                }) => *mode = perm,
+                Some(_) => {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!(
+                            "{}: zip directory collides with regular file",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
+                }
+                None => {
+                    if inventory.len() >= MAX_ARCHIVE_ENTRIES {
+                        return Err(ActionError::coded(
+                            err_code,
+                            format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
+                        ));
+                    }
+                    inventory.insert(
+                        rel.to_owned(),
+                        TreeEntry {
+                            kind: EntryKind::Dir,
+                            mode: perm,
+                        },
+                    );
+                }
+            }
+        } else {
+            check_unix_mode(rel, perm, false).map_err(|err| err.with_code(err_code))?;
+            if inventory.contains_key(rel) {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!(
+                        "{}: zip file collides with existing directory entry",
+                        bounded_label(rel, 96)
+                    ),
+                ));
+            }
+            if inventory.len() >= MAX_ARCHIVE_ENTRIES {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
+                ));
+            }
+            let mut capture_file = match capture_targets.iter().find(|t| t.bundle_rel == rel) {
+                Some(target) => Some(
+                    scratch
+                        .create_in_file(target.in_file_name)
+                        .map_err(|err| ActionError::coded(err_code, err))?,
+                ),
+                None => None,
+            };
+            let (actual_size, sha256, is_macho, is_arm64_macho) = hash_and_inspect_reader(
+                &mut consistent,
+                &mut total_uncompressed,
+                capture_file.as_mut(),
+                err_code,
+            )?;
+            if actual_size != uncompressed_size {
+                return Err(ActionError::coded(
+                    err_code,
+                    "zip member decompressed size disagrees with header",
+                ));
+            }
+            if let Some(file) = capture_file {
+                scratch
+                    .seal_in_file_fd(&file)
+                    .map_err(|err| ActionError::coded(err_code, err))?;
+            }
+            inventory.insert(
+                rel.to_owned(),
+                TreeEntry {
+                    kind: EntryKind::File {
+                        size: actual_size,
+                        sha256,
+                        is_macho,
+                        is_arm64_macho,
+                    },
+                    mode: perm,
+                },
+            );
+        }
+    }
+
+    if expect_signed && !has_code_resources {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!("signed zip is missing {code_resources_path}"),
+        ));
+    }
+    if inventory.is_empty() {
+        return Err(ActionError::coded(
+            err_code,
+            format!("zip archive contains no bundle contents under {bundle_name}/"),
+        ));
+    }
+    Ok(inventory)
+}
+
+fn validate_member_path<'a>(
+    raw: &'a str,
+    bundle_name: &str,
+    is_dir: bool,
+) -> Result<&'a str, ActionError> {
+    let trimmed = if is_dir {
+        raw.strip_suffix('/').unwrap_or(raw)
+    } else {
+        raw
+    };
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            format!("{}: unsafe zip member path", bounded_label(raw, 96)),
+        ));
+    }
+    let mut segments = trimmed.split('/');
+    let Some(first) = segments.next() else {
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            "empty zip member path",
+        ));
+    };
+    if first != bundle_name {
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            format!(
+                "{}: member sits outside {bundle_name}/",
+                bounded_label(trimmed, 96)
+            ),
+        ));
+    }
+    for segment in std::iter::once(first).chain(segments) {
+        if matches!(segment, "" | "." | "..") {
+            return Err(ActionError::coded(
+                error_code::ARCHIVE_INVALID,
+                format!("{}: unsafe path segment", bounded_label(trimmed, 96)),
+            ));
+        }
+        if segment == "__MACOSX" || segment.starts_with("._") {
+            return Err(ActionError::coded(
+                error_code::ARCHIVE_INVALID,
+                format!(
+                    "{}: AppleDouble or resource-fork member is not accepted",
+                    bounded_label(trimmed, 96)
+                ),
+            ));
+        }
+    }
+    Ok(trimmed)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EntryKind {
+    Dir,
+    File {
+        size: u64,
+        sha256: String,
+        is_macho: bool,
+        is_arm64_macho: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeEntry {
+    kind: EntryKind,
+    mode: u32,
+}
+
+/// Walks an extracted bundle directory under `scratch.user_fd` using `openat(..., O_NOFOLLOW)`,
+/// `fdopendir`, and `fstat` (refusing symlinks, hardlinks, special files, and owner mismatches),
+/// returning a deterministic inventory keyed by bundle-relative POSIX path.
+fn scan_user_extracted_bundle(
+    scratch: &SigningScratch,
+    user_subdir: &str,
+    bundle_name: &str,
+) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
+    let expected_uid = scratch.expected_user_uid();
+    let subdir_fd = open_child_dir_nofollow(scratch.user_fd.as_fd(), user_subdir, expected_uid)
+        .map_err(|_| {
+            ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "refused unsafe extracted directory in signing workspace",
+            )
+        })?;
+    scan_extracted_bundle_fd(subdir_fd.as_fd(), bundle_name, expected_uid)
+        .map_err(|err| err.with_code(error_code::VERIFY_FAILED))
+}
+
+#[cfg(test)]
+fn scan_extracted_bundle(
+    extract_root: &Path,
+    bundle_name: &str,
+) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
+    let dir_fd = open_dir_nofollow(extract_root).map_err(|err| {
+        ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            format!("open extracted directory: {err}"),
+        )
+    })?;
+    scan_extracted_bundle_fd(dir_fd.as_fd(), bundle_name, None)
+}
+
+fn scan_extracted_bundle_fd(
+    extract_fd: BorrowedFd<'_>,
+    bundle_name: &str,
+    expected_uid: Option<u32>,
+) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
+    let top_entries = read_dir_names_fd(extract_fd).map_err(|_| {
+        ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            "read extracted directory failed",
+        )
+    })?;
+    if top_entries.len() != 1 || top_entries[0] != bundle_name {
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            format!(
+                "extracted archive must contain only {bundle_name} (found {} top-level entries)",
+                top_entries.len()
+            ),
+        ));
+    }
+
+    let bundle_fd =
+        open_child_dir_nofollow(extract_fd, bundle_name, expected_uid).map_err(|_| {
+            ActionError::coded(
+                error_code::ARCHIVE_INVALID,
+                format!("{bundle_name} is not a safe real directory"),
+            )
+        })?;
+    let root_st = fstat_fd(bundle_fd.as_fd()).map_err(|_| {
+        ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            format!("stat {bundle_name} failed"),
+        )
+    })?;
+    check_unix_mode(bundle_name, stat_mode_bits(&root_st), true)?;
+
+    let mut inventory = BTreeMap::new();
+    let mut total_bytes = 0u64;
+    walk_bundle_dir_fd(
+        bundle_fd.as_fd(),
+        "",
+        expected_uid,
+        &mut inventory,
+        &mut total_bytes,
+    )?;
+    Ok(inventory)
+}
+
+fn walk_bundle_dir_fd(
+    dir_fd: BorrowedFd<'_>,
+    rel_prefix: &str,
+    expected_uid: Option<u32>,
+    inventory: &mut BTreeMap<String, TreeEntry>,
+    total_bytes: &mut u64,
+) -> Result<(), ActionError> {
+    let children = read_dir_names_fd(dir_fd).map_err(|_| {
+        ActionError::coded(error_code::ARCHIVE_INVALID, "read bundle directory failed")
+    })?;
+
+    for name in children {
+        if name == "__MACOSX"
+            || name.starts_with("._")
+            || name.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        {
+            return Err(ActionError::coded(
+                error_code::ARCHIVE_INVALID,
+                format!(
+                    "disallowed filename {} in extracted bundle",
+                    bounded_label(&name, 64)
+                ),
+            ));
+        }
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if inventory.len() >= MAX_ARCHIVE_ENTRIES {
+            return Err(ActionError::coded(
+                error_code::ARCHIVE_INVALID,
+                format!("extracted bundle exceeds {MAX_ARCHIVE_ENTRIES} entries"),
+            ));
+        }
+        let st = fstatat_nofollow(dir_fd, &name).map_err(|_| {
+            ActionError::coded(error_code::ARCHIVE_INVALID, format!("stat {rel} failed"))
+        })?;
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFLNK => {
+                return Err(ActionError::coded(
+                    error_code::ARCHIVE_INVALID,
+                    format!("{rel}: symlinks are not permitted in bundle"),
+                ));
+            }
+            libc::S_IFDIR => {
+                let child_fd =
+                    open_child_dir_nofollow(dir_fd, &name, expected_uid).map_err(|_| {
+                        ActionError::coded(
+                            error_code::ARCHIVE_INVALID,
+                            format!("{rel}: unsafe or redirected directory in bundle"),
+                        )
+                    })?;
+                let child_st = fstat_fd(child_fd.as_fd()).map_err(|_| {
+                    ActionError::coded(error_code::ARCHIVE_INVALID, format!("stat {rel} failed"))
+                })?;
+                let mode = stat_mode_bits(&child_st);
+                check_unix_mode(&rel, mode, true)?;
+                inventory.insert(
+                    rel.clone(),
+                    TreeEntry {
+                        kind: EntryKind::Dir,
+                        mode,
+                    },
+                );
+                walk_bundle_dir_fd(child_fd.as_fd(), &rel, expected_uid, inventory, total_bytes)?;
+            }
+            libc::S_IFREG => {
+                let (mut file, file_st) =
+                    open_child_file_nofollow(dir_fd, &name, expected_uid, true).map_err(|_| {
+                        ActionError::coded(
+                            error_code::ARCHIVE_INVALID,
+                            format!("{rel}: unsafe, symlinked, or hardlinked file in bundle"),
+                        )
+                    })?;
+                let mode = stat_mode_bits(&file_st);
+                check_unix_mode(&rel, mode, false)?;
+                let (size, sha256, is_macho, is_arm64_macho) = hash_and_inspect_reader(
+                    &mut file,
+                    total_bytes,
+                    None,
+                    error_code::ARCHIVE_INVALID,
+                )?;
+                inventory.insert(
+                    rel,
+                    TreeEntry {
+                        kind: EntryKind::File {
+                            size,
+                            sha256,
+                            is_macho,
+                            is_arm64_macho,
+                        },
+                        mode,
+                    },
+                );
+            }
+            _ => {
+                return Err(ActionError::coded(
+                    error_code::ARCHIVE_INVALID,
+                    format!("{rel}: unsupported special file in bundle"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_unix_mode(rel: &str, mode: u32, is_dir: bool) -> Result<(), ActionError> {
+    let perm = mode & 0o7777;
+    if perm & 0o7000 != 0 {
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            format!("{rel}: setuid/setgid/sticky mode 0o{perm:o} is refused"),
+        ));
+    }
+    if perm & 0o022 != 0 {
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            format!("{rel}: group/world-writable mode 0o{perm:o} is refused"),
+        ));
+    }
+    if !is_dir && (perm & 0o444) != 0o444 {
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            format!("{rel}: file mode 0o{perm:o} is not readable"),
+        ));
+    }
+    Ok(())
+}
+
+/// Streams a reader with a cumulative `MAX_EXTRACTED_BYTES` cap, computing SHA-256, Mach-O
+/// header detection, and optionally mirroring the exact bytes to an immutable capture file.
+fn hash_and_inspect_reader<R: io::Read>(
+    reader: &mut R,
+    total_bytes: &mut u64,
+    mut capture: Option<&mut File>,
+    err_code: &'static str,
+) -> Result<(u64, String, bool, bool), ActionError> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut header = [0u8; 8];
+    let mut header_len = 0usize;
+    let mut file_bytes = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|_| ActionError::coded(err_code, "failed to read bundle file"))?;
+        if n == 0 {
+            break;
+        }
+        let chunk_len = n as u64;
+        file_bytes = file_bytes
+            .checked_add(chunk_len)
+            .ok_or_else(|| ActionError::coded(err_code, "bundle file size overflow"))?;
+        *total_bytes = total_bytes
+            .checked_add(chunk_len)
+            .ok_or_else(|| ActionError::coded(err_code, "extracted bundle size overflow"))?;
+        if *total_bytes > MAX_EXTRACTED_BYTES {
+            return Err(ActionError::coded(
+                err_code,
+                format!("extracted bundle exceeds {MAX_EXTRACTED_BYTES} byte limit"),
+            ));
+        }
+        if header_len < header.len() {
+            let take = (header.len() - header_len).min(n);
+            header[header_len..header_len + take].copy_from_slice(&buf[..take]);
+            header_len += take;
+        }
+        hasher.update(&buf[..n]);
+        if let Some(dst) = capture.as_deref_mut() {
+            dst.write_all(&buf[..n]).map_err(|_| {
+                ActionError::coded(err_code, "failed to stage immutable bundle file")
+            })?;
+        }
+    }
+    let head = &header[..header_len];
+    Ok((
+        file_bytes,
+        hex_digest(&hasher.finalize()),
+        is_macho_header(head),
+        is_arm64_macho(head),
+    ))
+}
+
+/// Thin 64-bit little-endian arm64 Mach-O (`MH_MAGIC_64` + `CPU_TYPE_ARM64`), matching Station's
+/// `release-lib.mjs` `isArm64MachO`.
+fn is_arm64_macho(bytes: &[u8]) -> bool {
+    bytes.len() >= 8
+        && u32_le(bytes, 0) == Some(0xfeed_facf)
+        && u32_le(bytes, 4) == Some(0x0100_000c)
+}
+
+fn is_macho_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    match magic {
+        // MH_MAGIC / MH_CIGAM / MH_MAGIC_64 / MH_CIGAM_64 / FAT_MAGIC_64 / FAT_CIGAM_64
+        0xfeed_face | 0xcefa_edfe | 0xfeed_facf | 0xcffa_edfe | 0xcafe_babf | 0xbfba_feca => true,
+        // FAT_MAGIC (0xCAFEBABE): distinguish from Java class files via reasonable nfat_arch (1..=32).
+        0xcafe_babe if bytes.len() >= 8 => {
+            let nfat = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            (1..=32).contains(&nfat)
+        }
+        0xbeba_feca if bytes.len() >= 8 => {
+            let nfat = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            (1..=32).contains(&nfat)
+        }
+        _ => false,
+    }
+}
+
+/// Validates extracted bundle contents against the approved bundle, helper, release version, and
+/// immutable source commit policy.
+fn validate_bundle_policy(
+    inventory: &BTreeMap<String, TreeEntry>,
+    bundle: ApprovedBundle,
+    helpers: &[ApprovedHelper],
+    release_version: &str,
+    source_commit: &str,
+    info_plist_xml: &str,
+    allow_code_signature: bool,
+) -> Result<(), ActionError> {
+    let plist = parse_top_level_plist_strings(info_plist_xml)?;
+    let check_plist = |key: &str, want: &str| -> Result<(), ActionError> {
+        match plist.get(key).map(String::as_str) {
+            Some(actual) if actual == want => Ok(()),
+            Some(_) => Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!("Info.plist {key} does not match expected policy value"),
+            )),
+            None => Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!("Info.plist is missing required key {key}"),
+            )),
+        }
+    };
+    check_plist("CFBundleIdentifier", bundle.bundle_id())?;
+    check_plist("CFBundleExecutable", bundle.executable_name())?;
+    check_plist("CFBundlePackageType", "APPL")?;
+    check_plist("CFBundleShortVersionString", release_version)?;
+    check_plist(bundle.source_commit_plist_key(), source_commit)?;
+
+    let mut allowed_executables: BTreeSet<&str> = BTreeSet::new();
+    allowed_executables.insert(bundle.main_executable_path());
+    for helper in helpers {
+        allowed_executables.insert(helper.relative_path());
+    }
+
+    for (rel, entry) in inventory {
+        if !allow_code_signature
+            && (rel == "Contents/_CodeSignature" || rel.starts_with("Contents/_CodeSignature/"))
+        {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "pre-existing signature metadata is not allowed in unsigned input",
+            ));
+        }
+
+        match &entry.kind {
+            EntryKind::Dir => {
+                if is_disallowed_nested_bundle_dir(rel) {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!(
+                            "{}: nested code bundle outside policy",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
+                }
+            }
+            EntryKind::File {
+                is_macho,
+                is_arm64_macho: is_arm64,
+                ..
+            } => {
+                let is_exec_mode = (entry.mode & 0o111) != 0;
+                let lower = rel.to_ascii_lowercase();
+                let is_shared_lib = lower.ends_with(".dylib") || lower.ends_with(".so");
+                if allowed_executables.contains(rel.as_str()) {
+                    if !*is_arm64 {
+                        return Err(ActionError::coded(
+                            error_code::POLICY_VIOLATION,
+                            format!("{rel}: approved executable is not a thin arm64 Mach-O binary"),
+                        ));
+                    }
+                    if (entry.mode & 0o777) != 0o755 {
+                        return Err(ActionError::coded(
+                            error_code::POLICY_VIOLATION,
+                            format!(
+                                "{rel}: approved executable mode is 0o{:o}, expected 0o755",
+                                entry.mode & 0o777
+                            ),
+                        ));
+                    }
+                } else if *is_macho || is_exec_mode || is_shared_lib {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!(
+                            "{}: unexpected executable or native binary outside signing policy",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    for required in &allowed_executables {
+        match inventory.get(*required) {
+            Some(TreeEntry {
+                kind: EntryKind::File { .. },
+                ..
+            }) => {}
+            _ => {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!("{required}: required approved executable is missing from bundle"),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Rejects nested code bundle directories (`.app`, `.xpc`, `.framework`, `.appex`, `.plugin`,
+/// `.kext`, `.qlgenerator`, `.mdimporter`). Pure SwiftPM resource `*.bundle` directories inside
+/// `Contents/Resources/` are permitted only when they contain no Mach-O or executable files
+/// (enforced on every file member above).
+fn is_disallowed_nested_bundle_dir(rel: &str) -> bool {
+    let last = rel.rsplit('/').next().unwrap_or(rel);
+    let lower = last.to_ascii_lowercase();
+    const FORBIDDEN_SUFFIXES: &[&str] = &[
+        ".app",
+        ".xpc",
+        ".framework",
+        ".appex",
+        ".plugin",
+        ".kext",
+        ".qlgenerator",
+        ".mdimporter",
+    ];
+    if FORBIDDEN_SUFFIXES.iter().any(|ext| lower.ends_with(ext)) {
+        return true;
+    }
+    if lower.ends_with(".bundle") && !rel.starts_with("Contents/Resources/") {
+        return true;
+    }
+    false
+}
+
+/// Verifies the re-extracted signed bundle against the pre-sign baseline:
+/// - Every baseline entry remains present with identical type and Unix mode.
+/// - Every non-executable file is byte-for-byte unchanged (identical SHA-256).
+/// - Only allowed executables (main executable + approved helpers) may have changed bytes.
+/// - Every newly added entry sits strictly under `Contents/_CodeSignature`, and
+///   `Contents/_CodeSignature/CodeResources` is present.
+fn verify_signed_tree_diff(
+    baseline: &BTreeMap<String, TreeEntry>,
+    signed: &BTreeMap<String, TreeEntry>,
+    bundle: ApprovedBundle,
+    helpers: &[ApprovedHelper],
+) -> Result<(), ActionError> {
+    let mut allowed_executables: BTreeSet<&str> = BTreeSet::new();
+    allowed_executables.insert(bundle.main_executable_path());
+    for helper in helpers {
+        allowed_executables.insert(helper.relative_path());
+    }
+
+    for (rel, before) in baseline {
+        let Some(after) = signed.get(rel) else {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                format!("{rel}: missing from re-extracted signed bundle"),
+            ));
+        };
+        if after.mode != before.mode {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                format!(
+                    "{rel}: mode changed from 0o{:o} to 0o{:o}",
+                    before.mode, after.mode
+                ),
+            ));
+        }
+        match (&before.kind, &after.kind) {
+            (EntryKind::Dir, EntryKind::Dir) => {}
+            (
+                EntryKind::File {
+                    sha256: before_sha, ..
+                },
+                EntryKind::File {
+                    sha256: after_sha,
+                    is_arm64_macho,
+                    ..
+                },
+            ) => {
+                if allowed_executables.contains(rel.as_str()) {
+                    if !*is_arm64_macho {
+                        return Err(ActionError::coded(
+                            error_code::VERIFY_FAILED,
+                            format!("{rel}: signed executable is no longer a valid arm64 Mach-O"),
+                        ));
+                    }
+                } else if before_sha != after_sha {
+                    return Err(ActionError::coded(
+                        error_code::VERIFY_FAILED,
+                        format!("{rel}: non-executable file changed during signing"),
+                    ));
+                }
+            }
+            _ => {
+                return Err(ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!("{rel}: file type changed during signing"),
+                ));
+            }
+        }
+    }
+
+    for rel in signed.keys() {
+        if baseline.contains_key(rel) {
+            continue;
+        }
+        if rel != "Contents/_CodeSignature" && !rel.starts_with("Contents/_CodeSignature/") {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                format!("{rel}: unexpected file added outside Contents/_CodeSignature"),
+            ));
+        }
+    }
+
+    match signed.get("Contents/_CodeSignature/CodeResources") {
+        Some(TreeEntry {
+            kind: EntryKind::File { size, .. },
+            ..
+        }) if *size > 0 => Ok(()),
+        _ => Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "Contents/_CodeSignature/CodeResources missing or empty in signed bundle",
+        )),
+    }
+}
+
+/// Pair of original and signature-stripped (`codesign --remove-signature`) Mach-O executable bytes.
+#[derive(Clone, Copy)]
+struct ExecutablePair<'a> {
+    original: &'a [u8],
+    stripped: &'a [u8],
+}
+
+/// Proven thin arm64 Mach-O layout where `__LINKEDIT.vmsize` was page-rounded for a replaced code
+/// signature and left in place by `codesign --remove-signature` (mirroring Station's
+/// `conn/apps/server/tools/release/release-lib.mjs` `retainedLayout`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RetainedLayout {
+    vm_size_offset: usize,
+    slot_start: usize,
+    padding_start: usize,
+}
+
+fn retained_layout(pair: ExecutablePair<'_>) -> Option<RetainedLayout> {
+    const PAGE: usize = 16_384;
+    const PAGE_U64: u64 = 16_384;
+    const TEXT_NAME: [u8; 16] = *b"__TEXT\0\0\0\0\0\0\0\0\0\0";
+    const LINKEDIT_NAME: [u8; 16] = *b"__LINKEDIT\0\0\0\0\0\0";
+
+    let file = pair.original;
+    let stripped = pair.stripped;
+    if file.len() < 32
+        || !is_arm64_macho(file)
+        || u32_le(file, 8) != Some(0) // CPU_SUBTYPE_ARM64_ALL
+        || u32_le(file, 12) != Some(2)
+    // MH_EXECUTE
+    {
+        return None;
+    }
+    let count = u32_le(file, 16)?;
+    let sizeofcmds = usize::try_from(u32_le(file, 20)?).ok()?;
+    let end = 32usize.checked_add(sizeofcmds)?;
+    if end > stripped.len() || end > file.len() {
+        return None;
+    }
+
+    let mut at = 32usize;
+    let mut segment_end = 0usize;
+    let mut vm_end = 0u64;
+    let mut linkedit: Option<(usize, usize)> = None;
+    let mut signature: Option<usize> = None;
+
+    for _ in 0..count {
+        if at.checked_add(8)? > end {
+            return None;
+        }
+        let cmd = u32_le(file, at)?;
+        let size = usize::try_from(u32_le(file, at + 4)?).ok()?;
+        if size < 8 || !size.is_multiple_of(8) || at.checked_add(size)? > end {
+            return None;
+        }
+        if cmd == 0x19 {
+            // LC_SEGMENT_64
+            let nsects = usize::try_from(u32_le(file, at + 64)?).ok()?;
+            let expected_size = 72usize.checked_add(nsects.checked_mul(80)?)?;
+            if linkedit.is_some() || size < 72 || size != expected_size {
+                return None;
+            }
+            let address = u64_le(file, at + 24)?;
+            let allocation = u64_le(file, at + 32)?;
+            let start = usize::try_from(u64_le(file, at + 40)?).ok()?;
+            let length = usize::try_from(u64_le(file, at + 48)?).ok()?;
+            let end_off = start.checked_add(length)?;
+            if start != segment_end || !start.is_multiple_of(PAGE) || end_off > file.len() {
+                return None;
+            }
+            if address < vm_end
+                || !address.is_multiple_of(PAGE_U64)
+                || allocation < u64::try_from(length).ok()?
+            {
+                return None;
+            }
+            vm_end = address.checked_add(allocation)?;
+            segment_end = end_off;
+            let name = file.get(at + 8..at + 24)?;
+            if start == 0 && length > 0 && (name != TEXT_NAME || length < end) {
+                return None;
+            }
+            if name == LINKEDIT_NAME {
+                if size != 72 || start < end || start >= stripped.len() || segment_end != file.len()
+                {
+                    return None;
+                }
+                let length_u64 = u64::try_from(length).ok()?;
+                let rounded = length_u64
+                    .checked_add(PAGE_U64 - 1)?
+                    .checked_div(PAGE_U64)?
+                    .checked_mul(PAGE_U64)?;
+                if allocation != rounded {
+                    return None;
+                }
+                if u32_le(file, at + 56) != Some(1) || u32_le(file, at + 60) != Some(1) {
+                    return None;
+                }
+                linkedit = Some((at, start));
+            }
+        } else if cmd == 0x1d {
+            // LC_CODE_SIGNATURE, last command and last data in __LINKEDIT.
+            if size != 16 || at + size != end {
+                return None;
+            }
+            signature = Some(at);
+        }
+        at += size;
+    }
+    let (linkedit_cmd, linkedit_start) = linkedit?;
+    let sig_cmd = signature?;
+    if at != end {
+        return None;
+    }
+
+    let offset = usize::try_from(u32_le(file, sig_cmd + 8)?).ok()?;
+    let sig_size = usize::try_from(u32_le(file, sig_cmd + 12)?).ok()?;
+    let aligned_stripped = stripped.len().checked_add(15)? & !15usize;
+    if offset != aligned_stripped
+        || sig_size < 12
+        || offset.checked_add(sig_size)? != file.len()
+        || file
+            .get(stripped.len()..offset)?
+            .iter()
+            .any(|&byte| byte != 0)
+    {
+        return None;
+    }
+
+    // Bound the big-endian SuperBlob (CSMAGIC_EMBEDDED_SIGNATURE) and its blob index.
+    if u32_be(file, offset) != Some(0xfade_0cc0) {
+        return None;
+    }
+    let used = usize::try_from(u32_be(file, offset + 4)?).ok()?;
+    let blobs = usize::try_from(u32_be(file, offset + 8)?).ok()?;
+    let min_used = 12usize.checked_add(blobs.checked_mul(8)?)?;
+    if blobs == 0 || used < min_used || used > sig_size {
+        return None;
+    }
+
+    // Reproduce `codesign --remove-signature` byte-for-byte on the header + load commands.
+    if file.get(end..stripped.len())? != stripped.get(end..)? {
+        return None;
+    }
+    let mut expected = file.get(0..end)?.to_vec();
+    expected[16..20].copy_from_slice(&count.checked_sub(1)?.to_le_bytes());
+    let new_sizeofcmds = u32::try_from(sizeofcmds.checked_sub(16)?).ok()?;
+    expected[20..24].copy_from_slice(&new_sizeofcmds.to_le_bytes());
+    expected[sig_cmd..end].fill(0);
+    let new_linkedit_filesize = u64::try_from(stripped.len().checked_sub(linkedit_start)?).ok()?;
+    expected[linkedit_cmd + 48..linkedit_cmd + 56]
+        .copy_from_slice(&new_linkedit_filesize.to_le_bytes());
+    let matches_header = if expected.as_slice() == stripped.get(0..end)? {
+        true
+    } else {
+        let shrunk_vmsize = new_linkedit_filesize
+            .checked_add(PAGE_U64 - 1)?
+            .checked_div(PAGE_U64)?
+            .checked_mul(PAGE_U64)?;
+        expected[linkedit_cmd + 32..linkedit_cmd + 40]
+            .copy_from_slice(&shrunk_vmsize.to_le_bytes());
+        expected.as_slice() == stripped.get(0..end)?
+    };
+    if !matches_header {
+        return None;
+    }
+
+    Some(RetainedLayout {
+        vm_size_offset: linkedit_cmd + 32,
+        slot_start: offset,
+        padding_start: offset.checked_add(used)?,
+    })
+}
+
+/// Compares unsigned and signed executables after `codesign --remove-signature`, always proving
+/// that both stripped outputs derive byte-for-byte from their immutable originals (preserving
+/// Station's exact byte-level checks in `conn/apps/server/tools/release/release-lib.mjs:486`).
+fn same_executable(unsigned: ExecutablePair<'_>, signed: ExecutablePair<'_>) -> bool {
+    let a = unsigned.stripped;
+    let b = signed.stripped;
+    if a.len() != b.len() || a.len() < 32 || !is_arm64_macho(a) {
+        return false;
+    }
+    // Always prove `signed.stripped` was produced from the immutable `signed.original` by removing
+    // only `LC_CODE_SIGNATURE`, preventing a substituted `compare/` file from forging `a == b`.
+    let Some(candidate) = retained_layout(signed) else {
+        return false;
+    };
+    let linker = if unsigned.original == unsigned.stripped {
+        None
+    } else {
+        let Some(layout) = retained_layout(unsigned) else {
+            return false;
+        };
+        Some(layout)
+    };
+    // codesign can leave bytes from the old signature after the new SuperBlob; only the baseline
+    // unsigned executable may supply residue, and the baseline's own tail must be zero.
+    if let Some(linker) = linker {
+        if linker.slot_start != candidate.slot_start
+            || linker.vm_size_offset != candidate.vm_size_offset
+        {
+            return false;
+        }
+        if unsigned
+            .original
+            .get(linker.padding_start..)
+            .is_none_or(|tail| tail.iter().any(|&byte| byte != 0))
+        {
+            return false;
+        }
+        for (i, &byte) in signed
+            .original
+            .iter()
+            .enumerate()
+            .skip(candidate.padding_start)
+        {
+            if byte != 0 && unsigned.original.get(i).copied() != Some(byte) {
+                return false;
+            }
+        }
+    } else if signed
+        .original
+        .get(candidate.padding_start..)
+        .is_none_or(|tail| tail.iter().any(|&byte| byte != 0))
+    {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let offset = candidate.vm_size_offset;
+    a.get(0..offset) == b.get(0..offset) && a.get(offset + 8..) == b.get(offset + 8..)
+}
+
+/// Verifies every signed executable (main binary + every approved helper) matches its immutable
+/// unsigned baseline byte-for-byte after `codesign --remove-signature` (modulo proven
+/// `__LINKEDIT.vmsize` page rounding). All mutable copies and `chmod`s run as `primary_user`.
+fn verify_signed_executables(
+    tools: ToolContext<'_>,
+    scratch: &SigningScratch,
+    baseline: &BTreeMap<String, TreeEntry>,
+    verified: &BTreeMap<String, TreeEntry>,
+    executables: &[String],
+) -> Result<(), ActionError> {
+    for (idx, rel) in executables.iter().enumerate() {
+        let Some(TreeEntry {
+            kind:
+                EntryKind::File {
+                    sha256: baseline_sha,
+                    ..
+                },
+            ..
+        }) = baseline.get(rel)
+        else {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                format!("{rel}: missing baseline executable digest"),
+            ));
+        };
+        let Some(TreeEntry {
+            kind:
+                EntryKind::File {
+                    sha256: verified_sha,
+                    ..
+                },
+            ..
+        }) = verified.get(rel)
+        else {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                format!("{rel}: missing signed executable digest"),
+            ));
+        };
+
+        let baseline_in_name = format!("baseline-exe-{idx}");
+        let signed_in_name = format!("signed-exe-{idx}");
+        let unsigned_orig = scratch
+            .read_in_file(&baseline_in_name, MAX_EXTRACTED_BYTES)
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!("{rel}: failed to read baseline executable"),
+                )
+            })?;
+        let signed_orig = scratch
+            .read_in_file(&signed_in_name, MAX_EXTRACTED_BYTES)
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!("{rel}: failed to read signed executable"),
+                )
+            })?;
+        if hex_digest(&Sha256::digest(&unsigned_orig)) != *baseline_sha
+            || hex_digest(&Sha256::digest(&signed_orig)) != *verified_sha
+        {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                format!("{rel}: immutable executable differs from archive digest"),
+            ));
+        }
+
+        let baseline_in_path = scratch.in_file_path(&baseline_in_name);
+        let signed_in_path = scratch.in_file_path(&signed_in_name);
+        let u_strip_name = format!("unsigned-strip-{idx}");
+        let s_strip_name = format!("signed-strip-{idx}");
+        let unsigned_stripped_path = scratch.compare_dir.join(&u_strip_name);
+        let signed_stripped_path = scratch.compare_dir.join(&s_strip_name);
+
+        let baseline_in_str = path_str(&baseline_in_path, error_code::VERIFY_FAILED)?;
+        let signed_in_str = path_str(&signed_in_path, error_code::VERIFY_FAILED)?;
+        let u_strip_str = path_str(&unsigned_stripped_path, error_code::VERIFY_FAILED)?;
+        let s_strip_str = path_str(&signed_stripped_path, error_code::VERIFY_FAILED)?;
+
+        // Stage writable scratch copies strictly as primary_user (no privileged copy/chmod).
+        tools.run(
+            CP_PATH,
+            &[baseline_in_str, u_strip_str],
+            QUICK_TOOL_TIMEOUT,
+            error_code::VERIFY_FAILED,
+            "stage baseline executable for comparison",
+        )?;
+        tools.run(
+            CP_PATH,
+            &[signed_in_str, s_strip_str],
+            QUICK_TOOL_TIMEOUT,
+            error_code::VERIFY_FAILED,
+            "stage signed executable for comparison",
+        )?;
+        tools.run(
+            CHMOD_PATH,
+            &["0700", u_strip_str, s_strip_str],
+            QUICK_TOOL_TIMEOUT,
+            error_code::VERIFY_FAILED,
+            "chmod comparison executables",
+        )?;
+        tools.run(
+            CODESIGN_PATH,
+            &["--remove-signature", u_strip_str],
+            QUICK_TOOL_TIMEOUT,
+            error_code::VERIFY_FAILED,
+            "codesign remove-signature baseline",
+        )?;
+        tools.run(
+            CODESIGN_PATH,
+            &["--remove-signature", s_strip_str],
+            QUICK_TOOL_TIMEOUT,
+            error_code::VERIFY_FAILED,
+            "codesign remove-signature signed",
+        )?;
+
+        let unsigned_stripped = scratch
+            .read_user_file(&["compare", &u_strip_name], MAX_EXTRACTED_BYTES)
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!("{rel}: failed to safely read stripped baseline executable"),
+                )
+            })?;
+        let signed_stripped = scratch
+            .read_user_file(&["compare", &s_strip_name], MAX_EXTRACTED_BYTES)
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!("{rel}: failed to safely read stripped signed executable"),
+                )
+            })?;
+
+        if !same_executable(
+            ExecutablePair {
+                original: &unsigned_orig,
+                stripped: &unsigned_stripped,
+            },
+            ExecutablePair {
+                original: &signed_orig,
+                stripped: &signed_stripped,
+            },
+        ) {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                format!("{rel}: executable differs beyond its signature"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parses top-level `<key>...</key><string>...</string>` pairs from an XML property list while
+/// safely skipping nested `<dict>`/`<array>` values (such as `CFBundleURLTypes`).
+fn parse_top_level_plist_strings(xml: &str) -> Result<BTreeMap<String, String>, ActionError> {
+    let mut s = xml.trim();
+    let Some(plist_start) = s.find("<plist") else {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "Info.plist is not an XML property list",
+        ));
+    };
+    s = &s[plist_start..];
+    let Some(plist_tag_end) = s.find('>') else {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "malformed <plist> tag in Info.plist",
+        ));
+    };
+    s = &s[plist_tag_end + 1..];
+    let Some(plist_close) = s.rfind("</plist>") else {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "missing </plist> closing tag in Info.plist",
+        ));
+    };
+    s = s[..plist_close].trim();
+
+    let mut cursor = 0usize;
+    let mut depth = 0usize;
+    let mut seen_root_dict = false;
+    let mut pending_key: Option<String> = None;
+    let mut seen_keys = BTreeSet::new();
+    let mut strings = BTreeMap::new();
+
+    while cursor < s.len() {
+        let rest = &s[cursor..];
+        let trimmed = rest.trim_start();
+        cursor += rest.len() - trimmed.len();
+        if cursor >= s.len() {
+            break;
+        }
+        if s[cursor..].starts_with("<!--") {
+            let Some(end) = s[cursor..].find("-->") else {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "unterminated XML comment in Info.plist",
+                ));
+            };
+            cursor += end + 3;
+            continue;
+        }
+        if !s[cursor..].starts_with('<') {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "unexpected character data in Info.plist",
+            ));
+        }
+        let Some(tag_end_rel) = s[cursor..].find('>') else {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "unterminated XML tag in Info.plist",
+            ));
+        };
+        let tag = &s[cursor + 1..cursor + tag_end_rel].trim();
+        cursor += tag_end_rel + 1;
+
+        match *tag {
+            "dict" => {
+                if depth == 0 {
+                    if seen_root_dict {
+                        return Err(ActionError::coded(
+                            error_code::POLICY_VIOLATION,
+                            "Info.plist has multiple root dicts",
+                        ));
+                    }
+                    seen_root_dict = true;
+                } else if depth == 1 {
+                    pending_key.take();
+                }
+                depth += 1;
+            }
+            "/dict" => {
+                if depth == 0 {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "unbalanced </dict> in Info.plist",
+                    ));
+                }
+                depth -= 1;
+            }
+            "array" => {
+                if depth == 0 {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "Info.plist root must be a <dict>",
+                    ));
+                }
+                if depth == 1 {
+                    pending_key.take();
+                }
+                depth += 1;
+            }
+            "/array" => {
+                if depth <= 1 {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "unbalanced </array> in Info.plist",
+                    ));
+                }
+                depth -= 1;
+            }
+            "dict/" | "array/" | "true/" | "false/" => {
+                if depth == 0 {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "Info.plist root must be a non-empty <dict>",
+                    ));
+                }
+                if depth == 1 {
+                    pending_key.take();
+                }
+            }
+            "key" => {
+                let (content, next) = read_xml_text_until(s, cursor, "</key>")?;
+                cursor = next;
+                if depth == 1 {
+                    let key = unescape_xml(content)?;
+                    if !seen_keys.insert(key.clone()) {
+                        return Err(ActionError::coded(
+                            error_code::POLICY_VIOLATION,
+                            "Info.plist lists a duplicate top-level key",
+                        ));
+                    }
+                    pending_key = Some(key);
+                }
+            }
+            "string" => {
+                let (content, next) = read_xml_text_until(s, cursor, "</string>")?;
+                cursor = next;
+                if depth == 1
+                    && let Some(key) = pending_key.take()
+                {
+                    strings.insert(key, unescape_xml(content)?);
+                }
+            }
+            "string/" => {
+                if depth == 1
+                    && let Some(key) = pending_key.take()
+                {
+                    strings.insert(key, String::new());
+                }
+            }
+            "integer" | "real" | "data" | "date" => {
+                let closing = format!("</{tag}>");
+                let (_, next) = read_xml_text_until(s, cursor, &closing)?;
+                cursor = next;
+                if depth == 1 {
+                    pending_key.take();
+                }
+            }
+            _ => {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "unexpected XML tag in Info.plist",
+                ));
+            }
+        }
+    }
+
+    if !seen_root_dict || depth != 0 {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "Info.plist has unbalanced structure",
+        ));
+    }
+    Ok(strings)
+}
+
+fn read_xml_text_until<'a>(
+    s: &'a str,
+    start: usize,
+    closing: &str,
+) -> Result<(&'a str, usize), ActionError> {
+    let Some(rel_end) = s[start..].find(closing) else {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!("missing {closing} in Info.plist"),
+        ));
+    };
+    let content = &s[start..start + rel_end];
+    if content.contains('<') {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!("nested markup inside Info.plist element before {closing}"),
+        ));
+    }
+    Ok((content, start + rel_end + closing.len()))
+}
+
+fn unescape_xml(text: &str) -> Result<String, ActionError> {
+    if !text.contains('&') {
+        return Ok(text.to_owned());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 1..];
+        let Some(semi) = after.find(';') else {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "malformed XML entity in Info.plist",
+            ));
+        };
+        let entity = &after[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ => {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "unsupported XML entity in Info.plist",
+                ));
+            }
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Verifies `codesign -dvv` output for trusted team `9SVJ4SYB9B`, Developer ID Application chain,
+/// hardened runtime, secure timestamp, and exact `Identifier`.
+fn verify_signature_details(details: &str, expected_identifier: &str) -> Result<(), ActionError> {
+    let mut identifiers = Vec::new();
+    let mut teams = Vec::new();
+    let mut authorities = Vec::new();
+    let mut has_runtime = false;
+    let mut has_timestamp = false;
+    let mut is_adhoc = false;
+
+    for raw in details.lines() {
+        let line = raw.trim();
+        if let Some(id) = line.strip_prefix("Identifier=") {
+            identifiers.push(id);
+        } else if let Some(team) = line.strip_prefix("TeamIdentifier=") {
+            teams.push(team);
+        } else if let Some(auth) = line.strip_prefix("Authority=") {
+            authorities.push(auth);
+        } else if line == "Signature=adhoc" {
+            is_adhoc = true;
+        } else if let Some(ts) = line.strip_prefix("Timestamp=")
+            && !ts.trim().is_empty()
+            && !ts.trim().eq_ignore_ascii_case("none")
+        {
+            has_timestamp = true;
+        }
+        if has_hardened_runtime_flag(line) {
+            has_runtime = true;
+        }
+    }
+
+    if is_adhoc {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "signature is ad-hoc; Developer ID Application signature is required",
+        ));
+    }
+    if identifiers.len() != 1 || identifiers[0] != expected_identifier {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!("signed Identifier did not match expected {expected_identifier}"),
+        ));
+    }
+    if teams.len() != 1 || teams[0] != TRUSTED_TEAM_ID {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!("signed TeamIdentifier did not match trusted team {TRUSTED_TEAM_ID}"),
+        ));
+    }
+    if !has_runtime {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "signature does not enable hardened runtime",
+        ));
+    }
+    if !has_timestamp {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "signature does not carry a secure timestamp",
+        ));
+    }
+    let leaf_suffix = format!(" ({TRUSTED_TEAM_ID})");
+    let leaf_ok = authorities.first().is_some_and(|leaf| {
+        leaf.strip_prefix("Developer ID Application: ")
+            .and_then(|rest| rest.strip_suffix(&leaf_suffix))
+            .is_some_and(|org| !org.trim().is_empty())
+    });
+    if authorities.len() != 3
+        || !leaf_ok
+        || authorities[1] != "Developer ID Certification Authority"
+        || authorities[2] != "Apple Root CA"
+    {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!(
+                "unexpected Developer ID authority chain (expected Apple Developer ID Application chain for team {TRUSTED_TEAM_ID})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn has_hardened_runtime_flag(line: &str) -> bool {
+    let Some(idx) = line.find("flags=0x") else {
+        return false;
+    };
+    let rest = &line[idx + "flags=0x".len()..];
+    let hex_len = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+    if hex_len == 0 {
+        return false;
+    }
+    let after_hex = &rest[hex_len..];
+    let Some(inner) = after_hex
+        .strip_prefix('(')
+        .and_then(|s| s.split(')').next())
+    else {
+        return false;
+    };
+    inner.split(',').any(|flag| flag.trim() == "runtime")
+}
+
+/// Canonicalizes a `codesign` designated requirement string (matching `release-lib.mjs`
+/// `canonicalRequirement`).
+fn canonical_requirement(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    let mut rest = text;
+    // Normalize `/* exists */` comments printed by `codesign -d -r-` back to `exists`.
+    while let Some(start) = rest.find("/*") {
+        normalized.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("*/") {
+            let inside = after[..end].trim();
+            if inside == "exists" {
+                normalized.push_str("exists");
+            } else {
+                normalized.push_str("/*");
+                normalized.push_str(&after[..end]);
+                normalized.push_str("*/");
+            }
+            rest = &after[end + 2..];
+        } else {
+            normalized.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    normalized.push_str(rest);
+
+    // Strip quotes around plain `[A-Za-z0-9.-]+` tokens.
+    let mut unquoted = String::with_capacity(normalized.len());
+    let bytes = normalized.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"'
+            && let Some(rel_end) = normalized[i + 1..].find('"')
+        {
+            let token = &normalized[i + 1..i + 1 + rel_end];
+            if !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            {
+                unquoted.push_str(token);
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        let Some(ch) = normalized[i..].chars().next() else {
+            break;
+        };
+        unquoted.push(ch);
+        i += ch.len_utf8();
+    }
+
+    unquoted.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Verifies `codesign -d -r-` output embeds the exact expected designated requirement.
+fn verify_designated_requirement(output: &str, expected: &str) -> Result<(), ActionError> {
+    let lines: Vec<&str> = output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("designated => "))
+        .collect();
+    if lines.len() != 1 {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!("expected one designated requirement, found {}", lines.len()),
+        ));
+    }
+    if canonical_requirement(lines[0]) != canonical_requirement(expected) {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "embedded designated requirement did not match approved Developer ID requirement",
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies `codesign -d --entitlements - --xml` stdout grants zero entitlements.
+fn verify_no_entitlements(stdout: &str) -> Result<(), ActionError> {
+    let text = stdout.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        return Ok(());
+    }
+    if text.contains("<key>") {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "signed binary carries entitlements outside policy (expected none)",
+        ));
+    }
+    let Some(plist_pos) = text.find("<plist") else {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "entitlements output is not an empty property list",
+        ));
+    };
+    let after_open = &text[plist_pos..];
+    let Some(tag_end) = after_open.find('>') else {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "malformed entitlements property list",
+        ));
+    };
+    let Some(close_pos) = after_open.rfind("</plist>") else {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "unclosed entitlements property list",
+        ));
+    };
+    let inner = after_open[tag_end + 1..close_pos].trim();
+    let collapsed: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
+    if matches!(collapsed.as_str(), "<dict/>" | "<dict></dict>") {
+        Ok(())
+    } else {
+        Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "entitlements property list is not empty",
+        ))
+    }
+}
+
+/// Shared execution context for invoking fixed macOS system tools as `primary_user`
+/// via mandatory privilege drop.
+#[derive(Clone, Copy)]
+struct ToolContext<'a> {
+    runner: &'a dyn ToolRunner,
+    user: &'a SigningUser,
+    tmp_dir: &'a Path,
+}
+
+/// Detects macOS Security.framework non-interactive Keychain refusal patterns in captured tool
+/// output without exposing the raw tool text in errors or logs.
+fn is_keychain_interaction_refused(out: &ToolOutput) -> bool {
+    let check = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("errsecinteractionnotallowed")
+            || lower.contains("user interaction is not allowed")
+            || lower.contains("no keychain is available")
+            || lower.contains("keychain cannot be found")
+            || lower.contains("errsecinternalcomponent")
+    };
+    check(&out.stderr) || check(&out.stdout)
+}
+
+impl ToolContext<'_> {
+    fn run(
+        self,
+        tool: &str,
+        args: &[&str],
+        timeout: Duration,
+        failure_code: &'static str,
+        context: &str,
+    ) -> Result<ToolOutput, ActionError> {
+        let argv = build_tool_argv(self.user, self.tmp_dir, tool, args);
+        let out = self.runner.run(&argv, timeout).map_err(|err| match err {
+            ToolRunError::Cancelled => orbit_proto::rpc::cancelled(),
+            ToolRunError::Failed(detail) => {
+                ActionError::coded(failure_code, format!("{context}: {detail}"))
+            }
+        })?;
+        if out.success {
+            Ok(out)
+        } else {
+            let code = out
+                .code
+                .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+            if matches!(tool, SECURITY_PATH | CODESIGN_PATH)
+                && is_keychain_interaction_refused(&out)
+            {
+                return Err(ActionError::coded(
+                    error_code::SESSION_UNAVAILABLE,
+                    format!(
+                        "{context} failed: non-interactive keychain access unavailable (exit status {code})"
+                    ),
+                ));
+            }
+            // Never echo raw tool stdout/stderr into ActionError, receipts, or logs.
+            Err(ActionError::coded(
+                failure_code,
+                format!("{context} failed (exit status {code})"),
+            ))
+        }
+    }
+}
+
+fn verify_signed_target(
+    tools: ToolContext<'_>,
+    target: &Path,
+    expected_identifier: &str,
+    expected_requirement: &str,
+    deep: bool,
+) -> Result<(), ActionError> {
+    let target_str = target
+        .to_str()
+        .ok_or_else(|| ActionError::coded(error_code::VERIFY_FAILED, "target path is not UTF-8"))?;
+    let test_req = format!("={expected_requirement}");
+    let mut verify_args = vec!["--verify", "--strict"];
+    if deep {
+        verify_args.push("--deep");
+    }
+    verify_args.extend(["--verbose=2", "--test-requirement", &test_req, target_str]);
+    tools.run(
+        CODESIGN_PATH,
+        &verify_args,
+        SIGN_TOOL_TIMEOUT,
+        error_code::VERIFY_FAILED,
+        &format!("codesign verify {expected_identifier}"),
+    )?;
+
+    let details_out = tools.run(
+        CODESIGN_PATH,
+        &["-dvv", target_str],
+        QUICK_TOOL_TIMEOUT,
+        error_code::VERIFY_FAILED,
+        &format!("codesign details {expected_identifier}"),
+    )?;
+    let combined_details = format!("{}\n{}", details_out.stdout, details_out.stderr);
+    verify_signature_details(&combined_details, expected_identifier)?;
+
+    let req_out = tools.run(
+        CODESIGN_PATH,
+        &["-d", "-r-", target_str],
+        QUICK_TOOL_TIMEOUT,
+        error_code::VERIFY_FAILED,
+        &format!("codesign requirements {expected_identifier}"),
+    )?;
+    let combined_req = format!("{}\n{}", req_out.stdout, req_out.stderr);
+    verify_designated_requirement(&combined_req, expected_requirement)?;
+
+    let ent_out = tools.run(
+        CODESIGN_PATH,
+        &["-d", "--entitlements", "-", "--xml", target_str],
+        QUICK_TOOL_TIMEOUT,
+        error_code::VERIFY_FAILED,
+        &format!("codesign entitlements {expected_identifier}"),
+    )?;
+    verify_no_entitlements(&ent_out.stdout)?;
+    Ok(())
+}
+
+/// Checks whether this signing order has been cancelled via `operation.cancel` or expired.
+fn check_not_fenced(controls: &RunControls) -> Result<(), ActionError> {
+    if controls
+        .cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return Err(orbit_proto::rpc::cancelled());
+    }
+    if controls
+        .expires_at
+        .is_some_and(|deadline| Utc::now() > deadline)
+    {
+        return Err(ActionError::coded(
+            "operation.expired",
+            "signing order expired before completion; send a fresh signing order",
+        ));
+    }
+    Ok(())
+}
+
+/// Executes one sealed `macos.app_sign` order end-to-end with default fencing controls.
+#[cfg(test)]
+pub(crate) fn run(
+    host: &HostState,
+    objects: &dyn ObjectChannel,
+    runner: &dyn ToolRunner,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    run_with_controls(host, objects, runner, params, &RunControls::default())
+}
+
+/// Executes one sealed `macos.app_sign` order end-to-end with cancellation/expiry fencing and
+/// returns its serialized [`AppSignReceipt`]. Every error diagnostic is sanitized and strictly
+/// bounded before leaving this boundary.
+pub(crate) fn run_with_controls(
+    host: &HostState,
+    objects: &dyn ObjectChannel,
+    runner: &dyn ToolRunner,
+    params: &Value,
+    controls: &RunControls,
+) -> Result<Value, ActionError> {
+    run_with_controls_inner(host, objects, runner, params, controls).map_err(sanitize_error)
+}
+
+fn run_with_controls_inner(
+    host: &HostState,
+    objects: &dyn ObjectChannel,
+    runner: &dyn ToolRunner,
+    params: &Value,
+    controls: &RunControls,
+) -> Result<Value, ActionError> {
+    check_not_fenced(controls)?;
+
+    let order: AppSignOrder = serde_json::from_value(params.clone()).map_err(|_| {
+        ActionError::coded(
+            error_code::VALIDATION_FAILED,
+            "invalid macos.app_sign order parameters",
+        )
+    })?;
+    order
+        .validate()
+        .map_err(|err| ActionError::coded(error_code::VALIDATION_FAILED, err))?;
+
+    if !order.bundle.is_release_signing_enabled() {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "ConnGpui release signing is disabled pending owner decision: on-demand CEF is incompatible with hardened runtime under current policy",
+        ));
+    }
+
+    let user = authorize_host(host)?;
+
+    let _lock = SIGNING_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    check_not_fenced(controls)?;
+
+    #[cfg(not(test))]
+    let scratch = SigningScratch::new(user.clone())
+        .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
+    #[cfg(test)]
+    let scratch = if host.simulate_unprivileged_fs {
+        SigningScratch::new_simulated(user.clone())
+    } else {
+        SigningScratch::new(user.clone())
+    }
+    .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
+    let tools = ToolContext {
+        runner,
+        user,
+        tmp_dir: &scratch.tmp_dir,
+    };
+
+    // 1. Prove the privilege-dropped execution context is inside primary_user's live Aqua GUI
+    // bootstrap session before touching Keychain, object storage, or codesign.
+    let manager_out = tools.run(
+        LAUNCHCTL_PATH,
+        &["managername"],
+        QUICK_TOOL_TIMEOUT,
+        error_code::SESSION_UNAVAILABLE,
+        "launchctl managername",
+    )?;
+    if manager_out.stdout.trim() != "Aqua" {
+        return Err(ActionError::coded(
+            error_code::SESSION_UNAVAILABLE,
+            "primary_user does not have an active Aqua GUI signing session",
+        ));
+    }
+
+    // 2. Prove the active user session exposes exactly one unambiguous Developer ID identity.
+    let id_out = tools.run(
+        SECURITY_PATH,
+        &["find-identity", "-v", "-p", "codesigning"],
+        QUICK_TOOL_TIMEOUT,
+        error_code::IDENTITY_UNAVAILABLE,
+        "security find-identity",
+    )?;
+    let identity = resolve_signing_identity(&id_out.stdout)?;
+    tracing::info!(
+        bundle = ?order.bundle,
+        team_id = TRUSTED_TEAM_ID,
+        "resolved Developer ID signing identity"
+    );
+
+    // 3. Stream input ZIP into root-owned immutable `in/input.zip` and verify size + SHA-256.
+    check_not_fenced(controls)?;
+    let (downloaded_bytes, downloaded_sha) = objects
+        .download(
+            order.input.object.as_str(),
+            &scratch.in_zip,
+            order.input.bytes,
+        )
+        .map_err(|err| ActionError::coded(error_code::INPUT_UNAVAILABLE, err))?;
+    if downloaded_bytes != order.input.bytes || downloaded_sha != order.input.sha256.as_str() {
+        return Err(ActionError::coded(
+            error_code::INPUT_MISMATCH,
+            format!(
+                "input archive digest/size mismatch (got {downloaded_bytes} bytes, expected {})",
+                order.input.bytes
+            ),
+        ));
+    }
+    scratch
+        .seal_in_file("input.zip")
+        .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
+
+    // 4. Inspect immutable `in/input.zip` and build the authoritative baseline inventory +
+    // immutable `baseline-Info.plist` + immutable baseline executables directly from the verified
+    // archive (never from a user-writable directory).
+    let bundle_name = order.bundle.bundle_name();
+    let mut sorted_helpers = order.helpers.clone();
+    sorted_helpers.sort();
+    let allowed_executables: Vec<String> = std::iter::once(order.bundle.main_executable_path())
+        .chain(sorted_helpers.iter().map(|helper| helper.relative_path()))
+        .map(str::to_owned)
+        .collect();
+    let baseline_exe_names: Vec<String> = (0..allowed_executables.len())
+        .map(|idx| format!("baseline-exe-{idx}"))
+        .collect();
+    let mut baseline_captures: Vec<ZipCaptureTarget<'_>> =
+        Vec::with_capacity(1 + allowed_executables.len());
+    baseline_captures.push(ZipCaptureTarget {
+        bundle_rel: "Contents/Info.plist",
+        in_file_name: "baseline-Info.plist",
+    });
+    for (rel, in_name) in allowed_executables.iter().zip(&baseline_exe_names) {
+        baseline_captures.push(ZipCaptureTarget {
+            bundle_rel: rel.as_str(),
+            in_file_name: in_name.as_str(),
+        });
+    }
+    let baseline = inspect_and_baseline_zip(
+        &scratch,
+        "input.zip",
+        bundle_name,
+        false,
+        &baseline_captures,
+    )?;
+    if !matches!(
+        baseline.get("Contents/Info.plist"),
+        Some(TreeEntry {
+            kind: EntryKind::File { .. },
+            ..
+        })
+    ) {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "Contents/Info.plist is missing from bundle",
+        ));
+    }
+    let baseline_plist_path = scratch.in_file_path("baseline-Info.plist");
+    let baseline_plist_str = path_str(&baseline_plist_path, error_code::POLICY_VIOLATION)?;
+    let plist_out = tools.run(
+        PLUTIL_PATH,
+        &["-convert", "xml1", "-o", "-", baseline_plist_str],
+        QUICK_TOOL_TIMEOUT,
+        error_code::POLICY_VIOLATION,
+        "plutil convert Info.plist",
+    )?;
+    validate_bundle_policy(
+        &baseline,
+        order.bundle,
+        &sorted_helpers,
+        &order.release_version,
+        &order.source_commit,
+        &plist_out.stdout,
+        false,
+    )?;
+
+    // 5. Create mutable subdirectories strictly as primary_user and extract immutable input ZIP.
+    let work_dir_str = path_str(&scratch.work_dir, error_code::ARCHIVE_INVALID)?;
+    let out_dir_str = path_str(&scratch.out_dir, error_code::SIGN_FAILED)?;
+    let verify_dir_str = path_str(&scratch.verify_dir, error_code::VERIFY_FAILED)?;
+    let compare_dir_str = path_str(&scratch.compare_dir, error_code::VERIFY_FAILED)?;
+    tools.run(
+        MKDIR_PATH,
+        &[
+            "-m",
+            "0700",
+            work_dir_str,
+            out_dir_str,
+            verify_dir_str,
+            compare_dir_str,
+        ],
+        QUICK_TOOL_TIMEOUT,
+        error_code::SIGN_FAILED,
+        "create user signing directories",
+    )?;
+
+    let in_zip_str = path_str(&scratch.in_zip, error_code::ARCHIVE_INVALID)?;
+    tools.run(
+        DITTO_PATH,
+        &[
+            "-x",
+            "-k",
+            "--norsrc",
+            "--noextattr",
+            "--noacl",
+            in_zip_str,
+            work_dir_str,
+        ],
+        ARCHIVE_TOOL_TIMEOUT,
+        error_code::ARCHIVE_INVALID,
+        "ditto extract input zip",
+    )?;
+
+    // 6. Sign permitted nested helpers inside-out first, then sign the outer app bundle.
+    check_not_fenced(controls)?;
+    let app_dir = scratch.work_dir.join(bundle_name);
+    for &helper in &sorted_helpers {
+        let helper_path = app_dir.join(helper.relative_path());
+        let helper_str = path_str(&helper_path, error_code::SIGN_FAILED)?;
+        let req_arg = format!("=designated => {}", helper.designated_requirement());
+        tools.run(
+            CODESIGN_PATH,
+            &[
+                "--force",
+                "--sign",
+                &identity.sha1,
+                "--options",
+                "runtime",
+                "--timestamp",
+                "--identifier",
+                helper.identifier(),
+                "--requirements",
+                &req_arg,
+                helper_str,
+            ],
+            SIGN_TOOL_TIMEOUT,
+            error_code::SIGN_FAILED,
+            &format!("codesign helper {}", helper.identifier()),
+        )?;
+    }
+
+    let app_str = path_str(&app_dir, error_code::SIGN_FAILED)?;
+    let bundle_req = order.bundle.designated_requirement();
+    let bundle_req_arg = format!("=designated => {bundle_req}");
+    tools.run(
+        CODESIGN_PATH,
+        &[
+            "--force",
+            "--sign",
+            &identity.sha1,
+            "--options",
+            "runtime",
+            "--timestamp",
+            "--identifier",
+            order.bundle.bundle_id(),
+            "--requirements",
+            &bundle_req_arg,
+            app_str,
+        ],
+        SIGN_TOOL_TIMEOUT,
+        error_code::SIGN_FAILED,
+        &format!("codesign bundle {}", order.bundle.bundle_id()),
+    )?;
+
+    // 7. Package final signed bundle into user/out/signed.zip as primary_user, then safely capture
+    // it once (no symlinks, no hardlinks, owner-verified) into immutable root-owned `in/signed.zip`.
+    let out_zip_str = path_str(&scratch.out_zip, error_code::SIGN_FAILED)?;
+    tools.run(
+        DITTO_PATH,
+        &[
+            "-c",
+            "-k",
+            "--keepParent",
+            "--norsrc",
+            "--noextattr",
+            "--noacl",
+            app_str,
+            out_zip_str,
+        ],
+        ARCHIVE_TOOL_TIMEOUT,
+        error_code::SIGN_FAILED,
+        "ditto package signed zip",
+    )?;
+
+    let (final_bytes, final_sha) = scratch
+        .seal_user_file_to_in(&["out", "signed.zip"], "signed.zip", MAX_ARCHIVE_BYTES)
+        .map_err(|err| ActionError::coded(error_code::VERIFY_FAILED, err))?;
+
+    // 8. Inspect immutable `in/signed.zip`, verify tree diff + policy + signature-normalized
+    // executable bytes against the immutable input baseline, then re-extract immutable
+    // `in/signed.zip` into `user/verify` and verify every signature + bind `user/verify` back to
+    // `in/signed.zip`.
+    let signed_exe_names: Vec<String> = (0..allowed_executables.len())
+        .map(|idx| format!("signed-exe-{idx}"))
+        .collect();
+    let mut signed_captures: Vec<ZipCaptureTarget<'_>> =
+        Vec::with_capacity(1 + allowed_executables.len());
+    signed_captures.push(ZipCaptureTarget {
+        bundle_rel: "Contents/Info.plist",
+        in_file_name: "signed-Info.plist",
+    });
+    for (rel, in_name) in allowed_executables.iter().zip(&signed_exe_names) {
+        signed_captures.push(ZipCaptureTarget {
+            bundle_rel: rel.as_str(),
+            in_file_name: in_name.as_str(),
+        });
+    }
+    let verified_tree =
+        inspect_and_baseline_zip(&scratch, "signed.zip", bundle_name, true, &signed_captures)?;
+    if !matches!(
+        verified_tree.get("Contents/Info.plist"),
+        Some(TreeEntry {
+            kind: EntryKind::File { .. },
+            ..
+        })
+    ) {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "Contents/Info.plist is missing from signed bundle",
+        ));
+    }
+    let signed_plist_path = scratch.in_file_path("signed-Info.plist");
+    let signed_plist_str = path_str(&signed_plist_path, error_code::VERIFY_FAILED)?;
+    let verify_plist_out = tools.run(
+        PLUTIL_PATH,
+        &["-convert", "xml1", "-o", "-", signed_plist_str],
+        QUICK_TOOL_TIMEOUT,
+        error_code::VERIFY_FAILED,
+        "plutil convert signed Info.plist",
+    )?;
+    validate_bundle_policy(
+        &verified_tree,
+        order.bundle,
+        &sorted_helpers,
+        &order.release_version,
+        &order.source_commit,
+        &verify_plist_out.stdout,
+        true,
+    )
+    .map_err(|err| err.with_code(error_code::VERIFY_FAILED))?;
+    verify_signed_tree_diff(&baseline, &verified_tree, order.bundle, &sorted_helpers)?;
+    verify_signed_executables(
+        tools,
+        &scratch,
+        &baseline,
+        &verified_tree,
+        &allowed_executables,
+    )?;
+
+    let sealed_out_zip_str = path_str(&scratch.sealed_out_zip, error_code::VERIFY_FAILED)?;
+    tools.run(
+        DITTO_PATH,
+        &[
+            "-x",
+            "-k",
+            "--norsrc",
+            "--noextattr",
+            "--noacl",
+            sealed_out_zip_str,
+            verify_dir_str,
+        ],
+        ARCHIVE_TOOL_TIMEOUT,
+        error_code::VERIFY_FAILED,
+        "ditto re-extract signed zip",
+    )?;
+
+    let verify_app = scratch.verify_dir.join(bundle_name);
+    for &helper in &sorted_helpers {
+        let verify_helper = verify_app.join(helper.relative_path());
+        verify_signed_target(
+            tools,
+            &verify_helper,
+            helper.identifier(),
+            &helper.designated_requirement(),
+            false,
+        )?;
+    }
+    verify_signed_target(
+        tools,
+        &verify_app,
+        order.bundle.bundle_id(),
+        &bundle_req,
+        true,
+    )?;
+
+    // Bind the verified on-disk tree under `user/verify` back to immutable `in/signed.zip` using
+    // symlink/hardlink/owner-safe fd traversal so a substituted `user/verify` tree cannot spoof
+    // `codesign --verify`.
+    let verified_on_disk = scan_user_extracted_bundle(&scratch, "verify", bundle_name)?;
+    if verified_on_disk != verified_tree {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "re-extracted signed bundle differed from sealed archive during verification",
+        ));
+    }
+
+    // 9. Refuse upload if the order was cancelled or expired while signing/verifying.
+    check_not_fenced(controls)?;
+
+    // 10. Upload immutable verified `in/signed.zip` once (create-once) and confirm digest stability.
+    let (uploaded_bytes, uploaded_sha) = objects
+        .upload(
+            order.output_object.as_str(),
+            &scratch.sealed_out_zip,
+            MAX_ARCHIVE_BYTES,
+        )
+        .map_err(|err| ActionError::coded(error_code::OUTPUT_FAILED, err))?;
+    if uploaded_bytes != final_bytes || uploaded_sha != final_sha {
+        return Err(ActionError::coded(
+            error_code::OUTPUT_FAILED,
+            "signed archive changed between verification and upload",
+        ));
+    }
+
+    let sha256 = Sha256Hex::parse(&uploaded_sha).ok_or_else(|| {
+        ActionError::coded(error_code::OUTPUT_FAILED, "computed invalid SHA-256 digest")
+    })?;
+    let receipt = AppSignReceipt {
+        bundle: order.bundle,
+        bundle_id: order.bundle.bundle_id().to_owned(),
+        team_id: TRUSTED_TEAM_ID.to_owned(),
+        signed_helpers: sorted_helpers,
+        sha256,
+        bytes: uploaded_bytes,
+        output: OutputObjectRef {
+            bucket: objects.out_bucket(),
+            object: order.output_object,
+        },
+    };
+    serde_json::to_value(receipt)
+        .map_err(|_| ActionError::coded(error_code::OUTPUT_FAILED, "failed to serialize receipt"))
+}
+
+/// Strips control characters and caps untrusted labels included in diagnostics.
+fn bounded_label(raw: &str, max_bytes: usize) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .collect();
+    truncate_utf8(&clean, max_bytes)
+}
+
+/// Sanitizes and strictly bounds any error message leaving `macos.app_sign`.
+fn sanitize_error(err: ActionError) -> ActionError {
+    err.map_message(|text| {
+        let redacted = orbit_redact::redact_credentials(&text);
+        let single_line: String = redacted
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        truncate_utf8(single_line.trim(), MAX_DIAGNOSTIC_BYTES)
+    })
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let suffix = "...";
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > budget {
+            break;
+        }
+        end = next;
+    }
+    let mut out = String::with_capacity(end + suffix.len());
+    out.push_str(&text[..end]);
+    out.push_str(suffix);
+    out
+}
+
+fn path_str<'a>(path: &'a Path, code: &'static str) -> Result<&'a str, ActionError> {
+    path.to_str()
+        .ok_or_else(|| ActionError::coded(code, "workspace path is not valid UTF-8"))
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn u32_le(buf: &[u8], offset: usize) -> Option<u32> {
+    let slice = buf.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn u32_be(buf: &[u8], offset: usize) -> Option<u32> {
+    let slice = buf.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn u64_le(buf: &[u8], offset: usize) -> Option<u64> {
+    let slice = buf.get(offset..offset + 8)?;
+    Some(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::io::Cursor;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::time::Instant;
+
+    use orbit_proto::macos_signing::{InputArchive, ObjectKey};
+    use serde_json::json;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    use super::*;
+
+    const SAMPLE_VERSION: &str = "1.2.3";
+    const SAMPLE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const PAGE: usize = 16_384;
+
+    /// Builds a structurally valid thin arm64 `MH_EXECUTE` Mach-O with `__TEXT`, `__LINKEDIT`,
+    /// and a trailing `LC_CODE_SIGNATURE` SuperBlob (`0xfade_0cc0`), matching Apple's linker
+    /// layout so both `same_executable` and `retained_layout` exercise real Mach-O parsing.
+    fn build_arm64_macho(code_tag: &[u8], sig_payload: &[u8], extra_sig_pad: usize) -> Vec<u8> {
+        let linkedit_payload = b"linkedit-symtab-data";
+        let stripped_len = PAGE + linkedit_payload.len();
+        let sig_offset = (stripped_len + 15) & !15;
+        let superblob_used = 12 + 8 + sig_payload.len();
+        let sig_size = superblob_used + extra_sig_pad;
+        let total_len = sig_offset + sig_size;
+        let linkedit_filesize = total_len - PAGE;
+        let linkedit_vmsize = linkedit_filesize.div_ceil(PAGE) * PAGE;
+
+        let mut buf = vec![0u8; total_len];
+        // mach_header_64 (32 bytes)
+        buf[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
+        buf[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // CPU_TYPE_ARM64
+        buf[8..12].copy_from_slice(&0u32.to_le_bytes()); // CPU_SUBTYPE_ARM64_ALL
+        buf[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        buf[16..20].copy_from_slice(&3u32.to_le_bytes()); // ncmds
+        buf[20..24].copy_from_slice(&(72u32 + 72 + 16).to_le_bytes()); // sizeofcmds
+
+        // LC_SEGMENT_64 __TEXT at offset 32 (72 bytes)
+        let text_cmd = 32;
+        buf[text_cmd..text_cmd + 4].copy_from_slice(&0x19u32.to_le_bytes());
+        buf[text_cmd + 4..text_cmd + 8].copy_from_slice(&72u32.to_le_bytes());
+        buf[text_cmd + 8..text_cmd + 14].copy_from_slice(b"__TEXT");
+        buf[text_cmd + 24..text_cmd + 32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        buf[text_cmd + 32..text_cmd + 40].copy_from_slice(&(PAGE as u64).to_le_bytes());
+        buf[text_cmd + 40..text_cmd + 48].copy_from_slice(&0u64.to_le_bytes());
+        buf[text_cmd + 48..text_cmd + 56].copy_from_slice(&(PAGE as u64).to_le_bytes());
+        buf[text_cmd + 56..text_cmd + 60].copy_from_slice(&5u32.to_le_bytes());
+        buf[text_cmd + 60..text_cmd + 64].copy_from_slice(&5u32.to_le_bytes());
+
+        // LC_SEGMENT_64 __LINKEDIT at offset 104 (72 bytes)
+        let le_cmd = 104;
+        buf[le_cmd..le_cmd + 4].copy_from_slice(&0x19u32.to_le_bytes());
+        buf[le_cmd + 4..le_cmd + 8].copy_from_slice(&72u32.to_le_bytes());
+        buf[le_cmd + 8..le_cmd + 18].copy_from_slice(b"__LINKEDIT");
+        buf[le_cmd + 24..le_cmd + 32]
+            .copy_from_slice(&(0x1_0000_0000u64 + PAGE as u64).to_le_bytes());
+        buf[le_cmd + 32..le_cmd + 40].copy_from_slice(&(linkedit_vmsize as u64).to_le_bytes());
+        buf[le_cmd + 40..le_cmd + 48].copy_from_slice(&(PAGE as u64).to_le_bytes());
+        buf[le_cmd + 48..le_cmd + 56].copy_from_slice(&(linkedit_filesize as u64).to_le_bytes());
+        buf[le_cmd + 56..le_cmd + 60].copy_from_slice(&1u32.to_le_bytes());
+        buf[le_cmd + 60..le_cmd + 64].copy_from_slice(&1u32.to_le_bytes());
+
+        // LC_CODE_SIGNATURE at offset 176 (16 bytes)
+        let sig_cmd = 176;
+        buf[sig_cmd..sig_cmd + 4].copy_from_slice(&0x1du32.to_le_bytes());
+        buf[sig_cmd + 4..sig_cmd + 8].copy_from_slice(&16u32.to_le_bytes());
+        buf[sig_cmd + 8..sig_cmd + 12].copy_from_slice(&(sig_offset as u32).to_le_bytes());
+        buf[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&(sig_size as u32).to_le_bytes());
+
+        // Code bytes inside __TEXT page after load commands.
+        let code_at = 256;
+        buf[code_at..code_at + code_tag.len()].copy_from_slice(code_tag);
+        // Linkedit data before signature slot.
+        buf[PAGE..PAGE + linkedit_payload.len()].copy_from_slice(linkedit_payload);
+
+        // Big-endian SuperBlob (CSMAGIC_EMBEDDED_SIGNATURE) at sig_offset.
+        buf[sig_offset..sig_offset + 4].copy_from_slice(&0xfade_0cc0u32.to_be_bytes());
+        buf[sig_offset + 4..sig_offset + 8].copy_from_slice(&(superblob_used as u32).to_be_bytes());
+        buf[sig_offset + 8..sig_offset + 12].copy_from_slice(&1u32.to_be_bytes());
+        buf[sig_offset + 12..sig_offset + 16].copy_from_slice(&0u32.to_be_bytes());
+        buf[sig_offset + 16..sig_offset + 20].copy_from_slice(&20u32.to_be_bytes());
+        buf[sig_offset + 20..sig_offset + 20 + sig_payload.len()].copy_from_slice(sig_payload);
+        buf
+    }
+
+    /// Simulates `codesign --force`: replaces the trailing `LC_CODE_SIGNATURE` SuperBlob with a
+    /// new signature (optionally crossing a 16 KiB page boundary to exercise `retained_layout`).
+    fn resign_arm64_macho(original: &[u8], new_sig_payload: &[u8]) -> Vec<u8> {
+        let stripped = strip_arm64_macho(original);
+        let stripped_len = stripped.len();
+        let sig_offset = (stripped_len + 15) & !15;
+        let superblob_used = 12 + 8 + new_sig_payload.len();
+        let total_len = sig_offset + superblob_used;
+        let linkedit_filesize = total_len - PAGE;
+        let linkedit_vmsize = linkedit_filesize.div_ceil(PAGE) * PAGE;
+
+        let mut out = vec![0u8; total_len];
+        out[..stripped_len].copy_from_slice(&stripped);
+        // Restore ncmds = 3, sizeofcmds = 160, LC_CODE_SIGNATURE, and updated __LINKEDIT sizes.
+        out[16..20].copy_from_slice(&3u32.to_le_bytes());
+        out[20..24].copy_from_slice(&(72u32 + 72 + 16).to_le_bytes());
+        let le_cmd = 104;
+        out[le_cmd + 32..le_cmd + 40].copy_from_slice(&(linkedit_vmsize as u64).to_le_bytes());
+        out[le_cmd + 48..le_cmd + 56].copy_from_slice(&(linkedit_filesize as u64).to_le_bytes());
+        let sig_cmd = 176;
+        out[sig_cmd..sig_cmd + 4].copy_from_slice(&0x1du32.to_le_bytes());
+        out[sig_cmd + 4..sig_cmd + 8].copy_from_slice(&16u32.to_le_bytes());
+        out[sig_cmd + 8..sig_cmd + 12].copy_from_slice(&(sig_offset as u32).to_le_bytes());
+        out[sig_cmd + 12..sig_cmd + 16].copy_from_slice(&(superblob_used as u32).to_le_bytes());
+        out[sig_offset..sig_offset + 4].copy_from_slice(&0xfade_0cc0u32.to_be_bytes());
+        out[sig_offset + 4..sig_offset + 8].copy_from_slice(&(superblob_used as u32).to_be_bytes());
+        out[sig_offset + 8..sig_offset + 12].copy_from_slice(&1u32.to_be_bytes());
+        out[sig_offset + 12..sig_offset + 16].copy_from_slice(&0u32.to_be_bytes());
+        out[sig_offset + 16..sig_offset + 20].copy_from_slice(&20u32.to_be_bytes());
+        out[sig_offset + 20..sig_offset + 20 + new_sig_payload.len()]
+            .copy_from_slice(new_sig_payload);
+        out
+    }
+
+    /// Simulates `codesign --remove-signature`: strips `LC_CODE_SIGNATURE`, updates `ncmds`,
+    /// `sizeofcmds`, and `__LINKEDIT.filesize`, and retains `__LINKEDIT.vmsize`.
+    fn strip_arm64_macho(original: &[u8]) -> Vec<u8> {
+        let count = u32_le(original, 16).expect("ncmds");
+        let sizeofcmds = u32_le(original, 20).expect("sizeofcmds");
+        let sig_cmd = 176;
+        if u32_le(original, sig_cmd) != Some(0x1d) {
+            return original.to_vec();
+        }
+        let sig_offset = usize::try_from(u32_le(original, sig_cmd + 8).expect("sig_off")).unwrap();
+        let stripped_len = PAGE + b"linkedit-symtab-data".len();
+        assert!(stripped_len <= sig_offset);
+        let mut out = original[..stripped_len].to_vec();
+        out[16..20].copy_from_slice(&(count - 1).to_le_bytes());
+        out[20..24].copy_from_slice(&(sizeofcmds - 16).to_le_bytes());
+        out[sig_cmd..sig_cmd + 16].fill(0);
+        let le_cmd = 104;
+        out[le_cmd + 48..le_cmd + 56]
+            .copy_from_slice(&((stripped_len - PAGE) as u64).to_le_bytes());
+        out
+    }
+
+    fn fake_macho(tag: &[u8]) -> Vec<u8> {
+        build_arm64_macho(tag, b"linker-adhoc-sig", 0)
+    }
+
+    fn sha256_bytes(bytes: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        hex_digest(&h.finalize())
+    }
+
+    struct ZipFixtureEntry<'a> {
+        path: &'a str,
+        unix_mode: u32,
+        data: &'a [u8],
+    }
+
+    /// Builds a valid PKZIP archive with Unix file modes using the workspace `zip` crate.
+    fn build_zip(entries: &[ZipFixtureEntry<'_>]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            for entry in entries {
+                let options = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .unix_permissions(entry.unix_mode);
+                if (entry.unix_mode & 0o170_000) == 0o040_000 {
+                    writer
+                        .add_directory(entry.path, options)
+                        .expect("add zip dir");
+                } else if (entry.unix_mode & 0o170_000) == 0o120_000 {
+                    let target = std::str::from_utf8(entry.data).expect("utf8 symlink target");
+                    writer
+                        .add_symlink(entry.path, target, options)
+                        .expect("add zip symlink");
+                } else {
+                    writer
+                        .start_file(entry.path, options)
+                        .expect("add zip file");
+                    writer.write_all(entry.data).expect("write zip data");
+                }
+            }
+            writer.finish().expect("finish zip");
+        }
+        cursor.into_inner()
+    }
+
+    /// Extracts a fixture ZIP into `dest` preserving Unix modes using the workspace `zip` crate.
+    fn extract_stored_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
+        let file = File::open(zip_path).map_err(|e| format!("open zip: {e}"))?;
+        let mut archive = ZipArchive::new(file).map_err(|e| format!("parse zip: {e}"))?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| format!("zip entry: {e}"))?;
+            let unix_mode = entry.unix_mode().unwrap_or(0o100_644);
+            let file_type = unix_mode & 0o170_000;
+            let perm = unix_mode & 0o7777;
+            let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+            let target = dest.join(name.trim_end_matches('/'));
+            if file_type == 0o040_000 {
+                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                fs::set_permissions(&target, fs::Permissions::from_mode(perm))
+                    .map_err(|e| e.to_string())?;
+            } else if file_type == 0o100_000 {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
+                fs::write(&target, &data).map_err(|e| e.to_string())?;
+                fs::set_permissions(&target, fs::Permissions::from_mode(perm))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Packs `app_dir` (with `--keepParent`) into a ZIP at `out_zip`.
+    fn pack_stored_zip(app_dir: &Path, out_zip: &Path) -> Result<(), String> {
+        let top = app_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("bad app dir")?;
+        let mut owned: Vec<(String, u32, Vec<u8>)> = Vec::new();
+        fn collect(
+            path: &Path,
+            rel: &str,
+            out: &mut Vec<(String, u32, Vec<u8>)>,
+        ) -> Result<(), String> {
+            let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+            let mode = meta.permissions().mode() & 0o7777;
+            if meta.file_type().is_dir() {
+                out.push((format!("{rel}/"), 0o040_000 | mode, Vec::new()));
+                let mut entries: Vec<_> = fs::read_dir(path)
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                entries.sort_by_key(|e| e.file_name());
+                for entry in entries {
+                    let name = entry.file_name().into_string().map_err(|_| "non-utf8")?;
+                    collect(&entry.path(), &format!("{rel}/{name}"), out)?;
+                }
+            } else if meta.file_type().is_file() {
+                let data = fs::read(path).map_err(|e| e.to_string())?;
+                out.push((rel.to_owned(), 0o100_000 | mode, data));
+            }
+            Ok(())
+        }
+        collect(app_dir, top, &mut owned)?;
+        let refs: Vec<ZipFixtureEntry<'_>> = owned
+            .iter()
+            .map(|(p, m, d)| ZipFixtureEntry {
+                path: p,
+                unix_mode: *m,
+                data: d,
+            })
+            .collect();
+        fs::write(out_zip, build_zip(&refs)).map_err(|e| e.to_string())
+    }
+
+    fn station_plist(bundle_id: &str) -> String {
+        station_plist_with_meta(bundle_id, SAMPLE_VERSION, Some(SAMPLE_COMMIT))
+    }
+
+    fn station_plist_with_meta(bundle_id: &str, version: &str, commit: Option<&str>) -> String {
+        let commit_line = commit.map_or_else(String::new, |sha| {
+            format!("\n  <key>ConnServerCommit</key><string>{sha}</string>")
+        });
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>{bundle_id}</string>
+  <key>CFBundleExecutable</key><string>conn-server</string>
+  <key>CFBundleName</key><string>Conn Server</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>{version}</string>{commit_line}
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>"#
+        )
+    }
+
+    fn conn_gpui_plist(version: &str, commit: Option<&str>) -> String {
+        let commit_line = commit.map_or_else(String::new, |sha| {
+            format!("\n  <key>OrbitSourceCommit</key><string>{sha}</string>")
+        });
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>conn-app</string>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+  <key>CFBundleName</key><string>Conn GPUI</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>{commit_line}
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>com.nckrtl.conn</string>
+      <key>CFBundleURLSchemes</key>
+      <array><string>conn</string></array>
+    </dict>
+  </array>
+</dict>
+</plist>"#
+        )
+    }
+
+    fn station_zip_with_plist(plist: &str) -> Vec<u8> {
+        let exe = fake_macho(b"conn-server-bin");
+        build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn Server.app/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/sdk-host/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/conn-server",
+                unix_mode: 0o100_755,
+                data: &exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/AppIcon.icns",
+                unix_mode: 0o100_644,
+                data: b"icns-data",
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/sdk-host/index.mjs",
+                unix_mode: 0o100_644,
+                data: b"export default {};\n",
+            },
+        ])
+    }
+
+    fn station_zip() -> Vec<u8> {
+        station_zip_with_plist(&station_plist("com.nckrtl.conn-server"))
+    }
+
+    fn conn_gpui_zip(include_db_helper: bool) -> Vec<u8> {
+        let plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
+        let app_exe = fake_macho(b"conn-app-bin");
+        let browser_exe = fake_macho(b"conn-browser-panel-bin");
+        let db_exe = fake_macho(b"conn-database-helper-bin");
+        let mut entries = vec![
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/Resources/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-app",
+                unix_mode: 0o100_755,
+                data: &app_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-browser-panel",
+                unix_mode: 0o100_755,
+                data: &browser_exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/Resources/Conn.icns",
+                unix_mode: 0o100_644,
+                data: b"icns",
+            },
+        ];
+        if include_db_helper {
+            entries.push(ZipFixtureEntry {
+                path: "Conn GPUI.app/Contents/MacOS/conn-database-helper",
+                unix_mode: 0o100_755,
+                data: &db_exe,
+            });
+        }
+        build_zip(&entries)
+    }
+
+    fn mini_root_host() -> HostState {
+        HostState {
+            node: SIGNING_HOST.to_owned(),
+            is_macos: true,
+            effective_uid: 0,
+            console_uid: Some(501),
+            primary_user: Some(SigningUser {
+                name: "signer".to_owned(),
+                uid: 501,
+                gid: 20,
+                home: PathBuf::from("/Users/signer"),
+            }),
+            simulate_unprivileged_fs: true,
+        }
+    }
+
+    struct FakeObjects {
+        in_bucket: BTreeMap<String, Vec<u8>>,
+        out_bucket: RefCell<BTreeMap<String, Vec<u8>>>,
+        download_calls: RefCell<usize>,
+    }
+
+    impl FakeObjects {
+        fn with_input(key: &str, bytes: Vec<u8>) -> Self {
+            let mut in_bucket = BTreeMap::new();
+            in_bucket.insert(key.to_owned(), bytes);
+            Self {
+                in_bucket,
+                out_bucket: RefCell::new(BTreeMap::new()),
+                download_calls: RefCell::new(0),
+            }
+        }
+    }
+
+    impl ObjectChannel for FakeObjects {
+        fn out_bucket(&self) -> String {
+            "orbit-out-mini".to_owned()
+        }
+
+        fn download(&self, object: &str, dest: &Path, limit: u64) -> Result<(u64, String), String> {
+            *self.download_calls.borrow_mut() += 1;
+            let data = self
+                .in_bucket
+                .get(object)
+                .ok_or_else(|| format!("missing input object {object}"))?;
+            if data.len() as u64 > limit {
+                return Err("over limit".to_owned());
+            }
+            fs::write(dest, data).map_err(|e| e.to_string())?;
+            Ok((data.len() as u64, sha256_bytes(data)))
+        }
+
+        fn upload(&self, object: &str, src: &Path, limit: u64) -> Result<(u64, String), String> {
+            let data = fs::read(src).map_err(|e| e.to_string())?;
+            if data.len() as u64 > limit {
+                return Err("over limit".to_owned());
+            }
+            let mut bucket = self.out_bucket.borrow_mut();
+            if bucket.contains_key(object) {
+                return Err("output key already written; refusing append/overwrite".to_owned());
+            }
+            bucket.insert(object.to_owned(), data.clone());
+            Ok((data.len() as u64, sha256_bytes(&data)))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Faults {
+        managername_output: Option<String>,
+        security_output: Option<String>,
+        codesign_sign_failure: Option<String>,
+        grow_signature_past_page: bool,
+        tamper_executable_code_on_sign: bool,
+        tamper_resource_on_sign: bool,
+        tamper_plist_commit_on_sign: bool,
+        drop_extra_exec_on_sign: bool,
+        override_details: Option<String>,
+        override_requirement: Option<String>,
+        override_entitlements: Option<String>,
+        cancel_on_sign: Option<Arc<AtomicBool>>,
+        block_and_cancel_on_sign: Option<Arc<AtomicBool>>,
+        substitute_work_resource_on_extract: bool,
+        replace_out_zip_with_symlink: Option<PathBuf>,
+        replace_out_dir_with_symlink: Option<PathBuf>,
+        replace_out_zip_with_hardlink: Option<PathBuf>,
+        replace_compare_strip_with_symlink: Option<PathBuf>,
+        replace_compare_strip_with_hardlink: Option<PathBuf>,
+        forge_signed_strip_from_unsigned: bool,
+        substitute_verify_resource_on_extract: bool,
+        inject_verify_symlink: Option<PathBuf>,
+        inject_verify_hardlink: Option<PathBuf>,
+    }
+
+    struct FakeRunner {
+        calls: RefCell<Vec<Vec<String>>>,
+        signed_order: RefCell<Vec<(String, String)>>,
+        signed_meta: RefCell<BTreeMap<String, (String, String)>>,
+        observed_scratch: RefCell<Option<PathBuf>>,
+        faults: Faults,
+    }
+
+    impl FakeRunner {
+        fn new() -> Self {
+            Self::with_faults(Faults::default())
+        }
+
+        fn with_faults(faults: Faults) -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                signed_order: RefCell::new(Vec::new()),
+                signed_meta: RefCell::new(BTreeMap::new()),
+                observed_scratch: RefCell::new(None),
+                faults,
+            }
+        }
+
+        fn strip_wrapper<'a>(&self, argv: &'a [String]) -> (&'a str, &'a [String]) {
+            let env_idx = argv
+                .iter()
+                .position(|a| a == ENV_PATH)
+                .expect("env -i wrapper in argv");
+            let tool_idx = argv[env_idx + 1..]
+                .iter()
+                .position(|a| {
+                    matches!(
+                        a.as_str(),
+                        LAUNCHCTL_PATH
+                            | SECURITY_PATH
+                            | MKDIR_PATH
+                            | CP_PATH
+                            | CHMOD_PATH
+                            | DITTO_PATH
+                            | PLUTIL_PATH
+                            | CODESIGN_PATH
+                    )
+                })
+                .map(|rel| env_idx + 1 + rel)
+                .expect("fixed system tool in argv");
+            for arg in &argv[..tool_idx] {
+                if let Some(tmp) = arg.strip_prefix("TMPDIR=")
+                    && let Some(parent) = Path::new(tmp).parent()
+                {
+                    *self.observed_scratch.borrow_mut() = Some(parent.to_path_buf());
+                }
+            }
+            (argv[tool_idx].as_str(), &argv[tool_idx + 1..])
+        }
+    }
+
+    fn sleep_binary_path() -> &'static str {
+        if Path::new("/bin/sleep").exists() {
+            "/bin/sleep"
+        } else {
+            "/usr/bin/sleep"
+        }
+    }
+
+    impl ToolRunner for FakeRunner {
+        fn run(&self, argv: &[String], _timeout: Duration) -> Result<ToolOutput, ToolRunError> {
+            self.calls.borrow_mut().push(argv.to_vec());
+            let (tool, args) = self.strip_wrapper(argv);
+            let ok = |stdout: String, stderr: String| {
+                Ok(ToolOutput {
+                    success: true,
+                    code: Some(0),
+                    stdout,
+                    stderr,
+                })
+            };
+            let fail = |msg: String| ToolRunError::Failed(msg);
+            match tool {
+                LAUNCHCTL_PATH => {
+                    assert_eq!(args, ["managername"]);
+                    let stdout = self
+                        .faults
+                        .managername_output
+                        .clone()
+                        .unwrap_or_else(|| "Aqua\n".to_owned());
+                    ok(stdout, String::new())
+                }
+                SECURITY_PATH => {
+                    let stdout = self.faults.security_output.clone().unwrap_or_else(|| {
+                        "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Developer ID Application: Example Signer (9SVJ4SYB9B)\"\n     1 valid identities found\n".to_owned()
+                    });
+                    ok(stdout, String::new())
+                }
+                MKDIR_PATH => {
+                    let (mode, dirs) = if args.first().map(String::as_str) == Some("-m") {
+                        let parsed =
+                            u32::from_str_radix(&args[1], 8).map_err(|e| fail(e.to_string()))?;
+                        (Some(parsed), &args[2..])
+                    } else {
+                        (None, args)
+                    };
+                    for dir in dirs {
+                        fs::create_dir(dir).map_err(|e| fail(e.to_string()))?;
+                        if let Some(m) = mode {
+                            fs::set_permissions(dir, fs::Permissions::from_mode(m))
+                                .map_err(|e| fail(e.to_string()))?;
+                        }
+                    }
+                    ok(String::new(), String::new())
+                }
+                CP_PATH => {
+                    let src = Path::new(&args[0]);
+                    let dst = Path::new(&args[1]);
+                    let data = fs::read(src).map_err(|e| fail(e.to_string()))?;
+                    let mode = fs::metadata(src)
+                        .map_err(|e| fail(e.to_string()))?
+                        .permissions()
+                        .mode()
+                        & 0o7777;
+                    fs::write(dst, data).map_err(|e| fail(e.to_string()))?;
+                    // Mirror macOS BSD `cp`, which inherits read-only source mode onto new dst.
+                    fs::set_permissions(dst, fs::Permissions::from_mode(mode))
+                        .map_err(|e| fail(e.to_string()))?;
+                    ok(String::new(), String::new())
+                }
+                CHMOD_PATH => {
+                    let mode = u32::from_str_radix(&args[0], 8).map_err(|e| fail(e.to_string()))?;
+                    for path in &args[1..] {
+                        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                            .map_err(|e| fail(e.to_string()))?;
+                    }
+                    ok(String::new(), String::new())
+                }
+                DITTO_PATH => {
+                    if args.first().map(String::as_str) == Some("-x") {
+                        let zip = Path::new(&args[args.len() - 2]);
+                        let dest = Path::new(&args[args.len() - 1]);
+                        extract_stored_zip(zip, dest).map_err(fail)?;
+                        let is_work = dest.file_name().and_then(|n| n.to_str()) == Some("work");
+                        let is_verify = dest.file_name().and_then(|n| n.to_str()) == Some("verify");
+                        if is_work && self.faults.substitute_work_resource_on_extract {
+                            fs::write(
+                                dest.join("Conn Server.app/Contents/Resources/AppIcon.icns"),
+                                b"substituted-before-signing",
+                            )
+                            .map_err(|e| fail(e.to_string()))?;
+                        }
+                        if is_verify && self.faults.substitute_verify_resource_on_extract {
+                            fs::write(
+                                dest.join("Conn Server.app/Contents/Resources/AppIcon.icns"),
+                                b"substituted-verify-tree",
+                            )
+                            .map_err(|e| fail(e.to_string()))?;
+                        }
+                        if is_verify && let Some(target) = &self.faults.inject_verify_symlink {
+                            let icon = dest.join("Conn Server.app/Contents/Resources/AppIcon.icns");
+                            fs::remove_file(&icon).map_err(|e| fail(e.to_string()))?;
+                            symlink(target, &icon).map_err(|e| fail(e.to_string()))?;
+                        }
+                        if is_verify && let Some(target) = &self.faults.inject_verify_hardlink {
+                            let icon = dest.join("Conn Server.app/Contents/Resources/AppIcon.icns");
+                            fs::remove_file(&icon).map_err(|e| fail(e.to_string()))?;
+                            fs::hard_link(target, &icon).map_err(|e| fail(e.to_string()))?;
+                        }
+                        ok(String::new(), String::new())
+                    } else if args.first().map(String::as_str) == Some("-c") {
+                        let src = Path::new(&args[args.len() - 2]);
+                        let out = Path::new(&args[args.len() - 1]);
+                        pack_stored_zip(src, out).map_err(fail)?;
+                        if let Some(target) = &self.faults.replace_out_zip_with_symlink {
+                            fs::remove_file(out).map_err(|e| fail(e.to_string()))?;
+                            symlink(target, out).map_err(|e| fail(e.to_string()))?;
+                        } else if let Some(target_dir) = &self.faults.replace_out_dir_with_symlink {
+                            let out_dir = out.parent().expect("out dir");
+                            fs::remove_dir_all(out_dir).map_err(|e| fail(e.to_string()))?;
+                            symlink(target_dir, out_dir).map_err(|e| fail(e.to_string()))?;
+                        } else if let Some(target) = &self.faults.replace_out_zip_with_hardlink {
+                            fs::remove_file(out).map_err(|e| fail(e.to_string()))?;
+                            fs::hard_link(target, out).map_err(|e| fail(e.to_string()))?;
+                        }
+                        ok(String::new(), String::new())
+                    } else {
+                        Err(fail(format!("unexpected ditto args: {args:?}")))
+                    }
+                }
+                PLUTIL_PATH => {
+                    let plist = Path::new(args.last().expect("plist path"));
+                    let xml = fs::read_to_string(plist).map_err(|e| fail(e.to_string()))?;
+                    ok(xml, String::new())
+                }
+                CODESIGN_PATH => {
+                    if args.first().map(String::as_str) == Some("--force") {
+                        if let Some(cancel) = &self.faults.block_and_cancel_on_sign {
+                            let cancel_bg = Arc::clone(cancel);
+                            let handle = std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(30));
+                                cancel_bg.store(true, Ordering::Release);
+                            });
+                            let real_runner = SystemToolRunner {
+                                cancel: Some(Arc::clone(cancel)),
+                            };
+                            let sleep_argv = vec![sleep_binary_path().to_owned(), "30".to_owned()];
+                            let res = real_runner.run(&sleep_argv, SIGN_TOOL_TIMEOUT);
+                            let _ = handle.join();
+                            return res;
+                        }
+                        if let Some(stderr) = &self.faults.codesign_sign_failure {
+                            return Ok(ToolOutput {
+                                success: false,
+                                code: Some(1),
+                                stdout: String::new(),
+                                stderr: stderr.clone(),
+                            });
+                        }
+                        if let Some(flag) = &self.faults.cancel_on_sign {
+                            flag.store(true, Ordering::Release);
+                        }
+                        let target = Path::new(args.last().expect("target"));
+                        let id_pos = args.iter().position(|a| a == "--identifier").expect("id");
+                        let id = args[id_pos + 1].clone();
+                        let req_pos = args
+                            .iter()
+                            .position(|a| a == "--requirements")
+                            .expect("req");
+                        let req = args[req_pos + 1]
+                            .strip_prefix("=designated => ")
+                            .expect("=designated =>")
+                            .to_owned();
+                        let key = target
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .expect("name")
+                            .to_owned();
+                        self.signed_order
+                            .borrow_mut()
+                            .push((key.clone(), id.clone()));
+                        self.signed_meta.borrow_mut().insert(key, (id, req));
+
+                        let sig_payload = if self.faults.grow_signature_past_page {
+                            vec![0x5Au8; PAGE + 128]
+                        } else {
+                            b"developer-id-signature-blob".to_vec()
+                        };
+
+                        if target.is_dir() {
+                            let sig_dir = target.join("Contents/_CodeSignature");
+                            fs::create_dir_all(&sig_dir).map_err(|e| fail(e.to_string()))?;
+                            fs::set_permissions(&sig_dir, fs::Permissions::from_mode(0o755))
+                                .map_err(|e| fail(e.to_string()))?;
+                            let cr = sig_dir.join("CodeResources");
+                            fs::write(&cr, b"<plist><dict/></plist>")
+                                .map_err(|e| fail(e.to_string()))?;
+                            fs::set_permissions(&cr, fs::Permissions::from_mode(0o644))
+                                .map_err(|e| fail(e.to_string()))?;
+                            let macos_dir = target.join("Contents/MacOS");
+                            for entry in
+                                fs::read_dir(&macos_dir).map_err(|e| fail(e.to_string()))?
+                            {
+                                let p = entry.map_err(|e| fail(e.to_string()))?.path();
+                                let orig = fs::read(&p).map_err(|e| fail(e.to_string()))?;
+                                let mut resigned = resign_arm64_macho(&orig, &sig_payload);
+                                if self.faults.tamper_executable_code_on_sign {
+                                    // Flip one byte inside __TEXT code while keeping valid Mach-O & signature layout.
+                                    resigned[256] ^= 0xff;
+                                }
+                                fs::write(&p, resigned).map_err(|e| fail(e.to_string()))?;
+                            }
+                            if self.faults.tamper_resource_on_sign {
+                                fs::write(
+                                    target.join("Contents/Resources/AppIcon.icns"),
+                                    b"tampered!",
+                                )
+                                .map_err(|e| fail(e.to_string()))?;
+                            }
+                            if self.faults.tamper_plist_commit_on_sign {
+                                fs::write(
+                                    target.join("Contents/Info.plist"),
+                                    station_plist_with_meta(
+                                        "com.nckrtl.conn-server",
+                                        SAMPLE_VERSION,
+                                        Some("ffffffffffffffffffffffffffffffffffffffff"),
+                                    ),
+                                )
+                                .map_err(|e| fail(e.to_string()))?;
+                            }
+                            if self.faults.drop_extra_exec_on_sign {
+                                let rogue = target.join("Contents/MacOS/rogue");
+                                fs::write(&rogue, fake_macho(b"rogue"))
+                                    .map_err(|e| fail(e.to_string()))?;
+                                fs::set_permissions(&rogue, fs::Permissions::from_mode(0o755))
+                                    .map_err(|e| fail(e.to_string()))?;
+                            }
+                        } else {
+                            let orig = fs::read(target).map_err(|e| fail(e.to_string()))?;
+                            let mut resigned = resign_arm64_macho(&orig, &sig_payload);
+                            if self.faults.tamper_executable_code_on_sign {
+                                resigned[256] ^= 0xff;
+                            }
+                            fs::write(target, resigned).map_err(|e| fail(e.to_string()))?;
+                        }
+                        ok(String::new(), String::new())
+                    } else if args.first().map(String::as_str) == Some("--remove-signature") {
+                        let target = Path::new(args.last().expect("target"));
+                        let orig = fs::read(target).map_err(|e| fail(e.to_string()))?;
+                        let stripped = strip_arm64_macho(&orig);
+                        fs::write(target, stripped).map_err(|e| fail(e.to_string()))?;
+                        if target
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("signed-strip-"))
+                        {
+                            if let Some(link_target) =
+                                &self.faults.replace_compare_strip_with_symlink
+                            {
+                                fs::remove_file(target).map_err(|e| fail(e.to_string()))?;
+                                symlink(link_target, target).map_err(|e| fail(e.to_string()))?;
+                            } else if let Some(link_target) =
+                                &self.faults.replace_compare_strip_with_hardlink
+                            {
+                                fs::remove_file(target).map_err(|e| fail(e.to_string()))?;
+                                fs::hard_link(link_target, target)
+                                    .map_err(|e| fail(e.to_string()))?;
+                            } else if self.faults.forge_signed_strip_from_unsigned {
+                                let unsigned_copy = target
+                                    .parent()
+                                    .expect("compare dir")
+                                    .join("unsigned-strip-0");
+                                let forged =
+                                    fs::read(&unsigned_copy).map_err(|e| fail(e.to_string()))?;
+                                fs::write(target, forged).map_err(|e| fail(e.to_string()))?;
+                            }
+                        }
+                        ok(String::new(), String::new())
+                    } else if args.first().map(String::as_str) == Some("--verify") {
+                        let target = Path::new(args.last().expect("target"));
+                        assert!(target.exists(), "verify target must exist on disk");
+                        ok(String::new(), String::new())
+                    } else if args.first().map(String::as_str) == Some("-dvv") {
+                        let target = Path::new(args.last().expect("target"));
+                        let key = target.file_name().and_then(|n| n.to_str()).unwrap();
+                        let (id, _) = self
+                            .signed_meta
+                            .borrow()
+                            .get(key)
+                            .cloned()
+                            .unwrap_or_else(|| ("unknown".into(), String::new()));
+                        let details = self.faults.override_details.clone().unwrap_or_else(|| {
+                            format!(
+                                "Executable={}\nIdentifier={id}\nCodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1\nAuthority=Developer ID Application: Example Signer (9SVJ4SYB9B)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026 at 12:00:00 PM\nTeamIdentifier=9SVJ4SYB9B\n",
+                                target.display()
+                            )
+                        });
+                        ok(String::new(), details)
+                    } else if args.first().map(String::as_str) == Some("-d")
+                        && args.get(1).map(String::as_str) == Some("-r-")
+                    {
+                        let target = Path::new(args.last().expect("target"));
+                        let key = target.file_name().and_then(|n| n.to_str()).unwrap();
+                        let (_, req) = self
+                            .signed_meta
+                            .borrow()
+                            .get(key)
+                            .cloned()
+                            .unwrap_or_default();
+                        let printed =
+                            self.faults.override_requirement.clone().unwrap_or_else(|| {
+                                let with_comments = req.replace("exists", "/* exists */");
+                                format!("designated => {with_comments}\n")
+                            });
+                        ok(printed, format!("Executable={}\n", target.display()))
+                    } else if args.first().map(String::as_str) == Some("-d")
+                        && args.get(1).map(String::as_str) == Some("--entitlements")
+                    {
+                        let stdout = self
+                            .faults
+                            .override_entitlements
+                            .clone()
+                            .unwrap_or_else(|| {
+                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n".to_owned()
+                            });
+                        ok(stdout, "Executable=/ignored/stderr\n".to_owned())
+                    } else {
+                        Err(fail(format!("unexpected codesign args: {args:?}")))
+                    }
+                }
+                other => Err(fail(format!("unexpected tool {other}"))),
+            }
+        }
+    }
+
+    fn order_json(bundle: ApprovedBundle, helpers: Vec<ApprovedHelper>, zip_bytes: &[u8]) -> Value {
+        let order = AppSignOrder {
+            bundle,
+            helpers,
+            expected_bundle_id: bundle.bundle_id().to_owned(),
+            release_version: SAMPLE_VERSION.to_owned(),
+            source_commit: SAMPLE_COMMIT.to_owned(),
+            input: InputArchive {
+                object: ObjectKey::parse("sign-in-00000001").unwrap(),
+                sha256: Sha256Hex::parse(&sha256_bytes(zip_bytes)).unwrap(),
+                bytes: zip_bytes.len() as u64,
+            },
+            output_object: ObjectKey::parse("sign-out-0000001").unwrap(),
+        };
+        serde_json::to_value(order).unwrap()
+    }
+
+    #[test]
+    fn signs_station_and_verifies_reextracted_package_and_receipt() {
+        let zip = station_zip();
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let objects = FakeObjects::with_input("sign-in-00000001", zip);
+        // Exercise __LINKEDIT.vmsize page rounding on signature replacement (Station retainedLayout).
+        let runner = FakeRunner::with_faults(Faults {
+            grow_signature_past_page: true,
+            ..Faults::default()
+        });
+
+        let out = run(&mini_root_host(), &objects, &runner, &params).expect("station signed");
+        let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
+
+        assert_eq!(receipt.bundle, ApprovedBundle::Station);
+        assert_eq!(receipt.bundle_id, "com.nckrtl.conn-server");
+        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        assert!(receipt.signed_helpers.is_empty());
+        assert_eq!(receipt.output.bucket, "orbit-out-mini");
+        assert_eq!(receipt.output.object.as_str(), "sign-out-0000001");
+
+        let uploaded = objects.out_bucket.borrow();
+        let final_zip = uploaded.get("sign-out-0000001").expect("uploaded zip");
+        assert_eq!(receipt.bytes, final_zip.len() as u64);
+        assert_eq!(receipt.sha256.as_str(), sha256_bytes(final_zip));
+
+        // Every tool call dropped privileges into uid 501 GUI context with sealed env and no shell.
+        let calls = runner.calls.borrow();
+        assert!(!calls.is_empty());
+        for argv in calls.iter() {
+            assert_eq!(
+                &argv[..11],
+                [
+                    LAUNCHCTL_PATH,
+                    "asuser",
+                    "501",
+                    SUDO_PATH,
+                    "-n",
+                    "-H",
+                    "-u",
+                    "#501",
+                    "--",
+                    ENV_PATH,
+                    "-i"
+                ],
+                "missing privilege drop / sealed env: {argv:?}"
+            );
+            assert!(
+                !argv
+                    .iter()
+                    .any(|a| a.ends_with("/sh") || a.ends_with("/bash")),
+                "must never invoke a shell: {argv:?}"
+            );
+        }
+
+        // launchctl managername ran first, before security find-identity.
+        assert_eq!(calls[0].last().map(String::as_str), Some("managername"));
+        assert!(calls[1].contains(&SECURITY_PATH.to_owned()));
+
+        // Verify signature-normalized comparison invoked `codesign --remove-signature` on both copies.
+        let strip_calls = calls
+            .iter()
+            .filter(|a| {
+                a.contains(&CODESIGN_PATH.to_owned())
+                    && a.contains(&"--remove-signature".to_owned())
+            })
+            .count();
+        assert_eq!(strip_calls, 2);
+
+        // Verify exact Station designated requirement was embedded and tested.
+        let sign_call = calls
+            .iter()
+            .find(|a| a.contains(&CODESIGN_PATH.to_owned()) && a.contains(&"--force".to_owned()))
+            .expect("codesign sign call");
+        assert!(sign_call.contains(&"--options".to_owned()));
+        assert!(sign_call.contains(&"runtime".to_owned()));
+        assert!(sign_call.contains(&"--timestamp".to_owned()));
+        assert!(!sign_call.contains(&"--entitlements".to_owned()));
+        assert!(!sign_call.contains(&"--deep".to_owned()));
+        assert!(sign_call.contains(&format!(
+            "=designated => {}",
+            ApprovedBundle::Station.designated_requirement()
+        )));
+
+        // Verify re-extracted bundle under verify/ was verified.
+        let verify_call = calls
+            .iter()
+            .find(|a| a.contains(&CODESIGN_PATH.to_owned()) && a.contains(&"--verify".to_owned()))
+            .expect("codesign verify call");
+        assert!(
+            verify_call
+                .last()
+                .unwrap()
+                .contains("/verify/Conn Server.app")
+        );
+
+        let scratch = runner.observed_scratch.borrow().clone().expect("scratch");
+        assert!(
+            !scratch.exists(),
+            "temp workspace must be cleaned on success"
+        );
+    }
+
+    #[test]
+    fn refuses_commander_conn_gpui_release_signing_pending_owner_decision() {
+        let zip = conn_gpui_zip(true);
+        let params = order_json(
+            ApprovedBundle::ConnGpui,
+            vec![
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+            ],
+            &zip,
+        );
+        let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+        let runner = FakeRunner::new();
+
+        let err = run(&mini_root_host(), &objects, &runner, &params)
+            .expect_err("ConnGpui signing must be refused pending owner decision");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert!(runner.calls.borrow().is_empty(), "no tool may run");
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // Unsigned preparation policy validation for ConnGpui (including OrbitSourceCommit and
+        // closed helper set) remains intact for future support.
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("gpui.zip");
+        fs::write(&zip_path, &zip).unwrap();
+        let extract = tmp.path().join("x");
+        fs::create_dir(&extract).unwrap();
+        extract_stored_zip(&zip_path, &extract).unwrap();
+        let tree = scan_extracted_bundle(&extract, ApprovedBundle::ConnGpui.bundle_name()).unwrap();
+        let plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
+        validate_bundle_policy(
+            &tree,
+            ApprovedBundle::ConnGpui,
+            &[
+                ApprovedHelper::ConnBrowserPanel,
+                ApprovedHelper::ConnDatabaseHelper,
+            ],
+            SAMPLE_VERSION,
+            SAMPLE_COMMIT,
+            &plist,
+            false,
+        )
+        .expect("ConnGpui unsigned bundle policy remains valid");
+
+        // Missing OrbitSourceCommit or unlisted helper is refused.
+        let missing_commit = conn_gpui_plist(SAMPLE_VERSION, None);
+        assert_eq!(
+            validate_bundle_policy(
+                &tree,
+                ApprovedBundle::ConnGpui,
+                &[
+                    ApprovedHelper::ConnBrowserPanel,
+                    ApprovedHelper::ConnDatabaseHelper,
+                ],
+                SAMPLE_VERSION,
+                SAMPLE_COMMIT,
+                &missing_commit,
+                false,
+            )
+            .expect_err("missing OrbitSourceCommit")
+            .code(),
+            error_code::POLICY_VIOLATION
+        );
+        assert_eq!(
+            validate_bundle_policy(
+                &tree,
+                ApprovedBundle::ConnGpui,
+                &[ApprovedHelper::ConnBrowserPanel],
+                SAMPLE_VERSION,
+                SAMPLE_COMMIT,
+                &plist,
+                false,
+            )
+            .expect_err("unlisted helper")
+            .code(),
+            error_code::POLICY_VIOLATION
+        );
+    }
+
+    #[test]
+    fn rejects_changed_code_in_main_and_helper_executables_beyond_signature() {
+        // 1. Offline negative fixture: Station main executable code byte flipped during signing,
+        // while keeping valid arm64 Mach-O structure and passing `codesign --verify`.
+        let zip = station_zip();
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let objects = FakeObjects::with_input("sign-in-00000001", zip);
+        let runner = FakeRunner::with_faults(Faults {
+            tamper_executable_code_on_sign: true,
+            ..Faults::default()
+        });
+        let err = run(&mini_root_host(), &objects, &runner, &params)
+            .expect_err("changed main executable code must fail verification");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 2. Offline negative fixture: helper executable code byte flipped during signing.
+        let unsigned_helper = build_arm64_macho(b"conn-browser-panel-bin", b"linker-sig", 0);
+        let mut signed_helper_tampered =
+            resign_arm64_macho(&unsigned_helper, &vec![0x42u8; PAGE + 64]);
+        signed_helper_tampered[256] ^= 0x01;
+        let unsigned_stripped = strip_arm64_macho(&unsigned_helper);
+        let signed_stripped_tampered = strip_arm64_macho(&signed_helper_tampered);
+        assert!(
+            !same_executable(
+                ExecutablePair {
+                    original: &unsigned_helper,
+                    stripped: &unsigned_stripped,
+                },
+                ExecutablePair {
+                    original: &signed_helper_tampered,
+                    stripped: &signed_stripped_tampered,
+                },
+            ),
+            "helper binary with 1 flipped __TEXT byte must be rejected"
+        );
+
+        // 3. Positive fixture for helper with __LINKEDIT.vmsize page rounding passes.
+        let signed_helper_clean = resign_arm64_macho(&unsigned_helper, &vec![0x42u8; PAGE + 64]);
+        let signed_stripped_clean = strip_arm64_macho(&signed_helper_clean);
+        assert!(
+            same_executable(
+                ExecutablePair {
+                    original: &unsigned_helper,
+                    stripped: &unsigned_stripped,
+                },
+                ExecutablePair {
+                    original: &signed_helper_clean,
+                    stripped: &signed_stripped_clean,
+                },
+            ),
+            "cleanly re-signed helper with __LINKEDIT page rounding must pass"
+        );
+
+        // 4. Negative fixture: forged non-zero SuperBlob trailing padding not present in baseline.
+        let unsigned_padded = build_arm64_macho(b"conn-server-bin", b"linker-sig", 32);
+        let mut signed_forged_pad = build_arm64_macho(b"conn-server-bin", &vec![0x77u8; PAGE], 32);
+        let last = signed_forged_pad.len() - 1;
+        signed_forged_pad[last] = 0xAA;
+        assert!(
+            !same_executable(
+                ExecutablePair {
+                    original: &unsigned_padded,
+                    stripped: &strip_arm64_macho(&unsigned_padded),
+                },
+                ExecutablePair {
+                    original: &signed_forged_pad,
+                    stripped: &strip_arm64_macho(&signed_forged_pad),
+                },
+            ),
+            "forged non-zero SuperBlob padding residue must be rejected"
+        );
+
+        // 5. Full verify_signed_executables check over a multi-executable bundle (main + helper)
+        // rejects when the helper changed even if the main executable is clean.
+        let host = mini_root_host();
+        let user = host.primary_user.as_ref().unwrap();
+        let scratch = SigningScratch::new_simulated(user.clone()).unwrap();
+        fs::create_dir(&scratch.compare_dir).unwrap();
+        let tools = ToolContext {
+            runner: &FakeRunner::new(),
+            user,
+            tmp_dir: &scratch.tmp_dir,
+        };
+        let main_rel = ApprovedBundle::ConnGpui.main_executable_path();
+        let helper_rel = ApprovedHelper::ConnBrowserPanel.relative_path();
+        let main_orig = build_arm64_macho(b"conn-app-bin", b"linker-sig", 0);
+        let main_signed = resign_arm64_macho(&main_orig, b"dev-id-sig");
+        for (name, bytes) in [
+            ("baseline-exe-0", main_orig.as_slice()),
+            ("baseline-exe-1", unsigned_helper.as_slice()),
+            ("signed-exe-0", main_signed.as_slice()),
+            ("signed-exe-1", signed_helper_tampered.as_slice()),
+        ] {
+            let mut f = scratch.create_in_file(name).unwrap();
+            f.write_all(bytes).unwrap();
+            scratch.seal_in_file_fd(&f).unwrap();
+        }
+
+        let file_entry = |bytes: &[u8]| TreeEntry {
+            kind: EntryKind::File {
+                size: bytes.len() as u64,
+                sha256: sha256_bytes(bytes),
+                is_macho: true,
+                is_arm64_macho: true,
+            },
+            mode: 0o755,
+        };
+        let baseline = BTreeMap::from([
+            (main_rel.to_owned(), file_entry(&main_orig)),
+            (helper_rel.to_owned(), file_entry(&unsigned_helper)),
+        ]);
+        let verified = BTreeMap::from([
+            (main_rel.to_owned(), file_entry(&main_signed)),
+            (helper_rel.to_owned(), file_entry(&signed_helper_tampered)),
+        ]);
+        let executables = vec![main_rel.to_owned(), helper_rel.to_owned()];
+        let helper_err =
+            verify_signed_executables(tools, &scratch, &baseline, &verified, &executables)
+                .expect_err("tampered helper must fail verify_signed_executables");
+        assert_eq!(helper_err.code(), error_code::VERIFY_FAILED);
+    }
+
+    #[test]
+    fn rejects_mismatched_release_version_and_source_commit_pre_and_post_sign() {
+        let wrong_version_zip = station_zip_with_plist(&station_plist_with_meta(
+            "com.nckrtl.conn-server",
+            "9.9.9",
+            Some(SAMPLE_COMMIT),
+        ));
+        let wrong_commit_zip = station_zip_with_plist(&station_plist_with_meta(
+            "com.nckrtl.conn-server",
+            SAMPLE_VERSION,
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ));
+        let missing_commit_zip = station_zip_with_plist(&station_plist_with_meta(
+            "com.nckrtl.conn-server",
+            SAMPLE_VERSION,
+            None,
+        ));
+        for (label, zip) in [
+            ("wrong_version", wrong_version_zip),
+            ("wrong_commit", wrong_commit_zip),
+            ("missing_commit", missing_commit_zip),
+        ] {
+            let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+            let objects = FakeObjects::with_input("sign-in-00000001", zip);
+            let runner = FakeRunner::new();
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
+            assert!(
+                !runner
+                    .calls
+                    .borrow()
+                    .iter()
+                    .any(|c| c.contains(&CODESIGN_PATH.to_owned())),
+                "codesign must not run on metadata mismatch ({label})"
+            );
+        }
+
+        // Post-sign tampering of ConnServerCommit fails verification.
+        let zip = station_zip();
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let objects = FakeObjects::with_input("sign-in-00000001", zip);
+        let runner = FakeRunner::with_faults(Faults {
+            tamper_plist_commit_on_sign: true,
+            ..Faults::default()
+        });
+        let err = run(&mini_root_host(), &objects, &runner, &params)
+            .expect_err("post-sign commit tamper");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        assert!(objects.out_bucket.borrow().is_empty());
+    }
+
+    #[test]
+    fn refuses_non_aqua_session_and_maps_keychain_interaction_refusal() {
+        let zip = station_zip();
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+
+        // 1. launchctl managername returns Background -> refused before security find-identity.
+        let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+        let runner = FakeRunner::with_faults(Faults {
+            managername_output: Some("Background\n".to_owned()),
+            ..Faults::default()
+        });
+        let err = run(&mini_root_host(), &objects, &runner, &params).expect_err("non-Aqua refused");
+        assert_eq!(err.code(), error_code::SESSION_UNAVAILABLE);
+        assert_eq!(runner.calls.borrow().len(), 1);
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 2. codesign fails with errSecInteractionNotAllowed -> mapped to SESSION_UNAVAILABLE
+        // without echoing raw stderr.
+        let objects = FakeObjects::with_input("sign-in-00000001", zip);
+        let runner = FakeRunner::with_faults(Faults {
+            codesign_sign_failure: Some(
+                "Warning: errSecInteractionNotAllowed: User interaction is not allowed for Developer ID Application: Private Person (9SVJ4SYB9B)\n"
+                    .to_owned(),
+            ),
+            ..Faults::default()
+        });
+        let err = run(&mini_root_host(), &objects, &runner, &params)
+            .expect_err("keychain interaction refused");
+        assert_eq!(err.code(), error_code::SESSION_UNAVAILABLE);
+        assert!(!err.message().contains("Private Person"), "{err}");
+        assert!(err.message().len() <= MAX_DIAGNOSTIC_BYTES, "{err}");
+        assert!(objects.out_bucket.borrow().is_empty());
+    }
+
+    #[test]
+    fn bounds_diagnostics_and_never_leaks_raw_tool_output_or_personal_label() {
+        let zip = station_zip();
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let huge_stderr = format!(
+            "Developer ID Application: Alice Personal (9SVJ4SYB9B) TOKEN=s3cr3t-token {}\n",
+            "x".repeat(65_536)
+        );
+        let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+        let runner = FakeRunner::with_faults(Faults {
+            codesign_sign_failure: Some(huge_stderr),
+            ..Faults::default()
+        });
+        let err = run(&mini_root_host(), &objects, &runner, &params).expect_err("codesign failed");
+        assert_eq!(err.code(), error_code::SIGN_FAILED);
+        assert!(err.message().len() <= MAX_DIAGNOSTIC_BYTES, "{err}");
+        assert!(!err.message().contains("Alice Personal"), "{err}");
+        assert!(!err.message().contains("s3cr3t-token"), "{err}");
+        assert!(!err.message().contains("xxxx"), "{err}");
+
+        // Authority chain mismatch must not leak personal certificate names.
+        let objects = FakeObjects::with_input("sign-in-00000001", zip);
+        let runner = FakeRunner::with_faults(Faults {
+            override_details: Some(
+                "Identifier=com.nckrtl.conn-server\nCodeDirectory v=20500 flags=0x10000(runtime)\nAuthority=Developer ID Application: Secret Person (OTHER12345)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026\nTeamIdentifier=9SVJ4SYB9B\n"
+                    .to_owned(),
+            ),
+            ..Faults::default()
+        });
+        let err = run(&mini_root_host(), &objects, &runner, &params).expect_err("bad authority");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        assert!(!err.message().contains("Secret Person"), "{err}");
+        assert!(err.message().len() <= MAX_DIAGNOSTIC_BYTES, "{err}");
+    }
+
+    #[test]
+    fn fences_cancelled_and_expired_orders_before_upload() {
+        let zip = station_zip();
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+
+        // 1. Pre-cancelled order runs zero tools and uploads nothing.
+        let cancel = Arc::new(AtomicBool::new(true));
+        let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+        let runner = FakeRunner::new();
+        let err = run_with_controls(
+            &mini_root_host(),
+            &objects,
+            &runner,
+            &params,
+            &RunControls {
+                cancel: Some(cancel),
+                expires_at: None,
+            },
+        )
+        .expect_err("cancelled order");
+        assert_eq!(err.code(), "operation.cancelled");
+        assert!(runner.calls.borrow().is_empty());
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 2. Expired order runs zero tools and uploads nothing.
+        let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+        let runner = FakeRunner::new();
+        let err = run_with_controls(
+            &mini_root_host(),
+            &objects,
+            &runner,
+            &params,
+            &RunControls {
+                cancel: None,
+                expires_at: Some(Utc::now() - chrono::TimeDelta::seconds(1)),
+            },
+        )
+        .expect_err("expired order");
+        assert_eq!(err.code(), "operation.expired");
+        assert!(runner.calls.borrow().is_empty());
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 3. Mid-run cancellation aborts before uploading output object.
+        let mid_cancel = Arc::new(AtomicBool::new(false));
+        let objects = FakeObjects::with_input("sign-in-00000001", zip);
+        let runner = FakeRunner::with_faults(Faults {
+            cancel_on_sign: Some(Arc::clone(&mid_cancel)),
+            ..Faults::default()
+        });
+        let err = run_with_controls(
+            &mini_root_host(),
+            &objects,
+            &runner,
+            &params,
+            &RunControls {
+                cancel: Some(mid_cancel),
+                expires_at: None,
+            },
+        )
+        .expect_err("mid-run cancelled");
+        assert_eq!(err.code(), "operation.cancelled");
+        assert!(objects.out_bucket.borrow().is_empty());
+    }
+
+    #[test]
+    fn refuses_non_mini_host_non_macos_missing_user_and_inactive_console_session() {
+        let zip = station_zip();
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+
+        let cases = [
+            (
+                HostState {
+                    is_macos: false,
+                    ..mini_root_host()
+                },
+                error_code::HOST_REFUSED,
+            ),
+            (
+                HostState {
+                    node: "nick".to_owned(),
+                    ..mini_root_host()
+                },
+                error_code::HOST_REFUSED,
+            ),
+            (
+                HostState {
+                    primary_user: None,
+                    ..mini_root_host()
+                },
+                error_code::SESSION_UNAVAILABLE,
+            ),
+            (
+                HostState {
+                    primary_user: Some(SigningUser {
+                        name: "root".into(),
+                        uid: 0,
+                        gid: 0,
+                        home: PathBuf::from("/var/root"),
+                    }),
+                    console_uid: Some(0),
+                    ..mini_root_host()
+                },
+                error_code::SESSION_UNAVAILABLE,
+            ),
+            (
+                HostState {
+                    console_uid: None,
+                    ..mini_root_host()
+                },
+                error_code::SESSION_UNAVAILABLE,
+            ),
+            (
+                HostState {
+                    console_uid: Some(0),
+                    ..mini_root_host()
+                },
+                error_code::SESSION_UNAVAILABLE,
+            ),
+            (
+                HostState {
+                    console_uid: Some(502),
+                    ..mini_root_host()
+                },
+                error_code::SESSION_UNAVAILABLE,
+            ),
+            // Signing user's own UID (same-user path) MUST be refused to preserve root-owned
+            // baseline immutability.
+            (
+                HostState {
+                    effective_uid: 501,
+                    ..mini_root_host()
+                },
+                error_code::SESSION_UNAVAILABLE,
+            ),
+            (
+                HostState {
+                    effective_uid: 502,
+                    ..mini_root_host()
+                },
+                error_code::SESSION_UNAVAILABLE,
+            ),
+        ];
+
+        for (host, want_code) in cases {
+            let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+            let runner = FakeRunner::new();
+            let err = run(&host, &objects, &runner, &params).expect_err("must refuse");
+            assert_eq!(err.code(), want_code, "host={host:?} err={err}");
+            assert!(runner.calls.borrow().is_empty(), "no tool may run");
+            assert_eq!(
+                *objects.download_calls.borrow(),
+                0,
+                "input object storage must not be read"
+            );
+            assert!(objects.out_bucket.borrow().is_empty());
+        }
+
+        // Live host state constructor enforces real OS effective UID 0 (and macOS).
+        if current_effective_uid() != 0 {
+            let live_user = mini_root_host().primary_user;
+            let live_err =
+                HostState::from_live_host(SIGNING_HOST.to_owned(), Some(501), live_user.clone())
+                    .expect_err("non-root live host construction must fail closed");
+            let expected_code = if cfg!(target_os = "macos") {
+                error_code::SESSION_UNAVAILABLE
+            } else {
+                error_code::HOST_REFUSED
+            };
+            assert_eq!(live_err.code(), expected_code);
+
+            // Production root scratch constructor also fails closed when euid != 0.
+            assert!(
+                SigningScratch::new(live_user.unwrap()).is_err(),
+                "production SigningScratch::new must refuse non-root execution"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_missing_revoked_or_ambiguous_developer_id_identity() {
+        let zip = station_zip();
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+
+        for bad_output in [
+            "     0 valid identities found\n",
+            "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Developer ID Application: Other (OTHER12345)\"\n",
+            "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Developer ID Application: Example Signer (9SVJ4SYB9B)\" (CSSMERR_TP_CERT_REVOKED)\n",
+            "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Developer ID Application: Example Signer (9SVJ4SYB9B)\"\n  2) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB \"Developer ID Application: Example Signer (9SVJ4SYB9B)\"\n",
+        ] {
+            let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+            let runner = FakeRunner::with_faults(Faults {
+                security_output: Some(bad_output.to_owned()),
+                ..Faults::default()
+            });
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err("refused");
+            assert_eq!(err.code(), error_code::IDENTITY_UNAVAILABLE, "{bad_output}");
+            assert_eq!(
+                runner.calls.borrow().len(),
+                2,
+                "must run managername + find-identity and stop before ditto"
+            );
+            assert!(objects.out_bucket.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn refuses_input_digest_and_size_mismatch_before_extraction() {
+        let zip = station_zip();
+        let mut params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        params["input"]["sha256"] = json!("f".repeat(64));
+
+        let objects = FakeObjects::with_input("sign-in-00000001", zip);
+        let runner = FakeRunner::new();
+        let err = run(&mini_root_host(), &objects, &runner, &params).expect_err("mismatch");
+        assert_eq!(err.code(), error_code::INPUT_MISMATCH);
+        assert!(
+            !runner
+                .calls
+                .borrow()
+                .iter()
+                .any(|c| c.contains(&DITTO_PATH.to_owned())),
+            "ditto must not run on mismatched digest"
+        );
+        assert!(objects.out_bucket.borrow().is_empty());
+    }
+
+    #[test]
+    fn rejects_unsafe_zip_containment_before_extraction() {
+        let plist = station_plist("com.nckrtl.conn-server");
+        let exe = fake_macho(b"bin");
+        let bad_zips: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "traversal",
+                build_zip(&[ZipFixtureEntry {
+                    path: "Conn Server.app/../../etc/passwd",
+                    unix_mode: 0o100_644,
+                    data: b"x",
+                }]),
+            ),
+            (
+                "outside bundle",
+                build_zip(&[ZipFixtureEntry {
+                    path: "Other.app/Contents/Info.plist",
+                    unix_mode: 0o100_644,
+                    data: plist.as_bytes(),
+                }]),
+            ),
+            (
+                "symlink",
+                build_zip(&[ZipFixtureEntry {
+                    path: "Conn Server.app/Contents/MacOS/link",
+                    unix_mode: 0o120_755,
+                    data: b"/etc/passwd",
+                }]),
+            ),
+            (
+                "appledouble",
+                build_zip(&[ZipFixtureEntry {
+                    path: "Conn Server.app/Contents/._Info.plist",
+                    unix_mode: 0o100_644,
+                    data: b"x",
+                }]),
+            ),
+            (
+                "world writable",
+                build_zip(&[ZipFixtureEntry {
+                    path: "Conn Server.app/Contents/Info.plist",
+                    unix_mode: 0o100_666,
+                    data: plist.as_bytes(),
+                }]),
+            ),
+            ("setuid", {
+                let mut raw = build_zip(&[ZipFixtureEntry {
+                    path: "Conn Server.app/Contents/MacOS/conn-server",
+                    unix_mode: 0o100_755,
+                    data: &exe,
+                }]);
+                // ZipWriter intentionally strips special bits; patch the central directory
+                // external_attr directly to simulate a hostile setuid ZIP entry.
+                let cd = raw
+                    .windows(4)
+                    .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+                    .expect("central directory signature");
+                raw[cd + 38..cd + 42].copy_from_slice(&(0o104_755u32 << 16).to_le_bytes());
+                raw
+            }),
+            (
+                "case collision",
+                build_zip(&[
+                    ZipFixtureEntry {
+                        path: "Conn Server.app/Contents/Resources/a.txt",
+                        unix_mode: 0o100_644,
+                        data: b"1",
+                    },
+                    ZipFixtureEntry {
+                        path: "Conn Server.app/Contents/Resources/A.txt",
+                        unix_mode: 0o100_644,
+                        data: b"2",
+                    },
+                ]),
+            ),
+            (
+                "pre-existing _CodeSignature",
+                build_zip(&[ZipFixtureEntry {
+                    path: "Conn Server.app/Contents/_CodeSignature/CodeResources",
+                    unix_mode: 0o100_644,
+                    data: b"<plist/>",
+                }]),
+            ),
+        ];
+
+        for (label, zip) in bad_zips {
+            let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+            let objects = FakeObjects::with_input("sign-in-00000001", zip);
+            let runner = FakeRunner::new();
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
+            assert_eq!(
+                err.code(),
+                error_code::ARCHIVE_INVALID,
+                "case {label}: {err}"
+            );
+            assert!(
+                !runner
+                    .calls
+                    .borrow()
+                    .iter()
+                    .any(|c| c.contains(&DITTO_PATH.to_owned())),
+                "ditto must not extract unsafe zip in case {label}"
+            );
+            assert!(objects.out_bucket.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn rejects_extra_executables_nested_bundles_and_plist_mismatch() {
+        let good_plist = station_plist("com.nckrtl.conn-server");
+        let wrong_plist = station_plist("com.example.spoof");
+        let exe = fake_macho(b"main");
+        let sneaky = fake_macho(b"sneaky");
+
+        let extra_macho = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/conn-server",
+                unix_mode: 0o100_755,
+                data: &exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/sneaky",
+                unix_mode: 0o100_644,
+                data: &sneaky,
+            },
+        ]);
+        let extra_script = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/conn-server",
+                unix_mode: 0o100_755,
+                data: &exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/run.sh",
+                unix_mode: 0o100_755,
+                data: b"#!/bin/sh\n",
+            },
+        ]);
+        let extra_dylib = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/conn-server",
+                unix_mode: 0o100_755,
+                data: &exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/libevil.dylib",
+                unix_mode: 0o100_644,
+                data: b"not-macho",
+            },
+        ]);
+        let nested_fw = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: good_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/conn-server",
+                unix_mode: 0o100_755,
+                data: &exe,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Frameworks/Bad.framework/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+        ]);
+        let spoof_plist = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: wrong_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/conn-server",
+                unix_mode: 0o100_755,
+                data: &exe,
+            },
+        ]);
+
+        for (label, zip) in [
+            ("extra_macho", extra_macho),
+            ("extra_script", extra_script),
+            ("extra_dylib", extra_dylib),
+            ("nested_framework", nested_fw),
+            ("spoof_plist", spoof_plist),
+        ] {
+            let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+            let objects = FakeObjects::with_input("sign-in-00000001", zip);
+            let runner = FakeRunner::new();
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
+            assert_eq!(
+                err.code(),
+                error_code::POLICY_VIOLATION,
+                "case {label}: {err}"
+            );
+            assert!(
+                !runner
+                    .calls
+                    .borrow()
+                    .iter()
+                    .any(|c| c.contains(&CODESIGN_PATH.to_owned())),
+                "codesign must not run on policy violation ({label})"
+            );
+            assert!(objects.out_bucket.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn rejects_post_sign_tampering_bad_signatures_entitlements_and_cleans_temp() {
+        let zip = station_zip();
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+
+        let apple_default_req = r#"designated => anchor apple generic and identifier "com.nckrtl.conn-server" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "9SVJ4SYB9B")"#;
+
+        let cases = [
+            (
+                "tampered resource",
+                Faults {
+                    tamper_resource_on_sign: true,
+                    ..Faults::default()
+                },
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "extra executable added during signing",
+                Faults {
+                    drop_extra_exec_on_sign: true,
+                    ..Faults::default()
+                },
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "adhoc signature",
+                Faults {
+                    override_details: Some("Identifier=com.nckrtl.conn-server\nCodeDirectory v=20500 flags=0x10002(adhoc,runtime)\nSignature=adhoc\nTeamIdentifier=not set\n".into()),
+                    ..Faults::default()
+                },
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "missing hardened runtime",
+                Faults {
+                    override_details: Some("Identifier=com.nckrtl.conn-server\nCodeDirectory v=20500 flags=0x0(none)\nAuthority=Developer ID Application: Example Signer (9SVJ4SYB9B)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026\nTeamIdentifier=9SVJ4SYB9B\n".into()),
+                    ..Faults::default()
+                },
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "missing secure timestamp",
+                Faults {
+                    override_details: Some("Identifier=com.nckrtl.conn-server\nCodeDirectory v=20500 flags=0x10000(runtime)\nAuthority=Developer ID Application: Example Signer (9SVJ4SYB9B)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier=9SVJ4SYB9B\n".into()),
+                    ..Faults::default()
+                },
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "wrong team",
+                Faults {
+                    override_details: Some("Identifier=com.nckrtl.conn-server\nCodeDirectory v=20500 flags=0x10000(runtime)\nAuthority=Developer ID Application: Other (OTHER12345)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026\nTeamIdentifier=OTHER12345\n".into()),
+                    ..Faults::default()
+                },
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "weak default designated requirement",
+                Faults {
+                    override_requirement: Some(format!("{apple_default_req}\n")),
+                    ..Faults::default()
+                },
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "unexpected entitlement",
+                Faults {
+                    override_entitlements: Some("<plist version=\"1.0\"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>\n".into()),
+                    ..Faults::default()
+                },
+                error_code::POLICY_VIOLATION,
+            ),
+        ];
+
+        for (label, faults, want_code) in cases {
+            let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+            let runner = FakeRunner::with_faults(faults);
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
+            assert_eq!(err.code(), want_code, "case {label}: {err}");
+            assert!(
+                objects.out_bucket.borrow().is_empty(),
+                "failed verify must never upload ({label})"
+            );
+            let scratch = runner.observed_scratch.borrow().clone().expect("scratch");
+            assert!(
+                !scratch.exists(),
+                "temp workspace must be cleaned on failure ({label})"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_hierarchy_keeps_input_immutable_and_cleanup_never_follows_symlinks() {
+        // 1. Production permission policy always keeps root + in/ immutable to the signing user
+        // (traverse/read only), while keeping user/ and tmp/ private 0700.
+        assert_eq!(ROOT_SCRATCH_PERMS.root_dir_mode, 0o710);
+        assert_eq!(ROOT_SCRATCH_PERMS.in_dir_mode, 0o710);
+        assert_eq!(ROOT_SCRATCH_PERMS.in_file_mode, 0o440);
+        assert_eq!(ROOT_SCRATCH_PERMS.user_dir_mode, 0o700);
+
+        // 2. Cleanup argv drops privileges non-interactively with sealed env and no shell.
+        let host = mini_root_host();
+        let user = host.primary_user.as_ref().unwrap();
+        let cleanup_argv = build_cleanup_argv(user, RM_PATH, &["-rf", "/tmp/a", "/tmp/b"]);
+        assert_eq!(
+            &cleanup_argv[..8],
+            [SUDO_PATH, "-n", "-H", "-u", "#501", "--", ENV_PATH, "-i"]
+        );
+        assert!(cleanup_argv.contains(&RM_PATH.to_owned()));
+        assert!(!cleanup_argv.iter().any(|a| a.starts_with("TMPDIR=")));
+        assert!(
+            !cleanup_argv
+                .iter()
+                .any(|a| a.ends_with("/sh") || a.ends_with("/bash"))
+        );
+
+        // 3. Staged input file in `in/` is sealed read-only and rejects write opens; mutable
+        // subdirs under `user/` are not pre-created by root.
+        let external = tempfile::tempdir().unwrap();
+        let external_protected = external.path().join("protected");
+        fs::create_dir(&external_protected).unwrap();
+        let sentinel = external_protected.join("sentinel.txt");
+        fs::write(&sentinel, b"must-not-be-touched").unwrap();
+        fs::set_permissions(&external_protected, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let scratch_root;
+        {
+            let scratch = SigningScratch::new_simulated(user.clone()).unwrap();
+            scratch_root = scratch.root_path.clone();
+            assert!(!scratch.work_dir.exists());
+            assert!(!scratch.out_dir.exists());
+            assert!(!scratch.verify_dir.exists());
+            assert!(!scratch.compare_dir.exists());
+
+            fs::write(&scratch.in_zip, b"approved-bytes").unwrap();
+            scratch.seal_in_file("input.zip").unwrap();
+            let in_mode = fs::symlink_metadata(&scratch.in_zip)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(in_mode, 0o400);
+            assert!(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&scratch.in_zip)
+                    .is_err(),
+                "sealed input.zip must refuse write opens"
+            );
+
+            // Place a symlink inside `user/` pointing to the read-only external directory, plus
+            // a read-only nested directory inside `user/` to verify safe cleanup.
+            symlink(&external_protected, scratch.user_dir.join("escape")).unwrap();
+            let locked = scratch.user_dir.join("locked");
+            fs::create_dir(&locked).unwrap();
+            fs::write(locked.join("item"), b"x").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+
+            // Safe fd helpers reject owner mismatches, symlinks, and hardlinks.
+            let sample_file = scratch.user_dir.join("sample");
+            fs::write(&sample_file, b"ok").unwrap();
+            let my_uid = fstat_fd(scratch.user_fd.as_fd()).unwrap().st_uid;
+            assert!(
+                open_child_file_nofollow(scratch.user_fd.as_fd(), "sample", Some(my_uid + 1), true)
+                    .is_err(),
+                "owner mismatch must be refused"
+            );
+            assert!(
+                open_child_dir_nofollow(scratch.user_fd.as_fd(), "locked", Some(my_uid + 1))
+                    .is_err(),
+                "directory owner mismatch must be refused"
+            );
+            assert!(
+                open_child_dir_nofollow(scratch.user_fd.as_fd(), "escape", None).is_err(),
+                "symlink directory must be refused"
+            );
+            fs::hard_link(&sample_file, scratch.user_dir.join("sample-hardlink")).unwrap();
+            assert!(
+                open_child_file_nofollow(scratch.user_fd.as_fd(), "sample-hardlink", None, true)
+                    .is_err(),
+                "hardlinked file (st_nlink > 1) must be refused"
+            );
+        }
+
+        // Scratch is completely removed, while external symlink target is untouched and still 0500.
+        assert!(!scratch_root.exists());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"must-not-be-touched");
+        let ext_mode = fs::symlink_metadata(&external_protected)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(ext_mode, 0o500);
+        // Restore mode so external tempdir cleans up cleanly.
+        fs::set_permissions(&external_protected, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn rejects_workspace_substitution_and_symlink_or_hardlink_redirection() {
+        let zip = station_zip();
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+
+        // External "private root file" on the same filesystem as `SCRATCH_PARENT` so hardlink
+        // redirection tests exercise real `st_nlink > 1` checks rather than `EXDEV`.
+        let private_dir = tempfile::Builder::new()
+            .prefix("orbit-sign-ext-")
+            .tempdir_in(SCRATCH_PARENT)
+            .unwrap();
+        let private_secret = private_dir.path().join("signed.zip");
+        fs::write(&private_secret, b"PRIVATE-SECRET-DO-NOT-READ-OR-UPLOAD").unwrap();
+
+        let cases: Vec<(&str, Faults)> = vec![
+            (
+                "substitute resource in user/work right after ditto extraction",
+                Faults {
+                    substitute_work_resource_on_extract: true,
+                    ..Faults::default()
+                },
+            ),
+            (
+                "tamper executable in user/work and forge compare/signed-strip-0 = unsigned-strip-0",
+                Faults {
+                    tamper_executable_code_on_sign: true,
+                    forge_signed_strip_from_unsigned: true,
+                    ..Faults::default()
+                },
+            ),
+            (
+                "symlink user/out/signed.zip to private file",
+                Faults {
+                    replace_out_zip_with_symlink: Some(private_secret.clone()),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "symlink user/out directory to private directory",
+                Faults {
+                    replace_out_dir_with_symlink: Some(private_dir.path().to_path_buf()),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "hardlink user/out/signed.zip to external file",
+                Faults {
+                    replace_out_zip_with_hardlink: Some(private_secret.clone()),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "symlink user/compare/signed-strip-0 to private file",
+                Faults {
+                    replace_compare_strip_with_symlink: Some(private_secret.clone()),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "hardlink user/compare/signed-strip-0 to external file",
+                Faults {
+                    replace_compare_strip_with_hardlink: Some(private_secret.clone()),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "substitute resource in user/verify after re-extraction",
+                Faults {
+                    substitute_verify_resource_on_extract: true,
+                    ..Faults::default()
+                },
+            ),
+            (
+                "inject symlink to private file inside user/verify",
+                Faults {
+                    inject_verify_symlink: Some(private_secret.clone()),
+                    ..Faults::default()
+                },
+            ),
+            (
+                "inject hardlink to external file inside user/verify",
+                Faults {
+                    inject_verify_hardlink: Some(private_secret.clone()),
+                    ..Faults::default()
+                },
+            ),
+        ];
+
+        for (label, faults) in cases {
+            let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+            let runner = FakeRunner::with_faults(faults);
+            let err = run(&mini_root_host(), &objects, &runner, &params).expect_err(label);
+            assert_eq!(
+                err.code(),
+                error_code::VERIFY_FAILED,
+                "case {label}: got {err}"
+            );
+            assert!(
+                objects.out_bucket.borrow().is_empty(),
+                "substitution/link attack must never upload ({label})"
+            );
+            assert!(
+                !err.message().contains("PRIVATE-SECRET"),
+                "private file content must never leak ({label}): {err}"
+            );
+            let scratch = runner.observed_scratch.borrow().clone().expect("scratch");
+            assert!(
+                !scratch.exists(),
+                "temp workspace must be cleaned on failure ({label})"
+            );
+        }
+        assert_eq!(
+            fs::read(&private_secret).unwrap(),
+            b"PRIVATE-SECRET-DO-NOT-READ-OR-UPLOAD"
+        );
+    }
+
+    #[test]
+    fn maps_in_flight_bounded_command_cancellation_to_rpc_cancelled() {
+        // 1. Direct real `SystemToolRunner` + `ToolContext::run` regression: cancel a live running
+        // `BoundedCommand` subprocess mid-flight and verify `ToolContext::run` always prepends
+        // mandatory privilege drop and maps `ToolRunError::Cancelled` to
+        // `orbit_proto::rpc::cancelled()` rather than `failure_code`.
+        struct SleepCancelBridge {
+            real: SystemToolRunner,
+        }
+        impl ToolRunner for SleepCancelBridge {
+            fn run(&self, argv: &[String], timeout: Duration) -> Result<ToolOutput, ToolRunError> {
+                assert_eq!(
+                    &argv[..11],
+                    [
+                        LAUNCHCTL_PATH,
+                        "asuser",
+                        "501",
+                        SUDO_PATH,
+                        "-n",
+                        "-H",
+                        "-u",
+                        "#501",
+                        "--",
+                        ENV_PATH,
+                        "-i"
+                    ]
+                );
+                let sleep_argv = vec![sleep_binary_path().to_owned(), "30".to_owned()];
+                self.real.run(&sleep_argv, timeout)
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let bridge = SleepCancelBridge {
+            real: SystemToolRunner {
+                cancel: Some(Arc::clone(&cancel)),
+            },
+        };
+        let host = mini_root_host();
+        let user = host.primary_user.as_ref().unwrap();
+        let scratch = SigningScratch::new_simulated(user.clone()).unwrap();
+        let tools = ToolContext {
+            runner: &bridge,
+            user,
+            tmp_dir: &scratch.tmp_dir,
+        };
+
+        let cancel_bg = Arc::clone(&cancel);
+        let started = Instant::now();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            cancel_bg.store(true, Ordering::Release);
+        });
+        let direct_err = tools
+            .run(
+                CODESIGN_PATH,
+                &["--force"],
+                SIGN_TOOL_TIMEOUT,
+                error_code::SIGN_FAILED,
+                "codesign bundle",
+            )
+            .expect_err("in-flight command must abort on cancellation");
+        trigger.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancelled subprocess should stop promptly, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(direct_err.code(), orbit_proto::rpc::CANCELLED);
+        assert_eq!(direct_err, orbit_proto::rpc::cancelled());
+
+        // 2. End-to-end `run_with_controls` regression: an in-flight cancelled `BoundedCommand`
+        // during `codesign --force` propagates as `operation.cancelled` (not `SIGN_FAILED`),
+        // uploads nothing, and cleans up the workspace.
+        let zip = station_zip();
+        let params = order_json(ApprovedBundle::Station, Vec::new(), &zip);
+        let e2e_cancel = Arc::new(AtomicBool::new(false));
+        let objects = FakeObjects::with_input("sign-in-00000001", zip);
+        let fake_runner = FakeRunner::with_faults(Faults {
+            block_and_cancel_on_sign: Some(Arc::clone(&e2e_cancel)),
+            ..Faults::default()
+        });
+        let e2e_started = Instant::now();
+        let err = run_with_controls(
+            &mini_root_host(),
+            &objects,
+            &fake_runner,
+            &params,
+            &RunControls {
+                cancel: Some(e2e_cancel),
+                expires_at: None,
+            },
+        )
+        .expect_err("in-flight cancelled order must return operation.cancelled");
+        assert!(
+            e2e_started.elapsed() < Duration::from_secs(5),
+            "cancelled order should abort promptly, took {:?}",
+            e2e_started.elapsed()
+        );
+        assert_eq!(err.code(), orbit_proto::rpc::CANCELLED);
+        assert_eq!(err.message(), orbit_proto::rpc::cancelled().message());
+        assert!(objects.out_bucket.borrow().is_empty());
+        let observed = fake_runner
+            .observed_scratch
+            .borrow()
+            .clone()
+            .expect("scratch");
+        assert!(
+            !observed.exists(),
+            "temp workspace must be cleaned on cancel"
+        );
+    }
+}

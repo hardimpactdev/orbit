@@ -37,17 +37,28 @@ pub enum Recall {
 
 /// Whether an order of `kind` must never run a second time. A `database.write` runs its SQL in autocommit: when the
 /// agent stopped after the database committed and before the journal stored the result, running it again would apply
-/// the write twice.
+/// the write twice. A `macos.app_sign` order publishes signed artifact chunks under one single-use output object key:
+/// when the agent stopped mid-signing or mid-upload, re-running the same order would risk ambiguous or corrupted
+/// output; the caller must issue a fresh order with a new output key.
 pub fn at_most_once(kind: &str) -> bool {
-    kind == action::DATABASE_WRITE
+    matches!(kind, action::DATABASE_WRITE | action::MACOS_APP_SIGN)
 }
 
 /// The failure of an at-most-once order that started and has no stored result.
 fn interrupted(kind: &str) -> ActionError {
-    let detail = format!("the agent stopped while the {kind} ran; it may have committed");
     match kind {
-        action::DATABASE_WRITE => ActionError::coded("database.write_outcome_unknown", detail),
-        _ => ActionError::coded("operation.interrupted", detail),
+        action::DATABASE_WRITE => ActionError::coded(
+            "database.write_outcome_unknown",
+            "the agent stopped while the database.write ran; it may have committed",
+        ),
+        action::MACOS_APP_SIGN => ActionError::coded(
+            "operation.interrupted",
+            "macos.app_sign was interrupted before completion; send a fresh signing order with a new output key",
+        ),
+        _ => ActionError::coded(
+            "operation.interrupted",
+            format!("the agent stopped while the {kind} ran; it may have committed"),
+        ),
     }
 }
 
@@ -321,6 +332,29 @@ mod tests {
         );
         assert_eq!(
             journal.recall(id, action::DATABASE_WRITE).unwrap(),
+            Recall::Answer(answer)
+        );
+    }
+
+    #[test]
+    fn a_started_macos_app_sign_is_fenced_as_interrupted_and_never_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let id = "op.macos.app-sign.0";
+        assert!(at_most_once(action::MACOS_APP_SIGN));
+        assert_eq!(
+            journal.recall(id, action::MACOS_APP_SIGN).unwrap(),
+            Recall::New
+        );
+        journal.start(id, action::MACOS_APP_SIGN).unwrap();
+
+        let Recall::Answer(answer) = journal.recall(id, action::MACOS_APP_SIGN).unwrap() else {
+            panic!("a started macos.app_sign resumed");
+        };
+        assert!(!answer.ok);
+        assert_eq!(answer.error_code.as_deref(), Some("operation.interrupted"));
+        assert_eq!(
+            journal.recall(id, action::MACOS_APP_SIGN).unwrap(),
             Recall::Answer(answer)
         );
     }

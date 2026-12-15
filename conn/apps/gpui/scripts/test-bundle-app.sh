@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# Checks that bundle-app.sh builds `conn-browser-panel` for the chosen profile and fails when the
-# binary is still missing, that it stages a fixture list of two web panels through stage-panels.sh
-# into `Contents/Resources/panels` (test-stage-panels.sh covers the helper itself), and that a
-# failed build leaves an existing bundle as it was. Runs bundle-app.sh in a scratch tree with stub
-# `cargo`, `bun`, `codesign` and `security`, so it needs no Rust build and no signing identity
-# (runs on Linux CI too).
+# Offline fixture checks for bundle-app.sh (runs on Linux and macOS without a Rust build or
+# signing identity):
+# 1. Default signed mode (`debug` and `release`): builds `conn-browser-panel`, fails when missing,
+#    stages fixture panels via stage-panels.sh, signs with codesign, leaves an existing bundle
+#    untouched on a failed rebuild, and enforces the pinned Bun version.
+# 2. Unsigned release assembly (`--unsigned-release` / `release --unsigned`): builds and requires
+#    both approved Commander helpers (`conn-browser-panel`, `conn-database-helper`), never runs
+#    `codesign` or `security`, omits `Contents/_CodeSignature`, normalizes Unix modes, packages a
+#    clean resource-fork-free ZIP via `ditto -c -k --keepParent --norsrc --noextattr --noacl`,
+#    verifies every `macos.app_sign` archive/plist/executable/mode invariant, and fails closed on
+#    bad profiles, `--install`, non-release bundle IDs, missing helpers, symlinks, or `.dylib`s.
 set -euo pipefail
 SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="$(mktemp -d)"
@@ -17,13 +22,27 @@ fail() {
 }
 
 PINNED_BUN=1.4.3
-# The stub bun's `-e` scripts (manifest reads, the atomic exchange) run on the real pinned Bun.
+# The stub bun's `-e` scripts (manifest reads, the atomic exchange) run on real Bun (any 1.x;
+# STUB_BUN_VERSION controls what `--version` reports so pin checks still run offline on Linux).
 REAL_BUN="${CONN_BUN:-$(command -v bun || true)}"
-if [[ -z "$REAL_BUN" || "$("$REAL_BUN" --version 2>/dev/null || true)" != "$PINNED_BUN" ]]; then
-  echo "test-bundle-app.sh needs bun $PINNED_BUN; set CONN_BUN" >&2
+if [[ -z "$REAL_BUN" ]]; then
+  echo "test-bundle-app.sh needs bun on PATH or CONN_BUN" >&2
   exit 1
 fi
+command -v python3 >/dev/null 2>&1 || { echo "test-bundle-app.sh needs python3" >&2; exit 1; }
 export REAL_BUN
+
+# Writes a minimal valid 64-bit little-endian arm64 Mach-O header stub (matches app_sign.rs).
+write_macho_stub() {
+  python3 - "$1" <<'PY'
+import pathlib, struct, sys
+p = pathlib.Path(sys.argv[1])
+p.parent.mkdir(parents=True, exist_ok=True)
+# MH_MAGIC_64 (0xfeedfacf), CPU_TYPE_ARM64 (0x0100000c), CPU_SUBTYPE_ARM64_ALL, MH_EXECUTE
+p.write_bytes(struct.pack("<IIIIIIII", 0xfeedfacf, 0x0100000c, 0, 2, 0, 0, 0, 0))
+p.chmod(0o755)
+PY
+}
 
 # Scratch layout: <repo>/apps/gpui/scripts/bundle-app.sh plus stubs on PATH.
 setup() {
@@ -31,7 +50,7 @@ setup() {
   mkdir -p "$repo/apps/gpui/scripts" "$repo/stubs"
   cp "$SCRIPTS/bundle-app.sh" "$SCRIPTS/stage-panels.sh" "$repo/apps/gpui/scripts/"
   mkdir -p "$repo/apps/gpui/icons"
-  : > "$repo/apps/gpui/icons/Conn.icns"
+  printf 'icns\0\0\0\x08' > "$repo/apps/gpui/icons/Conn.icns"
   # Two fixture panels, independent of the production list: folder:id pairs.
   for pair in one:panel-one two:panel-two; do
     mkdir -p "$repo/apps/gpui/panels/${pair%%:*}"
@@ -43,24 +62,43 @@ setup() {
   done
   printf 'apps/gpui/panels/one\napps/gpui/panels/two\n' > "$repo/apps/gpui/panels/bundled-panels.txt"
   for profile in debug release; do
-    mkdir -p "$repo/apps/gpui/target/$profile"
-    printf '#!/bin/sh\n' > "$repo/apps/gpui/target/$profile/conn-app"
-    chmod +x "$repo/apps/gpui/target/$profile/conn-app"
+    write_macho_stub "$repo/apps/gpui/target/$profile/conn-app"
   done
-  # Stub cargo: records its args and cwd; with STUB_CARGO_CREATES=1 it writes the binary where
-  # the real `cargo build -p conn-browser-panel [--release]` would.
+
+  # Stub cargo: records its args and cwd.
+  # STUB_CARGO_CREATES=1 creates conn-browser-panel (default mode behavior).
+  # STUB_CARGO_CREATES_DB=1 (default: same as STUB_CARGO_CREATES when conn-database-helper is requested)
+  # creates conn-database-helper. Set STUB_CARGO_SKIP_DB=1 or STUB_CARGO_SKIP_BROWSER=1 to test
+  # missing-helper failures.
   cat > "$repo/stubs/cargo" <<'STUB'
 #!/usr/bin/env bash
 echo "$PWD|$*" >> "$STUB_CARGO_LOG"
+profile=debug
+[[ " $* " == *" --release "* ]] && profile=release
+target_base="${CARGO_TARGET_DIR:-$PWD/target}"
+[[ "$target_base" == /* ]] || target_base="$PWD/$target_base"
+write_macho() {
+  python3 - "$1" <<'PY'
+import pathlib, struct, sys
+p = pathlib.Path(sys.argv[1])
+p.parent.mkdir(parents=True, exist_ok=True)
+p.write_bytes(struct.pack("<IIIIIIII", 0xfeedfacf, 0x0100000c, 0, 2, 0, 0, 0, 0))
+p.chmod(0o755)
+PY
+}
 if [[ "${STUB_CARGO_CREATES:-0}" == "1" ]]; then
-  profile=debug
-  [[ " $* " == *" --release "* ]] && profile=release
-  mkdir -p "$PWD/target/$profile"
-  printf '#!/bin/sh\n' > "$PWD/target/$profile/conn-browser-panel"
-  chmod +x "$PWD/target/$profile/conn-browser-panel"
+  if [[ " $* " == *" conn-browser-panel "* && "${STUB_CARGO_SKIP_BROWSER:-0}" != "1" ]]; then
+    write_macho "$target_base/$profile/conn-browser-panel"
+  fi
+  if [[ " $* " == *" conn-database-helper "* && "${STUB_CARGO_SKIP_DB:-0}" != "1" ]]; then
+    write_macho "$target_base/$profile/conn-database-helper"
+  fi
 fi
 STUB
+
   # Stub bun: reports STUB_BUN_VERSION, records its args and cwd, and `run build` writes dist/.
+  # Optional STUB_PANEL_BUILD_HOOK runs inside the panel dir after writing dist/ to inject
+  # edge-case fixtures (stray +x modes, symlinks, .dylib files).
   cat > "$repo/stubs/bun" <<'STUB'
 #!/usr/bin/env bash
 if [[ "$1" == "--version" ]]; then echo "$STUB_BUN_VERSION"; exit 0; fi
@@ -69,23 +107,250 @@ echo "$PWD|$*" >> "$STUB_BUN_LOG"
 if [[ "$*" == "run build" ]]; then
   mkdir -p dist/assets
   printf '<!doctype html>' > dist/index.html
-  printf '' > dist/assets/index.js
+  printf 'console.log(1);\n' > dist/assets/index.js
+  if [[ -n "${STUB_PANEL_BUILD_HOOK:-}" ]]; then
+    eval "$STUB_PANEL_BUILD_HOOK"
+  fi
 fi
 STUB
-  printf '#!/bin/sh\nexit 0\n' > "$repo/stubs/codesign"
-  printf '#!/bin/sh\nexit 0\n' > "$repo/stubs/security"
+
+  # Stub codesign & security: log every call so unsigned release tests prove neither runs.
+  cat > "$repo/stubs/codesign" <<'STUB'
+#!/usr/bin/env bash
+[[ -z "${STUB_CODESIGN_LOG:-}" ]] || echo "$*" >> "$STUB_CODESIGN_LOG"
+exit 0
+STUB
+  cat > "$repo/stubs/security" <<'STUB'
+#!/usr/bin/env bash
+[[ -z "${STUB_SECURITY_LOG:-}" ]] || echo "$*" >> "$STUB_SECURITY_LOG"
+exit 0
+STUB
+
+  # Stub plutil: verifies `-convert xml1 <plist>` and re-serializes via Python plistlib.
+  cat > "$repo/stubs/plutil" <<'STUB'
+#!/usr/bin/env bash
+[[ -z "${STUB_PLUTIL_LOG:-}" ]] || echo "$*" >> "$STUB_PLUTIL_LOG"
+if [[ "${1:-}" == "-convert" && "${2:-}" == "xml1" && -n "${3:-}" ]]; then
+  python3 - "$3" <<'PY'
+import pathlib, plistlib, sys
+p = pathlib.Path(sys.argv[1])
+data = plistlib.loads(p.read_bytes())
+p.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_XML, sort_keys=True))
+PY
+  exit 0
+fi
+echo "stub plutil: unexpected args: $*" >&2
+exit 2
+STUB
+
+  # Stub ditto: records every call and either creates a real Unix-mode ZIP (matching
+  # `ditto -c -k --keepParent --norsrc --noextattr --noacl`) or copies a directory cleanly.
+  cat > "$repo/stubs/ditto" <<'STUB'
+#!/usr/bin/env bash
+[[ -z "${STUB_DITTO_LOG:-}" ]] || echo "$*" >> "$STUB_DITTO_LOG"
+if [[ "${1:-}" == "-c" ]]; then
+  # Expect: -c -k --keepParent --norsrc --noextattr --noacl <src> <zip>
+  src="${@: -2:1}"
+  dst="${@: -1}"
+  python3 - "$src" "$dst" <<'PY'
+import os, pathlib, stat, sys, zipfile
+
+src = pathlib.Path(sys.argv[1])
+dst = pathlib.Path(sys.argv[2])
+base = src.parent
+
+def add_entry(zf, path):
+    st = os.lstat(path)
+    rel = path.relative_to(base).as_posix()
+    if stat.S_ISDIR(st.st_mode):
+        zi = zipfile.ZipInfo(rel + "/")
+        zi.create_system = 3
+        zi.external_attr = (st.st_mode & 0xFFFF) << 16
+        zf.writestr(zi, b"")
+    elif stat.S_ISREG(st.st_mode):
+        zi = zipfile.ZipInfo(rel)
+        zi.create_system = 3
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        zi.external_attr = (st.st_mode & 0xFFFF) << 16
+        zf.writestr(zi, path.read_bytes())
+    else:
+        raise RuntimeError(f"unsupported file type for {path}")
+
+with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    add_entry(zf, src)
+    for root, dirs, files in os.walk(src, followlinks=False):
+        dirs.sort()
+        files.sort()
+        root_p = pathlib.Path(root)
+        for d in dirs:
+            add_entry(zf, root_p / d)
+        for f in files:
+            add_entry(zf, root_p / f)
+PY
+  exit 0
+fi
+src="${@: -2:1}"
+dst="${@: -1}"
+cp -R "$src" "$dst"
+STUB
+
   chmod +x "$repo/stubs/"*
   echo "$repo"
 }
 
+# Audits a produced unsigned ZIP against every macos.app_sign contract invariant from
+# crates/proto/src/macos_signing.rs and crates/agent/src/macos/app_sign.rs, including
+# CFBundleShortVersionString and OrbitSourceCommit.
+verify_unsigned_commander_zip() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import pathlib, plistlib, struct, sys, zipfile
+
+zip_path = pathlib.Path(sys.argv[1])
+want_version = sys.argv[2]
+want_commit = sys.argv[3]
+raw = zip_path.read_bytes()
+assert raw[:4] == b"PK\x03\x04", "missing ZIP local header magic"
+assert 22 <= len(raw) <= 512 * 1024 * 1024, f"zip size out of bounds: {len(raw)}"
+
+bundle_name = "Conn GPUI.app"
+allowed_execs = {
+    f"{bundle_name}/Contents/MacOS/conn-app",
+    f"{bundle_name}/Contents/MacOS/conn-browser-panel",
+    f"{bundle_name}/Contents/MacOS/conn-database-helper",
+}
+
+def is_macho(data: bytes) -> bool:
+    if len(data) < 4:
+        return False
+    magic = struct.unpack(">I", data[:4])[0]
+    if magic in (0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe, 0xcafebabf, 0xbfbafeca):
+        return True
+    if magic in (0xcafebabe, 0xbebafeca) and len(data) >= 8:
+        nfat = struct.unpack(">I" if magic == 0xcafebabe else "<I", data[4:8])[0]
+        return 1 <= nfat <= 32
+    return False
+
+seen_lower = set()
+files = {}
+with zipfile.ZipFile(zip_path, "r") as zf:
+    infos = zf.infolist()
+    assert 1 <= len(infos) <= 32768, f"entry count out of bounds: {len(infos)}"
+    total_uncompressed = 0
+    for info in infos:
+        name = info.filename
+        assert (info.flag_bits & 0x1) == 0, f"{name}: encrypted"
+        assert info.compress_type in (0, 8), f"{name}: unsupported method {info.compress_type}"
+        assert info.create_system == 3, f"{name}: missing Unix create_system (got {info.create_system})"
+        unix_mode = info.external_attr >> 16
+        ftype = unix_mode & 0o170000
+        perm = unix_mode & 0o7777
+        assert ftype in (0o100000, 0o040000), f"{name}: disallowed file type 0o{ftype:o}"
+        is_dir = ftype == 0o040000
+        assert (perm & 0o7000) == 0, f"{name}: setuid/setgid/sticky mode 0o{perm:o}"
+        assert (perm & 0o022) == 0, f"{name}: group/world-writable mode 0o{perm:o}"
+        if is_dir:
+            assert info.file_size == 0, f"{name}: non-empty dir"
+            norm = name[:-1] if name.endswith("/") else name
+        else:
+            assert not name.endswith("/"), f"{name}: regular file ends with '/'"
+            assert (perm & 0o444) == 0o444, f"{name}: file mode 0o{perm:o} not readable"
+            norm = name
+        assert norm == bundle_name or norm.startswith(f"{bundle_name}/"), f"{norm}: outside {bundle_name}/"
+        parts = norm.split("/")
+        assert all(p not in ("", ".", "..", "__MACOSX") and not p.startswith("._") for p in parts), f"{norm}: unsafe segment"
+        assert norm.lower() not in seen_lower, f"{norm}: duplicate or case-colliding"
+        seen_lower.add(norm.lower())
+        assert not (norm == f"{bundle_name}/Contents/_CodeSignature" or norm.startswith(f"{bundle_name}/Contents/_CodeSignature/")), f"{norm}: _CodeSignature forbidden in unsigned input"
+
+        # Verify local header matches central directory name.
+        off = info.header_offset
+        assert raw[off:off+4] == b"PK\x03\x04", f"{name}: bad local header magic"
+        local_name_len = struct.unpack("<H", raw[off+26:off+28])[0]
+        local_name = raw[off+30:off+30+local_name_len].decode("utf-8")
+        assert local_name == name, f"{name}: local header disagrees ({local_name!r})"
+
+        total_uncompressed += info.file_size
+        if not is_dir:
+            data = zf.read(info)
+            files[norm] = (perm, data)
+            lower = norm.lower()
+            if norm in allowed_execs:
+                assert is_macho(data), f"{norm}: approved executable is not Mach-O"
+                assert (perm & 0o777) == 0o755, f"{norm}: mode 0o{perm:o}, expected 0o755"
+            else:
+                assert not is_macho(data), f"{norm}: unexpected Mach-O outside signing policy"
+                assert (perm & 0o111) == 0, f"{norm}: unexpected execute bit 0o{perm:o} outside signing policy"
+                assert not lower.endswith((".dylib", ".so")), f"{norm}: unexpected shared lib"
+        else:
+            assert (perm & 0o777) == 0o755, f"{norm}: dir mode 0o{perm:o}, expected 0o755"
+    assert total_uncompressed <= 1024 * 1024 * 1024, f"total uncompressed too large: {total_uncompressed}"
+
+for req in allowed_execs:
+    assert req in files, f"{req}: required approved executable missing"
+assert f"{bundle_name}/Contents/Resources/Conn.icns" in files, "missing Conn.icns"
+assert f"{bundle_name}/Contents/Resources/panels/panel-one/dist/index.html" in files, "missing panel-one"
+assert f"{bundle_name}/Contents/Resources/panels/panel-two/dist/index.html" in files, "missing panel-two"
+
+plist_entry = files.get(f"{bundle_name}/Contents/Info.plist")
+assert plist_entry is not None, "missing Info.plist"
+plist = plistlib.loads(plist_entry[1])
+assert plist.get("CFBundleIdentifier") == "com.nckrtl.conn", f"bad CFBundleIdentifier: {plist.get('CFBundleIdentifier')!r}"
+assert plist.get("CFBundleExecutable") == "conn-app", f"bad CFBundleExecutable: {plist.get('CFBundleExecutable')!r}"
+assert plist.get("CFBundlePackageType") == "APPL", f"bad CFBundlePackageType: {plist.get('CFBundlePackageType')!r}"
+assert plist.get("CFBundleName") == "Conn GPUI", f"bad CFBundleName: {plist.get('CFBundleName')!r}"
+assert plist.get("CFBundleShortVersionString") == want_version, f"bad CFBundleShortVersionString: {plist.get('CFBundleShortVersionString')!r} != {want_version!r}"
+assert plist.get("OrbitSourceCommit") == want_commit, f"bad OrbitSourceCommit: {plist.get('OrbitSourceCommit')!r} != {want_commit!r}"
+assert plist.get("LSMinimumSystemVersion") == "27.0", f"bad LSMinimumSystemVersion: {plist.get('LSMinimumSystemVersion')!r}"
+url_types = plist.get("CFBundleURLTypes") or []
+assert len(url_types) == 1 and url_types[0].get("CFBundleURLSchemes") == ["conn"], f"bad URL schemes: {url_types!r}"
+PY
+}
+
+verify_plist_keys() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import pathlib, plistlib, sys
+plist = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())
+want_version = sys.argv[2]
+want_commit = sys.argv[3]
+assert plist.get("CFBundleShortVersionString") == want_version, (
+    f"CFBundleShortVersionString={plist.get('CFBundleShortVersionString')!r}, expected {want_version!r}"
+)
+if want_commit == "":
+    assert "OrbitSourceCommit" not in plist, f"unexpected OrbitSourceCommit in default plist: {plist.get('OrbitSourceCommit')!r}"
+else:
+    assert plist.get("OrbitSourceCommit") == want_commit, (
+        f"OrbitSourceCommit={plist.get('OrbitSourceCommit')!r}, expected {want_commit!r}"
+    )
+PY
+}
+
+SAMPLE_VERSION="0.4.2-rc.1"
+SAMPLE_COMMIT="2a942188827d36092d3b2fb06679aab2a46d44fc"
+
 run_bundle() {
   local repo="$1" profile="$2" creates="$3" bun_version="${4:-$PINNED_BUN}"
-  env -u CARGO_TARGET_DIR -u CONN_BUN PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
+  env -u CARGO_TARGET_DIR -u CONN_BUN -u CONN_BUNDLE_ID -u CONN_INSTALL_APPLICATIONS \
+    PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
     STUB_BUN_LOG="$repo/bun.log" STUB_BUN_VERSION="$bun_version" \
+    STUB_CODESIGN_LOG="$repo/codesign.log" STUB_SECURITY_LOG="$repo/security.log" \
+    STUB_PLUTIL_LOG="$repo/plutil.log" STUB_DITTO_LOG="$repo/ditto.log" \
     STUB_CARGO_CREATES="$creates" CONN_DEV_SIGNING_IDENTITY=- \
     "$repo/apps/gpui/scripts/bundle-app.sh" "$profile" > "$repo/out.log" 2>&1
 }
 
+run_unsigned() {
+  local repo="$1"
+  shift
+  env -u CARGO_TARGET_DIR -u CONN_BUN -u CONN_BUNDLE_ID -u CONN_INSTALL_APPLICATIONS \
+    PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
+    STUB_BUN_LOG="$repo/bun.log" STUB_BUN_VERSION="$PINNED_BUN" \
+    STUB_CODESIGN_LOG="$repo/codesign.log" STUB_SECURITY_LOG="$repo/security.log" \
+    STUB_PLUTIL_LOG="$repo/plutil.log" STUB_DITTO_LOG="$repo/ditto.log" \
+    STUB_CARGO_CREATES="${STUB_CARGO_CREATES:-1}" \
+    "$repo/apps/gpui/scripts/bundle-app.sh" "$@" > "$repo/out.log" 2>&1
+}
+
+# ---- 1. Default signed mode (preserved behavior) ---------------------------------------------
 for profile in debug release; do
   want_args="build -p conn-browser-panel"
   [[ "$profile" == "release" ]] && want_args+=" --release"
@@ -101,13 +366,22 @@ for profile in debug release; do
     fail "$profile: expected cargo '$want_args' from repo root, got: $(cat "$repo/cargo.log" 2>/dev/null)"
   fi
 
-  # Build step produces the binary: it lands in the bundle.
+  # Build step produces the binary: it lands in the bundle, and default mode signs it.
   repo="$(setup "present-$profile")"
   if ! run_bundle "$repo" "$profile" 1; then
     fail "$profile: bundle-app.sh failed with conn-browser-panel built: $(cat "$repo/out.log")"
   elif [[ ! -x "$repo/apps/gpui/target/$profile/Conn GPUI.app/Contents/MacOS/conn-browser-panel" ]]; then
     fail "$profile: conn-browser-panel not copied into the bundle"
+  elif [[ ! -s "$repo/codesign.log" ]]; then
+    fail "$profile: default mode did not invoke codesign"
   fi
+  want_id="com.nckrtl.conn.dev"
+  [[ "$profile" == "release" ]] && want_id="com.nckrtl.conn"
+  if ! grep -q -- "--identifier $want_id " "$repo/codesign.log"; then
+    fail "$profile: expected codesign identifier $want_id, got: $(cat "$repo/codesign.log")"
+  fi
+  verify_plist_keys "$repo/apps/gpui/target/$profile/Conn GPUI.app/Contents/Info.plist" "0.1.0" "" \
+    || fail "$profile: default mode Info.plist version/OrbitSourceCommit changed"
 
   # Both fixture panels land where conn-app looks, Contents/Resources/panels/<manifest id>.
   for pair in one:panel-one two:panel-two; do
@@ -147,6 +421,184 @@ $repo/apps/gpui/panels/two|run build"
     fail "$profile: bundle-app.sh changed the bundle before the panel build failed"
   fi
 done
+
+# ---- 2. Unsigned release assembly (`--unsigned-release` / `release --unsigned`) --------------
+
+# Happy path: clean unsigned bundle + macos.app_sign-compatible resource ZIP, ignoring any
+# pre-existing signed target bundle and stripping stray +x modes on panel resources.
+repo="$(setup "unsigned-happy")"
+mkdir -p "$repo/apps/gpui/target/release/Conn GPUI.app/Contents/_CodeSignature"
+echo "signed-local" > "$repo/apps/gpui/target/release/Conn GPUI.app/Contents/_CodeSignature/CodeResources"
+mkdir -p "$repo/out/Conn GPUI.app/Contents/_CodeSignature"
+echo "stale-out" > "$repo/out/Conn GPUI.app/Contents/_CodeSignature/CodeResources"
+if ! STUB_PANEL_BUILD_HOOK='chmod 755 dist/assets/index.js' \
+  run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" \
+    --out "$repo/out" --zip "$repo/out/conn-gpui-unsigned.zip"; then
+  fail "unsigned-happy: bundle-app.sh --unsigned-release failed: $(cat "$repo/out.log")"
+else
+  [[ "$(tail -n 1 "$repo/out.log")" == "$repo/out/conn-gpui-unsigned.zip" ]] \
+    || fail "unsigned-happy: expected zip path on stdout, got: $(cat "$repo/out.log")"
+  want_cargo="$repo|build --locked --release -p conn-browser-panel -p conn-database --bin conn-browser-panel --bin conn-database-helper"
+  [[ "$(cat "$repo/cargo.log" 2>/dev/null)" == "$want_cargo" ]] \
+    || fail "unsigned-happy: unexpected cargo invocation: $(cat "$repo/cargo.log" 2>/dev/null)"
+  [[ ! -s "$repo/codesign.log" ]] \
+    || fail "unsigned-happy: codesign must never run in unsigned mode: $(cat "$repo/codesign.log")"
+  [[ ! -s "$repo/security.log" ]] \
+    || fail "unsigned-happy: security must never run in unsigned mode: $(cat "$repo/security.log")"
+  grep -q -- "-c -k --keepParent --norsrc --noextattr --noacl " "$repo/ditto.log" \
+    || fail "unsigned-happy: expected resource-fork-free ditto zip call, got: $(cat "$repo/ditto.log")"
+  grep -q -- "--norsrc --noextattr --noacl " "$repo/ditto.log" \
+    || fail "unsigned-happy: expected clean ditto bundle copy, got: $(cat "$repo/ditto.log")"
+  [[ ! -e "$repo/out/Conn GPUI.app/Contents/_CodeSignature" ]] \
+    || fail "unsigned-happy: --out bundle retained stale _CodeSignature"
+  verify_plist_keys "$repo/out/Conn GPUI.app/Contents/Info.plist" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
+    || fail "unsigned-happy: --out Info.plist missing approved version or OrbitSourceCommit"
+  [[ "$(cat "$repo/apps/gpui/target/release/Conn GPUI.app/Contents/_CodeSignature/CodeResources")" == "signed-local" ]] \
+    || fail "unsigned-happy: modified unrelated signed target/release/Conn GPUI.app"
+  verify_unsigned_commander_zip "$repo/out/conn-gpui-unsigned.zip" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
+    || fail "unsigned-happy: ZIP failed macos.app_sign contract verification"
+fi
+
+# `release --unsigned` with default output dir (no --out, no --zip): lands in target/release/unsigned.
+repo="$(setup "unsigned-default-out")"
+if ! run_unsigned "$repo" release --unsigned --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT"; then
+  fail "unsigned-default-out: release --unsigned failed: $(cat "$repo/out.log")"
+else
+  expected_app="$repo/apps/gpui/target/release/unsigned/Conn GPUI.app"
+  [[ "$(tail -n 1 "$repo/out.log")" == "$expected_app" ]] \
+    || fail "unsigned-default-out: expected $expected_app on stdout, got: $(cat "$repo/out.log")"
+  [[ -x "$expected_app/Contents/MacOS/conn-app" \
+    && -x "$expected_app/Contents/MacOS/conn-browser-panel" \
+    && -x "$expected_app/Contents/MacOS/conn-database-helper" ]] \
+    || fail "unsigned-default-out: missing approved executables in $expected_app"
+  [[ ! -e "$expected_app/Contents/_CodeSignature" ]] \
+    || fail "unsigned-default-out: unexpected _CodeSignature"
+  verify_plist_keys "$expected_app/Contents/Info.plist" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
+    || fail "unsigned-default-out: Info.plist missing approved version or OrbitSourceCommit"
+  [[ ! -s "$repo/codesign.log" && ! -s "$repo/security.log" ]] \
+    || fail "unsigned-default-out: codesign or security ran"
+fi
+
+# `--unsigned-release --zip <path>` without `--out`: writes only the ZIP, no default unsigned dir.
+repo="$(setup "unsigned-zip-only")"
+if ! run_unsigned "$repo" --unsigned-release --version "1.2.3" --commit "$SAMPLE_COMMIT" \
+  --zip "$repo/artifacts/commander.zip"; then
+  fail "unsigned-zip-only: failed: $(cat "$repo/out.log")"
+else
+  [[ ! -e "$repo/apps/gpui/target/release/unsigned" ]] \
+    || fail "unsigned-zip-only: unexpectedly created default unsigned dir"
+  verify_unsigned_commander_zip "$repo/artifacts/commander.zip" "1.2.3" "$SAMPLE_COMMIT" \
+    || fail "unsigned-zip-only: ZIP failed macos.app_sign contract verification"
+fi
+
+# Relative CARGO_TARGET_DIR is anchored at apps/gpui and locates conn-app + helpers cleanly.
+repo="$(setup "unsigned-custom-target")"
+rm -rf "$repo/apps/gpui/target"
+write_macho_stub "$repo/apps/gpui/custom-target/release/conn-app"
+if ! env -u CONN_BUN -u CONN_BUNDLE_ID -u CONN_INSTALL_APPLICATIONS \
+  CARGO_TARGET_DIR="custom-target" \
+  PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
+  STUB_BUN_LOG="$repo/bun.log" STUB_BUN_VERSION="$PINNED_BUN" \
+  STUB_CODESIGN_LOG="$repo/codesign.log" STUB_SECURITY_LOG="$repo/security.log" \
+  STUB_PLUTIL_LOG="$repo/plutil.log" STUB_DITTO_LOG="$repo/ditto.log" \
+  STUB_CARGO_CREATES=1 \
+  "$repo/apps/gpui/scripts/bundle-app.sh" --unsigned-release \
+    --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --zip "$repo/out.zip" > "$repo/out.log" 2>&1; then
+  fail "unsigned-custom-target: failed with relative CARGO_TARGET_DIR: $(cat "$repo/out.log")"
+else
+  verify_unsigned_commander_zip "$repo/out.zip" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
+    || fail "unsigned-custom-target: ZIP failed macos.app_sign contract verification"
+fi
+
+# ---- 3. Negative / fail-closed checks --------------------------------------------------------
+expect_fail() {
+  local name="$1" needle="$2"
+  shift 2
+  local repo
+  repo="$(setup "$name")"
+  if run_unsigned "$repo" "$@"; then
+    fail "$name: unexpectedly succeeded"
+  elif ! grep -qF -- "$needle" "$repo/out.log"; then
+    fail "$name: expected '$needle', got: $(cat "$repo/out.log")"
+  elif [[ -s "$repo/codesign.log" ]]; then
+    fail "$name: codesign ran on a refused invocation"
+  fi
+}
+
+expect_fail "refuse-debug-unsigned" "requires the release profile" debug --unsigned --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT"
+expect_fail "refuse-debug-unsigned-release" "requires the release profile" debug --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT"
+expect_fail "refuse-bare-unsigned" "requires the release profile" --unsigned --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT"
+expect_fail "refuse-unsigned-install" "cannot be combined with --install" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --install
+expect_fail "refuse-out-without-unsigned" "only supported with --unsigned-release" release --out "$WORK/nope"
+expect_fail "refuse-zip-without-unsigned" "only supported with --unsigned-release" release --zip "$WORK/nope.zip"
+expect_fail "refuse-version-without-unsigned" "only supported with --unsigned-release" release --version "$SAMPLE_VERSION"
+expect_fail "refuse-commit-without-unsigned" "only supported with --unsigned-release" debug --commit "$SAMPLE_COMMIT"
+expect_fail "refuse-missing-version" "requires --version" --unsigned-release --commit "$SAMPLE_COMMIT"
+expect_fail "refuse-missing-commit" "requires --commit" --unsigned-release --version "$SAMPLE_VERSION"
+expect_fail "refuse-bad-version-prefix" "must be a valid semantic version" --unsigned-release --version "v0.4.2" --commit "$SAMPLE_COMMIT"
+expect_fail "refuse-bad-version-leading-zero" "must be a valid semantic version" --unsigned-release --version "01.2.3" --commit "$SAMPLE_COMMIT"
+expect_fail "refuse-bad-version-build-meta" "must be a valid semantic version" --unsigned-release --version "0.4.2+build1" --commit "$SAMPLE_COMMIT"
+expect_fail "refuse-short-commit" "full 40-character lowercase hexadecimal Git SHA" --unsigned-release --version "$SAMPLE_VERSION" --commit "2a942188"
+expect_fail "refuse-uppercase-commit" "full 40-character lowercase hexadecimal Git SHA" --unsigned-release --version "$SAMPLE_VERSION" --commit "2A942188827D36092D3B2FB06679AAB2A46D44FC"
+expect_fail "refuse-non-zip-extension" "must end with .zip" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --zip "$WORK/nope.tar.gz"
+
+repo="$(setup "refuse-dev-bundle-id")"
+if env -u CARGO_TARGET_DIR -u CONN_BUN -u CONN_INSTALL_APPLICATIONS \
+  CONN_BUNDLE_ID="com.nckrtl.conn.dev" PATH="$repo/stubs:$PATH" \
+  STUB_CODESIGN_LOG="$repo/codesign.log" \
+  "$repo/apps/gpui/scripts/bundle-app.sh" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" > "$repo/out.log" 2>&1; then
+  fail "refuse-dev-bundle-id: accepted non-release CONN_BUNDLE_ID"
+elif ! grep -qF "requires bundle id com.nckrtl.conn" "$repo/out.log"; then
+  fail "refuse-dev-bundle-id: unclear error: $(cat "$repo/out.log")"
+fi
+
+repo="$(setup "refuse-install-env")"
+if env -u CARGO_TARGET_DIR -u CONN_BUN -u CONN_BUNDLE_ID \
+  CONN_INSTALL_APPLICATIONS=1 PATH="$repo/stubs:$PATH" \
+  STUB_CODESIGN_LOG="$repo/codesign.log" \
+  "$repo/apps/gpui/scripts/bundle-app.sh" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" > "$repo/out.log" 2>&1; then
+  fail "refuse-install-env: accepted CONN_INSTALL_APPLICATIONS=1"
+elif ! grep -qF "cannot be combined with --install" "$repo/out.log"; then
+  fail "refuse-install-env: unclear error: $(cat "$repo/out.log")"
+fi
+
+repo="$(setup "refuse-missing-db-helper")"
+if STUB_CARGO_SKIP_DB=1 run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --zip "$repo/out.zip"; then
+  fail "refuse-missing-db-helper: succeeded without conn-database-helper"
+elif ! grep -qF "missing conn-database-helper (release)" "$repo/out.log"; then
+  fail "refuse-missing-db-helper: unclear error: $(cat "$repo/out.log")"
+elif [[ -e "$repo/out.zip" ]]; then
+  fail "refuse-missing-db-helper: wrote output zip despite missing helper"
+fi
+
+repo="$(setup "refuse-missing-browser-helper")"
+if STUB_CARGO_SKIP_BROWSER=1 run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --zip "$repo/out.zip"; then
+  fail "refuse-missing-browser-helper: succeeded without conn-browser-panel"
+elif ! grep -qF "missing conn-browser-panel (release)" "$repo/out.log"; then
+  fail "refuse-missing-browser-helper: unclear error: $(cat "$repo/out.log")"
+elif [[ -e "$repo/out.zip" ]]; then
+  fail "refuse-missing-browser-helper: wrote output zip despite missing helper"
+fi
+
+repo="$(setup "refuse-symlink-in-panel")"
+if STUB_PANEL_BUILD_HOOK='ln -s index.html dist/alias.html' \
+  run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --zip "$repo/out.zip"; then
+  fail "refuse-symlink-in-panel: succeeded with symlink in panel dist"
+elif ! grep -qF "contains symlink" "$repo/out.log"; then
+  fail "refuse-symlink-in-panel: unclear error: $(cat "$repo/out.log")"
+elif [[ -e "$repo/out.zip" ]]; then
+  fail "refuse-symlink-in-panel: wrote output zip despite symlink"
+fi
+
+repo="$(setup "refuse-dylib-in-panel")"
+if STUB_PANEL_BUILD_HOOK='printf x > dist/assets/rogue.dylib' \
+  run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --zip "$repo/out.zip"; then
+  fail "refuse-dylib-in-panel: succeeded with .dylib in panel dist"
+elif ! grep -qF "disallowed shared library" "$repo/out.log"; then
+  fail "refuse-dylib-in-panel: unclear error: $(cat "$repo/out.log")"
+elif [[ -e "$repo/out.zip" ]]; then
+  fail "refuse-dylib-in-panel: wrote output zip despite .dylib"
+fi
 
 if [[ "$FAILURES" -gt 0 ]]; then
   echo "$FAILURES bundle-app.sh check(s) failed" >&2

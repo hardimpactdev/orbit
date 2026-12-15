@@ -297,11 +297,35 @@ test("zip: the unsigned app passes; symlinks, AppleDouble, signatures and non-Un
     [app({ extra: [{ path: `${a}/Contents/._Info.plist`, type: "file", data: "x" }] }), /AppleDouble/],
     [app({ extra: [{ path: `${a}/../x`, type: "file", data: "x" }] }), /unsafe path/],
     [app({ signed: true }), /must not be in this archive/],
+    [app({ extra: [{ path: `${a}/Contents/Resources/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs`, type: "file", mode: 0o755, data: "export const query = () => {};\n" }] }), /unexpected executable mode 755/],
+    [app({ extra: [{ path: `${a}/Contents/Resources/sdk-host/helper`, type: "file", mode: 0o644, data: MACHO }] }), /unexpected native binary/],
+    [app({ extra: [{ path: `${a}/Contents/Resources/sdk-host/fat`, type: "file", mode: 0o644, data: Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x02]) }] }), /unexpected native binary/],
+    [app({ extra: [{ path: `${a}/Contents/Resources/sdk-host/libfoo.dylib`, type: "file", mode: 0o644, data: "text" }] }), /unexpected native binary/],
+    [app({ extra: [{ path: `${a}/Contents/Resources/sdk-host/addon.so`, type: "file", mode: 0o644, data: "text" }] }), /unexpected native binary/],
+    [app({ extra: [{ path: `${a}/Contents/Resources/Evil.framework`, type: "dir", mode: 0o755 }] }), /nested code bundle/],
+    [app({ extra: [{ path: `${a}/Contents/Bad.bundle`, type: "dir", mode: 0o755 }] }), /nested code bundle/],
+    [app({ extra: [{ path: `${a}/Contents/Resources/sdk-host/INDEX.MJS`, type: "file", mode: 0o644, data: "//" }] }), /case-colliding/],
   ];
   for (const [members, message] of cases) {
     const found = problems(R.zipMembers(zip(members)), "macos-unsigned");
     NodeAssert.ok(found.some((p) => message.test(p)), JSON.stringify(found));
   }
+  // A pure resource .bundle inside Contents/Resources without executables is allowed by app_sign.rs.
+  NodeAssert.deepEqual(
+    problems(
+      R.zipMembers(zip(app({ extra: [{ path: `${a}/Contents/Resources/Assets.bundle`, type: "dir", mode: 0o755 }, { path: `${a}/Contents/Resources/Assets.bundle/data.json`, type: "file", mode: 0o644, data: "{}" }] }))),
+      "macos-unsigned",
+    ),
+    [],
+  );
+  // A Java class file (0xCAFEBABE with major version >= 45, not fat nfat_arch 1..=32) is not a Mach-O.
+  NodeAssert.deepEqual(
+    problems(
+      R.zipMembers(zip(app({ extra: [{ path: `${a}/Contents/Resources/sdk-host/Sample.class`, type: "file", mode: 0o644, data: Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x41]) }] }))),
+      "macos-unsigned",
+    ),
+    [],
+  );
   NodeAssert.throws(() => R.zipMembers(zip(app().map((m) => ({ ...m, madeBy: 0x0014 })))), /no Unix mode/);
   NodeAssert.throws(() => R.zipMembers(zip(app().map((m) => ({ ...m, flags: 1 })))), /encrypted/);
   NodeAssert.throws(() => R.zipMembers(Buffer.from("not a zip at all, just some bytes here")), /not a zip/);
@@ -320,6 +344,17 @@ test("bundle metadata: wrong id, version, commit, build number and non-arm64 bin
     const found = R.bundleProblems(R.zipMembers(zip(app(input))), { version: V, commit: SHA });
     NodeAssert.ok(found.some((p) => message.test(p)), JSON.stringify(found));
   }
+  const shortCommit = "abcdef1";
+  NodeAssert.ok(
+    R.bundleProblems(R.zipMembers(zip(app({ plist: { commit: shortCommit } }))), { version: V, commit: shortCommit })
+      .some((p) => /40-character lowercase hex SHA/.test(p)),
+  );
+  const longVersion = `0.7.5-${"a".repeat(60)}`;
+  NodeAssert.ok(
+    R.bundleProblems(R.zipMembers(zip(app({ plist: { version: longVersion } }))), { version: longVersion, commit: SHA })
+      .some((p) => /valid semantic version/.test(p)),
+  );
+  NodeAssert.throws(() => R.names(longVersion), R.ReleaseError);
   NodeAssert.throws(() => R.plist(`<plist version="1.0"><dict><key>A</key><array/></dict></plist>`), /other than strings/);
   NodeAssert.throws(() => R.plist(`<plist version="1.0"><dict><key>A</key><string>1</string><key>A</key><string>2</string></dict></plist>`), /twice/);
 });

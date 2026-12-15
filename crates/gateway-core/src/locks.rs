@@ -73,6 +73,8 @@ pub enum ResourceKind {
     GitHubWebhook,
     /// One in-flight handler for a signed GitHub delivery GUID.
     GitHubDelivery,
+    /// One in-flight macOS release signing run on the signing host.
+    MacosSigning,
     /// A claim scoped to an extension-owned resource.
     Extension(&'static str),
 }
