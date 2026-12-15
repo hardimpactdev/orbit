@@ -150,18 +150,35 @@ const CLAUDE: &str = "claude-research";
 /// A Codex instance on the same Station, for the driver control.
 const CODEX: &str = "codex-west";
 
+/// The index of each fake provider in [`Station`]'s `sessions` and `calls`.
+const CLAUDE_PROVIDER: usize = 0;
+const CODEX_PROVIDER: usize = 1;
+
+/// A custom Codex model as discovery lists it: `efforts` fills its `reasoningEffort` select.
+fn codex_model(slug: &str, efforts: &[&str]) -> Value {
+    let choices: Vec<Value> = efforts
+        .iter()
+        .map(|e| json!({"id": e, "label": e}))
+        .collect();
+    json!({"slug": slug, "name": slug, "isCustom": true, "capabilities": {"optionDescriptors": [{
+        "id": "reasoningEffort", "label": "Reasoning", "type": "select", "options": choices,
+    }]}})
+}
+
 /// A Station with a ready custom Claude instance and a Codex instance on isolated fake
-/// providers. `claude` is the Claude instance's live model listing: a test changes it as
-/// discovery would. The Codex listing stays `codex`.
+/// providers. `claude` and `codex` are the instances' live model listings: a test changes
+/// them as discovery would.
 struct Station {
     f: Fixture,
     claude: Arc<std::sync::Mutex<Vec<Value>>>,
+    codex: Arc<std::sync::Mutex<Vec<Value>>>,
     sessions: Vec<Arc<std::sync::atomic::AtomicUsize>>,
     calls: Vec<Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
 fn station(name: &str, claude: Vec<Value>, codex: Vec<Value>) -> Station {
     let claude = Arc::new(std::sync::Mutex::new(claude));
+    let codex = Arc::new(std::sync::Mutex::new(codex));
     let claude_provider = FakeProvider::new(CLAUDE);
     let codex_provider = FakeProvider::new(CODEX).with_driver("codex");
     let sessions = vec![
@@ -170,6 +187,7 @@ fn station(name: &str, claude: Vec<Value>, codex: Vec<Value>) -> Station {
     ];
     let calls = vec![claude_provider.calls.clone(), codex_provider.calls.clone()];
     let listed_claude = claude.clone();
+    let listed_codex = codex.clone();
     let f = fixture_listing(
         name,
         None,
@@ -182,7 +200,12 @@ fn station(name: &str, claude: Vec<Value>, codex: Vec<Value>) -> Station {
                     "authenticated",
                     json!(listed_claude.lock().unwrap().clone()),
                 ),
-                listing(CODEX, "codex", "authenticated", json!(codex.clone())),
+                listing(
+                    CODEX,
+                    "codex",
+                    "authenticated",
+                    json!(listed_codex.lock().unwrap().clone()),
+                ),
             ]
         }),
         None,
@@ -191,6 +214,7 @@ fn station(name: &str, claude: Vec<Value>, codex: Vec<Value>) -> Station {
     Station {
         f,
         claude,
+        codex,
         sessions,
         calls,
     }
@@ -208,20 +232,24 @@ struct Work {
 
 impl Station {
     async fn work(&self, thread: &str) -> Work {
+        self.work_on(thread, &[CLAUDE_PROVIDER, CODEX_PROVIDER])
+            .await
+    }
+
+    /// As [`Self::work`], counting only the sessions and turns of the `providers` given.
+    async fn work_on(&self, thread: &str, providers: &[usize]) -> Work {
         let p = projection(&self.f, thread).await;
         let count = |key: &str| p[key].as_array().map_or(0, Vec::len);
         Work {
             messages: count("messages"),
             runs: count("runs"),
-            sessions: self
-                .sessions
+            sessions: providers
                 .iter()
-                .map(|s| s.load(std::sync::atomic::Ordering::SeqCst))
+                .map(|&i| self.sessions[i].load(std::sync::atomic::Ordering::SeqCst))
                 .sum(),
-            starts: self
-                .calls
+            starts: providers
                 .iter()
-                .flat_map(|calls| calls.lock().unwrap().clone())
+                .flat_map(|&i| self.calls[i].lock().unwrap().clone())
                 .filter(|call| call.starts_with("start "))
                 .count(),
         }
@@ -229,6 +257,17 @@ impl Station {
 
     /// The effort choices `orchestrator_capabilities` offers for `model` on `instance`.
     async fn advertised_efforts(&self, c: &mut Client<'_>, instance: &str, model: &str) -> Value {
+        self.advertised(c, instance, model, "effort").await
+    }
+
+    /// The `option` choices `orchestrator_capabilities` offers for `model` on `instance`.
+    async fn advertised(
+        &self,
+        c: &mut Client<'_>,
+        instance: &str,
+        model: &str,
+        option: &str,
+    ) -> Value {
         let listed = c.ok("orchestrator_capabilities", json!({})).await;
         let provider = listed["providers"]
             .as_array()
@@ -248,7 +287,7 @@ impl Station {
             .as_array()
             .into_iter()
             .flatten()
-            .find(|o| o["id"] == "effort")
+            .find(|o| o["id"] == option)
             .map_or(Value::Null, |o| o["values"].clone())
     }
 }
@@ -306,7 +345,10 @@ async fn refused(s: &Station, c: &mut Client<'_>, send: &Value) -> (String, Stri
             "the stale effort was sent: {sent}\nrun: {waited}\nruns: {}\nwork: {:?}\nprovider calls: {:?}",
             p["runs"],
             s.work(thread).await,
-            s.calls[0].lock().unwrap()
+            s.calls
+                .iter()
+                .map(|calls| calls.lock().unwrap().clone())
+                .collect::<Vec<_>>()
         );
     }
     let failure: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap())
@@ -540,4 +582,333 @@ async fn first_queued_send_leaves_delegated_children() {
     let sent = c.ok("conn_thread_send", first_send(&thread, "child")).await;
     completed(&mut c, &thread, &sent["runId"]).await;
     assert_eq!(s.work(&thread).await.starts, 1);
+}
+
+/// Orbit opens a Codex thread at `high` and sends its first prompt later. Between the two the
+/// model stops offering `high`: the first queued send is refused before any work starts, names
+/// the instance, the model, the refused effort and what remains, and keeps its request ID. After
+/// the caller corrects the selection, the same send starts one run; its replay returns that
+/// run even when the choices change again. A nonstandard effort ID is checked the same way.
+#[tokio::test(flavor = "current_thread")]
+async fn first_queued_send_rechecks_codex_effort() {
+    let model = "gpt-research-7";
+    let tuned = "gpt-tuned-2";
+    let s = station(
+        "send-codex-effort",
+        vec![],
+        vec![
+            codex_model(model, &["low", "medium", "high"]),
+            codex_model(tuned, &["standard", "persistent"]),
+        ],
+    );
+    let codex = [CODEX_PROVIDER];
+    let mut c = Client::open(&s.f.service, client(true)).await;
+    let key = "task-codex-first-prompt";
+    let effort = |value: &str| {
+        json!({"instanceId": CODEX, "model": model,
+            "options": [{"id": "reasoningEffort", "value": value}]})
+    };
+    let high = effort("high");
+    let thread = idle_launch(&mut c, key, high.clone()).await;
+    let idle = Work {
+        messages: 0,
+        runs: 0,
+        sessions: 0,
+        starts: 0,
+    };
+    assert_eq!(s.work_on(&thread, &codex).await, idle);
+    assert_eq!(
+        projection(&s.f, &thread).await["thread"]["modelSelection"],
+        high
+    );
+
+    s.codex.lock().unwrap()[0] = codex_model(model, &["low", "medium"]);
+    assert_eq!(
+        s.advertised(&mut c, CODEX, model, "reasoningEffort").await,
+        json!(["low", "medium"])
+    );
+
+    // The relay's send, then its unchanged retry: the same refusal, and nothing started.
+    let send = first_send(&thread, key);
+    let first = refused(&s, &mut c, &send).await;
+    let (code, message) = &first;
+    assert_eq!(code, "invalid_request", "{message}");
+    for part in [
+        CODEX,
+        model,
+        "reasoningEffort \"high\"",
+        "Choose one of: low, medium.",
+        "conn_thread_configure",
+        "retry this send with the same clientRequestId",
+    ] {
+        assert!(message.contains(part), "{part} missing: {message}");
+    }
+    assert_eq!(refused(&s, &mut c, &send).await, first);
+    assert_eq!(s.work_on(&thread, &codex).await, idle);
+    assert_eq!(s.work(&thread).await, idle);
+    assert_eq!(
+        projection(&s.f, &thread).await["thread"]["modelSelection"],
+        high
+    );
+
+    // The caller corrects the effort on the idle thread, then retries the same send. The
+    // configure call runs under its own command ID, which the tool makes for each call.
+    let medium = effort("medium");
+    c.ok(
+        "conn_thread_configure",
+        json!({"threadId": thread, "modelSelection": medium}),
+    )
+    .await;
+    let saved = c
+        .ok("conn_thread_configure", json!({"threadId": thread}))
+        .await;
+    assert_eq!(saved["modelSelection"], medium);
+    let sent = c.ok("conn_thread_send", send.clone()).await;
+    completed(&mut c, &thread, &sent["runId"]).await;
+    let p = projection(&s.f, &thread).await;
+    let runs = p["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["id"], sent["runId"]);
+    assert_eq!(runs[0]["status"], "completed");
+    assert_eq!(runs[0]["modelSelection"], medium);
+    assert_eq!(p["thread"]["modelSelection"], medium);
+    let run = sent["runId"].as_str().unwrap();
+    let starts: Vec<String> = s.calls[CODEX_PROVIDER]
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| call.starts_with("start "))
+        .cloned()
+        .collect();
+    assert_eq!(starts, [format!("start {run}")]);
+    // The prompt and the fake provider's echo.
+    let started = Work {
+        messages: 2,
+        runs: 1,
+        sessions: 1,
+        starts: 1,
+    };
+    assert_eq!(s.work_on(&thread, &codex).await, started);
+    assert_eq!(s.work(&thread).await, started);
+
+    // A replay returns the accepted send, though `medium` is gone now.
+    s.codex.lock().unwrap()[0] = codex_model(model, &["low"]);
+    assert_eq!(
+        s.advertised(&mut c, CODEX, model, "reasoningEffort").await,
+        json!(["low"])
+    );
+    let again = c.ok("conn_thread_send", send).await;
+    assert_eq!(
+        (&again["messageId"], &again["runId"]),
+        (&sent["messageId"], &sent["runId"]),
+        "{again}"
+    );
+    assert_eq!(s.work_on(&thread, &codex).await, started);
+    let p = projection(&s.f, &thread).await;
+    assert_eq!(p["runs"][0]["modelSelection"], medium);
+
+    // A nonstandard effort the model advertised is stored as given, and checked as any other
+    // once the model stops offering it. The launch passes an option map.
+    let key = "task-codex-persistent";
+    let persistent = idle_launch(
+        &mut c,
+        key,
+        json!({"instanceId": CODEX, "model": tuned,
+            "options": {"reasoningEffort": "persistent"}}),
+    )
+    .await;
+    assert_eq!(
+        projection(&s.f, &persistent).await["thread"]["modelSelection"],
+        json!({"instanceId": CODEX, "model": tuned,
+            "options": [{"id": "reasoningEffort", "value": "persistent"}]})
+    );
+    s.codex.lock().unwrap()[1] = codex_model(tuned, &["standard"]);
+    let (code, message) = refused(&s, &mut c, &first_send(&persistent, key)).await;
+    assert_eq!(code, "invalid_request", "{message}");
+    for part in [
+        tuned,
+        "\"persistent\"",
+        "Choose one of: standard.",
+        "conn_thread_configure",
+    ] {
+        assert!(message.contains(part), "{part} missing: {message}");
+    }
+    // The provider counters are the Station's: they still hold only the first thread's work.
+    assert_eq!(
+        s.work_on(&persistent, &codex).await,
+        Work {
+            messages: 0,
+            runs: 0,
+            ..started
+        }
+    );
+}
+
+/// Only a first queued send of a saved Codex effort the listed model no longer offers stops.
+/// Other Codex selections, other modes, maintenance commands, a fresh context, a delegated
+/// child and a later turn start as before.
+#[tokio::test(flavor = "current_thread")]
+async fn first_queued_send_keeps_other_codex_selections() {
+    let all = ["low", "medium", "high"];
+    let legacy = json!({"slug": "legacy", "name": "legacy", "isCustom": true});
+    let boolean = json!({"slug": "boolean", "name": "boolean", "isCustom": true,
+        "capabilities": {"optionDescriptors": [
+            {"id": "reasoningEffort", "label": "Reasoning", "type": "boolean"}]}});
+    let s = station(
+        "send-codex-controls",
+        // A Claude model whose `reasoningEffort` select lacks `high`: only the driver tells it
+        // apart.
+        vec![codex_model("claude-model", &["low"])],
+        vec![
+            codex_model("ranked", &all),
+            codex_model("empty", &[]),
+            codex_model("unlisted", &all),
+            legacy,
+            boolean,
+        ],
+    );
+    let codex = |model: &str, options: Option<Value>| {
+        let mut selection = json!({"instanceId": CODEX, "model": model});
+        if let Some(options) = options {
+            selection["options"] = options;
+        }
+        selection
+    };
+    let high = || Some(json!([{"id": "reasoningEffort", "value": "high"}]));
+    let mut c = Client::open(&s.f.service, client(true)).await;
+    // (key, saved selection, the send's own arguments over a queued first send)
+    let cases = [
+        (
+            "supported",
+            codex(
+                "ranked",
+                Some(json!([{"id": "reasoningEffort", "value": "low"}])),
+            ),
+            json!({}),
+        ),
+        ("omitted", codex("ranked", None), json!({})),
+        (
+            "blank",
+            codex("ranked", Some(json!({"reasoningEffort": " "}))),
+            json!({}),
+        ),
+        (
+            "other-option",
+            codex("ranked", Some(json!([{"id": "effort", "value": "high"}]))),
+            json!({}),
+        ),
+        ("legacy-descriptor", codex("legacy", high()), json!({})),
+        ("boolean-descriptor", codex("boolean", high()), json!({})),
+        ("empty-descriptor", codex("empty", high()), json!({})),
+        ("unlisted-model", codex("unlisted", high()), json!({})),
+        ("auto", codex("ranked", high()), json!({"mode": "auto"})),
+        (
+            "fresh",
+            codex("ranked", high()),
+            json!({"freshContext": true}),
+        ),
+        (
+            "claude",
+            json!({"instanceId": CLAUDE, "model": "claude-model", "options": high()}),
+            json!({}),
+        ),
+    ];
+    let mut threads = Vec::new();
+    for (key, selection, _) in &cases {
+        threads.push(idle_launch(&mut c, key, selection.clone()).await);
+    }
+    let compact = idle_launch(&mut c, "compact", codex("ranked", high())).await;
+    let logout = idle_launch(&mut c, "logout", codex("ranked", high())).await;
+    // A later turn: the thread's first run went out while `high` was offered.
+    let later = c
+        .ok(
+            "conn_thread_launch",
+            json!({"projectId": project_id(), "title": "later", "message": "first",
+                "clientRequestId": "later", "modelSelection": codex("ranked", high())}),
+        )
+        .await;
+    let later_thread = later["threadId"].as_str().unwrap().to_owned();
+    completed(&mut c, &later_thread, &later["runId"]).await;
+
+    // Discovery changes: `high` goes from the ranked model and `unlisted` is no longer listed.
+    *s.codex.lock().unwrap() = vec![
+        codex_model("ranked", &["low", "medium"]),
+        codex_model("empty", &[]),
+        json!({"slug": "legacy", "name": "legacy", "isCustom": true}),
+        json!({"slug": "boolean", "name": "boolean", "isCustom": true,
+            "capabilities": {"optionDescriptors": [
+                {"id": "reasoningEffort", "label": "Reasoning", "type": "boolean"}]}}),
+    ];
+    for ((key, _, extra), thread) in cases.iter().zip(&threads) {
+        let mut send = first_send(thread, key);
+        for (k, v) in extra.as_object().unwrap() {
+            send[k] = v.clone();
+        }
+        let sent = c.ok("conn_thread_send", send).await;
+        completed(&mut c, thread, &sent["runId"]).await;
+        let p = projection(&s.f, thread).await;
+        assert_eq!(p["runs"].as_array().unwrap().len(), 1, "{key}");
+    }
+    // Maintenance commands, trimmed and in any case, skip the check.
+    for (thread, text) in [(&compact, " /Compact "), (&logout, "/LOGOUT")] {
+        let reply = c
+            .request(
+                "tools/call",
+                json!({"name": "conn_thread_send", "arguments": {"threadId": thread,
+                    "message": text, "mode": "queue", "clientRequestId": text}}),
+            )
+            .await;
+        let shown = reply.to_string();
+        assert!(
+            !shown.contains("does not support reasoningEffort"),
+            "{text}: {shown}"
+        );
+    }
+    let sent = c
+        .ok("conn_thread_send", first_send(&later_thread, "later-2"))
+        .await;
+    completed(&mut c, &later_thread, &sent["runId"]).await;
+    assert_eq!(
+        projection(&s.f, &later_thread).await["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+/// A Codex child that another environment's `delegate_task` opened here keeps its own
+/// admission: its first queued send starts even when its saved effort is no longer offered.
+#[tokio::test(flavor = "current_thread")]
+async fn first_queued_send_leaves_delegated_codex_children() {
+    let s = station(
+        "send-codex-delegated",
+        vec![],
+        vec![codex_model("ranked", &["medium", "high"])],
+    );
+    let caller = Caller::Client(ClientCaller {
+        session_id: "orbit-node".into(),
+        max_runtime_mode: Some("full-access"),
+        scopes: Some(vec![
+            "orchestration:read".into(),
+            "orchestration:operate".into(),
+        ]),
+        ..ClientCaller::default()
+    });
+    let mut c = Client::open(&s.f.service, caller).await;
+    let from = json!({"environmentId": "env-peer", "threadId": "parent-there", "title": "P"});
+    let child = c
+        .ok(
+            crate::remote_tasks::DELEGATE_LAUNCH,
+            json!({"projectId": project_id(), "title": "child", "delegatedFrom": from,
+                "clientRequestId": "child",
+                "modelSelection": {"instanceId": CODEX, "model": "ranked",
+                    "options": [{"id": "reasoningEffort", "value": "high"}]}}),
+        )
+        .await;
+    let thread = child["threadId"].as_str().unwrap().to_owned();
+    *s.codex.lock().unwrap() = vec![codex_model("ranked", &["medium"])];
+    let sent = c.ok("conn_thread_send", first_send(&thread, "child")).await;
+    completed(&mut c, &thread, &sent["runId"]).await;
+    assert_eq!(s.work_on(&thread, &[CODEX_PROVIDER]).await.starts, 1);
 }
