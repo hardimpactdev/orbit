@@ -4,6 +4,12 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
+## Thread history, 14 December 2026
+
+Desktop opens the latest cached page and loads adjacent pages as you scroll. During a session it remembers the visible message and scroll offset for each thread on each server. Returning from the bottom follows the newest messages. Prompt jumps support scrolling in both directions. The minimap requests the full prompt index on interaction. In Details, “Check older messages for tasks” checks one earlier page per click.
+
+Native offscreen tests and the 701-prompt automation scenario await macOS verification.
+
 ## No external editors, 10 December 2026
 
 Conn opens files only in its own Files panel. The thread details card keeps `Open in Files` and drops the `Open in <Editor>` split row and its editor menu. A chat file link's right-click menu and the Files panel's row menu keep Preview media, Open in integrated browser, Open (the macOS default app), Reveal in Finder and the copy rows, with no editor rows. A Laravel debug-bar source link (query, Inertia component or prop) opens the file in the Files panel at its line, for a thread on this Mac or in an Orbit container; a path outside the thread's folder does not open. Conn Server no longer registers `shell.openInEditor`; it still sends `availableEditors: []`, and the contract decodes a config without that field.

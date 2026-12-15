@@ -10,7 +10,7 @@
 # 0. Export, offline, before any Gateway build: orbit-gateway-openapi (contracts/gateway-openapi)
 #    writes docs/openapi.json's derived slots from the Rust definitions in
 #    contracts/gateway-operations (conn-environment-session, operation-show, instance-wake,
-#    conn-me: four operations, six owned slots with the ConnMe schema). The contracts
+#    conn-me) and the component schemas registered alongside them. The contracts
 #    workspace's locked crates are fetched first (skipped with CARGO_NET_OFFLINE=true, when they
 #    must already be there); every exporter run is offline. The runs start from source: a base
 #    with every derived operation and derived schema replaced by a placeholder. Two separate runs
@@ -73,7 +73,7 @@
 #    f. the shared Rust definition without its 502 fails exactly the three tests that read it:
 #       the published statuses, the 502 decoding and the documented failures;
 #    g. contracts/gateway-openapi/check-shape.sh: a retyped or added wire field changes exactly
-#       its slots in the export (cases 0-4, ConnMe's included), and a definition removed from Rust
+#       its slots in the export (cases 0-5, including KernelObservation), and a definition removed from Rust
 #       stops the exporter;
 #    h. a document without the wake's 422, pinned and regenerated, generates the same code and
 #       fails exactly `published_instance_wake_matches_its_rust_definition` on the statuses;
@@ -593,7 +593,7 @@ shape_env=()
 [ "${#jobs[@]}" = 0 ] || shape_env+=(CARGO_BUILD_JOBS=2)
 env "${shape_env[@]}" "$repo/contracts/gateway-openapi/check-shape.sh" >"$work/5g.log" 2>&1 ||
   { cat "$work/5g.log"; fail "check-shape.sh failed"; }
-for case in 0 1 2 3 4; do
+for case in 0 1 2 3 4 5; do
   grep -q "^== $case\. " "$work/5g.log" || { cat "$work/5g.log"; fail "check-shape.sh did not run case $case"; }
 done
 grep -qx '== gateway-openapi shape checks passed' "$work/5g.log" || { cat "$work/5g.log"; fail "check-shape.sh did not pass"; }

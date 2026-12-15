@@ -1901,31 +1901,77 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_settings_write_undoes_the_store_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreDirMode(PathBuf);
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
         let dir = temp_state();
-        let store = SettingsStore::open(dir.join("settings.json"));
+        let path = dir.join("settings.json");
+        let store = SettingsStore::open(path.clone());
         store
             .update(
-                json!({ "cloudSpeechCredentials": { "openai": "old" } }),
+                json!({ "cloudSpeechCredentials": { "openai": "synthetic-old" } }),
                 None,
             )
             .unwrap();
-        // The settings file cannot be replaced: a folder holds its temp file's name.
-        let temp = format!("settings.tmp-{}", std::process::id());
-        fs::create_dir(dir.join(&temp)).unwrap();
-        fs::write(dir.join(&temp).join("x"), "").unwrap();
+        let prior_bytes = fs::read(&path).unwrap();
+        // Force failure before rename independent of temp file names: make the settings parent
+        // directory read-only while `secrets/` remains writable so secret writes run and roll back.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let _restore = RestoreDirMode(dir.clone());
         let error = store
             .update(
-                json!({ "cloudSpeechCredentials": { "openai": "new", "xai": "x" } }),
+                json!({ "cloudSpeechCredentials": { "openai": "synthetic-new", "xai": "synthetic-x" } }),
                 None,
             )
             .unwrap_err();
-        assert_eq!(error.operation, "write-file");
-        assert!(!error.detail.contains("new"));
-        assert_eq!(stored(&dir, "voice-cloud-openai").as_deref(), Some("old"));
-        assert_eq!(stored(&dir, "voice-cloud-xai"), None);
-        assert_eq!(store.raw()["cloudSpeechCredentials"]["openai"], "old");
+        drop(_restore);
+        assert_eq!(error.operation, "write-file", "failed operation");
+        assert!(
+            !error.detail.contains("synthetic-new"),
+            "error detail must not leak secret"
+        );
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            prior_bytes,
+            "prior settings file bytes must remain unchanged"
+        );
+        assert_eq!(
+            stored(&dir, "voice-cloud-openai").as_deref(),
+            Some("synthetic-old"),
+            "existing secret must be rolled back"
+        );
+        assert_eq!(
+            stored(&dir, "voice-cloud-xai"),
+            None,
+            "newly written secret must be rolled back"
+        );
+        assert_eq!(
+            store.raw()["cloudSpeechCredentials"]["openai"],
+            "synthetic-old",
+            "in-memory settings must remain consistent"
+        );
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                std::ffi::OsString::from("secrets"),
+                std::ffi::OsString::from("settings.json"),
+            ],
+            "no leftover temp files in state dir"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2160,6 +2206,124 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_through_a_managed_settings_link_keeps_link_target_and_secrets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreDirMode(PathBuf);
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let dir = temp_state();
+        let managed = dir.join("managed");
+        fs::create_dir_all(&managed).unwrap();
+        let target = managed.join("t3-settings.json");
+        fs::write(&target, "{}").unwrap();
+        let path = dir.join("settings.json");
+        let link = PathBuf::from("managed/t3-settings.json");
+        std::os::unix::fs::symlink(&link, &path).unwrap();
+
+        let store = SettingsStore::open(path.clone());
+        store
+            .update(
+                json!({ "cloudSpeechCredentials": { "openai": "synthetic-initial" } }),
+                None,
+            )
+            .unwrap();
+        let prior_bytes = fs::read(&target).unwrap();
+
+        fs::set_permissions(&managed, fs::Permissions::from_mode(0o500)).unwrap();
+        let _restore = RestoreDirMode(managed.clone());
+        let error = store
+            .update(
+                json!({
+                    "cloudSpeechCredentials": {
+                        "openai": "synthetic-updated",
+                        "xai": "synthetic-xai"
+                    }
+                }),
+                None,
+            )
+            .unwrap_err();
+        drop(_restore);
+
+        assert_eq!(
+            error.operation, "write-file",
+            "write through read-only managed dir fails"
+        );
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "managed settings symlink must stay a symlink"
+        );
+        assert_eq!(
+            fs::read_link(&path).unwrap(),
+            link,
+            "managed settings symlink target must stay unchanged"
+        );
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            prior_bytes,
+            "prior managed target bytes must remain unchanged"
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "managed target mode must remain 0600"
+        );
+        assert_eq!(
+            stored(&dir, "voice-cloud-openai").as_deref(),
+            Some("synthetic-initial"),
+            "associated openai secret must roll back"
+        );
+        assert_eq!(
+            stored(&dir, "voice-cloud-xai"),
+            None,
+            "associated xai secret must roll back"
+        );
+        assert_eq!(
+            store.raw()["cloudSpeechCredentials"]["openai"],
+            "synthetic-initial",
+            "in-memory settings must stay consistent"
+        );
+
+        // Once writable again, the next update succeeds through the preserved symlink.
+        store
+            .update(
+                json!({ "cloudSpeechCredentials": { "openai": "synthetic-recovered" } }),
+                None,
+            )
+            .unwrap();
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink remains intact after recovery save"
+        );
+        assert_eq!(
+            stored(&dir, "voice-cloud-openai").as_deref(),
+            Some("synthetic-recovered"),
+            "recovered secret saved"
+        );
+        let managed_entries: Vec<_> = fs::read_dir(&managed)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+        assert_eq!(
+            managed_entries,
+            vec![std::ffi::OsString::from("t3-settings.json")],
+            "no leftover temp files in managed folder"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// `serverSettings.test.ts`, "keeps an external settings edit": a save starts from the
     /// file, not from the copy this server read earlier.
     #[test]
@@ -2222,6 +2386,20 @@ mod tests {
             assert_eq!(
                 SettingsStore::open(path).raw()["responseStreamingMode"],
                 "turn"
+            );
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "managed settings target must keep 0600 mode");
+            }
+            let target_entries: Vec<_> = fs::read_dir(&dotfiles)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.file_name()))
+                .collect();
+            assert_eq!(
+                target_entries,
+                vec![std::ffi::OsString::from("t3-settings.json")],
+                "no leftover temp files beside managed settings target"
             );
             fs::remove_dir_all(dir).unwrap();
         }

@@ -18,7 +18,7 @@ sequenceDiagram
   Note over GW: Validate the request<br/>node · port · source · protected ports
   %%> Requirements:
   %%> - the WireGuard peer identity and node access (`403`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
-  %%> - the port and source are valid (`422 validation_failed`); the Gateway sends them in one form: `80:80` is `80`, host bits masked, an omitted protocol is `any`
+  %%> - the port and source are valid (`422 validation.failed`); the Gateway sends them in one form: `80:80` is `80`, host bits masked, an omitted protocol is `any`
   %%> - no other firewall change runs on the node; the Gateway holds one per node (`409 operation.target_busy`)
   %%> - a deny includes no protected port, whatever its source and protocol: ports derived from Gateway config and node settings (SSH, WireGuard, gateway ports, role ports, database server ports) (`422 firewall_rule.protected_port`), so a deny never cuts the node off
   %%> - an opposite action for the same port, protocol and source is refused (`409 firewall_rule.conflict`); a both-protocol rule beside a single-protocol rule on the same port and source is refused, for either action (`409 firewall_rule.overlap`)
@@ -32,62 +32,80 @@ sequenceDiagram
     %%> - no rule and no Operation is recorded, and the node is not contacted
   else admitted
     %% path: rule
-    Note over GW: Record the rule<br/>provisioning · firewall.allow or firewall.deny
+    Note over GW: Commit the rule and Operation together<br/>provisioning · firewall.allow or firewall.deny
     %%> Result:
     %%> - the new or reused rule is recorded as `provisioning`, and the Operation with `input.rule_id`
     %%> - nothing has happened on the node yet
-    GW-->>C: 202 Accepted<br/>Operation ID
-    GW->>N: Send the order<br/>firewall.allow or firewall.deny · NATS
-    %%> Inputs:
-    %%> - `id`, `port`, `protocol`, `source`; the label stays in the Gateway
-    %%> How:
-    %%> - one order on the node's JetStream consumer, its params sealed to the node's key
-    Note over N: Plan the table<br/>host policy · rules file · narrow-first order
-    %%> What it does:
-    %%> - on a shared host in coexistence mode, refuses operator `allow` rules (`firewall.allow_unavailable`)
-    %%> - an allow that the node's own policy already gives to any source (SSH, WireGuard, or a role's port, with no deny rule over it) adds no rule: the node keeps its rules and answers `protected: true`
-    %%> - any other rule is added to the node's rules, or found already there
-    %%> - places narrower sources above broader ones, allow or deny, so an exception for one address wins over a rule for anywhere
-    %%> - renders the whole `inet orbit_firewall` table from the host policy and the rules: one line per protocol on the input hook, and one on the forward hook for a container's published port
-    alt changes needed
-      Note over N: Replace the table<br/>one netlink batch
-      %%> What it does:
-      %%> - replaces the table in one kernel transaction, so the node never holds half a change; then writes the rules file
-    else already applied
-      Note over N: Skipped — already applied<br/>changed: false
-      %%> Result:
-      %%> - the table already matches; it is left as it is, counters included
+    Note over GW: Schedule the Operation
+    par HTTP response and follow-up
+      GW-->>C: 202 Accepted<br/>Operation ID
+      loop every 2 s until terminal
+        C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+        GW-->>C: status + result
+      end
+    and Operation
+      Note over GW: Load the rule and check the Node is online
+      opt online
+        GW->>N: Send the order<br/>firewall.allow or firewall.deny · NATS
+        %%> Inputs:
+        %%> - `id`, `port`, `protocol`, `source`; the label stays in the Gateway
+        %%> How:
+        %%> - one order on the node's JetStream consumer, its params sealed to the node's key
+        Note over N: Lock the firewall and plan the table<br/>host policy · rules file · narrow-first order
+        %%> What it does:
+        %%> - on a shared host in coexistence mode, refuses operator `allow` rules (`firewall.allow_unavailable`)
+        %%> - an allow that the node's own policy already gives to any source (SSH, WireGuard, or a role's port, with no overlapping deny or stored rule of the same ID or identity) adds no rule: the node keeps its rules and sets `protected: true` on success
+        %%> - any other rule is added to the node's rules, or found already there
+        %%> - places narrower sources above broader ones, allow or deny, so an exception for one address wins over a rule for anywhere
+        %%> - renders the whole `inet orbit_firewall` table from the host policy and the rules: one line per protocol on the input hook, and one on the forward hook for a container's published port
+        opt Node admits the rule
+          Note over N: Read the live table and compare it with the plan
+          alt tables differ
+            Note over N: Replace the table in one netlink batch<br/>Read it back and verify the result
+            %%> Failure:
+            %%> - a refused batch leaves the table unchanged
+            %%> - a mismatch after replacement fails with `firewall.verify_failed` before the rules file is written
+          else already matches
+            Note over N: Keep the table and counters<br/>changed: false
+          end
+          Note over N: On success, save the rules file atomically
+          %%> - even a matching table or a protected allow requires a save
+          %%> - a failed save returns `firewall.store_failed` and does not undo a table replacement
+        end
+      end
+      alt offline, order failed or Node refused the change
+        %% path: failed
+        opt Node reports an error
+          N--xGW: Failure<br/>firewall.*
+        end
+        Note over GW: Mark the rule failed with its error code<br/>Fail the Operation
+        %%> - an offline Node gets no order (`node.offline`)
+        %%> - the Gateway maps Node firewall errors to `firewall_rule.*`
+        %%> - create the same rule again after fixing the cause to start a new Operation
+      else successful receipt
+        alt operator rule
+          %% path: applied
+          N-->>GW: Receipt: applied<br/>changed
+          Note over GW: Mark the rule active
+          %%> - the outcome is `applied` for a replacement or `rule_exists` for `changed: false`
+        else host policy already allows access
+          %% path: protected
+          N-->>GW: Receipt: protected<br/>protected: true
+          Note over GW: Delete the provisioning record
+          %%> - the result has `rule_id: null`, `outcome: rule_exists` and `protected: true`
+        end
+        Note over GW: Recheck Node liveness
+        opt online
+          GW->>N: Read the live table<br/>firewall.list
+          opt report available
+            N-->>GW: Table report
+            Note over GW: Record drift for each remaining rule on the Node
+          end
+        end
+        Note over GW: Mark the Operation succeeded after the drift refresh attempt
+        %%> - an unavailable report leaves stored drift unchanged
+        %%> - a read or drift recording error does not fail the Operation
+        %%> - an active rule returns `drift: unverifiable` if the refresh yields no value for it
+      end
     end
-    Note over N: Check the table<br/>read it back
-    %%> Failure:
-    %%> - a table that differs from the one loaded fails with `firewall.verify_failed`
-    alt table matches, the rule is in it
-      %% path: applied
-      N-->>GW: Receipt: applied<br/>changed
-      Note over GW: Rule active<br/>read the table · drift
-      %%> Result:
-      %%> - the rule becomes `active` and the Operation succeeds; `changed: false` reports `outcome: rule_exists`
-      %%> - the Gateway reads the table back with `firewall.list` and records each rule's drift
-    else table matches, the node's policy already allows it
-      %% path: protected
-      N-->>GW: Receipt: protected<br/>protected: true
-      Note over GW: Remove the record<br/>rule_exists · protected
-      %%> Result:
-      %%> - the Gateway deletes the `provisioning` record, because Orbit's own access needs no rule
-      %%> - the Operation succeeds with `rule_id: null`, `outcome: rule_exists` and `protected: true`
-      %%> - the Gateway reads the table back with `firewall.list` and records each rule's drift
-    else refused, apply or check fails, node offline
-      %% path: failed
-      N--xGW: Receipt: failed<br/>firewall.*
-      %%> Result:
-      %%> - the rule is marked `failed` with `error_code` (`firewall_rule.*`, or `node.offline`), so the list shows the failure, and the Operation fails
-      %%> On the node:
-      %%> - a refused batch changed nothing
-      %%> Retry:
-      %%> - create the same rule again after fixing the cause; it is a new Operation
-    end
-  end
-  loop every 2 s until terminal
-    C->>GW: operation:show<br/>GET /api/v1/operations/{id}
-    GW-->>C: status + result
   end

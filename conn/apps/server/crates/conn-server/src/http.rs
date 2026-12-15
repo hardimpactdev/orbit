@@ -1175,6 +1175,52 @@ mod tests {
             )
         );
 
+        let history = "/api/orchestration/threads/t/history";
+        let db = rusqlite::Connection::open(dir.join("engine.sqlite")).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO threads (id, project_id, activity_at, thread)
+              VALUES ('t','p','now','{"id":"t"}');
+            INSERT INTO entities (thread_id,kind,id,first_seq,seq,ordinal,body)
+              VALUES ('t','turnItems','prompt:a/b',1,1,1,
+                '{"id":"prompt:a/b","threadId":"t","ordinal":1,"type":"user_message",
+                  "status":"completed","messageId":"m","text":"Hello","attachments":[],
+                  "inputIntent":"turn_start","createdBy":"user","creationSource":"web",
+                  "updatedAt":"2026-01-01T00:00:00Z"}');"#,
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(get(history, &[&bearer]).await.0, 400);
+        assert_eq!(get(history, &[header]).await.0, 401);
+        for query in [
+            "",
+            "cursor=bad",
+            "aroundItemId=missing",
+            "afterItemId=gone",
+            "cursor=x&aroundItemId=y",
+            "aroundItemId=x&afterItemId=y",
+            "afterItemId=x&throughEntryId=y",
+        ] {
+            let (status, body) = get(&format!("{history}?{query}"), &[header, &bearer]).await;
+            assert_eq!(status, 400, "{query} {body}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["reason"],
+                "invalid_history_cursor"
+            );
+        }
+        for (query, len) in [
+            ("aroundItemId=prompt%3Aa%2Fb", 1),
+            ("view=messages&aroundItemId=prompt%3Aa%2Fb", 1),
+            ("view=messages&afterItemId=prompt%3Aa%2Fb", 0),
+        ] {
+            let (status, body) = get(&format!("{history}?{query}"), &[header, &bearer]).await;
+            assert_eq!(status, 200, "{query} {body}");
+            let page: conn_contract::OrchestrationV2ThreadHistoryPage =
+                serde_json::from_str(&body).unwrap();
+            assert_eq!(page.items.len(), len);
+            assert_eq!(page.has_newer, Some(false));
+            assert!(!page.has_more_history);
+        }
+
         // `project add` on a running server: an operate-scoped bearer adds the project now.
         let root = dir.to_string_lossy().into_owned();
         let add = json!({"type": "project.create", "commandId": "add-1",
@@ -2590,6 +2636,101 @@ done
                 .lines()
                 .all(|l| l.ends_with("|http://router:8317/v1|router-key-5d6e")),
             "{launches}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Orbit dev-instance provider parity writes `userdata/settings.json` (with Grok and
+    /// Antigravity enabled and Antigravity's `apiKey` redacted) plus the instance-scoped
+    /// placeholder in `userdata/secrets/provider-config-YW50aWdyYXZpdHk-YW50aWdyYXZpdHk-YXBpS2V5.bin`.
+    /// Verify the real Conn loader materializes the secret, keeps client reads redacted, preserves
+    /// unrelated settings/providers, and leaves global Conn defaults disabled when unconfigured.
+    #[test]
+    fn orbit_dev_instance_provider_files_match_conn_loader_and_keep_global_defaults_off() {
+        let empty = temp("orbit-global-defaults");
+        let empty_store = conn_settings::SettingsStore::open(empty.join("settings.json"));
+        let empty_instances = empty_store.raw();
+        let empty_grok = conn_provider_acp::GrokSettings::from_instance(
+            empty_instances
+                .get("providerInstances")
+                .and_then(|v| v.get("grok")),
+        );
+        let empty_agy = conn_provider_acp::AntigravitySettings::from_instance(
+            empty_instances
+                .get("providerInstances")
+                .and_then(|v| v.get("antigravity")),
+        );
+        assert!(
+            !empty_grok.enabled,
+            "global Conn default for Grok stays off"
+        );
+        assert!(
+            !empty_agy.enabled,
+            "global Conn default for Antigravity stays off"
+        );
+        let _ = std::fs::remove_dir_all(&empty);
+
+        let dir = temp("orbit-dev-parity");
+        let secrets = dir.join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        let placeholder = "instance-190.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        std::fs::write(
+            secrets.join("provider-config-YW50aWdyYXZpdHk-YW50aWdyYXZpdHk-YXBpS2V5.bin"),
+            placeholder,
+        )
+        .unwrap();
+        let settings_json = serde_json::to_string_pretty(&json!({
+            "theme": "nord",
+            "providerInstances": {
+                "claudeAgent": {"driver": "claudeAgent", "enabled": true, "config": {}},
+                "codex": {"driver": "codex", "enabled": true, "config": {}},
+                "grok": {"driver": "grok", "enabled": true, "config": {}},
+                "antigravity": {
+                    "driver": "antigravity",
+                    "enabled": true,
+                    "config": {
+                        "authMethod": "gemini-api-key",
+                        "apiKey": conn_settings::SECRET_REDACTED
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        std::fs::write(dir.join("settings.json"), format!("{settings_json}\n")).unwrap();
+
+        let store = conn_settings::SettingsStore::open(dir.join("settings.json"));
+        assert!(
+            !store.needs_reload(),
+            "Orbit settings.json must decode cleanly without fallback"
+        );
+        let raw = store.raw();
+        let instances = raw
+            .get("providerInstances")
+            .and_then(Value::as_object)
+            .expect("providerInstances");
+        assert_eq!(raw.get("theme"), Some(&json!("nord")));
+        assert_eq!(instances["claudeAgent"]["enabled"], true);
+        assert_eq!(instances["codex"]["enabled"], true);
+
+        let grok = conn_provider_acp::GrokSettings::from_instance(instances.get("grok"));
+        assert!(grok.enabled);
+        assert_eq!(grok.binary_path, "grok");
+
+        let agy =
+            conn_provider_acp::AntigravitySettings::from_instance(instances.get("antigravity"));
+        assert!(agy.enabled);
+        assert_eq!(agy.auth_method, "gemini-api-key");
+        assert_eq!(agy.api_key, placeholder);
+        assert_eq!(agy.config_issue(), None);
+
+        let client = store.for_client();
+        assert!(
+            !client.to_string().contains(placeholder),
+            "client view must never expose Antigravity secret"
+        );
+        assert_eq!(
+            client["providerInstances"]["antigravity"]["config"]["apiKey"],
+            conn_settings::SECRET_REDACTED
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

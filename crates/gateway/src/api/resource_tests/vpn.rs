@@ -399,3 +399,272 @@ async fn vpn_tools_use_the_same_access_and_dispatch_as_http(app: Application) {
     let (status, _) = call(&s, Method::POST, "/api/v1/vpn/import", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+fn split_topology_agent() -> Application {
+    crate::app::testing_with(|state| {
+        state.domain_suffix = "mesh".into();
+        state.agent_nats_url = "nats://10.44.0.7:4222".into();
+        state.realtime_url = Some("wss://control.mesh:4223".into());
+        let agent = Agent::new(|kind, _| match kind {
+            action::VPN_CONVERGE => Ok(json!({
+                "wireguard": {"public_key": key(1)},
+                "dns": {"digest": "a".repeat(64)}
+            })),
+            action::NODE_WIREGUARD_CONVERGE => {
+                Ok(json!({"public_key": key(33), "key_created": true}))
+            }
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+#[laravel::test(app = split_topology_agent)]
+async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_and_nats_transport(
+    app: Application,
+) {
+    use crate::access;
+    use crate::api::tests::{SERVING_IP, SERVING_NODE};
+    use std::net::Ipv4Addr;
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+
+    // Fixture:
+    // - Serving Gateway host (`gateway-host` at 10.44.0.7): agentless, zero ordinary role rows.
+    // - Distinct VPN domain (`mesh`): ordinary `<node>.mesh` answers cannot mask `.orbit` role answers.
+    // - VPN hub role on `vpn` (10.44.0.1), application Reverb websocket role on `services` (10.44.0.20),
+    //   and managed peer `beast` (10.44.0.5) with one requester LAN override.
+    node("vpn", "10.44.0.1", Some("vpn")).await;
+    node("services", "10.44.0.20", Some("websocket")).await;
+    node("beast", "10.44.0.5", Some("app-dev")).await;
+    for name in ["vpn", "services", "beast"] {
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+    }
+    db::node_settings::set_wireguard_key("beast", &key(5))
+        .await
+        .unwrap();
+
+    // Serving identity vs access logic: the single agentless serving host has no ordinary role rows
+    // and cannot take managed roles, yet still holds control-plane and Gateway authority.
+    let serving = db::get_node(SERVING_NODE).await.unwrap().unwrap();
+    assert!(!serving.agent);
+    assert_eq!(serving.wireguard_ip.as_deref(), Some("10.44.0.7"));
+    assert!(serving.roles.is_empty());
+    let (status, roles_reply) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/nodes/{SERVING_NODE}/roles"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{roles_reply}");
+    assert_eq!(roles_reply["data"], json!([]));
+    let (status, add_role) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/nodes/{SERVING_NODE}/roles"),
+        Some(json!({"role": "gateway"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{add_role}");
+    assert_eq!(add_role["error"]["code"], "operation.kind_unavailable");
+
+    assert!(
+        access::has_control_plane_authority(&s, SERVING_NODE)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        access::gateway_node(&s).await.unwrap().as_deref(),
+        Some(SERVING_NODE)
+    );
+    assert!(
+        access::has_gateway_authority(&s, SERVING_NODE)
+            .await
+            .unwrap()
+    );
+    assert!(!access::has_gateway_authority(&s, "beast").await.unwrap());
+
+    // Negative control: ungranted peer `beast` is refused on control-plane endpoints, naming `gateway-host`.
+    let beast_ip = Ipv4Addr::new(10, 44, 0, 5);
+    for path in [VPN, "/api/v1/realtime"] {
+        let refused = app.request(Method::GET, path).with_ip(beast_ip).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{path}");
+        let body: Value = serde_json::from_str(&refused.text()).unwrap();
+        assert_eq!(body["error"]["code"], "node_access.required", "{path}");
+        assert_eq!(
+            body["error"]["details"]["serving_node"]["name"], SERVING_NODE,
+            "{path}"
+        );
+    }
+
+    // Granting `beast` access to the serving host confers Gateway authority without adding any role row.
+    let (status, granted) = call(
+        &s,
+        Method::PUT,
+        &format!("/api/v1/nodes/{SERVING_NODE}/access/beast"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{granted}");
+    assert!(access::has_gateway_authority(&s, "beast").await.unwrap());
+
+    // Configure VPN with hub on `vpn` and distinct domain (`mesh`), plus one requester override for `beast`.
+    let (status, reply) = call(
+        &s,
+        Method::PATCH,
+        VPN,
+        Some(json!({
+            "address": "10.44.0.1/24",
+            "endpoint": "198.51.100.10:51820",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["domain"], "mesh");
+    assert_eq!(reply["data"]["hub"], "vpn");
+
+    let cluster_id = db::clusters::insert(
+        &db::clusters::Fields {
+            name: "Lab".into(),
+            tld: Some("lab".into()),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    store::set_cluster_answer(
+        &vpn::zone::ClusterAnswer {
+            cluster_id,
+            tld: Some("lab".into()),
+            names: vec!["app.internal".into()],
+            router_address: "10.44.0.20".parse().unwrap(),
+            router_lan: Some("192.168.6.20".parse().unwrap()),
+            lan_members: vec!["beast".into(), "unregistered".into()],
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    let (status, reply) = call(&s, Method::POST, CONVERGE, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+
+    // Compare ordinary host DNS answers (`<node>.mesh`), role-derived DNS answers (`reverb.orbit`),
+    // and requester overrides in both GET /api/v1/vpn and the delivered `vpn.converge` payload.
+    let vpn_res = app.request(Method::GET, VPN).with_ip(beast_ip).await;
+    assert_eq!(vpn_res.status(), StatusCode::OK);
+    let view: Value = serde_json::from_str(&vpn_res.text()).unwrap();
+    let hub_runs = agent.runs();
+    assert_eq!(hub_runs[0].kind, action::VPN_CONVERGE);
+    assert_eq!(hub_runs[0].node, "vpn");
+
+    for dns in [&view["data"]["dns"], &hub_runs[0].params["dns"]] {
+        // Ordinary host records under distinct domain `mesh`.
+        assert_eq!(dns["records"]["gateway-host.mesh"], SERVING_IP.to_string());
+        assert_eq!(dns["records"]["vpn.mesh"], "10.44.0.1");
+        assert_eq!(dns["records"]["services.mesh"], "10.44.0.20");
+        assert_eq!(dns["records"]["beast.mesh"], "10.44.0.5");
+        assert_eq!(dns["records"]["gateway.mesh"], Value::Null);
+        assert_eq!(dns["records"]["reverb.mesh"], Value::Null);
+
+        // Role-derived application Reverb record points to `services`, distinct from serving host and VPN hub.
+        assert_eq!(dns["records"]["reverb.orbit"], "10.44.0.20");
+
+        // Requester override applies only to `beast`; other requesters keep WireGuard defaults and unknown names drop.
+        assert_eq!(dns["requesters"]["10.44.0.7"], SERVING_NODE);
+        assert_eq!(dns["requesters"]["10.44.0.1"], "vpn");
+        assert_eq!(dns["requesters"]["10.44.0.20"], "services");
+        assert_eq!(dns["requesters"]["10.44.0.5"], "beast");
+        assert_eq!(dns["suffixes"]["lab"], "10.44.0.20");
+        assert_eq!(dns["records"]["app.internal"], "10.44.0.20");
+        assert_eq!(
+            dns["overrides"],
+            json!({"beast": {"app.internal": "192.168.6.20", "lab": "192.168.6.20"}})
+        );
+    }
+
+    // Application Reverb (`websocket` role on `services` / `reverb.orbit`) is distinct from NATS transport
+    // (`/api/v1/realtime` and `agent_nats_url`).
+    let realtime_res = app
+        .request(Method::GET, "/api/v1/realtime")
+        .with_ip(beast_ip)
+        .await;
+    assert_eq!(realtime_res.status(), StatusCode::OK);
+    let realtime_body: Value = serde_json::from_str(&realtime_res.text()).unwrap();
+    assert_eq!(realtime_body["data"]["url"], "wss://control.mesh:4223");
+    assert_eq!(realtime_body["data"]["subject"], "orbit.events.>");
+    assert_eq!(
+        realtime_body["data"]["auth_endpoint"],
+        "/api/v1/realtime/auth"
+    );
+    assert_eq!(s.agent_nats_url.as_ref(), "nats://10.44.0.7:4222");
+    let (status, ws_registry) = call(&s, Method::GET, "/api/v1/websocket-registry", None).await;
+    assert_eq!(status, StatusCode::OK, "{ws_registry}");
+
+    // Resolver selection (`dns.server`), transport endpoint (`hub.endpoint`), and private answers are separate:
+    // converging peer `beast` delivers hub WireGuard IP as resolver and configured endpoint as transport.
+    vpn::converge_node(&s, "beast", vpn::PeerConverge::IfChanged)
+        .await
+        .unwrap();
+    let runs_after_peer = agent.runs();
+    let peer_order = runs_after_peer
+        .iter()
+        .find(|r| r.kind == action::NODE_WIREGUARD_CONVERGE && r.node == "beast")
+        .expect("peer converge order for beast");
+    assert_eq!(peer_order.params["hub"]["endpoint"], "198.51.100.10:51820");
+    assert_eq!(peer_order.params["dns"]["server"], "10.44.0.1");
+    assert_eq!(
+        peer_order.params["dns"]["domains"],
+        json!(["beast", "lab", "mesh", "orbit"])
+    );
+
+    // Changing only the hub transport endpoint pushes only peer convergence: resolver and private answers stay intact.
+    crate::presence::test_seen("beast", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let before_endpoint_patch = agent.runs().len();
+    let (status, reply) = call(
+        &s,
+        Method::PATCH,
+        VPN,
+        Some(json!({"endpoint": "198.51.100.20:51820"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let pushes = db::list_operations(
+        &db::OperationFilter {
+            node: Some("vpn"),
+            kind: Some(vpn::KIND),
+            status: None,
+            before: None,
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    let push = finished(&s, &pushes[0].1.id.to_string()).await;
+    assert_eq!(push["status"], "succeeded", "{push}");
+    let after_endpoint_patch = agent.runs();
+    let new_runs = &after_endpoint_patch[before_endpoint_patch..];
+    assert!(
+        new_runs.iter().all(|r| r.kind != action::VPN_CONVERGE),
+        "transport endpoint update must not rewrite hub private DNS answers"
+    );
+    let updated_peer = new_runs
+        .iter()
+        .find(|r| r.kind == action::NODE_WIREGUARD_CONVERGE && r.node == "beast")
+        .expect("endpoint update pushes new transport endpoint to online peer");
+    assert_eq!(
+        updated_peer.params["hub"]["endpoint"],
+        "198.51.100.20:51820"
+    );
+    assert_eq!(updated_peer.params["dns"]["server"], "10.44.0.1");
+    let (_, after_view) = call(&s, Method::GET, VPN, None).await;
+    assert_eq!(after_view["data"]["dns"], view["data"]["dns"]);
+}

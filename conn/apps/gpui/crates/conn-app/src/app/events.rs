@@ -29,13 +29,75 @@ impl ConnApp {
         })
     }
 
+    pub(super) fn sidebar_agents(&self) -> crate::sidebar::thread_list::SidebarAgents<'_> {
+        crate::sidebar::thread_list::SidebarAgents::new(
+            &self.shell,
+            |id| self.thread(id),
+            self.offline_environments(),
+        )
+    }
+
+    /// The shell can change a badge without changing the transcript (a request, a goal, or
+    /// the connection grace expiring). Build the sidebar index only for chats with agents.
+    pub(crate) fn agent_badges(
+        &self,
+        parent: &str,
+    ) -> std::collections::HashMap<String, crate::sidebar::row_status::RowStatus> {
+        use conn_state::{TimelineEntry, thread_details::ThreadAgentState};
+        let Some(thread) = self.thread(parent) else {
+            return Default::default();
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut agents = None;
+        let mut badges = std::collections::HashMap::new();
+        for entry in thread.entries.iter().rev() {
+            let TimelineEntry::Subagent {
+                id,
+                child_thread_id,
+                remote_child,
+                status,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            let (child, environment) = match remote_child {
+                Some(remote) => (
+                    remote.thread_id.as_str(),
+                    Some(remote.environment_id.as_str()),
+                ),
+                None => (
+                    child_thread_id.as_deref().unwrap_or_default(),
+                    self.linked_environment_of_thread(parent),
+                ),
+            };
+            // A follow-up reuses the thread. Earlier cards keep their own outcome.
+            if !child.is_empty() && !seen.insert((environment, child)) {
+                continue;
+            }
+            if let Some(badge) = agents
+                .get_or_insert_with(|| self.sidebar_agents())
+                .agent_status(
+                    &self.shell,
+                    parent,
+                    child,
+                    environment,
+                    ThreadAgentState::from_item(*status),
+                )
+            {
+                badges.insert(id.clone(), badge);
+            }
+        }
+        badges
+    }
+
     /// Pushes the selected thread's timeline (or active draft state) into the chat view and right panel.
     pub(super) fn sync_chat(&mut self, cx: &mut Context<'_, Self>) {
+        self.prepare_history(cx);
         if self.sync_panel_owner() {
             self.save_thread_panels(cx);
         }
         self.sync_preview_host(cx);
-        self.refresh_selected_outline(cx);
         self.sync_chat_environment(cx);
         self.sync_thread_directory(cx);
         let child_approvals = self.sync_child_approvals(cx);
@@ -81,7 +143,6 @@ impl ConnApp {
         let perf_source = selected
             .filter(|_| conn_client::perf::enabled())
             .and_then(|id| self.thread_source(id));
-        let thread_connected = selected.is_some_and(|id| self.thread_connected(id));
         let outline = selected.and_then(|id| self.cached_outline(id));
         let timeline = selected.and_then(|id| self.thread(id));
         let fallback = selected.map(conn_state::ThreadState::new);
@@ -253,9 +314,6 @@ impl ConnApp {
             chat.set_linked_pull_requests(linked_pull_requests, cx);
             chat.set_goal(goal, cx);
             chat.set_outline(outline, cx);
-            if thread_connected {
-                chat.clear_offline_prompt_notice(cx);
-            }
             chat.set_child_approvals(child_approvals, cx);
             chat.set_subagent_children(subagent_children, cx);
             chat.set_branch_context(branch_context, cx);
@@ -264,6 +322,7 @@ impl ConnApp {
                 chat.set_model_selection(model_instance, model, model_options, cx);
             }
         });
+        self.restore_history(cx);
         self.sync_pending_sends(cx);
         self.sync_annotations_state(project_id.as_deref(), cx);
     }

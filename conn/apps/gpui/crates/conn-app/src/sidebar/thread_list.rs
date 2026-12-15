@@ -536,13 +536,7 @@ pub(crate) fn render_thread_sidebar(
             let focus = tree.row(TreeRow::child(agent.id.clone(), &thread.id), cx);
             let mut row = row_of(agent, next_agent_key, focus);
             next_agent_key += 1;
-            // The agent's own lost connection, request or goal wins over what its work says.
-            if !row
-                .status
-                .is_some_and(|own| own.beats_working_children() && own != RowStatus::Failed)
-            {
-                row.status = Some(*status);
-            }
+            row.status = Some(agent_activity(row.status, *status));
             group = group.child(render_subagent(&row, index == 0, cx));
         }
         group
@@ -1532,6 +1526,12 @@ fn render_pin_indicator(
         )
 }
 
+/// The agent's own connection, request or goal wins over its current work.
+fn agent_activity(own: Option<RowStatus>, activity: RowStatus) -> RowStatus {
+    own.filter(|status| status.beats_working_children() && *status != RowStatus::Failed)
+        .unwrap_or(activity)
+}
+
 /// Active direct agents in shell order. A server wait alone never makes a waiting agent row.
 pub(crate) struct SidebarAgents<'a> {
     agents: HashMap<&'a str, Vec<(&'a ThreadShell, RowStatus)>>,
@@ -1607,6 +1607,41 @@ impl<'a> SidebarAgents<'a> {
 
     pub(crate) fn children(&self, id: &str) -> &[(&'a ThreadShell, RowStatus)] {
         self.agents.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Resolve the child on its own machine. A remote task may arrive before its shell, and
+    /// an equally named thread on another machine must not lend it a request or a goal.
+    pub(crate) fn agent_status(
+        &self,
+        shell: &ShellState,
+        parent: &str,
+        child: &str,
+        remote: Option<&str>,
+        state: conn_state::thread_details::ThreadAgentState,
+    ) -> Option<RowStatus> {
+        let fallback = RowStatus::from_agent(state);
+        let origins = self.offline.origins;
+        let environment = remote.or_else(|| origins.map(|o| o.environment_of_thread(parent)));
+        if environment.is_none() && self.offline.primary {
+            return Some(RowStatus::Disconnected);
+        }
+        if let Some(environment) = environment {
+            let primary = origins.is_some_and(|o| o.primary_id() == environment);
+            if (primary && self.offline.primary) || self.offline.linked.contains(environment) {
+                return Some(RowStatus::Disconnected);
+            }
+            if origins.is_none_or(|o| o.environment_of_thread(child) != environment) {
+                return fallback;
+            }
+        }
+        let Some(thread) = shell.find_thread(child) else {
+            return fallback;
+        };
+        let status = self.thread_status(shell, thread);
+        if let Some((_, activity)) = self.children(parent).iter().find(|(t, _)| t.id == child) {
+            return Some(agent_activity(status, *activity));
+        }
+        status.or(fallback)
     }
 
     /// The status of a listed thread's row. A lost connection beats everything; the user's
@@ -1717,28 +1752,63 @@ fn row_mark<E: gpui_kit::IntoElement>(
     mark: impl Fn() -> E,
 ) -> gpui_kit::AnyElement {
     let tokens = row.tokens;
-    let slot = div()
-        .id(("sidebar-mark", row.row_key))
+    let slot = div().id(("sidebar-mark", row.row_key));
+    #[cfg(test)]
+    let slot = slot.test_support().a11y_group(
+        format!("test.sidebar.mark.{}", row.thread.id),
+        format!("Thread mark: {}", row.thread.id),
+    );
+    badged_mark(
+        slot,
+        mark,
+        BadgeOwner::Sidebar(row.row_key, row.thread),
+        row.status,
+        Some(row.turning),
+        row.scale_factor,
+        tokens,
+    )
+}
+
+pub(crate) enum BadgeOwner<'a> {
+    Sidebar(usize, &'a ThreadShell),
+    Agent { ax_id: String, title: &'a str },
+}
+
+/// Keep element ids and accessibility on the slot, never on the repeated clip slices.
+pub(crate) fn badged_mark<E: gpui_kit::IntoElement>(
+    slot: impl gpui_kit::ParentElement + gpui_kit::Styled + gpui_kit::IntoElement,
+    mark: impl Fn() -> E,
+    owner: BadgeOwner<'_>,
+    status: Option<RowStatus>,
+    turning: Option<&TurningSlots>,
+    scale: f32,
+    tokens: &Tokens,
+) -> gpui_kit::AnyElement {
+    let slot = slot
         .relative()
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
         .size(px(ROW_FAVICON_PX));
-    #[cfg(test)]
-    let slot = slot.test_support().a11y_group(
-        format!("test.sidebar.mark.{}", row.thread.id),
-        format!("Thread mark: {}", row.thread.id),
-    );
-    let Some(status) = row.status else {
+    let Some(status) = status else {
         return slot.child(mark()).into_any_element();
     };
     let Some(badge) = status_badge(status, tokens) else {
         return slot.child(mark()).into_any_element();
     };
+    let (id, ax_id, title, goal) = match owner {
+        BadgeOwner::Sidebar(key, thread) => (
+            gpui_kit::ElementId::from(("sidebar-status", key)),
+            format!("sidebar.thread.{}.status", thread.id),
+            thread.title.as_str(),
+            thread_goal(thread),
+        ),
+        BadgeOwner::Agent { ax_id, title } => ("agent-status".into(), ax_id, title, None),
+    };
     // A turning glyph is a Core Animation layer (`crate::turning`); its slot keeps the place.
-    let icon = if status.turns() {
-        row.turning
+    let icon = if let Some(slots) = turning.filter(|_| status.turns()) {
+        slots
             .slot(badge.glyph, hsla(badge.color), px(BADGE_GLYPH_PX))
             .into_any_element()
     } else {
@@ -1751,15 +1821,15 @@ fn row_mark<E: gpui_kit::IntoElement>(
         .flex_none()
         .size(px(BADGE_GLYPH_PX))
         .child(icon);
-    slot.child(clipped_row_mark(row.scale_factor, mark))
+    slot.child(clipped_row_mark(scale, mark))
         .child(
             div()
-                .id(("sidebar-status", row.row_key))
+                .id(id)
                 .test_support()
                 .a11y(
                     gpui_kit::Role::Image,
-                    format!("sidebar.thread.{}.status", row.thread.id),
-                    format!("{}: {}", badge.label, row.thread.title),
+                    ax_id,
+                    format!("{}: {}", badge.label, title),
                 )
                 .absolute()
                 .top(px(BADGE_CORNER_INSET_PX - BADGE_RADIUS_PX))
@@ -1770,7 +1840,7 @@ fn row_mark<E: gpui_kit::IntoElement>(
                 .justify_center()
                 .when_some(
                     matches!(status, RowStatus::Goal(_))
-                        .then(|| thread_goal(row.thread))
+                        .then_some(goal)
                         .flatten()
                         .map(|goal| goal.objective.trim()),
                     |badge, objective| badge.conn_tooltip(format!("Goal: {objective}"), tokens),
@@ -1779,7 +1849,6 @@ fn row_mark<E: gpui_kit::IntoElement>(
         )
         .into_any_element()
 }
-
 fn render_subagent(
     row: &RowCtx<'_>,
     first: bool,

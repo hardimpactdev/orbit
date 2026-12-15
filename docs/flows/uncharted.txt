@@ -16,8 +16,6 @@ document/entries.cases.yaml
 document/storage.cases.yaml
 factory/ci-runners.cases.yaml
 factory/insights.cases.yaml
-gateway/release-automation.cases.yaml
-gateway/release-deploy.cases.yaml
 gateway/trust-and-openapi.cases.yaml
 instance/analytics-disable.cases.yaml
 instance/mailpit-setup.cases.yaml
@@ -25,8 +23,6 @@ instance/node-service-attach.cases.yaml
 instance/node-service-detach.cases.yaml
 instance/seed-archive.cases.yaml
 node/credentials.cases.yaml
-node/doctor.cases.yaml
-node/maintenance.cases.yaml
 node/pool-expand.cases.yaml
 node/self-enroll.cases.yaml
 node/settings.cases.yaml
@@ -34,5 +30,4 @@ node/whoami.cases.yaml
 operation/cancel.cases.yaml
 task/model-price.cases.yaml
 vault/manage.cases.yaml
-vpn/manage.cases.yaml
 websocket/sync.cases.yaml

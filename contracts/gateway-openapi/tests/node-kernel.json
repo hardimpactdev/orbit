@@ -1,0 +1,23 @@
+{
+  "without_kernel": { "reboot_required": true },
+  "unavailable": { "reboot_required": null, "kernel": null },
+  "partial": {
+    "reboot_required": false,
+    "kernel": {
+      "running_release": "6.8.0-85-generic",
+      "observed_at": "2026-03-08T12:00:00Z"
+    }
+  },
+  "update": {
+    "reboot_required": false,
+    "kernel": {
+      "running_release": "6.8.0-85-generic",
+      "installed_release": "6.8.0-86-generic",
+      "installed_version": "6.8.0-86.87",
+      "security_update_available": true,
+      "security_update_version": "6.8.0-87.88",
+      "observed_at": "2026-03-08T12:00:00Z",
+      "security_checked_at": "2026-03-08T11:55:00Z"
+    }
+  }
+}

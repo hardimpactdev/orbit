@@ -24,9 +24,17 @@ or worded per run: Orbit checks their form and compares every other field and ke
 Four Gateway operations are defined once, in Rust, and every side uses that definition directly:
 `conn:environment:session` (`conn-environment-session`), `operation:show` (`operation-show`),
 `instance:wake` (`instance-wake`, a write, also an MCP tool) and `conn:me` (`conn-me`, also an MCP
-tool). In `docs/openapi.json` the exporter owns the four operations and the six component
-schemas their wire types derive: `ConnHeldSession`, `ConnMe`, `Operation`, `OperationEnvelope`,
+tool). In `docs/openapi.json` the exporter owns the four operations and their derived schemas
+`ConnHeldSession`, `ConnMe`, `Operation`, `OperationEnvelope`,
 `OperationStatus` and `ErrorResponse`.
+
+The exporter also derives `KernelObservation` from the wire type in `gateway-operations`.
+`orbit_proto::state` re-exports that type for agent reports, Node snapshots and maintenance
+receipts. Only the exporter enables `schema`. The hand-written `Node` and `NodeMaintenanceReceipt`
+schemas reference the component through an optional, nullable `kernel` field. Their operations,
+MCP tools and access checks stay with the existing handlers. The exporter test reads
+[`node-kernel.json`](gateway-openapi/tests/node-kernel.json) to check that readers accept
+omissions and unknown fields and that a partial observation writes unknown values as null.
 
 | Who | Owns or does |
 | --- | --- |
@@ -45,7 +53,7 @@ whose derived slots are emptied it writes the same bytes on every run, and runni
 output changes nothing.
 
 The published digest of `docs/openapi.json` at this tree is
-`5f7cb8c0bca37d7e0a38d3d363fec93fbbcb332d24e030facc74e1e8f13a7bda`. `openapi.source` and
+`9a0b99c85aa1c488b965a5995bb0f07269d914002926432f21b1d07020bbdd5f`. `openapi.source` and
 `typescript/gateway-bridge.export.ts` pin it, and the Gateway serves it in
 `X-Orbit-OpenAPI-SHA256`. Any later change to the document changes all four together.
 
@@ -205,7 +213,8 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
      and `conn_environment_session_decodes_every_documented_failure`.
    - g. Runs `gateway-openapi/check-shape.sh`. A retyped or new wire field fails `--check` on
      exactly its slots, `--write` changes only those and repeats byte for byte, and a definition
-     removed from Rust stops the exporter. Its case 4 retypes `ConnMe`'s `settings_version`.
+     removed from Rust stops the exporter. Case 4 retypes `ConnMe`'s `settings_version`.
+     Case 5 retypes `KernelObservation.security_update_available` and checks that only its derived component changes.
    - h. A document without the wake's 422, pinned and regenerated, changes no generated code. It
      fails exactly `published_instance_wake_matches_its_rust_definition` with
      `CONTRACT instance-wake: published statuses [202, 403, 404, 409], Rust definition [202, 403, 404, 409, 422]`.

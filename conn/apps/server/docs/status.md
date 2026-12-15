@@ -6,6 +6,12 @@ it with every merged step.
 
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
+The history route accepts `aroundItemId` and `afterItemId` alongside the existing older
+cursor. Timeline and messages pages report `hasNewer`. On first open, the engine builds
+a compact SQLite index for existing histories. The store tests cover inherited visibility,
+rollback, concurrent appends and reads outside the selected window. Run the larger synthetic
+Linux check with `cargo test -p conn-engine --lib large_history_reads -- --ignored --nocapture`.
+
 `panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
 
 Only main threads can call Desktop-facing MCP tools. Local and linked delegates keep
@@ -535,44 +541,27 @@ is written.
   wait on that field. Proof: `cargo test` (the attention tests in conn-contract, conn-support,
   conn-engine and conn-server), with a fake sender; no live Gateway yet.
 
-## New threads reach the Orbit Gateway (2026-11-25)
+## Host title uploads retired (2026-12-14)
 
-A native host tells the Gateway of every new thread, so the Gateway's thread librarian files it
-in seconds. The Gateway does not poll hosts (the read of mini's shell is 5.2 MB and failed), and
-every thread is created through a Conn Server, so this push is the only way the Gateway learns
-of a thread.
+Hub retired the general thread index. The current Gateway has no receiver for
+`POST /api/v1/conn/environments/{environment}/threads` (release 2214 called it
+`conn-thread-record`). The server starts no drain task (`spawn` stops before either
+registration branch), so it sends nothing and neither retries nor discards existing rows
+when registration is absent. Project filing uses thread metadata, and normal thread titles
+stay current in the local thread shell.
 
-- **Call.** `POST {gateway}/api/v1/conn/environments/{environment_id}/threads` with
-  `{"thread_id", "title"}` (Gateway route `conn:thread:record`). The Gateway knows this machine
-  by its WireGuard address, so there is no credential. It goes through the system `curl`, as the
-  Orbit link does. The environment id is the one in this server's own descriptor, which
-  `t3-orbit-register` sent to the Gateway.
-- **No setup.** A server pushes when Orbit has registered it: its auth store holds a live
-  session labeled "Orbit Gateway", which `t3-orbit-register` issues. A server without one drops
-  its rows and calls nothing. The check runs at each pass, so a registration that finishes after
-  the server starts counts. The Gateway is `https://gateway.orbit`, the default of the link flow
-  and the register script. `ORBIT_GATEWAY_URL` overrides it, as it does for those scripts, and
-  `environment link-orbit` saves the address it used in `orbit-gateway-url` in the state folder.
-  Container servers and inert copies never write rows.
-- **When.** The engine writes one row per thread to `thread_push_outbox` in the commit that
-  starts the thread's first run, and again in the commit that changes its title (the generated
-  title, or a rename). A newer title replaces the row, so the Gateway ends with the latest title
-  (`conn-engine/src/thread_push.rs`). It skips subagents, delegated tasks, side chats, archived
-  threads and threads without a title.
-- **Never in the turn's way.** The row is part of the commit; the call runs on its own task
-  (`thread_push.rs`, 5 s curl limit).
-- **Delivery.** The row stays until the Gateway answers 2xx. A failed call waits 1 s, 5 s, 30 s,
-  then 5 minutes, again and again. The outbox is SQLite, so rows survive a restart and a Gateway
-  outage. A refusal that may pass is retried too: 401, 403, 404, 408, 409, 423, 425, 429 and
-  5xx (for example before the Gateway has stored this server's registration). Any other refusal
-  drops the row. A repeat call is safe: the Gateway updates the thread. The log names a thread
-  id on the first failure only, never a title.
-- **Not covered.** A server that never registered with Orbit sends nothing, and a thread that
-  starts before the registration is not sent later. Memory: the outbox holds one small row per
-  unsent thread, none in memory; not measured on a live host. Proof: `cargo test -p conn-engine
-  thread_push` (rows and rules) and `cargo test -p conn-server thread_push` (sender, backoff,
-  restart, registration, the saved address, and a stand-in Gateway on loopback for the curl
-  call); no live Gateway yet.
+`conn-engine` (`thread_push::record`) no longer inserts new rows into `thread_push_outbox`
+on first turns, renames, or any other thread lifecycle path on native, managed, or inert
+hosts. The `thread_push_outbox` schema and any genuinely preexisting pending rows remain
+intact across upgrades without deletion or retry. On native hosts, an eligible title change
+updates only `title` on an already-pending row for that thread, preserving its `thread_id`,
+`attempts`, and `next_attempt_ms`.
+
+Rolling back to an older sender resumes draining only those preexisting pending rows.
+Registered hosts send them with their latest eligible titles; unregistered hosts discard
+due rows. Confirm the receiver and review any preexisting rows before rollback. The
+`thread_push` tests cover the lifecycle, preexisting rows, and rollback with disposable
+state and a recording sender.
 
 ## Shared held-session read (2026-12-13)
 
@@ -1701,6 +1690,7 @@ builder with a test that fails without the fix.
 - **Release `conn-server-v0.7.3`**: read APIs for Orbit's task sidecar (`GET /api/orbit/events`, `/api/orbit/threads/{id}/usage`, `/api/orbit/threads/{id}/line-diff`, `/api/orbit/work`; #678); per-agent systemd scopes (`AgentScope`; #685, #686, #694); Claude, Codex, Antigravity, Grok, and steering/recovery fixes (#677, #679, #681–#684, #687–#697, #705, #708); server crate splits and `laravel-rust` 0.3 / `rusqlite` 0.43 (#699, #701, #703). The version bump is its own PR.
 - **Release `conn-server-v0.7.4`**: Orbit Gateway sessions and discovery after the Gateway cutover. Held sessions with `"expires_at": null` are kept until refused, environments come from `GET /api/v1/nodes` and `GET /api/v1/instances`, and Operations with UUID ids are followed.
 - **Release `conn-server-v0.7.5`**: claim-based annotations with annotation auto-queueing removed (#742); forbid native schedules for PR waits, forward watch `until`, and require `instanceId` in MCP `modelSelection` (#741); keep running subagents on `thread.stop` (#735); Codex client, status, goal and policy fixes from T3 (#738); Antigravity manifest ranges and `executedModel` thinking-level suffixes (#737); Grok external auth router and transport exit details (#736); external editor integrations removed (#725). The version bump is its own PR.
+- **Release `conn-server-v0.7.6`**: Desktop and iOS can resume reading around a saved item and page forward through thread history (Orbit #166). The server shares held-session handling with the clients (#142), stops sending titles to the retired Hub index (#162) and uses unique temporary files for atomic writes (#164). The version bump is its own PR.
 
 ## Partly followed to Conn `444f032be7` (the 2026-11-18 sync)
 

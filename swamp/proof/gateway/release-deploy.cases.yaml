@@ -29,12 +29,28 @@ cases:
   - id: checksum-refusal-and-unhealthy-release-rolls-back
     batch: fresh-fleet
     exclusive: true
-    covers: [checksum, sqlite-backup, transient-unit, health-rollback, automation-pause]
+    covers: [source-unavailable, checksum, sqlite-backup, transient-unit, health-rollback, automation-pause]
     timeout: 240
-    summary: The managed updater rejects a bad digest, then backs up SQLite and restores the previous Gateway after an unhealthy release.
+    summary: Without a GitHub App the Gateway refuses a remote deploy before admission. A bad local digest still pauses releases and an unhealthy binary switches back.
     setup:
       - managed_gateway: {as: previous}
     stages:
+      - act:
+          - api:
+              method: POST
+              path: gateway/releases
+              body: {commit: dddddddddddddddddddddddddddddddddddddddd}
+              expect: {status: 503, code: gateway.release_source_unavailable, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+          - api:
+              method: GET
+              path: gateway/releases/dddddddddddd
+              expect: {status: 404, code: gateway.release_not_found}
+          - api:
+              method: GET
+              path: gateway/release-automation
+              expect: {status: 200, json: [{path: data.paused, equals: false}]}
       - act:
           - api:
               method: POST
@@ -44,6 +60,14 @@ cases:
               expect: {status: 202}
         expect:
           - gateway_release_result: {operation: '${checksum_op}', outcome: failed, code: gateway.release_prepare_failed}
+          - api:
+              method: GET
+              path: gateway/release-automation
+              expect:
+                status: 200
+                json:
+                  - {path: data.pause.reason, equals: release_failed}
+                  - {path: data.pause.error_code, equals: gateway.release_prepare_failed}
           - node_sh:
               on: gateway
               cmd: 'test "$(readlink /opt/orbit-gateway/current)" = "${previous}" && test ! -e /opt/orbit-gateway/aaaaaaaaaaaa'

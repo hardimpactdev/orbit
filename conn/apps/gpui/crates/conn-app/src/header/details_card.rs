@@ -101,16 +101,6 @@ pub(crate) use conn_state::thread_details::ThreadAgentState as AgentState;
 /// Working directory the card's git rows use: the worktree, else the project root.
 pub(crate) use conn_state::thread_details::{ThreadRecord, thread_cwd};
 
-/// The status dot colour of a child agent.
-fn agent_dot(state: AgentState, tokens: &Tokens) -> Hsla {
-    match state {
-        AgentState::Running | AgentState::Waiting => hsla(tokens.info),
-        AgentState::Failed => hsla(tokens.destructive),
-        AgentState::Done => hsla(tokens.success),
-        AgentState::Stopped | AgentState::Idle => hsla_alpha(tokens.muted_foreground, 0.45),
-    }
-}
-
 /// One child of the thread (`conn_state::thread_details::ThreadAgent`), its model named from
 /// the catalog and its provider resolved with what this app knows of linked environments.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,12 +244,16 @@ pub(crate) struct DetailsCardProps<'a> {
     /// The shell row, else the open thread's record (`ThreadRecord::resolve`).
     pub(crate) thread: ThreadRecord<'a>,
     pub(crate) task_links: Option<&'a conn_state::ThreadTaskLinks>,
+    pub(crate) can_load_task_links: bool,
     /// The thread's timeline: its `subagent` rows list the children on other environments.
     pub(crate) timeline: Option<&'a ThreadState>,
     /// Names the models of child agents.
     pub(crate) catalog: &'a ModelCatalog,
     /// Each subagent entry's child thread, by entry id, as its own environment knows it.
     pub(crate) subagent_children: &'a std::collections::HashMap<String, crate::chat::SubagentChild>,
+    pub(crate) agents: &'a crate::sidebar::thread_list::SidebarAgents<'a>,
+    pub(crate) turning: &'a crate::turning::TurningSlots,
+    pub(crate) scale_factor: f32,
     pub(crate) state: &'a ThreadDetailsState,
     pub(crate) environment_label: &'a str,
     pub(crate) max_height: f32,
@@ -432,42 +426,61 @@ pub(crate) fn render_thread_details_card(
         body = body.child(vc);
     }
 
-    let mut tasks_section = None;
+    let mut tasks_section = section(
+        "thread-details.linked-tasks",
+        "Linked tasks",
+        Some("Tasks".into()),
+        true,
+        None,
+        tokens,
+    );
     for (&id, title) in props.task_links.into_iter().flat_map(|tasks| &tasks.links) {
-        let rows = tasks_section.take().unwrap_or_else(|| {
-            section(
-                "thread-details.linked-tasks",
-                "Linked tasks",
-                Some("Tasks".into()),
-                true,
-                None,
-                tokens,
-            )
-        });
         let text = format!("#{id} · {title}");
         let hover = hsla(tokens.shell_highlight);
-        tasks_section = Some(
-            rows.child(
-                row_base(SharedString::from(format!("details-task-{id}")), tokens)
-                    .a11y_button(format!("thread-details.task.{id}"), text.clone())
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .conn_tooltip(title.to_owned(), tokens)
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        app.toggle_thread_details(window, cx);
-                        app.open_task_in_panel(id, cx);
-                    }))
-                    .child(icons::concept(
-                        "superhero/checklist.svg",
-                        ICON_PX,
-                        hsla(tokens.muted_foreground),
-                    ))
-                    .child(label(text))
-                    .test_support(),
-            ),
+        tasks_section = tasks_section.child(
+            row_base(SharedString::from(format!("details-task-{id}")), tokens)
+                .a11y_button(format!("thread-details.task.{id}"), text.clone())
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .conn_tooltip(title.to_owned(), tokens)
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.toggle_thread_details(window, cx);
+                    app.open_task_in_panel(id, cx);
+                }))
+                .child(icons::concept(
+                    "superhero/checklist.svg",
+                    ICON_PX,
+                    hsla(tokens.muted_foreground),
+                ))
+                .child(label(text))
+                .test_support(),
         );
     }
-    body = body.when_some(tasks_section, |el, rows| el.child(rows));
+    if props.can_load_task_links {
+        let loading = props.state.task_history.is_some();
+        let title = if loading {
+            "Checking older messages…"
+        } else {
+            "Check older messages for tasks"
+        };
+        tasks_section = tasks_section.child(
+            row_base("details-older-tasks", tokens)
+                .a11y_button("thread-details.tasks.older", title)
+                .when(!loading, |row| {
+                    row.cursor_pointer().on_click(cx.listener(|app, _, _, cx| {
+                        app.load_older_task_links(cx);
+                    }))
+                })
+                .child(label(title))
+                .test_support(),
+        );
+    }
+    if props
+        .task_links
+        .is_some_and(|links| !links.links.is_empty() || props.can_load_task_links)
+    {
+        body = body.child(tasks_section);
+    }
 
     // Automations section (auto-hidden when nothing is bound and there is no error).
     let bound = bound_tasks(&props.state.tasks, thread.id());
@@ -1399,30 +1412,37 @@ fn lineage_row(
     row
 }
 
-/// Provider icon with the `6px` status dot + `2px` cutout ring (`ThreadRelationshipIcon`).
-/// A provider the app has no mark for shows the robot (`superhero/agent.svg`).
-fn agent_icon(provider: &str, state: AgentState, tokens: &Tokens) -> AnyElement {
-    let muted = hsla(tokens.muted_foreground);
-    let mark = if provider.is_empty() {
-        icons::concept("superhero/agent.svg", ICON_PX, muted).into_any_element()
-    } else {
-        icons::provider_mark(provider, ICON_PX, muted)
-    };
-    div()
-        .relative()
-        .flex_shrink_0()
-        .child(mark)
-        // Top right, as on the sidebar rows and subagent cards (Nick, #314).
-        .child(crate::panels::chrome::status_dot_cutout(
-            agent_dot(state, tokens),
-            hsla(tokens.popover),
-            None,
-            false,
-        ))
-        .into_any_element()
+/// Keep the provider (or the robot fallback) behind the thread list's badge.
+fn agent_icon(agent: &AgentRow, ax_id: &str, props: &DetailsCardProps<'_>) -> AnyElement {
+    let muted = hsla(props.tokens.muted_foreground);
+    let status = props.agents.agent_status(
+        props.shell,
+        props.thread.id(),
+        &agent.thread_id,
+        agent.environment_id.as_deref(),
+        agent.state,
+    );
+    crate::sidebar::thread_list::badged_mark(
+        div().id("agent-mark"),
+        || {
+            if agent.provider.is_empty() {
+                icons::concept("superhero/agent.svg", ICON_PX, muted).into_any_element()
+            } else {
+                icons::provider_mark(&agent.provider, ICON_PX, muted)
+            }
+        },
+        crate::sidebar::thread_list::BadgeOwner::Agent {
+            ax_id: format!("{ax_id}.status"),
+            title: &agent.title,
+        },
+        status,
+        Some(props.turning),
+        props.scale_factor,
+        props.tokens,
+    )
 }
 
-/// A child agent row: provider mark with status dot, the title over `on <env> · <model> ·
+/// A child agent row: provider mark with status badge, the title over `on <env> · <model> ·
 /// <effort>`, and the run time (else the state) at the right. A click opens the child's
 /// thread, on its own environment when it runs on another one.
 fn agent_row(
@@ -1463,7 +1483,7 @@ fn agent_row(
         .min_h(px(ROW_HEIGHT_PX))
         .py(px(4.0))
         .conn_tooltip(agent.title.clone(), tokens)
-        .child(agent_icon(&agent.provider, agent.state, tokens))
+        .child(agent_icon(agent, &ax_id, props))
         .child(text)
         .child(
             div()

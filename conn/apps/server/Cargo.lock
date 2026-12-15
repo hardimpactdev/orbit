@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "conn-app-db"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "axum",
  "conn-support",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "conn-app-services"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-app-db",
  "conn-contract",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "conn-contract"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "conn-devices"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-support",
  "http-body-util",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "conn-engine"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-contract",
  "conn-provider",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "conn-files"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-contract",
  "conn-support",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "conn-mcp"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-contract",
  "conn-devices",
@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "conn-preview"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "command-fds",
  "conn-support",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "conn-provider"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-contract",
  "conn-support",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "conn-provider-acp"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-contract",
  "conn-provider",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "conn-provider-claude"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-contract",
  "conn-provider",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "conn-provider-codex"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-contract",
  "conn-provider",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "conn-provider-support"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-provider",
  "conn-support",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "conn-pull-requests"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "axum",
  "conn-app-db",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "conn-scheduled"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "axum",
  "conn-app-db",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "conn-server"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "async-nats",
  "axum",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "conn-settings"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-contract",
  "conn-engine",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "conn-source-control"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-contract",
  "conn-source-control-core",
@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "conn-source-control-core"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-support",
  "serde_json",
@@ -956,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "conn-support"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -974,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "conn-terminal"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-contract",
  "conn-support",
@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "conn-text-generation"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-app-services",
  "conn-contract",
@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "conn-vcs"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "conn-contract",
  "conn-support",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "conn-ws"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "serde",
  "serde_json",

@@ -1,16 +1,16 @@
-//! The outbox of threads the Orbit Gateway should hear of. When a host thread starts its first
-//! run, or its title changes after that, the commit that changed its shell row writes one row
-//! to `thread_push_outbox`, in the same transaction. The server's sender drains the table to
-//! the Gateway (`conn:thread:record`) and retries until the Gateway answers. Off unless
-//! [`crate::EngineConfig::thread_push`] is set: with it off, nothing is written.
+//! Legacy outbox for the retired Orbit Gateway general thread index (`conn:thread:record`).
 //!
-//! - One row per thread. A newer title replaces the row and resets its retries, so the
-//!   Gateway ends with the latest title. The Gateway takes a repeat call as an update.
-//! - Only listed top-level threads: not a subagent, a delegated task or a side chat; not
-//!   archived (the rule attention events use). A thread with no title is not sent.
-//! - A thread that has not run yet is not sent; its first run sends its title then.
+//! The `thread_push_outbox` schema and any genuinely preexisting pending rows remain intact across
+//! upgrades without deletion or retry. New threads, first runs, renames, archives and deletions
+//! never insert new rows into this table.
 //!
-//! The title is the only thread content that leaves the server.
+//! When [`crate::EngineConfig::thread_push`] is set, an eligible title change on a thread that
+//! already has a pending row updates only that row's `title`, preserving `thread_id`, `attempts`,
+//! and `next_attempt_ms`. With [`crate::EngineConfig::thread_push`] off, nothing is updated.
+//!
+//! - Only listed top-level threads that have run are eligible: not a subagent, a delegated task,
+//!   a side chat, an archived thread, or a blank title (the same rule attention events use).
+//! - Legacy read, delivery and retry helpers remain for rollback and compatibility tests.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -49,14 +49,15 @@ fn has_run(shell: &Value) -> bool {
     shell["latestRunId"].as_str().is_some()
 }
 
-/// Writes the row one shell change calls for, inside the commit's transaction. `previous` is
-/// the thread's stored shell row before this write, `next` the new one. True when it wrote.
+/// Refreshes the title of an already-pending outbox row inside the commit's transaction.
+/// `previous` is the thread's stored shell row before this write, `next` the new one.
+/// Never inserts new rows and preserves `thread_id`, `attempts` and `next_attempt_ms`.
+/// True only when a preexisting row's title changed.
 pub(crate) fn record(
     conn: &Connection,
     thread_id: &str,
     previous: Option<&Value>,
     next: &Value,
-    now_ms: u64,
 ) -> StoreResult<bool> {
     if !crate::attention::eligible(next) || !has_run(next) {
         return Ok(false);
@@ -64,19 +65,18 @@ pub(crate) fn record(
     let Some(title) = shell_title(next) else {
         return Ok(false);
     };
-    let first_run = !previous.is_some_and(has_run);
+    let became_eligible = !previous.is_some_and(|p| crate::attention::eligible(p) && has_run(p));
     let renamed = previous.and_then(shell_title) != Some(title);
-    if !first_run && !renamed {
+    if !became_eligible && !renamed {
         return Ok(false);
     }
-    conn.execute(
-        "INSERT INTO thread_push_outbox (thread_id, title, next_attempt_ms) VALUES (?1, ?2, ?3)
-         ON CONFLICT(thread_id) DO UPDATE SET
-           title = excluded.title, next_attempt_ms = excluded.next_attempt_ms, attempts = 0",
-        params![thread_id, title, now_ms as i64],
-    )
-    .map_err(err)?;
-    Ok(true)
+    let updated = conn
+        .execute(
+            "UPDATE thread_push_outbox SET title = ?2 WHERE thread_id = ?1 AND title != ?2",
+            params![thread_id, title],
+        )
+        .map_err(err)?;
+    Ok(updated > 0)
 }
 
 /// Up to `limit` rows due at `now_ms`, oldest due first.

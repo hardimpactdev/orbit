@@ -1,7 +1,7 @@
 //! What a sidebar thread row says about its thread, as Conn derives it (`SidebarThreadRow.tsx`,
 //! `presentThreadShell` in `packages/client-runtime/src/state/models.ts`): whether background
-//! work parks the thread at idle, the time the row shows, and its linked-issue badge. Plain data
-//! in and out, so the iPhone app can share it.
+//! work parks the thread at idle, whether its latest completion is unseen, the time the row
+//! shows, and its linked-issue badge. Plain data in and out, so the iPhone app can share it.
 
 use conn_contract::{
     OrchestrationV2PendingBackgroundTask as BackgroundTask,
@@ -33,6 +33,29 @@ pub fn parks_at_idle(thread: &ThreadShell) -> bool {
             .as_ref()
             .and_then(Option::as_ref)
             .is_some_and(|tasks| background_work_holds_completion(tasks))
+}
+
+/// `hasUnseenCompletion`: whether `thread` has a run completion strictly later than its last
+/// visit, comparing absolute instants at millisecond precision (including valid UTC offsets) so
+/// `thread.mark-unread` (`lastVisitedAt = completedAt - 1 ms`) stays unread on desktop and iPhone.
+///
+/// Absent or null timestamps on either side return `false` (unvisited threads are never unread).
+/// A malformed `latestRunCompletedAt` returns `false`; a valid completion paired with a malformed
+/// `lastVisitedAt` returns `true`, preserving the existing agreed desktop/iPhone rule.
+#[must_use]
+pub fn has_unseen_completion(thread: &ThreadShell) -> bool {
+    let Some(completed) = thread
+        .latest_run_completed_at
+        .as_ref()
+        .and_then(Option::as_deref)
+        .and_then(parse_iso8601_epoch_ms)
+    else {
+        return false;
+    };
+    let Some(visited) = thread.last_visited_at.as_ref().and_then(Option::as_deref) else {
+        return false;
+    };
+    parse_iso8601_epoch_ms(visited).is_none_or(|v| completed > v)
 }
 
 fn terminal(status: Status) -> bool {
@@ -279,5 +302,177 @@ mod tests {
                 label: "3 linked issues".to_owned()
             })
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum WireStamp<'a> {
+        Absent,
+        Null,
+        Text(&'a str),
+    }
+
+    fn thread_with_stamps(completed: WireStamp<'_>, visited: WireStamp<'_>) -> ThreadShell {
+        thread("t-unread", "p", |value| {
+            let Some(map) = value.as_object_mut() else {
+                panic!("test thread JSON must be an object");
+            };
+            match completed {
+                WireStamp::Absent => {
+                    map.remove("latestRunCompletedAt");
+                }
+                WireStamp::Null => {
+                    map.insert("latestRunCompletedAt".to_owned(), serde_json::Value::Null);
+                }
+                WireStamp::Text(stamp) => {
+                    map.insert("latestRunCompletedAt".to_owned(), json!(stamp));
+                }
+            }
+            match visited {
+                WireStamp::Absent => {
+                    map.remove("lastVisitedAt");
+                }
+                WireStamp::Null => {
+                    map.insert("lastVisitedAt".to_owned(), serde_json::Value::Null);
+                }
+                WireStamp::Text(stamp) => {
+                    map.insert("lastVisitedAt".to_owned(), json!(stamp));
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn unseen_completion_matches_all_23_replay_pairs_and_shell_replacements() {
+        use WireStamp::{Absent, Null, Text};
+
+        let a = "2026-11-22T09:05:00.500Z";
+        let b = "2026-11-22T09:05:00.499Z";
+        let c = "2026-11-22T09:05:01.000Z";
+        let d = "2026-11-22T09:05:00.999Z";
+
+        let cases = [
+            ("same_second_mark", Text(a), Text(b), true),
+            ("equal", Text(a), Text(a), false),
+            (
+                "equal_offset",
+                Text(a),
+                Text("2026-11-22T10:05:00.500+01:00"),
+                false,
+            ),
+            ("reversed", Text(b), Text(a), false),
+            (
+                "before_boundary",
+                Text(d),
+                Text("2026-11-22T09:05:00.998Z"),
+                true,
+            ),
+            ("across_boundary", Text(c), Text(d), true),
+            ("across_boundary_reversed", Text(d), Text(c), false),
+            (
+                "after_boundary",
+                Text("2026-11-22T09:05:01.001Z"),
+                Text(c),
+                true,
+            ),
+            (
+                "whole_second_later",
+                Text(c),
+                Text("2026-11-22T09:05:00.000Z"),
+                true,
+            ),
+            ("missing_completion", Absent, Text(b), false),
+            ("missing_visit", Text(a), Absent, false),
+            ("missing_both", Absent, Absent, false),
+            ("null_completion", Null, Text(b), false),
+            ("null_visit", Text(a), Null, false),
+            ("null_both", Null, Null, false),
+            ("malformed_completion", Text("bad-time"), Text(b), false),
+            ("malformed_visit", Text(a), Text("bad-time"), true),
+            ("malformed_both", Text("bad-time"), Text("bad-time"), false),
+            ("cached_read", Text(a), Text(a), false),
+            ("replacement_mark", Text(a), Text(b), true),
+            ("replacement_visit", Text(a), Text(c), false),
+            ("cached_unread", Text(c), Text(d), true),
+            ("replacement_running", Null, Text(d), false),
+        ];
+
+        assert_eq!(cases.len(), 23, "must cover all 23 replay pairs");
+
+        let mut cached = thread_with_stamps(Absent, Absent);
+        assert!(
+            !has_unseen_completion(&cached),
+            "initial empty shell is not unread"
+        );
+        for (name, completed, visited, expected) in cases {
+            let _prior = std::mem::replace(&mut cached, thread_with_stamps(completed, visited));
+            assert_eq!(
+                has_unseen_completion(&cached),
+                expected,
+                "case {name} unread mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn unseen_completion_compares_absolute_instants_across_valid_offsets() {
+        use WireStamp::Text;
+
+        for (name, completed, visited, expected) in [
+            (
+                "positive_offset_1ms_later",
+                "2026-11-22T10:05:00.500+01:00",
+                "2026-11-22T09:05:00.499Z",
+                true,
+            ),
+            (
+                "positive_offset_1ms_earlier",
+                "2026-11-22T10:05:00.499+01:00",
+                "2026-11-22T09:05:00.500Z",
+                false,
+            ),
+            (
+                "negative_offset_equal",
+                "2026-11-22T09:05:00.500Z",
+                "2026-11-22T04:05:00.500-05:00",
+                false,
+            ),
+            (
+                "cross_offset_1ms_later",
+                "2026-11-22T04:05:00.500-05:00",
+                "2026-11-22T10:05:00.499+01:00",
+                true,
+            ),
+            (
+                "cross_offset_1ms_earlier",
+                "2026-11-22T04:05:00.499-05:00",
+                "2026-11-22T10:05:00.500+01:00",
+                false,
+            ),
+            (
+                "half_hour_offset_1ms_later",
+                "2026-11-22T14:35:00.500+05:30",
+                "2026-11-22T09:05:00.499Z",
+                true,
+            ),
+            (
+                "half_hour_offset_equal",
+                "2026-11-22T14:35:00.500+05:30",
+                "2026-11-22T09:05:00.500Z",
+                false,
+            ),
+            (
+                "fractional_second_boundary_across_offset",
+                "2026-11-22T10:05:01.000+01:00",
+                "2026-11-22T09:05:00.999Z",
+                true,
+            ),
+        ] {
+            let thread = thread_with_stamps(Text(completed), Text(visited));
+            assert_eq!(
+                has_unseen_completion(&thread),
+                expected,
+                "offset case {name} mismatch"
+            );
+        }
     }
 }

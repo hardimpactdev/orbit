@@ -34,16 +34,19 @@ impl ChatView {
             self.has_thread = false;
             self.thread_id = None;
             self.anchored_prompt = None;
-            self.pending_prompt = None;
             self.synchronized = true;
             self.working = false;
             self.has_more_history = false;
+            self.has_newer_history = false;
+            self.loading_newer = false;
             self.loading_earlier = false;
             self.working_started_at_ms = None;
             self._working_tick = None;
             self.cache.clear();
             self.entry_timings.clear();
             self.subagent_models.clear();
+            self.has_agent_cards = false;
+            self.agent_badges.clear();
             self.run_timings.clear();
             self.turn_checkpoints.clear();
             self.expanded_ids.clear();
@@ -70,7 +73,6 @@ impl ChatView {
         let switched_thread = self.thread_id.as_deref() != Some(thread.thread_id.as_str());
         if switched_thread {
             self.anchored_prompt = None;
-            self.pending_prompt = None;
             self.thread_id = Some(thread.thread_id.clone());
             self.expanded_ids.clear();
             self.wrapped_code_keys.clear();
@@ -86,6 +88,8 @@ impl ChatView {
             && self.synced_revision == Some(thread.revision)
             && self.has_more_history == thread.has_more_history
             && self.loading_earlier == thread.loading_earlier
+            && self.has_newer_history == thread.has_newer_history
+            && self.loading_newer == thread.loading_newer
         {
             // A sender can be renamed or loaded independently of this thread's timeline.
             let mut sender_changed = false;
@@ -102,7 +106,9 @@ impl ChatView {
             return;
         }
         self.sender_views.clear();
+        self.has_agent_cards = false;
         for entry in &thread.entries {
+            self.has_agent_cards |= matches!(entry, TimelineEntry::Subagent { .. });
             if let TimelineEntry::User {
                 created_by_agent: true,
                 sender: Some(sender),
@@ -113,6 +119,9 @@ impl ChatView {
                 let view = resolve_sender(sender);
                 self.sender_views.insert(sender.clone(), view);
             }
+        }
+        if switched_thread || !self.has_agent_cards {
+            self.agent_badges.clear();
         }
         self.synced_revision = Some(thread.revision);
         let history =
@@ -128,7 +137,7 @@ impl ChatView {
         self.composer
             .update(cx, |c, _| c.set_prompt_history(history));
 
-        let was_following_tail = self.list_state.is_following_tail();
+        let position = self.reading_position();
         let prev_scroll = self.list_state.logical_scroll_top();
 
         let queued_run_ids: Vec<&str> = thread
@@ -156,6 +165,8 @@ impl ChatView {
         self.synchronized = thread.synchronized;
         self.working = thread.working;
         self.has_more_history = thread.has_more_history;
+        self.has_newer_history = thread.has_newer_history;
+        self.loading_newer = thread.loading_newer;
         self.loading_earlier = thread.loading_earlier;
         self.entry_timings = thread.entry_timings.clone();
         self.subagent_models = thread
@@ -202,51 +213,53 @@ impl ChatView {
         self.guard_pending_requests(cx);
         self.sync_question_panel(thread);
         self.sync_working_timer(cx);
-        if self.anchored_prompt.is_none() {
-            let sync_start = std::time::Instant::now();
-            let stats = self.cache.sync(
-                &thread.entries,
-                &self.entry_timings,
-                &self.turn_checkpoints,
-                self.working,
-                self.has_more_history,
-                self.loading_earlier,
+        let sync_start = std::time::Instant::now();
+        let stats = self.cache.sync(
+            &thread.entries,
+            &self.entry_timings,
+            &self.turn_checkpoints,
+            self.working && !self.has_newer_history,
+            self.has_more_history,
+            self.loading_earlier,
+        );
+        self.reconcile_queue_state(cx);
+        if let Some((perf_thread, opened_at)) = &self.perf_open
+            && perf_thread == &thread.thread_id
+        {
+            conn_client::perf_log!(
+                "app.chat_synced thread={perf_thread} entries={} items={} synchronized={} row_cache_ms={:.1} +{:.1}ms",
+                stats.total,
+                stats.new_item_count,
+                thread.synchronized,
+                conn_client::perf::ms_since(sync_start),
+                conn_client::perf::ms_since(*opened_at),
             );
-            self.reconcile_queue_state(cx);
-            if let Some((perf_thread, opened_at)) = &self.perf_open
-                && perf_thread == &thread.thread_id
+        }
+        if switched_thread || stats.old_item_count == 0 {
+            self.list_state.reset(stats.new_item_count);
+            self.list_state.set_follow_mode(FollowMode::Tail);
+            self.list_state.scroll_to_end();
+        } else if stats.splice_start < stats.splice_old_end
+            || stats.splice_start < stats.splice_new_end
+        {
+            self.list_state.splice(
+                stats.splice_start..stats.splice_old_end,
+                stats.splice_new_end - stats.splice_start,
+            );
+            // Both edges can change in one splice. GPUI then discards its index anchor.
+            if let Some(position) = position
+                && !self.restore_position(&position)
+                && stats.prepended_delta != 0
+                && stats.new_item_count > 0
             {
-                conn_client::perf_log!(
-                    "app.chat_synced thread={perf_thread} entries={} items={} synchronized={} row_cache_ms={:.1} +{:.1}ms",
-                    stats.total,
-                    stats.new_item_count,
-                    thread.synchronized,
-                    conn_client::perf::ms_since(sync_start),
-                    conn_client::perf::ms_since(*opened_at),
-                );
-            }
-
-            if switched_thread || stats.old_item_count == 0 {
-                self.list_state.reset(stats.new_item_count);
-                self.list_state.set_follow_mode(FollowMode::Tail);
-                self.list_state.scroll_to_end();
-            } else if stats.splice_start < stats.splice_old_end
-                || stats.splice_start < stats.splice_new_end
-            {
-                self.list_state.splice(
-                    stats.splice_start..stats.splice_old_end,
-                    stats.splice_new_end - stats.splice_start,
-                );
-                if !was_following_tail && stats.prepended_delta != 0 && stats.new_item_count > 0 {
-                    let next_ix = prev_scroll
-                        .item_ix
-                        .saturating_add_signed(stats.prepended_delta)
-                        .min(stats.new_item_count - 1);
-                    self.list_state.scroll_to(ListOffset {
-                        item_ix: next_ix,
-                        offset_in_item: prev_scroll.offset_in_item,
-                    });
-                }
+                let next_ix = prev_scroll
+                    .item_ix
+                    .saturating_add_signed(stats.prepended_delta)
+                    .min(stats.new_item_count - 1);
+                self.list_state.scroll_to(ListOffset {
+                    item_ix: next_ix,
+                    offset_in_item: prev_scroll.offset_in_item,
+                });
             }
         }
         cx.notify();
@@ -367,6 +380,31 @@ impl ChatView {
     ) {
         self.composer
             .update(cx, |c, cx| c.set_branch_context(context, cx));
+    }
+
+    /// Follow the shell independently of timeline updates, including in the read-only task chat.
+    pub(crate) fn bind_badges(
+        &mut self,
+        app: &gpui_kit::Entity<crate::app::ConnApp>,
+        slots: crate::turning::TurningSlots,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.agent_turning = Some(slots);
+        cx.observe(app, |chat, app, cx| {
+            if !chat.has_agent_cards {
+                return;
+            }
+            let badges = chat
+                .thread_id
+                .as_deref()
+                .map(|id| app.read(cx).agent_badges(id))
+                .unwrap_or_default();
+            if chat.agent_badges != badges {
+                chat.agent_badges = badges;
+                cx.notify();
+            }
+        })
+        .detach();
     }
 
     /// Sets the child thread of each subagent card, by timeline entry id. A child whose selection

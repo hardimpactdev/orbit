@@ -20,11 +20,12 @@ use conn_orbit::insights::{
     insight_change_tone, insight_change_trend, insight_result, insight_trend,
 };
 use conn_orbit::tasks::{
-    AgentRole, AgentState, AttentionKind, ConversationRef, Deliverable, ImplementerMode,
-    InsightsPeriod, PowerState, PullRequestState, Subtask, SubtaskCounts, SubtaskStatus, TaskAgent,
-    TaskAttention, TaskDetail, TaskEnvironment, TaskInsights, TaskInsightsQuery, TaskLabelTone,
-    TaskLane, TaskMetrics, TaskProject, TaskPullRequest, TaskStatus, TaskSummary, TaskWorkspace,
-    TasksListQuery,
+    AgentRole, AgentState, AttentionKind, ConversationRef, Deliverable, HubTaskState,
+    ImplementerMode, InsightsPeriod, PowerState, PullRequestState, Subtask, SubtaskCounts,
+    SubtaskStatus, TaskAction, TaskAgent, TaskAttention, TaskDetail, TaskEnvironment, TaskInsights,
+    TaskInsightsQuery, TaskLabelTone, TaskLane, TaskMetrics, TaskPower, TaskProject,
+    TaskPullRequest, TaskReadinessIssue, TaskSetup, TaskStartWaiting, TaskStation, TaskStatus,
+    TaskSummary, TaskTodoReadiness, TaskWorkspace, TasksListQuery,
 };
 use conn_orbit::{
     APPEARANCE_SECTION, BearerCheckOutcome, EnvironmentConnectPlan, GatewayTransport,
@@ -1168,6 +1169,10 @@ pub struct FfiTaskAttention {
     pub kind: FfiAttentionKind,
     pub question: Option<String>,
     pub reason: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub since: Option<String>,
 }
 
 impl From<&TaskAttention> for FfiTaskAttention {
@@ -1175,7 +1180,168 @@ impl From<&TaskAttention> for FfiTaskAttention {
         Self {
             kind: value.kind.into(),
             question: value.question.clone(),
-            reason: value.message.clone().or_else(|| value.reason.clone()),
+            reason: value.reason.clone(),
+            message: value.message.clone(),
+            since: value.since.clone(),
+        }
+    }
+}
+
+/// Power of the task's reserved Instance as reported by Hub.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum, serde::Serialize, serde::Deserialize,
+)]
+pub enum FfiTaskPower {
+    Unknown,
+    Awake,
+    Asleep,
+}
+
+impl From<TaskPower> for FfiTaskPower {
+    fn from(value: TaskPower) -> Self {
+        match value {
+            TaskPower::Unknown => Self::Unknown,
+            TaskPower::Awake => Self::Awake,
+            TaskPower::Asleep => Self::Asleep,
+        }
+    }
+}
+
+/// Setup of the task's reserved Instance as reported by Hub.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum, serde::Serialize, serde::Deserialize,
+)]
+pub enum FfiTaskSetup {
+    Unknown,
+    Ready,
+    NotReady,
+}
+
+impl From<TaskSetup> for FfiTaskSetup {
+    fn from(value: TaskSetup) -> Self {
+        match value {
+            TaskSetup::Unknown => Self::Unknown,
+            TaskSetup::Ready => Self::Ready,
+            TaskSetup::NotReady => Self::NotReady,
+        }
+    }
+}
+
+/// Station availability according to Hub Gateway records.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum, serde::Serialize, serde::Deserialize,
+)]
+pub enum FfiTaskStation {
+    Unknown,
+    Unavailable,
+    Usable,
+}
+
+impl From<TaskStation> for FfiTaskStation {
+    fn from(value: TaskStation) -> Self {
+        match value {
+            TaskStation::Unknown => Self::Unknown,
+            TaskStation::Unavailable => Self::Unavailable,
+            TaskStation::Usable => Self::Usable,
+        }
+    }
+}
+
+/// Recognised lifecycle transitions offered by Hub on a task read.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum, serde::Serialize, serde::Deserialize,
+)]
+pub enum FfiTaskAction {
+    MoveToTodo,
+    Start,
+    Complete,
+    Cancel,
+}
+
+impl From<TaskAction> for FfiTaskAction {
+    fn from(value: TaskAction) -> Self {
+        match value {
+            TaskAction::MoveToTodo => Self::MoveToTodo,
+            TaskAction::Start => Self::Start,
+            TaskAction::Complete => Self::Complete,
+            TaskAction::Cancel => Self::Cancel,
+        }
+    }
+}
+
+/// Authoritative read-only Hub snapshot for a task.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
+pub struct FfiHubTaskState {
+    pub power: FfiTaskPower,
+    pub setup: FfiTaskSetup,
+    pub station: FfiTaskStation,
+    pub available_actions: Vec<FfiTaskAction>,
+}
+
+impl From<&HubTaskState> for FfiHubTaskState {
+    fn from(value: &HubTaskState) -> Self {
+        Self {
+            power: value.power.into(),
+            setup: value.setup.into(),
+            station: value.station.into(),
+            available_actions: value
+                .available_actions
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect(),
+        }
+    }
+}
+
+/// One reason a backlog task cannot move to todo yet, as reported by Hub.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
+pub struct FfiTaskReadinessIssue {
+    pub code: String,
+    pub message: String,
+}
+
+impl From<&TaskReadinessIssue> for FfiTaskReadinessIssue {
+    fn from(value: &TaskReadinessIssue) -> Self {
+        Self {
+            code: value.code.clone(),
+            message: value.message.clone(),
+        }
+    }
+}
+
+/// Hub readiness check for moving a backlog task to todo.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
+pub struct FfiTaskTodoReadiness {
+    pub ready: bool,
+    pub issues: Vec<FfiTaskReadinessIssue>,
+}
+
+impl From<&TaskTodoReadiness> for FfiTaskTodoReadiness {
+    fn from(value: &TaskTodoReadiness) -> Self {
+        Self {
+            ready: value.ready,
+            issues: value.issues.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// Why a requested task start is waiting in Hub.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
+pub struct FfiTaskStartWaiting {
+    pub code: String,
+    pub message: String,
+    pub since: Option<String>,
+    pub position: Option<i64>,
+}
+
+impl From<&TaskStartWaiting> for FfiTaskStartWaiting {
+    fn from(value: &TaskStartWaiting) -> Self {
+        Self {
+            code: value.code.clone(),
+            message: value.message.clone(),
+            since: value.since.clone(),
+            position: value.position,
         }
     }
 }
@@ -1279,7 +1445,17 @@ pub struct FfiTaskSummary {
     pub label: Option<String>,
     pub label_tone: Option<FfiTaskLabelTone>,
     pub card_detail: String,
+    #[serde(default)]
+    pub instance_id: Option<i64>,
+    #[serde(default)]
+    pub needs_attention: bool,
     pub attention: Option<FfiTaskAttention>,
+    #[serde(default)]
+    pub todo_readiness: Option<FfiTaskTodoReadiness>,
+    #[serde(default)]
+    pub start_waiting: Option<FfiTaskStartWaiting>,
+    #[serde(default)]
+    pub hub: Option<FfiHubTaskState>,
     pub project: FfiTaskProject,
     pub workspace: Option<FfiTaskWorkspace>,
     pub environment: FfiTaskEnvironmentState,
@@ -1293,6 +1469,16 @@ pub struct FfiTaskSummary {
 impl From<&TaskSummary> for FfiTaskSummary {
     fn from(task: &TaskSummary) -> Self {
         let finer = task.label();
+        let hub = task.hub.as_ref().map(|hub| FfiHubTaskState {
+            power: hub.power.into(),
+            setup: hub.setup.into(),
+            station: hub.station.into(),
+            available_actions: task
+                .allowed_hub_actions()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        });
         Self {
             id: task.id,
             title: task.title.clone(),
@@ -1302,7 +1488,12 @@ impl From<&TaskSummary> for FfiTaskSummary {
             label: finer.map(|l| l.label.to_owned()),
             label_tone: finer.map(|l| l.tone.into()),
             card_detail: task_card_detail(task),
+            instance_id: task.instance_id,
+            needs_attention: task.needs_attention,
             attention: task.attention.as_ref().map(Into::into),
+            todo_readiness: task.todo_readiness.as_ref().map(Into::into),
+            start_waiting: task.start_waiting.as_ref().map(Into::into),
+            hub,
             project: (&task.project).into(),
             workspace: task.workspace.as_ref().map(Into::into),
             environment: task.environment().into(),
@@ -4204,5 +4395,64 @@ pub(crate) mod tests {
         assert_eq!(node.profile_channel.as_deref(), Some(KEY_NEW));
         assert_eq!(follower.current_profile_channel().as_deref(), Some(KEY_NEW));
         drop(follower);
+    }
+
+    #[test]
+    fn maps_hub_state_and_independent_attention_fields_on_ffi_summary() {
+        let mut summary = conn_orbit::tasks::decode_task_created(&json!({
+            "data": {
+                "id": 77,
+                "project": { "id": 7, "slug": "shop", "name": "shop", "code": "SHO" },
+                "instance_id": 81,
+                "title": "Start failed",
+                "status": "running",
+                "needs_attention": true,
+                "attention": {
+                    "reason": "start_failed",
+                    "message": null,
+                    "since": "2026-12-07T10:00:00Z"
+                },
+                "hub": {
+                    "power": "awake",
+                    "setup": "ready",
+                    "station": "unknown",
+                    "available_actions": ["start", "cancel"]
+                },
+                "created_at": "2026-12-07T10:00:00Z",
+                "updated_at": "2026-12-07T10:00:00Z"
+            }
+        }))
+        .expect("decoded");
+
+        // Even if a caller mutates stale actions onto TaskSummary directly, FFI filters them out.
+        summary
+            .hub
+            .as_mut()
+            .expect("hub")
+            .available_actions
+            .push(TaskAction::Complete);
+        let ffi = FfiTaskSummary::from(&summary);
+        assert_eq!(ffi.instance_id, Some(81));
+        assert!(ffi.needs_attention);
+        assert_eq!(
+            ffi.attention,
+            Some(FfiTaskAttention {
+                kind: FfiAttentionKind::Failure,
+                question: None,
+                reason: Some("start_failed".to_owned()),
+                message: None,
+                since: Some("2026-12-07T10:00:00Z".to_owned()),
+            })
+        );
+        assert_eq!(
+            ffi.hub,
+            Some(FfiHubTaskState {
+                power: FfiTaskPower::Awake,
+                setup: FfiTaskSetup::Ready,
+                station: FfiTaskStation::Unknown,
+                available_actions: vec![FfiTaskAction::Start, FfiTaskAction::Cancel],
+            })
+        );
+        assert_eq!(ffi.environment, FfiTaskEnvironmentState::Unreachable);
     }
 }

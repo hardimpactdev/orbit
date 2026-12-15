@@ -8,6 +8,30 @@
 
 ## Hand-written changes since the last build
 
+- **Annotator webAnchor v1 replay.** Synced by hand with Annotator
+  `main` at `510840429fb5a57bad9b09ee02c61ae39141fa0b`.
+  The contract is in `apps/mac/docs/surfaces.md` and the reference resolver is in
+  `packages/annotator/src/web-anchor.ts`. The overlay accepts both top-level `webAnchor`
+  and `metadata.webAnchor`, with the top-level field taking precedence. Slices 8B2 and
+  8D1 will carry the top-level field through `conn-contract`. Edits also keep a copy
+  in metadata. The browser still filters by origin.
+  The overlay never uses a native screen rectangle to locate a web pin.
+  - **Exact** pins follow a unique, visible target across accessible frames and open
+    shadow roots. Each reflow checks the selector chain, positional text and modal context.
+  - **Approximate** pins have a dashed outline and an accessible label. They use the saved
+    document or viewport coordinates. A region uses its scaled center.
+  - **Unanchored** records stay in the list with their evidence. Invalid geometry, another
+    path, hidden or offscreen targets and inaccessible frames produce no marker. No failure
+    falls through to the less precise `metadata.connAnchor` selector. Records without a
+    web anchor keep the original Conn behavior.
+
+  The suite runs all ten cases in `src/web-anchors.json` by default. This file is a
+  copy of `packages/annotator/tests/web-anchors.json` at the revision above. Set
+  `CONN_WEB_ANCHOR_FIXTURES` to another file to check a local Annotator checkout.
+  Run `node --test src/browser_annotation_overlay.test.mjs` from this crate with
+  `CONN_OVERLAY_TEST_CHROME` pointing to Chromium and `CONN_OVERLAY_TEST_REQUIRE=1`.
+  The tests use the bundled overlay, its bridge and the same CDP hit script as CEF.
+
 - **Top Layer placement and pins inside modals** (the readable `connTop*` and `connAnchor*` block before the mount
   code, plus the call sites that use it). While annotate mode is on, a draft is open or a comment is finishing, the
   host is a `popover="manual"` in the Top Layer, so it paints above every `z-index`, `<dialog>` and `[popover]`.

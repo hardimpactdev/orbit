@@ -627,14 +627,14 @@ uint64_t uniffi_conn_ffi_fn_method_conncore_launch_thread(uint64_t ptr, RustBuff
 void uniffi_conn_ffi_fn_method_conncore_load_earlier(uint64_t ptr, RustBuffer thread_id, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_LOAD_NEWER
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_LOAD_NEWER
+void uniffi_conn_ffi_fn_method_conncore_load_newer(uint64_t ptr, RustBuffer thread_id, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_LOAD_OLDER_SETTLED
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_LOAD_OLDER_SETTLED
 uint64_t uniffi_conn_ffi_fn_method_conncore_load_older_settled(uint64_t ptr
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_LOAD_TO
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_LOAD_TO
-uint64_t uniffi_conn_ffi_fn_method_conncore_load_to(uint64_t ptr, RustBuffer thread_id, RustBuffer entry_id
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_MARK_THREAD_UNREAD
@@ -692,11 +692,6 @@ uint64_t uniffi_conn_ffi_fn_method_conncore_respond_approval(uint64_t ptr, RustB
 uint64_t uniffi_conn_ffi_fn_method_conncore_respond_user_input(uint64_t ptr, RustBuffer thread_id, RustBuffer request_id, RustBuffer answers
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_RESUME_THREAD
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_RESUME_THREAD
-void uniffi_conn_ffi_fn_method_conncore_resume_thread(uint64_t ptr, RustBuffer thread_id, RustCallStatus *_Nonnull out_status
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SAVE_THREAD_MODEL
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SAVE_THREAD_MODEL
 uint64_t uniffi_conn_ffi_fn_method_conncore_save_thread_model(uint64_t ptr, RustBuffer thread_id, RustBuffer instance_id, RustBuffer model
@@ -712,6 +707,11 @@ uint64_t uniffi_conn_ffi_fn_method_conncore_save_thread_model_options(uint64_t p
 uint64_t uniffi_conn_ffi_fn_method_conncore_scan_thread_workspace_models(uint64_t ptr, RustBuffer thread_id
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SEEK_HISTORY
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SEEK_HISTORY
+void uniffi_conn_ffi_fn_method_conncore_seek_history(uint64_t ptr, RustBuffer thread_id, RustBuffer entry_id, RustBuffer request_id, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SEND_MESSAGE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SEND_MESSAGE
 uint64_t uniffi_conn_ffi_fn_method_conncore_send_message(uint64_t ptr, RustBuffer thread_id, RustBuffer text, RustBuffer mode
@@ -725,6 +725,11 @@ uint64_t uniffi_conn_ffi_fn_method_conncore_send_queued_now(uint64_t ptr, RustBu
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SERVER_URL
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SERVER_URL
 RustBuffer uniffi_conn_ffi_fn_method_conncore_server_url(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SET_HISTORY_ANCHOR
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SET_HISTORY_ANCHOR
+void uniffi_conn_ffi_fn_method_conncore_set_history_anchor(uint64_t ptr, RustBuffer thread_id, RustBuffer entry_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SETTLE_THREAD
@@ -890,11 +895,6 @@ uint64_t uniffi_conn_ffi_fn_method_offlinereader_image_bytes(uint64_t ptr, RustB
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_OFFLINEREADER_OUTLINE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_OFFLINEREADER_OUTLINE
 uint64_t uniffi_conn_ffi_fn_method_offlinereader_outline(uint64_t ptr, RustBuffer thread, int8_t online
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_OFFLINEREADER_PROMPT_WINDOW
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_OFFLINEREADER_PROMPT_WINDOW
-uint64_t uniffi_conn_ffi_fn_method_offlinereader_prompt_window(uint64_t ptr, RustBuffer thread, RustBuffer id, int8_t online
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_CLONE_ORBITCORE
@@ -1190,11 +1190,6 @@ RustBuffer uniffi_conn_ffi_fn_method_connsession_published_shell(uint64_t ptr, u
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_RESTORE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_RESTORE
 void uniffi_conn_ffi_fn_method_connsession_restore(uint64_t ptr, RustBuffer saved, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_RESUME_THREAD
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_RESUME_THREAD
-void uniffi_conn_ffi_fn_method_connsession_resume_thread(uint64_t ptr, RustBuffer thread_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_RETRY
@@ -1908,15 +1903,15 @@ uint16_t uniffi_conn_ffi_checksum_method_conncore_load_earlier(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_LOAD_OLDER_SETTLED
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_LOAD_OLDER_SETTLED
-uint16_t uniffi_conn_ffi_checksum_method_conncore_load_older_settled(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_LOAD_NEWER
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_LOAD_NEWER
+uint16_t uniffi_conn_ffi_checksum_method_conncore_load_newer(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_LOAD_TO
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_LOAD_TO
-uint16_t uniffi_conn_ffi_checksum_method_conncore_load_to(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_LOAD_OLDER_SETTLED
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_LOAD_OLDER_SETTLED
+uint16_t uniffi_conn_ffi_checksum_method_conncore_load_older_settled(void
     
 );
 #endif
@@ -1986,12 +1981,6 @@ uint16_t uniffi_conn_ffi_checksum_method_conncore_respond_user_input(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_RESUME_THREAD
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_RESUME_THREAD
-uint16_t uniffi_conn_ffi_checksum_method_conncore_resume_thread(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SAVE_THREAD_MODEL
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SAVE_THREAD_MODEL
 uint16_t uniffi_conn_ffi_checksum_method_conncore_save_thread_model(void
@@ -2010,6 +1999,12 @@ uint16_t uniffi_conn_ffi_checksum_method_conncore_scan_thread_workspace_models(v
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SEEK_HISTORY
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SEEK_HISTORY
+uint16_t uniffi_conn_ffi_checksum_method_conncore_seek_history(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SEND_MESSAGE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SEND_MESSAGE
 uint16_t uniffi_conn_ffi_checksum_method_conncore_send_message(void
@@ -2025,6 +2020,12 @@ uint16_t uniffi_conn_ffi_checksum_method_conncore_send_queued_now(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SERVER_URL
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SERVER_URL
 uint16_t uniffi_conn_ffi_checksum_method_conncore_server_url(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SET_HISTORY_ANCHOR
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SET_HISTORY_ANCHOR
+uint16_t uniffi_conn_ffi_checksum_method_conncore_set_history_anchor(void
     
 );
 #endif
@@ -2169,12 +2170,6 @@ uint16_t uniffi_conn_ffi_checksum_method_offlinereader_image_bytes(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_OFFLINEREADER_OUTLINE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_OFFLINEREADER_OUTLINE
 uint16_t uniffi_conn_ffi_checksum_method_offlinereader_outline(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_OFFLINEREADER_PROMPT_WINDOW
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_OFFLINEREADER_PROMPT_WINDOW
-uint16_t uniffi_conn_ffi_checksum_method_offlinereader_prompt_window(void
     
 );
 #endif
@@ -2457,12 +2452,6 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_published_shell(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_RESTORE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_RESTORE
 uint16_t uniffi_conn_ffi_checksum_method_connsession_restore(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_RESUME_THREAD
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_RESUME_THREAD
-uint16_t uniffi_conn_ffi_checksum_method_connsession_resume_thread(void
     
 );
 #endif

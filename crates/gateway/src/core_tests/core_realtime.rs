@@ -264,6 +264,7 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "online",
             "health",
             "reboot_required",
+            "kernel",
             "agent",
             "wireguard_ip",
             "lan_ip",
@@ -699,6 +700,12 @@ async fn node_updated_carries_the_presence_view(app: Application) {
         .unwrap();
     drain(&s, |_, _| std::future::ready(true)).await;
 
+    let report: orbit_proto::state::NodeState = serde_json::from_value(json!({
+        "node": "n1", "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": "",
+        "kernel": {"running_release": "6.8.0-85-generic"}, "reboot_required": true
+    }))
+    .unwrap();
+    s.node_states.record(report.clone(), Utc::now());
     updated(Record::Node("n1")).await.unwrap();
     let client = Client::default();
     drain(&s, client.publish()).await;
@@ -707,8 +714,11 @@ async fn node_updated_carries_the_presence_view(app: Application) {
     assert_eq!(events[0].1["type"], "node.updated");
     assert_eq!(events[0].1["data"]["online"], true);
     assert_eq!(events[0].1["data"]["version"], "0.1.0");
+    assert_eq!(events[0].1["data"]["kernel"], json!(report.kernel));
+    assert_eq!(events[0].1["data"]["reboot_required"], true);
 
     let since = Utc::now() - chrono::TimeDelta::hours(1);
+    s.node_states.record(report, since);
     crate::presence::test_heartbeat("n1", since).await.unwrap();
     updated(Record::Node("n1")).await.unwrap();
     let client = Client::default();
@@ -719,6 +729,8 @@ async fn node_updated_carries_the_presence_view(app: Application) {
     assert_eq!(events[0].1["data"]["health"], "offline");
     assert_eq!(events[0].1["data"]["agent"]["state"], "offline");
     assert_eq!(events[0].1["data"]["agent"]["since"], json!(since));
+    assert_eq!(events[0].1["data"].get("kernel"), Some(&Value::Null));
+    assert!(events[0].1["data"]["reboot_required"].is_null());
 
     // A node that checked in before this Gateway started and has no presence now is offline, not unseen.
     s.presence.forget("n1");

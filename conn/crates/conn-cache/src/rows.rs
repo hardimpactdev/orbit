@@ -6,7 +6,6 @@
 //! the server's `ordinal` for the thread's own items, and a fractional place between them for
 //! rows the thread shows but does not own (inherited fork history, the fork marker).
 
-use conn_contract::{OrchestrationV2ProjectedTurnItemVisibility, OrchestrationV2ThreadHistoryPage};
 use serde_json::{Map, Value, json};
 
 /// A thread's own timeline item.
@@ -87,8 +86,7 @@ const CONTROL: [&str; 15] = [
 ];
 
 /// Control rows every window loads whole: few, small, or needed to answer.
-pub(crate) const ALWAYS: [&str; 8] = [
-    "runs",
+pub(crate) const ALWAYS: [&str; 7] = [
     "providerSessions",
     "providerThreads",
     "checkpointScopes",
@@ -202,34 +200,6 @@ fn is_own(thread: &str, visible: &Value) -> bool {
     visible["sourceThreadId"] == thread
         && visible["visibility"] == "local"
         && visible["sourceItemId"] == visible["item"]["id"]
-}
-
-/// The place [`timeline_rows`] gives the oldest row of a server page, read off the typed page
-/// so a page drawn as sent never becomes rows.
-pub(crate) fn page_floor(
-    thread: &str,
-    page: &OrchestrationV2ThreadHistoryPage,
-    floor: f64,
-) -> Option<f64> {
-    let mut sorted: Vec<_> = page.items.iter().collect();
-    sorted.sort_by_key(|row| row.position);
-    let mut leading = 0usize;
-    for visible in sorted {
-        if visible.source_thread_id == thread
-            && visible.visibility == OrchestrationV2ProjectedTurnItemVisibility::Local
-        {
-            let item = serde_json::to_value(&visible.item).unwrap_or(Value::Null);
-            if item["id"] == visible.source_item_id.as_str() {
-                return Some(if leading == 0 {
-                    item["ordinal"].as_f64().unwrap_or(0.0)
-                } else {
-                    floor - leading as f64
-                });
-            }
-        }
-        leading += 1;
-    }
-    (leading > 0).then_some(floor - leading as f64)
 }
 
 /// Every row a snapshot's projection holds, timeline and control. Bodies the server left out

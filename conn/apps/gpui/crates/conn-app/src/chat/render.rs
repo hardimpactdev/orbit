@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use conn_state::{NoticeLevel, TimelineEntry};
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -263,6 +264,16 @@ impl ChatView {
             .text_color(destructive)
             .child(icons::icon(icons::ERROR_CIRCLE, 15.0, destructive))
             .child(div().flex_1().min_w_0().child(message.to_owned()))
+            .when(message == super::navigation::HISTORY_ERROR, |banner| {
+                banner.child(
+                    div()
+                        .id("chat-history-retry")
+                        .a11y_button("chat.history.retry", "Retry loading messages")
+                        .cursor_pointer()
+                        .child("Retry")
+                        .on_click(cx.listener(|view, _, _, cx| view.retry_history(cx))),
+                )
+            })
             .child(
                 div()
                     .id("chat-error-banner-dismiss")
@@ -790,8 +801,11 @@ impl Render for ChatView {
         self.log_first_paint();
         #[cfg(test)]
         crate::render_stats::rendered(|c| &mut c.chat);
-        // The goal tray, drawn in this frame's layout, adds its turning glyph again.
+        // Only the goal tray and cards visible in this frame add their glyphs back.
         if let Some(slots) = &self.goal_turning {
+            slots.begin();
+        }
+        if let Some(slots) = &self.agent_turning {
             slots.begin();
         }
         self.sweep_thumb_loads(cx);
@@ -923,11 +937,13 @@ impl Render for ChatView {
 
             let active_toc = self.active_toc_index();
             let hovered_slot = self.toc_hovered_slot.or(self.toc_pinned_slot);
-            let show_latest_pill = self.anchored_prompt.is_some() || !self.is_at_bottom();
+            let show_latest_pill =
+                self.loading_newer || self.anchored_prompt.is_some() || !self.is_at_bottom();
 
             let timeline_bounds = Rc::clone(&self.timeline_bounds);
             let mut container = div()
                 .id("chat-timeline-scroll")
+                .test_support()
                 .a11y(
                     gpui_kit::Role::Log,
                     "chat.timeline",
@@ -977,6 +993,7 @@ impl Render for ChatView {
 
             if let Some(toc_overlay) = toc::render_toc_overlay(
                 self.toc_entries(),
+                self.whole_outline.is_none() && (self.has_more_history || self.has_newer_history),
                 active_toc,
                 hovered_slot,
                 &self.tokens,
@@ -999,6 +1016,7 @@ impl Render for ChatView {
         // The lane floats over the timeline's bottom edge; the timeline pads its last row by the
         // measured height so the final message still scrolls fully above the card.
         let measured_height = Rc::clone(&self.composer_height);
+        let agent_slots = self.agent_turning.clone();
         let mut composer_lane = div()
             .absolute()
             .bottom_0()
@@ -1009,6 +1027,9 @@ impl Render for ChatView {
             .child(
                 gpui_kit::canvas(
                     move |bounds, window, _| {
+                        if let Some(slots) = &agent_slots {
+                            slots.cover(bounds);
+                        }
                         let height = f32::from(bounds.size.height);
                         if (measured_height.get() - height).abs() > 0.5 {
                             measured_height.set(height);
@@ -1085,7 +1106,7 @@ impl Render for ChatView {
                         .justify_center()
                         .px(px(CHAT_LANE_PADDING_X_PX))
                         .pt(px(12.0))
-                        .child(banner),
+                        .child(conn_ui::overlay::cover(banner)),
                 )
             })
     }

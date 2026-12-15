@@ -1,0 +1,67 @@
+sequenceDiagram
+  %% command: node:maintenance:run
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>Orders and requests
+  participant N as Managed node<br/>orbit-agent
+  C->>G: node-maintenance-run<br/>POST /api/v1/nodes/{node}/maintenance/run
+  Note over G: Check WireGuard identity and node access
+  alt Caller refused
+    G--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required
+  else Invalid or conflicting idempotency key
+    G--xC: 422 validation.failed · 409 operation.idempotency_conflict
+  else Request replay
+    G-->>C: 202 Recorded Operation
+  else Unknown node
+    G--xC: 404 not_found
+  else Unmanaged node
+    G--xC: 409 node.maintenance_unmanaged
+  else Database error
+    G--xC: 500 internal
+  else New pass
+    G-->>C: 202 node.maintenance Operation
+    Note over G: Claim the node lock and open a receipt
+    %%> - Scheduled passes use the same job. A stopped Gateway closes unfinished receipts as failed with operation.interrupted on startup.
+    alt Preparation failed
+      Note over G: Record the prepare error
+    else Managed node online
+      opt Linux
+        G->>B: Send node.apt.upgrade
+        B->>N: Upgrade OS packages with pins protected
+        N-->>B: OS result
+        B-->>G: Record success or failure
+      end
+      loop Each registered Tool
+        Note over G: Record a skip, failure or update
+        %%> - Skip pinned, core and removing Tools. Record invalid Tool state as a failure.
+        opt Eligible Tool
+          G->>B: Send update
+          B->>N: Update Tool
+          N-->>B: Tool result
+          B-->>G: Record versions and outcome
+        end
+      end
+      G->>B: Request a post-pass doctor report
+      B->>N: Observe node state
+      alt Matching report
+        N-->>B: Report with optional kernel and OS reboot flag
+        B-->>G: Record the snapshot and refresh node state
+        G->>B: Publish node.updated
+        Note over G: Check fresh state and health
+        %%> - Record node.doctor_unhealthy if the state is stale or health is not healthy. Unknown kernel evidence alone does not fail verification.
+      else Missing or invalid reply
+        Note over G: Record a doctor failure<br/>kernel and reboot status unknown
+      end
+    end
+    Note over G: Save completed receipt and release lock
+    alt Phase or Tool failed
+      Note over G: Fail Operation with node.maintenance_failed
+    else Pass succeeded
+      Note over G: Finish Operation with receipt
+    end
+  end

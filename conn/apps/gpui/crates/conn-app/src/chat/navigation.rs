@@ -1,15 +1,32 @@
 //! Timeline navigation: TOC minimap hover/pin/jump, prompt window jumps, earlier history
 //! pagination, tail tracking, and automation metrics.
 
-use std::collections::HashMap;
-
-use conn_state::TimelineEntry;
-use gpui_kit::{Context, FollowMode, ListOffset, px};
+use gpui_kit::{Context, FollowMode, ListOffset, Pixels, px};
 
 use super::cache::VirtualItem;
 use super::{ChatEvent, ChatView, ThreadOutline, TocEntry};
 #[cfg(feature = "automation")]
 use super::{TimelineMetrics, toc};
+
+/// A virtual list index is only valid for a single layout. Keep the underlying item instead.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ReadingPosition {
+    pub(crate) item: String,
+    pub(crate) offset: Pixels,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum HistoryAction {
+    Outline,
+    Scrolled,
+    Older,
+    Newer,
+    Prompt(String),
+    Latest,
+    Retry,
+}
+
+pub(super) const HISTORY_ERROR: &str = "Could not load messages";
 
 impl ChatView {
     /// Updates which sampled tick slot is hovered on the left-edge minimap rail.
@@ -67,56 +84,93 @@ impl ChatView {
         self.cache.items().iter().position(|item| matches!(item, VirtualItem::User { row_idx, .. } if self.cache.rows()[*row_idx].entry.id() == id))
     }
 
+    fn history_action(&self, action: HistoryAction, cx: &mut Context<'_, Self>) {
+        if let Some(thread) = self.thread_id.clone() {
+            cx.emit(ChatEvent::History { thread, action });
+        }
+    }
+
+    pub(super) fn request_outline(&self, cx: &mut Context<'_, Self>) {
+        if self.has_more_history || self.has_newer_history || self.whole_outline.is_some() {
+            self.history_action(HistoryAction::Outline, cx);
+        }
+    }
+
     pub(super) fn jump_to_prompt(&mut self, id: &str, cx: &mut Context<'_, Self>) -> Option<usize> {
-        self.pending_prompt = None;
         self.set_error(None, cx);
+        let index = self.prompt_index(id);
+        if index.is_some() {
+            self.show_prompt(id, cx);
+        }
+        self.history_action(HistoryAction::Prompt(id.to_owned()), cx);
+        index
+    }
+
+    /// The top row may be a control, or contain several consecutive work items.
+    pub(crate) fn reading_position(&self) -> Option<ReadingPosition> {
+        if self.is_at_bottom() {
+            return None;
+        }
+        let top = self.list_state.logical_scroll_top();
+        let items = self.cache.items();
+        let (ix, row) = items
+            .iter()
+            .enumerate()
+            .skip(top.item_ix)
+            .chain(items.iter().enumerate().take(top.item_ix).rev())
+            .find_map(|(ix, item)| Some((ix, item.rows()?.start)))?;
+        Some(ReadingPosition {
+            item: self.cache.rows()[row].entry.id().to_owned(),
+            offset: if ix == top.item_ix {
+                top.offset_in_item
+            } else {
+                px(0.)
+            },
+        })
+    }
+
+    pub(crate) fn restore_position(&self, position: &ReadingPosition) -> bool {
+        let Some(row) = self
+            .cache
+            .rows()
+            .iter()
+            .position(|row| row.entry.id() == position.item)
+        else {
+            return false;
+        };
+        let Some(item_ix) = self
+            .cache
+            .items()
+            .iter()
+            .position(|item| item.rows().is_some_and(|range| range.contains(&row)))
+        else {
+            return false;
+        };
+        // At the bottom of an intermediate page GPUI must not latch onto the next append.
+        self.list_state.set_follow_mode(if self.has_newer_history {
+            FollowMode::Normal
+        } else {
+            FollowMode::Tail
+        });
+        self.list_state.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: position.offset,
+        });
+        true
+    }
+
+    pub(crate) fn show_prompt(&mut self, id: &str, cx: &mut Context<'_, Self>) {
         if let Some(index) = self.prompt_index(id) {
             self.anchored_prompt = Some(id.to_owned());
             self.jump_to_toc_item(index, cx);
-            Some(index)
-        } else {
-            self.pending_prompt = Some(id.to_owned());
-            cx.emit(ChatEvent::JumpToPrompt(id.to_owned()));
-            None
         }
-    }
-
-    pub(crate) fn awaiting_prompt(&self, id: &str) -> bool {
-        self.pending_prompt.as_deref() == Some(id)
-    }
-
-    pub(crate) fn show_prompt_window(
-        &mut self,
-        id: &str,
-        entries: &[TimelineEntry],
-        cx: &mut Context<'_, Self>,
-    ) {
-        if !self.awaiting_prompt(id) {
-            return;
-        }
-        if !entries
-            .iter()
-            .any(|e| matches!(e, TimelineEntry::User { id: target, .. } if target == id))
-        {
-            self.set_error(Some("This message is no longer available".to_owned()), cx);
-            return;
-        }
-        let stats = self.cache.sync(
-            entries,
-            &HashMap::new(),
-            &HashMap::new(),
-            false,
-            false,
-            false,
-        );
-        self.list_state.reset(stats.new_item_count);
-        self.jump_to_prompt(id, cx);
     }
 
     /// Pins or unpins the minimap preview on the active tick (used by automation / inspection).
     #[cfg(feature = "automation")]
     pub(crate) fn set_toc_pinned(&mut self, pinned: bool, cx: &mut Context<'_, Self>) {
         let next = if pinned {
+            self.request_outline(cx);
             let active = self.active_toc_index();
             let sampled = toc::sample_tick_indices(self.toc_entries().len(), active);
             active
@@ -136,7 +190,11 @@ impl ChatView {
         if item_index >= self.cache.items().len() {
             return;
         }
-        self.list_state.set_follow_mode(FollowMode::Normal);
+        self.list_state.set_follow_mode(if self.has_newer_history {
+            FollowMode::Normal
+        } else {
+            FollowMode::Tail
+        });
         self.list_state.scroll_to(ListOffset {
             item_ix: item_index,
             offset_in_item: px(0.0),
@@ -165,51 +223,67 @@ impl ChatView {
         Ok(self.jump_to_prompt(&id, cx))
     }
 
-    /// Jumps back to the live tail and re-engages bottom auto-follow.
     pub(crate) fn scroll_to_latest(&mut self, cx: &mut Context<'_, Self>) {
-        self.pending_prompt = None;
-        if self.anchored_prompt.take().is_some() {
-            self.synced_revision = None;
-            cx.emit(ChatEvent::ReturnToLatest);
-        }
         self.set_error(None, cx);
+        if !self.has_newer_history {
+            self.follow_latest(cx);
+        }
+        self.history_action(HistoryAction::Latest, cx);
+    }
+
+    pub(crate) fn follow_latest(&mut self, cx: &mut Context<'_, Self>) {
+        self.anchored_prompt = None;
         self.list_state.set_follow_mode(FollowMode::Tail);
         self.list_state.scroll_to_end();
         cx.notify();
     }
 
-    /// Emits [`ChatEvent::LoadEarlierHistory`] once while more history is available and idle.
+    pub(super) fn retry_history(&mut self, cx: &mut Context<'_, Self>) {
+        self.history_action(HistoryAction::Retry, cx);
+    }
+
+    pub(crate) fn history_error(&mut self, failed: bool, cx: &mut Context<'_, Self>) {
+        if failed {
+            self.set_error(Some(HISTORY_ERROR.to_owned()), cx);
+        } else if self.error_banner.as_deref() == Some(HISTORY_ERROR) {
+            self.set_error(None, cx);
+        }
+    }
+
     pub(super) fn request_earlier_history(&mut self, cx: &mut Context<'_, Self>) {
-        if self.anchored_prompt.is_some() || !self.has_more_history || self.loading_earlier {
-            return;
+        if self.has_more_history && !self.loading_earlier && !self.loading_newer {
+            self.history_action(HistoryAction::Older, cx);
         }
-        self.loading_earlier = true;
-        cx.emit(ChatEvent::LoadEarlierHistory);
-        cx.notify();
     }
 
-    /// Auto-loads earlier history when the user scrolls near the top (`item_ix <= 2`) of a
-    /// bounded thread.
-    pub(super) fn maybe_request_earlier_history(&mut self, cx: &mut Context<'_, Self>) {
-        if !self.has_thread
-            || self.draft.is_some()
-            || !self.has_more_history
-            || self.loading_earlier
-            || self.list_state.is_following_tail()
+    /// Only actual user scrolling requests pages. Layout, opening and a page arriving don't.
+    pub(super) fn timeline_scrolled(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.has_thread || self.draft.is_some() {
+            return;
+        }
+        self.anchored_prompt = None;
+        let idle = !self.loading_earlier && !self.loading_newer;
+        let top = self.list_state.logical_scroll_top().item_ix;
+        let near_end = self
+            .list_state
+            .item_is_below_viewport(self.cache.items().len().saturating_sub(3))
+            == Some(false);
+        let action = if idle && self.has_newer_history && near_end {
+            HistoryAction::Newer
+        } else if idle && self.has_more_history && top <= 2 && !self.list_state.is_following_tail()
         {
-            return;
-        }
-        let top = self.list_state.logical_scroll_top();
-        if top.item_ix <= 2 {
-            self.request_earlier_history(cx);
-        }
+            HistoryAction::Older
+        } else {
+            HistoryAction::Scrolled
+        };
+        self.history_action(action, cx);
     }
 
-    /// Whether the virtualized timeline is currently following/resting at the tail.
     pub(super) fn is_at_bottom(&self) -> bool {
-        self.cache.items().is_empty()
-            || self.list_state.is_following_tail()
-            || self.list_state.is_scrolled_to_end() == Some(true)
+        !self.has_newer_history
+            && (self.cache.items().is_empty()
+                || self.list_state.is_following_tail()
+                || self.list_state.is_scrolled_to_end() == Some(true))
     }
 
     /// Index into the displayed outline for the turn at the top of the viewport.

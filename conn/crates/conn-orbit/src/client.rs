@@ -265,8 +265,12 @@ impl OrbitTasksClient {
 
     /// The tasks view links an Instance by ID. Its machine and Conn endpoint live in the
     /// core inventory, and tasks remain readable when the caller cannot see an Instance.
+    ///
+    /// Inventory hydrates display metadata and, only when Hub confirmed awake + ready + usable,
+    /// supplies the non-empty Conn environment ID. It never overwrites authoritative Hub facts
+    /// or establishes readiness on its own.
     async fn hydrate_workspaces(&self, tasks: &mut [super::tasks::TaskSummary]) {
-        use super::tasks::{PowerState, TaskNode, TaskWorkspace};
+        use super::tasks::{PowerState, TaskNode, TaskPower, TaskWorkspace};
         let needs_instance = |task: &super::tasks::TaskSummary| {
             task.workspace.is_none() && task.instance_id.is_some()
         };
@@ -288,26 +292,58 @@ impl OrbitTasksClient {
             if let Some(id) = task.instance_id
                 && let Some(row) = instances.get(&id)
             {
+                if row
+                    .get("project_id")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|project_id| project_id != task.project.id)
+                {
+                    continue;
+                }
+                let raw_status = row["status"].as_str().unwrap_or_default();
+                let status = match raw_status {
+                    "destroying" => "removing",
+                    status => status,
+                }
+                .to_owned();
+                let raw_power = match row["power"].as_str() {
+                    Some("awake") => Some(PowerState::Running),
+                    Some("asleep") => Some(PowerState::Stopped),
+                    _ => None,
+                };
+                let raw_env_id = row["conn"]["environment_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|env_id| !env_id.is_empty())
+                    .map(str::to_owned);
+                let (power_state, conn_environment_id) = match &task.hub {
+                    Some(hub) => {
+                        let power_state = match hub.power {
+                            TaskPower::Awake => Some(PowerState::Running),
+                            TaskPower::Asleep => Some(PowerState::Stopped),
+                            TaskPower::Unknown => None,
+                        };
+                        let conn_environment_id =
+                            if hub.is_station_ready() && raw_status == "active" {
+                                raw_env_id
+                            } else {
+                                None
+                            };
+                        (power_state, conn_environment_id)
+                    }
+                    // Without an authoritative Hub block, inventory cannot establish Ready.
+                    None => (raw_power, None),
+                };
                 task.workspace = Some(TaskWorkspace {
                     instance_id: id,
                     name: row["name"].as_str().unwrap_or_default().to_owned(),
-                    status: match row["status"].as_str() {
-                        Some("destroying") => "removing",
-                        Some(status) => status,
-                        None => "",
-                    }
-                    .to_owned(),
-                    power_state: match row["power"].as_str() {
-                        Some("awake") => Some(PowerState::Running),
-                        Some("asleep") => Some(PowerState::Stopped),
-                        _ => None,
-                    },
+                    status,
+                    power_state,
                     node: row["node"].as_str().map(|name| TaskNode {
                         id: 0,
                         name: name.to_owned(),
                     }),
                     branch: row["branch"].as_str().map(str::to_owned),
-                    conn_environment_id: row["conn"]["environment_id"].as_str().map(str::to_owned),
+                    conn_environment_id,
                 });
             }
         }
@@ -949,5 +985,215 @@ mod tests {
         for path in ["/nodes", "/instances", "/projects"] {
             assert!(calls.iter().any(|request| request.path == path));
         }
+    }
+
+    #[tokio::test]
+    async fn hydration_never_overwrites_hub_or_invents_readiness_or_disposal() {
+        use super::super::tasks::{TaskAction, TaskEnvironment, TaskPower, TaskSetup, TaskStation};
+
+        struct Router {
+            task: Value,
+            instances: Value,
+            seen: Mutex<Vec<GatewayRequest>>,
+        }
+
+        impl GatewayTransport for Router {
+            fn send(
+                &self,
+                request: GatewayRequest,
+            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+                if let Ok(mut seen) = self.seen.lock() {
+                    seen.push(request.clone());
+                }
+                let body = match request.path.as_str() {
+                    "/tasks" => json!({ "data": [self.task], "meta": { "next_cursor": null } }),
+                    "/tasks/42" => json!({ "data": self.task }),
+                    "/instances" => {
+                        json!({ "data": self.instances, "meta": { "next_cursor": null } })
+                    }
+                    other => panic!("unexpected route {other}"),
+                };
+                Box::pin(async move {
+                    Ok(GatewayResponse {
+                        status: 200,
+                        body: body.to_string(),
+                    })
+                })
+            }
+        }
+
+        let base_task = || {
+            json!({
+                "id": 42,
+                "parent_id": null,
+                "project": { "id": 7, "slug": "shop", "name": "shop", "code": "SHO" },
+                "instance_id": 81,
+                "title": "Example",
+                "status": "running",
+                "needs_attention": false,
+                "attention": null,
+                "hub": {
+                    "power": "awake",
+                    "setup": "ready",
+                    "station": "usable",
+                    "available_actions": ["start", "cancel"]
+                }
+            })
+        };
+        let awake_inv = || {
+            json!([{
+                "id": 81, "name": "work", "node": "sample", "status": "active",
+                "power": "awake", "conn": { "environment_id": "env-81" }
+            }])
+        };
+
+        // 1. Positive usable case: Hub awake + ready + usable with matching active inventory -> Ready.
+        let transport = Arc::new(Router {
+            task: base_task(),
+            instances: awake_inv(),
+            seen: Mutex::new(Vec::new()),
+        });
+        let tasks_client = client(transport.clone());
+        let list = tasks_client
+            .list_tasks(&TasksListQuery::default())
+            .await
+            .expect("list");
+        let detail = tasks_client.get_task(42).await.expect("detail");
+        assert_eq!(list.tasks[0], detail.summary);
+        assert_eq!(
+            detail.summary.environment(),
+            TaskEnvironment::Ready {
+                environment_id: "env-81".to_owned()
+            }
+        );
+        assert!(
+            transport
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|req| req.root && req.method == super::super::gateway::GatewayMethod::Get)
+        );
+
+        // 2. Stale awake inventory cannot override authoritative asleep Hub.
+        let mut asleep = base_task();
+        asleep["hub"]["power"] = json!("asleep");
+        asleep["hub"]["station"] = json!("unavailable");
+        let detail = client(Arc::new(Router {
+            task: asleep,
+            instances: awake_inv(),
+            seen: Mutex::new(Vec::new()),
+        }))
+        .get_task(42)
+        .await
+        .expect("asleep");
+        assert_eq!(detail.summary.environment(), TaskEnvironment::Stopped);
+        assert_eq!(
+            detail.summary.hub.as_ref().map(|h| h.power),
+            Some(TaskPower::Asleep)
+        );
+        assert_eq!(
+            detail
+                .summary
+                .workspace
+                .as_ref()
+                .and_then(|w| w.conn_environment_id.as_deref()),
+            None
+        );
+
+        // 3. Missing inventory does NOT turn an active task into confirmed Disposed.
+        let detail = client(Arc::new(Router {
+            task: base_task(),
+            instances: json!([]),
+            seen: Mutex::new(Vec::new()),
+        }))
+        .get_task(42)
+        .await
+        .expect("missing inventory");
+        assert_eq!(detail.summary.environment(), TaskEnvironment::Unreachable);
+        assert_eq!(detail.summary.instance_id, Some(81));
+        assert_eq!(
+            detail.summary.hub.as_ref().map(|h| h.station),
+            Some(TaskStation::Usable)
+        );
+
+        // 4. Unknown Station with awake inventory ID cannot establish Ready, but keeps recovery actions.
+        let mut unknown_station = base_task();
+        unknown_station["hub"]["station"] = json!("unknown");
+        let detail = client(Arc::new(Router {
+            task: unknown_station,
+            instances: awake_inv(),
+            seen: Mutex::new(Vec::new()),
+        }))
+        .get_task(42)
+        .await
+        .expect("unknown station");
+        assert_eq!(detail.summary.environment(), TaskEnvironment::Unreachable);
+        assert_eq!(
+            detail.summary.hub.as_ref().expect("hub").available_actions,
+            vec![TaskAction::Start, TaskAction::Cancel]
+        );
+
+        // 5. Creating / failed setup -> Unreachable; destroying -> Disposed.
+        for (state, expected) in [
+            ("creating", TaskEnvironment::Unreachable),
+            ("failed", TaskEnvironment::Unreachable),
+            ("destroying", TaskEnvironment::Disposed),
+        ] {
+            let mut task = base_task();
+            task["hub"]["setup"] = json!("not_ready");
+            task["hub"]["station"] = json!("unavailable");
+            let mut inv = awake_inv();
+            inv[0]["status"] = json!(state);
+            let detail = client(Arc::new(Router {
+                task,
+                instances: inv,
+                seen: Mutex::new(Vec::new()),
+            }))
+            .get_task(42)
+            .await
+            .expect(state);
+            assert_eq!(detail.summary.environment(), expected, "{state}");
+            assert_eq!(
+                detail.summary.hub.as_ref().map(|h| h.setup),
+                Some(TaskSetup::NotReady)
+            );
+        }
+
+        // 6. Pre-2E Omega task with no `hub` and awake inventory cannot invent Ready or actions.
+        let mut no_hub = base_task();
+        no_hub.as_object_mut().unwrap().remove("hub");
+        let detail = client(Arc::new(Router {
+            task: no_hub,
+            instances: awake_inv(),
+            seen: Mutex::new(Vec::new()),
+        }))
+        .get_task(42)
+        .await
+        .expect("no hub");
+        assert_eq!(detail.summary.hub, None);
+        assert_eq!(detail.summary.environment(), TaskEnvironment::Unreachable);
+        assert_eq!(
+            detail
+                .summary
+                .workspace
+                .as_ref()
+                .and_then(|w| w.conn_environment_id.as_deref()),
+            None
+        );
+
+        // 7. Mismatched project_id on inventory is rejected.
+        let mut wrong_project_inv = awake_inv();
+        wrong_project_inv[0]["project_id"] = json!(999);
+        let detail = client(Arc::new(Router {
+            task: base_task(),
+            instances: wrong_project_inv,
+            seen: Mutex::new(Vec::new()),
+        }))
+        .get_task(42)
+        .await
+        .expect("wrong project");
+        assert_eq!(detail.summary.workspace, None);
+        assert_eq!(detail.summary.environment(), TaskEnvironment::Unreachable);
     }
 }

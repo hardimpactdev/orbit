@@ -15,8 +15,6 @@ use conn_state::environments::Origins;
 use conn_state::{PendingSubagentRequest, ThreadShell};
 use conn_theme::{Rgba, Tokens};
 
-use super::thread_list::parse_iso8601_unix_secs;
-
 /// Status pill in the card's top-right slot (`topStatus` in `SidebarThreadRow.tsx`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowStatus {
@@ -50,6 +48,17 @@ pub(crate) enum GoalBadge {
 }
 
 impl RowStatus {
+    /// Native agents may have no run or shell row. In that case the parent owns the status.
+    pub(crate) fn from_agent(state: conn_state::thread_details::ThreadAgentState) -> Option<Self> {
+        use conn_state::thread_details::ThreadAgentState as Agent;
+        match state {
+            Agent::Running => Some(Self::Working),
+            Agent::Waiting => Some(Self::Waiting),
+            Agent::Failed => Some(Self::Failed),
+            Agent::Done | Agent::Idle | Agent::Stopped => None,
+        }
+    }
+
     /// Whether the badge turns: work in progress.
     #[must_use]
     pub(crate) fn turns(self) -> bool {
@@ -202,18 +211,7 @@ pub(crate) fn thread_goal(
 /// `hasUnseenCompletion`: completion after the last visit (never for unvisited threads).
 #[must_use]
 pub(crate) fn has_unseen_completion(thread: &ThreadShell) -> bool {
-    let Some(completed) = thread
-        .latest_run_completed_at
-        .as_ref()
-        .and_then(Option::as_deref)
-        .and_then(parse_iso8601_unix_secs)
-    else {
-        return false;
-    };
-    let Some(visited) = thread.last_visited_at.as_ref().and_then(Option::as_deref) else {
-        return false;
-    };
-    parse_iso8601_unix_secs(visited).is_none_or(|v| completed > v)
+    conn_state::sidebar_rows::has_unseen_completion(thread)
 }
 
 /// The environments that are switched on but lost, so their rows wear the Disconnected badge.
@@ -290,6 +288,79 @@ mod tests {
         thread.activity_run_status = None;
         thread.latest_run_completed_at = Some(Some("2026-11-21T02:00:00.000Z".to_owned()));
         thread.last_visited_at = Some(Some("2026-11-21T01:00:00.000Z".to_owned()));
+    }
+
+    #[test]
+    fn agent_badges_follow_the_list_through_run_and_request_transitions() {
+        use super::super::thread_list::SidebarAgents;
+        use conn_state::thread_details::ThreadAgentState as Agent;
+
+        let mut thread = quiet_thread();
+        thread.activity_run_status = None;
+        thread.latest_run_completed_at = None;
+        let check = |child: &ThreadShell, offline: Offline<'_>, expected| {
+            let mut shell = conn_state::ShellState::default();
+            shell.threads.push(child.clone());
+            let agents = SidebarAgents::new(&shell, |_| None, offline);
+            let actual = agents.agent_status(
+                &shell,
+                "parent",
+                &child.id,
+                None,
+                Agent::from_shell(child.status),
+            );
+            assert_eq!(actual, expected);
+            assert_eq!(actual, agents.thread_status(&shell, child));
+        };
+        for (status, expected) in [
+            (Status::Running, Some(RowStatus::Working)),
+            (Status::Waiting, Some(RowStatus::Waiting)),
+            (Status::Completed, None),
+            (Status::Running, Some(RowStatus::Working)),
+            (Status::Failed, Some(RowStatus::Failed)),
+        ] {
+            thread.status = status;
+            check(&thread, Offline::default(), expected);
+            assert_eq!(RowStatus::from_agent(Agent::from_shell(status)), expected);
+        }
+        thread.status = Status::Running;
+        thread.pending_runtime_request = request(Kind::UserInput);
+        check(&thread, Offline::default(), Some(RowStatus::Input));
+        thread.pending_runtime_request = None;
+        check(&thread, Offline::default(), Some(RowStatus::Working));
+        for (wire, run, badge) in [
+            ("active", Status::Running, GoalBadge::Checking),
+            ("active", Status::Idle, GoalBadge::Active),
+            ("paused", Status::Running, GoalBadge::Paused),
+            ("usage_limited", Status::Running, GoalBadge::Limited),
+            ("budget_limited", Status::Running, GoalBadge::Limited),
+            ("blocked", Status::Running, GoalBadge::Blocked),
+            ("active", Status::Failed, GoalBadge::RunFailed),
+        ] {
+            thread.status = run;
+            thread.goal = goal(wire);
+            check(&thread, Offline::default(), Some(RowStatus::Goal(badge)));
+        }
+        unseen(&mut thread);
+        thread.goal = goal("complete");
+        check(
+            &thread,
+            Offline::default(),
+            Some(RowStatus::Goal(GoalBadge::Met)),
+        );
+        thread.last_visited_at = thread.latest_run_completed_at.clone();
+        check(&thread, Offline::default(), None);
+        thread.goal = goal("blocked");
+        thread.pending_runtime_request = request(Kind::Permission);
+        check(&thread, Offline::default(), Some(RowStatus::Approval));
+        check(
+            &thread,
+            Offline {
+                primary: true,
+                ..Offline::default()
+            },
+            Some(RowStatus::Disconnected),
+        );
     }
 
     #[test]
@@ -509,6 +580,116 @@ mod tests {
         assert_eq!(resolve_row_status(&thread), Some(RowStatus::Done));
         let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("a theme"));
         assert_eq!(status_badge(RowStatus::Done, &tokens), None);
+    }
+
+    #[test]
+    fn unseen_completion_preserves_milliseconds_and_offsets_across_23_replay_pairs() {
+        let a = "2026-11-22T09:05:00.500Z";
+        let b = "2026-11-22T09:05:00.499Z";
+        let c = "2026-11-22T09:05:01.000Z";
+        let d = "2026-11-22T09:05:00.999Z";
+        let text = |s: &str| Some(Some(s.to_owned()));
+
+        let cases = [
+            ("same_second_mark", text(a), text(b), true),
+            ("equal", text(a), text(a), false),
+            (
+                "equal_offset",
+                text(a),
+                text("2026-11-22T10:05:00.500+01:00"),
+                false,
+            ),
+            ("reversed", text(b), text(a), false),
+            (
+                "before_boundary",
+                text(d),
+                text("2026-11-22T09:05:00.998Z"),
+                true,
+            ),
+            ("across_boundary", text(c), text(d), true),
+            ("across_boundary_reversed", text(d), text(c), false),
+            (
+                "after_boundary",
+                text("2026-11-22T09:05:01.001Z"),
+                text(c),
+                true,
+            ),
+            (
+                "whole_second_later",
+                text(c),
+                text("2026-11-22T09:05:00.000Z"),
+                true,
+            ),
+            ("missing_completion", None, text(b), false),
+            ("missing_visit", text(a), None, false),
+            ("missing_both", None, None, false),
+            ("null_completion", Some(None), text(b), false),
+            ("null_visit", text(a), Some(None), false),
+            ("null_both", Some(None), Some(None), false),
+            ("malformed_completion", text("bad-time"), text(b), false),
+            ("malformed_visit", text(a), text("bad-time"), true),
+            ("malformed_both", text("bad-time"), text("bad-time"), false),
+            ("cached_read", text(a), text(a), false),
+            ("replacement_mark", text(a), text(b), true),
+            ("replacement_visit", text(a), text(c), false),
+            ("cached_unread", text(c), text(d), true),
+            ("replacement_running", Some(None), text(d), false),
+        ];
+
+        assert_eq!(cases.len(), 23, "must replay all 23 pairs");
+
+        let mut cached = quiet_thread();
+        cached.status = Status::Completed;
+        cached.activity_run_status = None;
+        cached.latest_run_completed_at = None;
+        cached.last_visited_at = None;
+        assert!(
+            !has_unseen_completion(&cached),
+            "initial quiet thread without timestamps is not unread"
+        );
+        for (name, completed, visited, expected) in cases {
+            let mut next = quiet_thread();
+            next.status = Status::Completed;
+            next.activity_run_status = None;
+            next.latest_run_completed_at = completed;
+            next.last_visited_at = visited;
+            let _prior = std::mem::replace(&mut cached, next);
+            assert_eq!(
+                has_unseen_completion(&cached),
+                expected,
+                "desktop has_unseen_completion mismatch on {name}"
+            );
+            assert_eq!(
+                resolve_row_status(&cached),
+                expected.then_some(RowStatus::Done),
+                "desktop resolve_row_status mismatch on {name}"
+            );
+        }
+
+        // Valid offsets with 1 ms separation, met goal, and priority preservation.
+        cached.latest_run_completed_at = text("2026-11-22T10:05:00.500+01:00");
+        cached.last_visited_at = text(b);
+        assert_eq!(resolve_row_status(&cached), Some(RowStatus::Done));
+
+        cached.latest_run_completed_at = text(a);
+        cached.last_visited_at = text(b);
+        cached.goal = goal("complete");
+        assert_eq!(
+            resolve_row_status(&cached),
+            Some(RowStatus::Goal(GoalBadge::Met)),
+            "same-second mark keeps a met goal visible until visited"
+        );
+        cached.last_visited_at = text(a);
+        assert_eq!(resolve_row_status(&cached), None);
+
+        cached.goal = None;
+        cached.last_visited_at = text(b);
+        cached.status = Status::Running;
+        assert_eq!(
+            resolve_row_status(&cached),
+            Some(RowStatus::Working),
+            "running priority still beats unseen Done"
+        );
     }
 
     /// Blue is work, green is done, pink is the goal, red is failure or a lost connection, in

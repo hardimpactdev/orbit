@@ -1920,6 +1920,8 @@ pub struct EnvironmentOrchestrationThreadBoundedSnapshotQuery {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EnvironmentOrchestrationThreadHistoryQueryView {
+    #[serde(rename = "messages")]
+    Messages,
     #[serde(rename = "conversation")]
     Conversation,
     #[serde(rename = "activity")]
@@ -1931,7 +1933,12 @@ pub enum EnvironmentOrchestrationThreadHistoryQueryView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentOrchestrationThreadHistoryQuery {
-    pub cursor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub around_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through_entry_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9019,6 +9026,8 @@ pub struct OrchestrationV2ThreadHistoryPageItemsItem {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrchestrationV2ThreadHistoryPage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_newer: Option<bool>,
     pub snapshot_sequence: i64,
     pub items: Vec<OrchestrationV2ThreadHistoryPageItemsItem>,
     pub next_cursor: Option<String>,

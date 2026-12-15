@@ -14,7 +14,9 @@ use conn_orbit::tasks::{TaskLane, TasksListQuery};
 use tokio::task::JoinSet;
 
 use crate::orbit::{
-    FfiAttentionKind, FfiTaskLane, FfiTaskPullRequest, FfiTaskStatus, FfiTaskSummary, OrbitCore,
+    FfiAttentionKind, FfiHubTaskState, FfiTaskAttention, FfiTaskEnvironmentState, FfiTaskLane,
+    FfiTaskPullRequest, FfiTaskStartWaiting, FfiTaskStatus, FfiTaskSummary, FfiTaskTodoReadiness,
+    OrbitCore,
 };
 use crate::types::{FfiError, FfiOrbitErrorReason};
 
@@ -70,6 +72,8 @@ pub struct FfiPhoneTaskLane {
 pub struct FfiPhoneTaskRow {
     pub id: i64,
     pub title: String,
+    pub status: FfiTaskStatus,
+    pub status_text: String,
     pub dot: FfiTaskDot,
     /// Work in progress drops the title to regular weight, like a working thread.
     pub recede: bool,
@@ -80,6 +84,13 @@ pub struct FfiPhoneTaskRow {
     pub detail: String,
     pub pull_request: Option<FfiTaskPullRequest>,
     pub accessibility_label: String,
+    pub instance_id: Option<i64>,
+    pub needs_attention: bool,
+    pub attention: Option<FfiTaskAttention>,
+    pub todo_readiness: Option<FfiTaskTodoReadiness>,
+    pub start_waiting: Option<FfiTaskStartWaiting>,
+    pub hub: Option<FfiHubTaskState>,
+    pub environment: FfiTaskEnvironmentState,
 }
 
 /// What the Tasks tab shows for one lane and search.
@@ -270,7 +281,10 @@ fn attention_kind(task: &FfiTaskSummary) -> Option<FfiAttentionKind> {
 
 /// Attention that needs the user, unlike an observation.
 fn has_blocking_attention(task: &FfiTaskSummary) -> bool {
-    attention_kind(task).is_some_and(|kind| kind != FfiAttentionKind::Observation)
+    match attention_kind(task) {
+        Some(kind) => kind != FfiAttentionKind::Observation,
+        None => task.needs_attention,
+    }
 }
 
 /// Grey while it needs an answer, red when blocked or failed, blue while it runs, green when
@@ -358,6 +372,8 @@ fn task_row(task: &FfiTaskSummary, duration_ms: Option<f64>, now_ms: i64) -> Ffi
     FfiPhoneTaskRow {
         id: task.id,
         title: task.title.clone(),
+        status: task.status,
+        status_text: task.status_text.clone(),
         dot,
         recede: dot == FfiTaskDot::Working,
         tile_letter,
@@ -365,6 +381,13 @@ fn task_row(task: &FfiTaskSummary, duration_ms: Option<f64>, now_ms: i64) -> Ffi
         detail,
         pull_request: task.pull_request.clone(),
         accessibility_label,
+        instance_id: task.instance_id,
+        needs_attention: task.needs_attention,
+        attention: task.attention.clone(),
+        todo_readiness: task.todo_readiness.clone(),
+        start_waiting: task.start_waiting.clone(),
+        hub: task.hub.clone(),
+        environment: task.environment.clone(),
     }
 }
 
@@ -458,7 +481,12 @@ mod tests {
             label: None,
             label_tone: None,
             card_detail: String::new(),
+            instance_id: None,
+            needs_attention: false,
             attention: None,
+            todo_readiness: None,
+            start_waiting: None,
+            hub: None,
             project: FfiTaskProject {
                 id: 1,
                 slug: "conn-app".to_owned(),
@@ -483,10 +511,13 @@ mod tests {
     }
 
     fn with_attention(mut task: FfiTaskSummary, kind: FfiAttentionKind) -> FfiTaskSummary {
+        task.needs_attention = true;
         task.attention = Some(FfiTaskAttention {
             kind,
             question: None,
             reason: None,
+            message: None,
+            since: None,
         });
         task
     }
@@ -738,6 +769,282 @@ mod tests {
             phone_tasks_error_text(reason).title,
             "This device is not an Orbit Node",
             "error text"
+        );
+    }
+
+    #[test]
+    fn exposes_authoritative_hub_2e_facts_across_phone_list_rows_and_detail() {
+        use crate::orbit::{
+            FfiHubTaskState, FfiTaskAction, FfiTaskPower, FfiTaskReadinessIssue, FfiTaskSetup,
+            FfiTaskStartWaiting, FfiTaskStation, FfiTaskTodoReadiness, tests::MockGateway,
+        };
+        use conn_orbit::gateway::{GatewayMethod, GatewayResponse};
+        use serde_json::{Value, json};
+        use std::sync::Mutex;
+
+        let stamp = "2026-12-07T10:00:00Z";
+        let list_tasks = json!([
+            {
+                "id": 101,
+                "project": { "id": 7, "slug": "shop", "name": "shop", "code": "SHO" },
+                "instance_id": 81,
+                "title": "Reviewing work",
+                "status": "reviewing",
+                "needs_attention": false,
+                "attention": null,
+                "hub": {
+                    "power": "awake", "setup": "ready", "station": "unknown",
+                    "available_actions": ["start", "future_action", "cancel"]
+                },
+                "created_at": stamp, "updated_at": stamp
+            },
+            {
+                "id": 102,
+                "project": { "id": 7, "slug": "shop", "name": "shop", "code": "SHO" },
+                "instance_id": 82,
+                "title": "Waiting human review",
+                "status": "waiting_for_review",
+                "needs_attention": true,
+                "attention": {
+                    "reason": "turn_failed",
+                    "message": "The turn failed.",
+                    "since": stamp
+                },
+                "hub": {
+                    "power": "asleep", "setup": "ready", "station": "unavailable",
+                    "available_actions": ["complete", "cancel"]
+                },
+                "created_at": stamp, "updated_at": stamp
+            },
+            {
+                "id": 103,
+                "project": { "id": 7, "slug": "shop", "name": "shop", "code": "SHO" },
+                "instance_id": null,
+                "title": "Queued start",
+                "status": "todo",
+                "needs_attention": false,
+                "attention": null,
+                "start_waiting": {
+                    "code": "instance.default_seed_in_flight",
+                    "message": "Refreshing.",
+                    "since": stamp,
+                    "position": 1
+                },
+                "hub": {
+                    "power": "unknown", "setup": "unknown", "station": "unknown",
+                    "available_actions": ["start", "cancel"]
+                },
+                "created_at": stamp, "updated_at": stamp
+            },
+            {
+                "id": 104,
+                "project": { "id": 7, "slug": "shop", "name": "shop", "code": "SHO" },
+                "instance_id": null,
+                "title": "Backlog draft",
+                "status": "backlog",
+                "needs_attention": false,
+                "attention": null,
+                "todo_readiness": {
+                    "ready": false,
+                    "issues": [{ "code": "tasks.brief_invalid", "message": "Missing section." }]
+                },
+                "hub": {
+                    "power": "unknown", "setup": "unknown", "station": "unknown",
+                    "available_actions": ["move_to_todo", "cancel"]
+                },
+                "created_at": stamp, "updated_at": stamp
+            },
+            {
+                "id": 105,
+                "project": { "id": 7, "slug": "shop", "name": "shop", "code": "SHO" },
+                "instance_id": 85,
+                "title": "Flag only attention",
+                "status": "running",
+                "needs_attention": true,
+                "attention": null,
+                "hub": {
+                    "power": "awake", "setup": "ready", "station": "usable",
+                    "available_actions": ["start", "cancel"]
+                },
+                "created_at": stamp, "updated_at": stamp
+            }
+        ]);
+        // Detail for #104 shows readiness restored (time-skew between list and detail).
+        let mut detail_104 = list_tasks[3].clone();
+        detail_104["todo_readiness"] = json!({ "ready": true, "issues": [] });
+        detail_104["hub"]["available_actions"] = json!(["move_to_todo", "cancel"]);
+
+        let instances = json!([
+            { "id": 81, "name": "i-81", "node": "beast", "status": "active", "power": "awake", "conn": { "environment_id": "env-81" } },
+            { "id": 82, "name": "i-82", "node": "beast", "status": "active", "power": "awake", "conn": { "environment_id": "env-82" } }
+        ]);
+        // Note: instance 85 intentionally missing from inventory!
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::clone(&seen);
+        let list_payload = json!({ "data": list_tasks, "meta": { "next_cursor": null } });
+        let detail_map: HashMap<String, Value> = [
+            ("/tasks/101".to_owned(), json!({ "data": list_tasks[0] })),
+            ("/tasks/102".to_owned(), json!({ "data": list_tasks[1] })),
+            ("/tasks/103".to_owned(), json!({ "data": list_tasks[2] })),
+            ("/tasks/104".to_owned(), json!({ "data": detail_104 })),
+            ("/tasks/105".to_owned(), json!({ "data": list_tasks[4] })),
+        ]
+        .into_iter()
+        .collect();
+        let inv_payload = json!({ "data": instances, "meta": { "next_cursor": null } });
+
+        let mock = MockGateway::new(move |req| {
+            calls.lock().unwrap().push(req.clone());
+            let body = match req.path.as_str() {
+                "/tasks" => list_payload.to_string(),
+                "/instances" => inv_payload.to_string(),
+                path => detail_map
+                    .get(path)
+                    .unwrap_or_else(|| panic!("unexpected path {path}"))
+                    .to_string(),
+            };
+            Ok(GatewayResponse { status: 200, body })
+        });
+
+        let orbit = OrbitCore::with_transport(mock).expect("OrbitCore");
+        let phone = futures::executor::block_on(orbit.phone_tasks()).expect("phone_tasks");
+        let detail_101 = futures::executor::block_on(orbit.task_detail(101)).expect("detail 101");
+        let detail_102 = futures::executor::block_on(orbit.task_detail(102)).expect("detail 102");
+        let detail_104 = futures::executor::block_on(orbit.task_detail(104)).expect("detail 104");
+        let detail_105 = futures::executor::block_on(orbit.task_detail(105)).expect("detail 105");
+
+        // All calls are read-only root GETs.
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|req| req.root && req.method == GatewayMethod::Get)
+        );
+
+        // Same-input list/detail parity for 101, 102, 105.
+        assert_eq!(phone.tasks[0], detail_101.summary);
+        assert_eq!(phone.tasks[1], detail_102.summary);
+        assert_eq!(phone.tasks[4], detail_105.summary);
+
+        // 101: Reviewing, unknown Station -> Unreachable (not Ready), keeps [Start, Cancel].
+        assert_eq!(detail_101.summary.status, FfiTaskStatus::Reviewing);
+        assert_eq!(detail_101.summary.status_text, "In review");
+        assert_eq!(
+            detail_101.summary.environment,
+            FfiTaskEnvironmentState::Unreachable
+        );
+        assert_eq!(
+            detail_101.summary.hub,
+            Some(FfiHubTaskState {
+                power: FfiTaskPower::Awake,
+                setup: FfiTaskSetup::Ready,
+                station: FfiTaskStation::Unknown,
+                available_actions: vec![FfiTaskAction::Start, FfiTaskAction::Cancel],
+            })
+        );
+
+        // 102: WaitingForReview stays distinct from Reviewing; stale awake inventory overridden by
+        // asleep Hub; attention preserves reason code, message, and since independently.
+        assert_eq!(detail_102.summary.status, FfiTaskStatus::WaitingForReview);
+        assert_eq!(detail_102.summary.status_text, "Waiting for review");
+        assert_eq!(
+            detail_102.summary.environment,
+            FfiTaskEnvironmentState::Stopped
+        );
+        assert_eq!(
+            detail_102.summary.hub,
+            Some(FfiHubTaskState {
+                power: FfiTaskPower::Asleep,
+                setup: FfiTaskSetup::Ready,
+                station: FfiTaskStation::Unavailable,
+                available_actions: vec![FfiTaskAction::Complete, FfiTaskAction::Cancel],
+            })
+        );
+        let att = detail_102.summary.attention.as_ref().expect("attention");
+        assert_eq!(att.reason.as_deref(), Some("turn_failed"));
+        assert_eq!(att.message.as_deref(), Some("The turn failed."));
+        assert_eq!(att.since.as_deref(), Some(stamp));
+
+        // 105: Missing inventory is Unreachable (not Disposed); flag-only attention preserved.
+        assert_eq!(detail_105.summary.instance_id, Some(85));
+        assert!(detail_105.summary.needs_attention);
+        assert_eq!(detail_105.summary.attention, None);
+        assert_eq!(
+            detail_105.summary.environment,
+            FfiTaskEnvironmentState::Unreachable
+        );
+
+        // Phone list views carry all authoritative fields directly on FfiPhoneTaskRow.
+        let in_progress = phone_tasks_view(
+            phone.clone(),
+            FfiTaskLane::InProgress,
+            String::new(),
+            NOW_MS,
+        );
+        assert_eq!(in_progress.rows.len(), 3);
+        assert_eq!(in_progress.rows[0].status, FfiTaskStatus::Reviewing);
+        assert_eq!(in_progress.rows[1].status, FfiTaskStatus::WaitingForReview);
+        assert_ne!(
+            in_progress.rows[0].status_text,
+            in_progress.rows[1].status_text
+        );
+        assert_eq!(in_progress.rows[2].id, 105);
+        assert!(in_progress.rows[2].needs_attention);
+        assert_eq!(in_progress.rows[2].dot, FfiTaskDot::Failed);
+        assert_eq!(in_progress.rows[2].instance_id, Some(85));
+        assert_eq!(
+            in_progress.rows[2].environment,
+            FfiTaskEnvironmentState::Unreachable
+        );
+
+        // 103: start_waiting exposed on Todo row.
+        let todo_view = phone_tasks_view(phone.clone(), FfiTaskLane::Todo, String::new(), NOW_MS);
+        assert_eq!(
+            todo_view.rows[0].start_waiting,
+            Some(FfiTaskStartWaiting {
+                code: "instance.default_seed_in_flight".to_owned(),
+                message: "Refreshing.".to_owned(),
+                since: Some(stamp.to_owned()),
+                position: Some(1),
+            })
+        );
+
+        // 104: List saw blocked backlog (stale move_to_todo stripped); detail saw readiness restored.
+        let backlog_view = phone_tasks_view(phone, FfiTaskLane::Backlog, String::new(), NOW_MS);
+        assert_eq!(
+            backlog_view.rows[0].todo_readiness,
+            Some(FfiTaskTodoReadiness {
+                ready: false,
+                issues: vec![FfiTaskReadinessIssue {
+                    code: "tasks.brief_invalid".to_owned(),
+                    message: "Missing section.".to_owned(),
+                }],
+            })
+        );
+        assert_eq!(
+            backlog_view.rows[0]
+                .hub
+                .as_ref()
+                .expect("hub")
+                .available_actions,
+            vec![FfiTaskAction::Cancel]
+        );
+        assert_eq!(
+            detail_104.summary.todo_readiness,
+            Some(FfiTaskTodoReadiness {
+                ready: true,
+                issues: Vec::new(),
+            })
+        );
+        assert_eq!(
+            detail_104
+                .summary
+                .hub
+                .as_ref()
+                .expect("hub")
+                .available_actions,
+            vec![FfiTaskAction::MoveToTodo, FfiTaskAction::Cancel]
         );
     }
 }

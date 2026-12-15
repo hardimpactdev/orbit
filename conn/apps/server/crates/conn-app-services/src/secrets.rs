@@ -834,10 +834,7 @@ fn sweep_files(dir: &Path, now: i64) -> Result<(), SecretError> {
         let name = entry.file_name().to_string_lossy().into_owned();
         let suffix = name
             .strip_suffix(".partial")
-            .or_else(|| {
-                let (prefix, pid) = name.split_once(".tmp-")?;
-                (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then_some(prefix)
-            })
+            .or_else(|| conn_support::fs::strip_atomic_temp_suffix(&name))
             .unwrap_or(&name);
         if !is_ref_id(suffix) {
             continue;
@@ -1430,41 +1427,80 @@ mod tests {
         let files_dir = dir.0.join("secrets").join("files");
         std::fs::create_dir_all(&files_dir).expect("create files dir");
 
-        let tmp_file = files_dir.join("0123456789abcdef0123456789abcdef.tmp-4242");
+        let legacy_pid_tmp = files_dir.join("0123456789abcdef0123456789abcdef.tmp-4242");
+        let updated_uuid_tmp = files_dir.join(format!(
+            "fedcba9876543210fedcba9876543210.tmp-{}",
+            conn_support::uuid_v4()
+        ));
+        let legacy_partial = files_dir.join("abcdef0123456789abcdef0123456789.partial");
         let keep_file = files_dir.join("not-a-secret-file.txt");
-        std::fs::write(&tmp_file, b"orphaned-secret").expect("write tmp file");
+        let keep_malformed = files_dir.join("0123456789abcdef0123456789abcdef.tmp-not-valid");
+        std::fs::write(&legacy_pid_tmp, b"synthetic-orphaned-legacy")
+            .expect("write legacy pid tmp file");
+        std::fs::write(&updated_uuid_tmp, b"synthetic-orphaned-updated")
+            .expect("write updated uuid tmp file");
+        std::fs::write(&legacy_partial, b"synthetic-orphaned-partial")
+            .expect("write legacy partial file");
         std::fs::write(&keep_file, b"keep-me").expect("write keep file");
+        std::fs::write(&keep_malformed, b"keep-malformed").expect("write malformed file");
 
-        // Advance clock past TTL_MS relative to current system time so the newly written file is expired.
         let now_ms = i64::try_from(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("epoch")
                 .as_millis(),
         )
-        .expect("now_ms")
-            + TTL_MS
-            + 60_000;
-        let clock = Arc::new(TestClock::new(now_ms));
+        .expect("now_ms");
 
         let app = AppHandle::boot_with_options(&dir.0, None, None)
             .await
             .expect("boot app");
-        let engine = Arc::new(TestEngine {
+        let engine: Arc<dyn conn_engine::Engine> = Arc::new(TestEngine {
             records: std::sync::Mutex::new(json!({})),
             fail_record: false,
         });
-        let secrets = SecretRequests::new(app.clone(), &dir.0, engine, clock);
 
-        secrets.sweep().await.expect("sweep");
+        // Before TTL expires, fresh abandoned temp files stay intact.
+        let fresh_secrets = SecretRequests::new(
+            app.clone(),
+            &dir.0,
+            Arc::clone(&engine),
+            Arc::new(TestClock::new(now_ms)),
+        );
+        fresh_secrets.sweep().await.expect("pre-ttl sweep");
+        assert!(
+            legacy_pid_tmp.exists() && updated_uuid_tmp.exists() && legacy_partial.exists(),
+            "abandoned temp files must not be swept before TTL"
+        );
+
+        // Advance clock past TTL_MS so abandoned files from both existing and updated versions expire.
+        let expired_secrets = SecretRequests::new(
+            app.clone(),
+            &dir.0,
+            engine,
+            Arc::new(TestClock::new(now_ms + TTL_MS + 60_000)),
+        );
+        expired_secrets.sweep().await.expect("post-ttl sweep");
 
         assert!(
-            !tmp_file.exists(),
+            !legacy_pid_tmp.exists(),
             "abandoned write_private .tmp-<pid> file must be swept after TTL"
+        );
+        assert!(
+            !updated_uuid_tmp.exists(),
+            "abandoned write_private .tmp-<uuid> file must be swept after TTL"
+        );
+        assert!(
+            !legacy_partial.exists(),
+            "abandoned .partial file must be swept after TTL"
         );
         assert!(
             keep_file.exists(),
             "unrelated file must not be touched by sweeper"
+        );
+        assert!(
+            keep_malformed.exists(),
+            "malformed .tmp- file must not be touched by sweeper"
         );
 
         app.shutdown().await;

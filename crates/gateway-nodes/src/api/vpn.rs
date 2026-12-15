@@ -102,6 +102,23 @@ async fn update(state: Inject<AppState>, body: Bytes) -> ApiResult<Response> {
         return Err(ApiError::validation("domain", "Use a lowercase DNS name."));
     }
     let claim = vpn::claim(&state).await;
+    // Keep provider I/O outside the SQLite transaction. The hub claim serializes
+    // endpoint changes and enrollment in a policy that depends on this path.
+    if (patch.endpoint.is_some() || patch.listen_port.is_some())
+        && let Some(current) = store::settings().await?
+    {
+        let endpoint = patch.endpoint.as_ref().unwrap_or(&current.endpoint);
+        let port = patch.listen_port.unwrap_or(current.listen_port);
+        if endpoint != &current.endpoint || port != current.listen_port {
+            for slug in crate::db::extensions::enabled().await? {
+                if let Some(extension) = crate::extensions::registry().find(&slug) {
+                    extension
+                        .prepare_vpn_endpoint(endpoint.as_deref(), port)
+                        .await?;
+                }
+            }
+        }
+    }
     transaction(async || {
         let mut next = match store::settings().await? {
             Some(current) => current,

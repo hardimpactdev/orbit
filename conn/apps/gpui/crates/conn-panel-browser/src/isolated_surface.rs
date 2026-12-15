@@ -92,6 +92,13 @@ pub enum SurfaceEvent {
 
 type DocumentStartHook = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+#[derive(Clone)]
+struct PanelSurface {
+    id: String,
+    label: String,
+    state: annotator_surfaces::SurfaceState,
+}
+
 pub struct IsolatedSurface {
     tokens: Tokens,
     ax_id: SharedString,
@@ -111,8 +118,7 @@ pub struct IsolatedSurface {
     #[cfg(any(test, feature = "test-support"))]
     sent_pointer: Vec<(&'static str, i32, i32)>,
     view: Rc<RefCell<Option<BrowserView>>>,
-    /// Optional Annotator surface identity `(id, label)` published while this surface is visible.
-    annotator_surface: Option<(String, String)>,
+    annotator_surface: Option<PanelSurface>,
     /// Cached CDP hit-tester for the live `BrowserView`.
     hit_tester: Rc<RefCell<Option<Arc<dyn SurfaceHitTester>>>>,
     rendered_frame: Option<(u64, Arc<RenderImage>)>,
@@ -149,8 +155,8 @@ impl fmt::Debug for IsolatedSurface {
 impl Drop for IsolatedSurface {
     fn drop(&mut self) {
         self.hit_tester.borrow_mut().take();
-        if let Some((surface_id, _)) = &self.annotator_surface {
-            annotator_surfaces::remove(surface_id);
+        if let Some(surface) = &self.annotator_surface {
+            annotator_surfaces::remove(&surface.id);
         }
     }
 }
@@ -269,8 +275,8 @@ impl IsolatedSurface {
         // or its card unmounted) frees its last frame from the window atlas here.
         cx.on_release(|this: &mut Self, cx| {
             this.hit_tester.borrow_mut().take();
-            if let Some((surface_id, _)) = &this.annotator_surface {
-                annotator_surfaces::remove(surface_id);
+            if let Some(surface) = &this.annotator_surface {
+                annotator_surfaces::remove(&surface.id);
             }
             if let Some((_, image)) = this.rendered_frame.take() {
                 cx.defer(move |cx| cx.drop_image(image, None));
@@ -333,8 +339,8 @@ impl IsolatedSurface {
         };
         cx.on_release(|this: &mut Self, cx| {
             this.hit_tester.borrow_mut().take();
-            if let Some((surface_id, _)) = &this.annotator_surface {
-                annotator_surfaces::remove(surface_id);
+            if let Some(surface) = &this.annotator_surface {
+                annotator_surfaces::remove(&surface.id);
             }
             if let Some((_, image)) = this.rendered_frame.take() {
                 cx.defer(move |cx| cx.drop_image(image, None));
@@ -345,15 +351,24 @@ impl IsolatedSurface {
         surface
     }
 
-    /// Publishes this surface's live CEF viewport to Annotator under `(id, label)` while visible.
-    pub fn set_annotator_surface(&mut self, id: impl Into<String>, label: impl Into<String>) {
-        let next_id = id.into();
-        if let Some((prev_id, _)) = &self.annotator_surface
-            && *prev_id != next_id
-        {
-            annotator_surfaces::remove(prev_id);
+    pub(crate) fn set_annotator_surface(
+        &mut self,
+        id: String,
+        label: String,
+        state: annotator_surfaces::SurfaceState,
+    ) {
+        if let Some(previous) = &self.annotator_surface {
+            annotator_surfaces::remove(&previous.id);
         }
-        self.annotator_surface = Some((next_id, label.into()));
+        self.annotator_surface = Some(PanelSurface { id, label, state });
+    }
+
+    /// The same Web Panel can change serving tabs without loading another document.
+    pub(crate) fn invalidate_annotator(&self, cx: &mut Context<'_, Self>) {
+        if let Some(surface) = &self.annotator_surface {
+            surface.state.invalidate();
+            cx.notify();
+        }
     }
 
     /// Returns a clone of the live CEF CDP handle once the offscreen view has been created.
@@ -450,8 +465,8 @@ impl IsolatedSurface {
             self.start_runtime(cx);
         } else {
             apply_hidden(&self.view, &self.applied_hidden, true);
-            if let Some((surface_id, _)) = &self.annotator_surface {
-                annotator_surfaces::remove(surface_id);
+            if let Some(surface) = &self.annotator_surface {
+                annotator_surfaces::remove(&surface.id);
             }
         }
         cx.notify();
@@ -579,6 +594,10 @@ impl IsolatedSurface {
         let prefix = self.prefix.clone();
         let view_slot = self.view.clone();
         let hit_tester_slot = self.hit_tester.clone();
+        let annotator = self
+            .annotator_surface
+            .as_ref()
+            .map(|surface| surface.state.clone());
         let creating_flag = self.creating_view.clone();
         let last_bounds = self.last_bounds.clone();
         let last_scale = self.last_scale.clone();
@@ -635,16 +654,26 @@ impl IsolatedSurface {
                         });
                         browser_view.set_navigation_origin(navigation_origin);
                         let address_tx = event_tx.clone();
+                        let address = annotator.clone();
                         browser_view.on_address_change(move |url| {
+                            if let Some(state) = &address {
+                                state.address_changed(url);
+                            }
                             let _ = address_tx.try_send(SurfaceEvent::AddressChanged {
                                 url: url.to_owned(),
                             });
                         });
                     }
+                    if let Some(state) = annotator.clone() {
+                        browser_view.on_load_start(move |url| state.load_started(url));
+                    }
                     if let Some(hook) = document_start_script.borrow().clone() {
                         browser_view.on_document_start(move |url| hook(url));
                     }
                     browser_view.on_load_end(move |url, _status| {
+                        if let Some(state) = &annotator {
+                            state.address_changed(url);
+                        }
                         let _ = event_tx.try_send(SurfaceEvent::PageLoaded {
                             url: url.to_owned(),
                         });
@@ -1022,22 +1051,21 @@ impl Render for IsolatedSurface {
                     surface.update(cx, |surface, cx| surface.maybe_create_view_deferred(cx));
                 }
 
-                if let Some((surface_id, surface_label)) = annotator_surface.as_ref() {
+                if let Some(surface) = annotator_surface.as_ref() {
                     if usable && visible.get() {
-                        if let Some(tester) = hit_tester_for_prepaint.borrow().as_ref()
-                            && let Some((window_id, global_frame)) =
-                                annotator_surfaces::window_surface_frame(window, bounds)
-                        {
-                            annotator_surfaces::upsert(
-                                surface_id,
-                                Some(surface_label.as_str()),
-                                window_id,
-                                global_frame,
+                        if let Some(tester) = hit_tester_for_prepaint.borrow().as_ref() {
+                            annotator_surfaces::register(
+                                &surface.id,
+                                &surface.label,
+                                &surface.state,
                                 tester,
+                                window,
+                                bounds,
+                                cx,
                             );
                         }
                     } else {
-                        annotator_surfaces::remove(surface_id);
+                        annotator_surfaces::remove(&surface.id);
                     }
                 }
                 window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal)

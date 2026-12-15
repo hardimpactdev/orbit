@@ -2,16 +2,16 @@ mod assets;
 
 pub use assets::{Binary, Download, Platform};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use laravel::http::client::reqwest::Method;
 
 use super::checks::{RequiredCheckState, check_runs, valid_check_name, valid_sha};
-use super::repository::{
-    Commit, FirstParents, first_parents, repository_installation, repository_read_token,
+use super::repository::{CANDIDATES, Commit, repository_installation, repository_read_token};
+use super::{
+    Credentials, GitHubError, PAGE_SIZE, PAGES, Repository, Result, ok_json, request, send,
 };
-use super::{Credentials, GitHubError, PAGE_SIZE, Repository, Result, ok_json, request, send};
 
 pub const DEFAULT_REPOSITORY: &str = "hardimpactdev/orbit";
 pub const DEFAULT_CHECK: &str = "Required checks";
@@ -51,7 +51,7 @@ impl Settings {
     ) -> Result<Inspection> {
         Source::open(self, api)
             .await?
-            .inspect(deployed, failed)
+            .inspect(Binary::Gateway, Some(deployed), failed)
             .await
     }
 
@@ -66,30 +66,15 @@ impl Settings {
         api: &str,
         previous: Option<&str>,
     ) -> Result<Option<String>> {
-        let source = &Source::open(self, api).await?;
-        let commits = source.commits().await?;
-        let builds = assets::Builds::open(self, api, source.token.clone()).await?;
-        let has_agent = |sha: &str| builds.contains(Binary::Agent(Platform::LinuxX86_64), sha);
-        let passed = |sha: String| async move { source.passed(&sha).await };
-        if let Some(previous) = previous {
-            Ok(newest_green(
-                &commits,
+        Ok(Source::open(self, api)
+            .await?
+            .inspect(
+                Binary::Agent(Platform::LinuxX86_64),
                 previous,
                 &HashSet::new(),
-                has_agent,
-                passed,
-                |sha| async move { source.descends_from(&sha, previous).await },
             )
             .await?
             .green)
-        } else {
-            first_green(
-                release_candidates(&commits, "")?.candidates,
-                has_agent,
-                passed,
-            )
-            .await
-        }
     }
 
     pub async fn manual_is_older(&self, api: &str, target: &str, current: &str) -> Result<bool> {
@@ -98,7 +83,7 @@ impl Settings {
             return Ok(true);
         }
         Ok(source
-            .inspect(target, &HashSet::new())
+            .inspect(Binary::Gateway, Some(target), &HashSet::new())
             .await?
             .green
             .is_some())
@@ -133,28 +118,31 @@ impl<'a> Source<'a> {
         })
     }
 
-    async fn commits(&self) -> Result<Vec<Commit>> {
+    async fn commits(&self, start: &str) -> Result<Vec<Commit>> {
         let path = format!("{}/commits", self.settings.repository.path());
         let reply = send(
             request(Method::GET, self.api, &path)
                 .token(&self.token)
-                .query([("sha", format!("refs/heads/{BRANCH}"))])
+                .query([("sha", start)])
                 .query([("per_page", PAGE_SIZE)]),
         )
         .await?;
         serde_json::from_value(ok_json(&reply)?).map_err(|_| GitHubError::Unavailable)
     }
 
-    async fn inspect(&self, deployed: &str, failed: &HashSet<String>) -> Result<Inspection> {
-        let commits = self.commits().await?;
-        let builds = &assets::Builds::open(self.settings, self.api, self.token.clone()).await?;
+    async fn inspect(
+        &self,
+        binary: Binary,
+        deployed: Option<&str>,
+        failed: &HashSet<String>,
+    ) -> Result<Inspection> {
+        let builds = assets::Builds::open(self.settings, self.api, self.token.clone()).await?;
         newest_green(
-            &commits,
+            |start| async move { self.commits(&start).await },
             deployed,
-            failed,
-            |sha| builds.contains(Binary::Gateway, sha),
+            |sha| !failed.contains(sha) && builds.contains(binary, sha),
             |sha| async move { self.passed(&sha).await },
-            |sha| async move { self.descends_from(&sha, deployed).await },
+            |sha, base| async move { self.descends_from(&sha, &base).await },
         )
         .await
     }
@@ -206,64 +194,77 @@ pub struct Inspection {
     pub green: Option<String>,
 }
 
-/// First-parent candidates come from main. A separate comparison proves strict descent
-/// from the live commit, which may be older than the page or a manually deployed side commit.
-async fn newest_green<P, D>(
-    commits: &[Commit],
-    deployed: &str,
-    failed: &HashSet<String>,
-    has_artifact: impl Fn(&str) -> bool,
-    passed: impl FnMut(String) -> P,
-    descends: impl FnOnce(String) -> D,
+/// GitHub includes merged branches in commit listings. Follow links, restarting each
+/// page at the missing first parent so neither side commits nor a moving main change the walk.
+async fn newest_green<C, P, D>(
+    mut page: impl FnMut(String) -> C,
+    deployed: Option<&str>,
+    eligible: impl Fn(&str) -> bool,
+    mut passed: impl FnMut(String) -> P,
+    descends: impl FnOnce(String, String) -> D,
 ) -> Result<Inspection>
 where
+    C: Future<Output = Result<Vec<Commit>>> + Send,
     P: Future<Output = Result<bool>> + Send,
     D: Future<Output = Result<bool>> + Send,
 {
-    let walk = release_candidates(commits, deployed)?;
-    let green = match first_green(
-        walk.candidates,
-        |sha| !failed.contains(sha) && has_artifact(sha),
-        passed,
-    )
-    .await?
-    {
-        Some(sha) if descends(sha.clone()).await? => Some(sha),
-        _ => None,
-    };
-    Ok(Inspection {
-        head: walk.head.into(),
-        green,
-    })
-}
-
-fn release_candidates<'a>(commits: &'a [Commit], base: &str) -> Result<FirstParents<'a>> {
+    let mut rows = page(format!("refs/heads/{BRANCH}")).await?;
+    let head = rows.first().ok_or(GitHubError::Unavailable)?.sha.clone();
+    let mut at = head.clone();
+    let mut inspection = Inspection { head, green: None };
     let mut seen = HashSet::new();
-    for commit in commits {
-        if !valid_sha(&commit.sha)
-            || commit.parents.iter().any(|parent| !valid_sha(&parent.sha))
-            || !seen.insert(commit.sha.as_str())
-        {
+    let mut checks = 0;
+    for number in 1..=PAGES {
+        if rows.len() > PAGE_SIZE || rows.first().is_none_or(|row| row.sha != at) {
             return Err(GitHubError::Unavailable);
         }
-    }
-    first_parents(commits, base).ok_or(GitHubError::Unavailable)
-}
-
-async fn first_green<P>(
-    candidates: Vec<&Commit>,
-    has_artifact: impl Fn(&str) -> bool,
-    mut passed: impl FnMut(String) -> P,
-) -> Result<Option<String>>
-where
-    P: Future<Output = Result<bool>> + Send,
-{
-    for commit in candidates {
-        if has_artifact(&commit.sha) && passed(commit.sha.clone()).await? {
-            return Ok(Some(commit.sha.clone()));
+        let mut parents = HashMap::new();
+        for row in rows {
+            if !valid_sha(&row.sha)
+                || row.parents.iter().any(|parent| !valid_sha(&parent.sha))
+                || parents
+                    .insert(row.sha, row.parents.into_iter().next())
+                    .is_some()
+            {
+                return Err(GitHubError::Unavailable);
+            }
         }
+        while let Some(parent) = parents.remove(&at) {
+            if deployed == Some(&at) {
+                return Ok(inspection);
+            }
+            if !seen.insert(at.clone()) {
+                return Err(GitHubError::Unavailable);
+            }
+            // The publisher retains 20 builds per binary. Unbuilt commits cost no checks.
+            if eligible(&at) {
+                if passed(at.clone()).await? {
+                    // A side deployment may be absent from these pages. If the newest
+                    // green commit doesn't descend from it, no earlier ancestor can.
+                    if let Some(base) = deployed
+                        && !descends(at.clone(), base.into()).await?
+                    {
+                        return Ok(inspection);
+                    }
+                    inspection.green = Some(at);
+                    return Ok(inspection);
+                }
+                checks += 1;
+                if checks == CANDIDATES {
+                    return Ok(inspection);
+                }
+            }
+            let Some(parent) = parent else {
+                return Ok(inspection);
+            };
+            at = parent.sha;
+        }
+        if deployed == Some(&at) || number == PAGES {
+            break;
+        }
+        rows = page(at.clone()).await?;
     }
-    Ok(None)
+    Ok(inspection)
 }
 
 #[cfg(test)]
@@ -277,71 +278,142 @@ mod tests {
     const GREEN: &str = "4444444444444444444444444444444444444444";
     const DEPLOYED: &str = "5555555555555555555555555555555555555555";
 
+    fn commit(sha: &str, parents: &[&str]) -> Commit {
+        Commit {
+            sha: sha.into(),
+            parents: parents
+                .iter()
+                .map(|sha| Parent { sha: (*sha).into() })
+                .collect(),
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn selective_agent_build_survives_27_unbuilt_first_parents() {
+        use axum::{Json, Router, extract::Query, routing::get};
+        use laravel::http::client;
+        use serde_json::json;
+
+        // Both builds span asset pages. Only the Gateway has another (excluded) build at HEAD.
+        let assets = async |Query(query): Query<HashMap<String, usize>>| {
+            let agent = format!("orbit-agent-{GREEN}-linux-x86_64.tar.gz");
+            let gateway = format!("orbit-gateway-{GREEN}-linux-x86_64");
+            let excluded = format!("orbit-gateway-{HEAD}-linux-x86_64");
+            let names = match query["page"] {
+                1 => {
+                    let mut names: Vec<_> = (0..96).map(|i| format!("other-{i}")).collect();
+                    names.extend([agent, gateway, format!("{excluded}.sha256"), excluded]);
+                    names
+                }
+                2 => vec![format!("{agent}.sha256"), format!("{gateway}.sha256")],
+                _ => panic!("unexpected asset page"),
+            };
+            Json(names.into_iter().enumerate().map(|(i, name)| json!({
+                "name": name, "id": query["page"] * 100 + i, "size": 1, "state": "uploaded"
+            })).collect::<Vec<_>>())
+        };
+        let routes = Router::new()
+            .route(
+                "/repos/a/shop/releases/tags/builds-main",
+                get(async || Json(json!({"id": 5}))),
+            )
+            .route("/repos/a/shop/releases/5/assets", get(assets));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let mut history = vec![json!({"sha": GREEN, "parents": [{"sha": DEPLOYED}]})];
+        for i in 0..27 {
+            let sha = if i == 26 {
+                HEAD.into()
+            } else {
+                format!("{i:040x}")
+            };
+            history.push(json!({"sha": sha, "parents": [{"sha": history[i]["sha"]}]}));
+        }
+        history.reverse();
+        let http = client::fake()
+            .with("*/repos/a/shop/commits?*", json!(history))
+            .with(&format!("*/commits/{GREEN}/check-runs?*"), json!({
+                "total_count": 1, "check_runs": [{"name": DEFAULT_CHECK, "app": {"slug": "github-actions"},
+                    "head_sha": GREEN, "status": "completed", "conclusion": "success"}]
+            }))
+            .with(&format!("*/compare/{DEPLOYED}...{GREEN}?*"), json!({
+                "base_commit": {"sha": DEPLOYED}, "merge_base_commit": {"sha": DEPLOYED}, "status": "ahead"
+            }))
+            .prevent_stray_requests();
+        let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+        let source = Source {
+            settings: &settings,
+            api: &api,
+            token: "fixture".into(),
+        };
+        for (binary, failed) in [
+            (Binary::Agent(Platform::LinuxX86_64), HashSet::new()),
+            (Binary::Gateway, HashSet::from([HEAD.into()])),
+        ] {
+            let result = source
+                .inspect(binary, Some(DEPLOYED), &failed)
+                .await
+                .unwrap();
+            assert_eq!(result.head, HEAD);
+            assert_eq!(result.green.as_deref(), Some(GREEN));
+        }
+        http.assert_sent_count(6); // One history, check and comparison request per binary.
+    }
+
     #[tokio::test]
     async fn agent_release_skips_side_commits_missing_builds_and_failed_checks() {
-        let commits = [
-            Commit {
-                sha: HEAD.into(),
-                parents: vec![Parent { sha: FAILED.into() }, Parent { sha: SIDE.into() }],
-            },
-            Commit {
-                sha: SIDE.into(),
-                parents: vec![],
-            },
-            Commit {
-                sha: FAILED.into(),
-                parents: vec![Parent { sha: GREEN.into() }],
-            },
-            Commit {
-                sha: GREEN.into(),
-                parents: vec![],
-            },
-        ];
         let mut checked = Vec::new();
-        let result = first_green(
-            release_candidates(&commits, "").unwrap().candidates,
+        let result = newest_green(
+            async |start| match start.as_str() {
+                "refs/heads/main" => Ok(vec![
+                    commit(HEAD, &[FAILED, SIDE]),
+                    commit(SIDE, &[GREEN]),
+                    commit(GREEN, &[]),
+                ]),
+                FAILED => Ok(vec![commit(FAILED, &[GREEN]), commit(GREEN, &[])]),
+                _ => panic!("unexpected page {start}"),
+            },
+            None,
             |sha| sha != HEAD,
             |sha| {
                 let passed = sha != FAILED;
                 checked.push(sha);
                 std::future::ready(Ok(passed))
             },
+            async |_, _| panic!("no previous agent"),
         )
         .await
         .unwrap();
-        assert_eq!(result.as_deref(), Some(GREEN));
+        assert_eq!(result.head, HEAD);
+        assert_eq!(result.green.as_deref(), Some(GREEN));
         assert_eq!(checked, [FAILED, GREEN]);
     }
 
     #[tokio::test]
     async fn selects_the_newest_green_first_parent_descendant() {
-        let commit = |sha: &str, parents: &[&str]| Commit {
-            sha: sha.to_owned(),
-            parents: parents
-                .iter()
-                .map(|sha| Parent { sha: (*sha).into() })
-                .collect(),
-        };
-        let commits = [
-            commit(HEAD, &[FAILED, SIDE]),
-            commit(SIDE, &[DEPLOYED]),
-            commit(FAILED, &[GREEN]),
-            commit(GREEN, &[DEPLOYED]),
-            commit(DEPLOYED, &[]),
-        ];
         for (ancestry, expected) in [(true, Some(GREEN)), (false, None)] {
             let mut checked = Vec::new();
             let green = newest_green(
-                &commits,
-                DEPLOYED,
-                &HashSet::from([FAILED.into()]),
-                |sha| sha != HEAD,
+                async |_| {
+                    Ok(vec![
+                        commit(HEAD, &[FAILED, SIDE]),
+                        commit(SIDE, &[DEPLOYED]),
+                        commit(GREEN, &[DEPLOYED]),
+                        commit(FAILED, &[GREEN]),
+                        commit(DEPLOYED, &[]),
+                    ])
+                },
+                Some(DEPLOYED),
+                |sha| sha != HEAD && sha != FAILED,
                 |sha| {
                     checked.push(sha);
                     std::future::ready(Ok(true))
                 },
-                |sha| async move {
+                async |sha, base| {
                     assert_eq!(sha, GREEN);
+                    assert_eq!(base, DEPLOYED);
                     Ok(ancestry)
                 },
             )
@@ -354,24 +426,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn release_lookups_bound_pages_and_checks_independently() {
+        for published in [true, false] {
+            let mut pages = 0;
+            let mut checked = 0;
+            let selection = newest_green(
+                |_| {
+                    let start = pages * PAGE_SIZE;
+                    pages += 1;
+                    std::future::ready(Ok((start..start + PAGE_SIZE)
+                        .map(|i| commit(&format!("{i:040x}"), &[&format!("{:040x}", i + 1)]))
+                        .collect()))
+                },
+                None,
+                |_| published,
+                |_| {
+                    checked += 1;
+                    std::future::ready(Ok(false))
+                },
+                async |_, _| panic!("no green commit"),
+            )
+            .await
+            .unwrap();
+            assert!(selection.green.is_none());
+            assert_eq!(pages, if published { 1 } else { PAGES });
+            assert_eq!(checked, if published { CANDIDATES } else { 0 });
+        }
+    }
+
+    #[tokio::test]
     async fn stops_at_the_serving_commit_even_when_an_older_commit_is_green() {
-        let commits = [
-            Commit {
-                sha: DEPLOYED.into(),
-                parents: vec![Parent { sha: GREEN.into() }],
-            },
-            Commit {
-                sha: GREEN.into(),
-                parents: vec![],
-            },
-        ];
         let selection = newest_green(
-            &commits,
-            DEPLOYED,
-            &HashSet::new(),
+            async |_| Ok(vec![commit(DEPLOYED, &[GREEN]), commit(GREEN, &[])]),
+            Some(DEPLOYED),
             |_| panic!("no artifact should be checked"),
-            |_| async { panic!("no commit should be checked") },
-            |_| async { panic!("no commit should be compared") },
+            async |_| panic!("no commit should be checked"),
+            async |_, _| panic!("no commit should be compared"),
         )
         .await
         .unwrap();

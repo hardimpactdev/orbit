@@ -484,4 +484,75 @@ mod tests {
         assert!(!valid_name(""));
         assert_eq!(normalize("Docs.Example.COM."), "docs.example.com");
     }
+
+    #[test]
+    fn ordinary_host_named_gateway_cannot_be_mistaken_for_a_role_derived_answer() {
+        // Negative control: an ordinary role-less host literally named `gateway` under domain `orbit`
+        // produces `gateway.orbit` solely from its ordinary `<node>.<domain>` record.
+        let masked = build(&Facts {
+            domain: "orbit".into(),
+            nodes: vec![
+                node("gateway", "10.44.0.7", &[]),
+                node("vpn", "10.44.0.1", &[("vpn", "active")]),
+                node("services", "10.44.0.20", &[("websocket", "active")]),
+            ],
+            ..Facts::default()
+        });
+        assert_eq!(masked.records["gateway.orbit"], ip("10.44.0.7"));
+        assert_eq!(masked.records["reverb.orbit"], ip("10.44.0.20"));
+
+        // With a distinct domain (`mesh`) and distinct host name, ordinary host answers (`<node>.mesh`)
+        // stay separate from role-derived platform answers (`reverb.orbit`, `gateway.orbit`), and an
+        // ordinary role-less host emits no role-derived `gateway.orbit`.
+        let split = build(&Facts {
+            domain: "mesh".into(),
+            nodes: vec![
+                node("gateway", "10.44.0.7", &[]),
+                node("control-host", "10.44.0.8", &[]),
+                node("vpn", "10.44.0.1", &[("vpn", "active")]),
+                node("services", "10.44.0.20", &[("websocket", "active")]),
+                node("beast", "10.44.0.5", &[("app-dev", "active")]),
+            ],
+            clusters: vec![ClusterAnswer {
+                cluster_id: 1,
+                tld: Some("lab".into()),
+                names: vec!["app.internal".into()],
+                router_address: ip("10.44.0.20"),
+                router_lan: Some(ip("192.168.6.20")),
+                lan_members: vec!["beast".into(), "unregistered".into()],
+            }],
+            ..Facts::default()
+        });
+        assert_eq!(split.records["gateway.mesh"], ip("10.44.0.7"));
+        assert_eq!(split.records["control-host.mesh"], ip("10.44.0.8"));
+        assert_eq!(split.records["vpn.mesh"], ip("10.44.0.1"));
+        assert_eq!(split.records["services.mesh"], ip("10.44.0.20"));
+        assert_eq!(split.records["beast.mesh"], ip("10.44.0.5"));
+        assert_eq!(split.records["reverb.orbit"], ip("10.44.0.20"));
+        assert!(!split.records.contains_key("gateway.orbit"));
+        assert_eq!(split.suffixes["lab"], ip("10.44.0.20"));
+        assert_eq!(split.records["app.internal"], ip("10.44.0.20"));
+        assert_eq!(
+            split.overrides["beast"],
+            BTreeMap::from([
+                ("app.internal".to_string(), ip("192.168.6.20")),
+                ("lab".to_string(), ip("192.168.6.20")),
+            ])
+        );
+        assert_eq!(split.overrides.len(), 1);
+        assert!(!split.overrides.contains_key("unregistered"));
+
+        // When an explicit active `gateway` role exists, its role-derived `gateway.orbit` overrides
+        // even a colliding ordinary host record named `gateway` on domain `orbit`.
+        let explicit_role = build(&Facts {
+            domain: "orbit".into(),
+            nodes: vec![
+                node("gateway", "10.44.0.7", &[]),
+                node("control", "10.44.0.9", &[("gateway", "active")]),
+            ],
+            ..Facts::default()
+        });
+        assert_eq!(explicit_role.records["control.orbit"], ip("10.44.0.9"));
+        assert_eq!(explicit_role.records["gateway.orbit"], ip("10.44.0.9"));
+    }
 }

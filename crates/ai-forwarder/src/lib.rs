@@ -16,8 +16,12 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 pub use files::{
-    CODEX_CONFIG, CODEX_USER_CONFIG, CODEX_USER_DIR, LEGACY_MODEL_ENV, MODEL_ENV, codex_config,
-    model_files, without_obsolete_codex_provider,
+    CODEX_CONFIG, CODEX_USER_CONFIG, CODEX_USER_DIR, CONN_ANTIGRAVITY_API_KEY_SECRET,
+    CONN_ANTIGRAVITY_API_KEY_SECRET_FILE, CONN_SETTINGS_REDACTION_MARKER, ConnSettingsUpdate,
+    LEGACY_MODEL_ENV, MODEL_ENV, codex_config, conn_antigravity_secret_path,
+    conn_antigravity_uses_managed_key, conn_secrets_dir, conn_settings_path, conn_userdata_dir,
+    is_instance_container, is_orbit_placeholder, is_placeholder_for, model_files,
+    reconcile_conn_settings, without_obsolete_codex_provider,
 };
 pub use http::{Forwarder, container_environment, request_headers, response_headers};
 #[cfg(feature = "guard-store")]

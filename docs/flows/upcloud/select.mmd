@@ -1,0 +1,50 @@
+sequenceDiagram
+  %% command: upcloud:firewall:select
+  autonumber
+  participant C as HTTP / MCP
+  participant G as Gateway
+  participant D as Gateway records
+  participant U as UpCloud
+  alt First selection or change of transport
+    C->>G: Select with preview ID and explicit adoption for existing rules, enabled firewall or outbound drop
+    alt Access refused, disabled or malformed
+      G--xC: 403, 409 extension.disabled or 422 validation.failed
+    else Authorized
+      G->>G: Lock server and recompile against fresh host and provider state
+      alt Management off, changed preview, unconfirmed takeover or conflicting binding
+        G--xC: 409 upcloud.paused, upcloud.stale, upcloud.adoption_required or upcloud.bound
+      else Verified
+        G->>D: Consume preview and record ownership
+      end
+    end
+  else Startup, periodic check, Node or host rule change
+    G->>D: Skip disabled, paused and unselected Nodes
+    G->>G: Lock each selected server and verify the applied VPN endpoint and any staged transition
+  end
+  opt Verified owner with both switches on
+    opt Unconfirmed unrestricted or externally controlled allows
+      G->>D: Record pending rule IDs, exclude them and continue with verified policy
+    end
+    alt Read, host or identity check fails
+      G->>D: Record provider or plan error, leave host independent
+      G--xC: 502 upcloud.provider or 409 upcloud.vpn, upcloud.unsupported, upcloud.identity, upcloud.host or upcloud.unsafe
+    else Configuration matches
+      G->>D: Record API match, packet enforcement unverified
+    else Drift or first write
+      G->>D: Save recoverable policies or count identical failed retries, with hub tuples before operator rules
+      opt Ordered rules differ
+        G->>U: Recheck ownership and host policy, then replace complete protected chain
+        G->>U: Verify staged rules before activation
+      end
+      opt Verified rules and switch or defaults differ
+        G->>U: Recheck ownership and host policy, enable with inbound drop and outbound accept
+      end
+      alt Error, uncertain result or changed state
+        G->>D: Record failure and reread before any retry
+        G--xC: 502 upcloud.provider, 409 upcloud.staging or upcloud.paused
+      else Accepted
+        G->>D: Record changes and pending verification
+      end
+    end
+    G-->>C: 200 with separate provider status on successful selection
+  end

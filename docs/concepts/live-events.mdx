@@ -102,8 +102,8 @@ The Gateway reads each change's fixed JSON snapshot in the same database transac
 
 | Type | `id` | Fires when | `data` (fixed commit-time snapshot) |
 | --- | --- | --- | --- |
-| `node.created` | Node name | A node is registered. | `{ name, host, roles[] { role, status, created_at }, online, health, agent { state, since }, last_seen, version, created_at, platform }` |
-| `node.updated` | Node name | A node's metadata, keys, or roles change, or the node goes online or offline. | `{ name, host, roles[] { role, status, created_at }, online, health, agent { state, since }, last_seen, version, created_at, platform }` |
+| `node.created` | Node name | A node is registered. | `{ name, host, roles[] { role, status, created_at }, online, health, kernel, reboot_required, agent { state, since }, wireguard_ip, lan_ip, last_seen, version, created_at, platform }` |
+| `node.updated` | Node name | A node changes its metadata, keys, roles, liveness, kernel facts or reboot flag, or reports state after maintenance. | `{ name, host, roles[] { role, status, created_at }, online, health, kernel, reboot_required, agent { state, since }, wireguard_ip, lan_ip, last_seen, version, created_at, platform }` |
 | `node.deleted` | Node name | A node is removed. | `{ name }` |
 | `instance.created` | Instance ID | An Instance is created. | `{ id, project, project_id, node, name, status, branch, domain, url, container, kind, power, starting_commit, created_at, updated_at }` (no `.env` values) |
 | `instance.updated` | Instance ID | An Instance changes state or metadata. | `{ id, project, project_id, node, name, status, branch, domain, url, container, kind, power, starting_commit, created_at, updated_at }` (no `.env` values) |
@@ -123,6 +123,7 @@ The Gateway reads each change's fixed JSON snapshot in the same database transac
 
 Notes on specific families:
 
+- **Kernel status.** A change to the running release, installed image or security result triggers `node.updated`. A new sampling time alone sends no event. Treat missing or `null` [kernel status](/concepts/node-maintenance#kernel-status) as unknown. Read [`node:show`](/api/node/show) for current evidence because an event snapshot can go stale.
 - **Node rename.** After commit, the Gateway sends `node.deleted` for the old name and then `node.updated` for the new name. Remove the old entry before applying the new snapshot.
 - **Node liveness:** Operator nodes report `agent.state: "agentless"`, `agent.since: null`, and `health: "agentless"` in node snapshots. A routine heartbeat sends no event. `node.updated` fires once when a node comes online (a presence put) and once when it goes offline (15 seconds after its last put), and when its metadata, keys, or roles change. `last_seen` in the snapshot is the node's last presence put when the event was made; later heartbeats do not update it, so read [`node:show`](/api/node/show) for the current value.
 - **Tool observation:** Updating `updates_checked_at` on a no-op periodic check does not emit `tool.updated`. The event fires when `installed_version`, `display_name`, `available_version`, `needs_quit`, status, pin, intent, or the first-ever `updates_checked_at` changes.

@@ -7,12 +7,21 @@ struct FeedRow {
     let gap: CGFloat
     /// What the row draws from (`feedSignature`): it is measured and redrawn only when this changes.
     var signature: Int = 0
+    /// Timeline ids covered by this row. A fold can change its first member across pages.
+    var itemIds: [String] = []
     let content: @MainActor () -> AnyView
+}
+
+/// Offset from the readable top, independent of navigation bar height and rows above.
+struct FeedPosition: Codable, Equatable {
+    let rowId: String
+    let itemId: String
+    let offset: CGFloat
 }
 
 enum FeedScrollTarget: Equatable {
     case end
-    case item(String)
+    case item(FeedPosition)
 }
 
 struct FeedScrollRequest: Equatable {
@@ -34,12 +43,18 @@ final class FeedChrome {
 /// scrolls away and back keeps how it was.
 @MainActor @Observable
 final class FeedExpansion {
-    private var open: Set<String> = []
+    private var open: [String] = []
     /// A row's height changes with it: the feed measures the rows in view again.
     @ObservationIgnored var onToggle: () -> Void = {}
     func isOpen(_ key: String) -> Bool { open.contains(key) }
     func toggle(_ key: String) {
-        if open.remove(key) == nil { open.insert(key) }
+        if let index = open.firstIndex(of: key) {
+            open.remove(at: index)
+        } else {
+            // Keep recently expanded folds across page boundaries, with a fixed memory cost.
+            if open.count == 256 { open.removeFirst() }
+            open.append(key)
+        }
         onToggle()
     }
 }
@@ -77,7 +92,8 @@ struct ThreadFeedHost: UIViewControllerRepresentable {
     let chrome: FeedChrome
     let composer: AnyView
     let floating: AnyView
-    let onReachTop: () -> Void
+    let onPage: (_ newer: Bool) -> Void
+    let onPosition: (_ position: FeedPosition?, _ settled: Bool) -> Void
 
     func makeUIViewController(context: Context) -> ThreadFeedController {
         ThreadFeedController(chrome: chrome)
@@ -85,10 +101,11 @@ struct ThreadFeedHost: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: ThreadFeedController, context: Context) {
         controller.theme = context.environment.connTheme
-        controller.onReachTop = onReachTop
+        controller.onPage = onPage
+        controller.onPosition = onPosition
+        controller.reset(thread: threadId)
         controller.forceJump = forceJump
         controller.hasContent = hasContent
-        controller.reset(thread: threadId)
         controller.setBars(composer: composer, floating: floating)
         controller.update(rows: rows, bottomPadding: bottomPadding)
         controller.perform(scrollRequest)
@@ -116,16 +133,20 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     private let topEdge = UIView()
     private var thread: String?
     private var lastRequest: UUID?
-    /// An animated scroll the feed started (Jump, a settle at the end): the follow waits for it.
+    /// Programmatic offset corrections must not ask for a page in the opposite direction.
     private var programmatic = false
-    /// A drag up near the top asks for older history once the scroll settles.
-    private var reachTopArmed = false
+    private var applyingRows = false
     private var lastOffset: CGFloat = 0
+    private var requestedEdge: String?
+    private var pendingScroll: FeedScrollRequest?
     private let probe = ProcessInfo.processInfo.environment["CONN_FEED_PROBE"] != nil ? FeedProbeView() : nil
 
     var theme = ConnTheme.resolve(for: .dark)
-    var onReachTop: () -> Void = {}
-    var forceJump = false
+    var onPage: (Bool) -> Void = { _ in }
+    var onPosition: (FeedPosition?, Bool) -> Void = { _, _ in }
+    var forceJump = false {
+        didSet { if forceJump { pinned = false } }
+    }
     var hasContent = false
 
     /// Pinned to the end: growth keeps the end in view. A drag drops it at once; it comes back
@@ -252,6 +273,9 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         guard thread != id else { return }
         let first = thread == nil
         thread = id
+        requestedEdge = nil
+        pendingScroll = nil
+        lastRequest = nil
         guard !first else { return }
         pinned = true
         programmatic = false
@@ -274,6 +298,12 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
 
     func update(rows newRows: [FeedRow], bottomPadding: CGFloat) {
         loadViewIfNeeded()
+        applyingRows = true
+        defer {
+            applyingRows = false
+            lastOffset = collectionView.contentOffset.y
+        }
+        let anchor = pinned ? nil : captureAnchor()
         var seen = Set<String>()
         let unique = newRows.filter { seen.insert($0.id).inserted }
         // Only rows whose content changed are redrawn; the others keep their cells as they are.
@@ -281,13 +311,16 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         rows = Dictionary(unique.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let ids = unique.map(\.id)
         let items = unique.map { FeedLayout.Item(id: $0.id, gap: $0.gap) }
-        let anchor = pinned ? nil : captureAnchor()
         let paddingChanged = layout.bottomPadding != bottomPadding
         layout.bottomPadding = bottomPadding
 
         let orderChanged = ids != order
         // The cells' ids under the old order, before it changes.
         let live = liveIds().filter { changed.contains($0) }
+        if orderChanged {
+            measured = measured.filter { seen.contains($0.key) }
+            requestedEdge = nil
+        }
         order = ids
         let gapsChanged = layout.items != items
         layout.items = items
@@ -296,7 +329,8 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         for id in live {
             if let row = rows[id], let entry = measured[id] { measured[id] = (row.signature, entry.height) }
         }
-        measureNow(changed: changed)
+        // Old frame indices no longer describe the new order. Restore by id after the diff.
+        if !orderChanged || pinned { measureNow(changed: changed) }
         if orderChanged {
             var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
             snapshot.appendSections([0])
@@ -311,29 +345,65 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
                 dataSource.apply(snapshot, animatingDifferences: false)
             }
         }
-        if let anchor { restore(anchor) } else { collectionView.setNeedsLayout() }
+        if let anchor {
+            restore(anchor)
+            if let probe, orderChanged, let index = rowIndex(anchor), index < layout.frames.count {
+                let top = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
+                probe.pageChanges += 1
+                probe.maxDrift = max(probe.maxDrift, abs(layout.frames[index].minY - top - anchor.offset))
+            }
+        } else {
+            collectionView.setNeedsLayout()
+        }
         updateChrome()
-        DispatchQueue.main.async { [weak self] in self?.prefetchIfNearTop() }
+        if orderChanged && !pinned { scheduleMeasuring() }
     }
 
     func perform(_ request: FeedScrollRequest?) {
-        guard let request, request.id != lastRequest else { return }
+        guard let request else {
+            pendingScroll = nil
+            return
+        }
+        guard request.id != lastRequest else { return }
+        pendingScroll = request
+        performPendingScroll()
+    }
+
+    private func performPendingScroll() {
+        let cv = collectionView
+        guard let request = pendingScroll, cv.bounds.width > 0, cv.bounds.height > 0,
+              view.window != nil, hasContent else { return }
+        if case let .item(position) = request.target, rowIndex(position) == nil { return }
+        pendingScroll = nil
         lastRequest = request.id
         switch request.target {
         case .end:
-            scrollToEnd(animated: view.window != nil)
-        case let .item(id):
+            scrollToEnd()
+        case let .item(position):
             pinned = false
-            stopAnimation()
-            programmatic = false
-            for _ in 0..<3 {
-                collectionView.layoutIfNeeded()
-                guard let index = order.firstIndex(of: id), index < layout.frames.count else { return }
-                let target = clamp(layout.frames[index].minY - collectionView.adjustedContentInset.top - layout.topPadding)
-                if abs(collectionView.contentOffset.y - target) < 0.5 { break }
-                collectionView.contentOffset.y = target
+            programmatic = true
+            // A tall restored row may be much taller than its estimate.
+            if let index = rowIndex(position), let row = rows[order[index]] {
+                if measuredWidth != cv.bounds.width {
+                    measured.removeAll()
+                    measuredWidth = cv.bounds.width
+                }
+                measured[row.id] = (row.signature, measure(row))
+                layout.invalidateLayout()
             }
+            for _ in 0..<3 {
+                restore(position)
+                measureAhead()
+            }
+            programmatic = false
+            scheduleMeasuring()
+            updateChrome()
         }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        performPendingScroll()
     }
 
     // MARK: - Measuring
@@ -392,19 +462,9 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
             }
         }
         for id in changed where wanted.contains(id) || measured[id] != nil { wanted.insert(id) }
-        var deltaAbove: CGFloat = 0
-        let readTop = cv.contentOffset.y + cv.adjustedContentInset.top
-        for (index, id) in order.enumerated() where wanted.contains(id) && needsMeasure(id) {
+        for id in order where wanted.contains(id) && needsMeasure(id) {
             guard let row = rows[id] else { continue }
-            let old = measured[id]?.height ?? FeedLayout.estimate
-            let height = measure(row)
-            measured[id] = (row.signature, height)
-            if index < layout.frames.count, layout.frames[index].maxY <= readTop { deltaAbove += height - old }
-        }
-        if !pinned && deltaAbove != 0 {
-            layout.invalidateLayout()
-            cv.layoutIfNeeded()
-            cv.contentOffset.y += deltaAbove
+            measured[id] = (row.signature, measure(row))
         }
         scheduleMeasuring()
     }
@@ -423,7 +483,6 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     private func measureMore() {
         guard measuredWidth > 0 else { return }
         let cv = collectionView
-        let readTop = cv.contentOffset.y + cv.adjustedContentInset.top
         let center = cv.contentOffset.y + cv.bounds.height / 2
         let pending = order.enumerated().filter { needsMeasure($0.element) }
         guard !pending.isEmpty else { return }
@@ -432,21 +491,11 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
             let fb = b.offset < layout.frames.count ? abs(layout.frames[b.offset].midY - center) : .greatestFiniteMagnitude
             return fa < fb
         }.prefix(8)
-        var deltaAbove: CGFloat = 0
-        for (index, id) in nearest {
+        for (_, id) in nearest {
             guard let row = rows[id] else { continue }
-            let old = measured[id]?.height ?? FeedLayout.estimate
-            let height = measure(row)
-            measured[id] = (row.signature, height)
-            if index < layout.frames.count, layout.frames[index].maxY <= readTop { deltaAbove += height - old }
+            measured[id] = (row.signature, measure(row))
         }
-        layout.invalidateLayout()
-        if !followsEnd && deltaAbove != 0 {
-            cv.layoutIfNeeded()
-            cv.contentOffset.y += deltaAbove
-        } else {
-            cv.setNeedsLayout()
-        }
+        applyMeasurements()
         scheduleMeasuring()
     }
 
@@ -494,31 +543,35 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         min(max(y, -collectionView.adjustedContentInset.top), collectionView.maxOffsetY)
     }
 
-    private struct Anchor {
-        let id: String
-        let screenY: CGFloat
+    /// Prefer the actual cell. A split or merged fold can still contain the same item.
+    private func rowIndex(_ position: FeedPosition) -> Int? {
+        order.firstIndex(of: position.rowId) ?? order.firstIndex { rows[$0]?.itemIds.contains(position.itemId) == true }
     }
 
-    /// The first row in view and where it sits on screen.
-    private func captureAnchor() -> Anchor? {
+    private func captureAnchor() -> FeedPosition? {
         let cv = collectionView
         let top = cv.contentOffset.y + cv.adjustedContentInset.top
-        guard let index = layout.firstIndex(endingBelow: top), index < order.count else { return nil }
-        return Anchor(id: order[index], screenY: layout.frames[index].minY - cv.contentOffset.y)
+        guard let first = layout.firstIndex(endingBelow: top) else { return nil }
+        for index in first..<layout.frames.count where index < order.count {
+            let id = order[index]
+            guard let item = rows[id]?.itemIds.first else { continue }
+            return FeedPosition(rowId: id, itemId: item, offset: layout.frames[index].minY - top)
+        }
+        return nil
     }
 
     /// Puts the anchored row back where it was, so changes above it never move what is read.
-    private func restore(_ anchor: Anchor) {
+    private func restore(_ anchor: FeedPosition) {
         let cv = collectionView
         cv.layoutIfNeeded()
-        guard let index = order.firstIndex(of: anchor.id), index < layout.frames.count else { return }
-        let target = clamp(layout.frames[index].minY - anchor.screenY)
+        guard let index = rowIndex(anchor), index < layout.frames.count else { return }
+        let target = clamp(layout.frames[index].minY - cv.adjustedContentInset.top - anchor.offset)
         if abs(target - cv.contentOffset.y) > 0.5 { cv.contentOffset.y = target }
     }
 
     /// Jump to the end at once, as desktop does. The rows near the end are measured first, so the
     /// end is where it will stay; an animated scroll aimed at guessed heights ran past it.
-    private func scrollToEnd(animated _: Bool = false) {
+    private func scrollToEnd() {
         let cv = collectionView
         pinned = true
         programmatic = false
@@ -533,18 +586,22 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         updateChrome()
     }
 
-    private func stopAnimation() {}
-
     private func settle() {
         let distance = collectionView.maxOffsetY - collectionView.contentOffset.y
         // Within 24 pt of the end counts as the end, as before.
-        if distance <= 24 {
+        if !forceJump && distance <= 24 {
             pinned = true
             if distance > 0.5 { scrollToEnd() }
         }
-        if reachTopArmed {
-            reachTopArmed = false
-            onReachTop()
+        reportPosition(settled: true)
+        updateChrome()
+    }
+
+    private func reportPosition(settled: Bool) {
+        if pinned && !forceJump {
+            onPosition(nil, settled)
+        } else if let position = captureAnchor() {
+            onPosition(position, settled)
         }
     }
 
@@ -559,7 +616,8 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
             withAnimation(.smooth(duration: 0.35)) { chrome.showsJump = shows }
             if shows { probe?.jumpShows += 1 }
         }
-        probe?.report(cv, pinned: pinned, distance: distance, layout: layout, order: order)
+        probe?.report(cv, pinned: pinned, distance: distance, order: order, anchor: captureAnchor(),
+                      newer: forceJump, measured: measured.count)
     }
 
     @objc private func dismissKeyboard() {
@@ -600,19 +658,21 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         pinned = false
-        stopAnimation()
         programmatic = false
+        requestedEdge = nil
         lastOffset = scrollView.contentOffset.y
+        reportPosition(settled: false)
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !applyingRows, !programmatic else { return }
+        let movement = scrollView.contentOffset.y - lastOffset
         measureAhead()
-        prefetchIfNearTop()
         let y = scrollView.contentOffset.y
-        if scrollView.isDragging, y < lastOffset, y + scrollView.adjustedContentInset.top < 160 {
-            reachTopArmed = true
-        }
-        lastOffset = y
+        defer { lastOffset = y }
+        guard scrollView.isDragging || scrollView.isDecelerating else { return }
+        reportPosition(settled: false)
+        if movement != 0 { prefetch(newer: movement > 0) }
     }
 
     /// Rows within a screen and a half above or below the reader are measured before they come
@@ -622,36 +682,36 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         let screen = cv.bounds.height
         let top = cv.contentOffset.y - screen * 1.5
         let bottom = cv.contentOffset.y + screen * 2.5
-        let readTop = cv.contentOffset.y + cv.adjustedContentInset.top
-        var deltaAbove: CGFloat = 0
-        var any = false
+        var changed = false
         for (index, id) in order.enumerated() where index < layout.frames.count {
             let frame = layout.frames[index]
             guard frame.maxY >= top && frame.minY <= bottom, needsMeasure(id), let row = rows[id] else { continue }
-            let old = measured[id]?.height ?? FeedLayout.estimate
-            let height = measure(row)
-            measured[id] = (row.signature, height)
-            if frame.maxY <= readTop { deltaAbove += height - old }
-            any = true
+            measured[id] = (row.signature, measure(row))
+            changed = true
         }
-        guard any else { return }
-        layout.invalidateLayout()
-        if !followsEnd && deltaAbove != 0 {
-            cv.layoutIfNeeded()
-            cv.contentOffset.y += deltaAbove
-        }
+        if changed { applyMeasurements() }
     }
 
-    /// Older turns load well before the reader reaches the oldest row: within two and a half
-    /// screens of the top while the reader scrolls. Never on its own: a thread opens on its
-    /// newest turns and draws more only as the reader goes up. The screen around it ignores the
-    /// call while a page is on its way or none is left.
-    private func prefetchIfNearTop() {
+    /// Layout can clamp the old offset when a page shrinks. Recompute from the visible row
+    /// instead of adding a height delta to a potentially clamped value.
+    private func applyMeasurements() {
+        let anchor = followsEnd ? nil : captureAnchor()
+        let wasProgrammatic = programmatic
+        programmatic = true
+        layout.invalidateLayout()
+        if let anchor { restore(anchor) } else { collectionView.setNeedsLayout() }
+        programmatic = wasProgrammatic
+        lastOffset = collectionView.contentOffset.y
+    }
+
+    /// Ask once per edge while moving toward it. A new drag can retry a failed page.
+    private func prefetch(newer: Bool) {
         let cv = collectionView
-        guard hasContent, !order.isEmpty, cv.bounds.height > 0,
-              cv.isTracking || cv.isDragging || cv.isDecelerating else { return }
-        let fromTop = cv.contentOffset.y + cv.adjustedContentInset.top
-        if fromTop < cv.bounds.height * 2.5 { onReachTop() }
+        let distance = newer ? cv.maxOffsetY - cv.contentOffset.y : cv.contentOffset.y + cv.adjustedContentInset.top
+        guard hasContent, distance < cv.bounds.height * 2.5,
+              let edge = (newer ? order.last : order.first), edge != requestedEdge else { return }
+        requestedEdge = edge
+        onPage(newer)
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -664,6 +724,8 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
 
     func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
         pinned = false
+        reportPosition(settled: true)
+        prefetch(newer: false)
     }
 
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
@@ -875,6 +937,8 @@ final class FeedProbeView: UIView {
     private var state = ""
     /// How many times the jump circle came in since launch.
     var jumpShows = 0
+    var pageChanges = 0
+    var maxDrift: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -919,12 +983,13 @@ final class FeedProbeView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func report(_ cv: UICollectionView, pinned: Bool, distance: CGFloat, layout: FeedLayout, order: [String]) {
+    func report(_ cv: UICollectionView, pinned: Bool, distance: CGFloat, order: [String], anchor: FeedPosition?, newer: Bool, measured: Int) {
         let value = String(format: "y=%.1f max=%.1f dist=%.1f h=%.1f vh=%.1f it=%.1f ib=%.1f pin=%d drag=%d dec=%d n=%d",
                            cv.contentOffset.y, cv.contentOffset.y + distance, distance, cv.contentSize.height,
                            cv.bounds.height, cv.adjustedContentInset.top, cv.adjustedContentInset.bottom,
                            pinned ? 1 : 0, cv.isDragging ? 1 : 0, cv.isDecelerating ? 1 : 0, order.count)
-        state = value
+        state = value + " anchor=\(anchor?.itemId ?? "-") off=\(Int((anchor?.offset ?? 0).rounded()))"
+            + " newer=\(newer ? 1 : 0) measured=\(measured) changes=\(pageChanges) drift=\(Int(maxDrift.rounded(.up)))"
         publish()
     }
 }

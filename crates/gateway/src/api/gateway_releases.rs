@@ -245,25 +245,65 @@ enum Request {
 
 async fn start(state: &AppState, request_id: &RequestId, request: Request) -> ApiResult<Response> {
     let release = crate::gateway_release::service().await?;
-    let (op, record) = super::transaction(async || {
+    let (op, record) = admit(state, &release, request, || release.settings.current()).await?;
+    let mut response = response(view(record), request_id, StatusCode::ACCEPTED);
+    response.extensions_mut().insert(Admitted {
+        state: state.clone(),
+        operation: op,
+    });
+    Ok(response)
+}
+
+async fn admit(
+    state: &AppState,
+    service: &release::Service,
+    request: Request,
+    current: impl Fn() -> anyhow::Result<release::Version>,
+) -> ApiResult<(crate::db::Operation, Record)> {
+    let guard = async || {
         if records::active().await? {
             return Err(ApiError::conflict(
                 "gateway.release_in_progress",
                 "Another Gateway release is queued or running.",
             ));
         }
-        let current = release.settings.current().map_err(|err| {
+        let current = current().map_err(|err| {
             tracing::debug!(%err, "Gateway release layout unavailable");
             not_adopted()
         })?;
         let serving = access::gateway_node(state).await?.ok_or_else(not_adopted)?;
-        let (target, trigger, restore_from) = match request {
-            Request::Deploy(commit) => {
-                if commit == current.commit {
-                    return Err(already_current());
-                }
-                (commit, Trigger::Deploy, None)
+        if matches!(&request, Request::Deploy(commit) if *commit == current.commit) {
+            return Err(already_current());
+        }
+        Ok((current, serving))
+    };
+    // Never hold the write transaction over GitHub I/O. Repeat the guards at admission.
+    if let Request::Deploy(commit) = &request {
+        guard().await?;
+        if service.settings.needs_download(commit) {
+            let lookup = service.source.gateway_published(&state.github_api, commit);
+            let Ok(Ok(published)) =
+                tokio::time::timeout(crate::github::release::CHECK_TIMEOUT, lookup).await
+            else {
+                return Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "gateway.release_source_unavailable",
+                    "Could not check Gateway publication. Retry when GitHub is available.",
+                ));
+            };
+            if !published {
+                return Err(ApiError::conflict(
+                    "gateway.release_not_ready",
+                    "The Gateway binary or checksum is missing. Retry once both are published for this commit.",
+                ).with_details(json!({"retryable": true})));
             }
+        }
+    }
+
+    super::transaction(async || {
+        let (current, serving) = guard().await?;
+        let (target, trigger, restore_from) = match &request {
+            Request::Deploy(commit) => (commit.clone(), Trigger::Deploy, None),
             Request::Rollback(id, body) => {
                 if id == release_id(&current.commit) {
                     return Err(already_current());
@@ -274,7 +314,7 @@ async fn start(state: &AppState, request_id: &RequestId, request: Request) -> Ap
                 if id != release_id(&last.previous) {
                     return Err(not_prepared());
                 }
-                let target = release.settings.version(&id).map_err(|_| not_prepared())?;
+                let target = service.settings.version(id).map_err(|_| not_prepared())?;
                 if target.commit != last.previous {
                     return Err(not_prepared());
                 }
@@ -301,13 +341,7 @@ async fn start(state: &AppState, request_id: &RequestId, request: Request) -> Ap
         )
         .await?)
     })
-    .await?;
-    let mut response = response(view(record), request_id, StatusCode::ACCEPTED);
-    response.extensions_mut().insert(Admitted {
-        state: state.clone(),
-        operation: op,
-    });
-    Ok(response)
+    .await
 }
 
 /// Starts after the outer middleware has saved the accepted record's activity and replay key.
@@ -362,6 +396,122 @@ mod tests {
     const PATH: &str = "/api/v1/gateway/releases";
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
     const PREVIOUS: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn unpublished_deploy_can_be_retried_without_a_record_or_pause(
+        app: laravel::Application,
+    ) {
+        use axum::{
+            Router,
+            routing::{get, post},
+        };
+        use orbit_gateway_test_support::github::{TEST_KEY, store_app};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let upload = Arc::new(AtomicUsize::new(0));
+        let phase = Arc::clone(&upload);
+        let routes = Router::new()
+            .route("/repos/hardimpactdev/orbit/installation", get(async || Json(json!({"id": 5}))))
+            .route("/app/installations/5/access_tokens", post(async || Json(json!({
+                "token": "fixture",
+                "permissions": {"contents": "read"},
+                "expires_at": (chrono::Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339()
+            }))))
+            .route("/repos/hardimpactdev/orbit/releases/tags/builds-main", get(async || Json(json!({"id": 1}))))
+            .route("/repos/hardimpactdev/orbit/releases/assets/1", get(async || "abc"))
+            .route("/repos/hardimpactdev/orbit/releases/assets/2", get(async || {
+                format!("{}  orbit-gateway-{SHA}-linux-x86_64\n", "0".repeat(64))
+            }))
+            .route("/repos/hardimpactdev/orbit/releases/1/assets", get(move || {
+                let phase = phase.load(Ordering::Relaxed);
+                async move {
+                    let name = format!("orbit-gateway-{SHA}-linux-x86_64");
+                    let binary = json!({"id": 1, "name": name, "size": 3, "state": "uploaded"});
+                    let checksum = json!({"id": 2, "name": format!("{name}.sha256"), "size": 140, "state": "uploaded"});
+                    match phase {
+                        0 => Err(StatusCode::BAD_GATEWAY),
+                        1 => Ok(Json(vec![binary])),
+                        2 => Ok(Json(vec![checksum])),
+                        _ => Ok(Json(vec![binary, checksum])),
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut state = (*crate::api::tests::state(&app).await).clone();
+        state.github_api = format!("http://{}", listener.local_addr().unwrap()).into();
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        store_app(TEST_KEY).await;
+        let release = release::service().await.unwrap();
+        let deploy = || {
+            admit(&state, &release, Request::Deploy(SHA.into()), || {
+                Ok(release::Version {
+                    commit: PREVIOUS.into(),
+                    sha256: "a".repeat(64),
+                })
+            })
+        };
+        let unavailable = deploy().await.err().unwrap();
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unavailable.code, "gateway.release_source_unavailable");
+        for phase in [1, 2] {
+            upload.store(phase, Ordering::Relaxed);
+            let missing = deploy().await.err().unwrap();
+            assert_eq!(missing.status(), StatusCode::CONFLICT);
+            assert_eq!(missing.code, "gateway.release_not_ready");
+            assert_eq!(missing.body()["error"]["details"]["retryable"], true);
+        }
+        assert!(records::list().await.unwrap().is_empty());
+        assert!(
+            crate::db::sql("SELECT 1 FROM operations")
+                .unwrap()
+                .select_one()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        app.get("/api/v1/gateway/release-automation")
+            .await
+            .assert_json_path("data.paused", false);
+
+        upload.store(3, Ordering::Relaxed);
+        let (mut op, record) = deploy().await.unwrap();
+        assert_eq!(record.operation_id, op.id);
+        assert_eq!(record.sha, SHA);
+        assert_eq!(record.outcome, Outcome::Queued);
+        let directory = tempfile::tempdir().unwrap();
+        let error = release
+            .source
+            .download(
+                &state.github_api,
+                crate::github::release::Binary::Gateway,
+                SHA,
+                directory.path(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            crate::github::GitHubError::Invalid("release asset checksum")
+        );
+        let failure =
+            release::ResultRecord::failed("gateway.release_prepare_failed", error.to_string());
+        release::finish_gateway_release(&mut op, Ok(json!(failure)))
+            .await
+            .unwrap();
+        upload.store(1, Ordering::Relaxed);
+        assert_eq!(
+            deploy().await.err().unwrap().code,
+            "gateway.release_not_ready"
+        );
+        assert_eq!(records::list().await.unwrap().len(), 1);
+        app.get("/api/v1/gateway/release-automation")
+            .await
+            .assert_json_path("data.pause.reason", "release_failed")
+            .assert_json_path("data.pause.record", record.id);
+    }
 
     #[laravel::test(app = crate::app::testing)]
     async fn rollback_pause_survives_enable_and_disable_until_resume(app: laravel::Application) {

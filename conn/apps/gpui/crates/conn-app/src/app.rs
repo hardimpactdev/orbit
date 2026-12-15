@@ -708,13 +708,8 @@ impl ConnApp {
                 crate::chat::ChatEvent::GoalCommand { thread_id, command } => {
                     app.send_goal_command(thread_id.clone(), command.clone(), cx);
                 }
-                crate::chat::ChatEvent::JumpToPrompt(id) => app.resolve_prompt(id, cx),
-                crate::chat::ChatEvent::ReturnToLatest => {
-                    app.sync_chat(cx);
-                    app.chat.update(cx, |chat, cx| chat.scroll_to_latest(cx));
-                }
-                crate::chat::ChatEvent::LoadEarlierHistory => {
-                    app.load_earlier_history(cx);
+                crate::chat::ChatEvent::History { thread, action } => {
+                    app.navigate_history(thread, action, cx);
                 }
                 crate::chat::ChatEvent::PromoteQueuedMessage { run_id } => {
                     app.promote_queued_message(run_id, cx);
@@ -870,9 +865,11 @@ impl ConnApp {
         let threads = threads::Threads::new(connection.is_some());
         let (preview_ui_tx, preview_ui_rx) = tokio::sync::mpsc::unbounded_channel();
         let regions = regions::ShellRegions::new(window, cx);
-        // The goal tray's Checking glyph turns on the window's turning host.
-        let goal_glyph = regions.goal_glyph.clone();
-        chat.update(cx, |chat, _| chat.set_goal_turning(goal_glyph));
+        let owner = cx.entity();
+        chat.update(cx, |chat, cx| {
+            chat.set_goal_turning(regions.goal_glyph.clone());
+            chat.bind_badges(&owner, regions.chat_badges.clone(), cx);
+        });
         let mut app = Self {
             tokens,
             geometry: ShellGeometry::default(),

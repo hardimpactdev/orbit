@@ -23,7 +23,7 @@ cases:
             request: none
             json:
               - {path: data, type: array, min_len: 1}
-              - {path: data.0, has_keys: [name, host, roles, online, health, last_seen, version, created_at, nats_key, seal_key, platform]}
+              - {path: data.0, has_keys: [name, host, roles, online, health, last_seen, version, created_at, nats_key, seal_key, platform, kernel, reboot_required]}
               - {path: data.0.name, type: string, min_len: 1}
               - {path: data.0.roles, type: array}
               - {path: meta, has_keys: [next_cursor]}
