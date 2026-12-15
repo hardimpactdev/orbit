@@ -2,10 +2,14 @@
 //! Chromium message loop integration on the main thread.
 
 use crate::archive::{self, Layout};
+use crate::official::{
+    self, MacCodesignVerifier, OfficialCacheLayout, OfficialPolicy, ReuseHashMode, RuntimeMode,
+};
 use crate::{StartOptions, WebError, WebRuntimeState};
 use cef::{args::Args, *};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -73,25 +77,73 @@ fn path_to_cef_string(path: &std::path::Path) -> CefString {
     CefString::from(path.to_string_lossy().as_ref())
 }
 
-/// Builds the helper apps CEF launches its subprocesses from, when they are missing or stale.
-/// This is file work and signing only, so it can run on any thread ahead of [`start`], which
-/// then finds the helpers current.
-pub(crate) fn prepare() -> Result<(), WebError> {
-    prepare_helpers().map(|_| ())
+struct LaunchTargets {
+    runtime_bundle: PathBuf,
+    framework_dir: PathBuf,
+    framework_binary: PathBuf,
+    browser_subprocess: PathBuf,
+    renderer_subprocess: Option<PathBuf>,
+    profile_dir: PathBuf,
+    log_file: PathBuf,
 }
 
-fn prepare_helpers() -> Result<(Layout, (std::path::PathBuf, std::path::PathBuf)), WebError> {
-    let archive = archive::current_archive().ok_or(WebError::Unsupported(
-        "CEF is not supported on this platform",
-    ))?;
-    let layout = Layout::new(Layout::default_root()?);
-    if !archive::is_installed(&layout, &archive.pin()) {
-        return Err(WebError::NotInstalled);
+/// Prepares helper paths and verifies the installed runtime ahead of [`start`].
+///
+/// - In official release mode: verifies the cached signed framework slot (native
+///   inventory, notices, nested Developer ID signatures) and the two staged
+///   helpers (`conn-cef-helper`, `conn-cef-renderer`) with zero ad-hoc mutation
+///   and without calling `dlopen` (lazy mapping preserved).
+/// - In dev mode: stages ad-hoc helper `.app` bundles when missing or stale.
+pub(crate) fn prepare() -> Result<(), WebError> {
+    prepare_targets().map(|_| ())
+}
+
+fn prepare_targets() -> Result<LaunchTargets, WebError> {
+    match official::resolve_current_runtime_mode()? {
+        RuntimeMode::Official(config) => {
+            let layout = OfficialCacheLayout::default_system()?;
+            let verifier = MacCodesignVerifier;
+            official::verify_cached_official_slot(
+                &layout,
+                &config,
+                OfficialPolicy::PRODUCTION,
+                &verifier,
+                ReuseHashMode::SignatureBound,
+            )?;
+            let helpers = official::verify_official_helpers(&config, &verifier)?;
+            Ok(LaunchTargets {
+                runtime_bundle: layout.conn_web_bundle(&config),
+                framework_dir: layout.framework_dir(&config),
+                framework_binary: layout.framework_binary(&config),
+                browser_subprocess: helpers.helper_exe,
+                renderer_subprocess: Some(helpers.renderer_exe),
+                profile_dir: layout.profile_dir(),
+                log_file: layout.log_file(),
+            })
+        }
+        RuntimeMode::Dev => {
+            let archive = archive::current_archive().ok_or(WebError::Unsupported(
+                "CEF is not supported on this platform",
+            ))?;
+            let layout = Layout::new(Layout::default_root()?);
+            if !archive::is_installed(&layout, &archive.pin()) {
+                return Err(WebError::NotInstalled);
+            }
+            let current_exe = std::env::current_exe()?;
+            let bundle_id = bundle_identifier().unwrap_or_else(|| "dev.conn.gpui".to_owned());
+            let (runtime_bundle, helper_exe) =
+                archive::make_helpers(&layout, &current_exe, &bundle_id)?;
+            Ok(LaunchTargets {
+                runtime_bundle,
+                framework_dir: layout.framework(),
+                framework_binary: layout.framework_binary(),
+                browser_subprocess: helper_exe,
+                renderer_subprocess: None,
+                profile_dir: layout.profile(),
+                log_file: layout.log_file(),
+            })
+        }
     }
-    let current_exe = std::env::current_exe()?;
-    let bundle_id = bundle_identifier().unwrap_or_else(|| "dev.conn.gpui".to_owned());
-    let helpers = archive::make_helpers(&layout, &current_exe, &bundle_id)?;
-    Ok((layout, helpers))
 }
 
 /// Refuses the first `dlopen("Chromium Embedded Framework")` unless
@@ -115,22 +167,41 @@ fn ensure_early_zone_verified_for_dlopen() -> Result<(), WebError> {
 /// on a background thread ahead of [`start`], whose own load then finds the library mapped.
 ///
 /// Refuses to perform `dlopen` unless [`crate::register_early_malloc_zone`] verified
-/// `DelegatingDefaultZoneForPartitionAlloc` at `malloc_zones[0]`.
+/// `DelegatingDefaultZoneForPartitionAlloc` at `malloc_zones[0]`. In official release mode,
+/// verifies cached framework signatures, native inventory, notices, and staged helpers before
+/// mapping.
 pub(crate) fn preload_framework() -> Result<(), WebError> {
     ensure_early_zone_verified_for_dlopen()?;
-    let archive = archive::current_archive().ok_or(WebError::Unsupported(
-        "CEF is not supported on this platform",
-    ))?;
-    let layout = Layout::new(Layout::default_root()?);
-    if !archive::is_installed(&layout, &archive.pin()) {
-        return Err(WebError::NotInstalled);
-    }
-    load_framework(&layout)
+    let framework_binary = match official::resolve_current_runtime_mode()? {
+        RuntimeMode::Official(config) => {
+            let layout = OfficialCacheLayout::default_system()?;
+            let verifier = MacCodesignVerifier;
+            official::verify_cached_official_slot(
+                &layout,
+                &config,
+                OfficialPolicy::PRODUCTION,
+                &verifier,
+                ReuseHashMode::SignatureBound,
+            )?;
+            let _ = official::verify_official_helpers(&config, &verifier)?;
+            layout.framework_binary(&config)
+        }
+        RuntimeMode::Dev => {
+            let archive = archive::current_archive().ok_or(WebError::Unsupported(
+                "CEF is not supported on this platform",
+            ))?;
+            let layout = Layout::new(Layout::default_root()?);
+            if !archive::is_installed(&layout, &archive.pin()) {
+                return Err(WebError::NotInstalled);
+            }
+            layout.framework_binary()
+        }
+    };
+    load_framework_binary(&framework_binary)
 }
 
-fn load_framework(layout: &Layout) -> Result<(), WebError> {
+fn load_framework_binary(framework_binary: &Path) -> Result<(), WebError> {
     ensure_early_zone_verified_for_dlopen()?;
-    let framework_binary = layout.framework_binary();
     let binary_cstr =
         CString::new(framework_binary.to_string_lossy().into_owned()).map_err(|_| {
             WebError::Runtime("CEF framework path contains an interior NUL byte".into())
@@ -223,9 +294,11 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
     ensure_early_zone_verified_for_dlopen()?;
 
     let began = std::time::Instant::now();
-    let (layout, (runtime_bundle, helper_exe)) = timed("start: helpers current?", prepare_helpers)?;
+    let targets = timed("start: targets verified?", prepare_targets)?;
 
-    let profile_dir = options.profile_dir.unwrap_or_else(|| layout.profile());
+    let profile_dir = options
+        .profile_dir
+        .unwrap_or_else(|| targets.profile_dir.clone());
     std::fs::create_dir_all(&profile_dir)?;
     // Before anything else of CEF runs: a second Conn on this profile would fail to initialize
     // for good, while this refusal lets a later start try again.
@@ -246,7 +319,9 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
     drop(held);
     PROFILE_BUSY.store(false, Ordering::Release);
 
-    if let Err(err) = timed("start: framework mapped?", || load_framework(&layout)) {
+    if let Err(err) = timed("start: framework mapped?", || {
+        load_framework_binary(&targets.framework_binary)
+    }) {
         set_state(WebRuntimeState::Failed(err.to_string()));
         return Err(err);
     }
@@ -258,7 +333,7 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
     unsafe { conn_cef_install_app_hooks() };
 
     let args = Args::new();
-    let mut app = BrowserApp::new();
+    let mut app = BrowserApp::new(targets.renderer_subprocess.clone());
     if timed("start: execute_process", || {
         execute_process(
             Some(args.as_main_args()),
@@ -272,14 +347,14 @@ pub(crate) fn start(options: StartOptions) -> Result<(), WebError> {
         return Err(WebError::Runtime(why));
     }
 
-    let log_file = layout.log_file();
+    let log_file = targets.log_file;
     let settings = Settings {
         // Unsandboxed because CEF is installed on-demand in Application Support
         // rather than bundled inside the signed .app container.
         no_sandbox: 1,
-        main_bundle_path: path_to_cef_string(&runtime_bundle),
-        browser_subprocess_path: path_to_cef_string(&helper_exe),
-        framework_dir_path: path_to_cef_string(&layout.framework()),
+        main_bundle_path: path_to_cef_string(&targets.runtime_bundle),
+        browser_subprocess_path: path_to_cef_string(&targets.browser_subprocess),
+        framework_dir_path: path_to_cef_string(&targets.framework_dir),
         external_message_pump: 0,
         multi_threaded_message_loop: 0,
         windowless_rendering_enabled: 1,
@@ -375,7 +450,9 @@ fn browser_switches(command_line: &mut CommandLine) {
 }
 
 wrap_app! {
-    struct BrowserApp;
+    struct BrowserApp {
+        renderer_subprocess: Option<PathBuf>,
+    }
 
     impl App {
         fn on_before_command_line_processing(
@@ -390,18 +467,34 @@ wrap_app! {
         }
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
-            Some(BrowserProcess::new())
+            Some(BrowserProcess::new(self.renderer_subprocess.clone()))
         }
     }
 }
 
 wrap_browser_process_handler! {
-    struct BrowserProcess;
+    struct BrowserProcess {
+        renderer_subprocess: Option<PathBuf>,
+    }
 
     impl BrowserProcessHandler {
         fn on_context_initialized(&self) {
             super::view::trace("on_context_initialized: runtime Running");
             set_state(WebRuntimeState::Running);
+        }
+
+        fn on_before_child_process_launch(&self, command_line: Option<&mut CommandLine>) {
+            let (Some(renderer_exe), Some(command_line)) =
+                (&self.renderer_subprocess, command_line)
+            else {
+                return;
+            };
+            let type_switch = CefString::from("type");
+            let process_type =
+                CefString::from(&command_line.switch_value(Some(&type_switch))).to_string();
+            if official::should_use_renderer_binary(&process_type) {
+                command_line.set_program(Some(&path_to_cef_string(renderer_exe)));
+            }
         }
     }
 }

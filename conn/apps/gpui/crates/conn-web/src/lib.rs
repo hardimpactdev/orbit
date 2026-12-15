@@ -18,6 +18,8 @@ mod load_error;
 #[cfg(target_os = "macos")]
 mod mac;
 mod menu;
+#[cfg(any(target_os = "macos", test))]
+mod official;
 mod popup;
 #[cfg(any(target_os = "macos", test))]
 mod profile_lock;
@@ -297,6 +299,24 @@ pub fn maybe_run_subprocess() -> Option<i32> {
     }
 }
 
+/// Entry point for the standalone `conn-cef-helper` / `conn-cef-renderer` helper binary.
+///
+/// Must be called from `main()` right after [`register_early_malloc_zone`]. Verifies the
+/// executable role against `--type=<kind>`, validates official `Contents/Info.plist`
+/// metadata and cached signed framework integrity/signatures, loads the external framework
+/// directly, and runs `cef_execute_process`.
+#[must_use]
+pub fn run_standalone_helper() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        mac::helper::run_standalone_helper()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        1
+    }
+}
+
 /// Process-wide handle to the on-demand CEF runtime.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WebRuntime;
@@ -350,13 +370,28 @@ impl WebRuntime {
     pub fn is_installed(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
-            let Some(archive) = archive::current_archive() else {
-                return false;
-            };
-            let Ok(root) = archive::Layout::default_root() else {
-                return false;
-            };
-            archive::is_installed(&archive::Layout::new(root), &archive.pin())
+            match official::resolve_current_runtime_mode() {
+                Ok(official::RuntimeMode::Official(config)) => {
+                    let Ok(layout) = official::OfficialCacheLayout::default_system() else {
+                        return false;
+                    };
+                    official::is_official_slot_present(
+                        &layout,
+                        &config,
+                        official::OfficialPolicy::PRODUCTION,
+                    )
+                }
+                Ok(official::RuntimeMode::Dev) => {
+                    let Some(archive) = archive::current_archive() else {
+                        return false;
+                    };
+                    let Ok(root) = archive::Layout::default_root() else {
+                        return false;
+                    };
+                    archive::is_installed(&archive::Layout::new(root), &archive.pin())
+                }
+                Err(_) => false,
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -364,20 +399,32 @@ impl WebRuntime {
         }
     }
 
-    /// Resolves the versioned CEF install directory (`<root>/<version>/`).
+    /// Resolves the versioned CEF install directory.
     ///
-    /// Defaults to `~/Library/Application Support/conn-gpui/cef/<version>/` and
-    /// honors the `CONN_GPUI_CEF_DIR` environment variable.
+    /// - Official signed builds use the user-private signed cache slot under
+    ///   `~/Library/Application Support/conn-gpui/cef/official/<version>-macosarm64/<sha256>/`
+    ///   with no environment variable overrides.
+    /// - Development builds default to `~/Library/Application Support/conn-gpui/cef/<version>/`
+    ///   and honor `CONN_GPUI_CEF_DIR`.
     ///
     /// # Errors
     ///
-    /// Returns [`WebError::Unsupported`] when the `cef` feature is disabled, or
-    /// [`WebError::Runtime`] if the home directory cannot be resolved.
+    /// Returns [`WebError::Unsupported`] on non-macOS targets, [`WebError::Integrity`] if
+    /// official bundle metadata is missing or malformed, or [`WebError::Runtime`] if the
+    /// user home directory cannot be resolved.
     pub fn install_dir(&self) -> Result<PathBuf, WebError> {
         #[cfg(target_os = "macos")]
         {
-            let root = archive::Layout::default_root()?;
-            Ok(archive::Layout::new(root).version_dir())
+            match official::resolve_current_runtime_mode()? {
+                official::RuntimeMode::Official(config) => {
+                    let layout = official::OfficialCacheLayout::default_system()?;
+                    Ok(layout.slot_dir(&config))
+                }
+                official::RuntimeMode::Dev => {
+                    let root = archive::Layout::default_root()?;
+                    Ok(archive::Layout::new(root).version_dir())
+                }
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -387,32 +434,86 @@ impl WebRuntime {
         }
     }
 
-    /// Ensures the pinned CEF minimal distribution is downloaded, verified, and
-    /// unpacked into [`WebRuntime::install_dir`].
+    /// Resolves the directory containing the extracted CEF/Chromium redistribution
+    /// notices (`LICENSE.txt`, `CREDITS.html`, `README.txt`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`WebRuntime::install_dir`].
+    pub fn notices_dir(&self) -> Result<PathBuf, WebError> {
+        #[cfg(target_os = "macos")]
+        {
+            match official::resolve_current_runtime_mode()? {
+                official::RuntimeMode::Official(config) => {
+                    let layout = official::OfficialCacheLayout::default_system()?;
+                    Ok(layout.notices_dir(&config))
+                }
+                official::RuntimeMode::Dev => {
+                    let root = archive::Layout::default_root()?;
+                    Ok(archive::Layout::new(root).version_dir().join("notices"))
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(WebError::Unsupported(
+                "enable the `cef` feature on macOS to use conn-web",
+            ))
+        }
+    }
+
+    /// Ensures the pinned CEF runtime is downloaded, verified, and unpacked into
+    /// [`WebRuntime::install_dir`].
     ///
     /// Blocking; invoke on a background thread when calling from a UI thread.
     ///
     /// # Errors
     ///
-    /// Returns [`WebError::Unsupported`] without the `cef` feature on macOS, or
-    /// download/integrity/I/O errors if fetching or unpacking fails.
+    /// Returns [`WebError::Unsupported`] on non-macOS targets, or download,
+    /// integrity, signature, or I/O errors if fetching or verifying fails.
     pub fn ensure_installed(&self, progress: impl Fn(u8)) -> Result<(), WebError> {
         #[cfg(target_os = "macos")]
         {
-            let archive = archive::current_archive().ok_or(WebError::Unsupported(
-                "no pinned CEF archive for this architecture",
-            ))?;
-            let layout = archive::Layout::new(archive::Layout::default_root()?);
-            if archive::is_installed(&layout, &archive.pin()) {
-                progress(100);
-                return Ok(());
-            }
-            let result = download::install(archive, &layout, &mut |pct| {
-                mac::host::set_state(WebRuntimeState::Downloading {
-                    progress_percent: pct,
-                });
-                progress(pct);
-            });
+            let mode = match official::resolve_current_runtime_mode() {
+                Ok(mode) => mode,
+                Err(err) => {
+                    mac::host::set_state(WebRuntimeState::Failed(err.to_string()));
+                    return Err(err);
+                }
+            };
+
+            let result = match mode {
+                official::RuntimeMode::Official(config) => {
+                    let layout = official::OfficialCacheLayout::default_system()?;
+                    download::install_official(
+                        &config,
+                        &layout,
+                        &official::MacCodesignVerifier,
+                        &mut |pct| {
+                            mac::host::set_state(WebRuntimeState::Downloading {
+                                progress_percent: pct,
+                            });
+                            progress(pct);
+                        },
+                    )
+                }
+                official::RuntimeMode::Dev => {
+                    let archive = archive::current_archive().ok_or(WebError::Unsupported(
+                        "no pinned CEF archive for this architecture",
+                    ))?;
+                    let layout = archive::Layout::new(archive::Layout::default_root()?);
+                    if archive::is_installed(&layout, &archive.pin()) {
+                        progress(100);
+                        return Ok(());
+                    }
+                    download::install(archive, &layout, &mut |pct| {
+                        mac::host::set_state(WebRuntimeState::Downloading {
+                            progress_percent: pct,
+                        });
+                        progress(pct);
+                    })
+                }
+            };
             match result {
                 Ok(()) => {
                     if matches!(mac::host::state(), WebRuntimeState::Downloading { .. }) {
