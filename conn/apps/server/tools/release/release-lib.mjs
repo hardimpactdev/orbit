@@ -1066,21 +1066,55 @@ export const HOSTED_EXPRESSIONS = [
   "${{ github.event.repository.private && 'ubuntu-24.04-8core' || 'ubuntu-24.04' }}",
 ];
 
+const MINI_VM_TRUST_CONDITION =
+  "github.repository == 'hardimpactdev/orbit' && (" +
+  "(github.actor != '' && !endsWith(github.actor, '[bot]') && github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && github.event.sender.type == 'User' && (" +
+  "(github.event_name == 'push' && github.ref == 'refs/heads/main') || " +
+  "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'User' && github.event.pull_request.user.login != '' && !endsWith(github.event.pull_request.user.login, '[bot]') && (" +
+  "github.event.pull_request.author_association == 'OWNER' || github.event.pull_request.author_association == 'MEMBER' || github.event.pull_request.author_association == 'COLLABORATOR' || " +
+  "(github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor))))) || " +
+  "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot' && github.event.pull_request.user.login == 'orbit-nckrtl[bot]' && github.event.pull_request.user.id == 331678173 && github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && github.triggering_actor == 'orbit-nckrtl[bot]' && github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173) || " +
+  "(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]' && github.actor_id == '118344674' && github.triggering_actor == 'github-merge-queue[bot]' && github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' && github.event.sender.id == 118344674))";
+
+function miniVmRunsOn(extraVar) {
+  const gate = extraVar
+    ? `vars.ORBIT_MINI_VM_ENABLED == 'true' && vars.${extraVar} == 'true'`
+    : "vars.ORBIT_MINI_VM_ENABLED == 'true'";
+  return `\${{ ${gate} && ${MINI_VM_TRUST_CONDITION} && 'orbit-mini-vm' || 'xcode-27' }}`;
+}
+
 /**
- * The single reviewed non-hosted `runs-on` exception for a workflow with a `pull_request` trigger:
- * `.github/workflows/ci.yml`'s read-only Rust `macos-agent` check may route to the dedicated
- * `orbit-mini-vm` runner only under this exact expression (enabled on `hardimpactdev/orbit` for
- * trusted human same-repo PRs, same-repo PRs authored and triggered by the official
- * `orbit-nckrtl[bot]` GitHub App user ID 331678173, or human pushes to `main`, falling back to
- * `xcode-27` otherwise). Never treated as GitHub-hosted: `hostedRunsOn` stays false and
- * `selfHostedJobs` still reports it.
+ * The three reviewed non-hosted `runs-on` exceptions for workflows reachable from pull requests:
+ * - `.github/workflows/ci.yml` `macos-agent` (master `ORBIT_MINI_VM_ENABLED`)
+ * - `.github/workflows/conn-gpui-checks.yml` `macos` (master + `ORBIT_MINI_VM_GPUI_ENABLED`)
+ * - `.github/workflows/conn-ios-checks.yml` `apple` (master + `ORBIT_MINI_VM_IOS_ENABLED`)
+ * Each routes to the dedicated `orbit-mini-vm` runner only under its exact expression on
+ * `hardimpactdev/orbit` for trusted human same-repo PRs, same-repo PRs authored and triggered by
+ * the official `orbit-nckrtl[bot]` GitHub App user ID 331678173, human pushes to `main`, or
+ * verified `github-merge-queue[bot]` (user ID 118344674) pushes to `main`, falling back to
+ * `xcode-27` otherwise. Never treated as GitHub-hosted: `hostedRunsOn` stays false and
+ * `selfHostedJobs` still reports them.
  */
-export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze({
-  workflow: ".github/workflows/ci.yml",
-  job: "macos-agent",
-  runsOn:
-    "${{ vars.ORBIT_MINI_VM_ENABLED == 'true' && github.repository == 'hardimpactdev/orbit' && ((github.actor != '' && !endsWith(github.actor, '[bot]') && github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && github.event.sender.type == 'User' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'User' && github.event.pull_request.user.login != '' && !endsWith(github.event.pull_request.user.login, '[bot]') && (github.event.pull_request.author_association == 'OWNER' || github.event.pull_request.author_association == 'MEMBER' || github.event.pull_request.author_association == 'COLLABORATOR' || (github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor))))) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot' && github.event.pull_request.user.login == 'orbit-nckrtl[bot]' && github.event.pull_request.user.id == 331678173 && github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && github.triggering_actor == 'orbit-nckrtl[bot]' && github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173)) && 'orbit-mini-vm' || 'xcode-27' }}",
-});
+export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
+  Object.freeze({
+    workflow: ".github/workflows/ci.yml",
+    job: "macos-agent",
+    allowWorkflowCall: false,
+    runsOn: miniVmRunsOn(),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-gpui-checks.yml",
+    job: "macos",
+    allowWorkflowCall: true,
+    runsOn: miniVmRunsOn("ORBIT_MINI_VM_GPUI_ENABLED"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/conn-ios-checks.yml",
+    job: "apple",
+    allowWorkflowCall: true,
+    runsOn: miniVmRunsOn("ORBIT_MINI_VM_IOS_ENABLED"),
+  }),
+]);
 
 /** A job that calls a reusable workflow in the same repository's `.github/workflows`. */
 const LOCAL_REUSABLE = /^\.\/\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/;
@@ -1089,12 +1123,14 @@ const LOCAL_REUSABLE = /^\.\/\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/;
 const NOT_ON_PULL_REQUESTS = /^github\.event_name != 'pull_request'(\s*&&|$)/;
 
 function reviewedPullRequestSelfHostedRunsOn(name, job, runsOn, onText) {
-  return (
-    name === REVIEWED_PR_SELF_HOSTED_RUNS_ON.workflow &&
-    job === REVIEWED_PR_SELF_HOSTED_RUNS_ON.job &&
-    runsOn === REVIEWED_PR_SELF_HOSTED_RUNS_ON.runsOn &&
-    !/\b(pull_request_target|workflow_call)\b/.test(onText)
+  if (/\bpull_request_target\b/.test(onText)) return false;
+  const match = REVIEWED_PR_SELF_HOSTED_RUNS_ON.find(
+    (entry) => entry.workflow === name && entry.job === job && entry.runsOn === runsOn,
   );
+  if (!match) return false;
+  if (!match.allowWorkflowCall && /\bworkflow_call\b/.test(onText)) return false;
+  if (match.allowWorkflowCall && /\bpull_request\b/.test(onText)) return false;
+  return true;
 }
 
 /** The top-level `key:` block of a workflow, or null. */
@@ -1142,12 +1178,13 @@ export function hostedRunsOn(runsOn) {
 /**
  * Problems of one workflow file: every job that a `pull_request` or `pull_request_target` event
  * can start must run on a GitHub-hosted runner, same-repository pull requests included, except the
- * single reviewed `.github/workflows/ci.yml` `macos-agent` routing expression
- * (`REVIEWED_PR_SELF_HOSTED_RUNS_ON`, which is never counted as GitHub-hosted). A reusable
- * workflow (`workflow_call`) counts as one a pull request can start. A job that calls a reusable
- * workflow of this repository's `.github/workflows` is checked through that file; any other
- * `uses:` is refused. A job whose `if:` starts with `github.event_name != 'pull_request'` is
- * exempt. Fails closed on anything it cannot read.
+ * three reviewed `orbit-mini-vm` opt-in routing expressions (`REVIEWED_PR_SELF_HOSTED_RUNS_ON`:
+ * `ci.yml` `macos-agent`, `conn-gpui-checks.yml` `macos`, and `conn-ios-checks.yml` `apple`, none
+ * of which is ever counted as GitHub-hosted). A reusable workflow (`workflow_call`) counts as one
+ * a pull request can start. A job that calls a reusable workflow of this repository's
+ * `.github/workflows` is checked through that file; any other `uses:` is refused. A job whose
+ * `if:` starts with `github.event_name != 'pull_request'` is exempt. Fails closed on anything it
+ * cannot read.
  */
 export function pullRequestRunnerProblems(name, text) {
   const on = workflowSection(text.split("\n"), "on");

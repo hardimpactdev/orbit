@@ -3694,6 +3694,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "data-encoding",
+ "ed25519-dalek",
  "flate2",
  "futures",
  "hmac 0.12.1",

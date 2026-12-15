@@ -286,6 +286,9 @@ pub(crate) fn acquire_local_host_lock(
         return Err(format!("flock {}: {err}", lock_path.display()));
     }
 
+    // Wrap immediately so any early return below also explicitly runs `flock(LOCK_UN)` on drop.
+    let lock = HostLock::new(File::from(lock_fd), lock_path.to_path_buf());
+
     // Verify the locked inode is still the exact directory entry at `lock_path` (no unlink race).
     let path_stat = fstatat_nofollow(parent_fd.as_raw_fd(), &file_cstr)
         .map_err(|err| format!("verify locked inode {}: {err}", lock_path.display()))?;
@@ -296,8 +299,7 @@ pub(crate) fn acquire_local_host_lock(
         ));
     }
 
-    let file = File::from(lock_fd);
-    Ok(HostLock::new(file, lock_path.to_path_buf()))
+    Ok(lock)
 }
 
 /// Probes whether `/dev/console` indicates a headless macOS host (owned by root, UID 0).

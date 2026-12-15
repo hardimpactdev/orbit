@@ -1,7 +1,8 @@
 """The workflows agree with the planner and the gate: every check job reads `selected`, Required
 checks needs every job, the Conn workflows are callable with the inputs ci.yml passes, nothing
-reads a secret or runs on a self-hosted runner except ci.yml's reviewed macos-agent opt-in, and
-the moved Conn workflows read their files from conn/."""
+reads a secret or runs on a self-hosted runner except the three reviewed orbit-mini-vm opt-ins
+(ci.yml macos-agent, conn-gpui-checks.yml macos, and conn-ios-checks.yml apple), and the moved
+Conn workflows read their files from conn/."""
 
 from pathlib import Path
 import math
@@ -26,10 +27,9 @@ WORKFLOWS = ROOT / ".github/workflows"
 # Custom self-hosted labels such as orbit-mini-vm are never added here.
 HOSTED_RUNNER_RE = re.compile(r"((ubuntu|macos)-\d+(\.\d+)?|xcode-27)$")
 RUST_HOSTED_RUNS_ON = "${{ github.event.repository.private && 'ubuntu-24.04-8core' || 'ubuntu-24.04' }}"
-# The single reviewed self-hosted routing expression for ci.yml's read-only macos-agent job.
-MACOS_AGENT_MINI_VM_RUNS_ON = (
-    "${{ vars.ORBIT_MINI_VM_ENABLED == 'true'"
-    " && github.repository == 'hardimpactdev/orbit'"
+# Shared reviewed trust predicate for the three orbit-mini-vm opt-in jobs.
+MINI_VM_TRUST_CONDITION = (
+    "github.repository == 'hardimpactdev/orbit'"
     " && ((github.actor != ''"
     " && !endsWith(github.actor, '[bot]')"
     " && github.triggering_actor != ''"
@@ -57,9 +57,35 @@ MACOS_AGENT_MINI_VM_RUNS_ON = (
     " && github.triggering_actor == 'orbit-nckrtl[bot]'"
     " && github.event.sender.type == 'Bot'"
     " && github.event.sender.login == 'orbit-nckrtl[bot]'"
-    " && github.event.sender.id == 331678173))"
-    " && 'orbit-mini-vm' || 'xcode-27' }}"
+    " && github.event.sender.id == 331678173)"
+    " || (github.event_name == 'push'"
+    " && github.ref == 'refs/heads/main'"
+    " && github.actor == 'github-merge-queue[bot]'"
+    " && github.actor_id == '118344674'"
+    " && github.triggering_actor == 'github-merge-queue[bot]'"
+    " && github.event.sender.type == 'Bot'"
+    " && github.event.sender.login == 'github-merge-queue[bot]'"
+    " && github.event.sender.id == 118344674))"
 )
+
+
+def _mini_vm_runs_on(extra_var=None):
+    gate_expr = (
+        f"vars.ORBIT_MINI_VM_ENABLED == 'true' && vars.{extra_var} == 'true'"
+        if extra_var
+        else "vars.ORBIT_MINI_VM_ENABLED == 'true'"
+    )
+    return f"${{{{ {gate_expr} && {MINI_VM_TRUST_CONDITION} && 'orbit-mini-vm' || 'xcode-27' }}}}"
+
+
+MACOS_AGENT_MINI_VM_RUNS_ON = _mini_vm_runs_on()
+CONN_GPUI_MACOS_MINI_VM_RUNS_ON = _mini_vm_runs_on("ORBIT_MINI_VM_GPUI_ENABLED")
+CONN_IOS_APPLE_MINI_VM_RUNS_ON = _mini_vm_runs_on("ORBIT_MINI_VM_IOS_ENABLED")
+REVIEWED_MINI_VM_RUNS_ON = {
+    ("ci.yml", "macos-agent"): MACOS_AGENT_MINI_VM_RUNS_ON,
+    ("conn-gpui-checks.yml", "macos"): CONN_GPUI_MACOS_MINI_VM_RUNS_ON,
+    ("conn-ios-checks.yml", "apple"): CONN_IOS_APPLE_MINI_VM_RUNS_ON,
+}
 
 
 class _GHValue:
@@ -129,7 +155,7 @@ class _GHValue:
 
 _GH_EXPR_PART = re.compile(
     r"'[^']*'"
-    r"|\b(?:needs\.[\w-]+\.(?:outputs\.[\w-]+|result)|github\.[\w.]+|vars\.\w+|runner\.\w+|env\.\w+|inputs\.\w+)\b"
+    r"|\b(?:needs\.[\w-]+\.(?:outputs\.[\w-]+|result)|steps\.[\w-]+\.outputs\.[\w-]+|github\.[\w.]+|vars\.\w+|runner\.\w+|env\.\w+|inputs\.\w+)\b"
     r"|&&|\|\||!(?!=)"
 )
 
@@ -160,6 +186,7 @@ def eval_github_expression(expression, context):
             "_GHValue": _GHValue,
             "always": lambda: True,
             "endsWith": lambda value, suffix: str(value).lower().endswith(str(suffix).lower()),
+            "format": lambda fmt, *args: _GHValue(str(fmt).format(*[str(a) for a in args])),
         },
     )  # noqa: S307 - evaluates the repo's own workflow expressions
 
@@ -172,9 +199,10 @@ def runner_policy_problem(workflow_name, job_name, runner):
         if runner != RUST_HOSTED_RUNS_ON:
             return f"ci.yml rust: expected hosted visibility expression, got {runner!r}"
         return None
-    if workflow_name == "ci.yml" and job_name == "macos-agent":
-        if runner != MACOS_AGENT_MINI_VM_RUNS_ON:
-            return f"ci.yml macos-agent: expected exact reviewed Mini VM routing expression, got {runner!r}"
+    if (workflow_name, job_name) in REVIEWED_MINI_VM_RUNS_ON:
+        expected = REVIEWED_MINI_VM_RUNS_ON[(workflow_name, job_name)]
+        if runner != expected:
+            return f"{workflow_name} {job_name}: expected exact reviewed Mini VM routing expression, got {runner!r}"
         return None
     if "vars." in str(runner):
         return f"{workflow_name} {job_name}: vars.* is forbidden in runs-on ({runner!r})"
@@ -376,8 +404,9 @@ class WorkflowTests(unittest.TestCase):
                 self.assertTrue(any(f".github/workflows/{workflow}" == p for p in surfaces.TRUSTED_PREFIXES))
 
     def test_hosted_runners_only_and_no_secrets(self):
-        # Every checked workflow stays secret-free and GitHub-hosted, except ci.yml's single
-        # reviewed macos-agent opt-in to the dedicated orbit-mini-vm runner.
+        # Every checked workflow stays secret-free and GitHub-hosted, except the three reviewed
+        # orbit-mini-vm opt-ins (ci.yml macos-agent, conn-gpui-checks.yml macos, and
+        # conn-ios-checks.yml apple).
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-mini-vm"))
         for path in WORKFLOWS.glob("*.yml"):
             if path.name not in {"ci.yml", "conn-gpui-checks.yml", "conn-server-checks.yml",
@@ -395,9 +424,15 @@ class WorkflowTests(unittest.TestCase):
 
     def test_runner_policy_rejects_copied_or_altered_mini_vm_expressions(self):
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-mini-vm"))
-        self.assertIsNone(runner_policy_problem("ci.yml", "macos-agent", MACOS_AGENT_MINI_VM_RUNS_ON))
-        # Copying the exact expression to any other job or workflow is refused.
-        for wf, job in (
+        self.assertEqual(
+            set(REVIEWED_MINI_VM_RUNS_ON),
+            {
+                ("ci.yml", "macos-agent"),
+                ("conn-gpui-checks.yml", "macos"),
+                ("conn-ios-checks.yml", "apple"),
+            },
+        )
+        other_targets = (
             ("ci.yml", "rust"),
             ("ci.yml", "nats"),
             ("ci.yml", "release-agent-darwin"),
@@ -406,473 +441,655 @@ class WorkflowTests(unittest.TestCase):
             ("ci.yml", "required"),
             ("ci.yml", "publish"),
             ("macos-ipc.yml", "swift"),
-            ("conn-gpui-checks.yml", "macos"),
-            ("conn-ios-checks.yml", "apple"),
+            ("conn-gpui-checks.yml", "core"),
+            ("conn-gpui-checks.yml", "checks"),
+            ("conn-ios-checks.yml", "bindings"),
+            ("conn-ios-checks.yml", "checks"),
             ("conn-server-release.yml", "macos"),
             ("conn-checks.yml", "api"),
-        ):
-            with self.subTest(workflow=wf, job=job):
-                self.assertIsNotNone(runner_policy_problem(wf, job, MACOS_AGENT_MINI_VM_RUNS_ON))
-        # Raw custom label, self-hosted arrays, arbitrary vars.*, or any altered expression fail.
-        for bad in (
-            "orbit-mini-vm",
-            ["orbit-mini-vm"],
-            ["self-hosted", "orbit-mini-vm"],
-            "${{ vars.ORBIT_MINI_VM_RUNNER }}",
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("vars.ORBIT_MINI_VM_ENABLED == 'true' && ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("hardimpactdev/orbit", "other-org/orbit"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& !endsWith(github.actor, '[bot]') ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("|| github.event.pull_request.author_association == 'COLLABORATOR'",
-                                                "|| github.event.pull_request.author_association == 'CONTRIBUTOR'"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(" && github.actor_id == '18613261'", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(" && github.triggering_actor == github.actor", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("github.event.pull_request.user.id == 18613261 && ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("18613261", "99999999"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(
-                "github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor",
-                "github.event.pull_request.user.login == github.actor && github.triggering_actor == github.actor",
-            ),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(
-                "&& github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' ",
-                "",
-                1,
-            ),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(
-                "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
-                "|| (github.event_name == 'pull_request' && github.event.pull_request.user.type == 'Bot'",
-            ),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(
-                "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
-                "|| ((github.event_name == 'pull_request' || github.event_name == 'push') && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
-            ),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.pull_request.user.type == 'Bot' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.pull_request.user.login == 'orbit-nckrtl[bot]' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.pull_request.user.id == 331678173 ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.actor == 'orbit-nckrtl[bot]' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.actor_id == '331678173' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.triggering_actor == 'orbit-nckrtl[bot]' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.sender.type == 'Bot' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.sender.login == 'orbit-nckrtl[bot]' ", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace(" && github.event.sender.id == 331678173", ""),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("331678173", "5011494"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("331678173", "164772419"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("orbit-nckrtl[bot]", "dependabot[bot]"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("github.event_name == 'push'",
-                                                "(github.event_name == 'push' || github.event_name == 'merge_group')"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("github.event_name == 'push'",
-                                                "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')"),
-            MACOS_AGENT_MINI_VM_RUNS_ON.replace("'orbit-mini-vm'", "'self-hosted'"),
-        ):
-            with self.subTest(bad=bad):
-                self.assertNotEqual(bad, MACOS_AGENT_MINI_VM_RUNS_ON)
-                self.assertIsNotNone(runner_policy_problem("ci.yml", "macos-agent", bad))
+        )
+        for (wf_name, job_name), expected_expr in REVIEWED_MINI_VM_RUNS_ON.items():
+            self.assertIsNone(runner_policy_problem(wf_name, job_name, expected_expr))
+            # Never derive runner labels from caller inputs or upstream job outputs.
+            self.assertNotIn("inputs.", expected_expr)
+            self.assertNotIn("needs.", expected_expr)
+            # Copying the exact expression to any other job or workflow (including the other two
+            # approved jobs) is refused.
+            for other_wf, other_job in (*other_targets, *REVIEWED_MINI_VM_RUNS_ON):
+                if (other_wf, other_job) == (wf_name, job_name):
+                    continue
+                with self.subTest(source=(wf_name, job_name), target=(other_wf, other_job)):
+                    self.assertIsNotNone(runner_policy_problem(other_wf, other_job, expected_expr))
+            # Raw custom label, self-hosted arrays, arbitrary vars.*, or any altered expression fail.
+            mutants = [
+                "orbit-mini-vm",
+                ["orbit-mini-vm"],
+                ["self-hosted", "orbit-mini-vm"],
+                "${{ vars.ORBIT_MINI_VM_RUNNER }}",
+                "${{ inputs.runner }}",
+                "${{ needs.plan.outputs.runner }}",
+                expected_expr.replace("vars.ORBIT_MINI_VM_ENABLED == 'true' && ", ""),
+                expected_expr.replace("hardimpactdev/orbit", "other-org/orbit"),
+                expected_expr.replace("&& !endsWith(github.actor, '[bot]') ", ""),
+                expected_expr.replace(
+                    "|| github.event.pull_request.author_association == 'COLLABORATOR'",
+                    "|| github.event.pull_request.author_association == 'CONTRIBUTOR'",
+                ),
+                expected_expr.replace(" && github.actor_id == '18613261'", ""),
+                expected_expr.replace(" && github.triggering_actor == github.actor", ""),
+                expected_expr.replace("github.event.pull_request.user.id == 18613261 && ", ""),
+                expected_expr.replace("18613261", "99999999"),
+                expected_expr.replace(
+                    "github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor",
+                    "github.event.pull_request.user.login == github.actor && github.triggering_actor == github.actor",
+                ),
+                expected_expr.replace(
+                    "&& github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' ",
+                    "",
+                    1,
+                ),
+                expected_expr.replace(
+                    "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
+                    "|| (github.event_name == 'pull_request' && github.event.pull_request.user.type == 'Bot'",
+                ),
+                expected_expr.replace(
+                    "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
+                    "|| ((github.event_name == 'pull_request' || github.event_name == 'push') && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
+                ),
+                expected_expr.replace("&& github.event.pull_request.user.type == 'Bot' ", ""),
+                expected_expr.replace("&& github.event.pull_request.user.login == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace("&& github.event.pull_request.user.id == 331678173 ", ""),
+                expected_expr.replace("&& github.actor == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace("&& github.actor_id == '331678173' ", ""),
+                expected_expr.replace("&& github.triggering_actor == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' ", "&& github.event.sender.login == 'orbit-nckrtl[bot]' "),
+                expected_expr.replace("&& github.event.sender.login == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace(" && github.event.sender.id == 331678173", ""),
+                expected_expr.replace("331678173", "5011494"),
+                expected_expr.replace("331678173", "164772419"),
+                expected_expr.replace("orbit-nckrtl[bot]", "dependabot[bot]"),
+                # Merge-queue bot push mutants
+                expected_expr.replace(
+                    "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
+                    "|| ((github.event_name == 'push' || github.event_name == 'merge_group') && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
+                ),
+                expected_expr.replace(
+                    "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
+                    "|| (github.event_name == 'push' && github.actor == 'github-merge-queue[bot]'",
+                ),
+                expected_expr.replace("&& github.actor == 'github-merge-queue[bot]' ", ""),
+                expected_expr.replace("&& github.actor_id == '118344674' ", ""),
+                expected_expr.replace("&& github.triggering_actor == 'github-merge-queue[bot]' ", ""),
+                expected_expr.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' ", "&& github.event.sender.login == 'github-merge-queue[bot]' "),
+                expected_expr.replace("&& github.event.sender.login == 'github-merge-queue[bot]' ", ""),
+                expected_expr.replace(" && github.event.sender.id == 118344674", ""),
+                expected_expr.replace("118344674", "118344675"),
+                expected_expr.replace("github-merge-queue[bot]", "github-actions[bot]"),
+                expected_expr.replace("github.event_name == 'push'", "(github.event_name == 'push' || github.event_name == 'merge_group')"),
+                expected_expr.replace("github.event_name == 'push'", "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')"),
+                expected_expr.replace("'orbit-mini-vm'", "'self-hosted'"),
+            ]
+            if "ORBIT_MINI_VM_GPUI_ENABLED" in expected_expr:
+                mutants.append(expected_expr.replace("vars.ORBIT_MINI_VM_GPUI_ENABLED == 'true' && ", ""))
+                mutants.append(expected_expr.replace("ORBIT_MINI_VM_GPUI_ENABLED", "ORBIT_MINI_VM_IOS_ENABLED"))
+            if "ORBIT_MINI_VM_IOS_ENABLED" in expected_expr:
+                mutants.append(expected_expr.replace("vars.ORBIT_MINI_VM_IOS_ENABLED == 'true' && ", ""))
+                mutants.append(expected_expr.replace("ORBIT_MINI_VM_IOS_ENABLED", "ORBIT_MINI_VM_GPUI_ENABLED"))
+            for bad in mutants:
+                with self.subTest(workflow=wf_name, job=job_name, bad=bad):
+                    self.assertNotEqual(bad, expected_expr)
+                    self.assertIsNotNone(runner_policy_problem(wf_name, job_name, bad))
 
-    def test_macos_agent_mini_vm_routing_positive_and_negative(self):
-        expr = self.jobs["macos-agent"]["runs-on"]
-        self.assertEqual(expr, MACOS_AGENT_MINI_VM_RUNS_ON)
+    def test_mini_vm_routing_positive_and_negative(self):
         # Python and Conn release-lib policy constants stay identical.
         release_lib = (ROOT / "conn/apps/server/tools/release/release-lib.mjs").read_text()
-        self.assertIn(f'"{MACOS_AGENT_MINI_VM_RUNS_ON}"', release_lib)
+        trust_match = re.search(r"const MINI_VM_TRUST_CONDITION =\s*((?:\s*\"[^\"]*\"\s*\+?\s*)+);", release_lib)
+        self.assertIsNotNone(trust_match, "MINI_VM_TRUST_CONDITION not found in release-lib.mjs")
+        js_trust = "".join(re.findall(r'"([^"]*)"', trust_match.group(1)))
+        self.assertEqual(js_trust, MINI_VM_TRUST_CONDITION)
+        if shutil.which("node"):
+            import json
+            out = subprocess.check_output(
+                [
+                    "node",
+                    "--input-type=module",
+                    "-e",
+                    "import * as R from './conn/apps/server/tools/release/release-lib.mjs';"
+                    "console.log(JSON.stringify(R.REVIEWED_PR_SELF_HOSTED_RUNS_ON));",
+                ],
+                cwd=ROOT,
+                text=True,
+            )
+            js_reviewed = {
+                (Path(entry["workflow"]).name, entry["job"]): entry["runsOn"]
+                for entry in json.loads(out)
+            }
+            self.assertEqual(js_reviewed, REVIEWED_MINI_VM_RUNS_ON)
 
-        pr_base = {
-            "vars.ORBIT_MINI_VM_ENABLED": "true",
-            "github.repository": "hardimpactdev/orbit",
-            "github.event_name": "pull_request",
-            "github.actor": "maintainer",
-            "github.actor_id": "42424242",
-            "github.triggering_actor": "maintainer",
-            "github.event.sender.type": "User",
-            "github.event.pull_request.head.repo.full_name": "hardimpactdev/orbit",
-            "github.event.pull_request.user.type": "User",
-            "github.event.pull_request.user.login": "maintainer",
-            "github.event.pull_request.user.id": 42424242,
-            "github.event.pull_request.author_association": "OWNER",
-        }
-        verified_id_pr = pr_base | {
-            "github.actor": "verified-human",
-            "github.actor_id": "18613261",
-            "github.triggering_actor": "verified-human",
-            "github.event.pull_request.user.login": "verified-human",
-            "github.event.pull_request.user.id": 18613261,
-            "github.event.pull_request.author_association": "CONTRIBUTOR",
-        }
-        official_app_bot_pr = {
-            "vars.ORBIT_MINI_VM_ENABLED": "true",
-            "github.repository": "hardimpactdev/orbit",
-            "github.event_name": "pull_request",
-            "github.actor": "orbit-nckrtl[bot]",
-            "github.actor_id": "331678173",
-            "github.triggering_actor": "orbit-nckrtl[bot]",
-            "github.event.sender.type": "Bot",
-            "github.event.sender.login": "orbit-nckrtl[bot]",
-            "github.event.sender.id": 331678173,
-            "github.event.pull_request.head.repo.full_name": "hardimpactdev/orbit",
-            "github.event.pull_request.user.type": "Bot",
-            "github.event.pull_request.user.login": "orbit-nckrtl[bot]",
-            "github.event.pull_request.user.id": 331678173,
-            "github.event.pull_request.author_association": "CONTRIBUTOR",
-        }
-        push_base = {
-            "vars.ORBIT_MINI_VM_ENABLED": "true",
-            "github.repository": "hardimpactdev/orbit",
-            "github.event_name": "push",
-            "github.ref": "refs/heads/main",
-            "github.actor": "maintainer",
-            "github.actor_id": "42424242",
-            "github.triggering_actor": "maintainer",
-            "github.event.sender.type": "User",
-        }
+        job_specs = (
+            ("ci.yml", "macos-agent", None, None, None),
+            ("conn-gpui-checks.yml", "macos", "ORBIT_MINI_VM_GPUI_ENABLED", "ROUTE_GPUI_FLAG_ENABLED", "gpui_flag"),
+            ("conn-ios-checks.yml", "apple", "ORBIT_MINI_VM_IOS_ENABLED", "ROUTE_IOS_FLAG_ENABLED", "ios_flag"),
+        )
+        all_extra_vars = {"ORBIT_MINI_VM_GPUI_ENABLED", "ORBIT_MINI_VM_IOS_ENABLED"}
 
-        # Positive cases -> orbit-mini-vm
-        for association in ("OWNER", "MEMBER", "COLLABORATOR"):
-            ctx = pr_base | {"github.event.pull_request.author_association": association}
-            self.assertEqual(str(eval_github_expression(expr, ctx)), "orbit-mini-vm", association)
-        for association in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"):
-            ctx = verified_id_pr | {"github.event.pull_request.author_association": association}
-            self.assertEqual(str(eval_github_expression(expr, ctx)), "orbit-mini-vm", f"verified id {association}")
-        self.assertEqual(
-            str(eval_github_expression(
-                expr,
-                {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.author_association"},
-            )),
-            "orbit-mini-vm",
-        )
-        self.assertEqual(
-            str(eval_github_expression(expr, verified_id_pr | {"github.triggering_actor": "VERIFIED-HUMAN"})),
-            "orbit-mini-vm",
-        )
-        for association in ("CONTRIBUTOR", "NONE", "FIRST_TIME_CONTRIBUTOR"):
-            ctx = official_app_bot_pr | {"github.event.pull_request.author_association": association}
-            self.assertEqual(str(eval_github_expression(expr, ctx)), "orbit-mini-vm", f"official app bot {association}")
-        self.assertEqual(
-            str(eval_github_expression(
-                expr,
-                {k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.author_association"},
-            )),
-            "orbit-mini-vm",
-        )
-        self.assertEqual(
-            str(eval_github_expression(
-                expr,
-                official_app_bot_pr | {
-                    "github.actor": "ORBIT-NCKRTL[BOT]",
-                    "github.triggering_actor": "Orbit-Nckrtl[bot]",
-                    "github.event.sender.login": "ORBIT-NCKRTL[BOT]",
-                    "github.event.pull_request.user.login": "Orbit-Nckrtl[bot]",
-                },
-            )),
-            "orbit-mini-vm",
-        )
-        self.assertEqual(str(eval_github_expression(expr, push_base)), "orbit-mini-vm")
+        for wf_name, job_name, extra_var, extra_route_env, extra_log_key in job_specs:
+            job = load(wf_name)["jobs"][job_name]
+            expr = job["runs-on"]
+            self.assertEqual(expr, REVIEWED_MINI_VM_RUNS_ON[(wf_name, job_name)], (wf_name, job_name))
+            extra_flags = {f"vars.{extra_var}": "true"} if extra_var else {}
 
-        # Negative cases -> xcode-27
-        negatives = [
-            ("flag missing (PR)", {k: v for k, v in pr_base.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
-            ("flag empty (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": ""}),
-            ("flag false (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
-            ("flag 1 (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": "1"}),
-            ("flag false (verified id PR)", verified_id_pr | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
-            ("flag missing (verified id PR)", {k: v for k, v in verified_id_pr.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
-            ("flag false (push)", push_base | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
-            ("flag missing (push)", {k: v for k, v in push_base.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
-            ("alternate repo (PR)", pr_base | {
-                "github.repository": "other-org/orbit",
-                "github.event.pull_request.head.repo.full_name": "other-org/orbit",
-            }),
-            ("alternate repo (verified id PR)", verified_id_pr | {
-                "github.repository": "other-org/orbit",
-                "github.event.pull_request.head.repo.full_name": "other-org/orbit",
-            }),
-            ("alternate repo (push)", push_base | {"github.repository": "other-org/orbit"}),
-            ("fork repo name", pr_base | {"github.event.pull_request.head.repo.full_name": "outsider/orbit"}),
-            ("fork repo name (verified id)", verified_id_pr | {"github.event.pull_request.head.repo.full_name": "outsider/orbit"}),
-            ("deleted fork / missing head repo", {
-                k: v for k, v in pr_base.items() if k != "github.event.pull_request.head.repo.full_name"
-            }),
-            ("deleted fork / missing head repo (verified id)", {
-                k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.head.repo.full_name"
-            }),
-            ("outsider CONTRIBUTOR", pr_base | {"github.event.pull_request.author_association": "CONTRIBUTOR"}),
-            ("outsider FIRST_TIME_CONTRIBUTOR", pr_base | {
-                "github.event.pull_request.author_association": "FIRST_TIME_CONTRIBUTOR"
-            }),
-            ("outsider FIRST_TIMER", pr_base | {"github.event.pull_request.author_association": "FIRST_TIMER"}),
-            ("outsider MANNEQUIN", pr_base | {"github.event.pull_request.author_association": "MANNEQUIN"}),
-            ("outsider NONE", pr_base | {"github.event.pull_request.author_association": "NONE"}),
-            ("missing author_association", {
-                k: v for k, v in pr_base.items() if k != "github.event.pull_request.author_association"
-            }),
-            ("verified id wrong PR author id", verified_id_pr | {"github.event.pull_request.user.id": 18613262}),
-            ("verified id absent PR author id", {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.user.id"}),
-            ("verified id zero PR author id", verified_id_pr | {"github.event.pull_request.user.id": 0}),
-            ("verified id wrong actor_id", verified_id_pr | {"github.actor_id": "18613262"}),
-            ("verified id leading-zero actor_id", verified_id_pr | {"github.actor_id": "018613261"}),
-            ("verified id absent actor_id", {k: v for k, v in verified_id_pr.items() if k != "github.actor_id"}),
-            ("verified id empty actor_id", verified_id_pr | {"github.actor_id": ""}),
-            ("verified id different triggering_actor", verified_id_pr | {"github.triggering_actor": "other-human"}),
-            ("verified id different actor and actor_id", verified_id_pr | {
-                "github.actor": "other-human",
-                "github.actor_id": "99999999",
-                "github.triggering_actor": "other-human",
-            }),
-            ("verified id actor on other author PR", verified_id_pr | {
-                "github.event.pull_request.user.login": "other-human",
-                "github.event.pull_request.user.id": 99999999,
-            }),
-            ("arbitrary matching non-exception account", verified_id_pr | {
-                "github.event.pull_request.user.id": 99999999,
-                "github.actor_id": "99999999",
-            }),
-            ("verified id bot sender", verified_id_pr | {"github.event.sender.type": "Bot"}),
-            ("verified id bot PR user type", verified_id_pr | {"github.event.pull_request.user.type": "Bot"}),
-            ("verified id bot actor suffix", verified_id_pr | {
-                "github.actor": "dependabot[bot]",
-                "github.triggering_actor": "dependabot[bot]",
-            }),
-            ("verified id bot PR author suffix", verified_id_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
-            ("verified id pull_request_target", verified_id_pr | {"github.event_name": "pull_request_target"}),
-            ("dependabot PR", pr_base | {
-                "github.actor": "dependabot[bot]",
-                "github.triggering_actor": "dependabot[bot]",
-                "github.event.sender.type": "Bot",
-                "github.event.pull_request.user.type": "Bot",
-                "github.event.pull_request.user.login": "dependabot[bot]",
-                "github.event.pull_request.author_association": "NONE",
-            }),
-            ("human re-running dependabot PR", pr_base | {
-                "github.event.pull_request.user.type": "Bot",
-                "github.event.pull_request.user.login": "dependabot[bot]",
-            }),
-            ("PR author user.type Bot without [bot] suffix", pr_base | {
-                "github.event.pull_request.user.type": "Bot",
-                "github.event.pull_request.user.login": "automation-app",
-            }),
-            ("PR author login [bot] with User type", pr_base | {
-                "github.event.pull_request.user.login": "Dependabot[BOT]",
-            }),
-            ("bot actor on human PR", pr_base | {"github.actor": "github-actions[bot]"}),
-            ("bot triggering_actor on human PR", pr_base | {"github.triggering_actor": "dependabot[bot]"}),
-            ("bot sender.type on human PR", pr_base | {"github.event.sender.type": "Bot"}),
-            ("dependabot push to main", push_base | {
-                "github.actor": "dependabot[bot]",
-                "github.triggering_actor": "dependabot[bot]",
-                "github.event.sender.type": "Bot",
-            }),
-            ("bot actor push to main", push_base | {"github.actor": "github-actions[bot]"}),
-            ("bot triggering_actor push to main", push_base | {"github.triggering_actor": "github-actions[bot]"}),
-            ("bot sender.type push to main", push_base | {"github.event.sender.type": "Bot"}),
-            ("merge_group", push_base | {
-                "github.event_name": "merge_group",
-                "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
-            }),
-            ("workflow_dispatch on main", push_base | {"github.event_name": "workflow_dispatch"}),
-            ("pull_request_target", pr_base | {"github.event_name": "pull_request_target"}),
-            ("schedule", push_base | {"github.event_name": "schedule"}),
-            ("push to feature branch", push_base | {"github.ref": "refs/heads/feature"}),
-            ("push tag", push_base | {"github.ref": "refs/tags/v1.0.0"}),
-            ("missing actor", {k: v for k, v in pr_base.items() if k != "github.actor"}),
-            ("missing triggering_actor", {k: v for k, v in pr_base.items() if k != "github.triggering_actor"}),
-            ("missing sender.type", {k: v for k, v in push_base.items() if k != "github.event.sender.type"}),
-            ("missing user.type", {k: v for k, v in pr_base.items() if k != "github.event.pull_request.user.type"}),
-            ("missing user.login", {k: v for k, v in pr_base.items() if k != "github.event.pull_request.user.login"}),
-            ("missing ref on push", {k: v for k, v in push_base.items() if k != "github.ref"}),
-            ("official app bot flag false", official_app_bot_pr | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
-            ("official app bot flag empty", official_app_bot_pr | {"vars.ORBIT_MINI_VM_ENABLED": ""}),
-            ("official app bot flag 1", official_app_bot_pr | {"vars.ORBIT_MINI_VM_ENABLED": "1"}),
-            ("official app bot flag missing", {k: v for k, v in official_app_bot_pr.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
-            ("official app bot alternate repo", official_app_bot_pr | {
-                "github.repository": "other-org/orbit",
-                "github.event.pull_request.head.repo.full_name": "other-org/orbit",
-            }),
-            ("official app bot fork PR", official_app_bot_pr | {
-                "github.event.pull_request.head.repo.full_name": "outsider/orbit",
-            }),
-            ("official app bot missing head repo", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.head.repo.full_name"
-            }),
-            ("official app bot push to main", push_base | {
-                "github.actor": "orbit-nckrtl[bot]",
-                "github.actor_id": "331678173",
-                "github.triggering_actor": "orbit-nckrtl[bot]",
-                "github.event.sender.type": "Bot",
-                "github.event.sender.login": "orbit-nckrtl[bot]",
-                "github.event.sender.id": 331678173,
-            }),
-            ("official app bot merge_group", official_app_bot_pr | {
-                "github.event_name": "merge_group",
-                "github.ref": "refs/heads/gh-readonly-queue/main/pr-153",
-            }),
-            ("official app bot workflow_dispatch", official_app_bot_pr | {"github.event_name": "workflow_dispatch"}),
-            ("official app bot pull_request_target", official_app_bot_pr | {"github.event_name": "pull_request_target"}),
-            ("official app bot schedule", official_app_bot_pr | {"github.event_name": "schedule"}),
-            ("impersonator human named orbit-nckrtl", official_app_bot_pr | {
-                "github.actor": "orbit-nckrtl",
-                "github.actor_id": "99999999",
-                "github.triggering_actor": "orbit-nckrtl",
+            pr_base = {
+                "vars.ORBIT_MINI_VM_ENABLED": "true",
+                **extra_flags,
+                "github.repository": "hardimpactdev/orbit",
+                "github.event_name": "pull_request",
+                "github.actor": "maintainer",
+                "github.actor_id": "42424242",
+                "github.triggering_actor": "maintainer",
                 "github.event.sender.type": "User",
-                "github.event.sender.login": "orbit-nckrtl",
-                "github.event.sender.id": 99999999,
+                "github.event.pull_request.head.repo.full_name": "hardimpactdev/orbit",
                 "github.event.pull_request.user.type": "User",
-                "github.event.pull_request.user.login": "orbit-nckrtl",
-                "github.event.pull_request.user.id": 99999999,
-            }),
-            ("impersonator App ID 5011494 instead of bot user ID", official_app_bot_pr | {
-                "github.actor_id": "5011494",
-                "github.event.sender.id": 5011494,
-                "github.event.pull_request.user.id": 5011494,
-            }),
-            ("impersonator installation ID 164772419 instead of bot user ID", official_app_bot_pr | {
-                "github.actor_id": "164772419",
-                "github.event.sender.id": 164772419,
-                "github.event.pull_request.user.id": 164772419,
-            }),
-            ("impersonator bot login with wrong PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 331678174}),
-            ("impersonator bot login with missing PR user.id", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.user.id"
-            }),
-            ("impersonator bot login with zero PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 0}),
-            ("impersonator bot login with wrong actor_id", official_app_bot_pr | {"github.actor_id": "331678174"}),
-            ("impersonator bot login with leading-zero actor_id", official_app_bot_pr | {"github.actor_id": "0331678173"}),
-            ("impersonator bot login with empty actor_id", official_app_bot_pr | {"github.actor_id": ""}),
-            ("impersonator bot login with missing actor_id", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.actor_id"
-            }),
-            ("impersonator bot login with wrong sender.id", official_app_bot_pr | {"github.event.sender.id": 331678174}),
-            ("impersonator bot login with missing sender.id", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.id"
-            }),
-            ("impersonator bot ID with User PR user.type", official_app_bot_pr | {"github.event.pull_request.user.type": "User"}),
-            ("impersonator bot ID with missing PR user.type", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.user.type"
-            }),
-            ("impersonator bot ID with User sender.type", official_app_bot_pr | {"github.event.sender.type": "User"}),
-            ("impersonator bot ID with missing sender.type", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.type"
-            }),
-            ("impersonator bot ID with wrong PR user.login", official_app_bot_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
-            ("impersonator bot ID with wrong actor", official_app_bot_pr | {"github.actor": "dependabot[bot]"}),
-            ("impersonator bot ID with wrong sender.login", official_app_bot_pr | {"github.event.sender.login": "dependabot[bot]"}),
-            ("other bot renovate[bot] PR", official_app_bot_pr | {
-                "github.actor": "renovate[bot]",
-                "github.actor_id": "29139614",
-                "github.triggering_actor": "renovate[bot]",
-                "github.event.sender.login": "renovate[bot]",
-                "github.event.sender.id": 29139614,
-                "github.event.pull_request.user.login": "renovate[bot]",
-                "github.event.pull_request.user.id": 29139614,
-            }),
-            ("other bot orbit-other[bot] PR", official_app_bot_pr | {
-                "github.actor": "orbit-other[bot]",
-                "github.actor_id": "331678999",
-                "github.triggering_actor": "orbit-other[bot]",
-                "github.event.sender.login": "orbit-other[bot]",
-                "github.event.sender.id": 331678999,
-                "github.event.pull_request.user.login": "orbit-other[bot]",
-                "github.event.pull_request.user.id": 331678999,
-            }),
-            ("mismatched trigger: human re-running official app bot PR", official_app_bot_pr | {
-                "github.triggering_actor": "nckrtl",
-            }),
-            ("mismatched trigger: other bot re-running official app bot PR", official_app_bot_pr | {
-                "github.triggering_actor": "github-actions[bot]",
-            }),
-            ("mismatched trigger: missing triggering_actor on official app bot PR", {
-                k: v for k, v in official_app_bot_pr.items() if k != "github.triggering_actor"
-            }),
-            ("mismatched trigger: human acting on official app bot PR", official_app_bot_pr | {
-                "github.actor": "nckrtl",
+                "github.event.pull_request.user.login": "maintainer",
+                "github.event.pull_request.user.id": 42424242,
+                "github.event.pull_request.author_association": "OWNER",
+            }
+            verified_id_pr = pr_base | {
+                "github.actor": "verified-human",
                 "github.actor_id": "18613261",
-                "github.triggering_actor": "nckrtl",
-                "github.event.sender.type": "User",
-                "github.event.sender.login": "nckrtl",
-                "github.event.sender.id": 18613261,
-            }),
-            ("mismatched trigger: official app bot acting on OWNER human PR", pr_base | {
+                "github.triggering_actor": "verified-human",
+                "github.event.pull_request.user.login": "verified-human",
+                "github.event.pull_request.user.id": 18613261,
+                "github.event.pull_request.author_association": "CONTRIBUTOR",
+            }
+            official_app_bot_pr = {
+                "vars.ORBIT_MINI_VM_ENABLED": "true",
+                **extra_flags,
+                "github.repository": "hardimpactdev/orbit",
+                "github.event_name": "pull_request",
                 "github.actor": "orbit-nckrtl[bot]",
                 "github.actor_id": "331678173",
                 "github.triggering_actor": "orbit-nckrtl[bot]",
                 "github.event.sender.type": "Bot",
                 "github.event.sender.login": "orbit-nckrtl[bot]",
                 "github.event.sender.id": 331678173,
-            }),
-            ("mismatched trigger: official app bot acting on verified human PR", verified_id_pr | {
-                "github.actor": "orbit-nckrtl[bot]",
-                "github.actor_id": "331678173",
-                "github.triggering_actor": "orbit-nckrtl[bot]",
-                "github.event.sender.type": "Bot",
-                "github.event.sender.login": "orbit-nckrtl[bot]",
-                "github.event.sender.id": 331678173,
-            }),
-            ("mismatched trigger: official app bot acting on dependabot PR", official_app_bot_pr | {
-                "github.event.pull_request.user.login": "dependabot[bot]",
-                "github.event.pull_request.user.id": 49699333,
-            }),
-            ("mismatched trigger: human sender on official app bot PR", official_app_bot_pr | {
+                "github.event.pull_request.head.repo.full_name": "hardimpactdev/orbit",
+                "github.event.pull_request.user.type": "Bot",
+                "github.event.pull_request.user.login": "orbit-nckrtl[bot]",
+                "github.event.pull_request.user.id": 331678173,
+                "github.event.pull_request.author_association": "CONTRIBUTOR",
+            }
+            push_base = {
+                "vars.ORBIT_MINI_VM_ENABLED": "true",
+                **extra_flags,
+                "github.repository": "hardimpactdev/orbit",
+                "github.event_name": "push",
+                "github.ref": "refs/heads/main",
+                "github.actor": "maintainer",
+                "github.actor_id": "42424242",
+                "github.triggering_actor": "maintainer",
                 "github.event.sender.type": "User",
-                "github.event.sender.login": "nckrtl",
-                "github.event.sender.id": 18613261,
-            }),
-            ("empty metadata", {}),
-        ]
-        for label, ctx in negatives:
-            with self.subTest(label):
-                self.assertEqual(str(eval_github_expression(expr, ctx)), "xcode-27", label)
+            }
+            merge_queue_bot_push = {
+                "vars.ORBIT_MINI_VM_ENABLED": "true",
+                **extra_flags,
+                "github.repository": "hardimpactdev/orbit",
+                "github.event_name": "push",
+                "github.ref": "refs/heads/main",
+                "github.actor": "github-merge-queue[bot]",
+                "github.actor_id": "118344674",
+                "github.triggering_actor": "github-merge-queue[bot]",
+                "github.event.sender.type": "Bot",
+                "github.event.sender.login": "github-merge-queue[bot]",
+                "github.event.sender.id": 118344674,
+            }
 
-        # Boolean-only account_match and app_bot_match diagnostics agree with their guards.
-        env_step = self.jobs["macos-agent"]["steps"][0]
-        account_match_expr = env_step["env"]["ROUTE_PR_ACCOUNT_MATCH"]
-        app_bot_match_expr = env_step["env"]["ROUTE_PR_APP_BOT_MATCH"]
-        self.assertIn("account_match=${ROUTE_PR_ACCOUNT_MATCH:-unset}", env_step["run"])
-        self.assertIn("app_bot_match=${ROUTE_PR_APP_BOT_MATCH:-unset}", env_step["run"])
-        for env_key, env_expr in env_step["env"].items():
-            self.assertTrue(env_key.startswith("ROUTE_"), env_key)
-            for sample in (pr_base, verified_id_pr, official_app_bot_pr, push_base, {}):
-                self.assertIsInstance(eval_github_expression(env_expr, sample), bool, (env_key, sample))
-        self.assertIs(eval_github_expression(account_match_expr, verified_id_pr), True)
-        for label, ctx in (
-            ("non-exception PR", pr_base),
-            ("official app bot PR", official_app_bot_pr),
-            ("wrong PR author id", verified_id_pr | {"github.event.pull_request.user.id": 18613262}),
-            ("absent PR author id", {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.user.id"}),
-            ("wrong actor_id", verified_id_pr | {"github.actor_id": "18613262"}),
-            ("absent actor_id", {k: v for k, v in verified_id_pr.items() if k != "github.actor_id"}),
-            ("different triggering_actor", verified_id_pr | {"github.triggering_actor": "other-human"}),
-            ("push event", push_base),
-            ("empty metadata", {}),
-        ):
-            with self.subTest(diagnostic=label):
-                self.assertIs(eval_github_expression(account_match_expr, ctx), False, label)
+            with self.subTest(workflow=wf_name, job=job_name):
+                # Positive cases -> orbit-mini-vm
+                for association in ("OWNER", "MEMBER", "COLLABORATOR"):
+                    ctx = pr_base | {"github.event.pull_request.author_association": association}
+                    self.assertEqual(str(eval_github_expression(expr, ctx)), "orbit-mini-vm", association)
+                for association in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"):
+                    ctx = verified_id_pr | {"github.event.pull_request.author_association": association}
+                    self.assertEqual(str(eval_github_expression(expr, ctx)), "orbit-mini-vm", f"verified id {association}")
+                self.assertEqual(
+                    str(eval_github_expression(
+                        expr,
+                        {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.author_association"},
+                    )),
+                    "orbit-mini-vm",
+                )
+                self.assertEqual(
+                    str(eval_github_expression(expr, verified_id_pr | {"github.triggering_actor": "VERIFIED-HUMAN"})),
+                    "orbit-mini-vm",
+                )
+                for association in ("CONTRIBUTOR", "NONE", "FIRST_TIME_CONTRIBUTOR"):
+                    ctx = official_app_bot_pr | {"github.event.pull_request.author_association": association}
+                    self.assertEqual(str(eval_github_expression(expr, ctx)), "orbit-mini-vm", f"official app bot {association}")
+                self.assertEqual(
+                    str(eval_github_expression(
+                        expr,
+                        {k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.author_association"},
+                    )),
+                    "orbit-mini-vm",
+                )
+                self.assertEqual(
+                    str(eval_github_expression(
+                        expr,
+                        official_app_bot_pr | {
+                            "github.actor": "ORBIT-NCKRTL[BOT]",
+                            "github.triggering_actor": "Orbit-Nckrtl[bot]",
+                            "github.event.sender.login": "ORBIT-NCKRTL[BOT]",
+                            "github.event.pull_request.user.login": "Orbit-Nckrtl[bot]",
+                        },
+                    )),
+                    "orbit-mini-vm",
+                )
+                self.assertEqual(str(eval_github_expression(expr, push_base)), "orbit-mini-vm")
+                self.assertEqual(str(eval_github_expression(expr, merge_queue_bot_push)), "orbit-mini-vm")
+                self.assertEqual(
+                    str(eval_github_expression(
+                        expr,
+                        merge_queue_bot_push | {
+                            "github.actor": "GITHUB-MERGE-QUEUE[BOT]",
+                            "github.triggering_actor": "GitHub-Merge-Queue[bot]",
+                            "github.event.sender.login": "GITHUB-MERGE-QUEUE[BOT]",
+                        },
+                    )),
+                    "orbit-mini-vm",
+                )
 
-        self.assertIs(eval_github_expression(app_bot_match_expr, official_app_bot_pr), True)
-        for label, ctx in (
-            ("human OWNER PR", pr_base),
-            ("verified human PR", verified_id_pr),
-            ("App ID 5011494", official_app_bot_pr | {
-                "github.actor_id": "5011494",
-                "github.event.sender.id": 5011494,
-                "github.event.pull_request.user.id": 5011494,
-            }),
-            ("installation ID 164772419", official_app_bot_pr | {
-                "github.actor_id": "164772419",
-                "github.event.sender.id": 164772419,
-                "github.event.pull_request.user.id": 164772419,
-            }),
-            ("wrong PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 331678174}),
-            ("wrong PR user.type", official_app_bot_pr | {"github.event.pull_request.user.type": "User"}),
-            ("wrong PR user.login", official_app_bot_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
-            ("wrong actor", official_app_bot_pr | {"github.actor": "dependabot[bot]"}),
-            ("wrong actor_id", official_app_bot_pr | {"github.actor_id": "331678174"}),
-            ("leading-zero actor_id", official_app_bot_pr | {"github.actor_id": "0331678173"}),
-            ("mismatched triggering_actor", official_app_bot_pr | {"github.triggering_actor": "nckrtl"}),
-            ("wrong sender.type", official_app_bot_pr | {"github.event.sender.type": "User"}),
-            ("wrong sender.login", official_app_bot_pr | {"github.event.sender.login": "dependabot[bot]"}),
-            ("wrong sender.id", official_app_bot_pr | {"github.event.sender.id": 331678174}),
-            ("missing sender.id", {k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.id"}),
-            ("push event", push_base),
-            ("empty metadata", {}),
-        ):
-            with self.subTest(app_bot_diagnostic=label):
-                self.assertIs(eval_github_expression(app_bot_match_expr, ctx), False, label)
+                # Negative cases -> xcode-27
+                negatives = [
+                    ("flag missing (PR)", {k: v for k, v in pr_base.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
+                    ("flag empty (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": ""}),
+                    ("flag false (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
+                    ("flag 1 (PR)", pr_base | {"vars.ORBIT_MINI_VM_ENABLED": "1"}),
+                    ("flag false (verified id PR)", verified_id_pr | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
+                    ("flag missing (verified id PR)", {k: v for k, v in verified_id_pr.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
+                    ("flag false (push)", push_base | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
+                    ("flag missing (push)", {k: v for k, v in push_base.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
+                    ("flag false (merge queue push)", merge_queue_bot_push | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
+                    ("flag missing (merge queue push)", {k: v for k, v in merge_queue_bot_push.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
+                    ("alternate repo (PR)", pr_base | {
+                        "github.repository": "other-org/orbit",
+                        "github.event.pull_request.head.repo.full_name": "other-org/orbit",
+                    }),
+                    ("alternate repo (verified id PR)", verified_id_pr | {
+                        "github.repository": "other-org/orbit",
+                        "github.event.pull_request.head.repo.full_name": "other-org/orbit",
+                    }),
+                    ("alternate repo (push)", push_base | {"github.repository": "other-org/orbit"}),
+                    ("alternate repo (merge queue push)", merge_queue_bot_push | {"github.repository": "other-org/orbit"}),
+                    ("fork repo name", pr_base | {"github.event.pull_request.head.repo.full_name": "outsider/orbit"}),
+                    ("fork repo name (verified id)", verified_id_pr | {"github.event.pull_request.head.repo.full_name": "outsider/orbit"}),
+                    ("deleted fork / missing head repo", {
+                        k: v for k, v in pr_base.items() if k != "github.event.pull_request.head.repo.full_name"
+                    }),
+                    ("deleted fork / missing head repo (verified id)", {
+                        k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.head.repo.full_name"
+                    }),
+                    ("outsider CONTRIBUTOR", pr_base | {"github.event.pull_request.author_association": "CONTRIBUTOR"}),
+                    ("outsider FIRST_TIME_CONTRIBUTOR", pr_base | {
+                        "github.event.pull_request.author_association": "FIRST_TIME_CONTRIBUTOR"
+                    }),
+                    ("outsider FIRST_TIMER", pr_base | {"github.event.pull_request.author_association": "FIRST_TIMER"}),
+                    ("outsider MANNEQUIN", pr_base | {"github.event.pull_request.author_association": "MANNEQUIN"}),
+                    ("outsider NONE", pr_base | {"github.event.pull_request.author_association": "NONE"}),
+                    ("missing author_association", {
+                        k: v for k, v in pr_base.items() if k != "github.event.pull_request.author_association"
+                    }),
+                    ("verified id wrong PR author id", verified_id_pr | {"github.event.pull_request.user.id": 18613262}),
+                    ("verified id absent PR author id", {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.user.id"}),
+                    ("verified id zero PR author id", verified_id_pr | {"github.event.pull_request.user.id": 0}),
+                    ("verified id wrong actor_id", verified_id_pr | {"github.actor_id": "18613262"}),
+                    ("verified id leading-zero actor_id", verified_id_pr | {"github.actor_id": "018613261"}),
+                    ("verified id absent actor_id", {k: v for k, v in verified_id_pr.items() if k != "github.actor_id"}),
+                    ("verified id empty actor_id", verified_id_pr | {"github.actor_id": ""}),
+                    ("verified id different triggering_actor", verified_id_pr | {"github.triggering_actor": "other-human"}),
+                    ("verified id different actor and actor_id", verified_id_pr | {
+                        "github.actor": "other-human",
+                        "github.actor_id": "99999999",
+                        "github.triggering_actor": "other-human",
+                    }),
+                    ("verified id actor on other author PR", verified_id_pr | {
+                        "github.event.pull_request.user.login": "other-human",
+                        "github.event.pull_request.user.id": 99999999,
+                    }),
+                    ("arbitrary matching non-exception account", verified_id_pr | {
+                        "github.event.pull_request.user.id": 99999999,
+                        "github.actor_id": "99999999",
+                    }),
+                    ("verified id bot sender", verified_id_pr | {"github.event.sender.type": "Bot"}),
+                    ("verified id bot PR user type", verified_id_pr | {"github.event.pull_request.user.type": "Bot"}),
+                    ("verified id bot actor suffix", verified_id_pr | {
+                        "github.actor": "dependabot[bot]",
+                        "github.triggering_actor": "dependabot[bot]",
+                    }),
+                    ("verified id bot PR author suffix", verified_id_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
+                    ("verified id pull_request_target", verified_id_pr | {"github.event_name": "pull_request_target"}),
+                    ("dependabot PR", pr_base | {
+                        "github.actor": "dependabot[bot]",
+                        "github.triggering_actor": "dependabot[bot]",
+                        "github.event.sender.type": "Bot",
+                        "github.event.pull_request.user.type": "Bot",
+                        "github.event.pull_request.user.login": "dependabot[bot]",
+                        "github.event.pull_request.author_association": "NONE",
+                    }),
+                    ("human re-running dependabot PR", pr_base | {
+                        "github.event.pull_request.user.type": "Bot",
+                        "github.event.pull_request.user.login": "dependabot[bot]",
+                    }),
+                    ("PR author user.type Bot without [bot] suffix", pr_base | {
+                        "github.event.pull_request.user.type": "Bot",
+                        "github.event.pull_request.user.login": "automation-app",
+                    }),
+                    ("PR author login [bot] with User type", pr_base | {
+                        "github.event.pull_request.user.login": "Dependabot[BOT]",
+                    }),
+                    ("bot actor on human PR", pr_base | {"github.actor": "github-actions[bot]"}),
+                    ("bot triggering_actor on human PR", pr_base | {"github.triggering_actor": "dependabot[bot]"}),
+                    ("bot sender.type on human PR", pr_base | {"github.event.sender.type": "Bot"}),
+                    ("dependabot push to main", push_base | {
+                        "github.actor": "dependabot[bot]",
+                        "github.triggering_actor": "dependabot[bot]",
+                        "github.event.sender.type": "Bot",
+                    }),
+                    ("bot actor push to main", push_base | {"github.actor": "github-actions[bot]"}),
+                    ("bot triggering_actor push to main", push_base | {"github.triggering_actor": "github-actions[bot]"}),
+                    ("bot sender.type push to main", push_base | {"github.event.sender.type": "Bot"}),
+                    ("merge_group human", push_base | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+                    }),
+                    ("merge_group github-merge-queue[bot] queue ref", merge_queue_bot_push | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+                    }),
+                    ("merge_group github-merge-queue[bot] main ref", merge_queue_bot_push | {
+                        "github.event_name": "merge_group",
+                    }),
+                    ("merge queue bot PR", merge_queue_bot_push | {
+                        "github.event_name": "pull_request",
+                        "github.event.pull_request.head.repo.full_name": "hardimpactdev/orbit",
+                        "github.event.pull_request.user.type": "Bot",
+                        "github.event.pull_request.user.login": "github-merge-queue[bot]",
+                        "github.event.pull_request.user.id": 118344674,
+                    }),
+                    ("merge queue bot workflow_dispatch", merge_queue_bot_push | {"github.event_name": "workflow_dispatch"}),
+                    ("merge queue bot pull_request_target", merge_queue_bot_push | {"github.event_name": "pull_request_target"}),
+                    ("merge queue bot schedule", merge_queue_bot_push | {"github.event_name": "schedule"}),
+                    ("merge queue bot push to feature branch", merge_queue_bot_push | {"github.ref": "refs/heads/feature"}),
+                    ("merge queue bot push to readonly queue branch", merge_queue_bot_push | {
+                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+                    }),
+                    ("merge queue bot push tag", merge_queue_bot_push | {"github.ref": "refs/tags/v1.0.0"}),
+                    ("merge queue bot missing ref", {k: v for k, v in merge_queue_bot_push.items() if k != "github.ref"}),
+                    ("merge queue bot wrong actor", merge_queue_bot_push | {"github.actor": "github-actions[bot]"}),
+                    ("merge queue bot wrong actor_id", merge_queue_bot_push | {"github.actor_id": "118344675"}),
+                    ("merge queue bot leading-zero actor_id", merge_queue_bot_push | {"github.actor_id": "0118344674"}),
+                    ("merge queue bot empty actor_id", merge_queue_bot_push | {"github.actor_id": ""}),
+                    ("merge queue bot missing actor_id", {k: v for k, v in merge_queue_bot_push.items() if k != "github.actor_id"}),
+                    ("merge queue bot mismatched human triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "nckrtl"}),
+                    ("merge queue bot mismatched other bot triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "github-actions[bot]"}),
+                    ("merge queue bot missing triggering_actor", {k: v for k, v in merge_queue_bot_push.items() if k != "github.triggering_actor"}),
+                    ("merge queue bot User sender.type", merge_queue_bot_push | {"github.event.sender.type": "User"}),
+                    ("merge queue bot missing sender.type", {k: v for k, v in merge_queue_bot_push.items() if k != "github.event.sender.type"}),
+                    ("merge queue bot wrong sender.login", merge_queue_bot_push | {"github.event.sender.login": "github-actions[bot]"}),
+                    ("merge queue bot missing sender.login", {k: v for k, v in merge_queue_bot_push.items() if k != "github.event.sender.login"}),
+                    ("merge queue bot wrong sender.id", merge_queue_bot_push | {"github.event.sender.id": 118344675}),
+                    ("merge queue bot zero sender.id", merge_queue_bot_push | {"github.event.sender.id": 0}),
+                    ("merge queue bot missing sender.id", {k: v for k, v in merge_queue_bot_push.items() if k != "github.event.sender.id"}),
+                    ("workflow_dispatch on main", push_base | {"github.event_name": "workflow_dispatch"}),
+                    ("pull_request_target", pr_base | {"github.event_name": "pull_request_target"}),
+                    ("schedule", push_base | {"github.event_name": "schedule"}),
+                    ("push to feature branch", push_base | {"github.ref": "refs/heads/feature"}),
+                    ("push tag", push_base | {"github.ref": "refs/tags/v1.0.0"}),
+                    ("missing actor", {k: v for k, v in pr_base.items() if k != "github.actor"}),
+                    ("missing triggering_actor", {k: v for k, v in pr_base.items() if k != "github.triggering_actor"}),
+                    ("missing sender.type", {k: v for k, v in push_base.items() if k != "github.event.sender.type"}),
+                    ("missing user.type", {k: v for k, v in pr_base.items() if k != "github.event.pull_request.user.type"}),
+                    ("missing user.login", {k: v for k, v in pr_base.items() if k != "github.event.pull_request.user.login"}),
+                    ("missing ref on push", {k: v for k, v in push_base.items() if k != "github.ref"}),
+                    ("official app bot flag false", official_app_bot_pr | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
+                    ("official app bot flag empty", official_app_bot_pr | {"vars.ORBIT_MINI_VM_ENABLED": ""}),
+                    ("official app bot flag 1", official_app_bot_pr | {"vars.ORBIT_MINI_VM_ENABLED": "1"}),
+                    ("official app bot flag missing", {k: v for k, v in official_app_bot_pr.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
+                    ("official app bot alternate repo", official_app_bot_pr | {
+                        "github.repository": "other-org/orbit",
+                        "github.event.pull_request.head.repo.full_name": "other-org/orbit",
+                    }),
+                    ("official app bot fork PR", official_app_bot_pr | {
+                        "github.event.pull_request.head.repo.full_name": "outsider/orbit",
+                    }),
+                    ("official app bot missing head repo", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.head.repo.full_name"
+                    }),
+                    ("official app bot push to main", push_base | {
+                        "github.actor": "orbit-nckrtl[bot]",
+                        "github.actor_id": "331678173",
+                        "github.triggering_actor": "orbit-nckrtl[bot]",
+                        "github.event.sender.type": "Bot",
+                        "github.event.sender.login": "orbit-nckrtl[bot]",
+                        "github.event.sender.id": 331678173,
+                    }),
+                    ("official app bot merge_group", official_app_bot_pr | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-153",
+                    }),
+                    ("official app bot workflow_dispatch", official_app_bot_pr | {"github.event_name": "workflow_dispatch"}),
+                    ("official app bot pull_request_target", official_app_bot_pr | {"github.event_name": "pull_request_target"}),
+                    ("official app bot schedule", official_app_bot_pr | {"github.event_name": "schedule"}),
+                    ("impersonator human named orbit-nckrtl", official_app_bot_pr | {
+                        "github.actor": "orbit-nckrtl",
+                        "github.actor_id": "99999999",
+                        "github.triggering_actor": "orbit-nckrtl",
+                        "github.event.sender.type": "User",
+                        "github.event.sender.login": "orbit-nckrtl",
+                        "github.event.sender.id": 99999999,
+                        "github.event.pull_request.user.type": "User",
+                        "github.event.pull_request.user.login": "orbit-nckrtl",
+                        "github.event.pull_request.user.id": 99999999,
+                    }),
+                    ("impersonator App ID 5011494 instead of bot user ID", official_app_bot_pr | {
+                        "github.actor_id": "5011494",
+                        "github.event.sender.id": 5011494,
+                        "github.event.pull_request.user.id": 5011494,
+                    }),
+                    ("impersonator installation ID 164772419 instead of bot user ID", official_app_bot_pr | {
+                        "github.actor_id": "164772419",
+                        "github.event.sender.id": 164772419,
+                        "github.event.pull_request.user.id": 164772419,
+                    }),
+                    ("impersonator bot login with wrong PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 331678174}),
+                    ("impersonator bot login with missing PR user.id", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.user.id"
+                    }),
+                    ("impersonator bot login with zero PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 0}),
+                    ("impersonator bot login with wrong actor_id", official_app_bot_pr | {"github.actor_id": "331678174"}),
+                    ("impersonator bot login with leading-zero actor_id", official_app_bot_pr | {"github.actor_id": "0331678173"}),
+                    ("impersonator bot login with empty actor_id", official_app_bot_pr | {"github.actor_id": ""}),
+                    ("impersonator bot login with missing actor_id", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.actor_id"
+                    }),
+                    ("impersonator bot login with wrong sender.id", official_app_bot_pr | {"github.event.sender.id": 331678174}),
+                    ("impersonator bot login with missing sender.id", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.id"
+                    }),
+                    ("impersonator bot ID with User PR user.type", official_app_bot_pr | {"github.event.pull_request.user.type": "User"}),
+                    ("impersonator bot ID with missing PR user.type", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.user.type"
+                    }),
+                    ("impersonator bot ID with User sender.type", official_app_bot_pr | {"github.event.sender.type": "User"}),
+                    ("impersonator bot ID with missing sender.type", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.type"
+                    }),
+                    ("impersonator bot ID with wrong PR user.login", official_app_bot_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
+                    ("impersonator bot ID with wrong actor", official_app_bot_pr | {"github.actor": "dependabot[bot]"}),
+                    ("impersonator bot ID with wrong sender.login", official_app_bot_pr | {"github.event.sender.login": "dependabot[bot]"}),
+                    ("other bot renovate[bot] PR", official_app_bot_pr | {
+                        "github.actor": "renovate[bot]",
+                        "github.actor_id": "29139614",
+                        "github.triggering_actor": "renovate[bot]",
+                        "github.event.sender.login": "renovate[bot]",
+                        "github.event.sender.id": 29139614,
+                        "github.event.pull_request.user.login": "renovate[bot]",
+                        "github.event.pull_request.user.id": 29139614,
+                    }),
+                    ("other bot orbit-other[bot] PR", official_app_bot_pr | {
+                        "github.actor": "orbit-other[bot]",
+                        "github.actor_id": "331678999",
+                        "github.triggering_actor": "orbit-other[bot]",
+                        "github.event.sender.login": "orbit-other[bot]",
+                        "github.event.sender.id": 331678999,
+                        "github.event.pull_request.user.login": "orbit-other[bot]",
+                        "github.event.pull_request.user.id": 331678999,
+                    }),
+                    ("mismatched trigger: human re-running official app bot PR", official_app_bot_pr | {
+                        "github.triggering_actor": "nckrtl",
+                    }),
+                    ("mismatched trigger: other bot re-running official app bot PR", official_app_bot_pr | {
+                        "github.triggering_actor": "github-actions[bot]",
+                    }),
+                    ("mismatched trigger: missing triggering_actor on official app bot PR", {
+                        k: v for k, v in official_app_bot_pr.items() if k != "github.triggering_actor"
+                    }),
+                    ("mismatched trigger: human acting on official app bot PR", official_app_bot_pr | {
+                        "github.actor": "nckrtl",
+                        "github.actor_id": "18613261",
+                        "github.triggering_actor": "nckrtl",
+                        "github.event.sender.type": "User",
+                        "github.event.sender.login": "nckrtl",
+                        "github.event.sender.id": 18613261,
+                    }),
+                    ("mismatched trigger: official app bot acting on OWNER human PR", pr_base | {
+                        "github.actor": "orbit-nckrtl[bot]",
+                        "github.actor_id": "331678173",
+                        "github.triggering_actor": "orbit-nckrtl[bot]",
+                        "github.event.sender.type": "Bot",
+                        "github.event.sender.login": "orbit-nckrtl[bot]",
+                        "github.event.sender.id": 331678173,
+                    }),
+                    ("mismatched trigger: official app bot acting on verified human PR", verified_id_pr | {
+                        "github.actor": "orbit-nckrtl[bot]",
+                        "github.actor_id": "331678173",
+                        "github.triggering_actor": "orbit-nckrtl[bot]",
+                        "github.event.sender.type": "Bot",
+                        "github.event.sender.login": "orbit-nckrtl[bot]",
+                        "github.event.sender.id": 331678173,
+                    }),
+                    ("mismatched trigger: official app bot acting on dependabot PR", official_app_bot_pr | {
+                        "github.event.pull_request.user.login": "dependabot[bot]",
+                        "github.event.pull_request.user.id": 49699333,
+                    }),
+                    ("mismatched trigger: human sender on official app bot PR", official_app_bot_pr | {
+                        "github.event.sender.type": "User",
+                        "github.event.sender.login": "nckrtl",
+                        "github.event.sender.id": 18613261,
+                    }),
+                    ("empty metadata", {}),
+                ]
+                if extra_var:
+                    other_var = next(v for v in all_extra_vars if v != extra_var)
+                    for base_name, base_ctx in (
+                        ("PR", pr_base),
+                        ("verified id PR", verified_id_pr),
+                        ("official app bot PR", official_app_bot_pr),
+                        ("push", push_base),
+                        ("merge queue push", merge_queue_bot_push),
+                    ):
+                        negatives.extend([
+                            (f"{extra_var} missing ({base_name})", {k: v for k, v in base_ctx.items() if k != f"vars.{extra_var}"}),
+                            (f"{extra_var} empty ({base_name})", base_ctx | {f"vars.{extra_var}": ""}),
+                            (f"{extra_var} false ({base_name})", base_ctx | {f"vars.{extra_var}": "false"}),
+                            (f"{extra_var} 1 ({base_name})", base_ctx | {f"vars.{extra_var}": "1"}),
+                            (f"only sibling {other_var} true ({base_name})", {k: v for k, v in base_ctx.items() if k != f"vars.{extra_var}"} | {f"vars.{other_var}": "true"}),
+                        ])
+                for label, ctx in negatives:
+                    with self.subTest(label=label):
+                        self.assertEqual(str(eval_github_expression(expr, ctx)), "xcode-27", label)
+
+                # Boolean-only diagnostics agree with their guards across all three jobs.
+                env_step = job["steps"][0]
+                account_match_expr = env_step["env"]["ROUTE_PR_ACCOUNT_MATCH"]
+                app_bot_match_expr = env_step["env"]["ROUTE_PR_APP_BOT_MATCH"]
+                mq_bot_match_expr = env_step["env"]["ROUTE_PUSH_MERGE_QUEUE_BOT_MATCH"]
+                self.assertIn("account_match=${ROUTE_PR_ACCOUNT_MATCH:-unset}", env_step["run"])
+                self.assertIn("app_bot_match=${ROUTE_PR_APP_BOT_MATCH:-unset}", env_step["run"])
+                self.assertIn("merge_queue_bot_push=${ROUTE_PUSH_MERGE_QUEUE_BOT_MATCH:-unset}", env_step["run"])
+                if extra_route_env:
+                    self.assertIn(f"{extra_log_key}=${{{extra_route_env}:-unset}}", env_step["run"])
+                    self.assertIs(eval_github_expression(env_step["env"][extra_route_env], pr_base), True)
+                    self.assertIs(eval_github_expression(env_step["env"][extra_route_env], {}), False)
+                for env_key, env_expr in env_step["env"].items():
+                    self.assertTrue(env_key.startswith("ROUTE_"), env_key)
+                    for sample in (pr_base, verified_id_pr, official_app_bot_pr, push_base, merge_queue_bot_push, {}):
+                        self.assertIsInstance(eval_github_expression(env_expr, sample), bool, (env_key, sample))
+
+                self.assertIs(eval_github_expression(account_match_expr, verified_id_pr), True)
+                for label, ctx in (
+                    ("non-exception PR", pr_base),
+                    ("official app bot PR", official_app_bot_pr),
+                    ("merge queue bot push", merge_queue_bot_push),
+                    ("wrong PR author id", verified_id_pr | {"github.event.pull_request.user.id": 18613262}),
+                    ("absent PR author id", {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.user.id"}),
+                    ("wrong actor_id", verified_id_pr | {"github.actor_id": "18613262"}),
+                    ("absent actor_id", {k: v for k, v in verified_id_pr.items() if k != "github.actor_id"}),
+                    ("different triggering_actor", verified_id_pr | {"github.triggering_actor": "other-human"}),
+                    ("push event", push_base),
+                    ("empty metadata", {}),
+                ):
+                    self.assertIs(eval_github_expression(account_match_expr, ctx), False, label)
+
+                self.assertIs(eval_github_expression(app_bot_match_expr, official_app_bot_pr), True)
+                for label, ctx in (
+                    ("human OWNER PR", pr_base),
+                    ("verified human PR", verified_id_pr),
+                    ("merge queue bot push", merge_queue_bot_push),
+                    ("App ID 5011494", official_app_bot_pr | {
+                        "github.actor_id": "5011494",
+                        "github.event.sender.id": 5011494,
+                        "github.event.pull_request.user.id": 5011494,
+                    }),
+                    ("installation ID 164772419", official_app_bot_pr | {
+                        "github.actor_id": "164772419",
+                        "github.event.sender.id": 164772419,
+                        "github.event.pull_request.user.id": 164772419,
+                    }),
+                    ("wrong PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 331678174}),
+                    ("wrong PR user.type", official_app_bot_pr | {"github.event.pull_request.user.type": "User"}),
+                    ("wrong PR user.login", official_app_bot_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
+                    ("wrong actor", official_app_bot_pr | {"github.actor": "dependabot[bot]"}),
+                    ("wrong actor_id", official_app_bot_pr | {"github.actor_id": "331678174"}),
+                    ("leading-zero actor_id", official_app_bot_pr | {"github.actor_id": "0331678173"}),
+                    ("mismatched triggering_actor", official_app_bot_pr | {"github.triggering_actor": "nckrtl"}),
+                    ("wrong sender.type", official_app_bot_pr | {"github.event.sender.type": "User"}),
+                    ("wrong sender.login", official_app_bot_pr | {"github.event.sender.login": "dependabot[bot]"}),
+                    ("wrong sender.id", official_app_bot_pr | {"github.event.sender.id": 331678174}),
+                    ("missing sender.id", {k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.id"}),
+                    ("push event", push_base),
+                    ("empty metadata", {}),
+                ):
+                    self.assertIs(eval_github_expression(app_bot_match_expr, ctx), False, label)
+
+                self.assertIs(eval_github_expression(mq_bot_match_expr, merge_queue_bot_push), True)
+                for label, ctx in (
+                    ("human push", push_base),
+                    ("human PR", pr_base),
+                    ("official app bot PR", official_app_bot_pr),
+                    ("merge_group event", merge_queue_bot_push | {"github.event_name": "merge_group"}),
+                    ("non-main push", merge_queue_bot_push | {"github.ref": "refs/heads/feature"}),
+                    ("wrong actor", merge_queue_bot_push | {"github.actor": "github-actions[bot]"}),
+                    ("wrong actor_id", merge_queue_bot_push | {"github.actor_id": "118344675"}),
+                    ("leading-zero actor_id", merge_queue_bot_push | {"github.actor_id": "0118344674"}),
+                    ("mismatched triggering_actor", merge_queue_bot_push | {"github.triggering_actor": "nckrtl"}),
+                    ("wrong sender.type", merge_queue_bot_push | {"github.event.sender.type": "User"}),
+                    ("wrong sender.login", merge_queue_bot_push | {"github.event.sender.login": "github-actions[bot]"}),
+                    ("wrong sender.id", merge_queue_bot_push | {"github.event.sender.id": 118344675}),
+                    ("missing sender.id", {k: v for k, v in merge_queue_bot_push.items() if k != "github.event.sender.id"}),
+                    ("empty metadata", {}),
+                ):
+                    self.assertIs(eval_github_expression(mq_bot_match_expr, ctx), False, label)
 
     def test_macos_agent_job_invariants_clt_toolchain_isolation_and_nonzero_tests(self):
         job = self.jobs["macos-agent"]
@@ -1016,11 +1233,383 @@ class WorkflowTests(unittest.TestCase):
             for p in fixtures:
                 p.unlink(missing_ok=True) if (p.is_symlink() or p.is_file()) else shutil.rmtree(p, ignore_errors=True)
 
+    def test_conn_gpui_and_ios_mini_vm_invariants_isolation_toolchain_and_caches(self):
+        gpui_doc = load("conn-gpui-checks.yml")
+        ios_doc = load("conn-ios-checks.yml")
+        self.assertEqual(gpui_doc["permissions"], {"contents": "read"})
+        self.assertEqual(ios_doc["permissions"], {"contents": "read"})
+        gpui = gpui_doc["jobs"]["macos"]
+        ios = ios_doc["jobs"]["apple"]
+        self.assertNotIn("permissions", gpui)
+        self.assertNotIn("permissions", ios)
+        self.assertEqual(gpui["env"]["CARGO_PROFILE_DEV_DEBUG_ASSERTIONS"], "true")
+        self.assertEqual(gpui["env"]["CONN_REQUIRE_CEF_STRESS"], "1")
+
+        gpui_steps = {s.get("name"): s for s in gpui["steps"] if s.get("name")}
+        ios_steps = {s.get("name"): s for s in ios["steps"] if s.get("name")}
+
+        # Checkout persists no credentials and cleans the workspace on both.
+        for label, job in (("gpui", gpui), ("ios", ios)):
+            checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+            self.assertIs(checkout["with"]["persist-credentials"], False, label)
+            self.assertIs(checkout["with"]["clean"], True, label)
+
+        # Setup Rust (dtolnay/rust-toolchain) is hosted-only so Mini VM default Rust 1.100.1 stays intact.
+        self.assertEqual(gpui_steps["Setup Rust"]["if"], "runner.environment == 'github-hosted'")
+        self.assertEqual(ios_steps["Setup Rust"]["if"], "runner.environment == 'github-hosted'")
+
+        # Hosted caches are never restored or saved on Mini VM; hosted cold/main behavior is preserved.
+        for step_name, expect_cold in (
+            ("Restore CEF", False),
+            ("Restore Cargo", True),
+            ("Save CEF", False),
+            ("Save Cargo on main", True),
+        ):
+            cond = gpui_steps[step_name]["if"]
+            self.assertIn("runner.environment == 'github-hosted'", cond, step_name)
+            for runner_env in ("self-hosted", ""):
+                self.assertFalse(
+                    bool(eval_github_expression(cond, {
+                        "runner.environment": runner_env,
+                        "inputs.cold": False,
+                        "github.event_name": "push",
+                        "github.ref": "refs/heads/main",
+                        "steps.cef-cache.outputs.cache-hit": "false",
+                        "steps.cargo-cache.outputs.cache-hit": "false",
+                    })),
+                    (step_name, runner_env),
+                )
+            self.assertTrue(
+                bool(eval_github_expression(cond, {
+                    "runner.environment": "github-hosted",
+                    "inputs.cold": False,
+                    "github.event_name": "push",
+                    "github.ref": "refs/heads/main",
+                    "steps.cef-cache.outputs.cache-hit": "false",
+                    "steps.cargo-cache.outputs.cache-hit": "false",
+                })),
+                (step_name, "github-hosted"),
+            )
+            if expect_cold:
+                self.assertFalse(
+                    bool(eval_github_expression(cond, {
+                        "runner.environment": "github-hosted",
+                        "inputs.cold": True,
+                        "github.event_name": "push",
+                        "github.ref": "refs/heads/main",
+                        "steps.cargo-cache.outputs.cache-hit": "false",
+                    })),
+                    (step_name, "cold"),
+                )
+
+        for step_name in ("Restore Cargo", "Save Cargo on main"):
+            cond = ios_steps[step_name]["if"]
+            self.assertIn("runner.environment == 'github-hosted'", cond, step_name)
+            for runner_env in ("self-hosted", ""):
+                self.assertFalse(
+                    bool(eval_github_expression(cond, {
+                        "runner.environment": runner_env,
+                        "inputs.cold": False,
+                        "github.event_name": "push",
+                        "github.ref": "refs/heads/main",
+                        "steps.cargo-cache.outputs.cache-hit": "false",
+                    })),
+                    ("ios", step_name, runner_env),
+                )
+            self.assertTrue(
+                bool(eval_github_expression(cond, {
+                    "runner.environment": "github-hosted",
+                    "inputs.cold": False,
+                    "github.event_name": "push",
+                    "github.ref": "refs/heads/main",
+                    "steps.cargo-cache.outputs.cache-hit": "false",
+                })),
+                ("ios", step_name, "github-hosted"),
+            )
+            self.assertFalse(
+                bool(eval_github_expression(cond, {
+                    "runner.environment": "github-hosted",
+                    "inputs.cold": True,
+                    "github.event_name": "push",
+                    "github.ref": "refs/heads/main",
+                    "steps.cargo-cache.outputs.cache-hit": "false",
+                })),
+                ("ios", step_name, "cold"),
+            )
+
+        # GPUI CEF path uses runner.temp on hosted and private Mini VM dir on self-hosted.
+        for step_name in (
+            "Provision pinned CEF runtime",
+            "Run GPUI checks",
+            "Run early_malloc_zone and sqlite_across_cef integration tests",
+        ):
+            cef_expr = gpui_steps[step_name]["env"]["CONN_GPUI_CEF_DIR"]
+            self.assertEqual(
+                str(eval_github_expression(cef_expr, {
+                    "runner.environment": "github-hosted",
+                    "runner.temp": "/Users/runner/work/_temp",
+                    "env.CONN_GPUI_CEF_DIR": "",
+                })),
+                "/Users/runner/work/_temp/conn-gpui-cef",
+                step_name,
+            )
+            self.assertEqual(
+                str(eval_github_expression(cef_expr, {
+                    "runner.environment": "self-hosted",
+                    "runner.temp": "/Users/runner/work/_temp",
+                    "env.CONN_GPUI_CEF_DIR": "/tmp/om.12345678/cef",
+                })),
+                "/tmp/om.12345678/cef",
+                step_name,
+            )
+
+        # Real tests, stress and SDK gates are preserved.
+        self.assertIn("clang -fsyntax-only -Wall -Wextra -Werror conn/apps/gpui/crates/conn-web/native/early_malloc_zone.c",
+                      gpui_steps["Syntax-check early_malloc_zone.c"]["run"])
+        self.assertIn("cargo run --locked -p conn-web --example ensure_cef",
+                      gpui_steps["Provision pinned CEF runtime"]["run"])
+        self.assertEqual(gpui_steps["Run GPUI checks"]["run"], "conn/apps/gpui/scripts/check.sh --gpui-only")
+        self.assertEqual(
+            gpui_steps["Run early_malloc_zone and sqlite_across_cef integration tests"]["run"],
+            "cargo test --locked -p conn-web --test early_malloc_zone --test sqlite_across_cef",
+        )
+        self.assertIn("xcodebuild -version", ios_steps["The iOS SDK covers the deployment target"]["run"])
+        self.assertIn("xcrun --sdk iphonesimulator --show-sdk-version", ios_steps["The iOS SDK covers the deployment target"]["run"])
+        self.assertEqual(ios_steps["Build conn-ffi for iOS and package ConnCore.xcframework"]["run"], "scripts/build-core.sh")
+        self.assertIn("xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 6",
+                      ios_steps["Typecheck the bindings and the DesignKit-free app files"]["run"])
+
+        # Offline validation of macOS 27 + SDK 27 check for GPUI and iOS.
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+
+            def write_stub(name, body):
+                p = bin_dir / name
+                p.write_text(f"#!/usr/bin/env bash\n{body}\n")
+                p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+            for wf_label, step in (("gpui", gpui["steps"][0]), ("ios", ios["steps"][0])):
+                for case, os_ver, sdk_ver, expect_rc in (
+                    ("macOS 27 + SDK 27", "27.0", "27.0", 0),
+                    ("macOS 26", "26.4", "27.0", 1),
+                    ("SDK 26", "27.0", "26.4", 1),
+                ):
+                    write_stub("sw_vers", f'if [[ "$1" == "-productVersion" ]]; then echo "{os_ver}"; else echo "27A1"; fi')
+                    write_stub("xcrun", f'echo "{sdk_ver}"')
+                    write_stub("xcode-select", 'echo "/Applications/Xcode.app/Contents/Developer"')
+                    write_stub("xcodebuild", 'echo "Xcode 27.0"')
+                    proc = subprocess.run(["bash", "-c", step["run"]], env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+                                          capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, expect_rc, (wf_label, case, proc.stdout, proc.stderr))
+
+        # Offline validation of unprivileged Rust 1.99.1 install/verify without altering default 1.100.1.
+        for wf_label, step, work_dir, need_targets in (
+            ("gpui", gpui_steps["Verify pinned Rust toolchain"], ROOT / "conn/apps/gpui", False),
+            ("ios", ios_steps["Verify pinned Rust toolchain"], ROOT / "conn", True),
+        ):
+            for mode in ("missing_toolchain", "missing_extras", "already_installed", "github_hosted"):
+                with self.subTest(toolchain_check=wf_label, mode=mode), tempfile.TemporaryDirectory() as tmp:
+                    fake_home = Path(tmp) / "home"
+                    cargo_bin = fake_home / ".cargo/bin"
+                    cargo_bin.mkdir(parents=True)
+                    state_dir = Path(tmp) / "state"
+                    state_dir.mkdir()
+                    log_file = Path(tmp) / "rustup.log"
+                    gh_path = Path(tmp) / "github_path"
+                    gh_path.write_text("")
+                    if mode in ("already_installed", "github_hosted"):
+                        (state_dir / "components").write_text(
+                            "rustc-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\n"
+                        )
+                        (state_dir / "targets").write_text(
+                            "aarch64-apple-darwin\naarch64-apple-ios\naarch64-apple-ios-sim\n"
+                        )
+                    elif mode == "missing_extras":
+                        (state_dir / "components").write_text("rustc-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\n")
+                        (state_dir / "targets").write_text("aarch64-apple-darwin\naarch64-apple-ios\n")
+
+                    rustup_script = cargo_bin / "rustup"
+                    rustup_script.write_text(
+                        "#!/usr/bin/env bash\n"
+                        "set -euo pipefail\n"
+                        f'STATE="{state_dir}"\n'
+                        f'LOG="{log_file}"\n'
+                        'printf "%s\\n" "$*" >> "$LOG"\n'
+                        'case "$1" in\n'
+                        '  default) echo "must never change default" >&2; exit 99 ;;\n'
+                        '  toolchain)\n'
+                        '    if [[ "$*" == *"--default"* ]]; then echo "must never pass --default" >&2; exit 99; fi\n'
+                        '    printf "rustc-aarch64-apple-darwin\\nrustfmt-aarch64-apple-darwin\\nclippy-aarch64-apple-darwin\\n" > "$STATE/components"\n'
+                        '    printf "aarch64-apple-darwin\\n" > "$STATE/targets"\n'
+                        '    if [[ "$*" == *"aarch64-apple-ios"* ]]; then\n'
+                        '      printf "aarch64-apple-ios\\naarch64-apple-ios-sim\\n" >> "$STATE/targets"\n'
+                        '    fi\n'
+                        '    ;;\n'
+                        '  component)\n'
+                        '    if [[ "$2" == "list" ]]; then\n'
+                        '      [[ -f "$STATE/components" ]] || exit 1\n'
+                        '      cat "$STATE/components"\n'
+                        '    elif [[ "$2" == "add" ]]; then\n'
+                        '      printf "%s-aarch64-apple-darwin\\n" "${@: -1}" >> "$STATE/components"\n'
+                        '    fi\n'
+                        '    ;;\n'
+                        '  target)\n'
+                        '    if [[ "$2" == "list" ]]; then\n'
+                        '      [[ -f "$STATE/targets" ]] || exit 1\n'
+                        '      cat "$STATE/targets"\n'
+                        '    elif [[ "$2" == "add" ]]; then\n'
+                        '      printf "%s\\n" "${@: -1}" >> "$STATE/targets"\n'
+                        '    fi\n'
+                        '    ;;\n'
+                        '  show)\n'
+                        '    echo "1.99.1-aarch64-apple-darwin (overridden by rust-toolchain.toml)"\n'
+                        '    ;;\n'
+                        'esac\n'
+                    )
+                    rustup_script.chmod(0o755)
+                    for tool, out in (("rustc", "rustc 1.99.1 (stub)"), ("cargo", "cargo 1.99.1 (stub)")):
+                        p = cargo_bin / tool
+                        p.write_text(f"#!/usr/bin/env bash\necho '{out}'\n")
+                        p.chmod(0o755)
+
+                    env = {
+                        "PATH": "/usr/bin:/bin",
+                        "HOME": str(fake_home),
+                        "GITHUB_PATH": str(gh_path),
+                        "RUST_TOOLCHAIN": "1.99.1",
+                        "RUNNER_ENV": "github-hosted" if mode == "github_hosted" else "self-hosted",
+                    }
+                    proc = subprocess.run(["bash", "-c", step["run"]], cwd=work_dir, env=env, capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0, (wf_label, mode, proc.stdout, proc.stderr))
+                    logged = log_file.read_text() if log_file.exists() else ""
+                    self.assertNotIn("default", logged)
+                    if mode == "missing_toolchain":
+                        self.assertIn("toolchain install 1.99.1 --profile minimal --component rustfmt,clippy", logged)
+                        self.assertIn("--no-self-update", logged)
+                        if need_targets:
+                            self.assertIn("--target aarch64-apple-ios,aarch64-apple-ios-sim", logged)
+                    elif mode == "missing_extras":
+                        self.assertNotIn("toolchain install", logged)
+                        self.assertIn("component add --toolchain 1.99.1 clippy", logged)
+                        if need_targets:
+                            self.assertIn("target add --toolchain 1.99.1 aarch64-apple-ios-sim", logged)
+                    else:
+                        self.assertNotIn("toolchain install", logged)
+                        self.assertNotIn("component add", logged)
+                        self.assertNotIn("target add", logged)
+
+        # Offline validation of GPUI and iOS Mini VM setup and cleanup scripts.
+        fixtures = []
+        try:
+            # GPUI isolation & cleanup (includes target, tmp, cef, cef-profile)
+            with tempfile.TemporaryDirectory() as sandbox:
+                iso = gpui_steps["Isolate Mini VM work and temp directories"]
+                cleanup = gpui_steps["Clean up Mini VM work and temp directories"]
+                self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
+                self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_MINI_VM_WORK_DIR != ''")
+                gh_env = Path(sandbox) / "github_env"
+                gh_env.write_text("")
+                sibling = Path(subprocess.check_output(["mktemp", "-d", "/tmp/om.XXXXXXXX"], text=True).strip())
+                fixtures.append(sibling)
+
+                setup = subprocess.run(["bash", "-c", iso["run"]], capture_output=True, text=True,
+                                       env={"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env)})
+                self.assertEqual(setup.returncode, 0, (setup.stdout, setup.stderr))
+                exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
+                work_dir = Path(exported["ORBIT_MINI_VM_WORK_DIR"])
+                fixtures.append(work_dir)
+                self.assertEqual(exported["CARGO_BUILD_JOBS"], "2")
+                self.assertEqual(exported["CARGO_TARGET_DIR"], str(work_dir / "target"))
+                self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
+                self.assertEqual(exported["CONN_GPUI_CEF_DIR"], str(work_dir / "cef"))
+                self.assertEqual(exported["CONN_GPUI_CEF_PROFILE_DIR"], str(work_dir / "cef-profile"))
+                self.assertRegex(str(work_dir), r"^/tmp/om\.[A-Za-z0-9]{8}$")
+                for d in (work_dir, work_dir / "target", work_dir / "tmp", work_dir / "cef", work_dir / "cef-profile"):
+                    self.assertEqual(stat.S_IMODE(os.lstat(d).st_mode), 0o700, d)
+                (work_dir / "cef/runtime").write_text("x")
+                (work_dir / "cef-profile/state").write_text("x")
+
+                for val in (str(work_dir), str(work_dir), ""):
+                    res = subprocess.run(["bash", "-c", cleanup["run"]], capture_output=True, text=True,
+                                         env={"PATH": "/usr/bin:/bin", "ORBIT_MINI_VM_WORK_DIR": val})
+                    self.assertEqual(res.returncode, 0, (val, res.stdout, res.stderr))
+                self.assertFalse(work_dir.exists())
+                self.assertTrue(sibling.is_dir())
+
+                symlink = Path(subprocess.check_output(["mktemp", "-d", "/tmp/om.XXXXXXXX"], text=True).strip())
+                symlink.rmdir()
+                symlink.symlink_to(sibling)
+                fixtures.append(symlink)
+                for bad in ("/tmp", "/tmp/om.1234567", f"/tmp/om.12345678/../{sibling.name}", str(symlink)):
+                    res = subprocess.run(["bash", "-c", cleanup["run"]], capture_output=True, text=True,
+                                         env={"PATH": "/usr/bin:/bin", "ORBIT_MINI_VM_WORK_DIR": bad})
+                    self.assertNotEqual(res.returncode, 0, (bad, res.stdout, res.stderr))
+                    self.assertTrue(sibling.is_dir(), bad)
+
+            # iOS isolation & cleanup (includes target, tmp, and conn/apps/ios/build/ConnCore.xcframework)
+            with tempfile.TemporaryDirectory() as sandbox:
+                iso = ios_steps["Isolate Mini VM work and temp directories"]
+                cleanup = ios_steps["Clean up Mini VM work and temp directories"]
+                self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
+                self.assertEqual(iso.get("working-directory"), ".")
+                self.assertEqual(cleanup["if"], "always() && runner.environment != 'github-hosted' && env.ORBIT_MINI_VM_WORK_DIR != ''")
+                self.assertEqual(cleanup.get("working-directory"), ".")
+                gh_env = Path(sandbox) / "github_env"
+                gh_env.write_text("")
+                sibling = Path(subprocess.check_output(["mktemp", "-d", "/tmp/om.XXXXXXXX"], text=True).strip())
+                fixtures.append(sibling)
+
+                fake_repo = Path(sandbox) / "repo"
+                xcf = fake_repo / "conn/apps/ios/build/ConnCore.xcframework"
+                xcf.mkdir(parents=True)
+                (xcf / "Info.plist").write_text("plist")
+
+                setup = subprocess.run(["bash", "-c", iso["run"]], cwd=fake_repo, capture_output=True, text=True,
+                                       env={"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env)})
+                self.assertEqual(setup.returncode, 0, (setup.stdout, setup.stderr))
+                exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
+                work_dir = Path(exported["ORBIT_MINI_VM_WORK_DIR"])
+                fixtures.append(work_dir)
+                self.assertEqual(exported["CARGO_BUILD_JOBS"], "2")
+                self.assertEqual(exported["CARGO_TARGET_DIR"], str(work_dir / "target"))
+                self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
+                self.assertRegex(str(work_dir), r"^/tmp/om\.[A-Za-z0-9]{8}$")
+                for d in (work_dir, work_dir / "target", work_dir / "tmp"):
+                    self.assertEqual(stat.S_IMODE(os.lstat(d).st_mode), 0o700, d)
+
+                for val in (str(work_dir), str(work_dir), ""):
+                    res = subprocess.run(["bash", "-c", cleanup["run"]], cwd=fake_repo, capture_output=True, text=True,
+                                         env={"PATH": "/usr/bin:/bin", "ORBIT_MINI_VM_WORK_DIR": val})
+                    self.assertEqual(res.returncode, 0, (val, res.stdout, res.stderr))
+                self.assertFalse(work_dir.exists())
+                self.assertFalse(xcf.exists())
+                self.assertFalse(xcf.parent.exists())
+                self.assertTrue(sibling.is_dir())
+
+                # Symlink refusal for XCFramework path and parent build directory.
+                xcf.parent.mkdir(parents=True)
+                xcf.symlink_to(sibling)
+                res = subprocess.run(["bash", "-c", cleanup["run"]], cwd=fake_repo, capture_output=True, text=True,
+                                     env={"PATH": "/usr/bin:/bin", "ORBIT_MINI_VM_WORK_DIR": ""})
+                self.assertNotEqual(res.returncode, 0)
+                self.assertTrue(sibling.is_dir())
+                xcf.unlink()
+                xcf.parent.rmdir()
+                xcf.parent.symlink_to(sibling)
+                res = subprocess.run(["bash", "-c", cleanup["run"]], cwd=fake_repo, capture_output=True, text=True,
+                                     env={"PATH": "/usr/bin:/bin", "ORBIT_MINI_VM_WORK_DIR": ""})
+                self.assertNotEqual(res.returncode, 0)
+                self.assertTrue(sibling.is_dir())
+        finally:
+            for p in fixtures:
+                p.unlink(missing_ok=True) if (p.is_symlink() or p.is_file()) else shutil.rmtree(p, ignore_errors=True)
+
     def test_apple_jobs_run_on_macos_27_and_target_27(self):
         """Only the latest Apple releases: every GitHub-hosted Apple job runs on xcode-27 (GitHub's GA
-        macOS 27 arm64 image) — with ci.yml's macos-agent opting into orbit-mini-vm only under its
-        reviewed expression — checks that it got macOS 27 with the macOS 27 SDK, and keeps compiled
-        caches to 27. The apps' minimums are 27.0."""
+        macOS 27 arm64 image) — with the three reviewed Mini VM jobs opting into orbit-mini-vm only
+        under their reviewed expressions — checks that it got macOS 27 with the macOS 27 SDK, and
+        keeps compiled caches to 27. The apps' minimums are 27.0."""
         for label in ("xcode-26", "xcode-27-large", "xcode-latest", "xcode-27 ", "orbit-mini-vm"):
             self.assertIsNone(HOSTED_RUNNER_RE.fullmatch(label), label)
         apple = []
@@ -1029,9 +1618,8 @@ class WorkflowTests(unittest.TestCase):
                 runner = str(job.get("runs-on", ""))
                 with self.subTest(f"{path.name} {name}"):
                     self.assertFalse(runner.startswith("macos-"), "Apple jobs run on xcode-27")
-                    is_macos_agent = path.name == "ci.yml" and name == "macos-agent"
-                    if is_macos_agent:
-                        self.assertEqual(runner, MACOS_AGENT_MINI_VM_RUNS_ON)
+                    if (path.name, name) in REVIEWED_MINI_VM_RUNS_ON:
+                        self.assertEqual(runner, REVIEWED_MINI_VM_RUNS_ON[(path.name, name)])
                     elif runner != "xcode-27":
                         continue
                     apple.append(f"{path.name} {name}")

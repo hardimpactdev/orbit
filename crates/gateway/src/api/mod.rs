@@ -79,6 +79,7 @@ pub(crate) fn operation(method: &Method, uri: &str) -> Option<&'static Operation
 /// Registers `/health`, the peer-authenticated API and MCP, and the GitHub App callbacks.
 pub fn routes(route: &mut Router) {
     crate::model_forwarder::routes(route);
+    crate::gateway_release::macos_signing::routes(route);
     let mut operations = Vec::new();
     let mut api = Api::new(route, &mut operations, "");
     api.get("gateway:health", "/health", async || {
@@ -210,13 +211,25 @@ async fn authorize_caller(state: &AppState, request: &Request) -> ApiResult<()> 
 }
 
 fn browser_origin_allowed(request: &Request) -> bool {
-    origin_allowed(
-        &crate::access::GatewayHosts::configured(),
+    request_origin_allowed(
         request.headers(),
         request.uri(),
         request
             .extension::<crate::access::TrustedProxyForwarded>()
             .is_some(),
+    )
+}
+
+pub(crate) fn request_origin_allowed(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+    forwarded: bool,
+) -> bool {
+    origin_allowed(
+        &crate::access::GatewayHosts::configured(),
+        headers,
+        uri,
+        forwarded,
     )
 }
 
