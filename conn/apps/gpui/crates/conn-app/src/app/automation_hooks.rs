@@ -80,8 +80,51 @@ impl ConnApp {
                 "entries": t.entries.iter().take(20).map(|e| format!("{e:?}").chars().take(120).collect::<String>()).collect::<Vec<_>>(),
             })
         });
-        let chat_metrics = self.chat.read(cx).timeline_metrics();
+        let chat = self.chat.read(cx);
+        let chat_metrics = chat.timeline_metrics();
+        // The question card the chat shows now: request entry, questions and option labels.
+        let questions = chat.shown_question().map(|(id, questions)| {
+            serde_json::json!([{
+                "id": id,
+                "questions": questions.iter().map(|q| serde_json::json!({
+                    "question": q.question,
+                    "options": q.options.iter().map(|o| &o.label).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            }])
+        });
+        let messages: Vec<&str> = self.selected_timeline().map_or_else(Vec::new, |t| {
+            t.entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    conn_state::TimelineEntry::User { text, .. } => Some(text.as_str()),
+                    conn_state::TimelineEntry::Assistant { markdown, .. } => {
+                        Some(markdown.as_str())
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        let sync: serde_json::Map<String, serde_json::Value> = self
+            .coverage()
+            .into_iter()
+            .map(|(env, c)| {
+                (
+                    env,
+                    serde_json::json!({
+                        "subscribed": c.subscribed,
+                        "active": c.active,
+                        "idle": c.idle,
+                        "lingering": c.lingering,
+                        "catchingUp": c.catching_up,
+                    }),
+                )
+            })
+            .collect();
         serde_json::json!({
+            "questions": questions,
+            "messages": messages,
+            "composerText": chat.composer_text(cx),
+            "sync": sync,
             "theme": self.theme_id(),
             "live": self.connection().is_some(),
             "serverUrl": self.server_url,

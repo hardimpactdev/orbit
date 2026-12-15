@@ -55,6 +55,8 @@ pub(super) struct Threads {
     /// Linked environments whose live shell has synchronized since they connected.
     synced: HashSet<String>,
     kept_scheduled: bool,
+    /// When the earliest pending wake for a thread that stopped working is set to fire.
+    kept_due: Option<Instant>,
     /// The current event batch contains a projection or a subagent update.
     pub(super) subagents_changed: bool,
     /// Linked engines being opened off the main thread, by environment, with the generation
@@ -129,7 +131,13 @@ async fn open_engine(path: PathBuf, env: String, connection: Connection) -> Opti
         eprintln!("thread database folder: {err}");
         return None;
     }
-    Engine::open(&path, &env, connection, Settings::default())
+    // Every working thread and every question stays current on the device, whether or not
+    // the user opened it; only idle threads share the background cap.
+    let settings = Settings {
+        cover_active: true,
+        ..Settings::default()
+    };
+    Engine::open(&path, &env, connection, settings)
         .await
         .inspect_err(|err| eprintln!("thread database: {err}"))
         .ok()
@@ -653,9 +661,39 @@ impl ConnApp {
         self.threads.kept_scheduled = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(KEPT_DELAY).await;
-            let _ = this.update(cx, |app, _| {
+            let _ = this.update(cx, |app, cx| {
                 app.threads.kept_scheduled = false;
                 app.update_kept();
+                app.schedule_kept_due(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Brings the kept sets in line again when a thread that stopped working has had time for
+    /// its last events, so its stream ends without waiting for another shell change.
+    fn schedule_kept_due(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(due) = self
+            .threads
+            .engines
+            .values()
+            .filter_map(|slot| slot.engine.kept_due())
+            .min()
+        else {
+            return;
+        };
+        if self.threads.kept_due.is_some_and(|at| at <= due) {
+            return;
+        }
+        self.threads.kept_due = Some(due);
+        cx.spawn(async move |this, cx| {
+            let wait = due.saturating_duration_since(Instant::now());
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.threads.kept_due == Some(due) {
+                    app.threads.kept_due = None;
+                }
+                app.schedule_kept(cx);
             });
         })
         .detach();
@@ -677,6 +715,16 @@ impl ConnApp {
                 slot.engine.update_kept(shell);
             }
         }
+    }
+
+    /// How many threads each environment's engine streams, for the automation hook.
+    #[cfg(feature = "automation")]
+    pub(super) fn coverage(&self) -> Vec<(String, conn_cache::Coverage)> {
+        self.threads
+            .engines
+            .iter()
+            .map(|(env, slot)| (env.clone(), slot.engine.coverage()))
+            .collect()
     }
 
     /// Until the user visits the minimap, its ticks come from the current page.
