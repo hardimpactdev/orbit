@@ -916,7 +916,8 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
         "threadId": id,
         "link": cx.link(id, thread["title"].as_str().unwrap_or_default()),
         "projectId": thread["projectId"],
-        "modelSelection": thread["modelSelection"],
+        // A matched run reports the selection it ran with, not the thread's next-turn choice.
+        "modelSelection": run.map_or(&thread["modelSelection"], |r| &r["modelSelection"]),
         "runId": run.map_or(Value::Null, |r| r["id"].clone()),
         "status": run.map_or(Value::Null, |r| r["status"].clone()),
     }))

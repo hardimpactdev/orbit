@@ -2084,3 +2084,191 @@ async fn claude_launch_keeps_special_effort_controls() {
         assert_eq!(s.work(&mut c, &[]).await, before, "{options} started work");
     }
 }
+
+/// Waits for `run` on `thread` to end and returns its final status.
+async fn ended(c: &mut Client<'_>, thread: &str, run: &Value) -> Value {
+    c.ok(
+        "conn_thread_wait",
+        json!({"threadId": thread, "runId": run, "timeoutMs": 10_000}),
+    )
+    .await["status"]
+        .clone()
+}
+
+/// The run of `thread` with `id`, as stored.
+async fn stored_run(f: &Fixture, thread: &str, id: &Value) -> Value {
+    projection_of(f, thread).await["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["id"] == *id)
+        .unwrap_or_else(|| panic!("run {id} is not stored on {thread}"))
+        .clone()
+}
+
+/// A replayed launch reports the matched run's ID and status with that run's full stored
+/// selection, not the thread's newer choice. Asserts it, compared field by field.
+fn assert_replays_run(replay: &Value, thread: &str, run: &Value) {
+    assert_eq!(replay["threadId"], thread, "{replay}");
+    assert_eq!(
+        (&replay["runId"], &replay["status"]),
+        (&run["id"], &run["status"]),
+        "{replay}"
+    );
+    assert_eq!(
+        replay["modelSelection"], run["modelSelection"],
+        "replay reported {} but the run {} stored {}",
+        replay["modelSelection"], run["id"], run["modelSelection"]
+    );
+}
+
+/// After `conn_thread_configure` changes a thread's next turn, a replay of its launch still
+/// reports the run that launch made, with the selection that run used. The replay changes
+/// nothing, and the next new turn takes the correction.
+#[tokio::test(flavor = "current_thread")]
+async fn launch_replay_reports_original_run_selection() {
+    let s = codex_station(
+        "launch-replay-selection",
+        vec![codex_model("private-model", Some(&["medium", "high"]))],
+    );
+    let mut c = Client::open(&s.f.service, client(true)).await;
+    let selection = |effort: &str| {
+        json!({"instanceId": "research-west", "model": "private-model",
+            "options": [{"id": "reasoningEffort", "value": effort}]})
+    };
+    let first = codex_launch(
+        "replay-selection",
+        "private-model",
+        json!({"reasoningEffort": "high"}),
+    );
+    let launched = c.ok("conn_thread_launch", first.clone()).await;
+    settle(&mut c, &launched).await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    let run = stored_run(&s.f, &thread, &launched["runId"]).await;
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["modelSelection"], selection("high"), "{run}");
+
+    c.ok(
+        "conn_thread_configure",
+        json!({"threadId": thread, "modelSelection": {"instanceId": "research-west",
+            "model": "private-model", "options": {"reasoningEffort": "medium"}}}),
+    )
+    .await;
+    let corrected = projection_of(&s.f, &thread).await;
+    assert_eq!(corrected["thread"]["modelSelection"], selection("medium"));
+    assert_eq!(corrected["runs"][0], run);
+    let before = s.work(&mut c, &[&thread]).await;
+
+    let replay = c.ok("conn_thread_launch", first.clone()).await;
+    assert_replays_run(&replay, &thread, &run);
+    assert_eq!(projection_of(&s.f, &thread).await, corrected);
+    assert_eq!(s.work(&mut c, &[&thread]).await, before);
+
+    // Discovery drops high: the accepted launch still replays it, unchecked.
+    s.models.lock().unwrap()[0] = codex_model("private-model", Some(&["medium"]));
+    assert_eq!(
+        s.advertised_efforts(&mut c, "private-model").await,
+        vec![json!("medium")]
+    );
+    let replay = c.ok("conn_thread_launch", first.clone()).await;
+    assert_replays_run(&replay, &thread, &run);
+    assert_eq!(projection_of(&s.f, &thread).await, corrected);
+    assert_eq!(s.work(&mut c, &[&thread]).await, before);
+
+    // The next new turn uses the correction.
+    let sent = c
+        .ok(
+            "conn_thread_send",
+            json!({"threadId": thread, "message": "second", "clientRequestId": "replay-second"}),
+        )
+        .await;
+    assert_eq!(ended(&mut c, &thread, &sent["runId"]).await, "completed");
+    let second = stored_run(&s.f, &thread, &sent["runId"]).await;
+    assert_ne!(second["id"], run["id"]);
+    assert_eq!(second["modelSelection"], selection("medium"), "{second}");
+    let after_send = projection_of(&s.f, &thread).await;
+    assert_eq!(after_send["thread"]["modelSelection"], selection("medium"));
+    let work = s.work(&mut c, &[&thread]).await;
+    assert_eq!(
+        work,
+        Work {
+            threads: before.threads,
+            runs: vec![2],
+            sessions: work.sessions,
+            starts: before.starts + 1,
+        }
+    );
+
+    // A replay after the second run still reports the first run and its selection.
+    let replay = c.ok("conn_thread_launch", first).await;
+    assert_replays_run(&replay, &thread, &run);
+    assert_eq!(projection_of(&s.f, &thread).await, after_send);
+    assert_eq!(s.work(&mut c, &[&thread]).await, work);
+}
+
+/// A failed first run replays with its own ID, status and stored selection after a
+/// correction. A message-free launch has no run and replays the thread's current choice.
+#[tokio::test(flavor = "current_thread")]
+async fn launch_replay_reports_a_failed_run_and_an_idle_thread_choice() {
+    let s = codex_station(
+        "launch-replay-controls",
+        vec![codex_model("private-model", Some(&["medium", "high"]))],
+    );
+    let mut c = Client::open(&s.f.service, client(true)).await;
+    let selection = |effort: &str| {
+        json!({"instanceId": "research-west", "model": "private-model",
+            "options": [{"id": "reasoningEffort", "value": effort}]})
+    };
+    let configure = |thread: &str, effort: &str| {
+        json!({"threadId": thread, "modelSelection": {"instanceId": "research-west",
+            "model": "private-model", "options": {"reasoningEffort": effort}}})
+    };
+
+    // The fake provider fails a turn whose text is `fail`.
+    let mut failing = codex_launch(
+        "replay-failed",
+        "private-model",
+        json!({"reasoningEffort": "high"}),
+    );
+    failing["message"] = json!("fail");
+    let launched = c.ok("conn_thread_launch", failing.clone()).await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    assert_eq!(ended(&mut c, &thread, &launched["runId"]).await, "failed");
+    let run = stored_run(&s.f, &thread, &launched["runId"]).await;
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["modelSelection"], selection("high"), "{run}");
+    c.ok("conn_thread_configure", configure(&thread, "medium"))
+        .await;
+    let corrected = projection_of(&s.f, &thread).await;
+    assert_eq!(corrected["thread"]["modelSelection"], selection("medium"));
+    let before = s.work(&mut c, &[&thread]).await;
+    let replay = c.ok("conn_thread_launch", failing).await;
+    assert_replays_run(&replay, &thread, &run);
+    assert_eq!(projection_of(&s.f, &thread).await, corrected);
+    assert_eq!(s.work(&mut c, &[&thread]).await, before);
+
+    // A message-free launch: no run, and its retry reports the thread's current choice.
+    let mut idle = codex_launch(
+        "replay-idle",
+        "private-model",
+        json!({"reasoningEffort": "high"}),
+    );
+    idle.as_object_mut().unwrap().remove("message");
+    let idle_launched = c.ok("conn_thread_launch", idle.clone()).await;
+    assert!(idle_launched["runId"].is_null(), "{idle_launched}");
+    let idle_thread = idle_launched["threadId"].as_str().unwrap().to_owned();
+    c.ok("conn_thread_configure", configure(&idle_thread, "medium"))
+        .await;
+    let idle_saved = projection_of(&s.f, &idle_thread).await;
+    assert_eq!(idle_saved["thread"]["modelSelection"], selection("medium"));
+    let threads = [thread.as_str(), idle_thread.as_str()];
+    let before = s.work(&mut c, &threads).await;
+    assert_eq!(before.runs, vec![1, 0]);
+    let replay = c.ok("conn_thread_launch", idle).await;
+    assert_eq!(replay["threadId"], idle_thread.as_str(), "{replay}");
+    assert!(replay["runId"].is_null(), "{replay}");
+    assert!(replay["status"].is_null(), "{replay}");
+    assert_eq!(replay["modelSelection"], selection("medium"), "{replay}");
+    assert_eq!(projection_of(&s.f, &idle_thread).await, idle_saved);
+    assert_eq!(s.work(&mut c, &threads).await, before);
+}
