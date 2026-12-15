@@ -120,6 +120,8 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
             PHPACTOR.url,
             pins::CLAUDE_CODE.url,
             pins::CODEX.url,
+            pins::AGY.url,
+            pins::GROK.url,
             php.artifact.url,
         ]
     );
@@ -144,6 +146,8 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
             format!("runtime vite-plus home {}", vite_plus_home_id()),
             format!("runtime claude {}", pins::CLAUDE_CODE_VERSION),
             format!("runtime codex {}", pins::CODEX_VERSION),
+            format!("runtime agy {}", pins::AGY_VERSION),
+            format!("runtime grok {}", pins::GROK_VERSION),
             format!("runtime php {}", php.version),
         ]
     );
@@ -157,11 +161,13 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
         })
         .collect();
     assert_eq!(releases, [(Language::Php, php.version)]);
-    // Claude Code and Codex unpack in Rust, each before the links that name it, and the plan stays deterministic.
+    // All four agent CLIs install in Rust, each before the links that name it, and the plan stays deterministic.
     let position = |wanted: &dyn Fn(&Step) -> bool| steps.iter().position(wanted).unwrap();
     for (cli, version) in [
         (AgentCli::Claude, pins::CLAUDE_CODE_VERSION),
         (AgentCli::Codex, pins::CODEX_VERSION),
+        (AgentCli::Agy, pins::AGY_VERSION),
+        (AgentCli::Grok, pins::GROK_VERSION),
     ] {
         let unpack = position(&|st| {
             matches!(st, Step::RuntimeAgentCli { cli: c, root, version: v, archive }
@@ -212,6 +218,21 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
     assert_eq!(
         links[format!("{r}/bin/codex").as_str()],
         "../codex/current/bin/codex"
+    );
+    // Conn finds Antigravity (`agy`) on the PATH every container's `current/bin` and `bin` give it.
+    assert_eq!(
+        links[format!("{r}/agy/current").as_str()],
+        pins::AGY_VERSION
+    );
+    assert_eq!(links[format!("{r}/bin/agy").as_str()], "../agy/current/agy");
+    // Conn finds Grok Unified on the PATH every container's `current/bin` and `bin` give it.
+    assert_eq!(
+        links[format!("{r}/grok/current").as_str()],
+        pins::GROK_VERSION
+    );
+    assert_eq!(
+        links[format!("{r}/bin/grok").as_str()],
+        "../grok/current/grok"
     );
     // The earlier layout's paths resolve through the view `current` points at.
     let view = Layout::of(&NodeRuntimes::default()).view;
@@ -881,6 +902,8 @@ fn layout(php: &[(&str, &str)], bun: &[(&str, &str)]) -> Layout {
         vp: "1.10.0".into(),
         claude: "2.1.337".into(),
         codex: "0.177.1".into(),
+        agy: "1.5.30".into(),
+        grok: "2.0.21".into(),
         vp_home_id: "11111111111a".into(),
         view: "aaaaaaaaaaa1".into(),
         cache_files: BTreeSet::new(),
@@ -925,6 +948,12 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
             "codex/0.177.1",
             "codex/0.176.0",
             "codex/0.175.0",
+            "agy/1.5.30",
+            "agy/1.5.13",
+            "agy/1.5.10",
+            "grok/2.0.21",
+            "grok/2.0.20",
+            "grok/2.0.19",
             "vite-plus/11111111111a",
             "vite-plus/22222222222b",
             "vite-plus/33333333333c",
@@ -948,6 +977,8 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         ("composer/current", "2.11.4"),
         ("claude/current", "2.1.337"),
         ("codex/current", "0.177.1"),
+        ("agy/current", "1.5.30"),
+        ("grok/current", "2.0.21"),
         ("vite-plus-home", "vite-plus/11111111111a"),
         ("current", "aaaaaaaaaaa1"),
     ] {
@@ -978,6 +1009,9 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
     refs.record_path(&root, &at("claude/2.1.336/claude"));
     // A Conn Server's Codex still runs the release it started with.
     refs.record_path(&root, &at("codex/0.176.0/codex"));
+    // A Conn Server's Antigravity and Grok still run the releases they started with.
+    refs.record_path(&root, &at("agy/1.5.13/agy"));
+    refs.record_path(&root, &at("grok/2.0.20/grok"));
 
     let keep = layout(&[("8.5", "8.5.13")], &[("1.4", "1.4.5")]);
     assert!(prune_runtime_tree(&root, &keep, &refs));
@@ -1009,6 +1043,12 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "codex/0.177.1",
         "codex/current",
         "codex/0.176.0",
+        "agy/1.5.30",
+        "agy/current",
+        "agy/1.5.13",
+        "grok/2.0.21",
+        "grok/current",
+        "grok/2.0.20",
         "vite-plus/11111111111a",
         "vite-plus/22222222222b",
         "aaaaaaaaaaa1",
@@ -1034,6 +1074,8 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "vp/1.9.0",
         "claude/2.1.330",
         "codex/0.175.0",
+        "agy/1.5.10",
+        "grok/2.0.19",
         "vite-plus/33333333333c",
         "ccccccccccc3",
     ] {
@@ -1336,12 +1378,16 @@ fn refs_from_processes_and_instances_name_minors_patches_views_and_vp_homes() {
 }
 
 /// The environment variables a version check may see: the ones it sets, and those `sh` adds itself.
-const CHECK_ENV: [&str; 8] = [
+const CHECK_ENV: [&str; 12] = [
     "PATH",
     "HOME",
     "CLAUDE_CONFIG_DIR",
     "DISABLE_AUTOUPDATER",
     "CODEX_HOME",
+    "GEMINI_HOME",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
+    "GROK_HOME",
+    "GROK_DISABLE_AUTOUPDATER",
     "PWD",
     "SHLVL",
     "_",
@@ -1718,10 +1764,166 @@ fn codex_installs_the_whole_package_replaces_a_bare_install_and_keeps_the_live_o
     );
 }
 
-/// The pinned Claude Code and Codex archives, installed as root through the runner in a scratch runtime root with the
-/// links the plan flips after them: every step changes once, a repeat changes nothing, a release that lost its
-/// manifest is exchanged again, and a bare Codex install is replaced. Opt-in: set `ORBIT_TEST_AGENT_CLI_ARCHIVES` to
-/// a folder holding the pinned archives named by their SHA-256 (the runtime parts cache), in a throwaway guest.
+/// Antigravity (`agy`) through the runner: unpacks `antigravity` from the release tarball as `agy`, proves its version
+/// in a scratch home with auto-update disabled, is idempotent on repeat, upgrades beside the live release, and refuses
+/// bad, incomplete or symlinked archives without disturbing `current`.
+#[test]
+fn agy_installs_once_upgrades_beside_the_live_release_and_refuses_bad_archives() {
+    let _serial = stub_runs();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let root = dir.join("opt/orbit-runtime");
+    let env_log = dir.join("agy.env");
+    let archive = |name: &str, line: &str, build: &dyn Fn(&Path)| {
+        let src = dir.join(format!("{name}.src"));
+        write_exec(
+            &src.join("antigravity"),
+            &format!(
+                "#!/bin/sh\n[ \"$AGY_CLI_DISABLE_AUTO_UPDATE\" = true ] || exit 8\n{}",
+                cli_stub(&env_log, &["GEMINI_HOME"], line)
+                    .strip_prefix("#!/bin/sh\n")
+                    .unwrap()
+            ),
+        );
+        build(&src);
+        let path = dir.join(name);
+        tar(&["-czf"], &path, &src, ".");
+        (path, src.join("antigravity"))
+    };
+    let none = |_: &Path| {};
+    let agy = |version: &str, archive: &Path| run_agent_cli(AgentCli::Agy, &root, version, archive);
+    let release = |version: &str| root.join("agy").join(version);
+    let stage = |version: &str| root.join(format!("agy/.{version}.stage"));
+
+    let (v1, v1_binary) = archive("agy-v1.tar.gz", "1.5.30", &none);
+    assert_eq!(agy("1.5.30", &v1), Ok(true));
+    assert_eq!(names(&release("1.5.30")), ["agy"]);
+    let installed = release("1.5.30").join("agy");
+    assert_eq!(sha256(&installed), sha256(&v1_binary));
+    assert_eq!(mode(&installed), 0o755);
+    assert_eq!(mode(&release("1.5.30")), 0o755);
+    assert!(!stage("1.5.30").exists());
+    assert_isolated_check(&env_log);
+
+    assert_eq!(agy("1.5.30", &v1), Ok(false));
+    assert!(!env_log.exists(), "a complete release is not checked again");
+
+    let (v2, v2_binary) = archive("agy-v2.tar.gz", "1.5.31", &none);
+    fs::create_dir_all(stage("1.5.31")).unwrap();
+    fs::write(stage("1.5.31").join("agy"), "partial").unwrap();
+    assert_eq!(agy("1.5.31", &v2), Ok(true));
+    assert_eq!(sha256(&release("1.5.31").join("agy")), sha256(&v2_binary));
+    assert_eq!(sha256(&installed), sha256(&v1_binary));
+    symlink("1.5.31", root.join("agy/current")).unwrap();
+    let _ = fs::remove_file(&env_log);
+
+    let (wrong, _) = archive("agy-wrong.tar.gz", "1.5.13", &none);
+    let (silent, _) = archive("agy-silent.tar.gz", "", &none);
+    let (unsafe_link, _) = archive("agy-link.tar.gz", "", &|src| {
+        fs::remove_file(src.join("antigravity")).unwrap();
+        symlink("/usr/bin/true", src.join("antigravity")).unwrap();
+    });
+    let (missing, _) = archive("agy-missing.tar.gz", "", &|src| {
+        fs::remove_file(src.join("antigravity")).unwrap();
+    });
+    for (bad, why) in [
+        (wrong.as_path(), "holds 1.5.13"),
+        (silent.as_path(), "holds "),
+        (unsafe_link.as_path(), "does not unpack"),
+        (missing.as_path(), "has no antigravity"),
+    ] {
+        let error = agy("1.5.32", bad).unwrap_err();
+        assert!(error.contains(why), "{}: {error}", bad.display());
+        assert!(!release("1.5.32").exists());
+        assert!(!stage("1.5.32").exists());
+        assert_eq!(
+            fs::read_link(root.join("agy/current")).unwrap(),
+            Path::new("1.5.31")
+        );
+        let _ = fs::remove_file(&env_log);
+    }
+}
+
+/// Grok Unified through the runner: installs the standalone Linux x86_64 executable as `grok`, proves its version in a
+/// scratch home with auto-update disabled, accepts the unified build suffix while refusing prefix collisions or wrong
+/// versions, is idempotent on repeat, upgrades beside the live release, and refuses non-file downloads.
+#[test]
+fn grok_installs_once_upgrades_beside_the_live_release_and_refuses_bad_downloads() {
+    let _serial = stub_runs();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let root = dir.join("opt/orbit-runtime");
+    let env_log = dir.join("grok.env");
+    let download = |name: &str, line: &str| {
+        let path = dir.join(name);
+        write_exec(
+            &path,
+            &format!(
+                "#!/bin/sh\n[ \"$GROK_DISABLE_AUTOUPDATER\" = 1 ] || exit 8\n{}",
+                cli_stub(&env_log, &["GROK_HOME"], line)
+                    .strip_prefix("#!/bin/sh\n")
+                    .unwrap()
+            ),
+        );
+        // Simulate a plain fetched file before `install` applies 0755.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        path
+    };
+    let grok = |version: &str, file: &Path| run_agent_cli(AgentCli::Grok, &root, version, file);
+    let release = |version: &str| root.join("grok").join(version);
+    let stage = |version: &str| root.join(format!("grok/.{version}.stage"));
+
+    let v1 = download(
+        "grok-2.0.21",
+        "grok 2.0.21 (87734434fd21, public 1.0.112) [unified]",
+    );
+    assert_eq!(grok("2.0.21", &v1), Ok(true));
+    assert_eq!(names(&release("2.0.21")), ["grok"]);
+    let installed = release("2.0.21").join("grok");
+    assert_eq!(sha256(&installed), sha256(&v1));
+    assert_eq!(mode(&installed), 0o755);
+    assert_eq!(mode(&release("2.0.21")), 0o755);
+    assert!(!stage("2.0.21").exists());
+    assert_isolated_check(&env_log);
+
+    assert_eq!(grok("2.0.21", &v1), Ok(false));
+    assert!(!env_log.exists(), "a complete release is not checked again");
+
+    let v2 = download("grok-2.0.22", "grok 2.0.22");
+    assert_eq!(grok("2.0.22", &v2), Ok(true));
+    assert_eq!(sha256(&release("2.0.22").join("grok")), sha256(&v2));
+    assert_eq!(sha256(&installed), sha256(&v1));
+    symlink("2.0.22", root.join("grok/current")).unwrap();
+    let _ = fs::remove_file(&env_log);
+
+    let wrong = download("grok-wrong", "grok 2.0.20 (abc) [unified]");
+    let prefix_collision = download("grok-prefix", "grok 2.0.230 (abc) [unified]");
+    let silent = download("grok-silent", "");
+    let link = dir.join("grok-link");
+    symlink(&v1, &link).unwrap();
+    for (bad, why) in [
+        (wrong.as_path(), "holds grok 2.0.20"),
+        (prefix_collision.as_path(), "holds grok 2.0.230"),
+        (silent.as_path(), "holds "),
+        (link.as_path(), "not a regular file"),
+    ] {
+        let error = grok("2.0.23", bad).unwrap_err();
+        assert!(error.contains(why), "{}: {error}", bad.display());
+        assert!(!release("2.0.23").exists());
+        assert!(!stage("2.0.23").exists());
+        assert_eq!(
+            fs::read_link(root.join("grok/current")).unwrap(),
+            Path::new("2.0.22")
+        );
+        let _ = fs::remove_file(&env_log);
+    }
+}
+
+/// The pinned Claude Code, Codex, Antigravity and Grok artifacts, installed as root through the runner in a scratch
+/// runtime root with the links the plan flips after them: every step changes once, a repeat changes nothing, a release
+/// that lost its manifest is exchanged again, and a bare Codex install is replaced. Opt-in: set
+/// `ORBIT_TEST_AGENT_CLI_ARCHIVES` to a folder holding the pinned archives named by their SHA-256 (the runtime parts
+/// cache), in a throwaway guest.
 #[test]
 #[ignore = "needs root and the pinned archives in ORBIT_TEST_AGENT_CLI_ARCHIVES; run in a throwaway guest"]
 fn real_pinned_agent_clis_install_as_root_through_the_runner() {
@@ -1754,6 +1956,13 @@ fn real_pinned_agent_clis_install_as_root_through_the_runner() {
             archive(&pins::CODEX),
             "bin/codex",
         ),
+        (AgentCli::Agy, pins::AGY_VERSION, archive(&pins::AGY), "agy"),
+        (
+            AgentCli::Grok,
+            pins::GROK_VERSION,
+            archive(&pins::GROK),
+            "grok",
+        ),
     ];
     let mut steps = vec![Step::Dir(Owned::root(format!("{r}/bin"), 0o755))];
     for (cli, version, archive, binary) in &clis {
@@ -1777,7 +1986,7 @@ fn real_pinned_agent_clis_install_as_root_through_the_runner() {
     let started = std::time::Instant::now();
     assert_eq!(
         changed(super::super::runner::run(&steps).unwrap()),
-        [true; 7],
+        [true; 13],
         "a fresh root changes every step"
     );
     eprintln!("fresh install: {:?}", started.elapsed());
@@ -1806,6 +2015,8 @@ fn real_pinned_agent_clis_install_as_root_through_the_runner() {
         names(&root.join("claude").join(pins::CLAUDE_CODE_VERSION)),
         ["claude"]
     );
+    assert_eq!(names(&root.join("agy").join(pins::AGY_VERSION)), ["agy"]);
+    assert_eq!(names(&root.join("grok").join(pins::GROK_VERSION)), ["grok"]);
     let codex = root.join("codex").join(pins::CODEX_VERSION);
     for part in [
         "bin/codex",
@@ -1819,12 +2030,14 @@ fn real_pinned_agent_clis_install_as_root_through_the_runner() {
         serde_json::from_slice(&fs::read(codex.join("codex-package.json")).unwrap()).unwrap();
     assert_eq!(manifest["version"], pins::CODEX_VERSION);
     // Each live link resolves to the pinned version, run the way a container's PATH runs it.
-    for (cli, expected) in [
+    for (cli, expected_prefix) in [
         (
             "claude",
             format!("{} (Claude Code)", pins::CLAUDE_CODE_VERSION),
         ),
         ("codex", format!("codex-cli {}", pins::CODEX_VERSION)),
+        ("agy", pins::AGY_VERSION.to_owned()),
+        ("grok", format!("grok {}", pins::GROK_VERSION)),
     ] {
         let home = tempfile::tempdir().unwrap();
         let out = Command::new(root.join("bin").join(cli))
@@ -1834,24 +2047,39 @@ fn real_pinned_agent_clis_install_as_root_through_the_runner() {
             .env("HOME", home.path())
             .env("CLAUDE_CONFIG_DIR", home.path())
             .env("CODEX_HOME", home.path())
+            .env("GEMINI_HOME", home.path())
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .env("GROK_HOME", home.path())
+            .env("GROK_DISABLE_AUTOUPDATER", "1")
             .env("DISABLE_AUTOUPDATER", "1")
             .output()
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), expected);
+        let got = String::from_utf8_lossy(&out.stdout).trim_end().to_owned();
+        if cli == "grok" {
+            assert!(
+                got.strip_prefix(&expected_prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')),
+                "grok version mismatch: {got}"
+            );
+        } else {
+            assert_eq!(got, expected_prefix);
+        }
     }
 
     let started = std::time::Instant::now();
     assert_eq!(
         changed(super::super::runner::run(&steps).unwrap()),
-        [false; 7]
+        [false; 13]
     );
     eprintln!("repeat: {:?}", started.elapsed());
 
     let digest = sha256(&codex.join("bin/codex"));
     fs::remove_file(codex.join("codex-package.json")).unwrap();
+    let mut expected_codex = [false; 13];
+    expected_codex[4] = true;
     assert_eq!(
         changed(super::super::runner::run(&steps).unwrap()),
-        [false, false, false, false, true, false, false],
+        expected_codex,
         "a release that lost its manifest is unpacked again, and only that"
     );
     assert_eq!(sha256(&codex.join("bin/codex")), digest);

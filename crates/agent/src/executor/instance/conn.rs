@@ -616,6 +616,48 @@ fn revoke_each(at: SocketAddrV4, token: &str, ids: &[String]) -> Result<(), Stri
     Ok(())
 }
 
+/// Issues a short-lived `orchestration:read` session on a running Instance's Conn Server, checks whether any enabled
+/// host-installed agent CLI still reports `installed != true` (or `force` after runtime CLI publication), triggers a
+/// non-disruptive `server.refreshProviders` RPC only when needed, and immediately logs out the temporary session.
+pub(super) fn refresh_providers_if_needed(
+    project: &str,
+    name: &str,
+    id: u64,
+    available_drivers: &[&str],
+    force: bool,
+) -> Result<bool, String> {
+    if available_drivers.is_empty() {
+        return Ok(false);
+    }
+    let Ok(at) = published(project, name) else {
+        return Ok(false);
+    };
+    if conn_guest::environment(at).is_err() {
+        return Ok(false);
+    }
+    let refresh_subject = format!("orbit-refresh-{}", uuid::Uuid::new_v4().simple());
+    let args = [
+        "--label",
+        "Orbit provider refresh",
+        "--subject",
+        refresh_subject.as_str(),
+        "--ttl",
+        "5m",
+        "--scope",
+        "orchestration:read",
+    ];
+    let session = issue(&|a| cli(project, name, id, a), &args)?;
+    let outcome =
+        conn_guest::refresh_providers_if_needed(at, &session.token, available_drivers, force);
+    if http(at, "POST", "/api/auth/logout", Some(&session.token), None).map(|(s, _)| s) != Ok(200) {
+        tracing::warn!(
+            instance = id,
+            "conn: the provider refresh session did not log out; it ends in 5 minutes"
+        );
+    }
+    outcome
+}
+
 /// Issues a short-lived session directly on a restricted guest, with scopes for this one purpose.
 pub(crate) fn relay_session(
     project: &str,
