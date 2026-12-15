@@ -1,7 +1,7 @@
 """The workflows agree with the planner and the gate: every check job reads `selected`, Required
 checks needs every job, the Conn workflows are callable with the inputs ci.yml passes, nothing
-runs on a self-hosted runner or reads a secret, and the moved Conn workflows read their files
-from conn/."""
+reads a secret or runs on a self-hosted runner except ci.yml's reviewed macos-agent opt-in, and
+the moved Conn workflows read their files from conn/."""
 
 from pathlib import Path
 import re

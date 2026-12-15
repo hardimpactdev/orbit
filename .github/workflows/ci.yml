@@ -254,6 +254,27 @@ jobs:
         # Before checkout: the repository root exists, a job's default folder does not yet.
         # Standalone Command Line Tools are supported; xcodebuild is optional for this Rust job.
         working-directory: .
+        env:
+          ROUTE_FLAG_ENABLED: ${{ vars.ORBIT_MINI_VM_ENABLED == 'true' }}
+          ROUTE_REPO_MATCH: ${{ github.repository == 'hardimpactdev/orbit' }}
+          ROUTE_ACTOR_HUMAN: ${{ github.actor != '' && !endsWith(github.actor, '[bot]') }}
+          ROUTE_TRIGGERING_ACTOR_HUMAN: ${{ github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') }}
+          ROUTE_SENDER_USER: ${{ github.event.sender.type == 'User' }}
+          ROUTE_EVENT_PUSH_MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          ROUTE_EVENT_PR: ${{ github.event_name == 'pull_request' }}
+          ROUTE_PR_SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' }}
+          ROUTE_PR_HUMAN_USER: >-
+            ${{
+            github.event.pull_request.user.type == 'User'
+            && github.event.pull_request.user.login != ''
+            && !endsWith(github.event.pull_request.user.login, '[bot]')
+            }}
+          ROUTE_PR_TRUSTED_ASSOC: >-
+            ${{
+            github.event.pull_request.author_association == 'OWNER'
+            || github.event.pull_request.author_association == 'MEMBER'
+            || github.event.pull_request.author_association == 'COLLABORATOR'
+            }}
         run: |
           set -euo pipefail
           os="$(sw_vers -productVersion)"
@@ -265,6 +286,9 @@ jobs:
             tools="Command Line Tools ($dev_dir)"
           fi
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $tools"
+          echo "orbit-mini-vm routing: flag=${ROUTE_FLAG_ENABLED:-unset} repo=${ROUTE_REPO_MATCH:-unset} actor=${ROUTE_ACTOR_HUMAN:-unset} triggering_actor=${ROUTE_TRIGGERING_ACTOR_HUMAN:-unset} sender_user=${ROUTE_SENDER_USER:-unset}"
+          echo "orbit-mini-vm event: push_main=${ROUTE_EVENT_PUSH_MAIN:-unset} pull_request=${ROUTE_EVENT_PR:-unset}"
+          echo "orbit-mini-vm pr: same_head_repo=${ROUTE_PR_SAME_REPO:-unset} human_user=${ROUTE_PR_HUMAN_USER:-unset} trusted_assoc=${ROUTE_PR_TRUSTED_ASSOC:-unset}"
           [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::macos-agent requires macOS 27 with the macOS 27 SDK"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
