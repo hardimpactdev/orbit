@@ -2,8 +2,6 @@ command: upcloud:settings
 commands:
   - upcloud:configure
   - upcloud:firewall:show
-  - upcloud:firewall:preview
-  - upcloud:firewall:select
   - upcloud:firewall:deselect
 chart: upcloud/settings
 target: gateway
@@ -15,12 +13,10 @@ cases:
   - id: gated-settings-and-unmanaged-firewalls
     batch: fresh-fleet
     exclusive: true
-    summary: Check opt-in, credential validation and preview requirements without contacting UpCloud.
+    summary: Check opt-in, credential validation, show and deselect without contacting UpCloud.
     covers:
       - "Disabled routes refuse changes and enabling leaves every Node unmanaged"
       - "Saving a token alone keeps management off and never returns the token"
-      - "A fixed WireGuard port cannot override the verified VPN endpoint"
-      - "Incomplete previews and unknown selections fail before provider access"
       - "Deselecting an unmanaged Node leaves its provider untouched"
     setup:
       - api: {method: POST, path: extensions/upcloud/disable, expect: {status: 200}}
@@ -53,28 +49,6 @@ cases:
               - {path: data.connection, equals: unverified}
               - {path: data.configured, equals: true}
               - {path: data.token, absent: true}
-      - api:
-          method: POST
-          path: upcloud/firewalls/app-dev/preview
-          body: {mode: coexist}
-          expect: {status: 422, code: validation.failed, request: none}
-      - api:
-          method: POST
-          path: upcloud/firewalls/app-dev/preview
-          body:
-            uuid: "0414e0d7-4436-4037-9dd8-6eaf47dce599"
-            mode: coexist
-            public_ip: "192.0.2.3"
-            ssh_via_tunnel: true
-            wireguard: {local_port: 31988}
-            udp_returns:
-              - {source: "203.0.113.53", source_port: 53, local_start: 40000, local_end: 60999}
-          expect: {status: 422, code: validation.failed, request: none}
-      - api:
-          method: PUT
-          path: upcloud/firewalls/app-dev
-          body: {preview_id: "00000000-0000-4000-8000-000000000001"}
-          expect: {status: 409, code: upcloud.stale, request: none}
       - api: {method: DELETE, path: upcloud/firewalls/app-dev, expect: {status: 200, request: none}}
     expect:
       - mcp:

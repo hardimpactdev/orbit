@@ -38,8 +38,15 @@ enum Role {
     Reviewer,
 }
 
-pub(crate) fn required_models() -> [&'static str; 2] {
-    [Role::Implementer, Role::Reviewer].map(|role| role.profile().1)
+pub(crate) fn required_models() -> Vec<&'static str> {
+    let mut models = Vec::with_capacity(2);
+    for role in [Role::Implementer, Role::Reviewer] {
+        let model = role.profile().1;
+        if !models.contains(&model) {
+            models.push(model);
+        }
+    }
+    models
 }
 
 impl Role {
@@ -67,7 +74,7 @@ impl Role {
 
     fn profile(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Implementer => ("codex", "gpt-6.2-sol", "high"),
+            Self::Implementer => ("claudeAgent", "claude-opus-5-5", "medium"),
             Self::Reviewer => ("claudeAgent", "claude-opus-5-5", "high"),
         }
     }
@@ -182,9 +189,9 @@ impl Agent {
                 thread_id: id.clone(),
             };
         }
-        let option = match self.role {
-            Role::Implementer => "reasoningEffort",
-            Role::Reviewer => "effort",
+        let option = match self.provider.as_str() {
+            "codex" => "reasoningEffort",
+            _ => "effort",
         };
         TaskTurnTarget::New {
             title: format!("{} · {title}", self.role.label()),

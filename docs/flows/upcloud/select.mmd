@@ -14,12 +14,13 @@ sequenceDiagram
       alt Management off, changed preview, unconfirmed takeover or conflicting binding
         G--xC: 409 upcloud.paused, upcloud.stale, upcloud.adoption_required or upcloud.bound
       else Verified
-        G->>D: Consume preview and record ownership
+        G->>D: Consume preview and record ownership and approved public web scope
       end
     end
   else Startup, periodic check, Node or host rule change
     G->>D: Skip disabled, paused and unselected Nodes
-    G->>G: Lock each selected server and verify the applied VPN endpoint and any staged transition
+    G->>G: Lock each selected server, verify public exposure against approved scope, VPN endpoint and any staged transition
+    %%> When an owned selection loses public exposure (including explicit web or coexist profiles), checks and VPN staging suppress obsolete web rules, tighten UpCloud while preserving unrelated rules, clear stale web and lock public web scope off. Private-locked selections refuse silent broadening (upcloud.unsafe), exposure switches between ingress and direct public Routes or mismatched ports refuse (upcloud.unsafe), and existing owned enforce selections without web that already serve settled direct public Routes keep following public ports until those Routes are removed.
   end
   opt Verified owner with both switches on
     opt Unconfirmed unrestricted or externally controlled allows
