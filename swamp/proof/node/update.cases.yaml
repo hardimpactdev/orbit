@@ -68,6 +68,7 @@ cases:
     variants:
       - {name: empty-body, body: {}}
       - {name: dropped-nested-fleet, body: {nested_fleet: true}}
+      - {name: excessive-nested-memory-cap, body: {settings: {nested_memory_cap_gib: 1025}}}
       - {name: invalid-platform, body: {platform: windows}}
       - {name: invalid-wireguard-key, body: {wireguard_public_key: "not-a-valid-key"}}
       - {name: invalid-name, body: {name: "bad name!"}}

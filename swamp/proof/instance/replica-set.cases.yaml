@@ -18,6 +18,11 @@ cases:
       - api:
           method: POST
           path: "instances/${inst.id}/replicas"
+          body: {destination: app-dev, enabled: true, nested_memory_cap_gib: 10}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: "instances/${inst.id}/replicas"
           body: {destination: app-dev, enabled: true}
           expect: {status: 409, code: instance.replica_ineligible, request: none}
       - api:

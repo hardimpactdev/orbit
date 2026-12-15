@@ -38,6 +38,81 @@ fn plan() -> Plan {
 }
 
 #[test]
+fn nested_replica_capacity_and_writable_copies_follow_applied_node_settings() {
+    use super::super::{CopyFrom, GIB, copy_order};
+    let temp = tempfile::tempdir().unwrap();
+    let mut settings = crate::executor::roles::tests::settings("orbit");
+    settings.state = temp.path().display().to_string();
+    let apply = |cap| {
+        crate::executor::role::resolve_settings(
+            &settings,
+            Some(orbit_proto::RoleSettings {
+                nested_fleet: Some(true),
+                nested_memory_cap_gib: cap,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    };
+    let mut fleet = plan().nested.unwrap();
+    fleet.memory = Some("32GiB".into());
+    let host = Some(3024 * GIB / 100);
+    let pool = 70 * GIB;
+    let admit = |ram, free| check_capacity(&settings, Some(&fleet), ram, free);
+    apply(None);
+    assert_eq!(
+        admit(host, pool).unwrap_err().code(),
+        "instance.replica_capacity"
+    );
+    admit(Some(64 * GIB), pool).unwrap();
+    assert_eq!(
+        FeatureMemory::resolve(&settings, &fleet).unwrap().limit,
+        "32GiB"
+    );
+
+    apply(Some(10));
+    admit(host, pool).unwrap();
+    for (ram, free) in [(None, pool), (Some(10 * GIB), pool), (host, pool - 1)] {
+        assert_eq!(
+            admit(ram, free).unwrap_err().code(),
+            "instance.replica_capacity"
+        );
+    }
+    let seed = CopyFrom {
+        project: "orbit-nested",
+        instance: "replica",
+        snapshot: "seed-abc1234",
+    };
+    for id in [2, 3] {
+        let memory = FeatureMemory::resolve(&settings, &fleet).unwrap();
+        let order = copy_order(
+            &settings,
+            seed.project,
+            id,
+            &format!("instance-{id}"),
+            &seed,
+            Some(("pool", memory.limit)),
+        );
+        let mut config = json!(order.config.unwrap());
+        assert_eq!(config["limits.memory"], "10GiB");
+        prepare_feature_config(
+            config.as_object_mut().unwrap(),
+            true,
+            super::super::release_settings_for_host(host, Some(4)),
+        );
+        assert_eq!(config["limits.memory"], "10GiB");
+    }
+    assert_eq!(fleet.memory(), "32GiB");
+    apply(None);
+    assert_eq!(
+        admit(host, pool).unwrap_err().code(),
+        "instance.replica_capacity"
+    );
+    check_capacity(&settings, None, None, 40 * GIB).unwrap();
+    assert!(check_capacity(&settings, None, None, 40 * GIB - 1).is_err());
+}
+
+#[test]
 fn retaken_or_missing_half_does_not_match() {
     let meta = json!({"name":"seed-abcdef0","config":{},"created_at":"2026-12-10T00:00:00Z"});
     let hash = digest(&meta, "seed-abcdef0").unwrap();
@@ -181,7 +256,7 @@ fn replica_stopped_pair_in_isolated_project() {
                 instance: &received,
                 snapshot: &target.snapshot,
             },
-            Some("inner"),
+            Some(("inner", "10GiB".into())),
         );
         // The isolated project has no application network or ACL.
         order.devices.as_mut().unwrap().remove("eth0");
@@ -199,6 +274,7 @@ fn replica_stopped_pair_in_isolated_project() {
         assert_eq!(config("instance-2")["boot.autostart"], "false");
         prepare_feature(&project, "instance-2", "orbit", Some(("inner", 2))).unwrap();
         let effective = config("instance-2");
+        assert_eq!(effective["limits.memory"], "10GiB");
         for key in ["boot.autostart", MARK, BRIDGE] {
             assert!(effective.get(key).is_none(), "{key}");
         }
