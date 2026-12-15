@@ -293,7 +293,7 @@ async fn initialize_negotiates_versions_and_describes_the_gateway(app: Applicati
 
 #[laravel::test(app = crate::app::testing)]
 async fn tools_list_matches_every_registered_route_and_its_annotations(app: Application) {
-    let real: BTreeSet<_> = app
+    let mut real: BTreeSet<_> = app
         .routes()
         .iter()
         .filter(|route| {
@@ -312,6 +312,25 @@ async fn tools_list_matches_every_registered_route_and_its_annotations(app: Appl
         .iter()
         .map(|op| (op.method.as_str(), op.path.as_str()))
         .collect();
+    // Temporary private one-time operator proof route sits under `/api/v1/internal/` solely for
+    // edge-proxy forwarding: require that exact literal method/path in the real router and assert
+    // it remains absent from the public API catalogue and MCP.
+    let proof_route = (
+        "POST",
+        "/api/v1/internal/macos-signing/proof/agent-station-0.7.7",
+    );
+    assert_eq!(
+        proof_route.1,
+        crate::gateway_release::macos_signing::STATION_PROOF_ROUTE
+    );
+    assert!(
+        !named.contains(&proof_route),
+        "private signing proof route must not appear in the API catalogue"
+    );
+    assert!(
+        real.remove(&proof_route),
+        "expected private signing proof route to be mounted in the real router"
+    );
     assert_eq!(named, real);
     assert_eq!(
         operations.len(),
