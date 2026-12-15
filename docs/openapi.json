@@ -19695,7 +19695,7 @@
         "tags": [
           "GitHub"
         ],
-        "description": "Starts a bounded, opt-in single-job GitHub Actions Organization Scale Set proof on one selected online Linux app-dev node. The Gateway owns existing GitHub App authentication, restricted organization runner token minting, unique Scale Set and session management, fail-closed synthetic job correlation, sealed one-use JIT config dispatch, and unconditional Scale Set teardown. The node creates, executes, and cleans up one disposable unprivileged Incus runner container under its restricted orbit-ci profile.",
+        "description": "Starts a bounded, opt-in single-job GitHub Actions Organization Scale Set proof on one selected online Linux app-dev node. The Gateway owns existing GitHub App authentication, two-step v0.5.0 Actions Service registration, durable non-secret ownership tracking and fail-closed restart recovery, unique Scale Set and session management, fail-closed synthetic job correlation, sealed one-use JIT config dispatch, and verified Scale Set teardown. The node verifies its restricted orbit-ci ACL/profile without mutating unowned, shared, or drifted resources, and creates, executes, and cleans up one disposable unprivileged Incus runner container with durable startup reconciliation.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -19869,7 +19869,7 @@
             }
           },
           "409": {
-            "description": "The node is unavailable, no GitHub App is configured, or another Scale Set proof holds the Max-1 lock.",
+            "description": "The node is unavailable, no GitHub App is configured, another Scale Set proof holds the Max-1 slot, or a prior proof is quarantined pending verified cleanup.",
             "content": {
               "application/json": {
                 "schema": {

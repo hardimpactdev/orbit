@@ -31,7 +31,9 @@ use orbit_proto::seal::SealKey;
 use orbit_proto::{ActionRequest, ActionResult, Order, Progress, rpc, subject};
 use uuid::Uuid;
 
-use super::{Context, cancellation, dispatch, journal::Journal, node_remove, progress};
+use super::{
+    Context, cancellation, dispatch, dispatch_owned, journal::Journal, node_remove, progress,
+};
 use crate::orders::{
     ClaimBusy, JetStreamReceipts, OrderConsumer, OrderDelivery, OrderHandler, should_stop_self,
 };
@@ -563,9 +565,19 @@ impl LinuxOrderHandler {
         let order_id = active.order.clone();
         let signal = Arc::clone(&active.signal);
         let mut work = tokio::task::spawn_blocking(move || {
+            struct ZeroizingRequest(Option<ActionRequest>);
+            impl Drop for ZeroizingRequest {
+                fn drop(&mut self) {
+                    if let Some(req) = &mut self.0 {
+                        orbit_proto::seal::zeroize_value(&mut req.params);
+                    }
+                }
+            }
+            let mut req = ZeroizingRequest(Some(req));
             let _cancel = cancellation::scope(signal);
             if !resuming && let Err(error) = cancellation::checkpoint() {
-                return (ActionResult::failure(req.id, error), None);
+                let id = req.0.as_ref().map_or_else(Uuid::nil, |r| r.id);
+                return (ActionResult::failure(id, error), None);
             }
             let _scope = progress::scope(
                 &order_id,
@@ -573,10 +585,12 @@ impl LinuxOrderHandler {
                     let _ = phases_tx.send(p);
                 }),
             );
-            (
-                runner(&ctx, &req),
-                agent_install::take_pending().map(PreparedSwap::new),
-            )
+            let result = if std::ptr::fn_addr_eq(runner, dispatch as Runner) {
+                dispatch_owned(&ctx, req.0.take().expect("request present"))
+            } else {
+                runner(&ctx, req.0.as_ref().expect("request present"))
+            };
+            (result, agent_install::take_pending().map(PreparedSwap::new))
         });
         let subject = subject::progress(&self.bus.prefix, &self.bus.node);
         let forward = async {

@@ -44,6 +44,12 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
         kind::NODE_CONVERGE => return converge::resume(state, op),
         relocate::KIND => return relocate::resume(state, op),
         crate::gateway_release::KIND => crate::gateway_release::job(&s, op).into(),
+        kinds::CI_SCALESET_PROOF => {
+            let job: orbit_gateway_core::operations::Job = Box::pin(
+                orbit_gateway_projects::github::scaleset::resume_interrupted_proof(s, op.id),
+            );
+            job.into()
+        }
         _ => return orbit_gateway_instances::operations::resumable(state, op).map(Resumed::from),
     })
 }
@@ -189,6 +195,10 @@ mod resume_tests {
             (
                 kinds::ROLE_RELOCATE,
                 json!({"role": "websocket", "from": "a"}),
+            ),
+            (
+                kinds::CI_SCALESET_PROOF,
+                json!({"node": "n1", "run_id": "proof-1"}),
             ),
         ];
         for (kind, input) in &durable {

@@ -3,21 +3,48 @@
 //! Reuses [`crate::github::Credentials`] (`stored`/`jwt`) and verifies the organization
 //! installation directly against GitHub, minting:
 //! - an organization token restricted SOLELY to `organization_self_hosted_runners: write`,
-//! - a single-repository read token restricted SOLELY to `actions: read` for job correlation, and
-//! - the Actions Service admin registration token (`POST /orgs/{org}/actions/runner-registration`).
+//! - a single-repository read token restricted SOLELY to `actions: read` for job correlation,
+//! - an org runner registration token (`POST /orgs/{org}/actions/runners/registration-token`), and
+//! - the Actions Service admin connection (`POST /actions/runner-registration` with
+//!   `Authorization: RemoteAuth <registration_token>` and `{"url": "<web-org-url>", "runner_event": "register"}`),
+//!   matching official `actions/scaleset` v0.5.0 (`client.go:883-1059`).
 //!
 //! No token, JWT, or private key ever leaves Hub memory or appears in any public endpoint.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use laravel::http::client::reqwest::Method;
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
+use super::client::{USER_AGENT, send_bounded_secret, trim_bom};
 use super::{RedactedSecret, ScaleSetError, validate_actions_url};
 use crate::github::{Credentials, GitHubError, ok_json, request, send};
+
+/// Bounded clock-skew tolerance (5 minutes) applied to GitHub token expiry checks so small Hub
+/// clock lag behind GitHub's server clock does not reject valid 1-hour tokens while still failing
+/// closed on expired or excessively long-lived tokens.
+pub const CLOCK_SKEW_TOLERANCE_SECS: i64 = 300;
+
+/// Maximum nominal lifetime (seconds) for GitHub installation access tokens and runner
+/// registration tokens (1 hour) before adding [`CLOCK_SKEW_TOLERANCE_SECS`].
+const MAX_GITHUB_TOKEN_LIFETIME_SECS: i64 = 3600;
+
+/// Maximum bounded lifetime (seconds) accepted for an Actions Service admin JWT `exp` claim.
+const MAX_ADMIN_JWT_LIFETIME_SECS: i64 = 24 * 3600;
+
+/// Maximum retries on `401`/`403` during `POST /actions/runner-registration` to absorb brief
+/// propagation lag of a freshly minted registration token (`actions/scaleset` v0.5.0
+/// `client.go:1014-1018`).
+const REGISTRATION_EXCHANGE_RETRIES: usize = 2;
+const REGISTRATION_RETRY_BACKOFF: [Duration; 2] =
+    [Duration::from_millis(50), Duration::from_millis(100)];
 
 /// Verified organization installation summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,9 +69,9 @@ pub async fn verify_org_installation(
     organization: &str,
     expected_installation_id: i64,
 ) -> Result<OrgInstallation, ScaleSetError> {
-    let jwt = credentials.jwt().map_err(map_cred_err)?;
+    let jwt = Zeroizing::new(credentials.jwt().map_err(map_cred_err)?);
     let path = format!("/orgs/{organization}/installation");
-    let response = send(request(Method::GET, api, &path).token(&jwt))
+    let response = send(request(Method::GET, api, &path).token(jwt.as_str()))
         .await
         .map_err(|_| {
             ScaleSetError::UpstreamUnavailable("could not reach GitHub org installation API".into())
@@ -133,26 +160,35 @@ async fn mint_restricted(
     repository_name: Option<&str>,
     wanted: &BTreeMap<String, String>,
 ) -> Result<RedactedSecret, ScaleSetError> {
-    let jwt = credentials.jwt().map_err(map_cred_err)?;
+    let jwt = Zeroizing::new(credentials.jwt().map_err(map_cred_err)?);
     let body = match repository_name {
         Some(repo) => json!({"repositories": [repo], "permissions": wanted}),
         None => json!({"permissions": wanted}),
     };
     let path = format!("/app/installations/{installation_id}/access_tokens");
-    let response = send(request(Method::POST, api, &path).token(&jwt).json(body))
-        .await
-        .map_err(|_| {
-            ScaleSetError::UpstreamUnavailable("could not mint restricted GitHub token".into())
-        })?;
-    if matches!(response.status().as_u16(), 403 | 404 | 422) {
+    let (status, raw_body) = send_bounded_secret(
+        request(Method::POST, api, &path)
+            .token(jwt.as_str())
+            .json(body),
+        "mint restricted GitHub token",
+    )
+    .await?;
+    if matches!(status, 401 | 403 | 404 | 422) {
         return Err(ScaleSetError::NotAuthorized(
             "GitHub refused restricted installation token mint".into(),
         ));
     }
-    let reply = ok_json(&response).map_err(|_| {
+    if !(200..300).contains(&status) {
+        return Err(ScaleSetError::UpstreamUnavailable(
+            "could not mint restricted GitHub token".into(),
+        ));
+    }
+    let mut reply: Value = serde_json::from_slice(trim_bom(&raw_body)).map_err(|_| {
         ScaleSetError::UpstreamUnavailable("invalid GitHub access_tokens answer".into())
     })?;
-    let token = checked_restricted_mint(&reply, wanted, Utc::now()).ok_or_else(|| {
+    let token = checked_restricted_mint(&reply, wanted, Utc::now());
+    orbit_proto::seal::zeroize_value(&mut reply);
+    let token = token.ok_or_else(|| {
         ScaleSetError::NotAuthorized(
             "minted installation token exceeded requested permission scope or expiry bounds".into(),
         )
@@ -161,7 +197,7 @@ async fn mint_restricted(
 }
 
 /// Validates a minted installation token carries ONLY `wanted` permissions (plus optional
-/// `metadata: read`) and expires within `1..=3600` seconds.
+/// `metadata: read`) and expires within `1..=(3600 + CLOCK_SKEW_TOLERANCE_SECS)` seconds.
 pub(crate) fn checked_restricted_mint(
     reply: &Value,
     wanted: &BTreeMap<String, String>,
@@ -170,7 +206,8 @@ pub(crate) fn checked_restricted_mint(
     let expires = DateTime::parse_from_rfc3339(reply["expires_at"].as_str()?)
         .ok()?
         .with_timezone(&Utc);
-    if !(1..=3600).contains(&(expires - now).num_seconds()) {
+    let remaining = (expires - now).num_seconds();
+    if !(1..=(MAX_GITHUB_TOKEN_LIFETIME_SECS + CLOCK_SKEW_TOLERANCE_SECS)).contains(&remaining) {
         return None;
     }
     let grants = reply["permissions"].as_object()?;
@@ -190,6 +227,13 @@ pub(crate) fn checked_restricted_mint(
 }
 
 #[derive(Deserialize)]
+struct RegistrationTokenReply {
+    token: String,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RunnerRegistrationReply {
     url: String,
     token: String,
@@ -197,34 +241,210 @@ struct RunnerRegistrationReply {
     token_schema: Option<String>,
 }
 
-/// Exchanges the restricted org runner token for the GitHub Actions Service admin token
-/// (`POST /orgs/{org}/actions/runner-registration`), matching official `actions/scaleset` v0.5.0.
+#[derive(Deserialize)]
+struct JwtExpClaims {
+    exp: i64,
+}
+
+/// Computes the web organization config URL expected in the `POST /actions/runner-registration`
+/// request body (`actions/scaleset` v0.5.0 `client.go:980-986`, `config.go:75-97`).
+///
+/// - For hosted GitHub (`https://api.github.com`), returns `https://github.com/{organization}`.
+/// - For hosted `*.ghe.com` API hosts (`https://api.<tenant>.ghe.com`), strips `api.`.
+/// - For GHES (`https://<host>/api/v3`), strips `/api/v3`.
+/// - For local/custom synthetic APIs (`http://127.0.0.1:<port>`), returns `{origin}/{organization}`.
+pub(crate) fn github_org_config_url(
+    api: &str,
+    organization: &str,
+) -> Result<String, ScaleSetError> {
+    let mut parsed = Url::parse(api).map_err(|_| {
+        ScaleSetError::UpstreamUnavailable("invalid configured GitHub API URL".into())
+    })?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host == "api.github.com" {
+        parsed
+            .set_host(Some("github.com"))
+            .map_err(|_| ScaleSetError::UpstreamUnavailable("invalid GitHub host".into()))?;
+        parsed.set_path(&format!("/{organization}"));
+    } else if let Some(rest) = host.strip_prefix("api.")
+        && rest.ends_with(".ghe.com")
+    {
+        parsed
+            .set_host(Some(rest))
+            .map_err(|_| ScaleSetError::UpstreamUnavailable("invalid GitHub host".into()))?;
+        parsed.set_path(&format!("/{organization}"));
+    } else {
+        let base_path = parsed.path().trim_end_matches('/');
+        let stripped = base_path.strip_suffix("/api/v3").unwrap_or(base_path);
+        parsed.set_path(&format!("{stripped}/{organization}"));
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed.to_string())
+}
+
+/// Validates a runner registration token response (`POST /orgs/{org}/actions/runners/registration-token`).
+pub(crate) fn checked_registration_token(
+    token: &str,
+    expires_at: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(), ScaleSetError> {
+    if token.is_empty() || token.len() > 4096 {
+        return Err(ScaleSetError::UpstreamUnavailable(
+            "GitHub runner registration-token response returned an invalid token".into(),
+        ));
+    }
+    if let Some(raw_exp) = expires_at {
+        let expires = DateTime::parse_from_rfc3339(raw_exp)
+            .map_err(|_| {
+                ScaleSetError::UpstreamUnavailable(
+                    "GitHub runner registration-token response had invalid expires_at".into(),
+                )
+            })?
+            .with_timezone(&Utc);
+        let remaining = (expires - now).num_seconds();
+        if !(1..=(MAX_GITHUB_TOKEN_LIFETIME_SECS + CLOCK_SKEW_TOLERANCE_SECS)).contains(&remaining)
+        {
+            return Err(ScaleSetError::NotAuthorized(
+                "GitHub runner registration-token expiry was outside allowed bounds".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an Actions Service admin JWT's `exp` claim (unverified decode, matching
+/// `actions/scaleset` v0.5.0 `client.go:1067-1081`) with bounded clock-skew tolerance.
+pub(crate) fn checked_admin_jwt_expiry(
+    token: &str,
+    now: DateTime<Utc>,
+) -> Result<(), ScaleSetError> {
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(ScaleSetError::UpstreamUnavailable(
+            "Actions runner-registration returned a non-JWT admin token".into(),
+        ));
+    };
+    if header.is_empty() || payload.is_empty() || sig.is_empty() {
+        return Err(ScaleSetError::UpstreamUnavailable(
+            "Actions runner-registration returned a malformed JWT admin token".into(),
+        ));
+    }
+    let decoded = Zeroizing::new(URL_SAFE_NO_PAD.decode(payload).map_err(|_| {
+        ScaleSetError::UpstreamUnavailable(
+            "Actions admin JWT payload is not valid base64url".into(),
+        )
+    })?);
+    let claims: JwtExpClaims = serde_json::from_slice(&decoded).map_err(|_| {
+        ScaleSetError::UpstreamUnavailable("Actions admin JWT payload missing exp claim".into())
+    })?;
+    let now_ts = now.timestamp();
+    if claims.exp <= now_ts - CLOCK_SKEW_TOLERANCE_SECS
+        || claims.exp > now_ts + MAX_ADMIN_JWT_LIFETIME_SECS
+    {
+        return Err(ScaleSetError::NotAuthorized(
+            "Actions admin JWT expiry is outside allowed bounds".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Two-step Actions Service admin token exchange matching official `actions/scaleset` v0.5.0
+/// (`client.go:883-1059`):
+/// 1. `POST /orgs/{org}/actions/runners/registration-token` (`Authorization: Bearer <org_token>`,
+///    expecting `201 Created`).
+/// 2. `POST /actions/runner-registration` (`Authorization: RemoteAuth <registration_token>`, JSON
+///    body `{"url": "<web-org-url>", "runner_event": "register"}`, expecting `2xx`).
 pub async fn exchange_actions_admin_token(
     api: &str,
     organization: &str,
     org_runner_token: &RedactedSecret,
 ) -> Result<ActionsAdminAuth, ScaleSetError> {
-    let path = format!("/orgs/{organization}/actions/runner-registration");
-    let response = send(request(Method::POST, api, &path).token(org_runner_token.expose()))
-        .await
-        .map_err(|_| {
-            ScaleSetError::UpstreamUnavailable(
-                "could not reach Actions runner-registration API".into(),
-            )
+    let registration_token =
+        get_runner_registration_token(api, organization, org_runner_token).await?;
+    exchange_registration_token_for_admin_auth(api, organization, &registration_token).await
+}
+
+async fn get_runner_registration_token(
+    api: &str,
+    organization: &str,
+    org_runner_token: &RedactedSecret,
+) -> Result<RedactedSecret, ScaleSetError> {
+    let path = format!("/orgs/{organization}/actions/runners/registration-token");
+    let (status, raw_body) = send_bounded_secret(
+        request(Method::POST, api, &path)
+            .header("Content-Type", "application/vnd.github.v3+json")
+            .user_agent(USER_AGENT)
+            .token(org_runner_token.expose()),
+        "mint org runner registration token",
+    )
+    .await?;
+    if matches!(status, 401 | 403 | 404) {
+        return Err(ScaleSetError::NotAuthorized(
+            "GitHub refused org runner registration-token request".into(),
+        ));
+    }
+    if status != 201 {
+        return Err(ScaleSetError::UpstreamUnavailable(format!(
+            "GitHub runner registration-token request failed (HTTP {status})"
+        )));
+    }
+    let reply: RegistrationTokenReply =
+        serde_json::from_slice(trim_bom(&raw_body)).map_err(|_| {
+            ScaleSetError::UpstreamUnavailable("malformed runner registration-token reply".into())
         })?;
-    if matches!(response.status().as_u16(), 401 | 403 | 404) {
+    checked_registration_token(&reply.token, reply.expires_at.as_deref(), Utc::now())?;
+    Ok(RedactedSecret::new(reply.token))
+}
+
+async fn exchange_registration_token_for_admin_auth(
+    api: &str,
+    organization: &str,
+    registration_token: &RedactedSecret,
+) -> Result<ActionsAdminAuth, ScaleSetError> {
+    let config_url = github_org_config_url(api, organization)?;
+    let body = json!({
+        "url": config_url,
+        "runner_event": "register",
+    });
+
+    let mut attempt = 0;
+    let (status, raw_body) = loop {
+        let auth_header = Zeroizing::new(format!("RemoteAuth {}", registration_token.expose()));
+        let (status, raw_body) = send_bounded_secret(
+            request(Method::POST, api, "/actions/runner-registration")
+                .header("Authorization", auth_header.as_str())
+                .header("Content-Type", "application/json")
+                .user_agent(USER_AGENT)
+                .json(body.clone()),
+            "exchange Actions admin connection",
+        )
+        .await?;
+        drop(auth_header);
+        if matches!(status, 401 | 403) && attempt < REGISTRATION_EXCHANGE_RETRIES {
+            tokio::time::sleep(REGISTRATION_RETRY_BACKOFF[attempt]).await;
+            attempt += 1;
+            continue;
+        }
+        break (status, raw_body);
+    };
+
+    if matches!(status, 401 | 403 | 404) {
         return Err(ScaleSetError::NotAuthorized(
             "GitHub refused Actions runner-registration token exchange".into(),
         ));
     }
-    if !response.successful() {
-        return Err(ScaleSetError::UpstreamUnavailable(
-            "Actions runner-registration failed".into(),
-        ));
+    if !(200..300).contains(&status) {
+        return Err(ScaleSetError::UpstreamUnavailable(format!(
+            "Actions runner-registration failed (HTTP {status})"
+        )));
     }
-    let reply: RunnerRegistrationReply = response.json().map_err(|_| {
-        ScaleSetError::UpstreamUnavailable("malformed Actions runner-registration reply".into())
-    })?;
+    let reply: RunnerRegistrationReply =
+        serde_json::from_slice(trim_bom(&raw_body)).map_err(|_| {
+            ScaleSetError::UpstreamUnavailable("malformed Actions runner-registration reply".into())
+        })?;
     if reply.token.is_empty() || reply.token.len() > 16_384 {
         return Err(ScaleSetError::UpstreamUnavailable(
             "Actions runner-registration returned an invalid token".into(),
@@ -237,6 +457,7 @@ pub async fn exchange_actions_admin_token(
             "unexpected Actions token_schema".into(),
         ));
     }
+    checked_admin_jwt_expiry(&reply.token, Utc::now())?;
     let actions_url = validate_actions_url(api, &reply.url)?;
     Ok(ActionsAdminAuth {
         actions_url,
@@ -263,10 +484,17 @@ fn map_cred_err(err: GitHubError) -> ScaleSetError {
 mod tests {
     use super::*;
 
+    fn test_jwt_with_exp(exp: i64) -> String {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(json!({"exp": exp, "iss": "actions"}).to_string());
+        format!("{header}.{payload}.signature_part")
+    }
+
     #[test]
-    fn restricted_mint_rejects_broader_permissions_and_bad_expiry() {
+    fn restricted_mint_allows_small_clock_skew_and_rejects_broader_or_bad_expiry() {
         let now = Utc::now();
         let valid_exp = (now + chrono::TimeDelta::minutes(55)).to_rfc3339();
+        let skewed_exp = (now + chrono::TimeDelta::seconds(3600 + 120)).to_rfc3339();
         let wanted = BTreeMap::from([(
             "organization_self_hosted_runners".to_owned(),
             "write".to_owned(),
@@ -282,6 +510,17 @@ mod tests {
             Some("ghs_org_runner_only")
         );
 
+        // Hub clock 2 minutes behind GitHub clock -> expires_at is 3720s ahead -> still accepted!
+        let ok_skew = json!({
+            "token": "ghs_org_runner_skew",
+            "expires_at": skewed_exp,
+            "permissions": {"organization_self_hosted_runners": "write"}
+        });
+        assert_eq!(
+            checked_restricted_mint(&ok_skew, &wanted, now).as_deref(),
+            Some("ghs_org_runner_skew")
+        );
+
         let ok_with_metadata = json!({
             "token": "ghs_org_runner_only",
             "expires_at": valid_exp,
@@ -289,7 +528,7 @@ mod tests {
         });
         assert!(checked_restricted_mint(&ok_with_metadata, &wanted, now).is_some());
 
-        // Broader grant (contents, administration, workflows), wrong level, or expired -> refused!
+        // Broader grant (contents, administration, workflows), wrong level, expired, or excessive expiry -> refused!
         for bad in [
             json!({
                 "token": "ghs_broad",
@@ -322,5 +561,37 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn org_config_url_matches_official_scaleset_host_mapping() {
+        assert_eq!(
+            github_org_config_url("https://api.github.com", "hardimpactdev").unwrap(),
+            "https://github.com/hardimpactdev"
+        );
+        assert_eq!(
+            github_org_config_url("https://api.acme.ghe.com", "hardimpactdev").unwrap(),
+            "https://acme.ghe.com/hardimpactdev"
+        );
+        assert_eq!(
+            github_org_config_url("https://ghes.example.com/api/v3", "hardimpactdev").unwrap(),
+            "https://ghes.example.com/hardimpactdev"
+        );
+        assert_eq!(
+            github_org_config_url("http://127.0.0.1:41234", "hardimpactdev").unwrap(),
+            "http://127.0.0.1:41234/hardimpactdev"
+        );
+    }
+
+    #[test]
+    fn admin_jwt_expiry_tolerates_small_clock_skew_and_rejects_expired_or_malformed() {
+        let now = Utc::now();
+        assert!(checked_admin_jwt_expiry(&test_jwt_with_exp(now.timestamp() + 600), now).is_ok());
+        // Hub clock 2 minutes ahead of Actions Service -> exp appears 120s in the past -> tolerated within 5m skew.
+        assert!(checked_admin_jwt_expiry(&test_jwt_with_exp(now.timestamp() - 120), now).is_ok());
+        // Expired well past skew tolerance -> refused.
+        assert!(checked_admin_jwt_expiry(&test_jwt_with_exp(now.timestamp() - 600), now).is_err());
+        // Non-JWT -> refused.
+        assert!(checked_admin_jwt_expiry("not-a-jwt", now).is_err());
     }
 }

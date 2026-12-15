@@ -385,6 +385,7 @@ mod tests {
             runner_id: None,
             runner_name: None,
             result: None,
+            acquire_job_url: None,
         }
     }
 

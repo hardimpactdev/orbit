@@ -14,7 +14,7 @@ use crypto_box::aead::OsRng;
 use crypto_box::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::Order;
 
@@ -134,7 +134,32 @@ struct Binding {
     expires_at: DateTime<Utc>,
 }
 
-#[derive(Serialize, Deserialize)]
+/// Overwrites every string inside `value` in place so transient JSON trees carrying secrets
+/// (such as one-use JIT configs or tokens) do not linger in heap memory after sealing or decoding.
+pub fn zeroize_value(value: &mut Value) {
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Array(items) => {
+            for item in items {
+                zeroize_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                zeroize_value(child);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+#[derive(Serialize)]
+struct EnvelopeRef<'a> {
+    binding: Binding,
+    params: &'a Value,
+}
+
+#[derive(Deserialize)]
 struct Envelope {
     binding: Binding,
     params: Value,
@@ -150,14 +175,14 @@ impl Order {
         expires_at: DateTime<Utc>,
         recipient: &str,
     ) -> Result<Self, SealError> {
-        let envelope = Envelope {
+        let envelope = EnvelopeRef {
             binding: Binding {
                 id: id.clone(),
                 kind: kind.clone(),
                 node: node.to_owned(),
                 expires_at,
             },
-            params: params.clone(),
+            params,
         };
         let plaintext =
             Zeroizing::new(serde_json::to_vec(&envelope).map_err(|_| SealError::Refused)?);

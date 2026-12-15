@@ -83,8 +83,8 @@ use serde::de::DeserializeOwned;
 #[cfg(test)]
 use serde_json::Value;
 
-pub use acl::acl_ensure;
-pub use acl::{Input as AclRequest, Rule as AclRule};
+pub use acl::{acl_ensure, acl_read, AclRead};
+pub use acl::{Input as AclRequest, ReadInput as AclQuery, Rule as AclRule};
 pub use api::NodeSystem;
 pub use backup::BackupTarget;
 pub use config::Input as ConfigRequest;

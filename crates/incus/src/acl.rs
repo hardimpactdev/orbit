@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::api::{Answer, API_FAILED};
+use crate::read::string_map;
 use crate::{connect, not_converged, plain, Failure, NodeSystem, State, NAME};
 
 /// The fields of one ACL rule, as Incus keeps them: each a string, empty when unset.
@@ -86,6 +87,100 @@ pub struct Rule {
     /// ICMP message code.
     #[serde(default)]
     pub icmp_code: String,
+}
+
+/// What `incus.acl.read` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AclRead {
+    /// Incus holds no such network ACL.
+    Absent,
+    /// The network ACL as Incus holds it.
+    Present {
+        /// Its description.
+        description: String,
+        /// Its configuration, as a map of strings.
+        config: BTreeMap<String, String>,
+        /// Its ingress rules.
+        ingress: Vec<Rule>,
+        /// Its egress rules.
+        egress: Vec<Rule>,
+        /// The URL of each resource that uses it.
+        used_by: Vec<String>,
+    },
+}
+
+/// Network ACL query parameters for the Incus client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadInput {
+    /// Custom daemon socket path.
+    #[serde(default)]
+    pub socket: Option<String>,
+    /// Incus project name.
+    pub project: String,
+    /// Incus resource name.
+    pub name: String,
+    /// Deadline budget in milliseconds.
+    pub timeout_ms: u64,
+}
+
+/// Read one network ACL. It never writes.
+///
+/// # Errors
+///
+/// `incus.input_invalid`, `incus.operation_timeout` or `incus.api_failed`.
+pub fn acl_read(input: &ReadInput) -> Result<AclRead, Failure> {
+    let client = connect(
+        input.socket.as_deref(),
+        input.timeout_ms,
+        &[&input.project, &input.name],
+    )?;
+    let path = format!("/1.0/network-acls/{}?project={}", input.name, input.project);
+    let Some((acl, _)) = client.get(&path)? else {
+        return Ok(AclRead::Absent);
+    };
+    let malformed = |what: &str| Failure::new(API_FAILED, format!("{path}: {what}"));
+    if acl.get("name").and_then(Value::as_str) != Some(input.name.as_str()) {
+        return Err(malformed("the ACL answer names another ACL"));
+    }
+    let description = match acl.get("description") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(_) => return Err(malformed("description is not a string")),
+    };
+    let config = match acl.get("config") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(value) => {
+            string_map(value).ok_or_else(|| malformed("config is not a map of strings"))?
+        }
+    };
+    let parse_rules = |field: &str| -> Result<Vec<Rule>, Failure> {
+        match acl.get(field) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|_| malformed("rules are not a list of ACL rules")),
+        }
+    };
+    let ingress = parse_rules("ingress")?;
+    let egress = parse_rules("egress")?;
+    let used_by = match acl.get("used_by") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(users)) => users
+            .iter()
+            .map(|u| u.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| malformed("used_by is not a list of strings"))?,
+        Some(_) => return Err(malformed("used_by is not a list of strings")),
+    };
+    Ok(AclRead::Present {
+        description,
+        config,
+        ingress,
+        egress,
+        used_by,
+    })
 }
 
 /// Ensures one network ACL.

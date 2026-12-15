@@ -1,17 +1,19 @@
 //! Typed HTTP client implementing official `actions/scaleset` v0.5.0 protocol endpoints
-//! (`api-version=6.0-preview`).
+//! (`api-version=6.0-preview`, commit `af394d86c0d5024225238b0209043c70193bcfe6`).
 
 use std::time::Duration;
 
 use laravel::http::client::{self, PendingRequest, reqwest::Method};
 use orbit_proto::scaleset::JitConfig;
 use reqwest::Url;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::auth::ActionsAdminAuth;
 use super::{RedactedSecret, ScaleSetError, validate_actions_url};
-use crate::github::{BODY_LIMIT, CONNECT_TIMEOUT, READ_TIMEOUT, request, send};
+use crate::github::{BODY_LIMIT, CONNECT_TIMEOUT, READ_TIMEOUT};
 
 /// Official `actions/scaleset` v0.5.0 API version query parameter and header suffix.
 pub const API_VERSION: &str = "6.0-preview";
@@ -19,11 +21,29 @@ pub const API_VERSION: &str = "6.0-preview";
 /// Default GitHub organization runner group ID (`Default`).
 pub const DEFAULT_RUNNER_GROUP_ID: i64 = 1;
 
-const USER_AGENT: &str = "actions-scaleset/0.5.0 orbit-gateway";
+/// Official `actions/scaleset` v0.5.0 header conveying scale set max capacity on message polls
+/// (`client.go:39`, `session_client.go:163`).
+pub const HEADER_SCALESET_MAX_CAPACITY: &str = "X-ScaleSetMaxCapacity";
+
+pub(crate) const USER_AGENT: &str = "actions-scaleset/0.5.0 orbit-gateway";
 const ACCEPT_SCALESET: &str = "application/json; api-version=6.0-preview";
 const SCALESET_LONG_POLL_TIMEOUT_CAP: Duration = Duration::from_secs(60);
 
-/// A runner scale set label (`actions/scaleset` v0.5.0 `Label`).
+/// Strips a leading UTF-8 Byte Order Mark (`0xEF 0xBB 0xBF`) returned by Actions Service JSON
+/// endpoints (`actions/scaleset` v0.5.0 `client.go:1061-1065`).
+pub(crate) fn trim_bom(body: &[u8]) -> &[u8] {
+    body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body)
+}
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// A runner scale set label (`actions/scaleset` v0.5.0 `types.go:64-67`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScaleSetLabel {
     pub name: String,
@@ -31,26 +51,26 @@ pub struct ScaleSetLabel {
     pub kind: String,
 }
 
-/// Runner scale set settings (`actions/scaleset` v0.5.0 `RunnerSetting`).
+/// Runner scale set settings (`actions/scaleset` v0.5.0 `types.go:143-145`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerSetting {
     pub disable_update: bool,
 }
 
-/// A GitHub Actions Runner Scale Set (`actions/scaleset` v0.5.0 `RunnerScaleSet`).
+/// A GitHub Actions Runner Scale Set (`actions/scaleset` v0.5.0 `types.go:81-91`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunnerScaleSet {
     pub id: i64,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub runner_group_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub labels: Vec<ScaleSetLabel>,
 }
 
-/// A Scale Set message session (`actions/scaleset` v0.5.0 `RunnerScaleSetSession`).
+/// A Scale Set message session (`actions/scaleset` v0.5.0 `types.go:124-131`).
 /// `message_queue_access_token` is redacted in `Debug`.
 #[derive(Clone)]
 pub struct ScaleSetSession {
@@ -71,28 +91,30 @@ impl std::fmt::Debug for ScaleSetSession {
 }
 
 /// Common fields carried by `JobAvailable`, `JobAssigned`, `JobStarted`, and `JobCompleted`
-/// messages inside `RunnerScaleSetJobMessages` (`actions/scaleset` v0.5.0).
+/// messages inside `RunnerScaleSetJobMessages` (`actions/scaleset` v0.5.0 `types.go:21-62`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobMessageBase {
     pub message_type: String,
     pub runner_request_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub repository_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub owner_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub job_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub job_display_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub workflow_run_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub job_workflow_ref: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub event_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub request_labels: Vec<String>,
+    #[serde(default)]
+    pub acquire_job_url: Option<String>,
     #[serde(default)]
     pub runner_id: Option<i64>,
     #[serde(default)]
@@ -123,7 +145,7 @@ impl JobMessage {
     }
 }
 
-/// One decoded Scale Set queue message (`actions/scaleset` v0.5.0 `RunnerScaleSetMessage`).
+/// One decoded Scale Set queue message (`actions/scaleset` v0.5.0 `types.go:98-112`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScaleSetMessage {
     pub message_id: i64,
@@ -131,13 +153,15 @@ pub struct ScaleSetMessage {
     pub jobs: Vec<JobMessage>,
 }
 
-/// Ephemeral runner metadata returned by `generatejitconfig`.
+/// Ephemeral runner metadata returned by `generatejitconfig`, `GetRunner`, and `GetRunnerByName`
+/// (`actions/scaleset` v0.5.0 `types.go:152-156` `RunnerReference`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunnerInfo {
     pub id: i64,
     pub name: String,
     #[serde(default)]
-    pub ephemeral: bool,
+    pub runner_scale_set_id: Option<i64>,
 }
 
 /// Result of `generatejitconfig`: runner metadata plus redacted one-use [`JitConfig`].
@@ -150,7 +174,9 @@ pub struct GeneratedJitConfig {
 #[derive(Deserialize)]
 #[serde(bound(deserialize = "T: serde::Deserialize<'de>"))]
 struct ListValue<T> {
-    #[serde(default = "Vec::new")]
+    #[serde(default)]
+    count: Option<usize>,
+    #[serde(default = "Vec::new", deserialize_with = "null_as_default")]
     value: Vec<T>,
 }
 
@@ -158,7 +184,7 @@ struct ListValue<T> {
 #[serde(rename_all = "camelCase")]
 struct RawSession {
     session_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     owner_name: String,
     message_queue_url: String,
     message_queue_access_token: String,
@@ -169,7 +195,7 @@ struct RawSession {
 struct RawMessage {
     message_id: i64,
     message_type: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     body: String,
 }
 
@@ -210,17 +236,22 @@ impl ScaleSetClient {
     fn admin_request(&self, method: Method, url: Url, timeout: Duration) -> PendingRequest {
         hardened_request(method, url, timeout)
             .token(self.admin_token.expose())
+            .header("Content-Type", "application/json")
             .header("Accept", ACCEPT_SCALESET)
             .user_agent(USER_AGENT)
     }
 
-    /// Finds an existing Scale Set by exact name (`GET /_apis/runtime/runnerscalesets?name=...`).
+    /// Finds an existing Scale Set by exact name within `runner_group_id`
+    /// (`GET /_apis/runtime/runnerscalesets?runnerGroupId={id}&name={name}&api-version=6.0-preview`,
+    /// `actions/scaleset` v0.5.0 `client.go:431-464`).
     pub async fn find_scale_set_by_name(
         &self,
+        runner_group_id: i64,
         name: &str,
     ) -> Result<Option<RunnerScaleSet>, ScaleSetError> {
         let mut url = self.endpoint("/_apis/runtime/runnerscalesets")?;
         url.query_pairs_mut()
+            .append_pair("runnerGroupId", &runner_group_id.to_string())
             .append_pair("name", name)
             .append_pair("api-version", API_VERSION);
         let (status, body) = send_bounded(
@@ -228,21 +259,69 @@ impl ScaleSetClient {
             "list runner scale sets",
         )
         .await?;
-        if status == 404 {
-            return Ok(None);
-        }
-        if !(200..300).contains(&status) {
+        if status != 200 {
             return Err(ScaleSetError::UpstreamUnavailable(format!(
                 "list runner scale sets failed (HTTP {status})"
             )));
         }
-        let listed: ListValue<RunnerScaleSet> = serde_json::from_slice(&body).map_err(|_| {
-            ScaleSetError::UpstreamUnavailable("malformed runner scale set list".into())
-        })?;
-        Ok(listed.value.into_iter().find(|s| s.name == name))
+        let listed: ListValue<RunnerScaleSet> =
+            serde_json::from_slice(trim_bom(&body)).map_err(|_| {
+                ScaleSetError::UpstreamUnavailable("malformed runner scale set list".into())
+            })?;
+        let count = listed.count.unwrap_or(listed.value.len());
+        match count {
+            0 => Ok(None),
+            1 => {
+                let Some(found) = listed.value.into_iter().next() else {
+                    return Err(ScaleSetError::UpstreamUnavailable(
+                        "runner scale set list count=1 had empty value".into(),
+                    ));
+                };
+                if found.name != name {
+                    return Err(ScaleSetError::UpstreamUnavailable(
+                        "runner scale set list returned unexpected name".into(),
+                    ));
+                }
+                Ok(Some(found))
+            }
+            _ => Err(ScaleSetError::UpstreamUnavailable(format!(
+                "multiple runner scale sets found with name {name}"
+            ))),
+        }
     }
 
-    /// Creates one unique Runner Scale Set with `disableUpdate: true` and its unique label.
+    /// Fetches one Runner Scale Set by exact ID (`GET /_apis/runtime/runnerscalesets/{id}`,
+    /// `actions/scaleset` v0.5.0 `client.go:495-517`). Returns `Ok(None)` on `404` or JSON `null`.
+    pub async fn get_scale_set_by_id(
+        &self,
+        scale_set_id: i64,
+    ) -> Result<Option<RunnerScaleSet>, ScaleSetError> {
+        let mut url = self.endpoint(&format!("/_apis/runtime/runnerscalesets/{scale_set_id}"))?;
+        url.query_pairs_mut()
+            .append_pair("api-version", API_VERSION);
+        let (status, body) = send_bounded(
+            self.admin_request(Method::GET, url, READ_TIMEOUT),
+            "get runner scale set by id",
+        )
+        .await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(ScaleSetError::UpstreamUnavailable(format!(
+                "get runner scale set {scale_set_id} failed (HTTP {status})"
+            )));
+        }
+        let found: Option<RunnerScaleSet> =
+            serde_json::from_slice(trim_bom(&body)).map_err(|_| {
+                ScaleSetError::UpstreamUnavailable("malformed runner scale set response".into())
+            })?;
+        Ok(found)
+    }
+
+    /// Creates one unique Runner Scale Set with `RunnerSetting.disableUpdate = true` and its
+    /// unique `System` label (`POST /_apis/runtime/runnerscalesets`, `actions/scaleset` v0.5.0
+    /// `client.go:576-607`, `types.go:81-91`).
     pub async fn create_scale_set(
         &self,
         name: &str,
@@ -251,11 +330,12 @@ impl ScaleSetClient {
         let mut url = self.endpoint("/_apis/runtime/runnerscalesets")?;
         url.query_pairs_mut()
             .append_pair("api-version", API_VERSION);
+        // Official `actions/scaleset` v0.5.0 `types.go:87` serializes `"RunnerSetting"` (PascalCase).
         let payload = json!({
             "name": name,
             "runnerGroupId": runner_group_id,
             "labels": [{ "name": name, "type": "System" }],
-            "runnerSetting": { "disableUpdate": true },
+            "RunnerSetting": { "disableUpdate": true },
         });
         let (status, body) = send_bounded(
             self.admin_request(Method::POST, url, READ_TIMEOUT)
@@ -268,12 +348,12 @@ impl ScaleSetClient {
                 "Scale Set {name} already exists"
             )));
         }
-        if !(200..300).contains(&status) {
+        if status != 200 {
             return Err(ScaleSetError::UpstreamUnavailable(format!(
                 "create runner scale set failed (HTTP {status})"
             )));
         }
-        let created: RunnerScaleSet = serde_json::from_slice(&body).map_err(|_| {
+        let created: RunnerScaleSet = serde_json::from_slice(trim_bom(&body)).map_err(|_| {
             ScaleSetError::UpstreamUnavailable("malformed create scale set response".into())
         })?;
         if created.id <= 0 || created.name != name {
@@ -284,7 +364,8 @@ impl ScaleSetClient {
         Ok(created)
     }
 
-    /// Deletes a Runner Scale Set by exact ID (`204` or `404` counts as deleted).
+    /// Deletes a Runner Scale Set by exact ID (`204 No Content` or `404 Not Found` counts as
+    /// deleted; `actions/scaleset` v0.5.0 `client.go:642-660`).
     pub async fn delete_scale_set(&self, scale_set_id: i64) -> Result<(), ScaleSetError> {
         let mut url = self.endpoint(&format!("/_apis/runtime/runnerscalesets/{scale_set_id}"))?;
         url.query_pairs_mut()
@@ -294,7 +375,7 @@ impl ScaleSetClient {
             "delete runner scale set",
         )
         .await?;
-        if (200..300).contains(&status) || status == 404 {
+        if status == 204 || status == 404 {
             Ok(())
         } else {
             Err(ScaleSetError::UpstreamUnavailable(format!(
@@ -303,40 +384,74 @@ impl ScaleSetClient {
         }
     }
 
-    /// Opens a Scale Set message session (`POST /_apis/runtime/runnerscalesets/{id}/sessions`).
+    /// Opens a Scale Set message session (`POST /_apis/runtime/runnerscalesets/{id}/sessions` with
+    /// `{"ownerName": owner_name}`, `actions/scaleset` v0.5.0 `session_client.go:44-71`).
     pub async fn create_session(
         &self,
-        scale_set: &RunnerScaleSet,
+        scale_set_id: i64,
         owner_name: &str,
     ) -> Result<ScaleSetSession, ScaleSetError> {
         let mut url = self.endpoint(&format!(
-            "/_apis/runtime/runnerscalesets/{}/sessions",
-            scale_set.id
+            "/_apis/runtime/runnerscalesets/{scale_set_id}/sessions"
         ))?;
         url.query_pairs_mut()
             .append_pair("api-version", API_VERSION);
-        let payload = json!({
-            "ownerName": owner_name,
-            "runnerScaleSet": {
-                "id": scale_set.id,
-                "name": scale_set.name,
-            }
-        });
-        let (status, body) = send_bounded(
+        let payload = json!({ "ownerName": owner_name });
+        let (status, body) = send_bounded_secret(
             self.admin_request(Method::POST, url, READ_TIMEOUT)
                 .json(payload),
             "create scale set session",
         )
         .await?;
-        if !(200..300).contains(&status) {
+        if status != 200 {
             return Err(ScaleSetError::UpstreamUnavailable(format!(
                 "create scale set session failed (HTTP {status})"
             )));
         }
-        let raw: RawSession = serde_json::from_slice(&body).map_err(|_| {
+        self.parse_session(&body, owner_name)
+    }
+
+    /// Refreshes an expired Scale Set message session token
+    /// (`PATCH /_apis/runtime/runnerscalesets/{id}/sessions/{session_id}`, `actions/scaleset`
+    /// v0.5.0 `session_client.go:79-98`).
+    pub async fn refresh_session(
+        &self,
+        scale_set_id: i64,
+        session_id: &str,
+        owner_name: &str,
+    ) -> Result<ScaleSetSession, ScaleSetError> {
+        let mut url = self.endpoint(&format!(
+            "/_apis/runtime/runnerscalesets/{scale_set_id}/sessions/{session_id}"
+        ))?;
+        url.query_pairs_mut()
+            .append_pair("api-version", API_VERSION);
+        let (status, body) = send_bounded_secret(
+            self.admin_request(Method::PATCH, url, READ_TIMEOUT),
+            "refresh scale set session",
+        )
+        .await?;
+        if status != 200 {
+            return Err(ScaleSetError::UpstreamUnavailable(format!(
+                "refresh scale set session failed (HTTP {status})"
+            )));
+        }
+        self.parse_session(&body, owner_name)
+    }
+
+    fn parse_session(
+        &self,
+        body: &[u8],
+        fallback_owner: &str,
+    ) -> Result<ScaleSetSession, ScaleSetError> {
+        let raw: RawSession = serde_json::from_slice(trim_bom(body)).map_err(|_| {
             ScaleSetError::UpstreamUnavailable("malformed scale set session response".into())
         })?;
-        if raw.session_id.is_empty()
+        let parsed_uuid = Uuid::parse_str(&raw.session_id).map_err(|_| {
+            ScaleSetError::UpstreamUnavailable(
+                "scale set session returned non-UUID sessionId".into(),
+            )
+        })?;
+        if parsed_uuid.is_nil()
             || raw.message_queue_access_token.is_empty()
             || raw.message_queue_access_token.len() > 16_384
         {
@@ -348,7 +463,7 @@ impl ScaleSetClient {
         Ok(ScaleSetSession {
             session_id: raw.session_id,
             owner_name: if raw.owner_name.is_empty() {
-                owner_name.to_owned()
+                fallback_owner.to_owned()
             } else {
                 raw.owner_name
             },
@@ -357,7 +472,8 @@ impl ScaleSetClient {
         })
     }
 
-    /// Closes a Scale Set message session (`204` or `404` counts as closed).
+    /// Closes a Scale Set message session (`204 No Content` or `404 Not Found` counts as closed;
+    /// `actions/scaleset` v0.5.0 `session_client.go:74-77`).
     pub async fn delete_session(
         &self,
         scale_set_id: i64,
@@ -373,7 +489,7 @@ impl ScaleSetClient {
             "delete scale set session",
         )
         .await?;
-        if (200..300).contains(&status) || status == 404 {
+        if status == 204 || status == 404 {
             Ok(())
         } else {
             Err(ScaleSetError::UpstreamUnavailable(format!(
@@ -382,22 +498,56 @@ impl ScaleSetClient {
         }
     }
 
-    /// Long-polls the Scale Set message queue (`GET {messageQueueUrl}` with `lastMessageId` and
-    /// `maxCapacity`). Returns `Ok(None)` on `202 Accepted` / `204 No Content` / empty body.
+    /// Long-polls the Scale Set message queue (`GET {messageQueueUrl}` with query `lastMessageId`
+    /// only when `> 0` and header `X-ScaleSetMaxCapacity: <max_capacity>`, `actions/scaleset`
+    /// v0.5.0 `session_client.go:115-192`).
+    ///
+    /// Refreshes the session once on `401 Unauthorized`. Returns `Ok(None)` on `202 Accepted`.
     pub async fn get_message(
+        &self,
+        scale_set_id: i64,
+        session: &mut ScaleSetSession,
+        last_message_id: i64,
+        max_capacity: u32,
+        timeout: Duration,
+    ) -> Result<Option<ScaleSetMessage>, ScaleSetError> {
+        match self
+            .get_message_once(session, last_message_id, max_capacity, timeout)
+            .await
+        {
+            Ok(msg) => Ok(msg),
+            Err(SessionCallError::TokenExpired) => {
+                *session = self
+                    .refresh_session(scale_set_id, &session.session_id, &session.owner_name)
+                    .await?;
+                self.get_message_once(session, last_message_id, max_capacity, timeout)
+                    .await
+                    .map_err(SessionCallError::into_scale_set_error)
+            }
+            Err(other) => Err(other.into_scale_set_error()),
+        }
+    }
+
+    async fn get_message_once(
         &self,
         session: &ScaleSetSession,
         last_message_id: i64,
         max_capacity: u32,
         timeout: Duration,
-    ) -> Result<Option<ScaleSetMessage>, ScaleSetError> {
+    ) -> Result<Option<ScaleSetMessage>, SessionCallError> {
         let mut url = session.message_queue_url.clone();
-        {
+        if last_message_id > 0 {
+            let existing: Vec<(String, String)> = url
+                .query_pairs()
+                .filter(|(k, _)| k != "lastMessageId")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
             let mut pairs = url.query_pairs_mut();
-            if last_message_id > 0 {
-                pairs.append_pair("lastMessageId", &last_message_id.to_string());
+            pairs.clear();
+            for (k, v) in existing {
+                pairs.append_pair(&k, &v);
             }
-            pairs.append_pair("maxCapacity", &max_capacity.to_string());
+            pairs.append_pair("lastMessageId", &last_message_id.to_string());
         }
         let bounded = timeout
             .max(Duration::from_secs(1))
@@ -405,23 +555,33 @@ impl ScaleSetClient {
         let req = hardened_request(Method::GET, url, bounded)
             .token(session.message_queue_access_token.expose())
             .header("Accept", ACCEPT_SCALESET)
+            .header(HEADER_SCALESET_MAX_CAPACITY, max_capacity.to_string())
             .user_agent(USER_AGENT);
-        let (status, body) = match send_bounded_allow_timeout(req, "get scale set message").await? {
+        let (status, body) = match send_bounded_allow_timeout(req, "get scale set message")
+            .await
+            .map_err(SessionCallError::Other)?
+        {
             Some(pair) => pair,
             None => return Ok(None),
         };
-        if status == 202 || status == 204 || (status == 200 && body.is_empty()) {
+        if status == 202 {
             return Ok(None);
         }
+        if status == 401 {
+            return Err(SessionCallError::TokenExpired);
+        }
         if status != 200 {
-            return Err(ScaleSetError::UpstreamUnavailable(format!(
-                "get scale set message failed (HTTP {status})"
+            return Err(SessionCallError::Other(ScaleSetError::UpstreamUnavailable(
+                format!("get scale set message failed (HTTP {status})"),
             )));
         }
-        let raw: RawMessage = serde_json::from_slice(&body).map_err(|_| {
-            ScaleSetError::UpstreamUnavailable("malformed scale set message".into())
+        let raw: RawMessage = serde_json::from_slice(trim_bom(&body)).map_err(|_| {
+            SessionCallError::Other(ScaleSetError::UpstreamUnavailable(
+                "malformed scale set message".into(),
+            ))
         })?;
-        let jobs = parse_job_messages(&raw.message_type, &raw.body)?;
+        let jobs =
+            parse_job_messages(&raw.message_type, &raw.body).map_err(SessionCallError::Other)?;
         Ok(Some(ScaleSetMessage {
             message_id: raw.message_id,
             message_type: raw.message_type,
@@ -430,66 +590,132 @@ impl ScaleSetClient {
     }
 
     /// Deletes (acknowledges) a processed message from the session's message queue
-    /// (`DELETE {messageQueueUrl_path}/{messageId}?{query}`), matching `actions/scaleset` v0.5.0.
+    /// (`DELETE {messageQueueUrl_path}/{messageId}?{query}`, expecting `204 No Content` and
+    /// refreshing once on `401 Unauthorized`, `actions/scaleset` v0.5.0 `session_client.go:197-247`).
     pub async fn delete_message(
+        &self,
+        scale_set_id: i64,
+        session: &mut ScaleSetSession,
+        message_id: i64,
+    ) -> Result<(), ScaleSetError> {
+        match self.delete_message_once(session, message_id).await {
+            Ok(()) => Ok(()),
+            Err(SessionCallError::TokenExpired) => {
+                *session = self
+                    .refresh_session(scale_set_id, &session.session_id, &session.owner_name)
+                    .await?;
+                self.delete_message_once(session, message_id)
+                    .await
+                    .map_err(SessionCallError::into_scale_set_error)
+            }
+            Err(other) => Err(other.into_scale_set_error()),
+        }
+    }
+
+    async fn delete_message_once(
         &self,
         session: &ScaleSetSession,
         message_id: i64,
-    ) -> Result<(), ScaleSetError> {
+    ) -> Result<(), SessionCallError> {
         let mut url = session.message_queue_url.clone();
         let new_path = format!("{}/{}", url.path().trim_end_matches('/'), message_id);
         url.set_path(&new_path);
         let req = hardened_request(Method::DELETE, url, READ_TIMEOUT)
             .token(session.message_queue_access_token.expose())
-            .header("Accept", ACCEPT_SCALESET)
+            .header("Content-Type", "application/json")
             .user_agent(USER_AGENT);
-        let (status, _) = send_bounded(req, "delete scale set message").await?;
-        if (200..300).contains(&status) || status == 404 {
+        let (status, _) = send_bounded(req, "delete scale set message")
+            .await
+            .map_err(SessionCallError::Other)?;
+        if status == 204 {
             Ok(())
+        } else if status == 401 {
+            Err(SessionCallError::TokenExpired)
         } else {
-            Err(ScaleSetError::UpstreamUnavailable(format!(
-                "delete scale set message {message_id} failed (HTTP {status})"
+            Err(SessionCallError::Other(ScaleSetError::UpstreamUnavailable(
+                format!("delete scale set message {message_id} failed (HTTP {status})"),
             )))
         }
     }
 
     /// Acquires the exact single correlated `runner_request_id`
-    /// (`POST /_apis/runtime/runnerscalesets/{id}/acquirejobs`).
+    /// (`POST /_apis/runtime/runnerscalesets/{id}/acquirejobs?api-version=6.0-preview`) using the
+    /// session's `messageQueueAccessToken` (`Authorization: Bearer <messageQueueAccessToken>`) and
+    /// refreshing once on `401 Unauthorized` (`actions/scaleset` v0.5.0 `session_client.go:258-313`).
     pub async fn acquire_job(
         &self,
         scale_set_id: i64,
+        session: &mut ScaleSetSession,
         runner_request_id: i64,
     ) -> Result<(), ScaleSetError> {
-        let mut url = self.endpoint(&format!(
-            "/_apis/runtime/runnerscalesets/{scale_set_id}/acquirejobs"
-        ))?;
+        match self
+            .acquire_job_once(scale_set_id, session, runner_request_id)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(SessionCallError::TokenExpired) => {
+                *session = self
+                    .refresh_session(scale_set_id, &session.session_id, &session.owner_name)
+                    .await?;
+                self.acquire_job_once(scale_set_id, session, runner_request_id)
+                    .await
+                    .map_err(SessionCallError::into_scale_set_error)
+            }
+            Err(other) => Err(other.into_scale_set_error()),
+        }
+    }
+
+    async fn acquire_job_once(
+        &self,
+        scale_set_id: i64,
+        session: &ScaleSetSession,
+        runner_request_id: i64,
+    ) -> Result<(), SessionCallError> {
+        let mut url = self
+            .endpoint(&format!(
+                "/_apis/runtime/runnerscalesets/{scale_set_id}/acquirejobs"
+            ))
+            .map_err(SessionCallError::Other)?;
         url.query_pairs_mut()
             .append_pair("api-version", API_VERSION);
-        let (status, body) = send_bounded(
-            self.admin_request(Method::POST, url, READ_TIMEOUT)
-                .json(json!([runner_request_id])),
-            "acquire scale set job",
-        )
-        .await?;
-        if !(200..300).contains(&status) {
-            return Err(ScaleSetError::UpstreamUnavailable(format!(
-                "acquire job {runner_request_id} failed (HTTP {status})"
+        let req = hardened_request(Method::POST, url, READ_TIMEOUT)
+            .token(session.message_queue_access_token.expose())
+            .header("Content-Type", "application/json")
+            .header("Accept", ACCEPT_SCALESET)
+            .user_agent(USER_AGENT)
+            .json(json!([runner_request_id]));
+        let (status, body) = send_bounded(req, "acquire scale set job")
+            .await
+            .map_err(SessionCallError::Other)?;
+        if status == 401 {
+            return Err(SessionCallError::TokenExpired);
+        }
+        if status != 200 {
+            return Err(SessionCallError::Other(ScaleSetError::UpstreamUnavailable(
+                format!("acquire job {runner_request_id} failed (HTTP {status})"),
             )));
         }
-        let acquired: ListValue<i64> = serde_json::from_slice(&body).map_err(|_| {
-            ScaleSetError::UpstreamUnavailable("malformed acquirejobs response".into())
+        let acquired: ListValue<i64> = serde_json::from_slice(trim_bom(&body)).map_err(|_| {
+            SessionCallError::Other(ScaleSetError::UpstreamUnavailable(
+                "malformed acquirejobs response".into(),
+            ))
         })?;
-        if acquired.value != [runner_request_id] {
-            return Err(ScaleSetError::CorrelationMismatch(format!(
-                "acquirejobs returned {:?}, expected [{runner_request_id}]",
-                acquired.value
+        if acquired.count.is_some_and(|c| c != acquired.value.len())
+            || acquired.value != [runner_request_id]
+        {
+            return Err(SessionCallError::Other(ScaleSetError::CorrelationMismatch(
+                format!(
+                    "acquirejobs returned {:?}, expected [{runner_request_id}]",
+                    acquired.value
+                ),
             )));
         }
         Ok(())
     }
 
     /// Generates a one-use ephemeral runner JIT configuration
-    /// (`POST /_apis/runtime/runnerscalesets/{id}/generatejitconfig`).
+    /// (`POST /_apis/runtime/runnerscalesets/{id}/generatejitconfig?api-version=6.0-preview`,
+    /// `actions/scaleset` v0.5.0 `client.go:765-794`, `types.go:93-96, 152-161`).
     pub async fn generate_jit_config(
         &self,
         scale_set_id: i64,
@@ -504,21 +730,27 @@ impl ScaleSetClient {
             "name": runner_name,
             "workFolder": "_work",
         });
-        let (status, body) = send_bounded(
+        let (status, body) = send_bounded_secret(
             self.admin_request(Method::POST, url, READ_TIMEOUT)
                 .json(payload),
             "generate runner JIT config",
         )
         .await?;
-        if !(200..300).contains(&status) {
+        if status != 200 {
             return Err(ScaleSetError::UpstreamUnavailable(format!(
                 "generatejitconfig failed (HTTP {status})"
             )));
         }
-        let raw: RawJitConfig = serde_json::from_slice(&body).map_err(|_| {
+        let raw: RawJitConfig = serde_json::from_slice(trim_bom(&body)).map_err(|_| {
             ScaleSetError::UpstreamUnavailable("malformed generatejitconfig response".into())
         })?;
-        if raw.runner.id <= 0 || raw.runner.name != runner_name {
+        if raw.runner.id <= 0
+            || raw.runner.name != runner_name
+            || raw
+                .runner
+                .runner_scale_set_id
+                .is_some_and(|sid| sid != scale_set_id)
+        {
             return Err(ScaleSetError::UpstreamUnavailable(
                 "generatejitconfig returned unexpected runner identity".into(),
             ));
@@ -533,39 +765,130 @@ impl ScaleSetClient {
             jit_config,
         })
     }
+
+    /// Fetches one Actions runner by ID (`GET /_apis/distributedtask/pools/0/agents/{runner_id}`,
+    /// `actions/scaleset` v0.5.0 `client.go:23, 797-821`). Returns `Ok(None)` on `404` or JSON
+    /// `null`.
+    pub async fn get_runner(&self, runner_id: i64) -> Result<Option<RunnerInfo>, ScaleSetError> {
+        let mut url = self.endpoint(&format!(
+            "/_apis/distributedtask/pools/0/agents/{runner_id}"
+        ))?;
+        url.query_pairs_mut()
+            .append_pair("api-version", API_VERSION);
+        let (status, body) = send_bounded(
+            self.admin_request(Method::GET, url, READ_TIMEOUT),
+            "get runner by id",
+        )
+        .await?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err(ScaleSetError::UpstreamUnavailable(format!(
+                "get runner {runner_id} failed (HTTP {status})"
+            )));
+        }
+        let found: Option<RunnerInfo> = serde_json::from_slice(trim_bom(&body)).map_err(|_| {
+            ScaleSetError::UpstreamUnavailable("malformed runner reference response".into())
+        })?;
+        Ok(found)
+    }
+
+    /// Fetches one Actions runner by exact name
+    /// (`GET /_apis/distributedtask/pools/0/agents?agentName={name}&api-version=6.0-preview`,
+    /// `actions/scaleset` v0.5.0 `client.go:23, 824-854`).
+    pub async fn get_runner_by_name(
+        &self,
+        runner_name: &str,
+    ) -> Result<Option<RunnerInfo>, ScaleSetError> {
+        let mut url = self.endpoint("/_apis/distributedtask/pools/0/agents")?;
+        url.query_pairs_mut()
+            .append_pair("agentName", runner_name)
+            .append_pair("api-version", API_VERSION);
+        let (status, body) = send_bounded(
+            self.admin_request(Method::GET, url, READ_TIMEOUT),
+            "get runner by name",
+        )
+        .await?;
+        if status != 200 {
+            return Err(ScaleSetError::UpstreamUnavailable(format!(
+                "get runner by name failed (HTTP {status})"
+            )));
+        }
+        let listed: ListValue<RunnerInfo> =
+            serde_json::from_slice(trim_bom(&body)).map_err(|_| {
+                ScaleSetError::UpstreamUnavailable("malformed runner list response".into())
+            })?;
+        let count = listed.count.unwrap_or(listed.value.len());
+        match count {
+            0 => Ok(None),
+            1 => {
+                let Some(found) = listed.value.into_iter().next() else {
+                    return Err(ScaleSetError::UpstreamUnavailable(
+                        "runner list count=1 had empty value".into(),
+                    ));
+                };
+                if found.name != runner_name {
+                    return Err(ScaleSetError::UpstreamUnavailable(
+                        "runner list returned unexpected runner name".into(),
+                    ));
+                }
+                Ok(Some(found))
+            }
+            _ => Err(ScaleSetError::UpstreamUnavailable(format!(
+                "multiple runners found with name {runner_name}"
+            ))),
+        }
+    }
+
+    /// Removes an ephemeral runner by ID via the Actions Service endpoint
+    /// (`DELETE /_apis/distributedtask/pools/0/agents/{runner_id}?api-version=6.0-preview`,
+    /// `actions/scaleset` v0.5.0 `client.go:23, 857-876`). Treats `204` or `404` as removed.
+    pub async fn remove_runner(&self, runner_id: i64) -> Result<(), ScaleSetError> {
+        let mut url = self.endpoint(&format!(
+            "/_apis/distributedtask/pools/0/agents/{runner_id}"
+        ))?;
+        url.query_pairs_mut()
+            .append_pair("api-version", API_VERSION);
+        let (status, _) = send_bounded(
+            self.admin_request(Method::DELETE, url, READ_TIMEOUT),
+            "remove ephemeral runner",
+        )
+        .await?;
+        if status == 204 || status == 404 {
+            Ok(())
+        } else {
+            Err(ScaleSetError::UpstreamUnavailable(format!(
+                "remove runner {runner_id} failed (HTTP {status})"
+            )))
+        }
+    }
 }
 
-/// Best-effort removal of an ephemeral org runner created by this proof run if it failed before
-/// self-deregistering (`DELETE /orgs/{org}/actions/runners/{runner_id}`).
-pub async fn remove_org_runner(
-    github_api: &str,
-    organization: &str,
-    org_runner_token: &RedactedSecret,
-    runner_id: i64,
-) -> Result<(), ScaleSetError> {
-    let path = format!("/orgs/{organization}/actions/runners/{runner_id}");
-    let response =
-        send(request(Method::DELETE, github_api, &path).token(org_runner_token.expose()))
-            .await
-            .map_err(|_| {
-                ScaleSetError::UpstreamUnavailable("failed to remove ephemeral org runner".into())
-            })?;
-    if matches!(response.status().as_u16(), 200..=299 | 404) {
-        Ok(())
-    } else {
-        Err(ScaleSetError::UpstreamUnavailable(format!(
-            "remove org runner {runner_id} failed (HTTP {})",
-            response.status().as_u16()
-        )))
+enum SessionCallError {
+    TokenExpired,
+    Other(ScaleSetError),
+}
+
+impl SessionCallError {
+    fn into_scale_set_error(self) -> ScaleSetError {
+        match self {
+            Self::TokenExpired => ScaleSetError::UpstreamUnavailable(
+                "scale set session message queue token expired".into(),
+            ),
+            Self::Other(err) => err,
+        }
     }
 }
 
 fn parse_job_messages(message_type: &str, body: &str) -> Result<Vec<JobMessage>, ScaleSetError> {
+    if message_type != "RunnerScaleSetJobMessages" {
+        return Err(ScaleSetError::UpstreamUnavailable(format!(
+            "unsupported scale set message type: {message_type}"
+        )));
+    }
     if body.trim().is_empty() {
         return Ok(Vec::new());
-    }
-    if message_type != "RunnerScaleSetJobMessages" {
-        return Ok(vec![JobMessage::Unknown(message_type.to_owned())]);
     }
     let items: Vec<Value> = serde_json::from_str(body).map_err(|_| {
         ScaleSetError::UpstreamUnavailable("malformed RunnerScaleSetJobMessages body".into())
@@ -587,6 +910,14 @@ fn hardened_request(method: Method, url: Url, timeout: Duration) -> PendingReque
             orbit_http::HardenedClient::new(CONNECT_TIMEOUT, read_timeout).apply(transport)
         })
         .timeout(timeout)
+}
+
+pub(crate) async fn send_bounded_secret(
+    req: PendingRequest,
+    label: &str,
+) -> Result<(u16, Zeroizing<Vec<u8>>), ScaleSetError> {
+    let (status, body) = send_bounded(req, label).await?;
+    Ok((status, Zeroizing::new(body)))
 }
 
 async fn send_bounded(req: PendingRequest, label: &str) -> Result<(u16, Vec<u8>), ScaleSetError> {

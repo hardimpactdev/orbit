@@ -459,6 +459,12 @@ pub fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
                 );
             }
         }
+        kinds::CI_SCALESET_PROOF => {
+            keys.push(Key::new(ResourceKind::CiScaleSet, "global"));
+            if let Some(node) = input["node"].as_str() {
+                keys.push(Key::new(ResourceKind::CiScaleSet, format!("node:{node}")));
+            }
+        }
         _ => {}
     }
     keys
@@ -738,7 +744,7 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Gateway restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Gateway release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 7] = [
+pub const DURABLE: [&str; 8] = [
     kind::NODE_ADD,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
@@ -746,6 +752,7 @@ pub const DURABLE: [&str; 7] = [
     kind::NODE_CONVERGE,
     kinds::ROLE_RELOCATE,
     kinds::GATEWAY_RELEASE,
+    kinds::CI_SCALESET_PROOF,
 ];
 
 /// After a Gateway restart: every running durable Operation runs again and waits for the orders it already sent;
@@ -915,13 +922,22 @@ pub async fn call<C: rpc::Call>(
 }
 
 /// Sends one action as order `id` ([`step_order_id`]) and returns its output.
+struct ZeroizingParams(Value);
+
+impl Drop for ZeroizingParams {
+    fn drop(&mut self) {
+        orbit_proto::seal::zeroize_value(&mut self.0);
+    }
+}
+
 pub async fn send_order(
     state: &AppState,
     node: &str,
     kind: &str,
-    mut params: Value,
+    params: Value,
     id: String,
 ) -> JobResult {
+    let mut params = ZeroizingParams(params);
     // The agent drops an order whose id it cannot journal without a receipt; refuse it here instead of waiting it out.
     if !orbit_proto::is_order_id(&id) {
         return Err(JobError::coded(
@@ -929,8 +945,8 @@ pub async fn send_order(
             format_args!("order id {id} is not 1 to 100 letters, digits, '-' or '.'"),
         ));
     }
-    state.firewall_ports.configure_order(kind, &mut params)?;
-    let timeout = order_timeout(kind, &params);
+    state.firewall_ports.configure_order(kind, &mut params.0)?;
+    let timeout = order_timeout(kind, &params.0);
     // Every order's params are sealed to the node's key: no secret is ever plain text on NATS.
     let recipient = match db::node_seal_key(node).await.map_err(db_err)? {
         None => return Err(format!("node {node} not found").into()),
@@ -946,11 +962,13 @@ pub async fn send_order(
         id,
         kind.into(),
         node,
-        &params,
+        &params.0,
         Utc::now() + timeout,
         &recipient,
     )
     .map_err(|err| format!("seal the order for node {node}: {err}"))?;
+    // Zeroize and release plaintext JSON params before awaiting the potentially long order run.
+    drop(params);
     // Keep the order and cancellation RPC futures off the stack of multi-step jobs.
     Box::pin(cancel::send(&state.bus, node, &recipient, &order, timeout))
         .await?

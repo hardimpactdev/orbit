@@ -13,9 +13,10 @@
 use std::time::Duration;
 
 use axum::{body::Bytes, response::Response};
+use chrono::Utc;
 use laravel::container::Inject;
 use orbit_gateway_core::api::{ApiError, ApiResult, accepted};
-use orbit_gateway_core::db;
+use orbit_gateway_core::db::{self, scaleset as sdb};
 use orbit_gateway_core::locks::{Key, ResourceKind};
 use orbit_gateway_core::operations;
 use orbit_proto::scaleset::{
@@ -29,10 +30,11 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::github::scaleset::client::DEFAULT_RUNNER_GROUP_ID;
 use crate::github::scaleset::{ApprovedJob, ProofConfig, run_proof};
 
 /// Operation kind recorded in SQLite for `ci:scaleset:proof`.
-pub const KIND: &str = "ci.scaleset_proof";
+pub const KIND: &str = orbit_gateway_core::operations::kinds::CI_SCALESET_PROOF;
 
 const MIN_WAIT_TIMEOUT_SECONDS: u64 = 1;
 const MAX_WAIT_TIMEOUT_SECONDS: u64 = 300;
@@ -165,11 +167,56 @@ async fn start_proof(state: Inject<AppState>, body: Bytes) -> ApiResult<Response
         "teardown_timeout_seconds": validated.teardown_timeout.as_secs(),
     });
 
-    let op = db::transaction(async |_| operations::record(&node.name, KIND, input.clone()).await)
+    // Atomically verify durable single-proof / quarantine gate and record both the Operation and
+    // its durable non-secret ownership row in one SQLite transaction.
+    let owner_name = format!("orbit-gateway-{}", validated.run_id);
+    let repository_full = validated.approved_job.repository_full_name();
+    let op = db::transaction(async |_| {
+        if let Some(existing) = sdb::active_or_quarantined().await? {
+            return match existing.phase {
+                sdb::Phase::Quarantined => Ok(Err(ApiError::conflict(
+                    "ci.scaleset_quarantined",
+                    format!(
+                        "Previous CI Scale Set proof {} is quarantined pending verified cleanup: {}",
+                        existing.run_id,
+                        existing
+                            .quarantine_reason
+                            .as_deref()
+                            .unwrap_or("ambiguous outcome")
+                    ),
+                ))),
+                _ => Ok(Err(ApiError::conflict(
+                    "ci.scaleset_busy",
+                    "Another CI Scale Set proof is already running or awaiting cleanup verification (Max 1).",
+                ))),
+            };
+        }
+        let op = operations::record(&node.name, KIND, input.clone()).await?;
+        sdb::insert(
+            &sdb::NewProofRecord {
+                operation_id: op.id,
+                run_id: &validated.run_id,
+                node: &validated.node,
+                organization: &validated.approved_job.organization,
+                installation_id: validated.approved_job.installation_id,
+                repository: &repository_full,
+                repository_id: validated.approved_job.repository_id,
+                scale_set_name: &validated.scale_set_name,
+                runner_group_id: DEFAULT_RUNNER_GROUP_ID,
+                owner_name: &owner_name,
+                image_alias: &validated.image_alias,
+                image_fingerprint: &validated.image_fingerprint,
+            },
+            Utc::now(),
+        )
         .await?;
+        Ok(Ok(op))
+    })
+    .await??;
     let cfg = validated;
+    let op_id = op.id;
     operations::run_held(&state, op.clone(), claim, move |state| async move {
-        let outcome = run_proof(&state, cfg).await?;
+        let outcome = run_proof(&state, op_id, cfg).await?;
         serde_json::to_value(outcome)
             .map_err(|err| operations::JobError::from(format!("encode proof outcome: {err}")))
     });

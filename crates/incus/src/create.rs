@@ -142,6 +142,12 @@ fn admitted(key: &str, value: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         }
+        "user.orbit.ci-scaleset-fingerprint" => {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
         "limits.cpu" | "limits.processes" => count(value),
         "limits.memory" => size(value),
         _ => false,

@@ -171,6 +171,7 @@ fn config_ok(config: &BTreeMap<String, String>) -> bool {
         | "environment.https_proxy" => proxy(value),
         "environment.NO_PROXY" | "environment.no_proxy" => no_proxy(value),
         "security.privileged" | "security.nesting" => value == "false",
+        "user.orbit.ci-scaleset-owner" => value == "orbit-ci-scaleset",
         _ => false,
     })
 }
@@ -196,6 +197,7 @@ fn remove_config_ok(remove: &[String], set: &BTreeMap<String, String>) -> bool {
                     | "environment.no_proxy"
                     | "security.privileged"
                     | "security.nesting"
+                    | "user.orbit.ci-scaleset-owner"
             )
     })
 }

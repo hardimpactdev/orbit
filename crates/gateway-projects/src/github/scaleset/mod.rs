@@ -20,7 +20,7 @@ use reqwest::Url;
 use zeroize::Zeroizing;
 
 pub use correlate::{ApprovedJob, VerifiedJob};
-pub use orchestrator::{ProofConfig, ProofOutcome, run_proof};
+pub use orchestrator::{ProofConfig, ProofOutcome, resume_interrupted_proof, run_proof};
 
 /// A secret token held strictly in Hub RAM, zeroized on drop, and redacted in `Debug`.
 #[derive(Clone, PartialEq, Eq)]
@@ -67,6 +67,9 @@ pub enum ScaleSetError {
     WaitTimeout,
     /// GitHub or Actions Service returned an untrusted URL, malformed JSON, or upstream error.
     UpstreamUnavailable(String),
+    /// The proof entered quarantine because an outcome or cleanup verification was ambiguous or
+    /// failed; single-proof admission stays blocked across restarts.
+    Quarantined(String),
     /// The Operation was cancelled by the caller.
     Cancelled,
 }
@@ -84,6 +87,7 @@ impl ScaleSetError {
             Self::UnexpectedJob(_) => "scaleset.unexpected_job",
             Self::WaitTimeout => "scaleset.wait_timeout",
             Self::UpstreamUnavailable(_) => "scaleset.upstream_unavailable",
+            Self::Quarantined(_) => "scaleset.quarantined",
             Self::Cancelled => orbit_proto::rpc::CANCELLED,
         }
     }
@@ -104,7 +108,8 @@ impl fmt::Display for ScaleSetError {
             | Self::CorrelationMismatch(msg)
             | Self::AmbiguousJob(msg)
             | Self::UnexpectedJob(msg)
-            | Self::UpstreamUnavailable(msg) => f.write_str(msg),
+            | Self::UpstreamUnavailable(msg)
+            | Self::Quarantined(msg) => f.write_str(msg),
             Self::WaitTimeout => {
                 f.write_str("timed out waiting for the approved synthetic job on the Scale Set")
             }

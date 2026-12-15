@@ -1,41 +1,59 @@
 //! Executes a single bounded GitHub Actions Scale Set job inside a disposable unprivileged Incus
-//! container (`action::CI_SCALESET_RUN`).
+//! container (`action::CI_SCALESET_RUN`) with durable fail-closed restart reconciliation and
+//! strict non-mutating ACL/profile protection.
 //!
 //! Security and lifecycle invariants:
 //! - Dedicated restricted `<prefix>-ci` (`orbit-ci`) ACL and profile: egress ONLY to the node's
 //!   bridge egress proxy (`orbit-proxy` on port 3128), reject-all default egress and ingress,
 //!   port/IPv4/MAC filtering, `security.privileged=false`, `security.nesting=false`, isolated
 //!   unprivileged ID map, zero host mounts, and bounded CPU/memory/process/disk limits.
-//! - Verifies the local runner image alias resolves to the exact requested SHA-256 fingerprint.
-//! - Refuses if a container with `container_name` already exists (never modifies or deletes
-//!   pre-existing containers).
+//! - Pre-existing Incus ACLs or profiles that are unowned, drifted from the exact allowed
+//!   config/rules/devices, or shared with any foreign resource are REFUSED WITHOUT MUTATION.
+//! - Durable non-secret intent/ownership record is atomically persisted in `target.state_dir`
+//!   BEFORE calling `instance_create`, updated on container creation/cleanup, and removed ONLY
+//!   after identity-verified deletion reads back absent. Ambiguous/failed cleanup or identity
+//!   mismatch quarantines the Technician against new CI proofs across restarts.
+//! - Startup reconciliation (`reconcile_interrupted`) inspects ONLY durable intent records and
+//!   reconciles each exact owned container by all four identity markers (`OWNER_KEY`,
+//!   `RUN_ID_KEY`, `user.source_image`, `FINGERPRINT_KEY`) — never a broad Incus sweep.
 //! - Hands the one-use JIT config to a root-owned in-guest bootstrap script solely over the private
 //!   Incus exec stdin WebSocket stream, which exports `ACTIONS_RUNNER_INPUT_JITCONFIG` (Runner
 //!   2.339.0 `CommandSettings.cs`) and `exec`s `./run.sh </dev/null` as the unprivileged `runner`
 //!   user. Never puts the JIT config in `argv`, Incus config, host files, logs, or receipts.
-//! - Runs identity-verified container cleanup on every path including timeout, failure, and
-//!   cancellation, refusing to delete any container whose identity markers do not match this run.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, BufRead};
 use std::net::Ipv4Addr;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use orbit_incus::{
-    AclRequest, AclRule, CreateRequest, FileOwner, FilePath, Local, LocalCommand, OutputCancel,
-    PoolQuery, Power, ProfileQuery, ProfileRead, ProfileRequest, RootDisk,
+    AclQuery, AclRead, AclRequest, AclRule, CreateRequest, FileOwner, FilePath, Local,
+    LocalCommand, OutputCancel, PoolQuery, Power, ProfileQuery, ProfileRead, ProfileRequest,
+    RootDisk,
 };
 use orbit_proto::scaleset::{
     BOOTSTRAP_PATH, OWNER_KEY, OWNER_VALUE, RUN_ID_KEY, RUNNER_GID, RUNNER_UID, RUNNER_WORKDIR,
-    RunRequest, RunResult,
+    RunRequest, RunResult, valid_run_id,
 };
 use orbit_proto::{ActionError, rpc};
-use zeroize::Zeroizing;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize as _, Zeroizing};
 
+/// Incus configuration key stamping the exact verified SHA-256 runner image fingerprint onto
+/// containers owned by `action::CI_SCALESET_RUN`.
+pub const FINGERPRINT_KEY: &str = "user.orbit.ci-scaleset-fingerprint";
+
+const ACL_DESCRIPTION: &str = "Orbit CI: restricted egress proxy boundary";
+const PROFILE_DESCRIPTION: &str = "Orbit CI: restricted unprivileged runner profile";
 const OUTPUT_BYTES: usize = 16 * 1024;
 const PROFILE_TIMEOUT_MS: u64 = 60_000;
 const CREATE_TIMEOUT_SECS: u64 = 120;
 const BOOTSTRAP_TIMEOUT_SECS: u64 = 60;
+const RECONCILE_TIMEOUT_SECS: u64 = 60;
 const EGRESS_PROXY_PORT: u16 = 3128;
 
 /// Protected root-owned in-guest bootstrap script.
@@ -60,7 +78,7 @@ unset jit_config
 exec ./run.sh </dev/null
 "#;
 
-/// Local Incus environment resolved for a disposable CI runner.
+/// Local Incus environment and durable state folder resolved for a disposable CI runner.
 #[derive(Debug, Clone)]
 pub struct IncusTarget {
     pub socket: Option<String>,
@@ -70,6 +88,8 @@ pub struct IncusTarget {
     pub bridge: String,
     pub bridge_gateway: Ipv4Addr,
     pub isolated: bool,
+    /// Root-only durable state directory storing strictly non-secret intent/ownership records.
+    pub state_dir: PathBuf,
 }
 
 impl IncusTarget {
@@ -91,6 +111,282 @@ impl IncusTarget {
             None => Local::default(),
         }
     }
+
+    fn expected_profile_url(&self) -> String {
+        let name = self.ci_profile_name();
+        if self.project == "default" {
+            format!("/1.0/profiles/{name}")
+        } else {
+            format!("/1.0/profiles/{name}?project={}", self.project)
+        }
+    }
+}
+
+/// Durable lifecycle phase of one Technician CI runner intent record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TechnicianPhase {
+    /// Non-secret intent persisted BEFORE calling `instance_create`.
+    IntentRecorded,
+    /// `instance_create` completed; container exists with our four identity markers.
+    ContainerCreated,
+    /// Runner finished or aborted; verifying exact identity and deleting container.
+    CleaningUp,
+    /// Cleanup failed, identity mismatched, or state corrupted; blocks all future CI proofs.
+    Quarantined,
+}
+
+/// Strictly non-secret durable ownership and intent record written atomically to `state_dir`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableRunRecord {
+    pub version: u32,
+    pub run_id: String,
+    pub project: String,
+    pub container_name: String,
+    pub runner_name: String,
+    pub image_alias: String,
+    pub image_fingerprint: String,
+    pub owner_key: String,
+    pub owner_value: String,
+    pub run_id_key: String,
+    pub fingerprint_key: String,
+    pub phase: TechnicianPhase,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub quarantine_reason: Option<String>,
+}
+
+/// Summary returned by [`reconcile_interrupted`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// Number of interrupted owned containers verified absent / cleaned up.
+    pub cleaned: usize,
+    /// Number of quarantined or corrupted records remaining (blocking new CI proofs).
+    pub quarantined: usize,
+}
+
+struct StateStore<'a> {
+    dir: &'a Path,
+}
+
+impl<'a> StateStore<'a> {
+    fn open(dir: &'a Path) -> Result<Self, ActionError> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|err| {
+                ActionError::coded(
+                    "ci.scaleset_state_error",
+                    format!("open CI state dir: {err}"),
+                )
+            })?;
+        Ok(Self { dir })
+    }
+
+    fn record_path(&self, run_id: &str) -> Result<PathBuf, ActionError> {
+        if !valid_run_id(run_id) {
+            return Err(ActionError::coded(
+                "ci.scaleset_input_invalid",
+                "invalid run_id for durable state path",
+            ));
+        }
+        Ok(self.dir.join(format!("{run_id}.json")))
+    }
+
+    fn write(&self, record: &DurableRunRecord) -> Result<(), ActionError> {
+        let path = self.record_path(&record.run_id)?;
+        let bytes = serde_json::to_vec(record).map_err(|err| {
+            ActionError::coded(
+                "ci.scaleset_state_error",
+                format!("encode CI durable record: {err}"),
+            )
+        })?;
+        orbit_atomic_file::Publish::new(0o600)
+            .write(&path, &bytes)
+            .map_err(|err| {
+                ActionError::coded(
+                    "ci.scaleset_state_error",
+                    format!("persist CI durable record: {err}"),
+                )
+            })
+    }
+
+    fn remove(&self, run_id: &str) -> Result<(), ActionError> {
+        let path = self.record_path(run_id)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(ActionError::coded(
+                "ci.scaleset_state_error",
+                format!("remove CI durable record: {err}"),
+            )),
+        }
+    }
+
+    /// Reads every entry in `state_dir`. Any unreadable or corrupted file returns `Err` so the
+    /// caller fails closed into quarantine rather than ignoring damaged state.
+    fn list_entries(&self) -> io::Result<Vec<(PathBuf, Result<DurableRunRecord, String>)>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let parsed = fs::read(&path)
+                .map_err(|err| format!("read {}: {err}", path.display()))
+                .and_then(|bytes| {
+                    serde_json::from_slice::<DurableRunRecord>(&bytes).map_err(|err| {
+                        format!("corrupted durable record {}: {err}", path.display())
+                    })
+                });
+            out.push((path, parsed));
+        }
+        Ok(out)
+    }
+
+    /// Enforces fail-closed single-proof / quarantine admission before any Incus call.
+    fn require_clear_for_admission(&self) -> Result<(), ActionError> {
+        let entries = self.list_entries().map_err(|err| {
+            ActionError::coded(
+                "ci.scaleset_quarantined",
+                format!("cannot read CI durable state directory: {err}"),
+            )
+        })?;
+        let mut busy: Option<DurableRunRecord> = None;
+        for (_, item) in entries {
+            match item {
+                Err(err) => {
+                    return Err(ActionError::coded(
+                        "ci.scaleset_quarantined",
+                        format!("CI runner state is corrupted; refusing new proof: {err}"),
+                    ));
+                }
+                Ok(rec) if rec.phase == TechnicianPhase::Quarantined => {
+                    return Err(ActionError::coded(
+                        "ci.scaleset_quarantined",
+                        format!(
+                            "previous CI proof {} is quarantined pending cleanup verification: {}",
+                            rec.run_id,
+                            rec.quarantine_reason
+                                .as_deref()
+                                .unwrap_or("ambiguous outcome")
+                        ),
+                    ));
+                }
+                Ok(rec) => {
+                    busy.get_or_insert(rec);
+                }
+            }
+        }
+        if let Some(rec) = busy {
+            return Err(ActionError::coded(
+                "ci.scaleset_busy",
+                format!(
+                    "another CI proof ({}, phase {:?}) is still active or uncleaned (Max 1)",
+                    rec.run_id, rec.phase
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Safely reconciles interrupted owned CI runner containers on Technician startup by reading ONLY
+/// durable non-secret intent records from `target.state_dir` (never a broad Incus sweep).
+///
+/// - Absent container -> removes durable record (`cleaned += 1`).
+/// - Container present with ALL four matching identity markers (`OWNER_KEY`, `RUN_ID_KEY`,
+///   `user.source_image`, `FINGERPRINT_KEY`) -> force-stops, deletes, confirms absent, removes
+///   durable record (`cleaned += 1`).
+/// - Container present with ANY mismatched marker -> NEVER touches or deletes it; transitions
+///   record to `Quarantined` (`quarantined += 1`).
+/// - Incus error or corrupted record -> preserves/marks `Quarantined` (`quarantined += 1`).
+pub fn reconcile_interrupted(target: &IncusTarget) -> ReconcileReport {
+    let mut report = ReconcileReport::default();
+    if !target.state_dir.exists() {
+        return report;
+    }
+    let Ok(store) = StateStore::open(&target.state_dir) else {
+        tracing::error!(dir = %target.state_dir.display(), "failed to open CI durable state dir during startup reconciliation");
+        report.quarantined += 1;
+        return report;
+    };
+    let entries = match store.list_entries() {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::error!(%err, "failed to read CI durable state dir during startup reconciliation");
+            report.quarantined += 1;
+            return report;
+        }
+    };
+
+    for (path, item) in entries {
+        let mut record = match item {
+            Ok(rec) => rec,
+            Err(reason) => {
+                tracing::error!(path = %path.display(), %reason, "corrupted CI durable record blocks new proofs");
+                report.quarantined += 1;
+                continue;
+            }
+        };
+        if record.phase == TechnicianPhase::Quarantined {
+            tracing::warn!(
+                run_id = %record.run_id,
+                container = %record.container_name,
+                reason = ?record.quarantine_reason,
+                "preserving quarantined CI durable record on startup"
+            );
+            report.quarantined += 1;
+            continue;
+        }
+
+        let rec_target = IncusTarget {
+            project: record.project.clone(),
+            ..target.clone()
+        };
+        let cleanup = cleanup_owned_container(
+            &rec_target,
+            &record.container_name,
+            &record.run_id,
+            &record.image_alias,
+            &record.image_fingerprint,
+            Duration::from_secs(RECONCILE_TIMEOUT_SECS),
+        );
+        match cleanup {
+            Ok(()) => {
+                if let Err(err) = store.remove(&record.run_id) {
+                    tracing::error!(
+                        run_id = %record.run_id,
+                        code = %err.code(),
+                        "failed to remove cleaned CI durable record"
+                    );
+                    report.quarantined += 1;
+                } else {
+                    tracing::info!(
+                        run_id = %record.run_id,
+                        container = %record.container_name,
+                        "reconciled interrupted owned CI container on startup"
+                    );
+                    report.cleaned += 1;
+                }
+            }
+            Err(err) => {
+                tracing::error!(
+                    run_id = %record.run_id,
+                    container = %record.container_name,
+                    code = %err.code(),
+                    "failed to reconcile interrupted CI container; quarantining"
+                );
+                record.phase = TechnicianPhase::Quarantined;
+                record.updated_at = Utc::now();
+                record.quarantine_reason = Some(format!("{}: {}", err.code(), err.message()));
+                let _ = store.write(&record);
+                report.quarantined += 1;
+            }
+        }
+    }
+
+    report
 }
 
 /// Executes one validated [`RunRequest`] against `target`.
@@ -108,6 +404,9 @@ pub fn execute(
     if cancel.is_cancelled() {
         return Err(rpc::cancelled());
     }
+
+    let store = StateStore::open(&target.state_dir)?;
+    store.require_clear_for_admission()?;
 
     ensure_and_verify_ci_profile(target)?;
     verify_runner_image(target, &request.image_alias, &request.image_fingerprint)?;
@@ -133,23 +432,45 @@ pub fn execute(
         ),
         (OWNER_KEY.into(), OWNER_VALUE.into()),
         (RUN_ID_KEY.into(), request.run_id.clone()),
+        (FINGERPRINT_KEY.into(), request.image_fingerprint.clone()),
     ]);
     if target.isolated {
         config.insert("security.idmap.isolated".into(), "true".into());
     }
 
-    // Arm cleanup guard ONLY after confirming the container did not already exist.
-    // The guard independently verifies OWNER_KEY, RUN_ID_KEY, and user.source_image before
-    // stopping or deleting anything.
+    // Persist strictly non-secret ownership & intent BEFORE calling `instance_create`.
+    let now = Utc::now();
+    let mut record = DurableRunRecord {
+        version: 1,
+        run_id: request.run_id.clone(),
+        project: target.project.clone(),
+        container_name: request.container_name.clone(),
+        runner_name: request.runner_name.clone(),
+        image_alias: request.image_alias.clone(),
+        image_fingerprint: request.image_fingerprint.clone(),
+        owner_key: OWNER_KEY.into(),
+        owner_value: OWNER_VALUE.into(),
+        run_id_key: RUN_ID_KEY.into(),
+        fingerprint_key: FINGERPRINT_KEY.into(),
+        phase: TechnicianPhase::IntentRecorded,
+        created_at: now,
+        updated_at: now,
+        quarantine_reason: None,
+    };
+    store.write(&record)?;
+
+    // Arm cleanup guard ONLY after confirming the container did not already exist and persisting
+    // intent. The guard verifies all four identity markers before stopping or deleting anything.
     let mut cleanup = CleanupGuard::armed(
         target,
         &request.container_name,
         &request.run_id,
         &request.image_alias,
+        &request.image_fingerprint,
         Duration::from_secs(request.cleanup_timeout_seconds),
     );
 
-    orbit_incus::instance_create(&CreateRequest {
+    if let Err(err) = orbit_incus::instance_create(&CreateRequest {
         socket: target.socket.clone(),
         project: target.project.clone(),
         name: request.container_name.clone(),
@@ -158,18 +479,51 @@ pub fn execute(
         profiles: Some(vec![target.ci_profile_name()]),
         root: root_disk,
         timeout_seconds: CREATE_TIMEOUT_SECS,
-    })
-    .map_err(|err| {
-        ActionError::coded(
+    }) {
+        let create_err = ActionError::coded(
             "ci.runner_create_failed",
             format!("create CI runner container: {}", err.code),
-        )
-    })?;
+        );
+        // Verify whether Incus partially created the container and clean up or quarantine.
+        if let Err(cleanup_err) =
+            settle_durable_cleanup(&store, &mut record, cleanup.verify_and_remove())
+        {
+            tracing::error!(
+                container = %request.container_name,
+                run_id = %request.run_id,
+                cleanup_code = %cleanup_err.code(),
+                "CI runner cleanup failed after container create error; record quarantined"
+            );
+        }
+        return Err(create_err);
+    }
+
+    record.phase = TechnicianPhase::ContainerCreated;
+    record.updated_at = Utc::now();
+    if let Err(state_err) = store.write(&record) {
+        if let Err(cleanup_err) =
+            settle_durable_cleanup(&store, &mut record, cleanup.verify_and_remove())
+        {
+            tracing::error!(
+                container = %request.container_name,
+                run_id = %request.run_id,
+                cleanup_code = %cleanup_err.code(),
+                "CI runner cleanup failed after state write error; record quarantined"
+            );
+        }
+        return Err(state_err);
+    }
 
     let run_outcome = start_bootstrap_and_run(target, request, cancel);
-    let cleanup_outcome = cleanup.verify_and_remove();
 
-    match (run_outcome, cleanup_outcome) {
+    record.phase = TechnicianPhase::CleaningUp;
+    record.updated_at = Utc::now();
+    let _ = store.write(&record);
+
+    let cleanup_outcome = cleanup.verify_and_remove();
+    let cleanup_settled = settle_durable_cleanup(&store, &mut record, cleanup_outcome);
+
+    match (run_outcome, cleanup_settled) {
         (Ok((exit_code, output_tail)), Ok(())) => Ok(RunResult {
             run_id: request.run_id.clone(),
             container_name: request.container_name.clone(),
@@ -187,9 +541,26 @@ pub fn execute(
                 container = %request.container_name,
                 run_id = %request.run_id,
                 cleanup_code = %cleanup_err.code(),
-                "CI runner cleanup failed after execution error"
+                "CI runner cleanup failed after execution error; record quarantined"
             );
             Err(run_err)
+        }
+    }
+}
+
+fn settle_durable_cleanup(
+    store: &StateStore<'_>,
+    record: &mut DurableRunRecord,
+    cleanup_outcome: Result<(), ActionError>,
+) -> Result<(), ActionError> {
+    match cleanup_outcome {
+        Ok(()) => store.remove(&record.run_id),
+        Err(err) => {
+            record.phase = TechnicianPhase::Quarantined;
+            record.updated_at = Utc::now();
+            record.quarantine_reason = Some(format!("{}: {}", err.code(), err.message()));
+            let _ = store.write(record);
+            Err(err)
         }
     }
 }
@@ -294,11 +665,16 @@ fn start_bootstrap_and_run(
         combined.push_str(&String::from_utf8_lossy(&executed.stderr));
     }
     let redacted = redact_runner_output(&combined, request.jit_config.expose());
+    combined.zeroize();
     Ok((executed.code, redacted))
 }
 
 fn redact_runner_output(text: &str, jit_config: &str) -> String {
-    let without_jit = orbit_redact::redact_values(text, &[jit_config.to_owned()]);
+    let mut needles = vec![jit_config.to_owned()];
+    let without_jit = orbit_redact::redact_values(text, &needles);
+    for needle in &mut needles {
+        needle.zeroize();
+    }
     orbit_redact::redact_tail_bytes(&without_jit, OUTPUT_BYTES)
 }
 
@@ -316,6 +692,10 @@ fn bounded_tail(reader: &mut dyn BufRead) -> io::Result<Vec<u8>> {
         }
         output.extend_from_slice(&chunk[..count]);
     }
+}
+
+fn expected_acl_config() -> BTreeMap<String, String> {
+    BTreeMap::from([(OWNER_KEY.into(), OWNER_VALUE.into())])
 }
 
 fn ci_egress_rules(gateway: Ipv4Addr) -> Vec<AclRule> {
@@ -356,33 +736,12 @@ fn ci_no_proxy(gateway: &str) -> String {
     list
 }
 
-/// Converges and independently verifies the dedicated restricted `orbit-ci` ACL and profile.
-pub fn ensure_and_verify_ci_profile(target: &IncusTarget) -> Result<(), ActionError> {
-    let acl_name = target.ci_acl_name();
-    let profile_name = target.ci_profile_name();
-
-    // Dedicated CI ACL: egress ONLY to orbit-proxy on port 3128 of the bridge gateway; zero ingress.
-    orbit_incus::acl_ensure(&AclRequest {
-        socket: target.socket.clone(),
-        project: "default".into(),
-        name: acl_name.clone(),
-        timeout_ms: PROFILE_TIMEOUT_MS,
-        description: "Orbit CI: restricted egress proxy boundary".into(),
-        egress: ci_egress_rules(target.bridge_gateway),
-        ingress: Vec::new(),
-        ..AclRequest::default()
-    })
-    .map_err(|err| {
-        ActionError::coded(
-            "ci.runner_profile_failed",
-            format!("ensure CI ACL {acl_name}: {}", err.code),
-        )
-    })?;
-
-    let gateway = target.bridge_gateway.to_string();
+fn expected_profile_config(gateway: Ipv4Addr) -> BTreeMap<String, String> {
+    let gateway = gateway.to_string();
     let proxy = format!("http://{gateway}:{EGRESS_PROXY_PORT}");
     let no_proxy = ci_no_proxy(&gateway);
-    let config = BTreeMap::from([
+    BTreeMap::from([
+        (OWNER_KEY.into(), OWNER_VALUE.into()),
         ("security.privileged".into(), "false".into()),
         ("security.nesting".into(), "false".into()),
         ("environment.HTTP_PROXY".into(), proxy.clone()),
@@ -392,60 +751,211 @@ pub fn ensure_and_verify_ci_profile(target: &IncusTarget) -> Result<(), ActionEr
         ("environment.NO_PROXY".into(), no_proxy.clone()),
         ("environment.no_proxy".into(), no_proxy),
         ("environment.NODE_USE_ENV_PROXY".into(), "1".into()),
-    ]);
-    let devices = BTreeMap::from([
+    ])
+}
+
+fn expected_profile_devices(
+    pool: &str,
+    bridge: &str,
+    acl_name: &str,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    BTreeMap::from([
         (
             "root".into(),
             BTreeMap::from([
                 ("type".into(), "disk".into()),
                 ("path".into(), "/".into()),
-                ("pool".into(), target.pool.clone()),
+                ("pool".into(), pool.to_owned()),
             ]),
         ),
-        ("eth0".into(), ci_nic(&target.bridge, &acl_name)),
-    ]);
+        ("eth0".into(), ci_nic(bridge, acl_name)),
+    ])
+}
 
-    orbit_incus::profile_ensure(&ProfileRequest {
+/// Ensures (ONLY when absent) and strictly verifies the dedicated restricted `orbit-ci` ACL and
+/// profile.
+///
+/// If either the ACL or profile already exists and is unowned, shared with any foreign resource,
+/// or drifted in ANY description/config/rule/device field, refuses immediately WITHOUT mutating
+/// Incus so existing Sabre infrastructure is never altered.
+pub fn ensure_and_verify_ci_profile(target: &IncusTarget) -> Result<(), ActionError> {
+    let acl_name = target.ci_acl_name();
+    let profile_name = target.ci_profile_name();
+    let expected_acl_cfg = expected_acl_config();
+    let expected_egress = ci_egress_rules(target.bridge_gateway);
+    let expected_profile_url = target.expected_profile_url();
+
+    // 1. Inspect ACL READ-ONLY first; NEVER mutate an existing ACL.
+    let acl_query = AclQuery {
+        socket: target.socket.clone(),
+        project: "default".into(),
+        name: acl_name.clone(),
+        timeout_ms: PROFILE_TIMEOUT_MS,
+    };
+    match orbit_incus::acl_read(&acl_query).map_err(|err| {
+        ActionError::coded(
+            "ci.runner_profile_failed",
+            format!("read CI ACL {acl_name}: {}", err.code),
+        )
+    })? {
+        AclRead::Absent => {
+            orbit_incus::acl_ensure(&AclRequest {
+                socket: target.socket.clone(),
+                project: "default".into(),
+                name: acl_name.clone(),
+                timeout_ms: PROFILE_TIMEOUT_MS,
+                description: ACL_DESCRIPTION.into(),
+                config: expected_acl_cfg.clone(),
+                egress: expected_egress.clone(),
+                ingress: Vec::new(),
+                ..AclRequest::default()
+            })
+            .map_err(|err| {
+                ActionError::coded(
+                    "ci.runner_profile_failed",
+                    format!("create CI ACL {acl_name}: {}", err.code),
+                )
+            })?;
+            let read_back = orbit_incus::acl_read(&acl_query).map_err(|err| {
+                ActionError::coded(
+                    "ci.runner_profile_invalid",
+                    format!("verify CI ACL {acl_name}: {}", err.code),
+                )
+            })?;
+            verify_ci_acl(
+                &acl_name,
+                read_back,
+                &expected_acl_cfg,
+                &expected_egress,
+                &expected_profile_url,
+            )?;
+        }
+        present => {
+            verify_ci_acl(
+                &acl_name,
+                present,
+                &expected_acl_cfg,
+                &expected_egress,
+                &expected_profile_url,
+            )?;
+        }
+    }
+
+    // 2. Inspect Profile READ-ONLY first; NEVER mutate an existing profile.
+    let expected_cfg = expected_profile_config(target.bridge_gateway);
+    let expected_devs = expected_profile_devices(&target.pool, &target.bridge, &acl_name);
+    let profile_query = ProfileQuery {
         socket: target.socket.clone(),
         project: target.project.clone(),
         name: profile_name.clone(),
         timeout_ms: PROFILE_TIMEOUT_MS,
-        description: Some("Orbit CI: restricted unprivileged runner profile".into()),
-        config,
-        devices,
-        host_sources: Vec::new(),
-        ..ProfileRequest::default()
-    })
-    .map_err(|err| {
+    };
+    match orbit_incus::profile_read(&profile_query).map_err(|err| {
         ActionError::coded(
             "ci.runner_profile_failed",
-            format!("ensure CI profile {profile_name}: {}", err.code),
+            format!("read CI profile {profile_name}: {}", err.code),
         )
-    })?;
+    })? {
+        ProfileRead::Absent => {
+            orbit_incus::profile_ensure(&ProfileRequest {
+                socket: target.socket.clone(),
+                project: target.project.clone(),
+                name: profile_name.clone(),
+                timeout_ms: PROFILE_TIMEOUT_MS,
+                description: Some(PROFILE_DESCRIPTION.into()),
+                config: expected_cfg.clone(),
+                devices: expected_devs.clone(),
+                host_sources: Vec::new(),
+                ..ProfileRequest::default()
+            })
+            .map_err(|err| {
+                ActionError::coded(
+                    "ci.runner_profile_failed",
+                    format!("create CI profile {profile_name}: {}", err.code),
+                )
+            })?;
+            let read_back = orbit_incus::profile_read(&profile_query).map_err(|err| {
+                ActionError::coded(
+                    "ci.runner_profile_invalid",
+                    format!("verify CI profile {profile_name}: {}", err.code),
+                )
+            })?;
+            verify_ci_profile(&profile_name, read_back, &expected_cfg, &expected_devs)?;
+        }
+        present => {
+            verify_ci_profile(&profile_name, present, &expected_cfg, &expected_devs)?;
+        }
+    }
 
-    verify_ci_profile(target, &profile_name, &acl_name)
+    Ok(())
+}
+
+fn verify_ci_acl(
+    acl_name: &str,
+    read: AclRead,
+    expected_config: &BTreeMap<String, String>,
+    expected_egress: &[AclRule],
+    expected_profile_url: &str,
+) -> Result<(), ActionError> {
+    let AclRead::Present {
+        description,
+        config,
+        ingress,
+        egress,
+        used_by,
+        ..
+    } = read
+    else {
+        return Err(ActionError::coded(
+            "ci.runner_profile_invalid",
+            format!("CI ACL {acl_name} is absent"),
+        ));
+    };
+
+    if config.get(OWNER_KEY).map(String::as_str) != Some(OWNER_VALUE) {
+        return Err(ActionError::coded(
+            "ci.runner_acl_unowned",
+            format!("CI ACL {acl_name} lacks Orbit CI ownership marker; refusing without mutation"),
+        ));
+    }
+
+    if used_by.iter().any(|u| u != expected_profile_url) {
+        return Err(ActionError::coded(
+            "ci.runner_acl_shared",
+            format!(
+                "CI ACL {acl_name} is referenced by unexpected resource(s); refusing without mutation"
+            ),
+        ));
+    }
+
+    if description != ACL_DESCRIPTION
+        || config != *expected_config
+        || !ingress.is_empty()
+        || egress != expected_egress
+    {
+        return Err(ActionError::coded(
+            "ci.runner_acl_drifted",
+            format!(
+                "CI ACL {acl_name} drifted from strict allowed egress-proxy rules/config; refusing without mutation"
+            ),
+        ));
+    }
+
+    Ok(())
 }
 
 fn verify_ci_profile(
-    target: &IncusTarget,
     profile_name: &str,
-    acl_name: &str,
+    read: ProfileRead,
+    expected_config: &BTreeMap<String, String>,
+    expected_devices: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<(), ActionError> {
-    let read = orbit_incus::profile_read(&ProfileQuery {
-        socket: target.socket.clone(),
-        project: target.project.clone(),
-        name: profile_name.to_owned(),
-        timeout_ms: PROFILE_TIMEOUT_MS,
-    })
-    .map_err(|err| {
-        ActionError::coded(
-            "ci.runner_profile_invalid",
-            format!("read CI profile {profile_name}: {}", err.code),
-        )
-    })?;
-
     let ProfileRead::Present {
-        config, devices, ..
+        description,
+        config,
+        devices,
+        used_by,
+        ..
     } = read
     else {
         return Err(ActionError::coded(
@@ -454,55 +964,34 @@ fn verify_ci_profile(
         ));
     };
 
-    if config.get("security.privileged").map(String::as_str) != Some("false")
-        || config.get("security.nesting").map(String::as_str) != Some("false")
-        || config.keys().any(|k| k.starts_with("raw."))
-    {
+    if config.get(OWNER_KEY).map(String::as_str) != Some(OWNER_VALUE) {
         return Err(ActionError::coded(
-            "ci.runner_profile_invalid",
-            format!("CI profile {profile_name} violates non-privileged/non-nesting invariants"),
+            "ci.runner_profile_unowned",
+            format!(
+                "CI profile {profile_name} lacks Orbit CI ownership marker; refusing without mutation"
+            ),
         ));
     }
 
-    // Refuse any host mount or extra device beyond root disk + isolated eth0 NIC.
-    if devices.len() != 2 || !devices.contains_key("root") || !devices.contains_key("eth0") {
+    if !used_by.is_empty() {
         return Err(ActionError::coded(
-            "ci.runner_profile_invalid",
-            format!("CI profile {profile_name} must declare only root disk and eth0 NIC"),
+            "ci.runner_profile_shared",
+            format!(
+                "CI profile {profile_name} is currently in use ({} user(s)); refusing without mutation",
+                used_by.len()
+            ),
         ));
     }
-    for (dev_name, props) in &devices {
-        if props.get("source").is_some_and(|src| src.starts_with('/')) {
-            return Err(ActionError::coded(
-                "ci.runner_profile_invalid",
-                format!("CI profile {profile_name} device {dev_name} mounts a host path"),
-            ));
-        }
-    }
-    let Some(eth0) = devices.get("eth0") else {
+
+    if description != PROFILE_DESCRIPTION
+        || config != *expected_config
+        || devices != *expected_devices
+    {
         return Err(ActionError::coded(
-            "ci.runner_profile_invalid",
-            "CI profile missing eth0",
-        ));
-    };
-    let eth0_ok = eth0.get("type").map(String::as_str) == Some("nic")
-        && eth0.get("network").map(String::as_str) == Some(target.bridge.as_str())
-        && eth0.get("security.port_isolation").map(String::as_str) == Some("true")
-        && eth0.get("security.ipv4_filtering").map(String::as_str) == Some("true")
-        && eth0.get("security.mac_filtering").map(String::as_str) == Some("true")
-        && eth0.get("security.acls").map(String::as_str) == Some(acl_name)
-        && eth0
-            .get("security.acls.default.egress.action")
-            .map(String::as_str)
-            == Some("reject")
-        && eth0
-            .get("security.acls.default.ingress.action")
-            .map(String::as_str)
-            == Some("reject");
-    if !eth0_ok {
-        return Err(ActionError::coded(
-            "ci.runner_profile_invalid",
-            format!("CI profile {profile_name} eth0 lacks required egress isolation or ACL"),
+            "ci.runner_profile_drifted",
+            format!(
+                "CI profile {profile_name} drifted from strict allowed config/devices; refusing without mutation"
+            ),
         ));
     }
 
@@ -596,6 +1085,7 @@ struct CleanupGuard<'a> {
     container_name: String,
     run_id: String,
     image_alias: String,
+    image_fingerprint: String,
     cleanup_timeout: Duration,
     armed: bool,
 }
@@ -606,6 +1096,7 @@ impl<'a> CleanupGuard<'a> {
         container_name: &str,
         run_id: &str,
         image_alias: &str,
+        image_fingerprint: &str,
         cleanup_timeout: Duration,
     ) -> Self {
         Self {
@@ -613,6 +1104,7 @@ impl<'a> CleanupGuard<'a> {
             container_name: container_name.to_owned(),
             run_id: run_id.to_owned(),
             image_alias: image_alias.to_owned(),
+            image_fingerprint: image_fingerprint.to_owned(),
             cleanup_timeout,
             armed: true,
         }
@@ -628,6 +1120,7 @@ impl<'a> CleanupGuard<'a> {
             &self.container_name,
             &self.run_id,
             &self.image_alias,
+            &self.image_fingerprint,
             self.cleanup_timeout,
         )
     }
@@ -648,14 +1141,15 @@ impl Drop for CleanupGuard<'_> {
     }
 }
 
-/// Verifies ownership identity markers on `container_name`, force-stops if running, deletes it,
-/// and confirms it reads back as absent. Refuses to touch any container whose identity markers do
-/// not match `(OWNER_VALUE, run_id, image_alias)`.
+/// Verifies all four ownership identity markers on `container_name`, force-stops if running,
+/// deletes it, and confirms it reads back as absent. Refuses to touch any container whose identity
+/// markers do not match `(OWNER_VALUE, run_id, image_alias, image_fingerprint)`.
 pub fn cleanup_owned_container(
     target: &IncusTarget,
     container_name: &str,
     run_id: &str,
     image_alias: &str,
+    image_fingerprint: &str,
     timeout: Duration,
 ) -> Result<(), ActionError> {
     let deadline = Instant::now() + timeout;
@@ -674,7 +1168,9 @@ pub fn cleanup_owned_container(
         .get("user.source_image")
         .map(String::as_str)
         == Some(image_alias);
-    if !(owner_ok && run_ok && image_ok) {
+    let fp_ok =
+        container.config.get(FINGERPRINT_KEY).map(String::as_str) == Some(image_fingerprint);
+    if !(owner_ok && run_ok && image_ok && fp_ok) {
         return Err(ActionError::coded(
             "ci.runner_cleanup_identity_mismatch",
             format!(
@@ -728,8 +1224,9 @@ mod tests {
     const FP: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const CANARY_JIT: &str = "eyJ0b2tlbiI6InNlY3JldC1qaXQtY2FuYXJ5LTk4NzY1NDMyMSJ9";
 
-    fn setup_fake_incus() -> (Fake, IncusTarget) {
+    fn setup_fake_incus() -> (Fake, tempfile::TempDir, IncusTarget) {
         let fake = Fake::new();
+        let state_tmp = tempfile::tempdir().expect("state tempdir");
         fake.insert(
             "/1.0/projects/orbit-instances",
             json!({
@@ -762,8 +1259,9 @@ mod tests {
             bridge: "orbitinst0".into(),
             bridge_gateway: Ipv4Addr::new(10, 253, 0, 1),
             isolated: true,
+            state_dir: state_tmp.path().join("ci-scaleset"),
         };
-        (fake, target)
+        (fake, state_tmp, target)
     }
 
     fn sample_request() -> RunRequest {
@@ -782,7 +1280,7 @@ mod tests {
 
     #[test]
     fn full_lifecycle_uses_restricted_profile_private_stdin_handoff_and_verified_cleanup() {
-        let (fake, target) = setup_fake_incus();
+        let (fake, _tmp, target) = setup_fake_incus();
         fake.on_exec(|_instance, argv| {
             if argv.first().map(String::as_str) == Some("mv") {
                 return ExecReply {
@@ -815,10 +1313,18 @@ mod tests {
         );
         assert!(res.output_tail.contains("Runner 2.339.0 completed"));
 
-        // Verify restricted orbit-ci ACL & profile.
+        // Durable intent record was removed after verified cleanup.
+        assert_eq!(
+            fs::read_dir(&target.state_dir).unwrap().count(),
+            0,
+            "durable intent file must be removed after verified cleanup"
+        );
+
+        // Verify restricted orbit-ci ACL & profile carry ownership markers and exact shape.
         let acl = fake
             .doc("/1.0/network-acls/orbit-ci?project=default")
             .expect("orbit-ci ACL created");
+        assert_eq!(acl["config"][OWNER_KEY], OWNER_VALUE);
         assert_eq!(acl["egress"].as_array().unwrap().len(), 1);
         assert_eq!(acl["egress"][0]["destination"], "10.253.0.1/32");
         assert_eq!(acl["egress"][0]["destination_port"], "3128");
@@ -827,6 +1333,7 @@ mod tests {
         let profile = fake
             .doc("/1.0/profiles/orbit-ci?project=orbit-instances")
             .expect("orbit-ci profile created");
+        assert_eq!(profile["config"][OWNER_KEY], OWNER_VALUE);
         assert_eq!(profile["config"]["security.privileged"], "false");
         assert_eq!(profile["config"]["security.nesting"], "false");
         assert_eq!(profile["devices"]["eth0"]["security.acls"], "orbit-ci");
@@ -840,8 +1347,8 @@ mod tests {
         );
         assert_eq!(profile["devices"].as_object().unwrap().len(), 2);
 
-        // Verify container was created with ONLY orbit-ci profile, unprivileged bounds, identity
-        // markers, and zero secrets in any Incus API call or argv.
+        // Verify container was created with ONLY orbit-ci profile, unprivileged bounds, all four
+        // identity markers, and zero secrets in any Incus API call or argv.
         let calls = fake.calls();
         for call in &calls {
             let serialized = serde_json::to_string(&call.body).unwrap();
@@ -862,6 +1369,7 @@ mod tests {
         assert_eq!(create.body["config"]["security.idmap.isolated"], "true");
         assert_eq!(create.body["config"][OWNER_KEY], OWNER_VALUE);
         assert_eq!(create.body["config"][RUN_ID_KEY], "proof-run-42");
+        assert_eq!(create.body["config"][FINGERPRINT_KEY], FP);
 
         // Verify bootstrap exec used unprivileged uid/gid 1001, zero secrets in argv, and passed
         // JIT config solely over private stdin WebSocket.
@@ -895,11 +1403,193 @@ mod tests {
                 .is_none(),
             "disposable CI container must be removed"
         );
+
+        // A second run reuses the exact owned ACL & profile READ-ONLY (zero PUTs/POSTs on ACL/profile).
+        let before_second = fake.calls().len();
+        let mut second = sample_request();
+        second.run_id = "proof-run-43".into();
+        second.container_name = "orbit-ci-proof43".into();
+        execute(&target, &second, &cancel)
+            .expect("second execution succeeds without mutating ACL/profile");
+        let second_calls = &fake.calls()[before_second..];
+        assert!(
+            !second_calls
+                .iter()
+                .any(|c| matches!(c.method.as_str(), "POST" | "PUT" | "PATCH")
+                    && (c.target.starts_with("/1.0/network-acls")
+                        || c.target.starts_with("/1.0/profiles"))),
+            "owned matching ACL/profile must never be mutated: {second_calls:?}"
+        );
+    }
+
+    #[test]
+    fn refuses_unowned_shared_or_drifted_acl_and_profile_without_mutation() {
+        // 1. Unowned pre-existing ACL -> refused with zero writes.
+        {
+            let (fake, _tmp, target) = setup_fake_incus();
+            let acl_key = "/1.0/network-acls/orbit-ci?project=default";
+            let foreign_acl = json!({
+                "name": "orbit-ci",
+                "description": "Sabre manual ACL",
+                "config": {},
+                "ingress": [],
+                "egress": [{"action": "allow", "state": "enabled", "destination": "0.0.0.0/0"}],
+                "used_by": []
+            });
+            fake.insert(acl_key, foreign_acl.clone());
+
+            let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
+            assert_eq!(err.code(), "ci.runner_acl_unowned");
+            assert_eq!(fake.doc(acl_key).unwrap(), foreign_acl);
+            assert!(
+                !fake.calls().iter().any(|c| c.method != "GET"),
+                "no mutation allowed on unowned ACL"
+            );
+        }
+
+        // 2. Owned ACL shared with another profile/Sabre container -> refused with zero writes.
+        {
+            let (fake, _tmp, target) = setup_fake_incus();
+            let acl_key = "/1.0/network-acls/orbit-ci?project=default";
+            let shared_acl = json!({
+                "name": "orbit-ci",
+                "description": ACL_DESCRIPTION,
+                "config": {OWNER_KEY: OWNER_VALUE},
+                "ingress": [],
+                "egress": ci_egress_rules(target.bridge_gateway),
+                "used_by": [
+                    "/1.0/profiles/orbit-ci?project=orbit-instances",
+                    "/1.0/profiles/sabre-prod?project=orbit-instances"
+                ]
+            });
+            fake.insert(acl_key, shared_acl.clone());
+
+            let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
+            assert_eq!(err.code(), "ci.runner_acl_shared");
+            assert_eq!(fake.doc(acl_key).unwrap(), shared_acl);
+            assert!(!fake.calls().iter().any(|c| c.method != "GET"));
+        }
+
+        // 3. Owned ACL drifted (extra ingress rule or extra config key) -> refused with zero writes.
+        {
+            let (fake, _tmp, target) = setup_fake_incus();
+            let acl_key = "/1.0/network-acls/orbit-ci?project=default";
+            let drifted_acl = json!({
+                "name": "orbit-ci",
+                "description": ACL_DESCRIPTION,
+                "config": {OWNER_KEY: OWNER_VALUE, "user.extra": "drift"},
+                "ingress": [],
+                "egress": ci_egress_rules(target.bridge_gateway),
+                "used_by": []
+            });
+            fake.insert(acl_key, drifted_acl.clone());
+
+            let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
+            assert_eq!(err.code(), "ci.runner_acl_drifted");
+            assert_eq!(fake.doc(acl_key).unwrap(), drifted_acl);
+            assert!(!fake.calls().iter().any(|c| c.method != "GET"));
+        }
+
+        // 4. Unowned pre-existing profile -> refused with zero profile writes.
+        {
+            let (fake, _tmp, target) = setup_fake_incus();
+            let acl_key = "/1.0/network-acls/orbit-ci?project=default";
+            fake.insert(
+                acl_key,
+                json!({
+                    "name": "orbit-ci",
+                    "description": ACL_DESCRIPTION,
+                    "config": {OWNER_KEY: OWNER_VALUE},
+                    "ingress": [],
+                    "egress": ci_egress_rules(target.bridge_gateway),
+                    "used_by": []
+                }),
+            );
+            let prof_key = "/1.0/profiles/orbit-ci?project=orbit-instances";
+            let unowned_prof = json!({
+                "name": "orbit-ci",
+                "project": "orbit-instances",
+                "description": "Sabre existing profile",
+                "config": {"security.privileged": "false"},
+                "devices": {},
+                "used_by": []
+            });
+            fake.insert(prof_key, unowned_prof.clone());
+
+            let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
+            assert_eq!(err.code(), "ci.runner_profile_unowned");
+            assert_eq!(fake.doc(prof_key).unwrap(), unowned_prof);
+            assert!(!fake.calls().iter().any(|c| c.method != "GET"));
+        }
+
+        // 5. Owned profile currently used_by an existing container -> refused with zero writes.
+        {
+            let (fake, _tmp, target) = setup_fake_incus();
+            fake.insert(
+                "/1.0/network-acls/orbit-ci?project=default",
+                json!({
+                    "name": "orbit-ci",
+                    "description": ACL_DESCRIPTION,
+                    "config": {OWNER_KEY: OWNER_VALUE},
+                    "ingress": [],
+                    "egress": ci_egress_rules(target.bridge_gateway),
+                    "used_by": []
+                }),
+            );
+            let prof_key = "/1.0/profiles/orbit-ci?project=orbit-instances";
+            let shared_prof = json!({
+                "name": "orbit-ci",
+                "project": "orbit-instances",
+                "description": PROFILE_DESCRIPTION,
+                "config": expected_profile_config(target.bridge_gateway),
+                "devices": expected_profile_devices(&target.pool, &target.bridge, "orbit-ci"),
+                "used_by": ["/1.0/instances/sabre-live?project=orbit-instances"]
+            });
+            fake.insert(prof_key, shared_prof.clone());
+
+            let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
+            assert_eq!(err.code(), "ci.runner_profile_shared");
+            assert_eq!(fake.doc(prof_key).unwrap(), shared_prof);
+            assert!(!fake.calls().iter().any(|c| c.method != "GET"));
+        }
+
+        // 6. Owned profile drifted (extra config key like environment.LD_PRELOAD or extra device) -> refused without mutation.
+        {
+            let (fake, _tmp, target) = setup_fake_incus();
+            fake.insert(
+                "/1.0/network-acls/orbit-ci?project=default",
+                json!({
+                    "name": "orbit-ci",
+                    "description": ACL_DESCRIPTION,
+                    "config": {OWNER_KEY: OWNER_VALUE},
+                    "ingress": [],
+                    "egress": ci_egress_rules(target.bridge_gateway),
+                    "used_by": []
+                }),
+            );
+            let prof_key = "/1.0/profiles/orbit-ci?project=orbit-instances";
+            let mut drifted_cfg = expected_profile_config(target.bridge_gateway);
+            drifted_cfg.insert("environment.LD_PRELOAD".into(), "/tmp/evil.so".into());
+            let drifted_prof = json!({
+                "name": "orbit-ci",
+                "project": "orbit-instances",
+                "description": PROFILE_DESCRIPTION,
+                "config": drifted_cfg,
+                "devices": expected_profile_devices(&target.pool, &target.bridge, "orbit-ci"),
+                "used_by": []
+            });
+            fake.insert(prof_key, drifted_prof.clone());
+
+            let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
+            assert_eq!(err.code(), "ci.runner_profile_drifted");
+            assert_eq!(fake.doc(prof_key).unwrap(), drifted_prof);
+            assert!(!fake.calls().iter().any(|c| c.method != "GET"));
+        }
     }
 
     #[test]
     fn refuses_existing_container_name_without_touching_or_deleting_it() {
-        let (fake, target) = setup_fake_incus();
+        let (fake, _tmp, target) = setup_fake_incus();
         let existing_key = "/1.0/instances/orbit-ci-proof42?project=orbit-instances";
         fake.insert(
             existing_key,
@@ -924,7 +1614,7 @@ mod tests {
 
     #[test]
     fn refuses_missing_or_mismatched_image_fingerprint() {
-        let (fake, target) = setup_fake_incus();
+        let (fake, _tmp, target) = setup_fake_incus();
         let mut bad = sample_request();
         bad.image_fingerprint = "f".repeat(64);
         let err = execute(&target, &bad, &OutputCancel::default()).unwrap_err();
@@ -940,7 +1630,7 @@ mod tests {
 
     #[test]
     fn cleanup_refuses_to_delete_container_with_mismatched_identity_markers() {
-        let (fake, target) = setup_fake_incus();
+        let (fake, _tmp, target) = setup_fake_incus();
         let key = "/1.0/instances/orbit-ci-proof42?project=orbit-instances";
         fake.insert(
             key,
@@ -950,7 +1640,8 @@ mod tests {
                 "config": {
                     "user.source_image": "orbit-ci-runner-2.339.0",
                     OWNER_KEY: OWNER_VALUE,
-                    RUN_ID_KEY: "different-run-id"
+                    RUN_ID_KEY: "proof-run-42",
+                    FINGERPRINT_KEY: "f".repeat(64)
                 }
             }),
         );
@@ -960,19 +1651,174 @@ mod tests {
             "orbit-ci-proof42",
             "proof-run-42",
             "orbit-ci-runner-2.339.0",
+            FP,
             Duration::from_secs(10),
         )
         .unwrap_err();
         assert_eq!(err.code(), "ci.runner_cleanup_identity_mismatch");
         assert!(
             fake.doc(key).is_some(),
-            "container owned by another run must never be deleted"
+            "container with mismatched fingerprint marker must never be deleted"
         );
     }
 
     #[test]
+    fn startup_reconcile_cleans_exact_owned_container_and_never_sweeps_foreign_containers() {
+        let (fake, _tmp, target) = setup_fake_incus();
+        let store = StateStore::open(&target.state_dir).unwrap();
+        let now = Utc::now();
+
+        // Interrupted owned container left running after Technician crash.
+        let owned_key = "/1.0/instances/orbit-ci-crashed1?project=orbit-instances";
+        fake.insert(
+            owned_key,
+            json!({
+                "name": "orbit-ci-crashed1",
+                "status": "Running",
+                "config": {
+                    "user.source_image": "orbit-ci-runner-2.339.0",
+                    OWNER_KEY: OWNER_VALUE,
+                    RUN_ID_KEY: "proof-crashed-1",
+                    FINGERPRINT_KEY: FP
+                }
+            }),
+        );
+        // Foreign container with orbit-ci-* prefix NOT in durable intent store -> MUST NEVER BE SWEPT!
+        let foreign_key = "/1.0/instances/orbit-ci-foreign99?project=orbit-instances";
+        fake.insert(
+            foreign_key,
+            json!({
+                "name": "orbit-ci-foreign99",
+                "status": "Running",
+                "config": {
+                    "user.source_image": "orbit-ci-runner-2.339.0",
+                    OWNER_KEY: OWNER_VALUE,
+                    RUN_ID_KEY: "other-run",
+                    FINGERPRINT_KEY: FP
+                }
+            }),
+        );
+        store
+            .write(&DurableRunRecord {
+                version: 1,
+                run_id: "proof-crashed-1".into(),
+                project: target.project.clone(),
+                container_name: "orbit-ci-crashed1".into(),
+                runner_name: "orbit-ci-runner-crashed1".into(),
+                image_alias: "orbit-ci-runner-2.339.0".into(),
+                image_fingerprint: FP.into(),
+                owner_key: OWNER_KEY.into(),
+                owner_value: OWNER_VALUE.into(),
+                run_id_key: RUN_ID_KEY.into(),
+                fingerprint_key: FINGERPRINT_KEY.into(),
+                phase: TechnicianPhase::ContainerCreated,
+                created_at: now,
+                updated_at: now,
+                quarantine_reason: None,
+            })
+            .unwrap();
+
+        let report = reconcile_interrupted(&target);
+        assert_eq!(
+            report,
+            ReconcileReport {
+                cleaned: 1,
+                quarantined: 0
+            }
+        );
+        assert!(
+            fake.doc(owned_key).is_none(),
+            "owned interrupted container must be removed"
+        );
+        assert!(
+            fake.doc(foreign_key).is_some(),
+            "foreign container must never be swept or deleted"
+        );
+        assert!(
+            !fake
+                .calls()
+                .iter()
+                .any(|c| c.target == "/1.0/instances?project=orbit-instances" && c.method == "GET"),
+            "reconcile must never perform a broad container list sweep"
+        );
+        assert_eq!(fs::read_dir(&target.state_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn startup_reconcile_quarantines_on_identity_mismatch_and_blocks_future_runs() {
+        let (fake, _tmp, target) = setup_fake_incus();
+        let store = StateStore::open(&target.state_dir).unwrap();
+        let now = Utc::now();
+
+        // Container at same name belongs to a different run -> NEVER delete, MUST quarantine!
+        let foreign_key = "/1.0/instances/orbit-ci-proof42?project=orbit-instances";
+        fake.insert(
+            foreign_key,
+            json!({
+                "name": "orbit-ci-proof42",
+                "status": "Running",
+                "config": {
+                    "user.source_image": "sabre-app-image",
+                    OWNER_KEY: "foreign-owner",
+                    RUN_ID_KEY: "sabre-prod"
+                }
+            }),
+        );
+        store
+            .write(&DurableRunRecord {
+                version: 1,
+                run_id: "proof-interrupted-42".into(),
+                project: target.project.clone(),
+                container_name: "orbit-ci-proof42".into(),
+                runner_name: "orbit-ci-runner-42".into(),
+                image_alias: "orbit-ci-runner-2.339.0".into(),
+                image_fingerprint: FP.into(),
+                owner_key: OWNER_KEY.into(),
+                owner_value: OWNER_VALUE.into(),
+                run_id_key: RUN_ID_KEY.into(),
+                fingerprint_key: FINGERPRINT_KEY.into(),
+                phase: TechnicianPhase::IntentRecorded,
+                created_at: now,
+                updated_at: now,
+                quarantine_reason: None,
+            })
+            .unwrap();
+
+        let report = reconcile_interrupted(&target);
+        assert_eq!(
+            report,
+            ReconcileReport {
+                cleaned: 0,
+                quarantined: 1
+            }
+        );
+        assert!(
+            fake.doc(foreign_key).is_some(),
+            "foreign container must remain untouched"
+        );
+        assert!(!fake.calls().iter().any(|c| c.method == "DELETE"));
+
+        // Any new execute() is refused while quarantined.
+        let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
+        assert_eq!(err.code(), "ci.scaleset_quarantined");
+    }
+
+    #[test]
+    fn corrupted_durable_state_file_quarantines_and_blocks_admission() {
+        let (_fake, _tmp, target) = setup_fake_incus();
+        fs::create_dir_all(&target.state_dir).unwrap();
+        fs::write(target.state_dir.join("broken.json"), b"{corrupt").unwrap();
+
+        let report = reconcile_interrupted(&target);
+        assert_eq!(report.quarantined, 1);
+
+        let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
+        assert_eq!(err.code(), "ci.scaleset_quarantined");
+    }
+
+    #[test]
     fn cancellation_still_cleans_up_created_container() {
-        let (fake, target) = setup_fake_incus();
+        let (fake, _tmp, target) = setup_fake_incus();
         let signal = Arc::new(OutputCancel::default());
         let cancel_on_exec = Arc::clone(&signal);
         fake.on_exec(move |_inst, argv| {
@@ -994,5 +1840,6 @@ mod tests {
                 .is_none(),
             "cancelled run must still delete its disposable container"
         );
+        assert_eq!(fs::read_dir(&target.state_dir).unwrap().count(), 0);
     }
 }
