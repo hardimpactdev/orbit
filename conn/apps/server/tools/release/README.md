@@ -110,9 +110,20 @@ holds the identity and a read-only token, nothing that can write to GitHub.
 - **Two checks after signing.** The signer and the hosted Mac both verify the signed app: the
   requirement above, the identifier, team and Developer ID chain, the hardened runtime, the secure
   timestamp and no entitlements. They also check that the signed bundle is the unsigned one plus
-  `Contents/_CodeSignature`, with the executable equal once its signature is removed. The hosted
-  Mac also runs the signed `conn-server --version` and starts the SDK host. A failed check on the
-  signer removes its output folder.
+  `Contents/_CodeSignature` and the executable signature. The hosted Mac also runs the signed
+  `conn-server --version` and starts the SDK host. A failed check on the signer removes its output
+  folder.
+
+  Both checks match the extracted executables to their archive hashes and compare copies after
+  `codesign --remove-signature`. Apple can leave each signature’s allocation in
+  `__LINKEDIT.vmsize`. If the stripped bytes differ, `release-lib.mjs` requires each thin arm64
+  executable to have a final `__LINKEDIT` ending at EOF and a terminal `LC_CODE_SIGNATURE`.
+  It checks each original allocation against that segment’s file size rounded up to 16 KiB,
+  including the signature slot. Padding after the linker’s SuperBlob must be zero. After
+  signing, each nonzero padding byte must match the original signature slot at the same
+  file offset. Each stripped copy must match removal of that command, slot
+  and alignment padding, retaining its original allocation. Every byte outside the eight-byte
+  `vmsize` field must match between copies.
 - **The four files, attested and checked in public.** After the hosted Mac's verification, a
   separate job attests all four files (`actions/attest-build-provenance`; signed by the release
   workflow's identity through Sigstore and kept by GitHub's attestation store, apart from the
@@ -402,7 +413,24 @@ until step 4.
      --commit <the run's commit> --version <version> --out "$(mktemp -d)/r"
    ```
 
-   This uses no keychain identity and no network, and uploads nothing.
+   This uses no keychain identity and no network, and uploads nothing. To check a saved
+   rehearsal with a specific verifier revision, run the following from the monorepo root.
+   Use the fixture’s build commit and version. Keep its original unsigned zip and manifest
+   in `$unsigned` and the ad-hoc zip and checksum in `$signed`.
+
+   ```sh
+   set -eo pipefail
+   verifier=$(mktemp -d)
+   git archive "$revision" conn/apps/server/tools/release | tar -x -C "$verifier"
+   "$verifier/conn/apps/server/tools/release/verify-signed.sh" \
+     --unsigned-dir "$unsigned" --signed-dir "$signed" --version "$version" \
+     --tag "" --commit "$build_commit" --repository hardimpactdev/orbit --adhoc --no-run
+   ```
+
+   A clean pair must pass. Look for `ok verified __LINKEDIT.vmsize rounding` on a pair
+   that crosses a page boundary. Repeat with a copy whose instruction bytes changed before
+   ad-hoc signing and whose zip checksum was refreshed. It must pass signature verification
+   and fail with `differs beyond its signature`. Keep `--no-run` for both checks.
 4. **Sandbox release:** in the sandbox repository, set up both tag rulesets and the environment
    as above. Install a second copy of this folder with `REPOSITORY` in `sign-macos.sh`,
    `preflight.sh`, `release-lib.mjs` and `verify-release.sh` set to the sandbox, and the admin's
@@ -416,9 +444,8 @@ until step 4.
 These are explicit gaps. The Linux tests cannot reach them, and the dry run or the sandbox
 release must prove each one first.
 
-- The executable comparison. It assumes that `codesign --remove-signature` gives the same bytes
-  for the linker-signed unsigned binary and for the Developer ID signed one. The dry run checks
-  this with an ad-hoc signature; the sandbox release checks it with Developer ID.
+- The executable comparison on Apple hardware with both a clean pair and a re-signed code
+  change. The dry run covers ad-hoc signing. The sandbox release covers Developer ID.
 - That a bundle zipped with `ditto --norsrc --noextattr --noacl` still passes
   `codesign --verify --strict` after a fresh extraction. The old zips kept extended attributes as
   `._` members, which these checks now refuse; the published 0.7.3 zip has 39 of them.
