@@ -883,7 +883,7 @@ impl ConnApp {
             connection,
             status: None,
             connection_watch: offline::ConnectionWatch::default(),
-            sends: send_pending::PendingSends::default(),
+            sends: send_pending::PendingSends::with_path(threads.db_path()),
             env_pinned_server,
             threads,
             chat,

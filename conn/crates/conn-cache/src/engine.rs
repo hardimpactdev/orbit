@@ -323,6 +323,15 @@ impl Engine {
         async move { db::active_remote_children(&pool).await }
     }
 
+    /// The device outbox of `account` on this environment, in the same database.
+    #[must_use]
+    pub fn outbox(&self, account: &str) -> crate::Outbox {
+        crate::Outbox::with_pool(
+            self.pool.clone(),
+            crate::OutboxScope::new(account, self.env.clone()),
+        )
+    }
+
     #[must_use]
     pub fn images(&self) -> Images {
         Images {

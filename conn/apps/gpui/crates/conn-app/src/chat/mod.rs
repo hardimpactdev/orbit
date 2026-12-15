@@ -64,7 +64,9 @@ mod queue_tray;
 pub(crate) use self::goal_banner::GoalInput;
 #[cfg(test)]
 pub(crate) use self::goal_banner::{CLEARED_MARKER_FOR as GOAL_CLEARED_MARKER_FOR, GoalBanner};
-pub(crate) use self::queue_tray::PendingSendRow;
+pub(crate) use self::queue_tray::{
+    LOCAL_RUN_PREFIX, PendingSendRow, PendingSendState, preview_text as queue_preview,
+};
 #[cfg(all(test, target_os = "macos"))]
 mod queue_tray_shots;
 mod render;

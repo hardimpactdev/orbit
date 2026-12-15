@@ -1,119 +1,281 @@
 //! Messages on their way to the server.
 //!
-//! A send that the server has not taken yet shows as a row in the tray above the composer:
-//! "Waiting for connection" while the thread's server is away, else "Sending…" once it takes
-//! longer than a moment. conn-client sends it again after a reconnect (the server dedupes it by
-//! `commandId`). After [`SEND_TIMEOUT`] the app stops waiting: the row goes, an error shows, and
-//! the message goes back to the composer.
+//! A typed message is saved in the device outbox (`conn_cache::outbox`, in the thread database)
+//! before the composer lets go of it, and only then dispatched. It shows at once as a row in the
+//! tray above the composer, offline too, and stays there through disconnects and restarts until
+//! the thread's own row for it arrives. Each thread's messages go one at a time, in order; other
+//! threads never wait on it. A dispatch that ends without an answer goes again on its own with the
+//! same ids (the server dedupes by `commandId`), so a message lands once. A refusal is terminal:
+//! the row says "Not sent" until the user edits or discards it.
 //!
-//! A send that failed without an answer from the server may still have landed. Its ids stay with
-//! the returned draft, so sending it again unchanged reuses its `commandId`: the server answers
-//! that from the first send's receipt instead of posting the message twice. An edited draft is a
-//! new message with new ids.
+//! While the server has not got a message, its row offers Edit (in the composer) and Remove.
+//! Once a dispatch may have reached the server, the row offers nothing until the server answers.
+//! The thread's queue controls take over once the server's own queued row shows.
+//!
+//! A generated message (`/compact` from the context meter) is not typed, so it is not kept: it
+//! goes once, and a failure only shows an error.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use conn_client::commands::MessageIds;
+use conn_cache::{NewMessage, Outbox, OutboxEntry, OutboxFile, OutboxScope, OutboxState, SendIntent};
 use conn_client::{ClientError, Connection};
 use conn_contract::ChatAttachment;
 use futures::future::Either;
 use gpui_kit::Context;
 
 use super::ConnApp;
-use crate::chat::PendingSendRow;
+use crate::chat::{PendingSendRow, PendingSendState};
 
-/// How long a send waits for the server before it fails and its draft comes back.
+/// How long one dispatch waits for the server before it counts as unanswered.
 pub(crate) const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 /// A send on a live connection shows its row only after this long, so a normal send does not
 /// flash one.
 pub(crate) const SLOW_SEND_AFTER: Duration = Duration::from_millis(500);
 
-/// One message the server has not taken yet.
+/// One generated message the server has not taken yet.
 #[derive(Clone, Debug)]
-struct PendingSend {
+struct GeneratedSend {
     id: u64,
     thread_id: String,
     text: String,
     attachment_count: usize,
-    /// The send outlasted [`SLOW_SEND_AFTER`].
     slow: bool,
 }
 
-/// A message that came back to the composer after a send with no answer, and the ids it went
-/// with.
-#[derive(Clone, Debug)]
-struct Unsent {
-    text: String,
-    attachments: Vec<ChatAttachment>,
-    ids: MessageIds,
-}
-
-/// How a send ended.
+/// How a generated send ended.
 #[derive(Debug)]
 pub(crate) enum SendOutcome {
-    /// The server took the message.
     Sent,
-    /// The server answered with a refusal, so the message did not land.
-    Refused(String),
-    /// No answer: the connection went away or [`SEND_TIMEOUT`] passed. The message may have
-    /// landed.
-    NoAnswer(String),
+    Failed(String),
 }
 
 impl SendOutcome {
     fn of(result: Result<serde_json::Value, ClientError>) -> Self {
         match result {
             Ok(_) => Self::Sent,
-            Err(err @ (ClientError::Connection(_) | ClientError::Closed)) => {
-                Self::NoAnswer(format!(
-                    "Send failed: {}",
-                    crate::commands::format_client_error(&err)
-                ))
-            }
-            Err(err) => Self::Refused(format!(
+            Err(err) => Self::Failed(format!(
                 "Send failed: {}",
                 crate::commands::format_client_error(&err)
             )),
         }
     }
-
-    fn timed_out() -> Self {
-        Self::NoAnswer(format!(
-            "No answer from the server in {}s. Send again to retry.",
-            SEND_TIMEOUT.as_secs()
-        ))
-    }
 }
 
-/// The app's sends in flight, and the returned drafts whose ids a resend reuses.
+/// The app's messages on their way: the device outbox and the generated sends in flight.
 #[derive(Debug, Default)]
 pub(crate) struct PendingSends {
     next_id: u64,
-    sends: Vec<PendingSend>,
-    /// By thread id.
-    unsent: HashMap<String, Unsent>,
+    generated: Vec<GeneratedSend>,
+    /// The device database the outbox lives in; `None` keeps it in memory (tests, the demo).
+    path: Option<PathBuf>,
+    /// The open outbox and the account it was opened for.
+    store: Option<Outbox>,
+    /// The outbox's entries for the current account, in send order, as last read.
+    entries: Vec<OutboxEntry>,
+    /// The entries this process is dispatching now.
+    delivering: HashSet<String>,
+    /// When the scheduled retry wake fires (Unix ms), if one is scheduled.
+    wake_at: Option<i64>,
+    /// The account whose outbox would not open; only a send tries it again.
+    failed_account: Option<String>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The outbox's network side: the thread's connection.
+struct Wire(Connection);
+
+impl conn_cache::Transport for Wire {
+    fn dispatch(
+        &self,
+        command: conn_contract::OrchestrationV2Command,
+    ) -> impl std::future::Future<Output = Result<serde_json::Value, ClientError>> + Send {
+        let connection = self.0.clone();
+        async move { connection.dispatch_command(command).await }
+    }
+
+    fn upload(
+        &self,
+        _file: &OutboxFile,
+    ) -> impl std::future::Future<Output = Result<ChatAttachment, conn_cache::UploadFailure>> + Send
+    {
+        // The desktop composer uploads files before Send: every saved file is already uploaded.
+        std::future::ready(Err(conn_cache::UploadFailure::Unavailable(
+            "this file was not uploaded".to_owned(),
+        )))
+    }
 }
 
 impl PendingSends {
-    /// The ids for sending `text` and `attachments` to `thread_id`: the returned draft's when
-    /// they are its message unchanged, else new ones. Either way the returned draft is used up.
-    pub(crate) fn ids_for(
-        &mut self,
-        thread_id: &str,
-        text: &str,
-        attachments: &[ChatAttachment],
-    ) -> MessageIds {
-        match self.unsent.remove(thread_id) {
-            Some(unsent) if unsent.text == text && unsent.attachments == attachments => unsent.ids,
-            _ => MessageIds::new(),
+    /// The outbox in the device database at `path` (in memory without one).
+    pub(crate) fn with_path(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            ..Self::default()
         }
     }
 
-    /// Records a send that is on its way and returns its id.
-    pub(crate) fn start(&mut self, thread_id: &str, text: &str, attachment_count: usize) -> u64 {
+    /// Keeps the outbox in the device database at `path`.
+    pub(crate) fn set_path(&mut self, path: Option<PathBuf>) {
+        if self.path != path {
+            self.path = path;
+            self.store = None;
+            self.entries.clear();
+        }
+    }
+
+    /// The outbox of `account`, opened (and recovered after a restart) on first use. An entry the
+    /// previous process left mid-send goes again with its ids.
+    fn store(&mut self, account: &str) -> Result<Outbox, String> {
+        if let Some(store) = &self.store
+            && store.scope().account == account
+        {
+            return Ok(store.clone());
+        }
+        let path = self
+            .path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(":memory:"));
+        // Another account's messages are not this one's to show or send.
+        self.store = None;
+        self.entries.clear();
+        let opened = (|| {
+            if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
+                std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+            }
+            let scope = OutboxScope::new(account, "");
+            crate::live::RT.block_on(async move {
+                let store = Outbox::open(&path, scope)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                store.recover().await.map_err(|err| err.to_string())?;
+                Ok::<_, String>(store)
+            })
+        })();
+        let store = match opened {
+            Ok(store) => store,
+            Err(err) => {
+                eprintln!("outbox: the device database would not open: {err}");
+                self.failed_account = Some(account.to_owned());
+                return Err(format!("Could not save the message on this device: {err}"));
+            }
+        };
+        self.failed_account = None;
+        self.store = Some(store.clone());
+        self.delivering.clear();
+        self.entries = crate::live::RT
+            .block_on(store.list_account())
+            .unwrap_or_default();
+        Ok(store)
+    }
+
+    /// Opens `account`'s outbox unless it is open or would not open last time.
+    fn ensure(&mut self, account: &str) {
+        let open = self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.scope().account == account);
+        if !open && self.failed_account.as_deref() != Some(account) {
+            let _ = self.store(account);
+        } else if !open {
+            self.store = None;
+            self.entries.clear();
+        }
+    }
+
+    /// Reads the current account's entries again.
+    fn reload(&mut self) {
+        if let Some(store) = &self.store {
+            match crate::live::RT.block_on(store.list_account()) {
+                Ok(entries) => self.entries = entries,
+                Err(err) => eprintln!("outbox: read failed: {err}"),
+            }
+        }
+    }
+
+    /// The entries for `thread_id` on `environment`, in send order.
+    fn thread_entries<'a>(
+        &'a self,
+        environment: &'a str,
+        thread_id: &'a str,
+    ) -> impl Iterator<Item = &'a OutboxEntry> + 'a {
+        self.entries
+            .iter()
+            .filter(move |e| e.thread_id == thread_id && e.scope.environment == environment)
+    }
+
+    /// The rows the tray shows for `thread_id` on `environment`, oldest first. A message saved a
+    /// moment ago on a live connection shows only after [`SLOW_SEND_AFTER`].
+    pub(crate) fn rows(
+        &self,
+        environment: Option<&str>,
+        thread_id: &str,
+        connected: bool,
+        now: i64,
+    ) -> Vec<PendingSendRow> {
+        let slow_ms = i64::try_from(SLOW_SEND_AFTER.as_millis()).unwrap_or(500);
+        let mut rows: Vec<PendingSendRow> = environment
+            .map(|env| self.thread_entries(env, thread_id).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|entry| {
+                let state = match entry.state {
+                    OutboxState::Pending | OutboxState::Sending if !connected => {
+                        PendingSendState::Waiting
+                    }
+                    OutboxState::Retrying if !connected => PendingSendState::Waiting,
+                    OutboxState::Pending | OutboxState::Sending => {
+                        if now - entry.created_at < slow_ms {
+                            return None;
+                        }
+                        PendingSendState::Sending
+                    }
+                    OutboxState::Retrying => PendingSendState::Retrying,
+                    OutboxState::Accepted => PendingSendState::Accepted,
+                    OutboxState::Rejected => PendingSendState::Failed,
+                };
+                let attachments: Vec<ChatAttachment> = entry
+                    .files
+                    .iter()
+                    .filter_map(|file| match file {
+                        OutboxFile::Uploaded { attachment } => {
+                            conn_contract::from_json(attachment.clone()).ok()
+                        }
+                        OutboxFile::Local { .. } => None,
+                    })
+                    .collect();
+                Some(PendingSendRow {
+                    key: entry.message_id.clone(),
+                    preview: crate::chat::queue_preview(&entry.text, entry.files.len()),
+                    state,
+                    detail: entry.error.clone(),
+                    editable: entry.editable() && !self.delivering.contains(&entry.message_id),
+                    text: entry.text.clone(),
+                    attachments,
+                })
+            })
+            .collect();
+        rows.extend(
+            self.generated
+                .iter()
+                .filter(|send| send.thread_id == thread_id && (send.slow || !connected))
+                .map(|send| {
+                    PendingSendRow::new(send.id, &send.text, send.attachment_count, !connected)
+                }),
+        );
+        rows
+    }
+
+    /// Records a generated send that is on its way and returns its id.
+    fn start_generated(&mut self, thread_id: &str, text: &str, attachment_count: usize) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
-        self.sends.push(PendingSend {
+        self.generated.push(GeneratedSend {
             id: self.next_id,
             thread_id: thread_id.to_owned(),
             text: text.to_owned(),
@@ -123,9 +285,8 @@ impl PendingSends {
         self.next_id
     }
 
-    /// Marks send `id` as slow. Returns whether it is still on its way.
-    pub(crate) fn mark_slow(&mut self, id: u64) -> bool {
-        self.sends
+    fn mark_slow(&mut self, id: u64) -> bool {
+        self.generated
             .iter_mut()
             .find(|send| send.id == id)
             .is_some_and(|send| {
@@ -134,48 +295,33 @@ impl PendingSends {
             })
     }
 
-    /// Drops send `id` once it ended. Returns whether it was there.
-    pub(crate) fn finish(&mut self, id: u64) -> bool {
-        let before = self.sends.len();
-        self.sends.retain(|send| send.id != id);
-        self.sends.len() != before
+    fn finish_generated(&mut self, id: u64) {
+        self.generated.retain(|send| send.id != id);
     }
 
-    /// Keeps the ids of a message that went back to the composer after a send with no answer.
-    pub(crate) fn remember_unsent(
-        &mut self,
-        thread_id: &str,
-        text: String,
-        attachments: Vec<ChatAttachment>,
-        ids: MessageIds,
-    ) {
-        self.unsent.insert(
-            thread_id.to_owned(),
-            Unsent {
-                text,
-                attachments,
-                ids,
-            },
-        );
-    }
-
-    /// The rows the tray shows for `thread_id`, oldest first. A send shows at once while the
-    /// thread's server is away (`connected` false), else once it is slow.
-    pub(crate) fn rows(&self, thread_id: &str, connected: bool) -> Vec<PendingSendRow> {
-        self.sends
-            .iter()
-            .filter(|send| send.thread_id == thread_id && (send.slow || !connected))
-            .map(|send| PendingSendRow::new(send.id, &send.text, send.attachment_count, !connected))
-            .collect()
+    /// Messages not yet acknowledged or shown back by the server, over every thread.
+    #[cfg(test)]
+    pub(crate) fn in_flight_for_test(&self) -> usize {
+        self.generated.len()
+            + self
+                .entries
+                .iter()
+                .filter(|e| e.state != OutboxState::Accepted)
+                .count()
     }
 
     #[cfg(test)]
-    pub(crate) fn in_flight_for_test(&self) -> usize {
-        self.sends.len()
+    pub(crate) fn entries_for_test(&self) -> Vec<OutboxEntry> {
+        self.entries.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store_for_test(&self) -> Option<Outbox> {
+        self.store.clone()
     }
 }
 
-/// Who wrote a message: a failed send returns only a typed one to the composer.
+/// Who wrote a message: only a typed one is kept on the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SendOrigin {
     /// Typed in the composer.
@@ -184,37 +330,309 @@ pub(super) enum SendOrigin {
     Generated,
 }
 
-/// One message send: what it carries, where it goes and with which ids.
-pub(super) struct Outgoing {
-    pub(super) connection: Connection,
-    pub(super) thread_id: String,
-    pub(super) text: String,
-    pub(super) attachments: Vec<ChatAttachment>,
-    pub(super) ids: MessageIds,
-    pub(super) command: conn_contract::OrchestrationV2Command,
-    pub(super) window: Option<gpui_kit::AnyWindowHandle>,
-    pub(super) origin: SendOrigin,
-}
-
 impl ConnApp {
-    /// Shows the selected thread's sends that are still on their way.
+    /// Whose outbox is in use: the Orbit server this app is paired through, else the direct
+    /// server. Another pairing never sees or sends these messages.
+    pub(super) fn outbox_account(&self) -> String {
+        match (&self.orbit.active_server_id, &self.server_url) {
+            (Some(id), _) => format!("orbit:{id}"),
+            (None, Some(url)) => format!("direct:{url}"),
+            (None, None) => "none".to_owned(),
+        }
+    }
+
+    /// Saves a typed message to `thread_id` in the outbox and starts its delivery. Returns the
+    /// saved entry, or the error when it could not be saved: then nothing is sent and the caller
+    /// keeps the draft.
+    pub(super) fn enqueue_send(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+        attachments: &[ChatAttachment],
+        dispatch: crate::chat::SendDispatch,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<OutboxEntry, String> {
+        let Some(environment) = self.thread_env(thread_id).map(str::to_owned) else {
+            return Err("This thread's server is not known.".to_owned());
+        };
+        let account = self.outbox_account();
+        let store = self.sends.store(&account)?;
+        let message = NewMessage {
+            thread_id: thread_id.to_owned(),
+            text: text.to_owned(),
+            files: attachments
+                .iter()
+                .map(|attachment| OutboxFile::Uploaded {
+                    attachment: conn_contract::to_json(attachment),
+                })
+                .collect(),
+            intent: match dispatch {
+                crate::chat::SendDispatch::Auto => SendIntent::Auto,
+                crate::chat::SendDispatch::Queue => SendIntent::Queue,
+                crate::chat::SendDispatch::Steer => SendIntent::Steer,
+            },
+            ids: None,
+        };
+        let scoped = store.for_scope(OutboxScope::new(account, environment));
+        let entry = crate::live::RT
+            .block_on(scoped.enqueue(message))
+            .map_err(|err| format!("Could not save the message on this device: {err}"))?;
+        self.sends.entries.push(entry.clone());
+        // A row for it shows once the send is slow; wake then to draw it.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SLOW_SEND_AFTER).await;
+            let _ = this.update(cx, |app, cx| app.sync_pending_sends(cx));
+        })
+        .detach();
+        self.pump_outbox(cx);
+        self.sync_pending_sends(cx);
+        Ok(entry)
+    }
+
+    /// Shows the selected thread's messages on their way, removes the ones its rows now show,
+    /// and sends what can go.
     pub(super) fn sync_pending_sends(&mut self, cx: &mut Context<'_, Self>) {
+        let account = self.outbox_account();
+        self.sends.ensure(&account);
+        self.reconcile_outbox();
+        self.pump_outbox(cx);
         let rows = match self.layout.selected_thread_id.as_deref() {
-            Some(thread_id) if self.draft.is_none() => {
-                self.sends.rows(thread_id, self.thread_connected(thread_id))
-            }
+            Some(thread_id) if self.draft.is_none() => self.sends.rows(
+                self.thread_env(thread_id),
+                thread_id,
+                self.thread_connected(thread_id),
+                now_ms(),
+            ),
             _ => Vec::new(),
         };
         self.chat
             .update(cx, |chat, cx| chat.set_pending_sends(rows, cx));
     }
 
-    /// Sends `send` and waits for the server, at most [`SEND_TIMEOUT`]. Meanwhile the tray shows
-    /// it; a failed send puts the message back in the composer.
-    pub(super) fn run_send(&mut self, send: Outgoing, cx: &mut Context<'_, Self>) {
-        let pending = self
+    /// Ends the entries whose message the thread in memory already shows, in whatever state:
+    /// the row can come before the dispatch's answer.
+    fn reconcile_outbox(&mut self) {
+        let Some(store) = self.sends.store.clone() else {
+            return;
+        };
+        let mut threads: Vec<(String, String)> = self
             .sends
-            .start(&send.thread_id, &send.text, send.attachments.len());
+            .entries
+            .iter()
+            .map(|e| (e.scope.environment.clone(), e.thread_id.clone()))
+            .collect();
+        threads.dedup();
+        let mut changed = false;
+        for (environment, thread_id) in threads {
+            if self.thread_env(&thread_id) != Some(environment.as_str()) {
+                continue;
+            }
+            let Some(thread) = self.thread(&thread_id) else {
+                continue;
+            };
+            let pending: Vec<OutboxEntry> = self
+                .sends
+                .thread_entries(&environment, &thread_id)
+                .cloned()
+                .collect();
+            let seen = conn_cache::seen_message_ids(&thread.entries, &pending);
+            if seen.is_empty() {
+                continue;
+            }
+            let scoped = store.for_scope(OutboxScope::new(
+                store.scope().account.clone(),
+                environment.clone(),
+            ));
+            if let Err(err) =
+                crate::live::RT.block_on(scoped.reconcile(&thread_id, seen.iter().map(String::as_str)))
+            {
+                eprintln!("outbox: reconcile failed: {err}");
+            }
+            changed = true;
+        }
+        if changed {
+            self.sends.reload();
+        }
+    }
+
+    /// Starts the delivery of each thread's next message that can go now: its server is
+    /// connected, it is this environment's thread, and it is pending or due to retry. Schedules a
+    /// wake for the next retry.
+    pub(super) fn pump_outbox(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(store) = self.sends.store.clone() else {
+            return;
+        };
+        if store.scope().account != self.outbox_account() {
+            // Another pairing: its messages stay on the device and never go here.
+            return;
+        }
+        let now = now_ms();
+        let mut heads: Vec<OutboxEntry> = Vec::new();
+        let mut seen = HashSet::new();
+        for entry in &self.sends.entries {
+            if entry.state == OutboxState::Accepted {
+                continue;
+            }
+            if seen.insert((entry.scope.environment.clone(), entry.thread_id.clone())) {
+                heads.push(entry.clone());
+            }
+        }
+        let mut next_wake: Option<i64> = None;
+        for head in heads {
+            if self.sends.delivering.contains(&head.message_id) {
+                continue;
+            }
+            let due = match head.state {
+                OutboxState::Pending => true,
+                OutboxState::Retrying if head.retry_at <= now => true,
+                OutboxState::Retrying => {
+                    next_wake = Some(next_wake.map_or(head.retry_at, |at| at.min(head.retry_at)));
+                    false
+                }
+                _ => false,
+            };
+            if !due
+                || self.thread_env(&head.thread_id) != Some(head.scope.environment.as_str())
+                || !self.thread_connected(&head.thread_id)
+            {
+                continue;
+            }
+            let Some(connection) = self.connection_for_thread(&head.thread_id) else {
+                continue;
+            };
+            let thread = self.thread(&head.thread_id);
+            let turn = conn_cache::TurnState {
+                working: thread.is_some_and(|t| t.working),
+                active_run_id: thread.and_then(|t| t.active_run_id().map(str::to_owned)),
+            };
+            self.sends.delivering.insert(head.message_id.clone());
+            let scoped = store.for_scope(head.scope.clone());
+            let message_id = head.message_id.clone();
+            let thread_id = head.thread_id.clone();
+            let task = crate::live::RT.spawn(async move {
+                conn_cache::deliver(&scoped, &message_id, &turn, &Wire(connection), SEND_TIMEOUT)
+                    .await
+                    .map_err(|err| err.to_string())
+            });
+            let message_id = head.message_id.clone();
+            cx.spawn(async move |this, cx| {
+                let settled = task.await.map_err(|err| err.to_string()).and_then(|r| r);
+                let _ = this.update(cx, |app, cx| {
+                    app.sends.delivering.remove(&message_id);
+                    match &settled {
+                        Ok(Some(entry)) if entry.state == OutboxState::Rejected => {
+                            if app.layout.selected_thread_id.as_deref() == Some(thread_id.as_str())
+                            {
+                                let detail = entry.error.clone().unwrap_or_default();
+                                app.chat.update(cx, |chat, cx| {
+                                    chat.set_error(Some(format!("Message not sent. {detail}")), cx);
+                                });
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => eprintln!("outbox: delivery failed: {err}"),
+                    }
+                    app.sends.reload();
+                    app.sync_pending_sends(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        if let Some(at) = next_wake
+            && self.sends.wake_at.is_none_or(|scheduled| at < scheduled)
+        {
+            self.sends.wake_at = Some(at);
+            let wait = Duration::from_millis(u64::try_from((at - now).max(0)).unwrap_or(0));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.sends.wake_at = None;
+                    app.sync_pending_sends(cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Saves an edit of a message still on this device. It keeps its place; a refused one
+    /// becomes a new message.
+    pub(super) fn edit_local_send(
+        &mut self,
+        message_id: &str,
+        text: &str,
+        attachments: Option<&[ChatAttachment]>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let result = self.with_entry_scope(message_id, |scoped| {
+            let files: Option<Vec<OutboxFile>> = attachments.map(|attachments| {
+                attachments
+                    .iter()
+                    .map(|a| OutboxFile::Uploaded {
+                        attachment: conn_contract::to_json(a),
+                    })
+                    .collect()
+            });
+            crate::live::RT
+                .block_on(scoped.edit(message_id, text, files.as_deref()))
+                .map(|_| ())
+        });
+        self.after_local_change(result, "Could not update the message", cx);
+    }
+
+    /// Withdraws a message still on this device: it will never be sent.
+    pub(super) fn cancel_local_send(&mut self, message_id: &str, cx: &mut Context<'_, Self>) {
+        let result = self.with_entry_scope(message_id, |scoped| {
+            crate::live::RT.block_on(scoped.cancel(message_id)).map(|_| ())
+        });
+        self.after_local_change(result, "Could not remove the message", cx);
+    }
+
+    fn with_entry_scope(
+        &mut self,
+        message_id: &str,
+        change: impl FnOnce(&Outbox) -> Result<(), conn_cache::OutboxError>,
+    ) -> Result<(), String> {
+        if self.sends.delivering.contains(message_id) {
+            return Err(conn_cache::OutboxError::InFlight.to_string());
+        }
+        let store = self.sends.store.clone().ok_or("The outbox is not open.")?;
+        let scope = self
+            .sends
+            .entries
+            .iter()
+            .find(|e| e.message_id == message_id)
+            .map(|e| e.scope.clone())
+            .ok_or_else(|| conn_cache::OutboxError::Missing.to_string())?;
+        change(&store.for_scope(scope)).map_err(|err| err.to_string())
+    }
+
+    fn after_local_change(
+        &mut self,
+        result: Result<(), String>,
+        what: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Err(err) = result {
+            self.chat
+                .update(cx, |chat, cx| chat.set_error(Some(format!("{what}: {err}")), cx));
+        }
+        self.sends.reload();
+        self.sync_pending_sends(cx);
+        cx.notify();
+    }
+
+    /// Opens the outbox for the current account and sends what can go, as a start does.
+    #[cfg(test)]
+    pub(crate) fn open_outbox_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.sync_pending_sends(cx);
+    }
+
+    /// Sends a generated message once, at most [`SEND_TIMEOUT`]; a failure shows an error.
+    pub(super) fn run_generated_send(&mut self, send: GeneratedOutgoing, cx: &mut Context<'_, Self>) {
+        let pending =
+            self.sends
+                .start_generated(&send.thread_id, &send.text, send.attachment_count);
         self.sync_pending_sends(cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SLOW_SEND_AFTER).await;
@@ -225,77 +643,35 @@ impl ConnApp {
             });
         })
         .detach();
-
         let generation = self.connection_gen;
         cx.spawn(async move |this, cx| {
-            let Outgoing {
+            let GeneratedOutgoing {
                 connection,
                 thread_id,
-                text,
-                attachments,
-                ids,
                 command,
-                window,
-                origin,
+                ..
             } = send;
             let dispatch = std::pin::pin!(connection.dispatch_command(command));
             let timeout = std::pin::pin!(cx.background_executor().timer(SEND_TIMEOUT));
-            // Dropping the dispatch on a timeout closes its reply, so conn-client does not send
-            // it again later.
             let outcome = match futures::future::select(dispatch, timeout).await {
                 Either::Left((result, _)) => SendOutcome::of(result),
-                Either::Right(_) => SendOutcome::timed_out(),
+                Either::Right(_) => SendOutcome::Failed(format!(
+                    "No answer from the server in {}s.",
+                    SEND_TIMEOUT.as_secs()
+                )),
             };
             let _ = this.update(cx, |app, cx| {
-                app.sends.finish(pending);
+                app.sends.finish_generated(pending);
                 app.sync_pending_sends(cx);
-                let (message, keep_ids) = match outcome {
-                    SendOutcome::Sent => return,
-                    SendOutcome::Refused(message) => (message, false),
-                    SendOutcome::NoAnswer(message) => (message, true),
+                let SendOutcome::Failed(message) = outcome else {
+                    return;
                 };
                 eprintln!("send: dispatchCommand failed: {message}");
-                if app.connection_gen != generation {
-                    return;
-                }
-                if origin == SendOrigin::Generated {
-                    // Nobody typed it, so it stays out of the thread's composer draft and its
-                    // retry ids.
-                    if app.layout.selected_thread_id.as_deref() == Some(thread_id.as_str()) {
-                        app.chat
-                            .update(cx, |chat, cx| chat.set_error(Some(message), cx));
-                    }
-                    cx.notify();
-                    return;
-                }
-                if keep_ids {
-                    app.sends
-                        .remember_unsent(&thread_id, text.clone(), attachments.clone(), ids);
-                }
-                if app.layout.selected_thread_id.as_deref() == Some(thread_id.as_str()) {
+                if app.connection_gen == generation
+                    && app.layout.selected_thread_id.as_deref() == Some(thread_id.as_str())
+                {
                     app.chat
                         .update(cx, |chat, cx| chat.set_error(Some(message), cx));
-                }
-                let chat = app.chat.clone();
-                let returned = window.and_then(|window| {
-                    window
-                        .update(cx, |_, window, cx| {
-                            chat.update(cx, |chat, cx| {
-                                chat.return_unsent(
-                                    &thread_id,
-                                    text.clone(),
-                                    attachments.clone(),
-                                    Some(window),
-                                    cx,
-                                );
-                            });
-                        })
-                        .ok()
-                });
-                if returned.is_none() {
-                    app.chat.update(cx, |chat, cx| {
-                        chat.return_unsent(&thread_id, text, attachments, None, cx);
-                    });
                 }
                 cx.notify();
             });
@@ -304,95 +680,84 @@ impl ConnApp {
     }
 }
 
+/// One generated message send.
+pub(super) struct GeneratedOutgoing {
+    pub(super) connection: Connection,
+    pub(super) thread_id: String,
+    pub(super) text: String,
+    pub(super) attachment_count: usize,
+    pub(super) command: conn_contract::OrchestrationV2Command,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn file(id: &str) -> ChatAttachment {
-        conn_contract::from_json(serde_json::json!({
-            "type": "file", "id": id, "name": "a.txt", "mimeType": "text/plain", "sizeBytes": 1,
-        }))
-        .expect("a file attachment")
-    }
-
-    fn returned(sends: &mut PendingSends) -> MessageIds {
-        let ids = MessageIds::new();
-        sends.remember_unsent("t-1", "hello".to_owned(), vec![file("a")], ids.clone());
-        ids
-    }
-
-    #[test]
-    fn an_unchanged_resend_reuses_the_ids_once() {
-        let mut sends = PendingSends::default();
-        let ids = returned(&mut sends);
-        assert_eq!(sends.ids_for("t-1", "hello", &[file("a")]), ids);
-        assert_ne!(
-            sends.ids_for("t-1", "hello", &[file("a")]),
-            ids,
-            "the returned draft is used up"
-        );
-    }
-
-    #[test]
-    fn an_edited_resend_gets_new_ids() {
-        for (text, attachments) in [
-            ("hello!", vec![file("a")]),
-            ("hello", vec![]),
-            ("hello", vec![file("b")]),
-            ("hello", vec![file("a"), file("b")]),
-        ] {
-            let mut sends = PendingSends::default();
-            let ids = returned(&mut sends);
-            assert_ne!(
-                sends.ids_for("t-1", text, &attachments),
-                ids,
-                "{text} {attachments:?}"
-            );
+    fn entry(state: OutboxState, created_at: i64) -> OutboxEntry {
+        OutboxEntry {
+            position: 1,
+            scope: OutboxScope::new("a", "env"),
+            thread_id: "t-1".to_owned(),
+            command_id: "c".to_owned(),
+            message_id: "m".to_owned(),
+            text: "hello".to_owned(),
+            files: Vec::new(),
+            intent: SendIntent::Auto,
+            state,
+            dispatched: state != OutboxState::Pending,
+            attempts: 0,
+            error: (state == OutboxState::Rejected).then(|| "refused".to_owned()),
+            retry_at: 0,
+            created_at,
+            updated_at: created_at,
         }
-        let mut sends = PendingSends::default();
-        let ids = returned(&mut sends);
-        assert_ne!(
-            sends.ids_for("t-2", "hello", &[file("a")]),
-            ids,
-            "another thread's draft"
-        );
+    }
+
+    fn sends(entries: Vec<OutboxEntry>) -> PendingSends {
+        PendingSends {
+            entries,
+            ..PendingSends::default()
+        }
     }
 
     #[test]
-    fn a_send_shows_at_once_offline_and_after_a_moment_online() {
-        let mut sends = PendingSends::default();
-        let id = sends.start("t-1", "hello", 0);
-        assert!(sends.rows("t-1", true).is_empty());
-        let offline = sends.rows("t-1", false);
+    fn a_saved_send_shows_at_once_offline_and_after_a_moment_online() {
+        let sends = sends(vec![entry(OutboxState::Pending, 1_000)]);
+        assert!(sends.rows(Some("env"), "t-1", true, 1_100).is_empty());
+        let offline = sends.rows(Some("env"), "t-1", false, 1_100);
         assert_eq!(offline.len(), 1);
         assert_eq!(offline[0].status(), "Waiting for connection");
-        assert!(sends.rows("t-2", false).is_empty(), "only its own thread");
-
-        assert!(sends.mark_slow(id));
-        assert_eq!(sends.rows("t-1", true)[0].status(), "Sending…");
-        assert!(sends.finish(id));
-        assert!(!sends.mark_slow(id), "a finished send stays gone");
-        assert!(sends.rows("t-1", false).is_empty());
+        assert!(offline[0].editable);
+        assert_eq!(
+            sends.rows(Some("env"), "t-1", true, 1_600)[0].status(),
+            "Sending…"
+        );
+        assert!(sends.rows(Some("env"), "t-2", false, 1_100).is_empty());
+        assert!(
+            sends.rows(Some("other"), "t-1", false, 1_100).is_empty(),
+            "another environment's thread of the same id"
+        );
     }
 
     #[test]
-    fn only_a_send_without_an_answer_keeps_its_ids() {
-        assert!(matches!(
-            SendOutcome::of(Err(ClientError::Connection("connection closed".into()))),
-            SendOutcome::NoAnswer(_)
-        ));
-        assert!(matches!(
-            SendOutcome::of(Err(ClientError::Closed)),
-            SendOutcome::NoAnswer(_)
-        ));
-        // A refusal is kept in the server's receipt, so the same id would be refused again.
-        assert!(matches!(
-            SendOutcome::of(Err(ClientError::Rpc(serde_json::json!("refused")))),
-            SendOutcome::Refused(_)
-        ));
-        assert!(matches!(
-            SendOutcome::of(Ok(serde_json::json!({}))),
-            SendOutcome::Sent
-        ));
+    fn each_state_reads_as_its_own_status_and_only_unsent_ones_can_change() {
+        for (state, status, editable) in [
+            (OutboxState::Retrying, "Retrying…", false),
+            (OutboxState::Accepted, "Queued", false),
+            (OutboxState::Rejected, "Not sent", true),
+        ] {
+            let rows = sends(vec![entry(state, 0)]).rows(Some("env"), "t-1", true, 10_000);
+            assert_eq!(rows[0].status(), status, "{state:?}");
+            assert_eq!(rows[0].editable, editable, "{state:?}");
+        }
+        let failed = sends(vec![entry(OutboxState::Rejected, 0)]).rows(Some("env"), "t-1", true, 0);
+        assert_eq!(failed[0].detail.as_deref(), Some("refused"));
+    }
+
+    #[test]
+    fn a_message_being_dispatched_cannot_be_edited() {
+        let mut sends = sends(vec![entry(OutboxState::Pending, 0)]);
+        sends.delivering.insert("m".to_owned());
+        assert!(!sends.rows(Some("env"), "t-1", false, 0)[0].editable);
     }
 }

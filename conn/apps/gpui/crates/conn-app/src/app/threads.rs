@@ -97,6 +97,11 @@ impl Threads {
         }
     }
 
+    /// The device database, where the outbox lives too.
+    pub(super) fn db_path(&self) -> Option<PathBuf> {
+        self.db.clone()
+    }
+
     /// Ends every engine and plain subscription, keeping where the database lives.
     pub(super) fn reset(&mut self) {
         *self = Self {

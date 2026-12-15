@@ -29,6 +29,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, anchored, div, px,
 };
 
+use conn_contract::ChatAttachment;
+
 use super::{ChatEvent, ChatView, icons};
 use crate::a11y::ConnA11yExt as _;
 use crate::panels::chrome::ConnTooltipExt as _;
@@ -164,7 +166,7 @@ pub(super) fn step_slot(index: usize, total: usize, step: i8) -> Option<usize> {
 
 /// A row's one-line text: whitespace folded, or a stand-in when it only carries attachments.
 #[must_use]
-fn preview_text(text: &str, attachment_count: usize) -> String {
+pub(crate) fn preview_text(text: &str, attachment_count: usize) -> String {
     let folded: String = text
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -401,36 +403,76 @@ pub(super) struct QueueRow {
     pub(super) preview: String,
 }
 
+/// Where a message on its way is, as its row says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingSendState {
+    /// Saved on this device; the thread's server is away.
+    Waiting,
+    /// Going to the server now.
+    Sending,
+    /// No answer yet: it goes again on its own, with the same ids.
+    Retrying,
+    /// The server took it; its row in the thread is on its way.
+    Accepted,
+    /// It cannot go as written: the server refused it or a file is gone.
+    Failed,
+}
+
 /// A message on its way to the server, as the tray shows it below the queued ones.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PendingSendRow {
-    /// The app's id for the send.
-    pub(crate) id: u64,
+    /// The send's key: its `messageId` for a saved message, else the app's id.
+    pub(crate) key: String,
     pub(crate) preview: String,
-    /// The thread's server is away: the message goes once it is back.
-    pub(crate) waiting: bool,
+    pub(crate) state: PendingSendState,
+    /// Why it failed or retries. Never the message text.
+    pub(crate) detail: Option<String>,
+    /// Edit and Remove apply: the server has not got it.
+    pub(crate) editable: bool,
+    /// What Edit loads into the composer.
+    pub(crate) text: String,
+    pub(crate) attachments: Vec<ChatAttachment>,
 }
 
 impl PendingSendRow {
     #[must_use]
     pub(crate) fn new(id: u64, text: &str, attachment_count: usize, waiting: bool) -> Self {
         Self {
-            id,
+            key: id.to_string(),
             preview: preview_text(text, attachment_count),
-            waiting,
+            state: if waiting {
+                PendingSendState::Waiting
+            } else {
+                PendingSendState::Sending
+            },
+            detail: None,
+            editable: false,
+            text: String::new(),
+            attachments: Vec::new(),
         }
     }
 
     /// What the row says about the send.
     #[must_use]
     pub(crate) fn status(&self) -> &'static str {
-        if self.waiting {
-            "Waiting for connection"
-        } else {
-            "Sending…"
+        match self.state {
+            PendingSendState::Waiting => "Waiting for connection",
+            PendingSendState::Sending => "Sending…",
+            PendingSendState::Retrying => "Retrying…",
+            PendingSendState::Accepted => "Queued",
+            PendingSendState::Failed => "Not sent",
         }
     }
+
+    /// The run id the composer's edit mode carries for this row (never a server run).
+    #[must_use]
+    pub(crate) fn edit_key(&self) -> String {
+        format!("{LOCAL_RUN_PREFIX}{}", self.key)
+    }
 }
+
+/// Marks a composer edit or a removal of a message still on this device, not a server run.
+pub(crate) const LOCAL_RUN_PREFIX: &str = "local:";
 
 /// The tray's fill as a colour: the composer's fill, a little darker so the two read apart in
 /// light and dark themes.
@@ -1036,7 +1078,7 @@ impl ChatView {
                 Band::Queued(index, row) => {
                     self.render_queue_row(index, total, row, top, drop_slot, cx)
                 }
-                Band::Pending(index, row) => self.render_pending_send_row(index, row, top),
+                Band::Pending(index, row) => self.render_pending_send_row(index, row, top, cx),
             });
         }
         // Open, the rows start scrolled to the end, so the first in line sits at the composer,
@@ -1117,21 +1159,107 @@ impl ChatView {
         Some(pile.child(tray).into_any_element())
     }
 
-    /// A message on its way: a turning arc, its text, and whether it waits for the connection.
-    /// It has no actions: the server does not have it yet. `top` is the pile's top row.
-    fn render_pending_send_row(&self, index: usize, row: &PendingSendRow, top: bool) -> AnyElement {
+    /// A message on its way: a turning arc (or an error mark), its text and its state. While the
+    /// server has not got it, Edit loads it into the composer and Remove withdraws it. `top` is
+    /// the pile's top row.
+    fn render_pending_send_row(
+        &self,
+        index: usize,
+        row: &PendingSendRow,
+        top: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
         let tokens = &self.tokens;
+        let fg = hsla(tokens.foreground);
         let muted = hsla(tokens.muted_foreground);
+        let button_hover = hsla(button_hover_fill(tokens));
         let status = row.status();
-        let row_el = div()
-            .id(SharedString::from(format!(
-                "chat-pending-send-{index}-{}",
-                row.id
-            )))
-            .a11y_group(
-                SharedString::from(format!("chat.pending-send.{}", row.id)),
-                format!("{status}: {}", row.preview),
+        let failed = row.state == PendingSendState::Failed;
+        let key = row.key.clone();
+        let edit_key = row.edit_key();
+        let is_editing = self.editing_queued_run_id.as_deref() == Some(edit_key.as_str());
+        let a11y_label = match &row.detail {
+            Some(detail) => format!("{status}: {} ({detail})", row.preview),
+            None => format!("{status}: {}", row.preview),
+        };
+        let mark = if failed {
+            icons::icon(icons::ERROR_CIRCLE, 14.0, hsla(tokens.destructive)).into_any_element()
+        } else if row.state == PendingSendState::Accepted {
+            icons::icon(icons::REPLY_INDENT, 14.0, hsla_alpha(tokens.muted_foreground, 0.8))
+                .into_any_element()
+        } else {
+            super::spinner::TurningArc::new(12.0, hsla_alpha(tokens.muted_foreground, 0.8))
+                .into_any_element()
+        };
+        let status_el = div()
+            .id(SharedString::from(format!("chat-pending-send-status-{index}-{key}")))
+            .flex_shrink_0()
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(if failed { hsla(tokens.destructive) } else { muted })
+            .relative()
+            .top(px(-TEXT_RAISE_PX))
+            .when_some(row.detail.clone(), |el, detail| el.conn_tooltip(detail, tokens))
+            .child(status);
+        let icon_button = |element_id: String, ax_id: String, label: &'static str| {
+            div()
+                .id(SharedString::from(element_id))
+                .a11y_button(SharedString::from(ax_id), label)
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(ICON_BUTTON_PX))
+                .rounded(px(ICON_BUTTON_RADIUS_PX))
+                .text_color(muted)
+        };
+        let mut actions = div().flex().flex_row().flex_none().items_center().gap(px(2.0));
+        if row.editable && !is_editing {
+            let edit = icon_button(
+                format!("chat-pending-send-edit-{index}-{key}"),
+                format!("chat.pending-send.edit.{key}"),
+                "Edit message before it is sent",
             )
+            .cursor_pointer()
+            .hover(move |s| s.bg(button_hover).text_color(fg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener({
+                let row = row.clone();
+                move |view, _, window, cx| view.edit_pending_send(&row, window, cx)
+            }))
+            .conn_tooltip("Edit", tokens)
+            .child(icons::icon(icons::EDIT, 14.0, muted));
+            #[cfg(test)]
+            let edit = gpui_kit::TestSupportExt::test_support(edit);
+            let remove = icon_button(
+                format!("chat-pending-send-remove-{index}-{key}"),
+                format!("chat.pending-send.remove.{key}"),
+                "Remove message before it is sent",
+            )
+            .cursor_pointer()
+            .hover(move |s| s.bg(button_hover).text_color(fg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener({
+                let edit_key = edit_key.clone();
+                move |view, _, window, cx| view.remove_queued_run(&edit_key, window, cx)
+            }))
+            .conn_tooltip(if failed { "Discard" } else { "Remove" }, tokens)
+            .child(icons::icon(icons::DELETE, 14.0, muted));
+            #[cfg(test)]
+            let remove = gpui_kit::TestSupportExt::test_support(remove);
+            actions = actions.child(edit).child(remove);
+        }
+        if is_editing {
+            actions = actions.child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(muted)
+                    .child("Editing in the composer"),
+            );
+        }
+        let row_el = div()
+            .id(SharedString::from(format!("chat-pending-send-{index}-{key}")))
+            .a11y_group(SharedString::from(format!("chat.pending-send.{key}")), a11y_label)
             .flex()
             .flex_row()
             .flex_shrink_0()
@@ -1142,6 +1270,7 @@ impl ChatView {
             .pl(px(ROW_PAD_LEFT_PX))
             .pr(px(ROW_PAD_LEFT_PX))
             .when(top, |el| el.rounded_t(px(TRAY_RADIUS_PX - LINE_PX)))
+            .when(is_editing, |el| el.bg(hsla_alpha(tokens.primary, 0.12)))
             .child(
                 div()
                     .flex()
@@ -1149,10 +1278,7 @@ impl ChatView {
                     .items_center()
                     .justify_center()
                     .size(px(14.0))
-                    .child(super::spinner::TurningArc::new(
-                        12.0,
-                        hsla_alpha(tokens.muted_foreground, 0.8),
-                    )),
+                    .child(mark),
             )
             .child(
                 div()
@@ -1166,19 +1292,32 @@ impl ChatView {
                     .top(px(-TEXT_RAISE_PX))
                     .child(SharedString::from(row.preview.clone())),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(12.0))
-                    .line_height(px(16.0))
-                    .text_color(muted)
-                    .relative()
-                    .top(px(-TEXT_RAISE_PX))
-                    .child(status),
-            );
+            .child(status_el)
+            .child(actions);
         #[cfg(test)]
         let row_el = gpui_kit::TestSupportExt::test_support(row_el);
         row_el.into_any_element()
+    }
+
+    /// `Edit` on a message still on this device: loads it into the composer; saving changes it
+    /// in place in the outbox.
+    pub(super) fn edit_pending_send(
+        &mut self,
+        row: &PendingSendRow,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !row.editable {
+            return;
+        }
+        self.begin_edit_queued(
+            format!("pending-send:{}", row.key),
+            row.edit_key(),
+            row.text.clone(),
+            row.attachments.clone(),
+            window,
+            cx,
+        );
     }
 
     fn render_queue_row(

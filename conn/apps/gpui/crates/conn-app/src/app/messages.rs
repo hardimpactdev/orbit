@@ -94,26 +94,67 @@ impl ConnApp {
         send_window: Option<gpui_kit::AnyWindowHandle>,
         cx: &mut Context<'_, Self>,
     ) {
+        if origin == send_pending::SendOrigin::Typed {
+            // Saved on the device first; only a saved message leaves the composer for good.
+            match self.enqueue_send(&thread_id, &text, &attachments, dispatch, cx) {
+                Ok(entry) => {
+                    self.chat.update(cx, |chat, cx| {
+                        chat.set_error(None, cx);
+                        // Its pictures paint from what went up, not a download, once the
+                        // server echoes it.
+                        chat.note_sent_message(&entry.message_id, &attachments, cx);
+                    });
+                }
+                Err(message) => {
+                    eprintln!("send: the outbox did not save the message");
+                    self.chat
+                        .update(cx, |chat, cx| chat.set_error(Some(message), cx));
+                    // Back to the composer, once the window that sent it is free again.
+                    cx.spawn(async move |this, cx| {
+                        let _ = this.update(cx, |app, cx| {
+                            let chat = app.chat.clone();
+                            let returned = send_window.and_then(|window| {
+                                window
+                                    .update(cx, |_, window, cx| {
+                                        chat.update(cx, |chat, cx| {
+                                            chat.return_unsent(
+                                                &thread_id,
+                                                text.clone(),
+                                                attachments.clone(),
+                                                Some(window),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .ok()
+                            });
+                            if returned.is_none() {
+                                app.chat.update(cx, |chat, cx| {
+                                    chat.return_unsent(&thread_id, text, attachments, None, cx);
+                                });
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            let _ = connection;
+            return;
+        }
         let thread = self.thread(&thread_id);
         let working = thread.is_some_and(|t| t.working);
-        // Steer the running turn when asked (`steer_active`); otherwise queue after it.
         let steer_target = if working && dispatch == crate::chat::SendDispatch::Steer {
             thread.and_then(|t| t.active_run_id().map(str::to_owned))
         } else {
             None
         };
-        // An unchanged resend of a message that came back without an answer keeps its ids.
-        let ids = match origin {
-            send_pending::SendOrigin::Typed => self.sends.ids_for(&thread_id, &text, &attachments),
-            send_pending::SendOrigin::Generated => conn_client::commands::MessageIds::new(),
-        };
-        let command = match crate::commands::send_message_with_ids(
+        let command = match crate::commands::send_message(
             &thread_id,
             &text,
             &attachments,
             working,
             steer_target.as_deref(),
-            &ids,
         ) {
             Ok(command) => command,
             Err(e) => {
@@ -124,21 +165,14 @@ impl ConnApp {
                 return;
             }
         };
-        self.chat.update(cx, |chat, cx| {
-            chat.set_error(None, cx);
-            // Its pictures paint from what went up, not a download, once the server echoes it.
-            chat.note_sent_message(&ids.message_id, &attachments, cx);
-        });
-        self.run_send(
-            send_pending::Outgoing {
+        self.chat.update(cx, |chat, cx| chat.set_error(None, cx));
+        self.run_generated_send(
+            send_pending::GeneratedOutgoing {
                 connection,
                 thread_id,
+                attachment_count: attachments.len(),
                 text,
-                attachments,
-                ids,
                 command,
-                window: send_window,
-                origin,
             },
             cx,
         );
@@ -580,6 +614,10 @@ impl ConnApp {
     /// The bin on a queue row: removes a queued message from the selected thread's queue
     /// (`queued-run.cancel`).
     pub(crate) fn cancel_queued_message(&mut self, run_id: &str, cx: &mut Context<'_, Self>) {
+        if let Some(message_id) = run_id.strip_prefix(crate::chat::LOCAL_RUN_PREFIX) {
+            self.cancel_local_send(message_id, cx);
+            return;
+        }
         let (Some(connection), Some(thread_id)) = (
             self.context_connection(),
             self.layout.selected_thread_id.clone(),
@@ -673,6 +711,10 @@ impl ConnApp {
         attachments: Option<&[conn_contract::ChatAttachment]>,
         cx: &mut Context<'_, Self>,
     ) {
+        if let Some(message_id) = run_id.strip_prefix(crate::chat::LOCAL_RUN_PREFIX) {
+            self.edit_local_send(message_id, text, attachments, cx);
+            return;
+        }
         let (Some(connection), Some(thread_id)) = (
             self.context_connection(),
             self.layout.selected_thread_id.clone(),
