@@ -42,13 +42,13 @@ mod site_metrics;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/ai_forwarder.rs"]
 mod mac_ai_forwarder;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/app_sign.rs"]
+mod mac_app_sign;
 // The native macOS CI Scale Set runner uses an injected Unix host boundary: Linux builds it for its tests only.
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/scaleset/mod.rs"]
 mod mac_scaleset;
-#[cfg(all(test, not(target_os = "macos")))]
-#[path = "macos/app_sign.rs"]
-mod mac_app_sign;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/vmpal/mod.rs"]
 mod vmpal;
