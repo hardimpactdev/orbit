@@ -258,7 +258,7 @@ fn production_proof_pins_and_timeouts_are_exact_and_distinct_from_test_key() {
     let spec = APPROVED_STATION_PROOF;
     assert_eq!(
         spec.route,
-        "/internal/macos-signing/proof/agent-station-0.7.7"
+        "/api/v1/internal/macos-signing/proof/agent-station-0.7.7"
     );
     assert_eq!(spec.operator_node, "nick");
     assert_eq!(spec.target, ReleaseTarget::AgentStation);
@@ -298,8 +298,29 @@ fn production_proof_pins_and_timeouts_are_exact_and_distinct_from_test_key() {
         "test signing key must never match the pinned production public key"
     );
 
-    // A signature created with the test key fails verification against the production key.
+    // Canonical approval payload binds the exact production route and immutable artifact pins.
     let msg = canonical_approval_bytes(&spec, 1_797_353_200);
+    assert_eq!(
+        msg,
+        concat!(
+            "orbit-macos-signing-proof-v1\n",
+            "POST /api/v1/internal/macos-signing/proof/agent-station-0.7.7\n",
+            "caller=nick\n",
+            "repository=hardimpactdev/orbit\n",
+            "target=agent-station\n",
+            "bundle=Conn Server.app\n",
+            "bundle_id=com.nckrtl.conn-server\n",
+            "team_id=9SVJ4SYB9B\n",
+            "version=0.7.7\n",
+            "commit=a45eea0f8018a427559b236e70d9c4165bebef39\n",
+            "unsigned_bytes=19667715\n",
+            "unsigned_sha256=01a695e37d75c955e0958eace38d6e7bab9b45126098020428e47c694b05135a\n",
+            "timestamp=1797353200\n",
+        )
+    );
+    assert_eq!(msg.lines().count(), 13);
+
+    // A signature created with the test key fails verification against the production key.
     let sig = test_key.sign(msg.as_bytes());
     assert!(prod_key.verify_strict(msg.as_bytes(), &sig).is_err());
 
@@ -320,18 +341,21 @@ async fn no_public_http_mcp_or_node_action_signing_endpoint_is_exposed(app: Appl
         .await
         .expect("grant ci-peer");
 
-    // General parameterized signing endpoint remains 404.
+    // General parameterized signing endpoint and retired old proof path remain 404.
     let url = format!(
         "/internal/releases/macos/sign?target=agent-station&repository={APPROVED_REPOSITORY}&version=0.7.8&commit={COMMIT}&expected_input_sha256={}",
         sha256_hex(UNSIGNED_ZIP)
     );
-    for ip in [SERVING_IP, ci_ip, Ipv4Addr::new(10, 44, 0, 250)] {
-        app.request(Method::POST, &url)
-            .with_ip(ip)
-            .header("Idempotency-Key", "unexposed-route-check")
-            .body(UNSIGNED_ZIP.to_vec())
-            .await
-            .assert_status(StatusCode::NOT_FOUND);
+    let old_proof_path = "/internal/macos-signing/proof/agent-station-0.7.7";
+    for path in [url.as_str(), old_proof_path] {
+        for ip in [SERVING_IP, ci_ip, Ipv4Addr::new(10, 44, 0, 250)] {
+            app.request(Method::POST, path)
+                .with_ip(ip)
+                .header("Idempotency-Key", "unexposed-route-check")
+                .body(UNSIGNED_ZIP.to_vec())
+                .await
+                .assert_status(StatusCode::NOT_FOUND);
+        }
     }
 
     // Catalogue, OpenAPI, and MCP tools expose neither general signing nor the private proof route.
@@ -340,6 +364,7 @@ async fn no_public_http_mcp_or_node_action_signing_endpoint_is_exposed(app: Appl
             op.name.contains("macos")
                 || op.name.contains("app_sign")
                 || op.path.contains("macos")
+                || op.path.contains("/api/v1/internal/")
                 || op.path.contains("agent-station-0.7.7")
         }),
         "macOS signing must not appear in the public API catalogue"
@@ -352,6 +377,7 @@ async fn no_public_http_mcp_or_node_action_signing_endpoint_is_exposed(app: Appl
         .text();
     assert!(!openapi.contains("macos-signing"));
     assert!(!openapi.contains("macos.app_sign"));
+    assert!(!openapi.contains("/api/v1/internal/"));
     assert!(!openapi.contains("agent-station-0.7.7"));
 
     let mcp_resp = app
@@ -384,6 +410,159 @@ async fn no_public_http_mcp_or_node_action_signing_endpoint_is_exposed(app: Appl
         .await;
     assert_ne!(action_resp.status(), StatusCode::ACCEPTED);
     assert_eq!(crate::api::tests::operation_count().await, 0);
+}
+
+#[laravel::test(app = proof_signing_app)]
+async fn proof_route_https_ingress_path_binding_old_path_404_and_no_api_middleware(
+    app: Application,
+) {
+    const EXACT_PROD_PATH: &str = "/api/v1/internal/macos-signing/proof/agent-station-0.7.7";
+    const OLD_RETIRED_PATH: &str = "/internal/macos-signing/proof/agent-station-0.7.7";
+    const MISSING_PROOF_MSG: &str =
+        "Valid detached Ed25519 operator proof approval and fresh timestamp are required.";
+
+    let s = state(&app).await;
+    let agent = Arc::clone(s.bus.agent().expect("fake agent"));
+    seed_mini(&agent).await;
+    seed_nick(true, true).await;
+
+    let spec = fixture_proof_spec(UNSIGNED_ZIP);
+    let now = TEST_NOW;
+    app.resolve::<TestProofOverride>()
+        .await
+        .set(TestProofConfig {
+            spec,
+            timeouts: SigningTimeouts::default(),
+            now_unix: Some(now),
+            after_body_now_unix: None,
+        });
+
+    // 1. Unapproved empty POST over simulated trusted HTTPS proxy (with and without Content-Type)
+    //    reaches the Hub proof handler and fails with 403 macos_signing.caller_forbidden + exact
+    //    missing proof message.
+    for ct in [None, Some("application/zip")] {
+        let mut builder = HttpRequest::builder()
+            .method(Method::POST)
+            .uri(EXACT_PROD_PATH)
+            .header(header::HOST, "gateway.orbit")
+            .header("x-forwarded-for", NICK_IP.to_string())
+            .header("x-forwarded-proto", "https");
+        if let Some(ct) = ct {
+            builder = builder.header(header::CONTENT_TYPE, ct);
+        }
+        let resp = send_router_request(
+            &app,
+            Ipv4Addr::LOCALHOST.into(),
+            builder.body(Body::empty()).expect("empty probe"),
+        )
+        .await;
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        let (status, body) = decode_http_error(resp).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "ct={ct:?}: {body}");
+        assert_eq!(body["error"]["code"], error_code::CALLER_FORBIDDEN);
+        assert_eq!(body["error"]["message"], MISSING_PROOF_MSG);
+    }
+
+    // 2. Browser Origin header over simulated trusted HTTPS proxy is refused with 403 peer.origin_forbidden.
+    let origin_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri(EXACT_PROD_PATH)
+        .header(header::HOST, "gateway.orbit")
+        .header("x-forwarded-for", NICK_IP.to_string())
+        .header("x-forwarded-proto", "https")
+        .header(header::ORIGIN, "https://gateway.orbit")
+        .body(Body::empty())
+        .expect("origin probe");
+    let (status, body) =
+        decode_http_error(send_router_request(&app, Ipv4Addr::LOCALHOST.into(), origin_req).await)
+            .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "peer.origin_forbidden");
+
+    // 3. Retired old path `/internal/macos-signing/proof/agent-station-0.7.7` returns 404 (no alias).
+    let old_spec = StationProofSpec {
+        route: OLD_RETIRED_PATH,
+        ..spec
+    };
+    let old_path_sig = sign_approval(&test_signing_key(), &old_spec, now);
+    let old_path_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri(OLD_RETIRED_PATH)
+        .header(header::HOST, "gateway.orbit")
+        .header("x-forwarded-for", NICK_IP.to_string())
+        .header("x-forwarded-proto", "https")
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(PROOF_TIMESTAMP_HEADER, now.to_string())
+        .header(PROOF_SIGNATURE_HEADER, &old_path_sig)
+        .body(Body::from(UNSIGNED_ZIP.to_vec()))
+        .expect("old path req");
+    let (status, body) = decode_http_error(
+        send_router_request(&app, Ipv4Addr::LOCALHOST.into(), old_path_req).await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
+
+    // 4. Payload signed over the OLD path is refused when sent to the NEW path.
+    let stale_route_sig_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri(EXACT_PROD_PATH)
+        .header(header::HOST, "gateway.orbit")
+        .header("x-forwarded-for", NICK_IP.to_string())
+        .header("x-forwarded-proto", "https")
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(PROOF_TIMESTAMP_HEADER, now.to_string())
+        .header(PROOF_SIGNATURE_HEADER, &old_path_sig)
+        .body(Body::from(UNSIGNED_ZIP.to_vec()))
+        .expect("old signed payload");
+    let (status, body) = decode_http_error(
+        send_router_request(&app, Ipv4Addr::LOCALHOST.into(), stale_route_sig_req).await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], error_code::CALLER_FORBIDDEN);
+    assert_eq!(body["error"]["message"], MISSING_PROOF_MSG);
+    assert!(agent.runs().is_empty());
+
+    // 5. Approved fixture signed over the NEW route succeeds via simulated trusted HTTPS proxy.
+    let good_sig = sign_approval(&test_signing_key(), &spec, now);
+    let ok_req = HttpRequest::builder()
+        .method(Method::POST)
+        .uri(EXACT_PROD_PATH)
+        .header(header::HOST, "gateway.orbit")
+        .header("x-forwarded-for", NICK_IP.to_string())
+        .header("x-forwarded-proto", "https")
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(header::CONTENT_LENGTH, UNSIGNED_ZIP.len().to_string())
+        .header(PROOF_TIMESTAMP_HEADER, now.to_string())
+        .header(PROOF_SIGNATURE_HEADER, good_sig)
+        .body(Body::from(UNSIGNED_ZIP.to_vec()))
+        .expect("approved req");
+    let resp = send_router_request(&app, Ipv4Addr::LOCALHOST.into(), ok_req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let signed_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("signed zip");
+    assert_eq!(signed_bytes.as_ref(), SIGNED_ZIP);
+    assert_eq!(agent.runs().len(), 1);
+    assert_eq!(agent.stored_object_count(), 0);
+
+    // 6. Proof route stays outside `/api/v1` `Api` middleware (no activity audit rows recorded).
+    let activity_count: i64 = db::sql("SELECT COUNT(*) FROM activities")
+        .expect("count activities")
+        .scalar()
+        .await
+        .expect("query activities")
+        .unwrap_or(0);
+    assert_eq!(
+        activity_count, 0,
+        "proof route must remain outside /api/v1 Api audit middleware"
+    );
 }
 
 #[laravel::test(app = proof_signing_app)]
@@ -1044,6 +1223,14 @@ async fn proof_route_enforces_ed25519_approval_freshness_expiry_and_rejects_unpi
         "public key leaked in logs"
     );
     assert!(!logs.contains(&ts_str), "proof timestamp leaked in logs");
+    assert!(
+        !logs.to_ascii_lowercase().contains(PROOF_SIGNATURE_HEADER),
+        "proof signature header name leaked in logs"
+    );
+    assert!(
+        !logs.to_ascii_lowercase().contains(PROOF_TIMESTAMP_HEADER),
+        "proof timestamp header name leaked in logs"
+    );
 
     assert!(agent.runs().is_empty());
     assert_eq!(crate::api::tests::operation_count().await, 0);
