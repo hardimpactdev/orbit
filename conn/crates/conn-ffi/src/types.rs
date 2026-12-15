@@ -14,8 +14,7 @@ use conn_state::{
     EntryTiming, ItemStatus, PLAN_PREVIEW_MAX_LINES, SecretRequestStatus, ShellState,
     ThreadActivity, ThreadShell, ThreadState, TimelineEntry, TurnCheckpointSummary, TurnItemStatus,
     UserInputQuestion, collapsed_plan_preview, extract_model_slug, format_duration,
-    parse_iso8601_epoch_ms, plan_can_collapse, strip_displayed_plan_markdown, subagent_settled,
-    subagent_status_visual,
+    plan_can_collapse, strip_displayed_plan_markdown, subagent_settled, subagent_status_visual,
 };
 
 /// Credential presented to `conn-server` when opening a session.
@@ -877,22 +876,10 @@ pub(crate) fn build_shell_snapshot<'p>(
     }
 }
 
-/// Mirrors Conn's `hasUnseenCompletion`: completion after the last visit, using millisecond
-/// precision so `thread.mark-unread` (which moves `lastVisitedAt` to `completedAt - 1 ms`)
-/// shows as unread.
+/// Mirrors Conn's `hasUnseenCompletion`: delegates to `conn-state`'s shared millisecond
+/// rule so desktop and iPhone agree on `thread.mark-unread` (`completedAt - 1 ms`).
 fn has_unseen_completion(thread: &ThreadShell) -> bool {
-    let Some(completed) = thread
-        .latest_run_completed_at
-        .as_ref()
-        .and_then(Option::as_deref)
-        .and_then(parse_iso8601_epoch_ms)
-    else {
-        return false;
-    };
-    let Some(visited) = thread.last_visited_at.as_ref().and_then(Option::as_deref) else {
-        return false;
-    };
-    parse_iso8601_epoch_ms(visited).is_none_or(|v| completed > v)
+    conn_state::sidebar_rows::has_unseen_completion(thread)
 }
 
 fn map_thread_summary(
@@ -3333,6 +3320,198 @@ mod tests {
         assert!(snap.threads[3].settled);
         assert_eq!(snap.threads[3].activity, FfiThreadActivity::Failed);
         assert!(snap.threads[4].settled);
+    }
+
+    #[test]
+    fn shell_snapshot_unread_matches_all_23_replay_pairs_and_shell_replacements() {
+        #[derive(Clone, Copy)]
+        enum Stamp<'a> {
+            Absent,
+            Null,
+            Text(&'a str),
+        }
+
+        let apply_pair = |shell: &mut ShellState,
+                          seq: u64,
+                          status: &str,
+                          completed: Stamp<'_>,
+                          visited: Stamp<'_>,
+                          goal_status: Option<&str>| {
+            let mut thread = thread_shell_json(
+                "t-replay",
+                "p-active",
+                "Replay thread",
+                "2026-11-22T09:05:01Z",
+                status,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let Some(map) = thread.as_object_mut() else {
+                panic!("thread fixture must be a JSON object");
+            };
+            match completed {
+                Stamp::Absent => {
+                    map.remove("latestRunCompletedAt");
+                }
+                Stamp::Null => {
+                    map.insert("latestRunCompletedAt".to_owned(), serde_json::Value::Null);
+                }
+                Stamp::Text(stamp) => {
+                    map.insert("latestRunCompletedAt".to_owned(), json!(stamp));
+                }
+            }
+            match visited {
+                Stamp::Absent => {
+                    map.remove("lastVisitedAt");
+                }
+                Stamp::Null => {
+                    map.insert("lastVisitedAt".to_owned(), serde_json::Value::Null);
+                }
+                Stamp::Text(stamp) => {
+                    map.insert("lastVisitedAt".to_owned(), json!(stamp));
+                }
+            }
+            if let Some(goal) = goal_status {
+                map.insert(
+                    "goal".to_owned(),
+                    json!({ "objective": "Unread parity", "status": goal }),
+                );
+            }
+            let item: OrchestrationV2ShellStreamItem = serde_json::from_value(json!({
+                "kind": "snapshot",
+                "snapshot": {
+                    "schemaVersion": 1,
+                    "snapshotSequence": seq,
+                    "projects": [{
+                        "id": "p-active",
+                        "title": "Conn",
+                        "workspaceRoot": "/tmp/conn",
+                        "defaultModelSelection": null,
+                        "scripts": [],
+                        "createdAt": "2026-11-20T00:00:00Z",
+                        "updatedAt": "2026-11-20T00:00:00Z",
+                        "archivedAt": null
+                    }],
+                    "threads": [thread],
+                    "archivedThreads": []
+                }
+            }))
+            .unwrap_or_else(|e| panic!("deserialize replay shell snapshot {seq}: {e}"));
+            shell.apply(item);
+            let snap = build_shell_snapshot(shell, |_| None);
+            snap.threads
+                .into_iter()
+                .find(|t| t.id == "t-replay")
+                .unwrap_or_else(|| panic!("replay thread missing at sequence {seq}"))
+        };
+
+        use Stamp::{Absent, Null, Text};
+        let a = "2026-11-22T09:05:00.500Z";
+        let b = "2026-11-22T09:05:00.499Z";
+        let c = "2026-11-22T09:05:01.000Z";
+        let d = "2026-11-22T09:05:00.999Z";
+
+        let cases = [
+            ("same_second_mark", Text(a), Text(b), true),
+            ("equal", Text(a), Text(a), false),
+            (
+                "equal_offset",
+                Text(a),
+                Text("2026-11-22T10:05:00.500+01:00"),
+                false,
+            ),
+            ("reversed", Text(b), Text(a), false),
+            (
+                "before_boundary",
+                Text(d),
+                Text("2026-11-22T09:05:00.998Z"),
+                true,
+            ),
+            ("across_boundary", Text(c), Text(d), true),
+            ("across_boundary_reversed", Text(d), Text(c), false),
+            (
+                "after_boundary",
+                Text("2026-11-22T09:05:01.001Z"),
+                Text(c),
+                true,
+            ),
+            (
+                "whole_second_later",
+                Text(c),
+                Text("2026-11-22T09:05:00.000Z"),
+                true,
+            ),
+            ("missing_completion", Absent, Text(b), false),
+            ("missing_visit", Text(a), Absent, false),
+            ("missing_both", Absent, Absent, false),
+            ("null_completion", Null, Text(b), false),
+            ("null_visit", Text(a), Null, false),
+            ("null_both", Null, Null, false),
+            ("malformed_completion", Text("bad-time"), Text(b), false),
+            ("malformed_visit", Text(a), Text("bad-time"), true),
+            ("malformed_both", Text("bad-time"), Text("bad-time"), false),
+            ("cached_read", Text(a), Text(a), false),
+            ("replacement_mark", Text(a), Text(b), true),
+            ("replacement_visit", Text(a), Text(c), false),
+            ("cached_unread", Text(c), Text(d), true),
+            ("replacement_running", Null, Text(d), false),
+        ];
+
+        assert_eq!(cases.len(), 23, "must replay all 23 pairs");
+
+        let mut shell = ShellState::default();
+        for (idx, (name, completed, visited, expected)) in cases.into_iter().enumerate() {
+            let row = apply_pair(
+                &mut shell,
+                (idx + 1) as u64,
+                "completed",
+                completed,
+                visited,
+                None,
+            );
+            assert_eq!(row.unread, expected, "FFI unread mismatch on {name}");
+            assert_eq!(
+                row.row_status,
+                expected.then_some(FfiRowStatus::Done),
+                "FFI row_status mismatch on {name}"
+            );
+        }
+
+        // Valid offsets with 1 ms separation and preserved status priority.
+        let offset_unread = apply_pair(
+            &mut shell,
+            100,
+            "completed",
+            Text("2026-11-22T10:05:00.500+01:00"),
+            Text(b),
+            None,
+        );
+        assert!(
+            offset_unread.unread,
+            "+01:00 completion 1 ms later is unread"
+        );
+        assert_eq!(offset_unread.row_status, Some(FfiRowStatus::Done));
+
+        let met_goal = apply_pair(
+            &mut shell,
+            101,
+            "completed",
+            Text(a),
+            Text(b),
+            Some("complete"),
+        );
+        assert!(met_goal.unread, "met goal with same-second mark is unread");
+        assert_eq!(met_goal.row_status, Some(FfiRowStatus::GoalMet));
+
+        let running_wins = apply_pair(&mut shell, 102, "running", Text(a), Text(b), None);
+        assert_eq!(
+            running_wins.row_status,
+            Some(FfiRowStatus::Working),
+            "running priority still beats Done when timestamps are unread"
+        );
     }
 
     #[test]
