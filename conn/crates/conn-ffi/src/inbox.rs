@@ -49,8 +49,9 @@ fn rolled_up_attention(shells: &[(&str, &ShellState)]) -> Vec<FfiThreadKey> {
         .collect();
     targets.sort_unstable();
     targets.dedup();
-    // A merge keeps one copy of a thread id that two environments share. Merging with each
-    // delegating environment first keeps all of its threads, so its roll-ups survive.
+    // A merge keeps one copy of a thread id that two environments share. Merging each delegating
+    // environment with the others' ids qualified by their environment keeps every thread, so a
+    // task never loses to an unrelated thread with its id.
     let mut keys = Vec::new();
     for target in targets {
         let Some(primary) = shells.iter().find(|(id, _)| *id == target).map(|(_, s)| *s) else {
@@ -59,7 +60,7 @@ fn rolled_up_attention(shells: &[(&str, &ShellState)]) -> Vec<FfiThreadKey> {
         let mut environments = LinkedShells::default();
         for (id, shell) in shells.iter().filter(|(id, _)| *id != target) {
             environments.ensure(id, id);
-            environments.restore(id, (*shell).clone());
+            environments.restore(id, qualified(id, shell, target));
         }
         let merged = environments.merged(target, target, primary);
         keys.extend(
@@ -77,6 +78,34 @@ fn rolled_up_attention(shells: &[(&str, &ShellState)]) -> Vec<FfiThreadKey> {
         );
     }
     keys
+}
+
+/// A copy of `environment_id`'s `shell` whose thread ids, and the ids its threads point to, carry
+/// their environment, so they never meet `target`'s or another environment's ids in a merge. A
+/// `delegatedFrom` naming `target` keeps `target`'s bare id. Only the threads that roll requests
+/// up are kept; the Settled paging is left out.
+fn qualified(environment_id: &str, shell: &ShellState, target: &str) -> ShellState {
+    let qualify = |environment: &str, id: &str| format!("{environment}\u{1f}{id}");
+    let rename = |thread: &conn_state::ThreadShell| {
+        let mut thread = thread.clone();
+        thread.id = qualify(environment_id, &thread.id);
+        thread.lineage.root_thread_id = qualify(environment_id, &thread.lineage.root_thread_id);
+        if let Some(parent) = thread.lineage.parent_thread_id.as_mut() {
+            *parent = qualify(environment_id, parent);
+        }
+        if let Some(from) = thread.delegated_from.as_mut()
+            && from.environment_id != target
+        {
+            from.thread_id = qualify(&from.environment_id, &from.thread_id);
+        }
+        thread
+    };
+    ShellState::from_parts(
+        shell.projects.clone(),
+        shell.threads.iter().map(rename).collect(),
+        shell.archived_threads.iter().map(rename).collect(),
+        shell.sequence,
+    )
 }
 
 #[cfg(test)]
@@ -209,5 +238,157 @@ mod tests {
         let flagged = rolled_up_attention(&[("a", &a), ("b", &b), ("c", &c)]);
         assert!(flagged.contains(&key("b", "t")), "{flagged:?}");
         assert!(!flagged.contains(&key("a", "t")), "{flagged:?}");
+    }
+
+    /// A pending runtime request of `kind` with id `id` on a running thread.
+    fn asking(t: &mut Value, id: &str, kind: &str) {
+        t["status"] = json!("running");
+        t["pendingRuntimeRequest"] =
+            json!({"id": id, "kind": kind, "createdAt": "2026-11-13T09:00:00.000Z"});
+    }
+
+    /// A on one machine, B on another: both hold a `parent` and a `task`. Only B's `task` is
+    /// delegated, from A's `parent`; A's `task` and B's `parent` are unrelated threads.
+    fn colliding(b_request: Option<&str>) -> (ShellState, ShellState) {
+        let a = shell(vec![thread("parent", |_| {}), thread("task", |_| {})]);
+        let b = shell(vec![
+            thread("parent", |_| {}),
+            thread("task", |t| {
+                t["delegatedFrom"] =
+                    json!({"environmentId": "a", "threadId": "parent", "title": "P"});
+                t["status"] = json!("running");
+                if let Some(id) = b_request {
+                    asking(t, id, "command");
+                }
+            }),
+        ]);
+        (a, b)
+    }
+
+    fn both_orders(a: &ShellState, b: &ShellState) -> [Vec<FfiThreadKey>; 2] {
+        [
+            rolled_up_attention(&[("a", a), ("b", b)]),
+            rolled_up_attention(&[("b", b), ("a", a)]),
+        ]
+    }
+
+    #[test]
+    fn a_delegated_approval_survives_thread_ids_the_delegating_machine_also_holds() {
+        let (a, b) = colliding(Some("r1"));
+        for flagged in both_orders(&a, &b) {
+            assert_eq!(flagged, vec![key("a", "parent")], "{flagged:?}");
+        }
+
+        // Answering B's approval clears the mark.
+        let (a, b_resolved) = colliding(None);
+        for flagged in both_orders(&a, &b_resolved) {
+            assert!(flagged.is_empty(), "{flagged:?}");
+        }
+        // B leaves, then reconnects with the answered snapshot: the approval stays gone.
+        assert!(rolled_up_attention(&[("a", &a)]).is_empty());
+        for flagged in both_orders(&a, &b_resolved) {
+            assert!(flagged.is_empty(), "{flagged:?}");
+        }
+        // A fresh approval marks A's parent again, and nothing else.
+        let (a, b_fresh) = colliding(Some("r2"));
+        for flagged in both_orders(&a, &b_fresh) {
+            assert_eq!(flagged, vec![key("a", "parent")], "{flagged:?}");
+        }
+    }
+
+    #[test]
+    fn answering_a_delegated_approval_keeps_the_parents_own_question() {
+        let a = shell(vec![
+            thread("parent", |t| asking(t, "q", "user_input")),
+            thread("task", |_| {}),
+        ]);
+        let (_, b) = colliding(Some("r1"));
+        for flagged in both_orders(&a, &b) {
+            assert_eq!(flagged, vec![key("a", "parent")], "{flagged:?}");
+        }
+        let (_, b_resolved) = colliding(None);
+        for flagged in both_orders(&a, &b_resolved) {
+            assert!(flagged.is_empty(), "{flagged:?}");
+        }
+        // A's core still shows the parent's own question; the roll-up never touched it.
+        let status = a.thread_status("parent");
+        let attention = status.as_ref().map(|s| &s.attention);
+        assert!(
+            attention.is_some_and(|at| at.question && !at.approval),
+            "{status:?}"
+        );
+        assert_eq!(a.subagent_request("parent"), None, "{status:?}");
+    }
+
+    #[test]
+    fn coordinator_answerable_or_idle_children_and_unrelated_threads_flag_nothing() {
+        let a = shell(vec![thread("parent", |_| {}), thread("task", |_| {})]);
+        let b = shell(vec![
+            thread("parent", |_| {}),
+            // The coordinator answers a task's question.
+            thread("task", |t| {
+                t["delegatedFrom"] =
+                    json!({"environmentId": "a", "threadId": "parent", "title": "P"});
+                asking(t, "q", "user_input");
+            }),
+            // A task whose run ended no longer waits on its approval.
+            thread("idle", |t| {
+                t["delegatedFrom"] =
+                    json!({"environmentId": "a", "threadId": "parent", "title": "P"});
+                asking(t, "r", "command");
+                t["status"] = json!("idle");
+            }),
+            // B's own subagent asks on B's `parent`, which A's core and B's core flag themselves.
+            thread("sub", |t| {
+                t["lineage"]["rootThreadId"] = json!("parent");
+                t["lineage"]["parentThreadId"] = json!("parent");
+                t["lineage"]["relationshipToParent"] = json!("subagent");
+                asking(t, "s", "command");
+            }),
+        ]);
+        for flagged in both_orders(&a, &b) {
+            assert!(flagged.is_empty(), "{flagged:?}");
+        }
+        // One machine alone rolls nothing up across machines.
+        assert!(rolled_up_attention(&[("b", &b)]).is_empty());
+    }
+
+    #[test]
+    fn two_approvals_for_one_parent_mark_it_once() {
+        let (a, b) = colliding(Some("r1"));
+        let c = shell(vec![thread("task", |t| {
+            t["delegatedFrom"] = json!({"environmentId": "a", "threadId": "parent", "title": "P"});
+            asking(t, "r2", "file-change");
+        })]);
+        for shells in [
+            [("a", &a), ("b", &b), ("c", &c)],
+            [("c", &c), ("b", &b), ("a", &a)],
+            [("b", &b), ("a", &a), ("c", &c)],
+        ] {
+            let flagged = rolled_up_attention(&shells);
+            assert_eq!(flagged, vec![key("a", "parent")], "{flagged:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_chain_across_three_machines_keeps_its_links_when_ids_collide() {
+        // A's `parent` delegated B's `task`, which delegated C's `task`. A holds its own `task`.
+        let (a, b) = colliding(None);
+        let c = shell(vec![thread("task", |t| {
+            t["delegatedFrom"] = json!({"environmentId": "b", "threadId": "task", "title": "T"});
+            asking(t, "r", "command");
+        })]);
+        for shells in [
+            [("a", &a), ("b", &b), ("c", &c)],
+            [("c", &c), ("b", &b), ("a", &a)],
+        ] {
+            let flagged = rolled_up_attention(&shells);
+            // B's `task` delegated C's, so it is flagged too; A's unrelated `task` is not.
+            assert_eq!(
+                flagged,
+                vec![key("a", "parent"), key("b", "task")],
+                "{flagged:?}"
+            );
+        }
     }
 }
