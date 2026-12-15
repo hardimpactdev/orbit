@@ -679,75 +679,82 @@ fn rows_for(snapshot: &FfiThreadSnapshot, key: &str) -> usize {
 
 #[test]
 fn a_reply_shows_at_once_and_its_echo_leaves_exactly_one_row_before_or_after_the_ack() {
+    use crate::outbox::{FfiOutboxRow, FfiOutboxState};
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let _rt = rt.enter();
     let dir = tempfile::tempdir().expect("dir");
     let (mut state, _, mut ctrl) = bare_pump(&rt, dir.path());
     let t0 = Instant::now();
     let (long, _, sequence) = open_long(&rt, &mut state, &mut ctrl, t0);
-    let send = |key: &str| PumpControl::QueueSend {
-        thread_id: LONG.into(),
-        send: crate::outbox::PendingSend {
-            key: key.into(),
-            text: "hello from the phone".into(),
-            attachments: Vec::new(),
-            created_at: "2026-11-26T10:00:00.000Z".into(),
-            acked: false,
-            superseded: false,
-        },
+    let (echoed_tx, mut echoed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let row = |key: &str, state: FfiOutboxState| FfiOutboxRow {
+        message_id: format!("message-{key}"),
+        text: "hello from the phone".into(),
+        attachments: Vec::new(),
+        created_at: "2026-11-26T10:00:00.000Z".into(),
+        state,
+        detail: None,
+        editable: state == FfiOutboxState::Waiting,
     };
-    let settle = |key: &str, accepted: bool| PumpControl::SendSettled {
-        thread_id: LONG.into(),
-        key: key.into(),
-        accepted,
+    let outbox = |rows: Vec<FfiOutboxRow>| PumpControl::Outbox {
+        rows: [(LONG.to_owned(), rows)].into(),
+        echoed: echoed_tx.clone(),
     };
     let last = |state: &PumpState| state.published.get(LONG).cloned().expect("published");
+    let shown = |snapshot: &FfiThreadSnapshot, key: &str| {
+        rows_for(snapshot, key)
+            + snapshot
+                .outbox
+                .iter()
+                .filter(|row| row.message_id == format!("message-{key}"))
+                .count()
+    };
 
-    // Echo first, then the acknowledgement.
-    let _ = state.handle_control(send("k1"));
+    // Saved offline: one row under the queue, no bubble in the feed.
+    let _ = state.handle_control(outbox(vec![row("k1", FfiOutboxState::Waiting)]));
     state.flush_due_at(t0 + Duration::from_millis(1));
     assert_eq!(
-        rows_for(&last(&state), "k1"),
+        shown(&last(&state), "k1"),
         1,
         "the reply shows before the server answers"
     );
-    assert!(matches!(
-        last(&state).entries.last(),
-        Some(FfiTimelineEntry::QueuedUser { .. })
-    ));
+    assert_eq!(rows_for(&last(&state), "k1"), 0);
+    // Sending, then the thread's row arrives before the answer: still one row, and the outbox
+    // hears that the entry is done.
+    let _ = state.handle_control(outbox(vec![row("k1", FfiOutboxState::Sending)]));
     state.handle_event(thread(LONG, echo(&long, sequence + 1, "k1")));
     state.flush_due_at(t0 + Duration::from_secs(1));
     assert_eq!(
-        rows_for(&last(&state), "k1"),
+        shown(&last(&state), "k1"),
         1,
         "the echo replaces the pending row"
     );
-    assert!(matches!(
-        last(&state).entries.last(),
-        Some(FfiTimelineEntry::User { .. })
-    ));
-    let _ = state.handle_control(settle("k1", true));
-    state.flush_due_at(t0 + Duration::from_secs(2));
-    assert_eq!(rows_for(&last(&state), "k1"), 1);
-    assert!(state.outbox.is_empty());
+    assert!(last(&state).outbox.is_empty());
+    assert_eq!(
+        echoed_rx.try_recv().ok(),
+        Some((LONG.to_owned(), vec!["message-k1".to_owned()]))
+    );
 
-    // The acknowledgement first, then the echo.
-    let _ = state.handle_control(send("k2"));
-    let _ = state.handle_control(settle("k2", true));
+    // Accepted first, then the echo.
+    let _ = state.handle_control(outbox(vec![row("k2", FfiOutboxState::Queued)]));
     state.flush_due_at(t0 + Duration::from_secs(3));
-    assert_eq!(rows_for(&last(&state), "k2"), 1);
+    assert_eq!(shown(&last(&state), "k2"), 1);
+    assert_eq!(last(&state).outbox[0].state, FfiOutboxState::Queued);
     state.handle_event(thread(LONG, echo(&long, sequence + 2, "k2")));
     state.flush_due_at(t0 + Duration::from_secs(4));
-    assert_eq!(rows_for(&last(&state), "k2"), 1);
-    assert!(state.outbox.is_empty());
+    assert_eq!(shown(&last(&state), "k2"), 1);
 
-    // A refused reply loses its row; the app restores the draft.
-    let _ = state.handle_control(send("k3"));
+    // A refusal keeps its row, marked failed, until the user edits or discards it.
+    let _ = state.handle_control(outbox(vec![row("k3", FfiOutboxState::Failed)]));
     state.flush_due_at(t0 + Duration::from_secs(5));
-    assert_eq!(rows_for(&last(&state), "k3"), 1);
-    let _ = state.handle_control(settle("k3", false));
+    assert_eq!(last(&state).outbox[0].state, FfiOutboxState::Failed);
+    let _ = state.handle_control(outbox(Vec::new()));
     state.flush_due_at(t0 + Duration::from_secs(6));
-    assert_eq!(rows_for(&last(&state), "k3"), 0);
+    assert_eq!(
+        shown(&last(&state), "k3"),
+        0,
+        "a discarded reply leaves no row"
+    );
 }
 
 /// A thread stream the server refused stays down: it is not asked for again on every shell

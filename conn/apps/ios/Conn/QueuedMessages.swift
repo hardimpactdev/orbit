@@ -33,6 +33,8 @@ struct QueuedMessage: Identifiable, Equatable {
     let text: String
     let createdAt: String
     let attachments: [FfiAttachment]
+    /// A reply still on its way from this device (the core's outbox), not a server run.
+    var local: FfiOutboxRow? = nil
 
     init?(_ entry: FfiTimelineEntry) {
         guard case let .queuedUser(id, runId, _, text, createdAt, byAgent, attachments) = entry,
@@ -42,6 +44,37 @@ struct QueuedMessage: Identifiable, Equatable {
         self.text = text
         self.createdAt = createdAt
         self.attachments = attachments
+    }
+
+    /// A reply on its way from this device. Its `runId` names the outbox entry for the queue's
+    /// Edit and Remove, never a server run.
+    init(outbox row: FfiOutboxRow) {
+        id = "outbox:" + row.messageId
+        runId = Self.localPrefix + row.messageId
+        text = row.text
+        createdAt = row.createdAt
+        attachments = row.attachments
+        local = row
+    }
+
+    static let localPrefix = "local:"
+
+    /// The outbox message id a local row's `runId` names, or `nil` for a server run.
+    static func localMessageId(_ runId: String) -> String? {
+        runId.hasPrefix(localPrefix) ? String(runId.dropFirst(localPrefix.count)) : nil
+    }
+}
+
+extension FfiOutboxRow {
+    /// What the row says about the reply, quietly, under its bubble.
+    var statusText: String {
+        switch state {
+        case .waiting: "Waiting for connection"
+        case .sending: "Sending…"
+        case .retrying: "Retrying…"
+        case .queued: "Queued"
+        case .failed: "Not sent" + (detail.map { ": " + $0 } ?? "")
+        }
     }
 }
 
@@ -137,19 +170,40 @@ struct QueuedMessageRow: View {
 
     var body: some View {
         MessageReveal(text: message.text, timestamp: message.createdAt, trailing: true, pinnedFooter: true) {
-            Button("Send now", systemImage: "arrow.up") {
-                Task { await store.sendQueuedNow(threadId: threadId, runId: message.runId) }
+            if let local = message.local {
+                // Still on this device: Edit and Remove until the server may have it.
+                Button("Edit", systemImage: "pencil") {
+                    store.composerDraft(.thread(threadId)).beginQueuedEdit(message)
+                }
+                .disabled(busy || editing || editBlocked || !local.editable)
+                Button(local.state == .failed ? "Discard" : "Remove", systemImage: "xmark", role: .destructive) {
+                    Task { await store.removeQueuedMessage(threadId: threadId, runId: message.runId) }
+                }
+                .disabled(busy || !local.editable)
+            } else {
+                Button("Send now", systemImage: "arrow.up") {
+                    Task { await store.sendQueuedNow(threadId: threadId, runId: message.runId) }
+                }
+                .disabled(busy || editing)
+                Button("Edit", systemImage: "pencil") {
+                    store.composerDraft(.thread(threadId)).beginQueuedEdit(message)
+                }
+                .disabled(busy || editing || editBlocked)
+                Button("Remove", systemImage: "xmark", role: .destructive) {
+                    Task { await store.removeQueuedMessage(threadId: threadId, runId: message.runId) }
+                }
+                .disabled(busy)
             }
-            .disabled(busy || editing)
-            Button("Edit", systemImage: "pencil") {
-                store.composerDraft(.thread(threadId)).beginQueuedEdit(message)
-            }
-            .disabled(busy || editing || editBlocked)
-            Button("Remove", systemImage: "xmark", role: .destructive) {
-                Task { await store.removeQueuedMessage(threadId: threadId, runId: message.runId) }
-            }
-            .disabled(busy)
         } accessory: {
+            if let local = message.local, !editing {
+                let metaSize = size * (ThreadText.size - 2) / ThreadText.size
+                Text(local.statusText)
+                    .font(.system(size: metaSize))
+                    .foregroundStyle(local.state == .failed ? theme.destructive : theme.mutedForeground)
+                    .lineLimit(2)
+                    .padding(.horizontal, 4)
+                    .accessibilityIdentifier("queued.status.\(message.runId)")
+            }
             if editing {
                 let metaSize = size * (ThreadText.size - 2) / ThreadText.size
                 Text("Editing in the composer")

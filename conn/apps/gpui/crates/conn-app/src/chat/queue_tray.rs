@@ -1185,21 +1185,33 @@ impl ChatView {
         let mark = if failed {
             icons::icon(icons::ERROR_CIRCLE, 14.0, hsla(tokens.destructive)).into_any_element()
         } else if row.state == PendingSendState::Accepted {
-            icons::icon(icons::REPLY_INDENT, 14.0, hsla_alpha(tokens.muted_foreground, 0.8))
-                .into_any_element()
+            icons::icon(
+                icons::REPLY_INDENT,
+                14.0,
+                hsla_alpha(tokens.muted_foreground, 0.8),
+            )
+            .into_any_element()
         } else {
             super::spinner::TurningArc::new(12.0, hsla_alpha(tokens.muted_foreground, 0.8))
                 .into_any_element()
         };
         let status_el = div()
-            .id(SharedString::from(format!("chat-pending-send-status-{index}-{key}")))
+            .id(SharedString::from(format!(
+                "chat-pending-send-status-{index}-{key}"
+            )))
             .flex_shrink_0()
             .text_size(px(12.0))
             .line_height(px(16.0))
-            .text_color(if failed { hsla(tokens.destructive) } else { muted })
+            .text_color(if failed {
+                hsla(tokens.destructive)
+            } else {
+                muted
+            })
             .relative()
             .top(px(-TEXT_RAISE_PX))
-            .when_some(row.detail.clone(), |el, detail| el.conn_tooltip(detail, tokens))
+            .when_some(row.detail.clone(), |el, detail| {
+                el.conn_tooltip(detail, tokens)
+            })
             .child(status);
         let icon_button = |element_id: String, ax_id: String, label: &'static str| {
             div()
@@ -1212,7 +1224,12 @@ impl ChatView {
                 .rounded(px(ICON_BUTTON_RADIUS_PX))
                 .text_color(muted)
         };
-        let mut actions = div().flex().flex_row().flex_none().items_center().gap(px(2.0));
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(px(2.0));
         if row.editable && !is_editing {
             let edit = icon_button(
                 format!("chat-pending-send-edit-{index}-{key}"),
@@ -1238,9 +1255,8 @@ impl ChatView {
             .cursor_pointer()
             .hover(move |s| s.bg(button_hover).text_color(fg))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener({
-                let edit_key = edit_key.clone();
-                move |view, _, window, cx| view.remove_queued_run(&edit_key, window, cx)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.remove_queued_run(&edit_key, window, cx);
             }))
             .conn_tooltip(if failed { "Discard" } else { "Remove" }, tokens)
             .child(icons::icon(icons::DELETE, 14.0, muted));
@@ -1258,8 +1274,13 @@ impl ChatView {
             );
         }
         let row_el = div()
-            .id(SharedString::from(format!("chat-pending-send-{index}-{key}")))
-            .a11y_group(SharedString::from(format!("chat.pending-send.{key}")), a11y_label)
+            .id(SharedString::from(format!(
+                "chat-pending-send-{index}-{key}"
+            )))
+            .a11y_group(
+                SharedString::from(format!("chat.pending-send.{key}")),
+                a11y_label,
+            )
             .flex()
             .flex_row()
             .flex_shrink_0()

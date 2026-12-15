@@ -23,6 +23,7 @@ pub use mcp_app::{FfiMcpToolInfo, ThreadMcpApp};
 mod offline;
 mod orbit;
 mod outbox;
+pub use crate::outbox::{FfiOutboxRow, FfiOutboxState};
 mod phone_tasks;
 mod questions;
 mod queued;

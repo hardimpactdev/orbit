@@ -19,7 +19,9 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use conn_cache::{NewMessage, Outbox, OutboxEntry, OutboxFile, OutboxScope, OutboxState, SendIntent};
+use conn_cache::{
+    NewMessage, Outbox, OutboxEntry, OutboxFile, OutboxScope, OutboxState, SendIntent,
+};
 use conn_client::{ClientError, Connection};
 use conn_contract::ChatAttachment;
 use futures::future::Either;
@@ -122,6 +124,7 @@ impl PendingSends {
     }
 
     /// Keeps the outbox in the device database at `path`.
+    #[cfg(test)]
     pub(crate) fn set_path(&mut self, path: Option<PathBuf>) {
         if self.path != path {
             self.path = path;
@@ -443,8 +446,8 @@ impl ConnApp {
                 store.scope().account.clone(),
                 environment.clone(),
             ));
-            if let Err(err) =
-                crate::live::RT.block_on(scoped.reconcile(&thread_id, seen.iter().map(String::as_str)))
+            if let Err(err) = crate::live::RT
+                .block_on(scoped.reconcile(&thread_id, seen.iter().map(String::as_str)))
             {
                 eprintln!("outbox: reconcile failed: {err}");
             }
@@ -583,7 +586,9 @@ impl ConnApp {
     /// Withdraws a message still on this device: it will never be sent.
     pub(super) fn cancel_local_send(&mut self, message_id: &str, cx: &mut Context<'_, Self>) {
         let result = self.with_entry_scope(message_id, |scoped| {
-            crate::live::RT.block_on(scoped.cancel(message_id)).map(|_| ())
+            crate::live::RT
+                .block_on(scoped.cancel(message_id))
+                .map(|_| ())
         });
         self.after_local_change(result, "Could not remove the message", cx);
     }
@@ -614,8 +619,9 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         if let Err(err) = result {
-            self.chat
-                .update(cx, |chat, cx| chat.set_error(Some(format!("{what}: {err}")), cx));
+            self.chat.update(cx, |chat, cx| {
+                chat.set_error(Some(format!("{what}: {err}")), cx)
+            });
         }
         self.sends.reload();
         self.sync_pending_sends(cx);
@@ -629,7 +635,11 @@ impl ConnApp {
     }
 
     /// Sends a generated message once, at most [`SEND_TIMEOUT`]; a failure shows an error.
-    pub(super) fn run_generated_send(&mut self, send: GeneratedOutgoing, cx: &mut Context<'_, Self>) {
+    pub(super) fn run_generated_send(
+        &mut self,
+        send: GeneratedOutgoing,
+        cx: &mut Context<'_, Self>,
+    ) {
         let pending =
             self.sends
                 .start_generated(&send.thread_id, &send.text, send.attachment_count);

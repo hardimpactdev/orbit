@@ -598,6 +598,10 @@ pub struct FfiThreadSnapshot {
     pub branch: Option<String>,
     pub model_label: Option<String>,
     pub entries: Vec<FfiTimelineEntry>,
+    /// Replies on their way from this device, in send order, under the queue (the device
+    /// outbox). The thread's own row for one replaces it.
+    #[serde(default)]
+    pub outbox: Vec<crate::outbox::FfiOutboxRow>,
     pub feed_details: HashMap<String, crate::FfiFeedDetail>,
     pub delegated_task_ids: HashMap<String, String>,
     pub work_groups: Vec<FfiWorkGroupTiming>,
@@ -1437,6 +1441,7 @@ pub(crate) fn build_thread_snapshot(
         loading_newer: thread.loading_newer,
         history_request_id: None,
         history_failed: false,
+        outbox: Vec::new(),
         thread_id: thread.thread_id.clone(),
         project_id: thread
             .thread()

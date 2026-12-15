@@ -42,7 +42,10 @@ struct FakeServer {
 
 impl FakeServer {
     fn set(&self, mode: Mode) {
-        *self.mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+        *self
+            .mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
     }
 
     fn committed(&self) -> Vec<(String, String, String, String)> {
@@ -53,11 +56,17 @@ impl FakeServer {
     }
 
     fn texts(&self) -> Vec<String> {
-        self.committed().into_iter().map(|(_, _, text, _)| text).collect()
+        self.committed()
+            .into_iter()
+            .map(|(_, _, text, _)| text)
+            .collect()
     }
 
     fn calls(&self) -> usize {
-        *self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -66,13 +75,19 @@ impl Transport for FakeServer {
         &self,
         command: conn_contract::OrchestrationV2Command,
     ) -> impl std::future::Future<Output = Result<Value, ClientError>> + Send {
-        let mode = *self.mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mode = *self
+            .mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let json = conn_contract::to_json(&command);
         let result = (|| {
             if mode == Mode::Offline {
                 return Err(ClientError::Connection("offline".into()));
             }
-            *self.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+            *self
+                .calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
             let command_id = json["commandId"].as_str().unwrap_or_default().to_owned();
             let mut receipts = self
                 .receipts
@@ -124,7 +139,12 @@ impl Transport for FakeServer {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(name.clone());
-                    Ok(attachment(&format!("up-{name}"), name, mime_type, *size_bytes))
+                    Ok(attachment(
+                        &format!("up-{name}"),
+                        name,
+                        mime_type,
+                        *size_bytes,
+                    ))
                 } else {
                     Err(UploadFailure::Unavailable("the file is gone".to_owned()))
                 }
@@ -167,7 +187,14 @@ async fn drain(outbox: &Outbox, server: &FakeServer) {
             return;
         }
         for entry in ready {
-            ok(deliver(outbox, &entry.message_id, &TurnState::default(), server, TIMEOUT).await);
+            ok(deliver(
+                outbox,
+                &entry.message_id,
+                &TurnState::default(),
+                server,
+                TIMEOUT,
+            )
+            .await);
         }
     }
 }
@@ -249,8 +276,15 @@ async fn a_lost_reply_after_the_server_committed_converges_on_one_message() {
     let server = FakeServer::default();
     let entry = ok(outbox.enqueue(message("t", "hello")).await);
     server.set(Mode::LoseReply);
-    let after = ok(deliver(&outbox, &entry.message_id, &TurnState::default(), &server, TIMEOUT).await)
-        .unwrap_or_else(|| panic!("settled"));
+    let after = ok(deliver(
+        &outbox,
+        &entry.message_id,
+        &TurnState::default(),
+        &server,
+        TIMEOUT,
+    )
+    .await)
+    .unwrap_or_else(|| panic!("settled"));
     assert_eq!(after.state, OutboxState::Retrying);
     assert!(after.retry_at > 0, "waits before the retry");
     assert_eq!(server.committed().len(), 1, "the server has it");
@@ -260,8 +294,15 @@ async fn a_lost_reply_after_the_server_committed_converges_on_one_message() {
     let again = ok(outbox.ready(after.retry_at, |_| true).await);
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].command_id, entry.command_id, "same ids");
-    let done = ok(deliver(&outbox, &entry.message_id, &TurnState::default(), &server, TIMEOUT).await)
-        .unwrap_or_else(|| panic!("settled"));
+    let done = ok(deliver(
+        &outbox,
+        &entry.message_id,
+        &TurnState::default(),
+        &server,
+        TIMEOUT,
+    )
+    .await)
+    .unwrap_or_else(|| panic!("settled"));
     assert_eq!(done.state, OutboxState::Accepted);
     assert_eq!(server.calls(), 2, "sent twice");
     assert_eq!(server.committed().len(), 1, "landed once");
@@ -339,15 +380,25 @@ async fn a_refusal_is_terminal_holds_its_thread_only_and_an_edit_is_a_new_messag
     let refused = ok(outbox.enqueue(message("t-1", "refused")).await);
     let behind = ok(outbox.enqueue(message("t-1", "behind")).await);
     server.set(Mode::Refuse);
-    let settled =
-        ok(deliver(&outbox, &refused.message_id, &TurnState::default(), &server, TIMEOUT).await)
-            .unwrap_or_else(|| panic!("settled"));
+    let settled = ok(deliver(
+        &outbox,
+        &refused.message_id,
+        &TurnState::default(),
+        &server,
+        TIMEOUT,
+    )
+    .await)
+    .unwrap_or_else(|| panic!("settled"));
     assert_eq!(settled.state, OutboxState::Rejected);
     assert!(settled.error.is_some());
     server.set(Mode::Answer);
     let other = ok(outbox.enqueue(message("t-2", "other thread")).await);
     drain(&outbox, &server).await;
-    assert_eq!(server.texts(), ["other thread"], "t-1 waits behind its refusal");
+    assert_eq!(
+        server.texts(),
+        ["other thread"],
+        "t-1 waits behind its refusal"
+    );
     assert_eq!(
         ok(outbox.list_thread("t-1").await)[1].state,
         OutboxState::Pending
@@ -424,7 +475,10 @@ async fn an_unavailable_attachment_never_sends_the_message_without_it() {
     drain(&outbox, &server).await;
     assert_eq!(server.texts(), ["with files"]);
     let after = ok(outbox.list().await);
-    assert!(matches!(&after[0].files[0], OutboxFile::Uploaded { .. }), "uploads are kept");
+    assert!(
+        matches!(&after[0].files[0], OutboxFile::Uploaded { .. }),
+        "uploads are kept"
+    );
 }
 
 #[tokio::test]
@@ -531,7 +585,9 @@ async fn an_accepted_entry_shows_until_its_row_arrives_or_a_full_history_lacks_i
     assert_eq!(ok(outbox.list().await).len(), 2);
     assert!(ok(outbox.ready(i64::MAX, |_| true).await).is_empty());
     assert_eq!(
-        ok(outbox.drop_accepted_missing("t", [b.message_id.as_str()]).await),
+        ok(outbox
+            .drop_accepted_missing("t", [b.message_id.as_str()])
+            .await),
         1
     );
     let left = ok(outbox.list().await);
@@ -560,16 +616,14 @@ async fn a_populated_version_3_cache_upgrades_in_place() {
     let dir = ok(tempfile::tempdir());
     let path = dir.path().join("local.sqlite3");
     {
-        let pool = ok(
-            sqlx::sqlite::SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(
-                    sqlx::sqlite::SqliteConnectOptions::new()
-                        .filename(&path)
-                        .create_if_missing(true),
-                )
-                .await,
-        );
+        let pool = ok(sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+            )
+            .await);
         use sqlx::Executor as _;
         ok(pool.execute(crate::db::SCHEMA_V3_FOR_TEST).await);
         ok(pool
@@ -588,7 +642,12 @@ async fn a_populated_version_3_cache_upgrades_in_place() {
         .fetch_one(&outbox.pool)
         .await);
     assert_eq!(version, 4);
-    for (table, count) in [("threads", 1), ("rows", 1), ("shells", 1), ("attachment_images", 1)] {
+    for (table, count) in [
+        ("threads", 1),
+        ("rows", 1),
+        ("shells", 1),
+        ("attachment_images", 1),
+    ] {
         let n: i64 = ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {table}"
         )))
@@ -596,9 +655,11 @@ async fn a_populated_version_3_cache_upgrades_in_place() {
         .await);
         assert_eq!(n, count, "{table}");
     }
-    let cursor: i64 = ok(sqlx::query_scalar("SELECT cursor FROM threads WHERE thread = 't'")
-        .fetch_one(&outbox.pool)
-        .await);
+    let cursor: i64 = ok(
+        sqlx::query_scalar("SELECT cursor FROM threads WHERE thread = 't'")
+            .fetch_one(&outbox.pool)
+            .await,
+    );
     assert_eq!(cursor, 7);
     ok(outbox.enqueue(message("t", "after upgrade")).await);
     assert_eq!(ok(outbox.list().await).len(), 1);

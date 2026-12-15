@@ -123,7 +123,9 @@ fn dispatch(request: &Request, ledger: &Mutex<Ledger>, mode: u8) -> Option<Optio
         if mode == REFUSE {
             return Some(Some(FromServer::Exit {
                 request_id: request.id.clone(),
-                exit: Exit::fail(json!({ "_tag": "OrchestrationDispatchCommandError", "message": "Thread is archived." })),
+                exit: Exit::fail(
+                    json!({ "_tag": "OrchestrationDispatchCommandError", "message": "Thread is archived." }),
+                ),
             }));
         }
         if ledger.receipts.insert(command_id) {
@@ -314,7 +316,6 @@ fn draft_text(app: &ConnApp, cx: &gpui_kit::App) -> String {
         .draft_text_for_test(cx)
 }
 
-
 /// Keeps the app's outbox in `dir`, as the app keeps it in its support folder.
 fn use_outbox(cx: &mut TestAppContext, app: &Entity<ConnApp>, dir: &tempfile::TempDir) {
     let path = dir.path().join("threads.sqlite3");
@@ -401,10 +402,9 @@ fn let_retry_come_due(cx: &mut TestAppContext) {
     std::thread::sleep(Duration::from_millis(
         u64::try_from(conn_cache::outbox::RETRY_MAX_MS).unwrap_or(0) / 20,
     ));
-    cx.executor()
-        .advance_clock(Duration::from_millis(
-            u64::try_from(conn_cache::outbox::RETRY_MAX_MS).unwrap_or(0),
-        ));
+    cx.executor().advance_clock(Duration::from_millis(
+        u64::try_from(conn_cache::outbox::RETRY_MAX_MS).unwrap_or(0),
+    ));
 }
 
 #[gpui_kit::test]
@@ -421,17 +421,29 @@ fn offline_sends_edit_cancel_and_a_restart_arrive_once_in_order(cx: &mut TestApp
     settle(cx);
     cx.read(|cx| {
         let app = app.read(cx);
-        assert_eq!(draft_text(app, cx), "", "the composer let go of each saved message");
+        assert_eq!(
+            draft_text(app, cx),
+            "",
+            "the composer let go of each saved message"
+        );
         let rows = pending_rows(app, cx);
         assert_eq!(
             rows.iter().map(|r| r.preview.as_str()).collect::<Vec<_>>(),
             ["first", "second", "third"],
             "all three show at once, offline"
         );
-        assert!(rows.iter().all(|r| r.status() == "Waiting for connection" && r.editable));
+        assert!(
+            rows.iter()
+                .all(|r| r.status() == "Waiting for connection" && r.editable)
+        );
     });
 
-    let ids: Vec<String> = cx.read(|cx| entries(app.read(cx)).into_iter().map(|e| e.message_id).collect());
+    let ids: Vec<String> = cx.read(|cx| {
+        entries(app.read(cx))
+            .into_iter()
+            .map(|e| e.message_id)
+            .collect()
+    });
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.edit_queued_message(&format!("local:{}", ids[1]), "second, edited", None, cx);
@@ -452,7 +464,10 @@ fn offline_sends_edit_cancel_and_a_restart_arrive_once_in_order(cx: &mut TestApp
         ["first", "second, edited"],
         "a cold start restores the unsent messages"
     );
-    assert!(server.ledger().dispatches.is_empty(), "nothing went while offline");
+    assert!(
+        server.ledger().dispatches.is_empty(),
+        "nothing went while offline"
+    );
 
     server.up();
     pump_until(
@@ -466,9 +481,17 @@ fn offline_sends_edit_cancel_and_a_restart_arrive_once_in_order(cx: &mut TestApp
     {
         let ledger = server.ledger();
         assert_eq!(ledger.posted, ["first", "second, edited"], "in order");
-        assert_eq!(ledger.dispatches.len(), 2, "each once: {:#?}", ledger.dispatches);
+        assert_eq!(
+            ledger.dispatches.len(),
+            2,
+            "each once: {:#?}",
+            ledger.dispatches
+        );
         assert_eq!(ledger.dispatches[0].message_id, ids[0]);
-        assert_eq!(ledger.dispatches[1].message_id, ids[1], "the edit kept its unsent ids");
+        assert_eq!(
+            ledger.dispatches[1].message_id, ids[1],
+            "the edit kept its unsent ids"
+        );
     }
     // The thread's rows arrive: the tray's rows go, without a second bubble.
     for id in &ids[..2] {
@@ -503,7 +526,11 @@ fn a_lost_answer_after_landing_retries_with_the_same_ids_and_posts_once(cx: &mut
     );
     cx.read(|cx| {
         let app = app.read(cx);
-        assert_eq!(draft_text(app, cx), "", "the message stays in the queue, not the composer");
+        assert_eq!(
+            draft_text(app, cx),
+            "",
+            "the message stays in the queue, not the composer"
+        );
         assert!(!entries(app)[0].editable(), "it may have landed: no edit");
     });
     server.mode.store(ANSWER, Ordering::Release);
@@ -572,7 +599,10 @@ fn a_restart_mid_send_resends_the_same_ids(cx: &mut TestAppContext) {
     let ledger = server.ledger();
     assert_eq!(ledger.posted, ["in flight at the crash"]);
     assert_eq!(ledger.dispatches.len(), 2);
-    assert_eq!(ledger.dispatches[0].command_id, ledger.dispatches[1].command_id);
+    assert_eq!(
+        ledger.dispatches[0].command_id,
+        ledger.dispatches[1].command_id
+    );
 }
 
 #[gpui_kit::test]
@@ -622,8 +652,14 @@ fn a_deliberate_second_identical_message_is_its_own_message(cx: &mut TestAppCont
     );
     let ledger = server.ledger();
     assert_eq!(ledger.posted, ["again", "again"]);
-    assert_ne!(ledger.dispatches[0].command_id, ledger.dispatches[1].command_id);
-    assert_ne!(ledger.dispatches[0].message_id, ledger.dispatches[1].message_id);
+    assert_ne!(
+        ledger.dispatches[0].command_id,
+        ledger.dispatches[1].command_id
+    );
+    assert_ne!(
+        ledger.dispatches[0].message_id,
+        ledger.dispatches[1].message_id
+    );
 }
 
 #[gpui_kit::test]
@@ -647,7 +683,8 @@ fn a_refusal_shows_not_sent_holds_the_thread_and_a_discard_releases_it(cx: &mut 
         &server,
     );
     assert!(
-        cx.read(|cx| error(app.read(cx), cx)).is_some_and(|e| e.contains("not sent")),
+        cx.read(|cx| error(app.read(cx), cx))
+            .is_some_and(|e| e.contains("not sent")),
         "the refusal shows"
     );
     server.mode.store(ANSWER, Ordering::Release);
@@ -659,13 +696,22 @@ fn a_refusal_shows_not_sent_holds_the_thread_and_a_discard_releases_it(cx: &mut 
         let app = app.read(cx);
         let rows = pending_rows(app, cx);
         assert_eq!(rows[0].status(), "Not sent");
-        assert!(rows[0].editable, "a refused message can be edited or discarded");
+        assert!(
+            rows[0].editable,
+            "a refused message can be edited or discarded"
+        );
         assert!(rows[0].detail.is_some());
     });
-    assert_eq!(server.ledger().dispatches.len(), 1, "the thread waits behind the refusal");
+    assert_eq!(
+        server.ledger().dispatches.len(),
+        1,
+        "the thread waits behind the refusal"
+    );
     let refused = cx.read(|cx| entries(app.read(cx))[0].message_id.clone());
     cx.update(|cx| {
-        app.update(cx, |app, cx| app.cancel_queued_message(&format!("local:{refused}"), cx));
+        app.update(cx, |app, cx| {
+            app.cancel_queued_message(&format!("local:{refused}"), cx)
+        });
     });
     pump_until(
         cx,
@@ -693,7 +739,13 @@ fn a_failed_local_write_keeps_the_draft_and_sends_nothing(cx: &mut TestAppContex
     settle(cx);
     cx.read(|cx| {
         let app = app.read(cx);
-        assert_eq!(draft_text(app, cx), "keep me", "the draft stays; error {:?} entries {:?}", error(app, cx), entries(app).len());
+        assert_eq!(
+            draft_text(app, cx),
+            "keep me",
+            "the draft stays; error {:?} entries {:?}",
+            error(app, cx),
+            entries(app).len()
+        );
         assert!(
             error(app, cx).is_some_and(|e| e.contains("Could not save")),
             "{:?}",
@@ -729,7 +781,10 @@ fn another_pairing_never_sends_this_pairings_messages(cx: &mut TestAppContext) {
         &server,
     );
     settle(cx);
-    assert!(server.ledger().dispatches.is_empty(), "not sent on the other pairing");
+    assert!(
+        server.ledger().dispatches.is_empty(),
+        "not sent on the other pairing"
+    );
     cx.read(|cx| assert!(pending_rows(app.read(cx), cx).is_empty(), "nor shown"));
 
     cx.update(|cx| {
@@ -754,12 +809,14 @@ fn a_send_while_a_turn_runs_queues_or_steers_as_chosen(cx: &mut TestAppContext) 
     let (window, app) = open_app(cx, &server);
     use_outbox(cx, &app, &dir);
     let run = cx.read(|cx| {
-        app.read(cx)
-            .thread(OPEN)
-            .and_then(|t| t.entries.iter().find_map(|e| match e {
-                conn_state::TimelineEntry::User { run_id: Some(run), .. } => Some(run.clone()),
+        app.read(cx).thread(OPEN).and_then(|t| {
+            t.entries.iter().find_map(|e| match e {
+                conn_state::TimelineEntry::User {
+                    run_id: Some(run), ..
+                } => Some(run.clone()),
                 _ => None,
-            }))
+            })
+        })
     });
     cx.update(|cx| {
         app.update(cx, |app, _| {
@@ -769,9 +826,21 @@ fn a_send_while_a_turn_runs_queues_or_steers_as_chosen(cx: &mut TestAppContext) 
         });
     });
     send_with(cx, window, &app, "queued behind", SendDispatch::Queue);
-    pump_until(cx, &app, "queued", |_, s, _| s.ledger().dispatches.len() == 1, &server);
+    pump_until(
+        cx,
+        &app,
+        "queued",
+        |_, s, _| s.ledger().dispatches.len() == 1,
+        &server,
+    );
     send_with(cx, window, &app, "steer it", SendDispatch::Steer);
-    pump_until(cx, &app, "steered", |_, s, _| s.ledger().dispatches.len() == 2, &server);
+    pump_until(
+        cx,
+        &app,
+        "steered",
+        |_, s, _| s.ledger().dispatches.len() == 2,
+        &server,
+    );
     let ledger = server.ledger();
     assert_eq!(ledger.dispatches[0].mode, "queue_after_active");
     let steer_mode = &ledger.dispatches[1].mode;

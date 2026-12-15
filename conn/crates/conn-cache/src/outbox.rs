@@ -283,7 +283,9 @@ fn now_ms() -> i64 {
 #[must_use]
 pub fn retry_delay_ms(attempt: i64) -> i64 {
     let shift = u32::try_from(attempt.saturating_sub(1).clamp(0, 16)).unwrap_or(16);
-    RETRY_BASE_MS.saturating_mul(1_i64 << shift).min(RETRY_MAX_MS)
+    RETRY_BASE_MS
+        .saturating_mul(1_i64 << shift)
+        .min(RETRY_MAX_MS)
 }
 
 const COLUMNS: &str = "position, account, env, thread, command_id, message_id, text, files, intent,
@@ -588,7 +590,11 @@ impl Outbox {
                 Some(files),
             )
             .await?;
-        if changed { Ok(()) } else { Err(OutboxError::Missing) }
+        if changed {
+            Ok(())
+        } else {
+            Err(OutboxError::Missing)
+        }
     }
 
     async fn update(
@@ -725,50 +731,48 @@ impl Outbox {
         let files = files.map(|f| serde_json::to_string(f).unwrap_or_else(|_| "[]".to_owned()));
         let fresh = (new_id("cmd"), new_id("msg"));
         let now = now_ms();
-        let result = self
-            .durably(move |tx| {
-                Box::pin(async move {
-                    let current = sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "SELECT {COLUMNS} FROM outbox WHERE account = ? AND env = ? AND message_id = ?"
-                    )))
-                    .bind(&scope.account)
-                    .bind(&scope.environment)
-                    .bind(&message_id)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .as_ref()
-                    .map(entry);
-                    let Some(current) = current else {
-                        return Ok(Err(OutboxError::Missing));
-                    };
-                    if !current.editable() {
-                        return Ok(Err(OutboxError::InFlight));
-                    }
-                    // Ids the server refused stay refused: an edit of one is a new message.
-                    let (command_id, new_message_id) = if current.dispatched {
-                        fresh
-                    } else {
-                        (current.command_id.clone(), current.message_id.clone())
-                    };
-                    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "UPDATE outbox SET text = ?, files = COALESCE(?, files), command_id = ?,
+        self.durably(move |tx| {
+            Box::pin(async move {
+                let current = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT {COLUMNS} FROM outbox WHERE account = ? AND env = ? AND message_id = ?"
+                )))
+                .bind(&scope.account)
+                .bind(&scope.environment)
+                .bind(&message_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .as_ref()
+                .map(entry);
+                let Some(current) = current else {
+                    return Ok(Err(OutboxError::Missing));
+                };
+                if !current.editable() {
+                    return Ok(Err(OutboxError::InFlight));
+                }
+                // Ids the server refused stay refused: an edit of one is a new message.
+                let (command_id, new_message_id) = if current.dispatched {
+                    fresh
+                } else {
+                    (current.command_id.clone(), current.message_id.clone())
+                };
+                let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE outbox SET text = ?, files = COALESCE(?, files), command_id = ?,
                            message_id = ?, state = 'pending', dispatched = 0, attempts = 0,
                            error = NULL, retry_at = 0, updated_at = ?
                          WHERE position = ? RETURNING {COLUMNS}"
-                    )))
-                    .bind(&text)
-                    .bind(files)
-                    .bind(command_id)
-                    .bind(new_message_id)
-                    .bind(now)
-                    .bind(current.position)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                    Ok(Ok(entry(&row)))
-                })
+                )))
+                .bind(&text)
+                .bind(files)
+                .bind(command_id)
+                .bind(new_message_id)
+                .bind(now)
+                .bind(current.position)
+                .fetch_one(&mut *tx)
+                .await?;
+                Ok(Ok(entry(&row)))
             })
-            .await?;
-        result
+        })
+        .await?
     }
 
     /// Withdraws an entry the server has not got. After this it can never go.
@@ -779,38 +783,36 @@ impl Outbox {
     pub async fn cancel(&self, message_id: &str) -> Result<OutboxEntry, OutboxError> {
         let scope = self.scope.clone();
         let message_id = message_id.to_owned();
-        let result = self
-            .durably(move |tx| {
-                Box::pin(async move {
-                    let removed = sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "DELETE FROM outbox WHERE account = ? AND env = ? AND message_id = ?
+        self.durably(move |tx| {
+            Box::pin(async move {
+                let removed = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM outbox WHERE account = ? AND env = ? AND message_id = ?
                            AND state IN ('pending', 'rejected') RETURNING {COLUMNS}"
-                    )))
-                    .bind(&scope.account)
-                    .bind(&scope.environment)
-                    .bind(&message_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    if let Some(row) = removed {
-                        return Ok(Ok(entry(&row)));
-                    }
-                    let exists: Option<i64> = sqlx::query_scalar(
-                        "SELECT position FROM outbox WHERE account = ? AND env = ? AND message_id = ?",
-                    )
-                    .bind(&scope.account)
-                    .bind(&scope.environment)
-                    .bind(&message_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    Ok(Err(if exists.is_some() {
-                        OutboxError::InFlight
-                    } else {
-                        OutboxError::Missing
-                    }))
-                })
+                )))
+                .bind(&scope.account)
+                .bind(&scope.environment)
+                .bind(&message_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(row) = removed {
+                    return Ok(Ok(entry(&row)));
+                }
+                let exists: Option<i64> = sqlx::query_scalar(
+                    "SELECT position FROM outbox WHERE account = ? AND env = ? AND message_id = ?",
+                )
+                .bind(&scope.account)
+                .bind(&scope.environment)
+                .bind(&message_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                Ok(Err(if exists.is_some() {
+                    OutboxError::InFlight
+                } else {
+                    OutboxError::Missing
+                }))
             })
-            .await?;
-        result
+        })
+        .await?
     }
 
     /// The server's thread shows these message ids: their entries are done, whatever state they
