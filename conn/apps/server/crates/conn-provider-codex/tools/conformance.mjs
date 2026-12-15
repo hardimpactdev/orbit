@@ -1110,6 +1110,8 @@ const replayKey = (frame, ignoredConfigKeys) => {
   let f = norm(frame);
   if (["thread/start", "thread/resume", "thread/fork"].includes(f?.method) && f.params && typeof f.params === "object") {
     const { cwd: _c, model: _m, config, ...params } = f.params;
+    // T3 replay.ts: older recordings omitted the source for ordinary starts.
+    if (f.method === "thread/start" && params.threadSource === "user") delete params.threadSource;
     if (config && typeof config === "object") {
       const owned = Object.fromEntries(
         Object.entries(config).filter(

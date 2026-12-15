@@ -441,3 +441,35 @@ test("identical protocol or permission changes cannot hide behind product names"
     assert.match(report(), /OPEN /);
   }
 });
+
+function recorded(t, method, tsParams, rustParams = tsParams, model = "one") {
+  const run = (params) => [start, request(method, params), frame(model)];
+  const scenario = capture(t, "rec-simple", { ts: run(tsParams), rust: run(rustParams) });
+  const entries = [request(method, {}), frame("one")].map(({ frame }) => ({ type: "expect_outbound", frame }));
+  writeFileSync(join(scenario.dir, "transcript.json"), JSON.stringify({ entries }));
+  return { ...scenario, recording: true };
+}
+
+test("ordinary thread starts match legacy recordings through the next frame", (t) => {
+  const user = { threadSource: "user" };
+  assert.match(check([recorded(t, "thread/start", user)], 0), /2\/2 TS, 2\/2 Rust/);
+  const later = check([recorded(t, "thread/start", user, user, "changed")], 1);
+  for (const side of ["ts", "rust"]) assert.match(later, new RegExp(`OPEN +recording-${side} turn/start`));
+  const live = check([recorded(t, "thread/start", user, {})], 1);
+  assert.match(live, /OPEN +frame thread\/start .*threadSource/);
+  assert.match(live, /2\/2 TS, 2\/2 Rust/);
+});
+
+test("recordings retain delegated and unknown sources and non-start fields", (t) => {
+  for (const [method, threadSource] of [
+    ["thread/start", "subagent"],
+    ["thread/start", "other"],
+    ["thread/start", null],
+    ["thread/resume", "user"],
+    ["thread/fork", "user"],
+  ]) {
+    const output = check([recorded(t, method, { threadSource })], 1);
+    assert.match(output, /OPEN +recording-ts thread\//);
+    assert.match(output, /OPEN +recording-rust thread\//);
+  }
+});
