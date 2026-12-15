@@ -164,6 +164,9 @@ impl Routes {
         let at = route.at;
         let listener = {
             let _entered = runtime.enter();
+            // Linux checks TIME_WAIT again at listen, so restore reuse when the hold ends.
+            #[cfg(all(test, target_os = "linux"))]
+            socket.set_reuseaddr(true).expect("reuse at listen");
             socket
                 .listen(BACKLOG)
                 .map_err(|e| format!("conn.listen_unavailable: cannot listen on {at}: {e}"))?
@@ -295,6 +298,9 @@ fn bind(at: SocketAddrV4) -> Result<TcpSocket, String> {
     let socket = TcpSocket::new_v4().map_err(refuse)?;
     socket.set_reuseaddr(true).map_err(refuse)?;
     socket.bind(at.into()).map_err(refuse)?;
+    // Linux permits a second SO_REUSEADDR socket to listen while this one is only bound.
+    #[cfg(all(test, target_os = "linux"))]
+    socket.set_reuseaddr(false).map_err(refuse)?;
     Ok(socket)
 }
 
@@ -314,6 +320,15 @@ fn unclaimed_wildcard(port: u16) -> Result<(), String> {
     for (wildcard, probe) in probes {
         // A host without IPv6 has no IPv6 wildcard to hold the port.
         let Ok(probe) = probe else { continue };
+        // Linux wildcards overlap the fake guest on 127.0.0.1. A different loopback address
+        // still conflicts with every IPv4 wildcard listener. Keep the IPv6 probe IPv6-only.
+        #[cfg(all(test, target_os = "linux"))]
+        let wildcard = if wildcard.is_ipv4() {
+            SocketAddr::from(([127, 0, 0, 2], port))
+        } else {
+            rustix::net::sockopt::set_ipv6_v6only(&probe, true).expect("IPv6-only wildcard probe");
+            wildcard
+        };
         match probe
             .set_reuseaddr(true)
             .and_then(|()| probe.bind(wildcard))
