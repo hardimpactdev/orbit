@@ -3,7 +3,8 @@
 
 use crate::archive::{self, Layout};
 use crate::official::{
-    self, MacCodesignVerifier, OfficialCacheLayout, OfficialPolicy, ReuseHashMode, RuntimeMode,
+    self, MacCodesignVerifier, OfficialCacheLayout, OfficialHelperPaths, OfficialPolicy,
+    OfficialRuntimeConfig, ReuseHashMode, RuntimeMode,
 };
 use crate::{StartOptions, WebError, WebRuntimeState};
 use cef::{args::Args, *};
@@ -12,6 +13,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     fn conn_cef_install_app_hooks();
@@ -77,6 +79,100 @@ fn path_to_cef_string(path: &std::path::Path) -> CefString {
     CefString::from(path.to_string_lossy().as_ref())
 }
 
+/// Short TTL avoiding redundant `codesign` verification across immediate back-to-back
+/// host warmup steps (`ensure_installed` -> `prepare` -> `preload_framework`) while still
+/// requiring fresh verification before a later `dlopen`.
+const HOST_VERIFY_COALESCE_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+struct RecentSlotVerification {
+    slot_dir: PathBuf,
+    archive_sha256: String,
+    verified_at: Instant,
+}
+
+#[derive(Clone)]
+struct RecentHelpersVerification {
+    macos_dir: PathBuf,
+    helpers: OfficialHelperPaths,
+    verified_at: Instant,
+}
+
+static RECENT_SLOT_VERIFICATION: Mutex<Option<RecentSlotVerification>> = Mutex::new(None);
+static RECENT_HELPERS_VERIFICATION: Mutex<Option<RecentHelpersVerification>> = Mutex::new(None);
+/// Verified official launch targets bound to the framework already mapped by `preload_framework`.
+static PRELOADED_OFFICIAL_TARGETS: Mutex<Option<LaunchTargets>> = Mutex::new(None);
+
+/// Records that `ensure_installed` just verified `config` in `layout` so an immediate
+/// back-to-back `prepare()` / `preload_framework()` call in the same warmup sequence does
+/// not re-run the same `codesign` checks milliseconds later.
+pub(crate) fn record_official_slot_verified(
+    layout: &OfficialCacheLayout,
+    config: &OfficialRuntimeConfig,
+) {
+    if let Ok(mut slot) = RECENT_SLOT_VERIFICATION.lock() {
+        *slot = Some(RecentSlotVerification {
+            slot_dir: layout.slot_dir(config),
+            archive_sha256: config.archive_sha256.clone(),
+            verified_at: Instant::now(),
+        });
+    }
+}
+
+fn ensure_official_slot_verified(
+    layout: &OfficialCacheLayout,
+    config: &OfficialRuntimeConfig,
+    verifier: &MacCodesignVerifier,
+) -> Result<(), WebError> {
+    let slot_dir = layout.slot_dir(config);
+    let recently_verified = RECENT_SLOT_VERIFICATION
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .is_some_and(|rec| {
+            rec.slot_dir == slot_dir
+                && rec.archive_sha256 == config.archive_sha256
+                && rec.verified_at.elapsed() < HOST_VERIFY_COALESCE_TTL
+        });
+    if recently_verified {
+        return Ok(());
+    }
+    official::verify_cached_official_slot(
+        layout,
+        config,
+        OfficialPolicy::PRODUCTION,
+        verifier,
+        ReuseHashMode::SignatureBound,
+    )?;
+    record_official_slot_verified(layout, config);
+    Ok(())
+}
+
+fn ensure_official_helpers_verified(
+    config: &OfficialRuntimeConfig,
+    verifier: &MacCodesignVerifier,
+) -> Result<OfficialHelperPaths, WebError> {
+    if let Some(rec) = RECENT_HELPERS_VERIFICATION
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        && rec.macos_dir == config.macos_dir
+        && rec.verified_at.elapsed() < HOST_VERIFY_COALESCE_TTL
+    {
+        return Ok(rec.helpers);
+    }
+    let helpers = official::verify_official_helpers(config, verifier)?;
+    if let Ok(mut guard) = RECENT_HELPERS_VERIFICATION.lock() {
+        *guard = Some(RecentHelpersVerification {
+            macos_dir: config.macos_dir.clone(),
+            helpers: helpers.clone(),
+            verified_at: Instant::now(),
+        });
+    }
+    Ok(helpers)
+}
+
+#[derive(Clone)]
 struct LaunchTargets {
     runtime_bundle: PathBuf,
     framework_dir: PathBuf,
@@ -101,16 +197,18 @@ pub(crate) fn prepare() -> Result<(), WebError> {
 fn prepare_targets() -> Result<LaunchTargets, WebError> {
     match official::resolve_current_runtime_mode()? {
         RuntimeMode::Official(config) => {
+            if super::loader_support::is_loaded()
+                && let Some(preloaded) = PRELOADED_OFFICIAL_TARGETS
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+            {
+                return Ok(preloaded);
+            }
             let layout = OfficialCacheLayout::default_system()?;
             let verifier = MacCodesignVerifier;
-            official::verify_cached_official_slot(
-                &layout,
-                &config,
-                OfficialPolicy::PRODUCTION,
-                &verifier,
-                ReuseHashMode::SignatureBound,
-            )?;
-            let helpers = official::verify_official_helpers(&config, &verifier)?;
+            ensure_official_slot_verified(&layout, &config, &verifier)?;
+            let helpers = ensure_official_helpers_verified(&config, &verifier)?;
             Ok(LaunchTargets {
                 runtime_bundle: layout.conn_web_bundle(&config),
                 framework_dir: layout.framework_dir(&config),
@@ -169,22 +267,30 @@ fn ensure_early_zone_verified_for_dlopen() -> Result<(), WebError> {
 /// Refuses to perform `dlopen` unless [`crate::register_early_malloc_zone`] verified
 /// `DelegatingDefaultZoneForPartitionAlloc` at `malloc_zones[0]`. In official release mode,
 /// verifies cached framework signatures, native inventory, notices, and staged helpers before
-/// mapping.
+/// mapping, and saves the verified launch targets so main-thread [`start`] avoids redundant
+/// `codesign` spawns after `dlopen` has already succeeded.
 pub(crate) fn preload_framework() -> Result<(), WebError> {
     ensure_early_zone_verified_for_dlopen()?;
-    let framework_binary = match official::resolve_current_runtime_mode()? {
+    match official::resolve_current_runtime_mode()? {
         RuntimeMode::Official(config) => {
             let layout = OfficialCacheLayout::default_system()?;
             let verifier = MacCodesignVerifier;
-            official::verify_cached_official_slot(
-                &layout,
-                &config,
-                OfficialPolicy::PRODUCTION,
-                &verifier,
-                ReuseHashMode::SignatureBound,
-            )?;
-            let _ = official::verify_official_helpers(&config, &verifier)?;
-            layout.framework_binary(&config)
+            ensure_official_slot_verified(&layout, &config, &verifier)?;
+            let helpers = ensure_official_helpers_verified(&config, &verifier)?;
+            let targets = LaunchTargets {
+                runtime_bundle: layout.conn_web_bundle(&config),
+                framework_dir: layout.framework_dir(&config),
+                framework_binary: layout.framework_binary(&config),
+                browser_subprocess: helpers.helper_exe,
+                renderer_subprocess: Some(helpers.renderer_exe),
+                profile_dir: layout.profile_dir(),
+                log_file: layout.log_file(),
+            };
+            load_framework_binary(&targets.framework_binary)?;
+            if let Ok(mut guard) = PRELOADED_OFFICIAL_TARGETS.lock() {
+                *guard = Some(targets);
+            }
+            Ok(())
         }
         RuntimeMode::Dev => {
             let archive = archive::current_archive().ok_or(WebError::Unsupported(
@@ -194,10 +300,9 @@ pub(crate) fn preload_framework() -> Result<(), WebError> {
             if !archive::is_installed(&layout, &archive.pin()) {
                 return Err(WebError::NotInstalled);
             }
-            layout.framework_binary()
+            load_framework_binary(&layout.framework_binary())
         }
-    };
-    load_framework_binary(&framework_binary)
+    }
 }
 
 fn load_framework_binary(framework_binary: &Path) -> Result<(), WebError> {

@@ -485,7 +485,7 @@ impl WebRuntime {
             let result = match mode {
                 official::RuntimeMode::Official(config) => {
                     let layout = official::OfficialCacheLayout::default_system()?;
-                    download::install_official(
+                    let installed = download::install_official(
                         &config,
                         &layout,
                         &official::MacCodesignVerifier,
@@ -495,7 +495,11 @@ impl WebRuntime {
                             });
                             progress(pct);
                         },
-                    )
+                    );
+                    if installed.is_ok() {
+                        mac::host::record_official_slot_verified(&layout, &config);
+                    }
+                    installed
                 }
                 official::RuntimeMode::Dev => {
                     let archive = archive::current_archive().ok_or(WebError::Unsupported(

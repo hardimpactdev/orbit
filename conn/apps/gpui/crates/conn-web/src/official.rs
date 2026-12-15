@@ -484,14 +484,17 @@ pub(crate) fn resolve_runtime_mode_for_exe(
     let bundle_id = dict
         .get(PLIST_KEY_BUNDLE_ID)
         .and_then(plist::Value::as_string);
-    let has_official_bundle_id = bundle_id == Some(OFFICIAL_BUNDLE_ID);
     let has_source_commit = dict.contains_key(PLIST_KEY_SOURCE_COMMIT);
     let has_any_cef_key = dict.keys().any(|k| k.starts_with(PLIST_KEY_CEF_PREFIX));
 
+    // Do NOT trigger official mode on `CFBundleIdentifier == "com.nckrtl.conn"` alone:
+    // local `scripts/bundle-app.sh release [--install]` also uses `com.nckrtl.conn` without
+    // `OrbitSourceCommit`, `OrbitCef*` pins, staged CEF helpers, or `CONN_WEB_OFFICIAL_RELEASE=1`.
+    // Official release builds always carry the compile-time marker (`compiled_official`) AND/OR
+    // release assembly markers (`OrbitSourceCommit`, `OrbitCef*`, staged CEF helpers).
     let must_be_official = compiled_official
         || is_standalone_helper_name
         || staged_official_helpers
-        || has_official_bundle_id
         || has_source_commit
         || has_any_cef_key;
 
@@ -2249,6 +2252,9 @@ pub(crate) struct SignedTargetSpec<'a> {
     pub(crate) identifier: &'a str,
     pub(crate) entitlements: EntitlementPolicy,
     pub(crate) deep: bool,
+    /// When `true`, also runs `codesign -d -r-` to verify the embedded designated requirement
+    /// text in addition to `--verify --strict --test-requirement`. Used on fresh install.
+    pub(crate) check_embedded_requirement: bool,
 }
 
 /// Verified cryptographic identity returned by [`SignatureVerifier`].
@@ -2289,6 +2295,8 @@ impl SignatureVerifier for MacCodesignVerifier {
         let expected_req = designated_requirement_for(spec.identifier);
         let test_req = format!("={expected_req}");
 
+        // 1. Cryptographically verify signature integrity, CodeResources, certificate chain,
+        //    Developer ID OIDs, Team ID `9SVJ4SYB9B`, and exact signing identifier.
         let mut verify_args = vec!["--verify", "--strict"];
         if spec.deep {
             verify_args.push("--deep");
@@ -2306,64 +2314,56 @@ impl SignatureVerifier for MacCodesignVerifier {
             )));
         }
 
+        // 2. Single combined display call: `-dvvv` writes full signature details (including
+        //    `CDHash` / `CandidateCDHash sha256`, `flags=...(runtime)`, `Timestamp`, and 3-cert
+        //    Apple Developer ID authority chain) to stderr, while `--entitlements - --xml`
+        //    writes the XML entitlements plist to stdout.
         let details_out = Command::new(CODESIGN_PATH)
-            .args(["-dvv", target_str])
+            .args(["-dvvv", "--entitlements", "-", "--xml", target_str])
             .output()
-            .map_err(|err| WebError::Integrity(format!("failed to invoke codesign -dvv: {err}")))?;
+            .map_err(|err| {
+                WebError::Integrity(format!("failed to invoke codesign -dvvv: {err}"))
+            })?;
         if !details_out.status.success() {
             return Err(WebError::Integrity(format!(
-                "codesign -dvv failed for {}",
+                "codesign -dvvv failed for {}",
                 spec.identifier
             )));
         }
-        let combined_details = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&details_out.stdout),
-            String::from_utf8_lossy(&details_out.stderr)
-        );
-        let cdhash = verify_signature_details(&combined_details, spec.identifier)?;
-
-        let req_out = Command::new(CODESIGN_PATH)
-            .args(["-d", "-r-", target_str])
-            .output()
-            .map_err(|err| {
-                WebError::Integrity(format!("failed to invoke codesign -d -r-: {err}"))
-            })?;
-        if !req_out.status.success() {
-            return Err(WebError::Integrity(format!(
-                "codesign -d -r- failed for {}",
-                spec.identifier
-            )));
-        }
-        let combined_req = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&req_out.stdout),
-            String::from_utf8_lossy(&req_out.stderr)
-        );
-        verify_designated_requirement(&combined_req, &expected_req)?;
-
-        let ent_out = Command::new(CODESIGN_PATH)
-            .args(["-d", "--entitlements", "-", "--xml", target_str])
-            .output()
-            .map_err(|err| {
-                WebError::Integrity(format!("failed to invoke codesign entitlements: {err}"))
-            })?;
-        if !ent_out.status.success() {
-            return Err(WebError::Integrity(format!(
-                "codesign entitlements inspection failed for {}",
-                spec.identifier
-            )));
-        }
-        let ent_stdout = String::from_utf8_lossy(&ent_out.stdout);
+        let details_stderr = String::from_utf8_lossy(&details_out.stderr);
+        let cdhash = verify_signature_details(&details_stderr, spec.identifier)?;
+        let ent_stdout = String::from_utf8_lossy(&details_out.stdout);
         verify_entitlements(&ent_stdout, spec.entitlements)?;
+
+        // 3. On fresh install, also inspect embedded designated requirement text via `-d -r-`.
+        if spec.check_embedded_requirement {
+            let req_out = Command::new(CODESIGN_PATH)
+                .args(["-d", "-r-", target_str])
+                .output()
+                .map_err(|err| {
+                    WebError::Integrity(format!("failed to invoke codesign -d -r-: {err}"))
+                })?;
+            if !req_out.status.success() {
+                return Err(WebError::Integrity(format!(
+                    "codesign -d -r- failed for {}",
+                    spec.identifier
+                )));
+            }
+            let combined_req = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&req_out.stdout),
+                String::from_utf8_lossy(&req_out.stderr)
+            );
+            verify_designated_requirement(&combined_req, &expected_req)?;
+        }
 
         Ok(VerifiedSignature { cdhash })
     }
 }
 
-/// Parses and validates `codesign -dvv` output for trusted team `9SVJ4SYB9B`,
+/// Parses and validates `codesign -dvvv` stderr output for trusted team `9SVJ4SYB9B`,
 /// Developer ID Application authority chain, hardened runtime, secure timestamp,
-/// exact `Identifier`, and `CDHash`.
+/// exact `Identifier`, and SHA-256 `CDHash` (`CDHash=` / `CandidateCDHash sha256=`).
 pub(crate) fn verify_signature_details(
     details: &str,
     expected_identifier: &str,
@@ -2371,7 +2371,9 @@ pub(crate) fn verify_signature_details(
     let mut identifiers = Vec::new();
     let mut teams = Vec::new();
     let mut authorities = Vec::new();
-    let mut cdhashes = Vec::new();
+    let mut primary_cdhashes = Vec::new();
+    let mut candidate_sha256_cdhashes = Vec::new();
+    let mut candidate_full_sha256_cdhashes = Vec::new();
     let mut has_runtime = false;
     let mut has_timestamp = false;
     let mut is_adhoc = false;
@@ -2386,8 +2388,30 @@ pub(crate) fn verify_signature_details(
             authorities.push(auth);
         } else if let Some(hash) = line.strip_prefix("CDHash=") {
             let trimmed = hash.trim().to_ascii_lowercase();
-            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                cdhashes.push(trimmed);
+            if trimmed.len() >= 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                primary_cdhashes.push(trimmed);
+            } else {
+                return Err(WebError::Integrity(format!(
+                    "malformed CDHash in signature details for {expected_identifier}"
+                )));
+            }
+        } else if let Some(hash) = line.strip_prefix("CandidateCDHash sha256=") {
+            let trimmed = hash.trim().to_ascii_lowercase();
+            if trimmed.len() >= 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                candidate_sha256_cdhashes.push(trimmed);
+            } else {
+                return Err(WebError::Integrity(format!(
+                    "malformed CandidateCDHash sha256 in signature details for {expected_identifier}"
+                )));
+            }
+        } else if let Some(hash) = line.strip_prefix("CandidateCDHashFull sha256=") {
+            let trimmed = hash.trim().to_ascii_lowercase();
+            if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                candidate_full_sha256_cdhashes.push(trimmed);
+            } else {
+                return Err(WebError::Integrity(format!(
+                    "malformed CandidateCDHashFull sha256 in signature details for {expected_identifier}"
+                )));
             }
         } else if line == "Signature=adhoc" {
             is_adhoc = true;
@@ -2442,12 +2466,44 @@ pub(crate) fn verify_signature_details(
             "unexpected Developer ID authority chain for {expected_identifier}"
         )));
     }
-    if cdhashes.len() != 1 || cdhashes[0].len() < 40 {
+
+    if primary_cdhashes.len() > 1
+        || candidate_sha256_cdhashes.len() > 1
+        || candidate_full_sha256_cdhashes.len() > 1
+    {
         return Err(WebError::Integrity(format!(
-            "signature details for {expected_identifier} missing valid CDHash"
+            "ambiguous multiple CDHash values in signature details for {expected_identifier}"
         )));
     }
-    Ok(cdhashes.swap_remove(0))
+
+    let chosen = if let Some(primary) = primary_cdhashes.pop() {
+        if let Some(cand) = candidate_sha256_cdhashes.first()
+            && cand != &primary
+        {
+            return Err(WebError::Integrity(format!(
+                "CDHash disagrees with CandidateCDHash sha256 for {expected_identifier}"
+            )));
+        }
+        primary
+    } else if let Some(cand) = candidate_sha256_cdhashes.pop() {
+        cand
+    } else if let Some(full) = candidate_full_sha256_cdhashes.first() {
+        full[..40].to_owned()
+    } else {
+        return Err(WebError::Integrity(format!(
+            "signature details for {expected_identifier} missing valid SHA-256 CDHash"
+        )));
+    };
+
+    if let Some(full) = candidate_full_sha256_cdhashes.first()
+        && !full.starts_with(&chosen)
+    {
+        return Err(WebError::Integrity(format!(
+            "CDHash disagrees with CandidateCDHashFull sha256 for {expected_identifier}"
+        )));
+    }
+
+    Ok(chosen)
 }
 
 fn has_hardened_runtime_flag(line: &str) -> bool {
@@ -2826,6 +2882,7 @@ pub(crate) fn verify_staged_helper_binary(
         identifier: role.signing_identifier(),
         entitlements: role.entitlement_policy(),
         deep: false,
+        check_embedded_requirement: false,
     };
     let _verified = verifier.verify_target(exe_path, &spec)?;
     Ok(())
@@ -3188,18 +3245,24 @@ fn verify_slot_contents(
         .join("Frameworks")
         .join(FRAMEWORK_NAME);
     let mut cdhashes = BTreeMap::new();
+    let is_fresh_install = expected_manifest.is_none();
     for spec in FRAMEWORK_NATIVE_SPECS {
         let target_path = if spec.is_framework_main {
             fw_dir.clone()
         } else {
             fw_dir.join(spec.rel_path)
         };
+        // On fresh install, run `--deep` on the framework bundle and `-d -r-` on all 4 targets.
+        // On reuse, all 3 nested dylibs are verified explicitly right before the framework, so
+        // omitting `--deep` avoids double-verifying them while `--verify --strict` still checks
+        // `_CodeSignature/CodeResources` and `--test-requirement` still enforces the exact policy.
         let verified = verifier.verify_target(
             &target_path,
             &SignedTargetSpec {
                 identifier: spec.signing_identifier,
                 entitlements: EntitlementPolicy::None,
-                deep: spec.is_framework_main,
+                deep: is_fresh_install && spec.is_framework_main,
+                check_embedded_requirement: is_fresh_install,
             },
         )?;
         if let Some(manifest) = expected_manifest {
@@ -3641,7 +3704,7 @@ mod tests {
     }
 
     struct MockVerifier {
-        calls: RefCell<Vec<(String, EntitlementPolicy, bool)>>,
+        calls: RefCell<Vec<(String, EntitlementPolicy, bool, bool)>>,
         fail_identifier: Option<String>,
         override_cdhash: Option<String>,
     }
@@ -3666,6 +3729,7 @@ mod tests {
                 spec.identifier.to_owned(),
                 spec.entitlements,
                 spec.deep,
+                spec.check_embedded_requirement,
             ));
             if self.fail_identifier.as_deref() == Some(spec.identifier) {
                 return Err(WebError::Integrity(format!(
@@ -3808,21 +3872,64 @@ mod tests {
             "official bundle must enter Official mode"
         );
 
-        // 4. Official bundle ID missing OrbitCef* keys -> MUST FAIL CLOSED (NO dev fallback!).
-        let stripped_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+        // 4. Local `scripts/bundle-app.sh release [--install]` shape: uses `com.nckrtl.conn`
+        //    WITHOUT `OrbitSourceCommit`, `OrbitCef*` pins, staged CEF helpers, or
+        //    `CONN_WEB_OFFICIAL_RELEASE=1` -> must stay functional in Dev mode!
+        let local_release_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
 </dict></plist>"#;
-        let stripped_exe = write_app_bundle(
+        let local_release_exe = write_app_bundle(
             tmp.path(),
-            "Stripped.app",
+            "LocalRelease.app",
             "conn-app",
-            Some(stripped_plist),
+            Some(local_release_plist),
+            false,
+        );
+        assert_eq!(
+            resolve_runtime_mode_for_exe(&local_release_exe, false, ZipBounds::PRODUCTION)?,
+            RuntimeMode::Dev,
+            "local bundle-app.sh release [--install] without official markers must stay in Dev mode"
+        );
+        // Same plist on a binary compiled with CONN_WEB_OFFICIAL_RELEASE=1 -> MUST FAIL CLOSED!
+        assert!(
+            resolve_runtime_mode_for_exe(&local_release_exe, true, ZipBounds::PRODUCTION).is_err(),
+            "official compiled binary must fail closed when OrbitCef* metadata is absent (no fallback)"
+        );
+
+        // 4b. Unsigned-release / official bundle with OrbitSourceCommit but missing OrbitCef*
+        //     must fail closed even without compiled_official.
+        let commit_only_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+  <key>OrbitSourceCommit</key><string>0123456789abcdef0123456789abcdef01234567</string>
+</dict></plist>"#;
+        let commit_only_exe = write_app_bundle(
+            tmp.path(),
+            "CommitOnly.app",
+            "conn-app",
+            Some(commit_only_plist),
             false,
         );
         assert!(
-            resolve_runtime_mode_for_exe(&stripped_exe, false, ZipBounds::PRODUCTION).is_err(),
-            "com.nckrtl.conn missing OrbitCef* metadata must fail closed without dev fallback"
+            resolve_runtime_mode_for_exe(&commit_only_exe, false, ZipBounds::PRODUCTION).is_err(),
+            "bundle with OrbitSourceCommit missing OrbitCef* metadata must fail closed without dev fallback"
+        );
+
+        // 4c. Bundle with staged conn-cef-helper / conn-cef-renderer but missing OrbitCef*
+        //     must fail closed even without compiled_official.
+        let staged_helpers_no_pins_exe = write_app_bundle(
+            tmp.path(),
+            "StagedHelpersNoPins.app",
+            "conn-app",
+            Some(local_release_plist),
+            true,
+        );
+        assert!(
+            resolve_runtime_mode_for_exe(&staged_helpers_no_pins_exe, false, ZipBounds::PRODUCTION)
+                .is_err(),
+            "bundle staging conn-cef-helper/renderer without OrbitCef* pins must fail closed"
         );
 
         // 5. Wrong type for OrbitCefArchiveBytes (string instead of integer) -> fails closed.
@@ -3966,24 +4073,74 @@ mod tests {
     #[test]
     #[expect(clippy::panic_in_result_fn, reason = "test assertions")]
     fn signature_details_requirement_and_entitlement_parsers() -> Result<(), WebError> {
-        let valid_details = "\
-Executable=/path/to/bin
+        // Real macOS `codesign -dvvv` stderr output including CandidateCDHash sha1/sha256,
+        // CandidateCDHashFull sha256, and primary CDHash.
+        let real_dvvv_details = "\
+Executable=/Users/nick/Library/Application Support/conn-gpui/cef/official/slot/Conn Web.bundle/Contents/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework
 Identifier=org.cef.framework
 Format=bundle with Mach-O thin (arm64)
-CodeDirectory v=20500 size=1000 flags=0x10000(runtime) hashes=10+2 location=embedded
+CodeDirectory v=20500 size=1892345 flags=0x10000(runtime) hashes=59125+5 location=embedded
+Hash type=sha256 size=32
+CandidateCDHash sha1=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+CandidateCDHash sha256=0123456789abcdef0123456789abcdef01234567
+CandidateCDHashFull sha1=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+CandidateCDHashFull sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+Hash choices=sha256
+CMSDigest=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+CMSDigestType=2
 CDHash=0123456789abcdef0123456789abcdef01234567
-Signature size=9000
+Signature size=9051
 Authority=Developer ID Application: Hard Impact (9SVJ4SYB9B)
 Authority=Developer ID Certification Authority
 Authority=Apple Root CA
 Timestamp=15 Dec 2026 at 12:00:00
+Info.plist entries=24
 TeamIdentifier=9SVJ4SYB9B
+Runtime Version=15.0.0
+Sealed Resources version=2 rules=13 files=228
+Internal requirements count=1 size=180
 ";
-        let cdhash = verify_signature_details(valid_details, "org.cef.framework")?;
+        let cdhash = verify_signature_details(real_dvvv_details, "org.cef.framework")?;
         assert_eq!(
             cdhash, "0123456789abcdef0123456789abcdef01234567",
-            "should extract CDHash from valid details"
+            "should extract SHA-256 CDHash from real codesign -dvvv output"
         );
+
+        // Output with CandidateCDHash sha256 (and no standalone CDHash= line) is accepted.
+        let candidate_only =
+            real_dvvv_details.replace("CDHash=0123456789abcdef0123456789abcdef01234567\n", "");
+        assert_eq!(
+            verify_signature_details(&candidate_only, "org.cef.framework")?,
+            "0123456789abcdef0123456789abcdef01234567",
+            "should fall back to CandidateCDHash sha256 when CDHash= is absent"
+        );
+
+        // SHA-1-only CandidateCDHash (no CDHash=, no sha256) must be rejected.
+        let sha1_only = candidate_only
+            .replace(
+                "CandidateCDHash sha256=0123456789abcdef0123456789abcdef01234567\n",
+                "",
+            )
+            .replace(
+                "CandidateCDHashFull sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+                "",
+            );
+        assert!(
+            verify_signature_details(&sha1_only, "org.cef.framework").is_err(),
+            "SHA-1-only CandidateCDHash must be rejected"
+        );
+
+        // Conflicting CDHash= vs CandidateCDHash sha256= must be rejected.
+        let conflicting_cdhash = real_dvvv_details.replace(
+            "CDHash=0123456789abcdef0123456789abcdef01234567",
+            "CDHash=ffffffffffffffffffffffffffffffffffffffff",
+        );
+        assert!(
+            verify_signature_details(&conflicting_cdhash, "org.cef.framework").is_err(),
+            "conflicting CDHash and CandidateCDHash sha256 must be rejected"
+        );
+
+        let valid_details = real_dvvv_details;
 
         // Reject wrong team, adhoc, missing runtime, missing timestamp
         assert!(
@@ -4092,6 +4249,39 @@ TeamIdentifier=9SVJ4SYB9B
         install_official_from_zip_locked(&lock, &zip_path, &config, &layout, policy, &verifier)?;
         drop(lock);
 
+        // Fresh install runs --deep on the framework bundle and -d -r- on all 4 targets.
+        assert_eq!(
+            *verifier.calls.borrow(),
+            vec![
+                (
+                    "org.cef.framework.libcef_sandbox".to_owned(),
+                    EntitlementPolicy::None,
+                    false,
+                    true,
+                ),
+                (
+                    "org.cef.framework.libvk_swiftshader".to_owned(),
+                    EntitlementPolicy::None,
+                    false,
+                    true,
+                ),
+                (
+                    "org.cef.framework.libvulkan".to_owned(),
+                    EntitlementPolicy::None,
+                    false,
+                    true,
+                ),
+                (
+                    "org.cef.framework".to_owned(),
+                    EntitlementPolicy::None,
+                    true,
+                    true,
+                ),
+            ],
+            "fresh install must verify all 4 targets with full requirement inspection and --deep on framework"
+        );
+        verifier.calls.borrow_mut().clear();
+
         // Verify staging was cleaned up and separate Conn Web.bundle + notices exist.
         assert!(
             is_official_slot_present(&layout, &config, policy),
@@ -4130,6 +4320,37 @@ TeamIdentifier=9SVJ4SYB9B
             &verifier,
             ReuseHashMode::FullTree,
         )?;
+        // Reuse checks all 4 targets individually without redundant --deep or extra -d -r- call.
+        assert_eq!(
+            *verifier.calls.borrow(),
+            vec![
+                (
+                    "org.cef.framework.libcef_sandbox".to_owned(),
+                    EntitlementPolicy::None,
+                    false,
+                    false,
+                ),
+                (
+                    "org.cef.framework.libvk_swiftshader".to_owned(),
+                    EntitlementPolicy::None,
+                    false,
+                    false,
+                ),
+                (
+                    "org.cef.framework.libvulkan".to_owned(),
+                    EntitlementPolicy::None,
+                    false,
+                    false,
+                ),
+                (
+                    "org.cef.framework".to_owned(),
+                    EntitlementPolicy::None,
+                    false,
+                    false,
+                ),
+            ],
+            "reuse must verify all 4 targets without redundant --deep double-hashing or extra -d -r- calls"
+        );
         verify_official_helpers(&upgraded_cfg, &verifier)?;
 
         // Installing another signed archive preserves the old cache slot.
@@ -4444,6 +4665,39 @@ TeamIdentifier=9SVJ4SYB9B
         install_official_from_zip_locked(&lock, &zip_path, &config, &layout, policy, &verifier)?;
         drop(lock);
 
+        // Fresh install runs --deep on the framework bundle and -d -r- on all 4 targets.
+        assert_eq!(
+            *verifier.calls.borrow(),
+            vec![
+                (
+                    "org.cef.framework.libcef_sandbox".to_owned(),
+                    EntitlementPolicy::None,
+                    false,
+                    true,
+                ),
+                (
+                    "org.cef.framework.libvk_swiftshader".to_owned(),
+                    EntitlementPolicy::None,
+                    false,
+                    true,
+                ),
+                (
+                    "org.cef.framework.libvulkan".to_owned(),
+                    EntitlementPolicy::None,
+                    false,
+                    true,
+                ),
+                (
+                    "org.cef.framework".to_owned(),
+                    EntitlementPolicy::None,
+                    true,
+                    true,
+                ),
+            ],
+            "fresh install must verify all 4 targets with full requirement inspection and --deep on framework"
+        );
+        verifier.calls.borrow_mut().clear();
+
         let slot_mode = fs::symlink_metadata(layout.slot_dir(&config))?.mode() & 0o7777;
         assert_eq!(
             slot_mode, 0o700,
@@ -4470,12 +4724,14 @@ TeamIdentifier=9SVJ4SYB9B
                 (
                     OFFICIAL_HELPER_SIGNING_ID.to_owned(),
                     EntitlementPolicy::None,
-                    false
+                    false,
+                    false,
                 ),
                 (
                     OFFICIAL_RENDERER_SIGNING_ID.to_owned(),
                     EntitlementPolicy::AllowJitOnly,
-                    false
+                    false,
+                    false,
                 ),
             ],
             "helper verification must check exact identifiers and entitlement policies"
