@@ -1432,11 +1432,10 @@ pub(crate) fn local_process_start_time(pid: u32) -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
         let pid_i32 = libc::c_int::try_from(pid).ok()?;
-        // Include unreaped zombies (XNU `PROC_PIDTBSDINFO` `arg = 1`) so a fast-exiting child
-        // that enters `zombproc` immediately after `spawn_runner` still yields its exact
-        // `p_start` identity.
-        DarwinLibproc
-            .proc_bsdinfo(pid_i32)
+        // Probe `allproc` (`arg = 0`) and fall back to `proc_find_zombref` (`arg = 1`) on `ESRCH`
+        // so a fast-exiting child that already set `P_LIST_EXITED` or entered `zombproc` right
+        // after `spawn_runner` still yields its exact `p_start` identity.
+        lookup_macos_bsdinfo(&DarwinLibproc, pid_i32)
             .ok()
             .map(|info| info.start_time_usec)
     }
@@ -1565,6 +1564,10 @@ pub(crate) fn inspect_local_runner_processes(
 /// Apple XNU `SZOMB` process status (`pbi_status == 5`, awaiting collection by parent).
 pub(crate) const MACOS_SZOMB: u32 = 5;
 
+/// Apple XNU `PROC_FLAG_INEXIT` (`<sys/proc_info.h>`, `0x4`): set by `proc_pidbsdinfo` whenever
+/// `p->p_lflag & P_LEXIT` is set while a process is working its way through `exit1`.
+pub(crate) const MACOS_PROC_FLAG_INEXIT: u32 = 0x4;
+
 #[cfg(target_os = "macos")]
 const _: () = assert!(MACOS_SZOMB == libc::SZOMB);
 
@@ -1609,6 +1612,17 @@ impl LibprocLimits {
     }
 }
 
+/// Lookup scope for Darwin `proc_pidinfo(PROC_PIDTBSDINFO, arg)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MacosBsdInfoLookup {
+    /// Live `allproc` lookup only (`arg = 0`, XNU `proc_find`), which rejects `P_LIST_EXITED`
+    /// processes with `ESRCH` — matching XNU `killpg1` / `pgrp_iterate`.
+    LiveOnly,
+    /// Fallback lookup allowing `proc_find_zombref` (`arg = 1`) for exiting (`P_LIST_EXITED`) and
+    /// zombie (`SZOMB`) processes.
+    IncludeZombref,
+}
+
 /// Decoded subset of Darwin `libc::proc_bsdinfo` used for ownership and PID-reuse verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MacosBsdInfo {
@@ -1618,7 +1632,21 @@ pub(crate) struct MacosBsdInfo {
     pub(crate) ruid: u32,
     pub(crate) svuid: u32,
     pub(crate) status: u32,
+    pub(crate) flags: u32,
+    /// True when live `proc_find` (`arg = 0`) returned `ESRCH` and the record came from
+    /// `proc_find_zombref` (`arg = 1`), proving XNU `P_LIST_EXITED` is set even if `p_stat` has
+    /// not yet transitioned to `SZOMB`.
+    pub(crate) from_zombref: bool,
     pub(crate) start_time_usec: u64,
+}
+
+impl MacosBsdInfo {
+    /// Whether XNU has already marked this process exiting (`P_LEXIT` / `P_LIST_EXITED`), so
+    /// `killpg1` / `pgrp_iterate` skips it even while `p_stat` is still `SRUN` before `SZOMB`.
+    #[must_use]
+    pub(crate) const fn is_exiting(&self) -> bool {
+        self.from_zombref || (self.flags & MACOS_PROC_FLAG_INEXIT) != 0
+    }
 }
 
 /// Failure outcome from `proc_pidinfo(PROC_PIDTBSDINFO)`.
@@ -1631,7 +1659,8 @@ pub(crate) enum MacosPidInfoError {
 }
 
 /// Abstracted Darwin `libproc` + `kill(-pgid, 0)` operations so the exact macOS parsing, unit
-/// handling, bounded retry, zombie handling, and overflow logic runs under offline Linux tests.
+/// handling, bounded retry, zombie/exiting handling, and overflow logic runs under offline Linux
+/// tests.
 pub(crate) trait MacosProcOps {
     /// Calls `proc_listpgrppids(pgid, buf, buffersize_bytes)` and returns `(pid_count_or_0_or_neg, errno)`.
     fn proc_listpgrppids(&self, pgid: i32, buf: Option<&mut [i32]>) -> (i32, i32);
@@ -1639,11 +1668,41 @@ pub(crate) trait MacosProcOps {
     /// Calls `proc_listallpids(buf, buffersize_bytes)` and returns `(pid_count_or_0_or_neg, errno)`.
     fn proc_listallpids(&self, buf: Option<&mut [i32]>) -> (i32, i32);
 
-    /// Reads `PROC_PIDTBSDINFO` for `pid`.
-    fn proc_bsdinfo(&self, pid: i32) -> Result<MacosBsdInfo, MacosPidInfoError>;
+    /// Reads `PROC_PIDTBSDINFO` for `pid` using the requested XNU `arg` lookup scope.
+    fn proc_bsdinfo(
+        &self,
+        pid: i32,
+        lookup: MacosBsdInfoLookup,
+    ) -> Result<MacosBsdInfo, MacosPidInfoError>;
 
     /// Probes process-group existence via `kill(-pgid, 0)`. Returns `Err(errno)` on failure.
     fn kill_pgrp_zero(&self, pgid: i32) -> Result<(), i32>;
+}
+
+/// Resolves `PROC_PIDTBSDINFO` for `pid` by probing live `allproc` (`arg = 0`, XNU `proc_find`)
+/// first and falling back to `arg = 1` (`proc_find_zombref`) only on `NotFound` (`ESRCH`).
+///
+/// This distinguishes live signallable members from processes in XNU `exit1` that already set
+/// `P_LIST_EXITED` (which `killpg1`/`pgrp_iterate` skip, returning `EPERM` when no live members
+/// remain) even while `p_stat` is still `SRUN` before reaching `SZOMB`. Any non-`ESRCH` error on
+/// the live probe fails closed immediately without falling back.
+pub(crate) fn lookup_macos_bsdinfo<O: MacosProcOps>(
+    ops: &O,
+    pid: i32,
+) -> Result<MacosBsdInfo, MacosPidInfoError> {
+    match ops.proc_bsdinfo(pid, MacosBsdInfoLookup::LiveOnly) {
+        Ok(mut info) => {
+            info.from_zombref = false;
+            Ok(info)
+        }
+        Err(MacosPidInfoError::NotFound) => ops
+            .proc_bsdinfo(pid, MacosBsdInfoLookup::IncludeZombref)
+            .map(|mut info| {
+                info.from_zombref = true;
+                info
+            }),
+        Err(err) => Err(err),
+    }
 }
 
 /// Clears thread-local `errno` before Darwin `libproc` calls that map kernel `-1` errors to `0`,
@@ -1739,20 +1798,28 @@ impl MacosProcOps for DarwinLibproc {
         }
     }
 
-    fn proc_bsdinfo(&self, pid: i32) -> Result<MacosBsdInfo, MacosPidInfoError> {
+    fn proc_bsdinfo(
+        &self,
+        pid: i32,
+        lookup: MacosBsdInfoLookup,
+    ) -> Result<MacosBsdInfo, MacosPidInfoError> {
         let info_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
             .map_err(|_| MacosPidInfoError::Failed("proc_bsdinfo size overflow".into()))?;
         let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let (arg, from_zombref) = match lookup {
+            MacosBsdInfoLookup::LiveOnly => (0_u64, false),
+            MacosBsdInfoLookup::IncludeZombref => (1_u64, true),
+        };
         clear_errno();
-        // Per Apple XNU `bsd/kern/proc_info.c:proc_pidinfo`, passing non-zero `arg = 1` sets
-        // `findzomb = 1` so `PROC_PIDTBSDINFO` falls back to `proc_find_zombref(pid)` for
-        // exiting/zombie processes in `zombproc` instead of returning `ESRCH`.
+        // Per Apple XNU `bsd/kern/proc_info.c:proc_pidinfo`, `arg = 0` queries live `allproc`
+        // (`proc_find`, rejecting `P_LIST_EXITED` with `ESRCH`), whereas `arg = 1` sets
+        // `findzomb = 1` to fall back to `proc_find_zombref(pid)` for exiting/zombie processes.
         // SAFETY: `info` has size `info_size` matching `PROC_PIDTBSDINFO`.
         let got = unsafe {
             libc::proc_pidinfo(
                 pid,
                 libc::PROC_PIDTBSDINFO,
-                1,
+                arg,
                 info.as_mut_ptr().cast::<libc::c_void>(),
                 info_size,
             )
@@ -1763,12 +1830,12 @@ impl MacosProcOps for DarwinLibproc {
                 return Err(MacosPidInfoError::NotFound);
             }
             return Err(MacosPidInfoError::Failed(format!(
-                "proc_pidinfo({pid}) failed ({got}/{info_size}): {err}"
+                "proc_pidinfo({pid}, arg={arg}) failed ({got}/{info_size}): {err}"
             )));
         }
         if got < info_size {
             return Err(MacosPidInfoError::Failed(format!(
-                "proc_pidinfo({pid}) short read ({got}/{info_size})"
+                "proc_pidinfo({pid}, arg={arg}) short read ({got}/{info_size})"
             )));
         }
         // SAFETY: `proc_pidinfo` wrote a full `proc_bsdinfo` (`got >= info_size`).
@@ -1780,6 +1847,8 @@ impl MacosProcOps for DarwinLibproc {
             ruid: info.pbi_ruid,
             svuid: info.pbi_svuid,
             status: info.pbi_status,
+            flags: info.pbi_flags,
+            from_zombref,
             start_time_usec: info
                 .pbi_start_tvsec
                 .saturating_mul(1_000_000)
@@ -1944,13 +2013,13 @@ pub(crate) fn inspect_macos_pgid_owners_with<O: MacosProcOps>(
     };
 
     let mut verified_live = 0_usize;
-    let mut verified_other_zombies = 0_usize;
+    let mut verified_exiting_or_zombies = 0_usize;
     let mut saw_zombie_leader = false;
     for pid in pids {
         if pid <= 0 {
             continue;
         }
-        let info = match ops.proc_bsdinfo(pid) {
+        let info = match lookup_macos_bsdinfo(ops, pid) {
             Ok(info) => info,
             Err(MacosPidInfoError::NotFound) => continue,
             Err(MacosPidInfoError::Failed(detail)) => {
@@ -1979,8 +2048,17 @@ pub(crate) fn inspect_macos_pgid_owners_with<O: MacosProcOps>(
             if ignore_zombie_leader == Some(info.pid) {
                 saw_zombie_leader = true;
             } else {
-                verified_other_zombies += 1;
+                verified_exiting_or_zombies += 1;
             }
+            continue;
+        }
+        if info.is_exiting() {
+            // Process is irrevocably in XNU `exit1` (`P_LEXIT` / `P_LIST_EXITED`), not yet
+            // `SZOMB`. XNU `killpg1`/`pgrp_iterate` skips `P_LIST_EXITED` members and returns
+            // `EPERM` when no live members remain, so classify as `OwnedZombieOnly` (wait bounded
+            // without signalling; never declare `Absent` until exit completes and reaches `SZOMB`
+            // or is reaped).
+            verified_exiting_or_zombies += 1;
             continue;
         }
         verified_live += 1;
@@ -1988,7 +2066,7 @@ pub(crate) fn inspect_macos_pgid_owners_with<O: MacosProcOps>(
     if verified_live > 0 {
         return ProcessGroupState::OwnedAlive;
     }
-    if verified_other_zombies > 0 {
+    if verified_exiting_or_zombies > 0 {
         return ProcessGroupState::OwnedZombieOnly;
     }
     if saw_zombie_leader {
@@ -2043,7 +2121,7 @@ pub(crate) fn inspect_macos_runner_processes_with<O: MacosProcOps>(
         if pid <= 0 {
             continue;
         }
-        let info = match ops.proc_bsdinfo(pid) {
+        let info = match lookup_macos_bsdinfo(ops, pid) {
             Ok(info) => info,
             Err(MacosPidInfoError::NotFound) => continue,
             Err(MacosPidInfoError::Failed(detail)) => {
@@ -2451,7 +2529,7 @@ pub(crate) fn inspect_local_pid_identity(pid: u32) -> Option<LocalPidIdentity> {
     #[cfg(target_os = "macos")]
     {
         let pid_i32 = libc::c_int::try_from(pid).ok()?;
-        let info = DarwinLibproc.proc_bsdinfo(pid_i32).ok()?;
+        let info = lookup_macos_bsdinfo(&DarwinLibproc, pid_i32).ok()?;
         let pgid = i32::try_from(info.pgid).ok()?;
         Some(LocalPidIdentity {
             pid,
@@ -2459,7 +2537,7 @@ pub(crate) fn inspect_local_pid_identity(pid: u32) -> Option<LocalPidIdentity> {
             ruid: info.ruid,
             euid: info.uid,
             suid: info.svuid,
-            is_zombie: info.status == MACOS_SZOMB,
+            is_zombie: info.status == MACOS_SZOMB || info.is_exiting(),
             start_time: info.start_time_usec,
         })
     }

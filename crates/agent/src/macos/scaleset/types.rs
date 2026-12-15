@@ -452,6 +452,7 @@ pub enum ScalesetError {
         timeout: Duration,
         cleanup_verified: bool,
         quarantined_slot: Option<SlotId>,
+        cleanup_detail: Option<String>,
         output_tail: String,
     },
     /// Runner process failed to start (e.g. spawn error or directory/staging preparation failure).
@@ -693,12 +694,20 @@ impl fmt::Display for ScalesetError {
                 timeout,
                 cleanup_verified: false,
                 quarantined_slot,
+                cleanup_detail,
                 ..
-            } => write!(
-                f,
-                "CI runner exceeded its {}ms execution budget and cleanup was not verified (slot={quarantined_slot:?})",
-                timeout.as_millis()
-            ),
+            } => match cleanup_detail {
+                Some(detail) => write!(
+                    f,
+                    "CI runner exceeded its {}ms execution budget and cleanup was not verified (slot={quarantined_slot:?}): {detail}",
+                    timeout.as_millis()
+                ),
+                None => write!(
+                    f,
+                    "CI runner exceeded its {}ms execution budget and cleanup was not verified (slot={quarantined_slot:?})",
+                    timeout.as_millis()
+                ),
+            },
             Self::StartupFailed {
                 cleanup_verified: true,
                 detail,

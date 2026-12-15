@@ -71,10 +71,11 @@ pub enum ProcessGroupState {
     /// At least one non-zombie process in the group is alive and verified owned by the expected
     /// runner UID (and, when a leader start time was supplied, the leader PID was not recycled).
     OwnedAlive,
-    /// Zero live processes remain in the group, but at least one verified-owned zombie (`SZOMB` /
-    /// `'Z'`) still pins the PGID awaiting collection by its parent or `init`. Not absent yet, and
-    /// must not be signalled (on macOS XNU `killpg1`, signalling a zombie-only PGID returns
-    /// `EPERM`).
+    /// Zero live signallable processes remain in the group, but at least one verified-owned
+    /// exiting (`P_LEXIT` / `P_LIST_EXITED`) or zombie (`SZOMB` / `'Z'`) member still pins the
+    /// PGID awaiting exit completion or collection by its parent/`init`. Not absent yet, and must
+    /// not be signalled (on macOS XNU `killpg1`, signalling a group with only exiting/zombie
+    /// members returns `EPERM`).
     OwnedZombieOnly,
     /// Process group presence or ownership could not be safely verified (e.g. `EPERM`, different
     /// UID, recycled PID start time, or OS probe error). Never signal or assume absence.

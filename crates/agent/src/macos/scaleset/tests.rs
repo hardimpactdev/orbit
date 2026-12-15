@@ -30,14 +30,14 @@ use super::policy::{
 use super::runtime::NativeRunner;
 use super::state::{DurableStore, LedgerRecord, SlotRecord};
 use super::system::{
-    LIBPROC_MAX_PIDS, LibprocLimits, LocalPidIdentity, MACOS_SZOMB, MacosBsdInfo,
-    MacosPidInfoError, MacosProcOps, SystemHost, acquire_local_host_lock, effective_uid,
-    inspect_local_pgid, inspect_local_pgid_live, inspect_local_pid_identity,
-    inspect_macos_pgid_owners_with, inspect_macos_runner_processes_with, local_path_exists,
-    local_process_start_time, local_slot_dir_is_empty, prepare_local_job_dirs,
-    remove_local_job_dir, restore_writable_tree_nofollow, signal_local_pgid,
-    spawn_local_unix_runner, verify_local_entrypoint, verify_local_jobs_root,
-    verify_local_runner_source,
+    LIBPROC_MAX_PIDS, LibprocLimits, LocalPidIdentity, MACOS_PROC_FLAG_INEXIT, MACOS_SZOMB,
+    MacosBsdInfo, MacosBsdInfoLookup, MacosPidInfoError, MacosProcOps, SystemHost,
+    acquire_local_host_lock, effective_uid, inspect_local_pgid, inspect_local_pgid_live,
+    inspect_local_pid_identity, inspect_macos_pgid_owners_with,
+    inspect_macos_runner_processes_with, local_path_exists, local_process_start_time,
+    local_slot_dir_is_empty, lookup_macos_bsdinfo, prepare_local_job_dirs, remove_local_job_dir,
+    restore_writable_tree_nofollow, signal_local_pgid, spawn_local_unix_runner,
+    verify_local_entrypoint, verify_local_jobs_root, verify_local_runner_source,
 };
 use super::types::{
     CancelOutcome, JobAssignment, JobDirs, JobTimeouts, MACOS_BOOTSTRAP_CONTRACT,
@@ -1777,7 +1777,12 @@ sleep 60
             },
         })
         .unwrap_err();
-    assert_eq!(err.code(), "ci.runner_timeout");
+    assert_eq!(
+        err.code(),
+        "ci.runner_timeout",
+        "unexpected timeout error: {err}; slots={:?}",
+        runner.status()
+    );
     assert!(err.cleanup_verified());
     assert_eq!(err.quarantined_slot(), None);
     assert!(
@@ -2779,7 +2784,11 @@ struct FakeMacosLibproc {
     force_all_read: Option<(i32, i32)>,
     /// Observed buffer capacities (in PIDs) passed on each call.
     observed_caps: Mutex<Vec<usize>>,
-    /// Per-PID `PROC_PIDTBSDINFO` lookup table.
+    /// Observed `(pid, lookup)` calls made to `proc_bsdinfo`.
+    observed_bsdinfo_calls: Mutex<Vec<(i32, MacosBsdInfoLookup)>>,
+    /// Per-PID `PROC_PIDTBSDINFO` lookup table. Entries with `from_zombref` or `MACOS_SZOMB`
+    /// return `NotFound` for `LiveOnly` (`arg = 0`) and `Ok` for `IncludeZombref` (`arg = 1`),
+    /// matching Apple XNU `proc_find` vs `proc_find_zombref`.
     infos: std::collections::HashMap<i32, Result<MacosBsdInfo, MacosPidInfoError>>,
     /// Result of `kill(-pgid, 0)`.
     kill_zero: Result<(), i32>,
@@ -2801,6 +2810,7 @@ impl FakeMacosLibproc {
             force_pgrp_read: None,
             force_all_read: None,
             observed_caps: Mutex::new(Vec::new()),
+            observed_bsdinfo_calls: Mutex::new(Vec::new()),
             infos: map,
             kill_zero: Ok(()),
         }
@@ -2808,6 +2818,10 @@ impl FakeMacosLibproc {
 
     fn caps(&self) -> Vec<usize> {
         self.observed_caps.lock().unwrap().clone()
+    }
+
+    fn bsdinfo_calls(&self) -> Vec<(i32, MacosBsdInfoLookup)> {
+        self.observed_bsdinfo_calls.lock().unwrap().clone()
     }
 }
 
@@ -2852,11 +2866,27 @@ impl MacosProcOps for FakeMacosLibproc {
         (i32::try_from(n).unwrap_or(i32::MAX), 0)
     }
 
-    fn proc_bsdinfo(&self, pid: i32) -> Result<MacosBsdInfo, MacosPidInfoError> {
-        self.infos
-            .get(&pid)
-            .cloned()
-            .unwrap_or(Err(MacosPidInfoError::NotFound))
+    fn proc_bsdinfo(
+        &self,
+        pid: i32,
+        lookup: MacosBsdInfoLookup,
+    ) -> Result<MacosBsdInfo, MacosPidInfoError> {
+        self.observed_bsdinfo_calls
+            .lock()
+            .unwrap()
+            .push((pid, lookup));
+        match self.infos.get(&pid).cloned() {
+            Some(Ok(info)) => {
+                let zombref_only = info.from_zombref || info.status == MACOS_SZOMB;
+                if lookup == MacosBsdInfoLookup::LiveOnly && zombref_only {
+                    Err(MacosPidInfoError::NotFound)
+                } else {
+                    Ok(info)
+                }
+            }
+            Some(Err(err)) => Err(err),
+            None => Err(MacosPidInfoError::NotFound),
+        }
     }
 
     fn kill_pgrp_zero(&self, _pgid: i32) -> Result<(), i32> {
@@ -2865,6 +2895,7 @@ impl MacosProcOps for FakeMacosLibproc {
 }
 
 fn bsd_info(pid: u32, pgid: u32, uid: u32, status: u32, start_time_usec: u64) -> MacosBsdInfo {
+    let is_zombie = status == MACOS_SZOMB;
     MacosBsdInfo {
         pid,
         pgid,
@@ -2872,6 +2903,30 @@ fn bsd_info(pid: u32, pgid: u32, uid: u32, status: u32, start_time_usec: u64) ->
         ruid: uid,
         svuid: uid,
         status,
+        flags: if is_zombie { MACOS_PROC_FLAG_INEXIT } else { 0 },
+        from_zombref: is_zombie,
+        start_time_usec,
+    }
+}
+
+fn exiting_bsd_info(
+    pid: u32,
+    pgid: u32,
+    uid: u32,
+    flags: u32,
+    from_zombref: bool,
+    start_time_usec: u64,
+) -> MacosBsdInfo {
+    MacosBsdInfo {
+        pid,
+        pgid,
+        uid,
+        ruid: uid,
+        svuid: uid,
+        // XNU keeps `p_stat == SRUN (2)` during `exit1_internal` until moving to `zombproc`.
+        status: 2,
+        flags,
+        from_zombref,
         start_time_usec,
     }
 }
@@ -3926,6 +3981,410 @@ fn darwin_zombie_only_and_eperm_signal_race_fail_closed_correctly() {
         assert_eq!(err.code(), "ci.runner_cleanup_unverified");
         assert_eq!(err.quarantined_slot(), Some(SlotId::Slot0));
         assert_eq!(host.signaled_pgids().len(), 1);
+    }
+}
+
+#[test]
+fn darwin_xnu_exiting_process_classification_and_post_signal_eperm_transitions() {
+    let pgid = 7200;
+    let limits = LibprocLimits::pgrp_default();
+
+    // 1. `lookup_macos_bsdinfo` probes `LiveOnly` (`arg = 0`) first and falls back to
+    //    `IncludeZombref` (`arg = 1`) ONLY on `NotFound` (`ESRCH`).
+    {
+        let mut ops = FakeMacosLibproc::new(
+            vec![7200, 7201, 7202],
+            vec![7200, 7201, 7202],
+            vec![
+                // Live process (`arg = 0` succeeds -> single call, `from_zombref = false`).
+                bsd_info(7200, 7200, RUNNER_UID, 2, 20_000),
+                // Exiting process (`P_LIST_EXITED` set, `p_stat` still `SRUN = 2`): `arg = 0`
+                // returns `ESRCH`, `arg = 1` succeeds via `proc_find_zombref`.
+                exiting_bsd_info(7201, 7200, RUNNER_UID, 0, true, 20_010),
+                // Process with `P_LEXIT` (`PROC_FLAG_INEXIT`) set before `P_LIST_EXITED`.
+                exiting_bsd_info(
+                    7202,
+                    7200,
+                    RUNNER_UID,
+                    MACOS_PROC_FLAG_INEXIT,
+                    false,
+                    20_020,
+                ),
+            ],
+        );
+        ops.infos.insert(
+            7203,
+            Err(MacosPidInfoError::Failed(
+                "proc_pidinfo(7203, arg=0) failed: Operation not permitted".into(),
+            )),
+        );
+
+        let live = lookup_macos_bsdinfo(&ops, 7200).unwrap();
+        assert!(!live.from_zombref);
+        assert!(!live.is_exiting());
+
+        let zombref_exiting = lookup_macos_bsdinfo(&ops, 7201).unwrap();
+        assert!(zombref_exiting.from_zombref);
+        assert!(zombref_exiting.is_exiting());
+        assert_ne!(zombref_exiting.status, MACOS_SZOMB);
+
+        let inexit_flag = lookup_macos_bsdinfo(&ops, 7202).unwrap();
+        assert!(!inexit_flag.from_zombref);
+        assert!(inexit_flag.is_exiting());
+
+        // Non-`ESRCH` failure on `LiveOnly` fails closed immediately without `IncludeZombref` fallback.
+        assert!(matches!(
+            lookup_macos_bsdinfo(&ops, 7203),
+            Err(MacosPidInfoError::Failed(_))
+        ));
+
+        assert_eq!(
+            ops.bsdinfo_calls(),
+            vec![
+                (7200, MacosBsdInfoLookup::LiveOnly),
+                (7201, MacosBsdInfoLookup::LiveOnly),
+                (7201, MacosBsdInfoLookup::IncludeZombref),
+                (7202, MacosBsdInfoLookup::LiveOnly),
+                (7203, MacosBsdInfoLookup::LiveOnly),
+            ]
+        );
+    }
+
+    // 2. Zombie leader (`SZOMB`) + exiting grandchild (`P_LIST_EXITED` via `zombref` with
+    //    `p_stat == SRUN`, or `PROC_FLAG_INEXIT` with `p_stat == SRUN`) -> `OwnedZombieOnly`
+    //    (prevents spurious `kill(-pgid, SIGKILL) -> EPERM` while never declaring `Absent` early).
+    {
+        let ops_zombref = FakeMacosLibproc::new(
+            vec![7200, 7201],
+            vec![7200, 7201],
+            vec![
+                bsd_info(7200, 7200, RUNNER_UID, MACOS_SZOMB, 20_000),
+                exiting_bsd_info(7201, 7200, RUNNER_UID, 0, true, 20_010),
+            ],
+        );
+        assert_eq!(
+            inspect_macos_pgid_owners_with(
+                &ops_zombref,
+                pgid,
+                RUNNER_UID,
+                Some(7200),
+                None,
+                limits,
+            ),
+            ProcessGroupState::OwnedZombieOnly
+        );
+
+        let ops_inexit = FakeMacosLibproc::new(
+            vec![7200, 7201],
+            vec![7200, 7201],
+            vec![
+                bsd_info(7200, 7200, RUNNER_UID, MACOS_SZOMB, 20_000),
+                exiting_bsd_info(
+                    7201,
+                    7200,
+                    RUNNER_UID,
+                    MACOS_PROC_FLAG_INEXIT,
+                    false,
+                    20_010,
+                ),
+            ],
+        );
+        assert_eq!(
+            inspect_macos_pgid_owners_with(&ops_inexit, pgid, RUNNER_UID, Some(7200), None, limits,),
+            ProcessGroupState::OwnedZombieOnly
+        );
+    }
+
+    // 3. Exiting leader (`P_LIST_EXITED` + `p_stat == SRUN`, not yet `SZOMB`) alone during
+    //    pre-reap live check -> `OwnedZombieOnly` (never `Absent` before reaching `SZOMB` and
+    //    never `OwnedAlive` so `killpg1` is not spammed into `EPERM`).
+    {
+        let ops_exiting_leader = FakeMacosLibproc::new(
+            vec![7200],
+            vec![7200],
+            vec![exiting_bsd_info(
+                7200,
+                7200,
+                RUNNER_UID,
+                MACOS_PROC_FLAG_INEXIT,
+                true,
+                20_000,
+            )],
+        );
+        assert_eq!(
+            inspect_macos_pgid_owners_with(
+                &ops_exiting_leader,
+                pgid,
+                RUNNER_UID,
+                Some(7200),
+                None,
+                limits,
+            ),
+            ProcessGroupState::OwnedZombieOnly
+        );
+        // Post-reap / quarantine-clear (`ignore_zombie_leader = None`) also refuses `Absent`.
+        assert_eq!(
+            inspect_macos_pgid_owners_with(
+                &ops_exiting_leader,
+                pgid,
+                RUNNER_UID,
+                None,
+                Some((7200, 20_000)),
+                limits,
+            ),
+            ProcessGroupState::OwnedZombieOnly
+        );
+    }
+
+    // 4. Ownership and PID-reuse checks STILL fail closed on exiting (`zombref`) members.
+    {
+        let ops_foreign_exiting = FakeMacosLibproc::new(
+            vec![7200, 7201],
+            vec![7200, 7201],
+            vec![
+                bsd_info(7200, 7200, RUNNER_UID, MACOS_SZOMB, 20_000),
+                exiting_bsd_info(7201, 7200, 501, MACOS_PROC_FLAG_INEXIT, true, 20_010),
+            ],
+        );
+        assert!(matches!(
+            inspect_macos_pgid_owners_with(
+                &ops_foreign_exiting,
+                pgid,
+                RUNNER_UID,
+                Some(7200),
+                None,
+                limits,
+            ),
+            ProcessGroupState::Uncertain(_)
+        ));
+
+        let ops_recycled_exiting = FakeMacosLibproc::new(
+            vec![7200],
+            vec![7200],
+            vec![exiting_bsd_info(
+                7200,
+                7200,
+                RUNNER_UID,
+                MACOS_PROC_FLAG_INEXIT,
+                true,
+                99_999,
+            )],
+        );
+        assert!(matches!(
+            inspect_macos_pgid_owners_with(
+                &ops_recycled_exiting,
+                pgid,
+                RUNNER_UID,
+                None,
+                Some((7200, 20_000)),
+                limits,
+            ),
+            ProcessGroupState::Uncertain(_)
+        ));
+    }
+
+    // 5. Host-wide runner scan still catches unaccounted exiting (`zombref`-only) processes.
+    {
+        let ops_host = FakeMacosLibproc::new(
+            vec![],
+            vec![7299],
+            vec![exiting_bsd_info(
+                7299,
+                7299,
+                RUNNER_UID,
+                MACOS_PROC_FLAG_INEXIT,
+                true,
+                20_099,
+            )],
+        );
+        assert_eq!(
+            inspect_macos_runner_processes_with(
+                &ops_host,
+                RUNNER_UID,
+                &[],
+                LibprocLimits::all_default(),
+            ),
+            RunnerProcessesState::SomeAlive
+        );
+    }
+
+    // 6. Runtime transition after signalling: `OwnedAlive` -> `SIGKILL` returns `EPERM` ->
+    //    re-inspection observes `OwnedZombieOnly` (exiting) -> waits passively without signalling
+    //    again until `Absent` (and still fails closed if `OwnedZombieOnly` persists past deadline).
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
+    let script = write_script(&root, "quick.sh", "#!/bin/sh\nIFS= read -r _\nexit 0\n");
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+    let jit = ProtectedJitConfig::try_new("jit-exiting-transition").unwrap();
+
+    {
+        let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        host.mutate(|s| {
+            s.force_inspect_sequence = vec![
+                ProcessGroupState::OwnedAlive,
+                ProcessGroupState::OwnedZombieOnly,
+                ProcessGroupState::OwnedZombieOnly,
+                ProcessGroupState::Absent,
+            ];
+            s.fail_signal_sequence = vec![
+                None,
+                Some("kill(-pgid, 9) failed: Operation not permitted".into()),
+            ];
+        });
+        let runner = NativeRunner::with_host(
+            &root.join("state-eperm-to-exiting-ok"),
+            test_config(&root, script.clone(), source.clone()),
+            host.clone(),
+        );
+        let out = runner
+            .execute(sample_assignment(
+                "ord-eperm-exit-ok",
+                "run-eperm-exit-ok",
+                jit,
+            ))
+            .expect("EPERM followed by OwnedZombieOnly -> Absent must recover cleanly");
+        assert_eq!(out.exit_code, 0);
+        assert!(out.cleanup_verified);
+        // 1 initial pre-reap SIGKILL + 1 loop SIGKILL (EPERM); zero signals while `OwnedZombieOnly`.
+        assert_eq!(host.signaled_pgids().len(), 2);
+    }
+
+    // 6b. Pre-reap `OwnedAlive` -> `EPERM` -> persistent `OwnedZombieOnly` past deadline -> fails closed.
+    {
+        let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        host.mutate(|s| {
+            s.force_inspect_sequence = vec![ProcessGroupState::OwnedAlive];
+            s.force_inspect_state = Some(ProcessGroupState::OwnedZombieOnly);
+            s.fail_signal_sequence = vec![
+                None,
+                Some("kill(-pgid, 9) failed: Operation not permitted".into()),
+            ];
+        });
+        let runner = NativeRunner::with_host(
+            &root.join("state-eperm-to-exiting-stuck"),
+            test_config(&root, script.clone(), source.clone()),
+            host.clone(),
+        );
+        let err = runner
+            .execute(JobAssignment {
+                order_id: "ord-eperm-exit-stuck",
+                run_id: "run-eperm-exit-stuck",
+                runner_name: "runner-eperm-exit-stuck",
+                jit_config: jit,
+                timeouts: JobTimeouts {
+                    run: Duration::from_secs(5),
+                    cleanup: Duration::from_millis(60),
+                },
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "ci.runner_cleanup_unverified");
+        assert_eq!(err.quarantined_slot(), Some(SlotId::Slot0));
+        assert_eq!(host.signaled_pgids().len(), 2);
+    }
+
+    // 6c. Startup recovery `OwnedAlive` -> signal `EPERM` -> `OwnedZombieOnly` -> `Absent` recovers
+    //     cleanly without re-signalling while exiting/zombie.
+    {
+        let rec_state = root.join("state-rec-eperm-exiting");
+        let rec_dir = root.join("jobs/slot-0/run-rec-eperm-exiting");
+        fs::create_dir_all(&rec_dir).unwrap();
+        let store = DurableStore::new(&rec_state);
+        store
+            .save_slot(
+                SlotId::Slot0,
+                &SlotRecord::Active {
+                    order_id: "ord-rec-eperm-exiting".into(),
+                    run_id: "run-rec-eperm-exiting".into(),
+                    runner_name: "runner-rec".into(),
+                    boot_id: "boot-test-1".into(),
+                    pid: 412_347,
+                    pgid: 412_347,
+                    process_start_time: Some(55_557),
+                    job_dir: rec_dir,
+                    started_at: Utc::now(),
+                },
+            )
+            .unwrap();
+        let rec_host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        rec_host.mutate(|s| {
+            s.force_inspect_sequence = vec![
+                ProcessGroupState::OwnedAlive,
+                ProcessGroupState::OwnedZombieOnly,
+                ProcessGroupState::OwnedZombieOnly,
+                ProcessGroupState::Absent,
+            ];
+            s.fail_signal_sequence = vec![Some(
+                "kill(-412347, 15) failed: Operation not permitted".into(),
+            )];
+            s.force_runner_processes_state = Some(RunnerProcessesState::None);
+        });
+        let rec_runner = NativeRunner::with_host(
+            &rec_state,
+            test_config(&root, script, source.clone()),
+            rec_host.clone(),
+        );
+        let rep = rec_runner.recover_on_startup().unwrap();
+        assert_eq!(
+            rep.slots[0],
+            (
+                SlotId::Slot0,
+                SlotRecoveryOutcome::RecoveredToFree {
+                    run_id: "run-rec-eperm-exiting".into(),
+                }
+            )
+        );
+        assert_eq!(rec_host.signaled_pgids().len(), 1);
+    }
+
+    // 7. Timed-out job with unverified cleanup preserves secret-free OS cleanup detail on
+    //    `ScalesetError::TimedOut` without leaking the JIT config.
+    {
+        let slow_script = write_script(
+            &root,
+            "slow_timeout_diag.sh",
+            "#!/bin/sh\nIFS= read -r _\nsleep 60\n",
+        );
+        let secret = "jit-secret-must-not-leak-in-timeout-diag";
+        let secret_jit = ProtectedJitConfig::try_new(secret).unwrap();
+        let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        host.mutate(|s| {
+            s.force_inspect_sequence =
+                vec![ProcessGroupState::OwnedAlive, ProcessGroupState::OwnedAlive];
+            s.fail_signal_sequence = vec![
+                None,
+                None,
+                Some("kill(-9999, 9) failed: Operation not permitted (os error 1)".into()),
+            ];
+        });
+        let runner = NativeRunner::with_host(
+            &root.join("state-timeout-diag"),
+            test_config(&root, slow_script, source),
+            host,
+        );
+        let err = runner
+            .execute(JobAssignment {
+                order_id: "ord-timeout-diag",
+                run_id: "run-timeout-diag",
+                runner_name: "runner-timeout-diag",
+                jit_config: secret_jit,
+                timeouts: JobTimeouts {
+                    run: Duration::from_millis(80),
+                    cleanup: Duration::from_millis(400),
+                },
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "ci.runner_cleanup_unverified");
+        assert!(!err.cleanup_verified());
+        assert_eq!(err.quarantined_slot(), Some(SlotId::Slot0));
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("Operation not permitted"),
+            "TimedOut display must include safe OS cleanup detail: {rendered}"
+        );
+        assert!(
+            !rendered.contains(secret),
+            "TimedOut display must never leak JIT secret"
+        );
     }
 }
 

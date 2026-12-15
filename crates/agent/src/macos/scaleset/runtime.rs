@@ -1479,9 +1479,10 @@ impl<H: Host> NativeRunner<H> {
                             "process group {pgid} still had unreaped zombie members at cleanup deadline"
                         ));
                     }
-                    // All non-leader members are already zombies awaiting parent/`init` reap; do
-                    // not call `kill(-pgid, SIGKILL)` (on macOS XNU `killpg1`, signalling a
-                    // zombie-only group returns `EPERM`).
+                    // All remaining members (non-leaders or an exiting leader) are already exiting
+                    // (`P_LEXIT` / `P_LIST_EXITED`) or zombies awaiting exit completion / parent or
+                    // `init` reap; do not call `kill(-pgid, SIGKILL)` (on macOS XNU `killpg1`,
+                    // signalling a group with only exiting/zombie members returns `EPERM`).
                     let step = ABSENCE_PROBE_INTERVAL
                         .min(deadline.saturating_duration_since(Instant::now()));
                     if !step.is_zero() {
@@ -1496,9 +1497,10 @@ impl<H: Host> NativeRunner<H> {
                     }
                     if let Err(err) = self.host.signal_process_group(pgid, ProcessSignal::Kill) {
                         // On macOS XNU (`killpg1`), `kill(-pgid, SIGKILL)` returns `EPERM` if the
-                        // last live member became a zombie or exited after our ownership check
-                        // while the unreaped zombie leader still pins `pgid`. Re-inspect without
-                        // ever equating `EPERM` with `Absent`.
+                        // last live member entered exit (`P_LEXIT` / `P_LIST_EXITED`), became a
+                        // zombie, or disappeared after our ownership check while the unreaped
+                        // leader still pins `pgid`. Re-inspect without ever equating `EPERM` with
+                        // `Absent`.
                         match self
                             .host
                             .inspect_process_group_live(pgid, leader_pid, runner_uid)
@@ -1789,8 +1791,9 @@ impl<H: Host> NativeRunner<H> {
                             "process group {pgid} still had unreaped zombie members after startup recovery deadline"
                         ));
                     }
-                    // Already dead; wait bounded for parent/`init` reap without calling `kill`
-                    // (on macOS XNU `killpg1`, signalling a zombie-only group returns `EPERM`).
+                    // Already exiting or zombie; wait bounded for exit completion / parent or
+                    // `init` reap without calling `kill` (on macOS XNU `killpg1`, signalling a
+                    // group with only exiting/zombie members returns `EPERM`).
                     let step = ABSENCE_PROBE_INTERVAL
                         .min(deadline.saturating_duration_since(Instant::now()));
                     if !step.is_zero() {
@@ -1908,28 +1911,33 @@ impl<H: Host> NativeRunner<H> {
         cleanup: Result<(), CleanupFailure>,
         failure: FailedRun,
     ) -> Result<JobOutcome, ScalesetError> {
-        let (cleanup_verified, quarantined_slot) = match cleanup {
+        let (cleanup_verified, quarantined_slot, cleanup_detail) = match cleanup {
             Ok(()) => match self.release_slot(&claim, None) {
-                Ok(()) => (true, None),
+                Ok(()) => (true, None, None),
                 Err(err) => {
                     let scope = QuarantineScope::UnknownProcessSameBoot {
                         boot_id: claim.boot_id.clone(),
                     };
                     self.quarantine_claim(&claim, scope, Some(job_dir), None, &err);
-                    (false, Some(claim.slot))
+                    (false, Some(claim.slot), Some(err))
                 }
             },
             Err(err) => {
                 self.quarantine_claim(&claim, err.scope, Some(job_dir), None, &err.detail);
-                (false, Some(claim.slot))
+                (false, Some(claim.slot), Some(err.detail))
             }
+        };
+
+        let with_cleanup_detail = |base: String, detail: Option<String>| match detail {
+            Some(detail) => format!("{base}; cleanup failed: {detail}"),
+            None => base,
         };
 
         Err(match failure {
             FailedRun::Cancelled(detail) => ScalesetError::Cancelled {
                 cleanup_verified,
                 quarantined_slot,
-                detail,
+                detail: with_cleanup_detail(detail, cleanup_detail),
             },
             FailedRun::TimedOut {
                 timeout,
@@ -1938,17 +1946,18 @@ impl<H: Host> NativeRunner<H> {
                 timeout,
                 cleanup_verified,
                 quarantined_slot,
+                cleanup_detail,
                 output_tail,
             },
             FailedRun::StartupFailed(detail) => ScalesetError::StartupFailed {
                 cleanup_verified,
                 quarantined_slot,
-                detail,
+                detail: with_cleanup_detail(detail, cleanup_detail),
             },
             FailedRun::ExecFailed(detail) => ScalesetError::ExecutionFailed {
                 cleanup_verified,
                 quarantined_slot,
-                detail,
+                detail: with_cleanup_detail(detail, cleanup_detail),
             },
         })
     }
