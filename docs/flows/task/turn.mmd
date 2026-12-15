@@ -1,0 +1,49 @@
+sequenceDiagram
+  %% command: task:turn
+  %% kind: tasks.turn
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane I icon=server pill=instance tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>task records
+  participant I as Task Instance<br/>Conn Server · agent
+  C->>G: task:turn<br/>POST /api/v1/tasks/{task}/turns
+  %%> Request:
+  %%> - `POST /api/v1/tasks/{task}/turns` with `{ "prompt": "<edit instruction>", "request_id"?: "<uuid>" }` and optional `Idempotency-Key`
+  %%> - MCP: `tools/call` `task-turn` with `{ "task": <id>, "prompt": "...", "request_id"?: "<uuid>" }`
+  Note over G: Authenticate and check interactive state<br/>switch · interactive · idle or failed · task lock
+  %%> Checks:
+  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), non-blank `prompt` and optional UUID `request_id` (`422 validation_failed`)
+  %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), uses `mode: interactive` (`409 tasks.not_interactive`), is active (`running`) with its Instance (`409 tasks.not_running`), and has not been finished (`409 tasks.already_finishing`)
+  %%> - no other start, turn, finish, cancel or complete holds the task (`409 extension.busy`)
+  %%> - a matching `request_id` with a different prompt refuses `409 tasks.idempotency_conflict`; an unanswered question or approval refuses `409 tasks.awaiting_input`; another running turn refuses `409 tasks.turn_in_progress`
+  alt refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
+  else admitted
+    G-->>C: 202 Accepted<br/>tasks.turn
+    alt duplicate request_id with matching prompt
+      G->>D: Read recorded turn state<br/>pending · accepted · completed
+      %%> What it does:
+      %%> - if the recorded turn is still pending, resends the same `request_id` to Conn; if already accepted or completed, returns its recorded `run_id` and `thread_id` without starting a second turn
+      G-->>C: Operation succeeded<br/>deduplicated true
+    else new follow-up turn
+      G->>D: Save pending turn on the same implementer agent<br/>request_id · prompt hash · attention cleared
+      %%> What it does:
+      %%> - persists the pending turn before contacting Conn so a Gateway restart resends the same `request_id`
+      %%> - clears the previous turn's candidate commit until this turn writes a new delivery receipt
+      G->>I: Send prompt to the existing Conn thread<br/>same Instance · same agent · clientRequestId
+      alt Conn refuses or times out
+        I--xG: Turn delivery failed
+        G->>D: Mark agent failed and flag turn_failed<br/>Instance and thread kept
+        G--xC: Operation failed<br/>refusal code and message
+      else Conn accepts the turn
+        I-->>G: Accepted<br/>thread_id · run_id
+        G->>D: Record accepted turn<br/>agent working · last_run_id · task.updated
+        G-->>C: Operation succeeded<br/>task_id · agent_id · thread_id · run_id
+        Note over G,I: Turn finishes later via Conn observation<br/>returns to interactive idle · no automatic check, review, publish or cleanup
+      end
+    end
+  end

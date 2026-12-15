@@ -25,6 +25,8 @@ use crate::{
 
 const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
 const PROVISION: &str = "tasks.provision";
+const TURN: &str = "tasks.turn";
+const FINISH: &str = "tasks.finish";
 /// Core clone admission's refusal while the Project's default is creating, refreshing, failed or catching up.
 const SEED_IN_FLIGHT: &str = "instance.default_seed_in_flight";
 
@@ -137,6 +139,21 @@ struct WaitingView {
     message: String,
 }
 
+/// An interactive task must target a macOS runner; it never falls back to a Linux Instance or host checkout.
+fn require_runner(
+    task: &Row,
+    runner: Option<runner::Runner>,
+) -> HostResult<Option<runner::Runner>> {
+    if task.mode.is_interactive() && runner.is_none() {
+        return Err(Refusal::new(
+            422,
+            "tasks.macos_runner_required",
+            "An interactive task requires a macOS runner (set runner on the task or task_runner on the Project).",
+        ));
+    }
+    Ok(runner)
+}
+
 pub(crate) async fn start(
     host: Arc<dyn Host>,
     id: i64,
@@ -148,7 +165,7 @@ pub(crate) async fn start(
     check_start(&task, instance)?;
     // A task that already has its Instance no longer needs its runner node to take a new one.
     if instance.is_none()
-        && let Some(runner) = runner::effective(&task).await?
+        && let Some(runner) = require_runner(&task, runner::effective(&task).await?)?
     {
         runner::admit(&*host, &runner, task.project_id).await?;
     }
@@ -159,6 +176,43 @@ pub(crate) async fn start(
         Box::pin(async move {
             OperationOutput::new(attempt(&worker, id, Some(start), Trigger::Requested).await?)
         }),
+    )
+    .await
+}
+
+pub(crate) async fn turn(
+    host: Arc<dyn Host>,
+    id: i64,
+    input: workflow::InteractiveTurnInput,
+) -> HostResult<axum::response::Response> {
+    let lock = host.try_lock(SLUG, &id.to_string())?;
+    let task = group(id).await?;
+    workflow::check_interactive_turn(&task, &input).await?;
+    let worker = Arc::clone(&host);
+    host.start_operation_with_output(
+        TURN,
+        lock,
+        Box::pin(async move {
+            OperationOutput::new(workflow::interactive_turn(&*worker, id, input).await?)
+        }),
+    )
+    .await
+}
+
+pub(crate) async fn finish_interactive(
+    host: Arc<dyn Host>,
+    id: i64,
+) -> HostResult<axum::response::Response> {
+    let lock = host.try_lock(SLUG, &id.to_string())?;
+    let task = group(id).await?;
+    workflow::check_interactive_finish(&task).await?;
+    let worker = Arc::clone(&host);
+    host.start_operation_with_output(
+        FINISH,
+        lock,
+        Box::pin(
+            async move { OperationOutput::new(workflow::interactive_finish(&worker, id).await?) },
+        ),
     )
     .await
 }
@@ -399,9 +453,13 @@ async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostR
     let requested = start.is_some();
     let (project, binding, runner) = tasks::transaction(async {
         let task = group(id).await?;
-        let runner = runner::effective(&task).await?;
         let binding = store::task_instance(id).await?;
         check_start(&task, binding.as_ref().and_then(|i| i.instance_id))?;
+        let runner = if binding.as_ref().and_then(|i| i.instance_id).is_none() {
+            require_runner(&task, runner::effective(&task).await?)?
+        } else {
+            runner::effective(&task).await?
+        };
         let binding = if let Some(binding) = binding {
             binding
         } else {

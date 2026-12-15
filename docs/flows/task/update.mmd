@@ -11,7 +11,7 @@ sequenceDiagram
   participant D as Database<br/>task records
   C->>G: task:update<br/>PATCH /api/v1/tasks/{task}
   %%> Request:
-  %%> - a task takes `title`, `brief`, `status` (`backlog` or `todo`), its own `deliverables` and `runner`; a subtask takes `title`, `brief`, `deliverables` and `position`
+  %%> - a task takes `title`, `brief`, `status` (`backlog` or `todo`), `mode` (`automated` or `interactive`), its own `deliverables` and `runner`; a subtask takes `title`, `brief`, `deliverables` and `position`
   %%> - MCP: `tools/call` `task-update` with `{ "task": <id>, ... }`
   Note over G: Authenticate and read the body<br/>switch · task · known fields
   %%> Checks:
@@ -25,7 +25,7 @@ sequenceDiagram
     Note over G: Check the change against the status<br/>reservation · backlog · deliverables · runner
     %%> Checks:
     %%> - a `todo` task that has reserved its Instance (a start ran or waits) takes no change (`409 tasks.provisioning`); retry the start or cancel the task
-    %%> - `title` and `brief` change only in `backlog` (`409 tasks.not_in_backlog`)
+    %%> - `title`, `brief` and `mode` change only in `backlog` (`409 tasks.not_in_backlog`); an interactive task cannot have subtasks (`422 validation_failed`)
     %%> - the task's own `deliverables` change only when it has no subtasks, and only in `backlog` or `todo` (`409 tasks.deliverables_locked`); in `todo` the new list must not be empty (`422 tasks.subtask_deliverables_missing`) and needs a `command` deliverable unless the brief has a `Proof` section (`422 tasks.command_deliverable_required`)
     %%> - `runner` changes only in `backlog` or `todo` (`409 tasks.runner_locked`); a runner whose node is unknown or not macOS, or whose `vm_template` is invalid, is refused (`422 validation.failed`)
     %%> - `status` moves only between `backlog` and `todo` (`422 tasks.status_move_refused`): `task:start`, `task:cancel` and the pull request move a task from there

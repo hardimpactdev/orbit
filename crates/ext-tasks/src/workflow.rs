@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use orbit_extension::{
-    Host, HostResult, OperationStatus, Refusal, ReviewedPullRequest,
+    AcceptedTaskTurn, Host, HostResult, OperationStatus, Refusal, ReviewedPullRequest,
     live::{self, Audience, LiveEvent, RecordId},
     task_merge::{FeedbackAdmission, GitHubFeedback},
 };
@@ -18,6 +18,7 @@ use orbit_proto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use self::store::Receipt;
@@ -89,6 +90,7 @@ impl Role {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AgentState {
+    Idle,
     Working,
     AskingForInput,
     AwaitingApproval,
@@ -99,6 +101,7 @@ enum AgentState {
 impl AgentState {
     fn as_str(self) -> &'static str {
         match self {
+            Self::Idle => "idle",
             Self::Working => "working",
             Self::AskingForInput => "asking_for_input",
             Self::AwaitingApproval => "awaiting_approval",
@@ -204,6 +207,32 @@ impl Agent {
     }
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct InteractiveWorkflow {
+    #[serde(default)]
+    turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_request: Option<InteractiveRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finished_commit: Option<Commit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InteractiveRequest {
+    request_id: Uuid,
+    prompt_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InteractiveCandidate {
+    handoff: i64,
+    commit: Commit,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Workflow {
     work: i64,
@@ -218,12 +247,19 @@ struct Workflow {
     feedback_base: Option<Commit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publish_operation: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interactive: Option<InteractiveWorkflow>,
     step: Step,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Step {
     Agent(ActiveAgent),
+    InteractiveIdle {
+        agent_id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        candidate: Option<InteractiveCandidate>,
+    },
     Checking {
         handoff: i64,
         commit: Commit,
@@ -261,6 +297,12 @@ struct Request {
     reason: AttentionReason,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObserveMode {
+    Automated,
+    InteractiveEditing,
+}
+
 #[derive(Debug)]
 enum Transition {
     Ignore,
@@ -268,6 +310,7 @@ enum Transition {
     Resume,
     Nudge,
     Deliver(Delivery),
+    InteractiveEnded(Option<Delivery>),
     Review(Review),
 }
 
@@ -281,7 +324,7 @@ impl ActiveAgent {
         };
     }
 
-    fn observe(&mut self, event: &Event) -> Transition {
+    fn observe(&mut self, event: &Event, mode: ObserveMode) -> Transition {
         let Turn::Accepted {
             run_id,
             requests,
@@ -334,6 +377,13 @@ impl ActiveAgent {
                 run_id: observed,
                 receipt: file,
             } if observed == run_id => {
+                if mode == ObserveMode::InteractiveEditing {
+                    if *terminal {
+                        return Transition::Ignore;
+                    }
+                    *terminal = true;
+                    return Transition::InteractiveEnded(receipt::read::<Delivery>(file));
+                }
                 let valid = match &self.candidate {
                     None => receipt::read(file).map(Transition::Deliver),
                     Some(expected) => receipt::read::<Review>(file)
@@ -484,26 +534,50 @@ async fn queue(
         merge_round: None,
         feedback_base: None,
         publish_operation: None,
+        interactive: None,
         step,
     })
+}
+
+const INTERACTIVE_START_INSTRUCTION: &str = "This is an interactive task. Work in /srv/workspace on the task branch and stop after this turn so the caller can inspect the result, request follow-up edits, or explicitly finish the task. Commit any ready changes and write a delivery receipt with ~/.orbit/orbit-receipt before ending your turn.";
+
+fn interactive_followup_prompt(caller_prompt: &str) -> String {
+    format!(
+        "{caller_prompt}\n\nContinue working in /srv/workspace on the same task branch. If you commit changes ready for review/finish, follow ~/.orbit/receipt/SKILL.md and write a delivery receipt with ~/.orbit/orbit-receipt before ending your turn."
+    )
 }
 
 async fn prepare_start(task: i64) -> HostResult<bool> {
     match store::workflow(task).await? {
         None => {
             let group = tasks::find(task).await?;
-            let subtask = next_subtask(task).await?;
-            let work = subtask.as_ref().unwrap_or(&group);
-            let settings = tasks_store::orchestration(group.project_id).await?;
-            let workflow = queue(
-                &group,
-                work,
-                settings,
-                Role::Implementer,
-                None,
-                "Implement the requested work.",
-            )
-            .await?;
+            let mut settings = tasks_store::orchestration(group.project_id).await?;
+            let workflow = if group.mode.is_interactive() {
+                settings.implementer_agent = AgentScope::PerTaskGroup;
+                let mut workflow = queue(
+                    &group,
+                    &group,
+                    settings,
+                    Role::Implementer,
+                    None,
+                    INTERACTIVE_START_INSTRUCTION,
+                )
+                .await?;
+                workflow.interactive = Some(InteractiveWorkflow::default());
+                workflow
+            } else {
+                let subtask = next_subtask(task).await?;
+                let work = subtask.as_ref().unwrap_or(&group);
+                queue(
+                    &group,
+                    work,
+                    settings,
+                    Role::Implementer,
+                    None,
+                    "Implement the requested work.",
+                )
+                .await?
+            };
             store::save(task, &workflow).await?;
             Ok(true)
         }
@@ -627,6 +701,7 @@ pub(crate) async fn start_merge_round(
         .await?;
         next.merge_round = Some(round);
         next.feedback_base = current.feedback_base;
+        next.interactive = current.interactive;
         store::save(task, &next).await?;
         changed(task).await
     })
@@ -667,6 +742,7 @@ pub(crate) async fn record_feedback(
         if let Step::Approved(commit) = current.step {
             let mut next = queue_fixup(&group, &work, current.orchestration, commit).await?;
             next.merge_round = current.merge_round;
+            next.interactive = current.interactive;
             store::save(task, &next).await?;
         }
         changed(task).await
@@ -715,25 +791,37 @@ async fn queue_fixup(
 }
 
 async fn dispatch(host: &dyn Host, task: i64) -> HostResult<()> {
+    let _ = dispatch_inner(host, task).await?;
+    Ok(())
+}
+
+/// Dispatches any pending turn on `task`. Returns `Ok(Ok(Some(accepted)))` when Conn acknowledged the turn,
+/// `Ok(Ok(None))` when no turn was pending, `Ok(Err(refusal))` when Conn refused (after flagging `TurnFailed`),
+/// and `Err(_)` only on a Gateway database error.
+async fn dispatch_inner(
+    host: &dyn Host,
+    task: i64,
+) -> HostResult<Result<Option<AcceptedTaskTurn>, Refusal>> {
     let Some(mut workflow) = store::workflow(task).await? else {
-        return Ok(());
+        return Ok(Ok(None));
     };
     let Step::Agent(active) = &mut workflow.step else {
-        return Ok(());
+        return Ok(Ok(None));
     };
     let Turn::Pending {
         request_id, prompt, ..
     } = &active.turn
     else {
-        return Ok(());
+        return Ok(Ok(None));
     };
+    let request_id = *request_id;
     let agent_id = active.id;
     let agent = store::agent(agent_id).await?;
     let work = tasks::find(workflow.work).await?;
     let accepted = relay::turn(
         host,
         task,
-        *request_id,
+        request_id,
         agent.target(&work.title),
         prompt.clone(),
     )
@@ -744,11 +832,21 @@ async fn dispatch(host: &dyn Host, task: i64) -> HostResult<()> {
             requests: Vec::new(),
             terminal: false,
         };
+        if let Some(interactive) = &mut workflow.interactive {
+            interactive.last_run_id = Some(accepted.run_id.clone());
+            if let Some(last) = interactive
+                .last_request
+                .as_mut()
+                .filter(|r| r.request_id == request_id)
+            {
+                last.run_id = Some(accepted.run_id.clone());
+            }
+        }
     }
     tasks::transaction(async {
-        match accepted {
+        match &accepted {
             Ok(accepted) => {
-                store::accept(agent_id, &accepted).await?;
+                store::accept(agent_id, accepted).await?;
                 tasks_store::clear(task, Utc::now()).await?;
                 store::save(task, &workflow).await?;
             }
@@ -766,7 +864,8 @@ async fn dispatch(host: &dyn Host, task: i64) -> HostResult<()> {
         }
         changed(task).await
     })
-    .await
+    .await?;
+    Ok(accepted.map(Some))
 }
 
 pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> HostResult<()> {
@@ -846,6 +945,11 @@ async fn prepare(task: i64, observation: &Observation) -> HostResult<Option<Obse
     let Some(mut workflow) = store::workflow(task).await? else {
         return Ok(None);
     };
+    let mode = if workflow.is_interactive_editing() {
+        ObserveMode::InteractiveEditing
+    } else {
+        ObserveMode::Automated
+    };
     let Step::Agent(active) = &mut workflow.step else {
         return Ok(None);
     };
@@ -853,7 +957,7 @@ async fn prepare(task: i64, observation: &Observation) -> HostResult<Option<Obse
     if agent.conversation_id.as_deref() != Some(&observation.thread_id) {
         return Ok(None);
     }
-    let transition = active.observe(&observation.event);
+    let transition = active.observe(&observation.event, mode);
     Ok(
         (!matches!(transition, Transition::Ignore)).then_some(ObservedTurn {
             workflow,
@@ -910,6 +1014,43 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 handoff,
                 commit: receipt.candidate_commit,
                 operation: None,
+            };
+        }
+        Transition::InteractiveEnded(delivery) => {
+            let Event::TurnFinished { run_id, .. } = &observation.event else {
+                return Ok(());
+            };
+            let agent_id = active.id;
+            let candidate = if let Some(receipt) = delivery {
+                let handoff = store::handoff(
+                    task,
+                    workflow.work,
+                    agent_id,
+                    run_id,
+                    Receipt::Delivery(&receipt),
+                )
+                .await?;
+                Some(InteractiveCandidate {
+                    handoff,
+                    commit: receipt.candidate_commit,
+                })
+            } else {
+                None
+            };
+            store::state(agent_id, AgentState::Idle).await?;
+            tasks_store::clear(task, Utc::now()).await?;
+            if let Some(interactive) = &mut workflow.interactive {
+                interactive.turns = interactive.turns.saturating_add(1);
+                interactive.last_run_id = Some(run_id.clone());
+                if let Some(last) = &mut interactive.last_request
+                    && last.run_id.is_none()
+                {
+                    last.run_id = Some(run_id.clone());
+                }
+            }
+            workflow.step = Step::InteractiveIdle {
+                agent_id,
+                candidate,
             };
         }
         Transition::Review(receipt) => {
@@ -1001,6 +1142,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             .await?;
             next.merge_round = workflow.merge_round.take();
             next.feedback_base = workflow.feedback_base.take();
+            next.interactive = workflow.interactive.take();
             *workflow = next;
         }
         Verdict::Approved { .. } => {
@@ -1024,6 +1166,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                     next
                 };
                 next.merge_round = workflow.merge_round.take();
+                next.interactive = workflow.interactive.take();
                 *workflow = next;
             } else {
                 store::progress(task, task, TaskStatus::WaitingForReview).await?;
@@ -1035,6 +1178,12 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
 }
 
 impl Workflow {
+    fn is_interactive_editing(&self) -> bool {
+        self.interactive
+            .as_ref()
+            .is_some_and(|state| state.finished_commit.is_none())
+    }
+
     fn publication_candidate(&self) -> Option<&Commit> {
         match &self.step {
             Step::Approved(commit)
@@ -1267,6 +1416,7 @@ pub(crate) async fn check_finished(
                     next.check_failures = workflow.check_failures + 1;
                     next.merge_round = workflow.merge_round;
                     next.feedback_base = workflow.feedback_base;
+                    next.interactive = workflow.interactive;
                     store::save(task, &next).await?;
                 } else {
                     check_attention(task, &message).await?;
@@ -1329,7 +1479,656 @@ async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> Host
     next.checked_mode = Some(publish::mode(&group).await?);
     next.merge_round = workflow.merge_round;
     next.feedback_base = workflow.feedback_base;
+    next.interactive = workflow.interactive;
     store::save(task, &next).await
+}
+
+// ---- interactive mode: follow-up turns, explicit finish, and durable read view ----
+
+const TURN_PROMPT_MAX: usize = 16_000;
+
+/// Validated request body of `task:turn` (`POST /api/v1/tasks/{task}/turns`).
+#[derive(Debug, Clone)]
+pub(crate) struct InteractiveTurnInput {
+    pub prompt: String,
+    pub request_id: Option<Uuid>,
+}
+
+impl InteractiveTurnInput {
+    pub(crate) fn parse(body: &[u8]) -> HostResult<Self> {
+        let value: Value = serde_json::from_slice(body)
+            .map_err(|_| crate::validation("Send a JSON object with a non-blank prompt."))?;
+        let Some(map) = value.as_object() else {
+            return Err(crate::validation("body: must be a JSON object"));
+        };
+        let mut errors = crate::deliverable::Errors::default();
+        for key in map.keys() {
+            if !matches!(key.as_str(), "prompt" | "request_id") {
+                errors.add(key.clone(), "is not a task:turn field");
+            }
+        }
+        let prompt = match map.get("prompt") {
+            Some(Value::String(text)) => {
+                if crate::trim_text(text).is_empty() {
+                    errors.add("prompt", "is required");
+                    None
+                } else if text.chars().count() > TURN_PROMPT_MAX {
+                    errors.add(
+                        "prompt",
+                        format!("must hold at most {TURN_PROMPT_MAX} characters"),
+                    );
+                    None
+                } else {
+                    Some(text.clone())
+                }
+            }
+            None | Some(Value::Null) => {
+                errors.add("prompt", "is required");
+                None
+            }
+            Some(_) => {
+                errors.add("prompt", "must be a string");
+                None
+            }
+        };
+        let request_id = match map.get("request_id") {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::String(text)) => match Uuid::parse_str(text) {
+                Ok(id) if !id.is_nil() => Some(Some(id)),
+                _ => {
+                    errors.add("request_id", "must be a non-nil UUID");
+                    None
+                }
+            },
+            Some(_) => {
+                errors.add("request_id", "must be a UUID string");
+                None
+            }
+        };
+        errors.finish()?;
+        let (Some(prompt), Some(request_id)) = (prompt, request_id) else {
+            unreachable!("every missing field added an error");
+        };
+        Ok(Self { prompt, request_id })
+    }
+}
+
+/// Output of a `tasks.turn` Operation.
+#[derive(Debug, Serialize)]
+pub(crate) struct TurnOutcome {
+    pub task_id: i64,
+    pub agent_id: i64,
+    pub request_id: Uuid,
+    pub thread_id: Option<String>,
+    pub run_id: Option<String>,
+    pub deduplicated: bool,
+}
+
+/// Output of a `tasks.finish` Operation.
+#[derive(Debug, Serialize)]
+pub(crate) struct FinishOutcome {
+    pub task_id: i64,
+    pub candidate_commit: Commit,
+    pub check_operation_id: Option<Uuid>,
+    pub already_finishing: bool,
+}
+
+enum TurnPlan {
+    Start {
+        agent_id: i64,
+        request_id: Uuid,
+        prompt_sha256: String,
+    },
+    DispatchPending {
+        agent_id: i64,
+        request_id: Uuid,
+    },
+    Deduplicated {
+        agent_id: i64,
+        request_id: Uuid,
+        run_id: Option<String>,
+    },
+}
+
+enum FinishPlan {
+    Transition {
+        agent_id: i64,
+        candidate: InteractiveCandidate,
+    },
+    AlreadyFinishing(Commit),
+}
+
+fn prompt_hash(prompt: &str) -> String {
+    let digest = Sha256::digest(prompt.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn require_interactive(task: &Row) -> HostResult<()> {
+    if task.mode.is_interactive() {
+        return Ok(());
+    }
+    Err(Refusal::conflict(
+        "tasks.not_interactive",
+        "This command applies only to an interactive task (mode: interactive).",
+    ))
+}
+
+fn awaiting_input(task: &Row, active: &ActiveAgent) -> bool {
+    matches!(
+        &active.turn,
+        Turn::Accepted {
+            requests,
+            terminal: false,
+            ..
+        } if !requests.is_empty()
+    ) || task.attention.as_ref().is_some_and(|attention| {
+        matches!(
+            attention.reason,
+            AttentionReason::AgentQuestion | AttentionReason::Approval
+        )
+    })
+}
+
+fn turn_failed_state(task: &Row, active: &ActiveAgent) -> bool {
+    matches!(active.turn, Turn::Accepted { terminal: true, .. })
+        || task
+            .attention
+            .as_ref()
+            .is_some_and(|attention| attention.reason == AttentionReason::TurnFailed)
+}
+
+async fn plan_interactive_turn(task: &Row, input: &InteractiveTurnInput) -> HostResult<TurnPlan> {
+    require_interactive(task)?;
+    match tasks::status_of(task)? {
+        TaskStatus::Running => {}
+        TaskStatus::Reviewing | TaskStatus::WaitingForReview => {
+            return Err(Refusal::conflict(
+                "tasks.already_finishing",
+                "The interactive task is already finishing and no longer accepts follow-up turns.",
+            ));
+        }
+        _ => {
+            return Err(Refusal::conflict(
+                "tasks.not_running",
+                "Start the interactive task before sending a follow-up turn.",
+            ));
+        }
+    }
+    let Some(workflow) = store::workflow(task.id).await? else {
+        return Err(Refusal::conflict(
+            "tasks.not_running",
+            "Start the interactive task before sending a follow-up turn.",
+        ));
+    };
+    let Some(interactive) = workflow.interactive.as_ref() else {
+        return Err(Refusal::conflict(
+            "tasks.not_interactive",
+            "The task workflow is not in interactive mode.",
+        ));
+    };
+    if interactive.finished_commit.is_some() {
+        return Err(Refusal::conflict(
+            "tasks.already_finishing",
+            "The interactive task is already finishing and no longer accepts follow-up turns.",
+        ));
+    }
+    let prompt_sha256 = prompt_hash(&input.prompt);
+    if let Some(req_id) = input.request_id
+        && let Some(last) = interactive
+            .last_request
+            .as_ref()
+            .filter(|last| last.request_id == req_id)
+    {
+        if last.prompt_sha256 != prompt_sha256 {
+            return Err(Refusal::conflict(
+                "tasks.idempotency_conflict",
+                "This request_id was already used with a different prompt.",
+            ));
+        }
+        return match &workflow.step {
+            Step::Agent(active) if matches!(active.turn, Turn::Pending { request_id, .. } if request_id == req_id) => {
+                Ok(TurnPlan::DispatchPending {
+                    agent_id: active.id,
+                    request_id: req_id,
+                })
+            }
+            Step::Agent(active) => Ok(TurnPlan::Deduplicated {
+                agent_id: active.id,
+                request_id: req_id,
+                run_id: match &active.turn {
+                    Turn::Accepted { run_id, .. } => Some(run_id.clone()),
+                    Turn::Pending { .. } => last.run_id.clone(),
+                },
+            }),
+            Step::InteractiveIdle { agent_id, .. } => Ok(TurnPlan::Deduplicated {
+                agent_id: *agent_id,
+                request_id: req_id,
+                run_id: last.run_id.clone(),
+            }),
+            Step::Checking { .. } | Step::Approved(_) => Err(Refusal::conflict(
+                "tasks.already_finishing",
+                "The interactive task is already finishing and no longer accepts follow-up turns.",
+            )),
+        };
+    }
+    match &workflow.step {
+        Step::InteractiveIdle { agent_id, .. } => Ok(TurnPlan::Start {
+            agent_id: *agent_id,
+            request_id: input.request_id.unwrap_or_else(Uuid::new_v4),
+            prompt_sha256,
+        }),
+        Step::Agent(active) => {
+            if turn_failed_state(task, active) {
+                Ok(TurnPlan::Start {
+                    agent_id: active.id,
+                    request_id: input.request_id.unwrap_or_else(Uuid::new_v4),
+                    prompt_sha256,
+                })
+            } else if awaiting_input(task, active) {
+                Err(Refusal::conflict(
+                    "tasks.awaiting_input",
+                    "The interactive agent is waiting for input or approval in Conn. Resolve it before sending a follow-up turn.",
+                ))
+            } else {
+                Err(Refusal::conflict(
+                    "tasks.turn_in_progress",
+                    "An interactive agent turn is already running. Wait for it to finish before sending a follow-up turn.",
+                ))
+            }
+        }
+        Step::Checking { .. } | Step::Approved(_) => Err(Refusal::conflict(
+            "tasks.already_finishing",
+            "The interactive task is already finishing and no longer accepts follow-up turns.",
+        )),
+    }
+}
+
+/// Validates whether `task` can accept `input` as a follow-up interactive turn.
+pub(crate) async fn check_interactive_turn(
+    task: &Row,
+    input: &InteractiveTurnInput,
+) -> HostResult<()> {
+    let _ = plan_interactive_turn(task, input).await?;
+    Ok(())
+}
+
+/// Executes an interactive follow-up turn under the task lock.
+pub(crate) async fn interactive_turn(
+    host: &dyn Host,
+    task: i64,
+    input: InteractiveTurnInput,
+) -> HostResult<TurnOutcome> {
+    let group = tasks::find(task).await?;
+    let plan = plan_interactive_turn(&group, &input).await?;
+    match plan {
+        TurnPlan::Deduplicated {
+            agent_id,
+            request_id,
+            run_id,
+        } => {
+            let agent = store::agent(agent_id).await?;
+            Ok(TurnOutcome {
+                task_id: task,
+                agent_id,
+                request_id,
+                thread_id: agent.conversation_id,
+                run_id,
+                deduplicated: true,
+            })
+        }
+        TurnPlan::DispatchPending {
+            agent_id,
+            request_id,
+        } => {
+            let accepted = dispatch_inner(host, task).await??;
+            let agent = store::agent(agent_id).await?;
+            Ok(TurnOutcome {
+                task_id: task,
+                agent_id,
+                request_id,
+                thread_id: accepted
+                    .as_ref()
+                    .map(|a| a.thread_id.clone())
+                    .or(agent.conversation_id),
+                run_id: accepted.map(|a| a.run_id),
+                deduplicated: true,
+            })
+        }
+        TurnPlan::Start {
+            agent_id,
+            request_id,
+            prompt_sha256,
+        } => {
+            tasks::transaction(async {
+                let mut workflow = store::workflow(task)
+                    .await?
+                    .ok_or_else(|| store::invalid_record("missing interactive task workflow"))?;
+                if let Some(interactive) = &mut workflow.interactive {
+                    interactive.last_request = Some(InteractiveRequest {
+                        request_id,
+                        prompt_sha256,
+                        run_id: None,
+                    });
+                }
+                workflow.step = Step::Agent(ActiveAgent {
+                    id: agent_id,
+                    candidate: None,
+                    nudged: false,
+                    turn: Turn::Pending {
+                        request_id,
+                        prompt: interactive_followup_prompt(&input.prompt),
+                        event_id: None,
+                    },
+                });
+                store::state(agent_id, AgentState::Working).await?;
+                tasks_store::clear(task, Utc::now()).await?;
+                store::save(task, &workflow).await?;
+                changed(task).await
+            })
+            .await?;
+            let accepted = dispatch_inner(host, task).await??;
+            let agent = store::agent(agent_id).await?;
+            Ok(TurnOutcome {
+                task_id: task,
+                agent_id,
+                request_id,
+                thread_id: accepted
+                    .as_ref()
+                    .map(|a| a.thread_id.clone())
+                    .or(agent.conversation_id),
+                run_id: accepted.map(|a| a.run_id),
+                deduplicated: false,
+            })
+        }
+    }
+}
+
+async fn plan_interactive_finish(task: &Row) -> HostResult<FinishPlan> {
+    require_interactive(task)?;
+    let status = tasks::status_of(task)?;
+    if status.ended() || matches!(status, TaskStatus::Backlog | TaskStatus::Todo) {
+        return Err(Refusal::conflict(
+            "tasks.not_finishable",
+            match status {
+                TaskStatus::Backlog | TaskStatus::Todo => {
+                    "Start the interactive task before finishing it."
+                }
+                TaskStatus::Completed => "The task has already completed.",
+                _ => "An ended task cannot be finished.",
+            },
+        ));
+    }
+    let Some(workflow) = store::workflow(task.id).await? else {
+        return Err(Refusal::conflict(
+            "tasks.not_finishable",
+            "Start the interactive task before finishing it.",
+        ));
+    };
+    let Some(interactive) = workflow.interactive.as_ref() else {
+        return Err(Refusal::conflict(
+            "tasks.not_interactive",
+            "The task workflow is not in interactive mode.",
+        ));
+    };
+    if let Some(finished) = &interactive.finished_commit {
+        return Ok(FinishPlan::AlreadyFinishing(finished.clone()));
+    }
+    if status != TaskStatus::Running {
+        return Err(Refusal::conflict(
+            "tasks.not_finishable",
+            "Finish an interactive task while it is running and idle.",
+        ));
+    }
+    match &workflow.step {
+        Step::InteractiveIdle {
+            agent_id,
+            candidate: Some(candidate),
+        } => {
+            if let Some(attention) = &task.attention {
+                return Err(match attention.reason {
+                    AttentionReason::AgentQuestion | AttentionReason::Approval => {
+                        Refusal::conflict(
+                            "tasks.awaiting_input",
+                            "The interactive agent is waiting for input or approval in Conn. Resolve it before finishing.",
+                        )
+                    }
+                    AttentionReason::TurnFailed => Refusal::conflict(
+                        "tasks.turn_failed",
+                        "The latest interactive turn failed. Send a follow-up turn or retry with task:start before finishing.",
+                    ),
+                    _ => Refusal::conflict(
+                        "tasks.not_finishable",
+                        "Resolve the task's attention flag before finishing.",
+                    ),
+                });
+            }
+            Ok(FinishPlan::Transition {
+                agent_id: *agent_id,
+                candidate: candidate.clone(),
+            })
+        }
+        Step::InteractiveIdle {
+            candidate: None, ..
+        } => Err(Refusal::conflict(
+            "tasks.candidate_missing",
+            "No delivery receipt is ready for the latest interactive turn. Have the agent commit its changes and write a delivery receipt before finishing.",
+        )),
+        Step::Agent(active) => {
+            if awaiting_input(task, active) {
+                Err(Refusal::conflict(
+                    "tasks.awaiting_input",
+                    "The interactive agent is waiting for input or approval in Conn. Resolve it before finishing.",
+                ))
+            } else if turn_failed_state(task, active) {
+                Err(Refusal::conflict(
+                    "tasks.turn_failed",
+                    "The latest interactive turn failed. Send a follow-up turn or retry with task:start before finishing.",
+                ))
+            } else {
+                Err(Refusal::conflict(
+                    "tasks.turn_in_progress",
+                    "An interactive agent turn is still running. Wait for it to finish before finishing the task.",
+                ))
+            }
+        }
+        Step::Checking { commit, .. } | Step::Approved(commit) => {
+            Ok(FinishPlan::AlreadyFinishing(commit.clone()))
+        }
+    }
+}
+
+/// Validates whether `task` can be finished now (or confirms an in-progress finish).
+pub(crate) async fn check_interactive_finish(task: &Row) -> HostResult<()> {
+    let _ = plan_interactive_finish(task).await?;
+    Ok(())
+}
+
+/// Hands one stable interactive candidate commit to the guarded check -> independent review -> publication flow once.
+pub(crate) async fn interactive_finish(
+    host: &Arc<dyn Host>,
+    task: i64,
+) -> HostResult<FinishOutcome> {
+    let group = tasks::find(task).await?;
+    match plan_interactive_finish(&group).await? {
+        FinishPlan::AlreadyFinishing(commit) => {
+            if let Some(pending) = pending_check(task).await? {
+                if let Some(op_id) = pending.operation
+                    && host
+                        .operation(op_id)
+                        .await?
+                        .is_some_and(|op| op.status == OperationStatus::Running)
+                {
+                    return Ok(FinishOutcome {
+                        task_id: task,
+                        candidate_commit: pending.commit,
+                        check_operation_id: Some(op_id),
+                        already_finishing: true,
+                    });
+                }
+                check::start(host, task, pending).await?;
+                let op_id = pending_check(task).await?.and_then(|p| p.operation);
+                return Ok(FinishOutcome {
+                    task_id: task,
+                    candidate_commit: commit,
+                    check_operation_id: op_id,
+                    already_finishing: true,
+                });
+            }
+            Ok(FinishOutcome {
+                task_id: task,
+                candidate_commit: commit,
+                check_operation_id: None,
+                already_finishing: true,
+            })
+        }
+        FinishPlan::Transition {
+            agent_id,
+            candidate,
+        } => {
+            let instance_id = tasks_store::task_instance(task)
+                .await?
+                .and_then(|binding| binding.instance_id)
+                .ok_or_else(|| {
+                    Refusal::conflict(
+                        "tasks.instance_unavailable",
+                        "The task has no active Instance.",
+                    )
+                })?;
+            if host
+                .instance(instance_id)
+                .await?
+                .is_none_or(|facts| facts.status != "active")
+            {
+                return Err(Refusal::conflict(
+                    "tasks.instance_unavailable",
+                    "The provisioned task Instance is no longer active.",
+                ));
+            }
+            tasks::transaction(async {
+                let mut workflow = store::workflow(task)
+                    .await?
+                    .ok_or_else(|| store::invalid_record("missing interactive task workflow"))?;
+                if let Some(interactive) = &mut workflow.interactive {
+                    interactive.finished_commit = Some(candidate.commit.clone());
+                }
+                workflow.step = Step::Checking {
+                    handoff: candidate.handoff,
+                    commit: candidate.commit.clone(),
+                    operation: None,
+                };
+                store::state(agent_id, AgentState::Done).await?;
+                tasks_store::clear(task, Utc::now()).await?;
+                store::save(task, &workflow).await?;
+                changed(task).await
+            })
+            .await?;
+            let pending = pending_check(task).await?.ok_or_else(stale_check)?;
+            check::start(host, task, pending).await?;
+            let op_id = pending_check(task).await?.and_then(|p| p.operation);
+            Ok(FinishOutcome {
+                task_id: task,
+                candidate_commit: candidate.commit,
+                check_operation_id: op_id,
+                already_finishing: false,
+            })
+        }
+    }
+}
+
+/// Durable read view of an interactive task's state (`null` for automated tasks). Exposes only structured state and
+/// Conn thread references, never prompt text or private conversation history.
+pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
+    if !task.mode.is_interactive() {
+        return Ok(Value::Null);
+    }
+    let status = tasks::status_of(task)?;
+    let workflow = store::workflow(task.id).await?;
+    let agents = store::agents(task.id, None).await?;
+    let implementer = agents
+        .iter()
+        .rfind(|agent| agent.role == Role::Implementer)
+        .map(|agent| {
+            let link = agent
+                .environment_id
+                .as_ref()
+                .zip(agent.conversation_id.as_ref())
+                .map(|(env, thread)| format!("conn://thread/{env}/{thread}"));
+            json!({
+                "id": agent.id,
+                "state": agent.state,
+                "environment_id": agent.environment_id,
+                "thread_id": agent.conversation_id,
+                "link": link,
+            })
+        });
+    let turns = workflow
+        .as_ref()
+        .and_then(|wf| wf.interactive.as_ref())
+        .map_or(0, |i| i.turns);
+    let last_run_id = workflow
+        .as_ref()
+        .and_then(|wf| wf.interactive.as_ref())
+        .and_then(|i| i.last_run_id.as_deref());
+    let candidate_commit = workflow.as_ref().and_then(|wf| match &wf.step {
+        Step::InteractiveIdle { candidate, .. } => candidate.as_ref().map(|c| c.commit.as_str()),
+        _ => wf
+            .interactive
+            .as_ref()
+            .and_then(|i| i.finished_commit.as_ref())
+            .map(Commit::as_str),
+    });
+    let phase = if status.ended() {
+        "ended"
+    } else if let Some(wf) = &workflow {
+        if wf
+            .interactive
+            .as_ref()
+            .and_then(|i| i.finished_commit.as_ref())
+            .is_some()
+            || matches!(wf.step, Step::Checking { .. } | Step::Approved(_))
+            || matches!(status, TaskStatus::Reviewing | TaskStatus::WaitingForReview)
+        {
+            "finishing"
+        } else {
+            match &wf.step {
+                Step::InteractiveIdle { .. } => "idle",
+                Step::Agent(active) => {
+                    if let Turn::Accepted {
+                        requests,
+                        terminal: false,
+                        ..
+                    } = &active.turn
+                        && let Some(last) = requests.last()
+                    {
+                        match last.reason {
+                            AttentionReason::Approval => "awaiting_approval",
+                            _ => "waiting_for_input",
+                        }
+                    } else if turn_failed_state(task, active) {
+                        "turn_failed"
+                    } else {
+                        "working"
+                    }
+                }
+                Step::Checking { .. } | Step::Approved(_) => "finishing",
+            }
+        }
+    } else {
+        "pending"
+    };
+    let ready_to_finish = phase == "idle" && candidate_commit.is_some() && task.attention.is_none();
+    Ok(json!({
+        "phase": phase,
+        "turns": turns,
+        "candidate_commit": candidate_commit,
+        "ready_to_finish": ready_to_finish,
+        "last_run_id": last_run_id,
+        "agent": implementer,
+    }))
 }
 
 #[cfg(test)]

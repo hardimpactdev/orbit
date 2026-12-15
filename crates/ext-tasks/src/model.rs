@@ -113,6 +113,11 @@ words!(pub AgentScope {
     PerTaskGroup = "per_task_group",
 });
 
+words!(pub TaskMode {
+    Automated = "automated",
+    Interactive = "interactive",
+});
+
 impl TaskStatus {
     pub(crate) fn active(self) -> bool {
         matches!(
@@ -159,6 +164,25 @@ pub enum AttentionReason {
     PublishFailed,
     /// A start that waited for the Project's default failed for another reason when it resumed.
     StartFailed,
+}
+
+/// How a task executes: automated check/review/publish, or interactive user-directed edits with explicit finish.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TaskMode {
+    /// Automated implementer, check, independent reviewer and publication loop (the default).
+    #[default]
+    Automated,
+    /// User-directed interactive turns on a macOS runner, paused in idle between turns until explicit `task:finish`.
+    Interactive,
+}
+
+impl TaskMode {
+    /// Whether this task uses the interactive edit loop.
+    pub fn is_interactive(self) -> bool {
+        self == Self::Interactive
+    }
 }
 
 /// Where an agent starts and stops: one per subtask, or one for the whole task.
@@ -250,6 +274,10 @@ mod tests {
         }
         for reason in AttentionReason::ALL {
             assert_eq!(reason.as_str().parse::<AttentionReason>(), Ok(*reason));
+        }
+        for mode in TaskMode::ALL {
+            assert_eq!(mode.as_str().parse::<TaskMode>(), Ok(*mode));
+            assert_eq!(json!(mode), json!(mode.as_str()));
         }
         assert_eq!(
             "settling".parse::<TaskStatus>().unwrap_err(),

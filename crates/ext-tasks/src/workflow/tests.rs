@@ -60,7 +60,10 @@ fn active(candidate: Option<Commit>) -> ActiveAgent {
 #[test]
 fn task_receipt_parser_checks_types_and_binds_the_review_to_the_candidate() {
     assert!(matches!(
-        active(None).observe(&finished("run-1", present(&delivery()))),
+        active(None).observe(
+            &finished("run-1", present(&delivery())),
+            ObserveMode::Automated
+        ),
         Transition::Deliver(_)
     ));
     for field in ["candidate_commit", "check_results", "verification_summary"] {
@@ -80,11 +83,17 @@ fn task_receipt_parser_checks_types_and_binds_the_review_to_the_candidate() {
 
     let mut reviewer = active(Commit::parse(HEAD));
     assert!(matches!(
-        reviewer.observe(&finished("run-1", present(&approved(OTHER)))),
+        reviewer.observe(
+            &finished("run-1", present(&approved(OTHER))),
+            ObserveMode::Automated
+        ),
         Transition::Nudge
     ));
     assert!(matches!(
-        reviewer.observe(&finished("run-1", present(&approved(HEAD)))),
+        reviewer.observe(
+            &finished("run-1", present(&approved(HEAD))),
+            ObserveMode::Automated
+        ),
         Transition::Review(_)
     ));
     for field in ["title", "body", "blocking_findings"] {
@@ -118,44 +127,53 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
         request_id: request.into(),
     };
     assert!(matches!(
-        implementer.observe(&input("old-run")),
+        implementer.observe(&input("old-run"), ObserveMode::Automated),
         Transition::Ignore
     ));
     assert!(matches!(
-        implementer.observe(&input("run-1")),
+        implementer.observe(&input("run-1"), ObserveMode::Automated),
         Transition::Attention(AttentionReason::AgentQuestion)
     ));
     assert!(matches!(
-        implementer.observe(&input("run-1")),
+        implementer.observe(&input("run-1"), ObserveMode::Automated),
         Transition::Ignore
     ));
     assert!(matches!(
-        implementer.observe(&Event::Approval {
-            request_id: "approval".into(),
-            run_id: Some("run-1".into())
-        }),
+        implementer.observe(
+            &Event::Approval {
+                request_id: "approval".into(),
+                run_id: Some("run-1".into())
+            },
+            ObserveMode::Automated
+        ),
         Transition::Attention(AttentionReason::Approval)
     ));
     assert!(matches!(
-        implementer.observe(&clear("other")),
+        implementer.observe(&clear("other"), ObserveMode::Automated),
         Transition::Ignore
     ));
     assert!(matches!(
-        implementer.observe(&clear("approval")),
+        implementer.observe(&clear("approval"), ObserveMode::Automated),
         Transition::Attention(AttentionReason::AgentQuestion)
     ));
     assert!(matches!(
-        implementer.observe(&clear("question")),
+        implementer.observe(&clear("question"), ObserveMode::Automated),
         Transition::Resume
     ));
 
     assert!(matches!(
-        implementer.observe(&finished("run-1", ReceiptFile::Missing)),
+        implementer.observe(
+            &finished("run-1", ReceiptFile::Missing),
+            ObserveMode::Automated
+        ),
         Transition::Nudge
     ));
     implementer.nudge("write the receipt".into());
     assert!(matches!(
-        implementer.observe(&finished("run-1", ReceiptFile::Missing)),
+        implementer.observe(
+            &finished("run-1", ReceiptFile::Missing),
+            ObserveMode::Automated
+        ),
         Transition::Ignore
     ));
     implementer.turn = Turn::Accepted {
@@ -164,19 +182,31 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
         terminal: false,
     };
     assert!(matches!(
-        implementer.observe(&finished("run-1", ReceiptFile::Missing)),
+        implementer.observe(
+            &finished("run-1", ReceiptFile::Missing),
+            ObserveMode::Automated
+        ),
         Transition::Ignore
     ));
     assert!(matches!(
-        implementer.observe(&finished("run-2", ReceiptFile::Present("{broken".into()))),
+        implementer.observe(
+            &finished("run-2", ReceiptFile::Present("{broken".into())),
+            ObserveMode::Automated
+        ),
         Transition::Attention(AttentionReason::MissingReceipt)
     ));
     assert!(matches!(
-        implementer.observe(&finished("run-2", ReceiptFile::Missing)),
+        implementer.observe(
+            &finished("run-2", ReceiptFile::Missing),
+            ObserveMode::Automated
+        ),
         Transition::Ignore
     ));
     assert!(matches!(
-        implementer.observe(&finished("run-2", present(&delivery()))),
+        implementer.observe(
+            &finished("run-2", present(&delivery())),
+            ObserveMode::Automated
+        ),
         Transition::Deliver(_)
     ));
 
@@ -187,10 +217,13 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
         error_code: None,
     };
     assert!(matches!(
-        failed.observe(&failure),
+        failed.observe(&failure, ObserveMode::Automated),
         Transition::Attention(AttentionReason::TurnFailed)
     ));
-    assert!(matches!(failed.observe(&failure), Transition::Ignore));
+    assert!(matches!(
+        failed.observe(&failure, ObserveMode::Automated),
+        Transition::Ignore
+    ));
 }
 
 fn app() -> Application {
@@ -209,6 +242,7 @@ async fn insert_task(parent: Option<(i64, i64)>) -> Row {
             issue: None,
             pr_mode: None,
             runner: None,
+            mode: None,
             ready_at: None,
         },
         Utc::now(),
@@ -741,4 +775,117 @@ fn agent_target_maps_effort_option_key_by_provider() {
 #[test]
 fn required_models_deduplicates_shared_role_models() {
     assert_eq!(required_models(), vec!["claude-opus-5-5"]);
+}
+
+#[test]
+fn interactive_turn_input_validates_prompt_and_request_id() {
+    let valid_id = Uuid::new_v4();
+    let parsed = InteractiveTurnInput::parse(
+        json!({"prompt": "Tighten the spacing", "request_id": valid_id.to_string()})
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(parsed.prompt, "Tighten the spacing");
+    assert_eq!(parsed.request_id, Some(valid_id));
+
+    for bad in [
+        json!({}),
+        json!({"prompt": "   "}),
+        json!({"prompt": 42}),
+        json!({"prompt": "ok", "request_id": "not-a-uuid"}),
+        json!({"prompt": "ok", "request_id": Uuid::nil().to_string()}),
+        json!({"prompt": "ok", "history": ["private"]}),
+    ] {
+        let err = InteractiveTurnInput::parse(bad.to_string().as_bytes()).unwrap_err();
+        assert_eq!((err.status, err.code), (422, "validation_failed"), "{bad}");
+    }
+}
+
+#[laravel::test(app = app)]
+async fn interactive_workflow_pauses_in_idle_between_turns_and_preserves_old_rows(
+    _app: Application,
+) {
+    project().await;
+    // Old-style row with NULL mode reads as automated and deserializes old Workflow JSON cleanly.
+    let old_id = tasks_store::sql(
+        "INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at)
+         VALUES (1, 'Legacy automated', 'Brief', 'running', '2026-01-01 00:00:00+00:00', '2026-01-01 00:00:00+00:00')
+         RETURNING id",
+    )
+    .unwrap()
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap();
+    let old = tasks::find(old_id).await.unwrap();
+    assert_eq!(old.mode, crate::model::TaskMode::Automated);
+    assert_eq!(interactive_view(&old).await.unwrap(), Value::Null);
+    let old_wf: Workflow = serde_json::from_value(json!({
+        "work": old_id,
+        "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
+        "step": {"Approved": HEAD},
+    }))
+    .unwrap();
+    assert!(old_wf.interactive.is_none());
+
+    // Interactive task pauses in InteractiveIdle with candidate instead of entering Checking.
+    let interactive_id = tasks_store::insert(
+        &tasks_store::New {
+            project_id: 1,
+            parent: None,
+            title: "Interactive Mac edit",
+            brief: "Edit the macOS app",
+            status: "running",
+            deliverables: None,
+            issue: None,
+            pr_mode: None,
+            runner: None,
+            mode: Some(crate::model::TaskMode::Interactive),
+            ready_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(prepare_start(interactive_id).await.unwrap());
+    let (agent_id, thread_id) = accept(
+        interactive_id,
+        "turn-1",
+        Role::Implementer,
+        "This is an interactive task.",
+    )
+    .await;
+    assert_eq!(
+        store::agent(agent_id).await.unwrap().scope,
+        AgentScope::PerTaskGroup
+    );
+    observe_receipt(
+        interactive_id,
+        &(agent_id, thread_id),
+        "turn-1",
+        &delivery(),
+    )
+    .await;
+
+    // Must be InteractiveIdle with candidate, NOT Checking, and reconcile does not disturb it.
+    let wf = store::workflow(interactive_id).await.unwrap().unwrap();
+    assert!(matches!(
+        &wf.step,
+        Step::InteractiveIdle {
+            agent_id: idle_agent,
+            candidate: Some(c),
+        } if *idle_agent == agent_id && c.commit.as_str() == HEAD
+    ));
+    assert!(pending_check(interactive_id).await.unwrap().is_none());
+    assert_eq!(recovery_of(interactive_id).await, Recovery::None);
+    assert_eq!(store::agent(agent_id).await.unwrap().state, "idle");
+    let view = interactive_view(&tasks::find(interactive_id).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(view["phase"], "idle");
+    assert_eq!(view["turns"], 1);
+    assert_eq!(view["candidate_commit"], HEAD);
+    assert_eq!(view["ready_to_finish"], true);
+    assert_eq!(view["last_run_id"], "turn-1");
 }
