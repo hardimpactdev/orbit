@@ -121,7 +121,8 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
     assert_eq!(
         shown.as_object_mut().unwrap().remove("hub").unwrap(),
         json!({
-            "power": "unknown", "setup": "unknown", "station": "unknown", "available_actions": ["cancel"]
+            "power": "unknown", "setup": "unknown", "station": "unknown", "available_actions": ["cancel"],
+            "review_approval_id": null,
         })
     );
     assert_eq!(shown, *task);
@@ -2275,6 +2276,9 @@ mod vm_queue;
 
 #[path = "tasks_interactive_tests.rs"]
 mod interactive;
+
+#[path = "tasks_request_changes_tests.rs"]
+mod request_changes;
 
 /// A promotion or a rollback replaces the default whose seed gate holds requested starts: once the swap commits, the
 /// copy-admission signal resumes them through normal admission against the new default. Here the promoted nested

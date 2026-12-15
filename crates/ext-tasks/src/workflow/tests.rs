@@ -948,6 +948,8 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         merge_round: None,
         feedback_base: None,
         publish_operation: None,
+        review_approval_id: None,
+        correction: None,
         interactive: Some(InteractiveWorkflow {
             turns: 1,
             last_request: Some(InteractiveRequest {
@@ -1035,4 +1037,60 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
     assert!(prompt.is_none());
     assert_eq!(buffered.len(), 1);
     assert_eq!(buffered[0].event_id, "ev-run2-done");
+}
+
+/// Every verified approval mints its own identifier, even of a commit approved before, so an older identifier never
+/// matches again. A correction pins the hold: its approval is never a publication candidate, whatever the publish
+/// mode, and recovery never flags it for publication.
+#[laravel::test(app = app)]
+async fn each_approval_gets_a_new_identifier_and_a_correction_stays_held(_app: Application) {
+    project().await;
+    let group = insert_task(None).await;
+    let review = || receipt::read::<Review>(&present(&approved(HEAD))).unwrap();
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(Commit::parse(HEAD).unwrap()),
+        "Review.",
+    )
+    .await
+    .unwrap();
+    tasks::transaction(async { apply_review(group.id, &mut workflow, review()).await })
+        .await
+        .unwrap();
+    let first = workflow.review_approval_id.clone().unwrap();
+    tasks::transaction(async { apply_review(group.id, &mut workflow, review()).await })
+        .await
+        .unwrap();
+    let second = workflow.review_approval_id.clone().unwrap();
+    assert!(matches!(&workflow.step, Step::Approved(commit) if commit.as_str() == HEAD));
+    assert_ne!(
+        first, second,
+        "a new approval of the same commit retires the old identifier"
+    );
+    assert!(!first.contains(HEAD) && !second.contains(HEAD));
+
+    workflow.checked_mode = Some(publish::Mode::PrWhenDone);
+    assert!(workflow.publication_candidate().is_some());
+    workflow.correction = Some(CorrectionRound {
+        round: 1,
+        request_id: Uuid::new_v4(),
+        prior_candidate: Commit::parse(OTHER).unwrap(),
+        reviewer_started: true,
+    });
+    assert!(workflow.publication_candidate().is_none());
+    store::save(group.id, &workflow).await.unwrap();
+    tasks_store::sql("UPDATE tasks SET pr_mode = 'pr_when_done' WHERE id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .statement()
+        .await
+        .unwrap();
+    assert!(!should_publish(group.id).await.unwrap());
+    assert_eq!(recovery_of(group.id).await, Recovery::None);
+    let held = held_approval(group.id).await.unwrap().unwrap();
+    assert!(held.held);
+    assert_eq!(held.approval_id.as_deref(), Some(second.as_str()));
 }

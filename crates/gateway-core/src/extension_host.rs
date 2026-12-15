@@ -974,6 +974,51 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
+    fn start_admitted_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        admit: orbit_extension::AdmitOperation,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let node = crate::access::gateway_node(&self.state)
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| {
+                    Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
+                })?;
+            let op = crate::operations::record(&node, kind, serde_json::json!({}))
+                .await
+                .map_err(db_error)?;
+            if let Err(refusal) = admit(op.id).await {
+                let settled = refusal.clone();
+                crate::operations::run_local(
+                    &self.state,
+                    op,
+                    extension_job(async move { Err(settled) }),
+                    lock,
+                );
+                return Err(refusal);
+            }
+            crate::operations::run_local(&self.state, op.clone(), extension_job(job), lock);
+            Ok(api::accepted(op))
+        })
+    }
+
+    fn accepted_operation(
+        &self,
+        id: Uuid,
+    ) -> BoxFuture<'_, HostResult<Option<axum::response::Response>>> {
+        Box::pin(async move {
+            Ok(db::get_operation(id)
+                .await
+                .map_err(db_error)?
+                .map(api::accepted))
+        })
+    }
+
     fn start_internal_operation(
         &self,
         kind: &'static str,

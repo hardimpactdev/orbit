@@ -1,0 +1,86 @@
+# Correction of a held, approved task (`task:request-changes`, POST /api/v1/tasks/{task}/request-changes):
+# validates the body, refuses every task that is not an automated task held in waiting_for_review with a current
+# approval, and never offers the action or an approval identifier on an ineligible read. Refusals change nothing.
+# The correction rounds themselves (approval revoked, feedback delivered once, changed checked commit, fresh reviewer,
+# new held approval, replay after restart) need agent turns and are proven by the Gateway's isolated workflow tests in
+# crates/gateway/src/api/tasks_request_changes_tests.rs.
+command: task:request-changes
+chart: task/request-changes
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: request-changes-refuses-ineligible-tasks-without-side-effects
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "GET /api/v1/tasks/{task} offers no request_changes action and a null hub.review_approval_id on a task without a held approval"
+      - "POST /api/v1/tasks/{task}/request-changes refuses blank feedback, a missing review_approval_id or a non-UUID request_id with 422 validation_failed"
+      - "POST /api/v1/tasks/{task}/request-changes refuses a task that is not waiting for review with 409 tasks.not_correctable"
+      - "POST /api/v1/tasks/{task}/request-changes refuses an unknown task with 404 not_found"
+      - "POST /api/v1/tasks/{task}/request-changes refuses a cancelled task with 409 tasks.not_correctable"
+    summary: Verify task:request-changes validation and eligibility refusals, with no Operation and no change to the task.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-request-changes-proj}
+      - task_fixture: {as: backlog, project_id: "${proj.id}", title: Proof correction task}
+    stages:
+      - act:
+          - api:
+              method: GET
+              path: "tasks/${backlog.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.hub.review_approval_id, equals: null}
+                  - {path: data.corrections, equals: []}
+          - api:
+              method: POST
+              path: "tasks/${backlog.id}/request-changes"
+              body: {review_approval_id: proof, feedback: "   ", request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: "tasks/${backlog.id}/request-changes"
+              body: {feedback: Fix it, request_id: not-a-uuid}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: "tasks/${backlog.id}/request-changes"
+              body: {review_approval_id: proof, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
+              expect: {status: 409, code: tasks.not_correctable, request: none}
+          - api:
+              method: POST
+              path: "tasks/999999999/request-changes"
+              body: {review_approval_id: proof, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10}
+              expect: {status: 404, code: not_found, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${backlog.id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: POST
+              path: "tasks/${backlog.id}/request-changes"
+              body: {review_approval_id: proof, feedback: Fix it, request_id: 0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d11}
+              expect: {status: 409, code: tasks.not_correctable, request: none}
+          - api:
+              method: GET
+              path: "tasks/${backlog.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.corrections, equals: []}
