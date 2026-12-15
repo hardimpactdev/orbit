@@ -5,23 +5,24 @@ sequenceDiagram
   %% lane G icon=gateway pill=control tone=blue
   %% lane S icon=database pill=stores tone=green
   %% lane M icon=server pill=signer tone=amber
-  participant O as Hub release orchestration<br/>Internal Rust only
+  participant O as Hub release orchestration<br/>Internal Rust · 0.7.7 proof route
   participant G as Gateway<br/>orbit-gateway
   participant S as Object store<br/>orbit-in-mini · orbit-out-mini
   participant M as Signing Node<br/>mini · orbit-agent
-  O->>G: Sign ApprovedRelease<br/>target · release_version · source_commit · expected_input_sha256 · Idempotency-Key · ZIP
+  O->>G: Sign ApprovedRelease or POST /internal/macos-signing/proof/agent-station-0.7.7<br/>Internal Rust binding or raw 0.7.7 ZIP with detached Ed25519 operator approval
   %%> Request:
-  %%> - Internal Hub Rust entry point only; no HTTP endpoint, MCP tool, or general CI command is exposed until a trusted release approval gate exists
-  %%> - Requires a validated `ApprovedRelease` binding `hardimpactdev/orbit`, semantic `release_version`, 40-character lowercase `source_commit`, and mandatory `expected_input_sha256`
+  %%> - General release signing remains internal Hub Rust only (`orbit_gateway_core::macos_signing` and `gateway_release::macos_signing`); no general HTTP endpoint, MCP tool, or CI command is exposed
+  %%> - One temporary private operator-only proof route (`POST /internal/macos-signing/proof/agent-station-0.7.7`) accepts only the pinned Agent Station 0.7.7 unsigned ZIP (`19,667,715` bytes, fixed SHA-256) with no query parameters or caller-supplied metadata
   %%> - Agent Station (`Conn Server.app`) is the sole operable release target; Commander (`Conn GPUI.app`) is explicitly refused pending owner decision
-  Note over G: Verify Hub control-plane authority and static policy<br/>Refuse Commander · require exact repo and valid metadata
+  Note over G: Verify caller authority, proof approval, and static policy<br/>Refuse Commander · deny browsers · verify Ed25519 approval and exact ZIP
   %%> Requirements:
-  %%> - Caller must hold Hub control-plane authority (`403 macos_signing.caller_forbidden` for ordinary peers, CI runners with grants, or `mini`)
+  %%> - Internal Hub release signing requires strict Hub control-plane authority (`403 macos_signing.caller_forbidden` for ordinary peers, CI runners with grants, or `mini`)
+  %%> - The private 0.7.7 proof route admits only canonical WireGuard node `nick` (`macos`, registered WireGuard public key, explicit active grants to `gateway` and `mini`), denies all browsers (`Origin` / `Sec-Fetch-*`), enforces hard proof expiry (`410 macos_signing.proof_expired`), verifies a strict detached Ed25519 approval signature bound to route, build identity, digest, and fresh timestamp (<= 5 min, <= 30 s future skew), and verifies exact byte length and SHA-256 before Hub dispatch
   %%> - Target must be operable (`422 macos_signing.policy_violation` for Commander or wrong repository) and metadata and key valid (`422 validation.failed`)
-  alt Unauthorized, unapproved target, or invalid metadata
-    G--xO: Error<br/>403 macos_signing.caller_forbidden · 422 macos_signing.policy_violation · 422 validation.failed
+  alt Unauthorized, expired proof, bad approval, unapproved target, or invalid input
+    G--xO: Error<br/>403 peer.identity_unknown · 403 peer.origin_forbidden · 403 macos_signing.caller_forbidden · 410 macos_signing.proof_expired · 422 validation.failed · 422 macos_signing.archive_invalid · 422 macos_signing.input_mismatch
   else Authorized and valid
-    Note over G: Try immediate Idempotency-Key claim<br/>Never wait on an in-flight key
+    Note over G: Try immediate Idempotency-Key claim and durable proof guard<br/>Never wait on an in-flight key · one-shot across restarts
     alt Same key busy in flight
       G--xO: Immediate conflict<br/>409 operation.in_progress
     else Key free locally

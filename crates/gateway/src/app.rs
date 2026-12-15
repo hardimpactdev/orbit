@@ -52,6 +52,10 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
                     wake: Default::default(),
                 })
             });
+            #[cfg(test)]
+            services.singleton(|_| async {
+                Ok(crate::gateway_release::macos_signing::TestProofOverride::default())
+            });
             services.singleton(|_| async { Ok(AutoDeployWake::default()) });
             services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
             for extension in crate::extensions::registry().iter() {
