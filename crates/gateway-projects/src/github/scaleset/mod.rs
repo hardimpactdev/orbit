@@ -1,9 +1,15 @@
-//! Bounded opt-in GitHub Actions Organization Scale Set integration (`actions/scaleset` v0.5.0).
+//! Bounded opt-in GitHub Actions Scale Set integration (`actions/scaleset` v0.5.0).
+//!
+//! Supports:
+//! - The existing #189 public organization-scoped proof (`hardimpactdev/orbit`), and
+//! - One temporary private repository-scoped proof on Sabre
+//!   (`hardimpactdev/orbit-ci-sabre-proof-20261215`, pinned by immutable repository and owner IDs).
 //!
 //! Ownership boundaries:
-//! - Hub owns existing GitHub App auth (`Credentials::stored`/`jwt`), restricted organization
-//!   runner-token minting, Actions Service registration, unique Scale Set and session lifecycle,
-//!   fail-closed synthetic job correlation, and one-use JIT config generation.
+//! - Hub owns existing GitHub App auth (`Credentials::stored`/`jwt`), restricted runner-token
+//!   minting (org-scoped for public #189; strictly `repository_ids`-scoped for private repo),
+//!   Actions Service registration, unique Scale Set and session lifecycle, fail-closed synthetic
+//!   job correlation, and one-use JIT config generation.
 //! - The one-use `encodedJITConfig` travels ONLY inside a libsodium-sealed `ci.scaleset_run` order
 //!   to the selected Technician and is never persisted or exposed in logs, Debug output, API
 //!   inputs, diagnostics, or receipts.
@@ -21,6 +27,143 @@ use zeroize::Zeroizing;
 
 pub use correlate::{ApprovedJob, VerifiedJob};
 pub use orchestrator::{ProofConfig, ProofOutcome, resume_interrupted_proof, run_proof};
+
+/// Execution scope of a bounded single-job Scale Set proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleSetScope {
+    /// Existing #189 public organization-scoped proof (`hardimpactdev/orbit`).
+    PublicOrganization,
+    /// Temporary private repository-scoped proof on Sabre
+    /// (`hardimpactdev/orbit-ci-sabre-proof-20261215`).
+    PrivateRepository,
+}
+
+/// Approved GitHub App ID (`orbit-nckrtl`) pinned for the temporary private repository-scoped
+/// Sabre proof.
+pub const PRIVATE_PROOF_APP_ID: i64 = 5_011_494;
+
+/// Approved organization owner login for the temporary private repository-scoped Sabre proof.
+pub const PRIVATE_PROOF_ORGANIZATION: &str = "hardimpactdev";
+
+/// Approved immutable numeric GitHub organization owner ID for [`PRIVATE_PROOF_ORGANIZATION`].
+pub const PRIVATE_PROOF_ORGANIZATION_ID: i64 = 217_877_383;
+
+/// Approved GitHub App installation ID for the temporary private repository-scoped Sabre proof.
+pub const PRIVATE_PROOF_INSTALLATION_ID: i64 = 164_772_419;
+
+/// Approved private repository (`owner/name`) for the temporary Sabre Scale Set proof.
+pub const PRIVATE_PROOF_REPOSITORY: &str = "hardimpactdev/orbit-ci-sabre-proof-20261215";
+
+/// Approved private repository name (without owner prefix).
+pub const PRIVATE_PROOF_REPOSITORY_NAME: &str = "orbit-ci-sabre-proof-20261215";
+
+/// Single pinned immutable numeric GitHub repository ID for [`PRIVATE_PROOF_REPOSITORY`].
+///
+/// Must remain positive; a non-positive value fails closed on admission, auth, and recovery.
+pub const PRIVATE_PROOF_REPOSITORY_ID: i64 = 1_498_393_018;
+
+/// Approved Orbit Technician node name for the temporary private repository-scoped proof.
+pub const PRIVATE_PROOF_NODE: &str = "sabre";
+
+/// Approved workflow file path for the temporary private repository-scoped Sabre proof.
+pub const PRIVATE_PROOF_WORKFLOW_PATH: &str = ".github/workflows/orbit-sabre-proof.yml";
+
+/// Approved full git ref for the temporary private repository-scoped Sabre proof.
+pub const PRIVATE_PROOF_GIT_REF: &str = "refs/heads/main";
+
+/// Approved pinned commit SHA for the temporary private repository-scoped Sabre proof.
+pub const PRIVATE_PROOF_HEAD_SHA: &str = "7f53dbc7aafed29125647916abdd3726c6df9efc";
+
+/// Approved pinned job display name for the temporary private repository-scoped Sabre proof.
+pub const PRIVATE_PROOF_JOB_NAME: &str = "sabre-proof-6ca419be";
+
+/// Approved pinned unique Scale Set name and sole runner label for the temporary private
+/// repository-scoped Sabre proof.
+pub const PRIVATE_PROOF_SCALE_SET_NAME: &str = "orbit-ci-sabre-6ca419be";
+
+/// Approved GitHub Actions event trigger for the temporary private repository-scoped Sabre proof.
+pub const PRIVATE_PROOF_EVENT: &str = "workflow_dispatch";
+
+/// Approved GitHub actor login permitted to trigger the temporary private repository-scoped Sabre
+/// proof via `workflow_dispatch`.
+pub const PRIVATE_PROOF_ACTOR: &str = "nckrtl";
+
+/// Approved workflow run attempt number for the temporary private repository-scoped Sabre proof.
+pub const PRIVATE_PROOF_RUN_ATTEMPT: u32 = 1;
+
+/// Returns the pinned immutable positive repository ID for [`PRIVATE_PROOF_REPOSITORY`], or
+/// `None` (failing closed) if the pin is not positive.
+#[must_use]
+pub const fn pinned_private_proof_repository_id() -> Option<i64> {
+    if PRIVATE_PROOF_REPOSITORY_ID > 0 {
+        Some(PRIVATE_PROOF_REPOSITORY_ID)
+    } else {
+        None
+    }
+}
+
+/// Verified immutable tuple for the temporary private repository-scoped proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivateRepoTarget {
+    pub app_id: i64,
+    pub organization: String,
+    pub organization_id: i64,
+    pub installation_id: i64,
+    pub repository_name: String,
+    pub repository_id: i64,
+}
+
+impl PrivateRepoTarget {
+    /// Constructs and validates the exact pinned private repository target tuple.
+    /// Fails closed if the single repository ID pin is unset/non-positive or any field disagrees.
+    pub fn try_pinned(
+        organization: &str,
+        installation_id: i64,
+        repository: &str,
+        repository_id: i64,
+    ) -> Result<Self, ScaleSetError> {
+        let Some(pinned_id) = pinned_private_proof_repository_id() else {
+            return Err(ScaleSetError::NotAuthorized(
+                "private repository proof is disabled until PRIVATE_PROOF_REPOSITORY_ID is pinned"
+                    .into(),
+            ));
+        };
+        if !organization.eq_ignore_ascii_case(PRIVATE_PROOF_ORGANIZATION) {
+            return Err(ScaleSetError::NotAuthorized(format!(
+                "organization {organization:?} does not match approved private proof organization {PRIVATE_PROOF_ORGANIZATION}"
+            )));
+        }
+        if installation_id != PRIVATE_PROOF_INSTALLATION_ID {
+            return Err(ScaleSetError::NotAuthorized(format!(
+                "installation_id {installation_id} does not match approved private proof installation {PRIVATE_PROOF_INSTALLATION_ID}"
+            )));
+        }
+        if !repository.eq_ignore_ascii_case(PRIVATE_PROOF_REPOSITORY) {
+            return Err(ScaleSetError::NotAuthorized(format!(
+                "repository {repository:?} does not match approved private proof repository {PRIVATE_PROOF_REPOSITORY}"
+            )));
+        }
+        if repository_id <= 0 || repository_id != pinned_id {
+            return Err(ScaleSetError::NotAuthorized(format!(
+                "repository_id {repository_id} does not match pinned private repository ID {pinned_id}"
+            )));
+        }
+        Ok(Self {
+            app_id: PRIVATE_PROOF_APP_ID,
+            organization: PRIVATE_PROOF_ORGANIZATION.to_owned(),
+            organization_id: PRIVATE_PROOF_ORGANIZATION_ID,
+            installation_id: PRIVATE_PROOF_INSTALLATION_ID,
+            repository_name: PRIVATE_PROOF_REPOSITORY_NAME.to_owned(),
+            repository_id: pinned_id,
+        })
+    }
+
+    /// Canonical `owner/name` repository slug.
+    #[must_use]
+    pub fn full_name(&self) -> String {
+        format!("{}/{}", self.organization, self.repository_name)
+    }
+}
 
 /// A secret token held strictly in Hub RAM, zeroized on drop, and redacted in `Debug`.
 #[derive(Clone, PartialEq, Eq)]

@@ -38,22 +38,31 @@ use orbit_gateway_core::AppState;
 use orbit_gateway_core::db::scaleset::{self as sdb, Phase};
 use orbit_gateway_core::operations::{self, JobError, cancel};
 use orbit_proto::action;
-use orbit_proto::scaleset::{CleanupEvidence, ResourceLimits, RunRequest, RunResult};
+use orbit_proto::scaleset::{
+    APPROVED_INSTALLATION_ID, APPROVED_ORGANIZATION, APPROVED_REPOSITORY, APPROVED_REPOSITORY_ID,
+    CleanupEvidence, ResourceLimits, RunRequest, RunResult,
+};
 use serde::Serialize;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::auth::{
-    exchange_actions_admin_token, mint_org_runner_token, mint_repo_actions_read_token,
-    verify_org_installation,
+    RepoInstallationPurpose, exchange_actions_admin_token, exchange_repo_actions_admin_token,
+    mint_org_runner_token, mint_private_repo_actions_read_token, mint_private_repo_admin_token,
+    mint_repo_actions_read_token, verify_live_private_repository, verify_org_installation,
+    verify_repo_installation,
 };
 use super::client::{
     DEFAULT_RUNNER_GROUP_ID, JobMessage, JobMessageBase, ScaleSetClient, ScaleSetSession,
 };
 use super::correlate::{
-    ApprovedJob, verify_github_run_and_job, verify_job_completed, verify_job_message,
+    ApprovedJob, verify_github_job_completed, verify_github_run_and_job, verify_job_completed,
+    verify_job_message,
 };
-use super::{RedactedSecret, ScaleSetError};
+use super::{
+    PRIVATE_PROOF_NODE, PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_SCALE_SET_NAME, PrivateRepoTarget,
+    RedactedSecret, ScaleSetError, ScaleSetScope,
+};
 use crate::github::Credentials;
 
 const RECOVERY_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -102,7 +111,6 @@ struct OwnedResources {
     runner_id: Option<i64>,
     order_dispatched: bool,
     technician_cleanup_verified: bool,
-    job_completed: bool,
 }
 
 fn db_job_err(err: impl std::fmt::Display) -> JobError {
@@ -130,7 +138,6 @@ pub async fn run_proof(
         runner_id: None,
         order_dispatched: false,
         technician_cleanup_verified: true,
-        job_completed: false,
     };
 
     let setup = prepare_client(api, &cfg.approved_job).await;
@@ -278,52 +285,84 @@ pub async fn resume_interrupted_proof(
     let tech_clean = record.technician_cleanup_verified
         || (!record.phase.may_have_dispatched_order() && record.order_id.is_none());
 
-    // Hub side: if we crashed in `Admitted` before any GitHub create attempt, nothing was created.
-    let hub_teardown: Result<(), ScaleSetError> = if !record.phase.may_have_created_scale_set()
+    let durable_target = match resolve_durable_target(&record) {
+        Ok(target) => target,
+        Err(err) => {
+            let reason = format!("durable proof tuple failed target pin validation: {err}");
+            sdb::mark_quarantined(operation_id, false, tech_clean, &reason, Utc::now())
+                .await
+                .map_err(db_job_err)?;
+            return Err(ScaleSetError::Quarantined(reason).into_job_error());
+        }
+    };
+
+    let no_github_side_effects = !record.phase.may_have_created_scale_set()
         && record.scale_set_id.is_none()
         && record.session_id.is_none()
-        && record.runner_id.is_none()
-    {
-        Ok(())
-    } else {
-        let _ = sdb::set_phase(operation_id, Phase::TearingDown, Utc::now()).await;
-        match prepare_admin_client(
-            state.github_api.as_ref(),
-            &record.organization,
-            record.installation_id,
-        )
-        .await
-        {
-            Ok(client) => {
-                let owned = OwnedResources {
-                    scale_set_name: record.scale_set_name.clone(),
-                    runner_group_id: record.runner_group_id,
-                    create_scale_set_attempted: record.phase.may_have_created_scale_set(),
-                    scale_set_id: record.scale_set_id,
-                    session_id: record.session_id.clone(),
-                    generate_jit_attempted: record.phase.may_have_generated_jit(),
-                    runner_name: record.runner_name.clone(),
-                    runner_id: record.runner_id,
-                    order_dispatched: record.phase.may_have_dispatched_order()
-                        || record.order_id.is_some(),
-                    technician_cleanup_verified: tech_clean,
-                    job_completed: false,
-                };
-                match tokio::time::timeout(
-                    RECOVERY_TEARDOWN_TIMEOUT,
-                    verified_hub_teardown(&client, &owned),
-                )
+        && record.runner_id.is_none();
+
+    let hub_teardown: Result<(), ScaleSetError> = match (&durable_target, no_github_side_effects) {
+        (DurableTarget::PublicOrganization { .. }, true) => Ok(()),
+        (DurableTarget::PrivateRepository(target), true) => {
+            // Even when interrupted before creating any GitHub resource, validate live private
+            // repository identity and visibility on restart.
+            verify_private_repo_live_for_recovery(state.github_api.as_ref(), target)
                 .await
-                {
-                    Ok(res) => res,
-                    Err(_) => Err(ScaleSetError::Quarantined(
-                        "Hub restart recovery teardown timed out".into(),
-                    )),
+                .map_err(|err| {
+                    ScaleSetError::Quarantined(format!(
+                        "Hub restart recovery failed live private repository validation: {err}"
+                    ))
+                })
+        }
+        (_, false) => {
+            let _ = sdb::set_phase(operation_id, Phase::TearingDown, Utc::now()).await;
+            let client_res = match &durable_target {
+                DurableTarget::PublicOrganization {
+                    organization,
+                    installation_id,
+                } => {
+                    prepare_org_admin_client(
+                        state.github_api.as_ref(),
+                        organization,
+                        *installation_id,
+                    )
+                    .await
                 }
+                DurableTarget::PrivateRepository(target) => {
+                    prepare_private_repo_admin_client(state.github_api.as_ref(), target).await
+                }
+            };
+            match client_res {
+                Ok(client) => {
+                    let owned = OwnedResources {
+                        scale_set_name: record.scale_set_name.clone(),
+                        runner_group_id: record.runner_group_id,
+                        create_scale_set_attempted: record.phase.may_have_created_scale_set(),
+                        scale_set_id: record.scale_set_id,
+                        session_id: record.session_id.clone(),
+                        generate_jit_attempted: record.phase.may_have_generated_jit(),
+                        runner_name: record.runner_name.clone(),
+                        runner_id: record.runner_id,
+                        order_dispatched: record.phase.may_have_dispatched_order()
+                            || record.order_id.is_some(),
+                        technician_cleanup_verified: tech_clean,
+                    };
+                    match tokio::time::timeout(
+                        RECOVERY_TEARDOWN_TIMEOUT,
+                        verified_hub_teardown(&client, &owned),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => Err(ScaleSetError::Quarantined(
+                            "Hub restart recovery teardown timed out".into(),
+                        )),
+                    }
+                }
+                Err(err) => Err(ScaleSetError::Quarantined(format!(
+                    "Hub restart recovery could not authenticate to GitHub to verify cleanup: {err}"
+                ))),
             }
-            Err(err) => Err(ScaleSetError::Quarantined(format!(
-                "Hub restart recovery could not authenticate to GitHub to verify cleanup: {err}"
-            ))),
         }
     };
 
@@ -360,6 +399,63 @@ pub async fn resume_interrupted_proof(
     }
 }
 
+enum DurableTarget {
+    PublicOrganization {
+        organization: String,
+        installation_id: i64,
+    },
+    PrivateRepository(PrivateRepoTarget),
+}
+
+fn resolve_durable_target(record: &sdb::ProofRecord) -> Result<DurableTarget, ScaleSetError> {
+    if record.runner_group_id != DEFAULT_RUNNER_GROUP_ID {
+        return Err(ScaleSetError::NotAuthorized(format!(
+            "durable runner_group_id {} does not match approved {DEFAULT_RUNNER_GROUP_ID}",
+            record.runner_group_id
+        )));
+    }
+    if record
+        .repository
+        .eq_ignore_ascii_case(PRIVATE_PROOF_REPOSITORY)
+    {
+        if record.node != PRIVATE_PROOF_NODE {
+            return Err(ScaleSetError::NotAuthorized(format!(
+                "durable private proof node {:?} does not match pinned {PRIVATE_PROOF_NODE:?}",
+                record.node
+            )));
+        }
+        if record.scale_set_name != PRIVATE_PROOF_SCALE_SET_NAME {
+            return Err(ScaleSetError::NotAuthorized(format!(
+                "durable private proof scale_set_name {:?} does not match pinned {PRIVATE_PROOF_SCALE_SET_NAME:?}",
+                record.scale_set_name
+            )));
+        }
+        let target = PrivateRepoTarget::try_pinned(
+            &record.organization,
+            record.installation_id,
+            &record.repository,
+            record.repository_id,
+        )?;
+        return Ok(DurableTarget::PrivateRepository(target));
+    }
+    if record.repository.eq_ignore_ascii_case(APPROVED_REPOSITORY)
+        && record
+            .organization
+            .eq_ignore_ascii_case(APPROVED_ORGANIZATION)
+        && record.installation_id == APPROVED_INSTALLATION_ID
+        && record.repository_id == APPROVED_REPOSITORY_ID
+    {
+        return Ok(DurableTarget::PublicOrganization {
+            organization: record.organization.clone(),
+            installation_id: record.installation_id,
+        });
+    }
+    Err(ScaleSetError::NotAuthorized(format!(
+        "durable repository {} ({}) is not an approved Scale Set proof target",
+        record.repository, record.repository_id
+    )))
+}
+
 async fn prepare_client(
     api: &str,
     approved_job: &ApprovedJob,
@@ -367,30 +463,62 @@ async fn prepare_client(
     let credentials = Credentials::stored()
         .await
         .map_err(|_| ScaleSetError::AppMissing)?;
-    let installation = verify_org_installation(
-        api,
-        &credentials,
-        &approved_job.organization,
-        approved_job.installation_id,
-    )
-    .await?;
-    let org_runner_token = mint_org_runner_token(api, &credentials, installation.id).await?;
-    let actions_read_token = mint_repo_actions_read_token(
-        api,
-        &credentials,
-        installation.id,
-        &approved_job.repository_name,
-    )
-    .await?;
-    let admin_auth =
-        exchange_actions_admin_token(api, &installation.organization, &org_runner_token).await?;
-    Ok((
-        ScaleSetClient::new(api.to_owned(), admin_auth),
-        actions_read_token,
-    ))
+    match approved_job.scope {
+        ScaleSetScope::PublicOrganization => {
+            let installation = verify_org_installation(
+                api,
+                &credentials,
+                &approved_job.organization,
+                approved_job.installation_id,
+            )
+            .await?;
+            let org_runner_token =
+                mint_org_runner_token(api, &credentials, installation.id).await?;
+            let actions_read_token = mint_repo_actions_read_token(
+                api,
+                &credentials,
+                installation.id,
+                &approved_job.repository_name,
+            )
+            .await?;
+            let admin_auth =
+                exchange_actions_admin_token(api, &installation.organization, &org_runner_token)
+                    .await?;
+            Ok((
+                ScaleSetClient::new(api.to_owned(), admin_auth),
+                actions_read_token,
+            ))
+        }
+        ScaleSetScope::PrivateRepository => {
+            let target = PrivateRepoTarget::try_pinned(
+                &approved_job.organization,
+                approved_job.installation_id,
+                &approved_job.repository_full_name(),
+                approved_job.repository_id,
+            )?;
+            verify_repo_installation(
+                api,
+                &credentials,
+                &target,
+                RepoInstallationPurpose::ProofRun,
+            )
+            .await?;
+            let repo_admin_token =
+                mint_private_repo_admin_token(api, &credentials, &target).await?;
+            verify_live_private_repository(api, &repo_admin_token, &target).await?;
+            let actions_read_token =
+                mint_private_repo_actions_read_token(api, &credentials, &target).await?;
+            let admin_auth =
+                exchange_repo_actions_admin_token(api, &target, &repo_admin_token).await?;
+            Ok((
+                ScaleSetClient::new(api.to_owned(), admin_auth),
+                actions_read_token,
+            ))
+        }
+    }
 }
 
-async fn prepare_admin_client(
+async fn prepare_org_admin_client(
     api: &str,
     organization: &str,
     installation_id: i64,
@@ -403,6 +531,32 @@ async fn prepare_admin_client(
     let org_runner_token = mint_org_runner_token(api, &credentials, installation.id).await?;
     let admin_auth =
         exchange_actions_admin_token(api, &installation.organization, &org_runner_token).await?;
+    Ok(ScaleSetClient::new(api.to_owned(), admin_auth))
+}
+
+async fn verify_private_repo_live_for_recovery(
+    api: &str,
+    target: &PrivateRepoTarget,
+) -> Result<(), ScaleSetError> {
+    let credentials = Credentials::stored()
+        .await
+        .map_err(|_| ScaleSetError::AppMissing)?;
+    verify_repo_installation(api, &credentials, target, RepoInstallationPurpose::Recovery).await?;
+    let repo_admin_token = mint_private_repo_admin_token(api, &credentials, target).await?;
+    verify_live_private_repository(api, &repo_admin_token, target).await
+}
+
+async fn prepare_private_repo_admin_client(
+    api: &str,
+    target: &PrivateRepoTarget,
+) -> Result<ScaleSetClient, ScaleSetError> {
+    let credentials = Credentials::stored()
+        .await
+        .map_err(|_| ScaleSetError::AppMissing)?;
+    verify_repo_installation(api, &credentials, target, RepoInstallationPurpose::Recovery).await?;
+    let repo_admin_token = mint_private_repo_admin_token(api, &credentials, target).await?;
+    verify_live_private_repository(api, &repo_admin_token, target).await?;
+    let admin_auth = exchange_repo_actions_admin_token(api, target, &repo_admin_token).await?;
     Ok(ScaleSetClient::new(api.to_owned(), admin_auth))
 }
 
@@ -458,21 +612,37 @@ async fn execute_with_owned(
     let wait_deadline = Instant::now() + cfg.wait_timeout;
 
     // 3. Wait bounded for the exact approved synthetic job.
-    let (runner_request_id, needs_acquire, pending_ack_message_id) = wait_for_approved_job(
-        client,
-        scale_set.id,
-        &mut session,
-        &cfg.approved_job,
-        &mut last_message_id,
-        &mut seen_message_ids,
-        wait_deadline,
-    )
-    .await?;
+    let (runner_request_id, queue_job_id, needs_acquire, pending_ack_message_id) =
+        wait_for_approved_job(
+            client,
+            scale_set.id,
+            &mut session,
+            &cfg.approved_job,
+            &mut last_message_id,
+            &mut seen_message_ids,
+            wait_deadline,
+        )
+        .await?;
 
     // 4. Double-check against GitHub's REST API before acquiring or minting any JIT config.
     let verified_job = verify_github_run_and_job(api, actions_read_token, &cfg.approved_job)
         .await
         .map_err(ScaleSetError::into_job_error)?;
+
+    // For private scope, re-verify live private repository identity and visibility right before
+    // acquiring the job or generating any JIT config.
+    if cfg.approved_job.scope == ScaleSetScope::PrivateRepository {
+        let target = PrivateRepoTarget::try_pinned(
+            &cfg.approved_job.organization,
+            cfg.approved_job.installation_id,
+            &cfg.approved_job.repository_full_name(),
+            cfg.approved_job.repository_id,
+        )
+        .map_err(ScaleSetError::into_job_error)?;
+        verify_live_private_repository(api, actions_read_token, &target)
+            .await
+            .map_err(ScaleSetError::into_job_error)?;
+    }
 
     // 5. Persist intent BEFORE acquiring the job (using session's messageQueueAccessToken), then
     //    acknowledge the processed message (`listener.go:169-180`).
@@ -633,7 +803,9 @@ async fn execute_with_owned(
     }
 
     // 8. Require a matching authoritative `JobCompleted` with `"succeeded"` conclusion on the
-    //    Scale Set session. Runner exit 0 alone NEVER certifies GitHub job success.
+    //    Scale Set session (inspecting the full batch before claiming success), and for private
+    //    scope also confirm authoritative completion via GitHub's REST API. Runner exit 0 alone
+    //    NEVER certifies GitHub job success.
     let completion_deadline = Instant::now() + cfg.teardown_timeout.min(Duration::from_secs(30));
     let job_result = observe_job_completion(
         client,
@@ -641,6 +813,7 @@ async fn execute_with_owned(
         &mut session,
         &cfg.approved_job,
         runner_request_id,
+        queue_job_id.as_deref(),
         generated.runner.id,
         &generated.runner.name,
         &mut last_message_id,
@@ -648,7 +821,20 @@ async fn execute_with_owned(
         completion_deadline,
     )
     .await?;
-    owned.job_completed = true;
+
+    if cfg.approved_job.scope == ScaleSetScope::PrivateRepository {
+        verify_github_job_completed(
+            api,
+            actions_read_token,
+            &cfg.approved_job,
+            verified_job.job_id,
+            generated.runner.id,
+            &generated.runner.name,
+            completion_deadline,
+        )
+        .await
+        .map_err(ScaleSetError::into_job_error)?;
+    }
 
     Ok(ProofOutcome {
         run_id: cfg.run_id.clone(),
@@ -667,9 +853,19 @@ async fn execute_with_owned(
     })
 }
 
+fn non_empty_trimmed(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 /// Long-polls the session queue (with `X-ScaleSetMaxCapacity: 1`) until the exact approved
 /// synthetic job arrives, or fails closed on timeout, cancellation, mismatch, or unexpected extra
-/// work. Does NOT delete the matching message until the caller has verified & acquired it.
+/// work. Inspects the full batch before returning and does NOT delete the matching message until
+/// the caller has verified & acquired it.
 async fn wait_for_approved_job(
     client: &ScaleSetClient,
     scale_set_id: i64,
@@ -678,7 +874,7 @@ async fn wait_for_approved_job(
     last_message_id: &mut i64,
     seen_message_ids: &mut HashSet<i64>,
     deadline: Instant,
-) -> Result<(i64, bool, i64), JobError> {
+) -> Result<(i64, Option<String>, bool, i64), JobError> {
     loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(ScaleSetError::WaitTimeout.into_job_error());
@@ -712,7 +908,7 @@ async fn wait_for_approved_job(
             continue;
         }
 
-        let mut matched: Option<(i64, bool)> = None;
+        let mut matched: Option<(i64, Option<String>, bool)> = None;
         for job_msg in &message.jobs {
             match job_msg {
                 JobMessage::Available(base) => {
@@ -721,11 +917,40 @@ async fn wait_for_approved_job(
                 JobMessage::Assigned(base) => {
                     select_or_reject(approved, base, false, &mut matched)?;
                 }
-                JobMessage::Started(_) | JobMessage::Completed(_) | JobMessage::Unknown(_) => {}
+                JobMessage::Started(base) => {
+                    if approved.scope == ScaleSetScope::PrivateRepository
+                        || matched
+                            .as_ref()
+                            .is_some_and(|(id, _, _)| base.runner_request_id != *id)
+                    {
+                        return Err(ScaleSetError::UnexpectedJob(format!(
+                            "unexpected JobStarted {} arrived before runner dispatch",
+                            base.runner_request_id
+                        ))
+                        .into_job_error());
+                    }
+                }
+                JobMessage::Completed(base) => {
+                    if approved.scope == ScaleSetScope::PrivateRepository {
+                        return Err(ScaleSetError::UnexpectedJob(format!(
+                            "unexpected JobCompleted {} arrived before runner dispatch",
+                            base.runner_request_id
+                        ))
+                        .into_job_error());
+                    }
+                }
+                JobMessage::Unknown(kind) => {
+                    if approved.scope == ScaleSetScope::PrivateRepository {
+                        return Err(ScaleSetError::UpstreamUnavailable(format!(
+                            "unexpected Scale Set job message type {kind:?} before dispatch"
+                        ))
+                        .into_job_error());
+                    }
+                }
             }
         }
-        if let Some((req_id, needs_acquire)) = matched {
-            return Ok((req_id, needs_acquire, message.message_id));
+        if let Some((req_id, queue_job_id, needs_acquire)) = matched {
+            return Ok((req_id, queue_job_id, needs_acquire, message.message_id));
         }
 
         // Empty or non-actionable message: acknowledge and keep waiting.
@@ -740,20 +965,36 @@ fn select_or_reject(
     approved: &ApprovedJob,
     base: &JobMessageBase,
     needs_acquire: bool,
-    matched: &mut Option<(i64, bool)>,
+    matched: &mut Option<(i64, Option<String>, bool)>,
 ) -> Result<(), JobError> {
     verify_job_message(approved, base).map_err(ScaleSetError::into_job_error)?;
-    match *matched {
+    let incoming_job_id = non_empty_trimmed(&base.job_id);
+    match matched {
         None => {
-            *matched = Some((base.runner_request_id, needs_acquire));
+            *matched = Some((base.runner_request_id, incoming_job_id, needs_acquire));
             Ok(())
         }
-        Some((existing_id, existing_acquire)) if existing_id == base.runner_request_id => {
+        Some((existing_id, existing_job_id, existing_acquire))
+            if *existing_id == base.runner_request_id =>
+        {
+            if let (Some(existing), Some(incoming)) =
+                (existing_job_id.as_deref(), incoming_job_id.as_deref())
+                && existing != incoming
+            {
+                return Err(ScaleSetError::CorrelationMismatch(format!(
+                    "duplicate job delivery for runnerRequestId {} had conflicting jobId ({existing:?} vs {incoming:?})",
+                    base.runner_request_id
+                ))
+                .into_job_error());
+            }
+            if existing_job_id.is_none() {
+                *existing_job_id = incoming_job_id;
+            }
             // Deduplicate repeated JobAvailable/JobAssigned for the exact same runnerRequestId.
-            *matched = Some((existing_id, existing_acquire && needs_acquire));
+            *existing_acquire = *existing_acquire && needs_acquire;
             Ok(())
         }
-        Some((existing_id, _)) => Err(ScaleSetError::UnexpectedJob(format!(
+        Some((existing_id, _, _)) => Err(ScaleSetError::UnexpectedJob(format!(
             "Max-1 Scale Set received multiple distinct jobs ({existing_id} and {})",
             base.runner_request_id
         ))
@@ -762,11 +1003,12 @@ fn select_or_reject(
 }
 
 /// Observes an authoritative `JobCompleted` for our single dispatched `runner_request_id`,
-/// deduplicating repeated deliveries for that request ID and failing closed on missing completion,
-/// missing or non-`"succeeded"` conclusion, identity mismatch, upstream error, or any foreign job.
+/// inspecting EVERY entry in each message batch before claiming success, deduplicating verified
+/// redeliveries for that request ID, and failing closed on missing completion, missing or
+/// non-`"succeeded"` conclusion, identity mismatch, upstream error, or any foreign job.
 #[expect(
     clippy::too_many_arguments,
-    reason = "completion verification binds session cursor, approved job tuple, and dispatched runner identity"
+    reason = "completion verification binds session cursor, approved job tuple, queue job identity, and dispatched runner identity"
 )]
 async fn observe_job_completion(
     client: &ScaleSetClient,
@@ -774,6 +1016,7 @@ async fn observe_job_completion(
     session: &mut ScaleSetSession,
     approved: &ApprovedJob,
     dispatched_request_id: i64,
+    dispatched_queue_job_id: Option<&str>,
     expected_runner_id: i64,
     expected_runner_name: &str,
     last_message_id: &mut i64,
@@ -816,23 +1059,37 @@ async fn observe_job_completion(
             continue;
         };
         *last_message_id = (*last_message_id).max(message.message_id);
-        let _ = client
-            .delete_message(scale_set_id, session, message.message_id)
-            .await;
         if !seen_message_ids.insert(message.message_id) {
+            let _ = client
+                .delete_message(scale_set_id, session, message.message_id)
+                .await;
             continue;
         }
+
+        // Check the ENTIRE batch before claiming success or acknowledging the message.
+        let mut completed_result: Option<String> = None;
         for job_msg in &message.jobs {
             match job_msg {
                 JobMessage::Completed(base) if base.runner_request_id == dispatched_request_id => {
-                    return verify_job_completed(
+                    let result = verify_job_completed(
                         approved,
                         dispatched_request_id,
+                        dispatched_queue_job_id,
                         expected_runner_id,
                         expected_runner_name,
                         base,
                     )
-                    .map_err(ScaleSetError::into_job_error);
+                    .map_err(ScaleSetError::into_job_error)?;
+                    if let Some(prev) = &completed_result {
+                        if !prev.eq_ignore_ascii_case(&result) {
+                            return Err(ScaleSetError::CorrelationMismatch(format!(
+                                "conflicting JobCompleted results ({prev:?} vs {result:?}) in same batch"
+                            ))
+                            .into_job_error());
+                        }
+                    } else {
+                        completed_result = Some(result);
+                    }
                 }
                 JobMessage::Completed(base) => {
                     return Err(ScaleSetError::UnexpectedJob(format!(
@@ -844,7 +1101,19 @@ async fn observe_job_completion(
                 JobMessage::Available(base) | JobMessage::Assigned(base)
                     if base.runner_request_id == dispatched_request_id =>
                 {
-                    // Deduplicated redelivery of the already-dispatched request: ignore.
+                    // Deduplicated redelivery of the already-dispatched request: verify identity
+                    // still matches and never re-acquire or re-dispatch.
+                    verify_job_message(approved, base).map_err(ScaleSetError::into_job_error)?;
+                    if let Some(expected_qid) = dispatched_queue_job_id
+                        && !base.job_id.trim().is_empty()
+                        && base.job_id != expected_qid
+                    {
+                        return Err(ScaleSetError::CorrelationMismatch(format!(
+                            "redelivered job {} had mismatched queue jobId {:?} (expected {expected_qid:?})",
+                            base.runner_request_id, base.job_id
+                        ))
+                        .into_job_error());
+                    }
                 }
                 JobMessage::Available(base) | JobMessage::Assigned(base) => {
                     return Err(ScaleSetError::UnexpectedJob(format!(
@@ -853,14 +1122,66 @@ async fn observe_job_completion(
                     ))
                     .into_job_error());
                 }
-                JobMessage::Started(_) | JobMessage::Unknown(_) => {}
+                JobMessage::Started(base) if base.runner_request_id == dispatched_request_id => {
+                    if let Some(runner_id) = base.runner_id
+                        && runner_id != expected_runner_id
+                    {
+                        return Err(ScaleSetError::CorrelationMismatch(format!(
+                            "JobStarted runnerId {runner_id} does not match dispatched runner {expected_runner_id}"
+                        ))
+                        .into_job_error());
+                    }
+                    if let Some(runner_name) = base.runner_name.as_deref()
+                        && !runner_name.is_empty()
+                        && runner_name != expected_runner_name
+                    {
+                        return Err(ScaleSetError::CorrelationMismatch(format!(
+                            "JobStarted runnerName {runner_name:?} does not match dispatched runner {expected_runner_name:?}"
+                        ))
+                        .into_job_error());
+                    }
+                    if let Some(expected_qid) = dispatched_queue_job_id
+                        && !base.job_id.trim().is_empty()
+                        && base.job_id != expected_qid
+                    {
+                        return Err(ScaleSetError::CorrelationMismatch(format!(
+                            "JobStarted jobId {:?} does not match dispatched queue jobId {expected_qid:?}",
+                            base.job_id
+                        ))
+                        .into_job_error());
+                    }
+                }
+                JobMessage::Started(base) => {
+                    return Err(ScaleSetError::UnexpectedJob(format!(
+                        "unexpected foreign JobStarted {} arrived while observing completion of {}",
+                        base.runner_request_id, dispatched_request_id
+                    ))
+                    .into_job_error());
+                }
+                JobMessage::Unknown(kind) => {
+                    if approved.scope == ScaleSetScope::PrivateRepository {
+                        return Err(ScaleSetError::UpstreamUnavailable(format!(
+                            "unexpected Scale Set job message type {kind:?} while observing completion"
+                        ))
+                        .into_job_error());
+                    }
+                }
             }
+        }
+
+        let _ = client
+            .delete_message(scale_set_id, session, message.message_id)
+            .await;
+
+        if let Some(result) = completed_result {
+            return Ok(result);
         }
     }
 }
 
 /// Verifies ownership and cleans up ONLY resources created by this proof run, confirming absence
-/// on GitHub. Fails closed (never deletes foreign or ambiguous resources) on any mismatch.
+/// of both the ephemeral runner (including on success) and Scale Set on GitHub. Fails closed
+/// (never deletes foreign or unverifiable resources) on any mismatch or ownership lookup error.
 async fn verified_hub_teardown(
     client: &ScaleSetClient,
     owned: &OwnedResources,
@@ -885,26 +1206,30 @@ async fn verified_hub_teardown(
 
     let mut first_error: Option<ScaleSetError> = None;
 
-    // Verify the target Scale Set still matches our exact persisted name before touching anything.
+    // Verify the target Scale Set still matches our exact persisted name and runner group before
+    // deleting session or Scale Set. If ownership cannot be verified, refuse to delete anything.
     let scale_set_present = match client.get_scale_set_by_id(scale_set_id).await {
         Ok(None) => false,
         Ok(Some(ss)) => {
-            if ss.id != scale_set_id || ss.name != owned.scale_set_name {
+            if ss.id != scale_set_id
+                || ss.name != owned.scale_set_name
+                || ss.runner_group_id != owned.runner_group_id
+            {
                 return Err(ScaleSetError::Quarantined(format!(
-                    "Scale Set id {scale_set_id} belongs to {:?}, expected {:?}; refusing to delete foreign resource",
-                    ss.name, owned.scale_set_name
+                    "Scale Set id {scale_set_id} belongs to {:?} (group {}), expected {:?} (group {}); refusing to delete foreign resource",
+                    ss.name, ss.runner_group_id, owned.scale_set_name, owned.runner_group_id
                 )));
             }
             true
         }
         Err(err) => {
-            first_error.get_or_insert(err);
-            true
+            return Err(err);
         }
     };
 
-    // 1. Delete owned session if present.
-    if let Some(session_id) = owned.session_id.as_deref()
+    // 1. Delete owned session if the owned Scale Set is present.
+    if scale_set_present
+        && let Some(session_id) = owned.session_id.as_deref()
         && let Err(err) = client.delete_session(scale_set_id, session_id).await
     {
         tracing::warn!(
@@ -916,35 +1241,43 @@ async fn verified_hub_teardown(
         first_error.get_or_insert(err);
     }
 
-    // 2. Clean up owned ephemeral runner ONLY after verifying its name and scale_set_id.
-    if !owned.job_completed {
-        if let Some(runner_id) = owned.runner_id {
-            if let Err(err) = verify_and_remove_runner_by_id(
-                client,
-                scale_set_id,
+    // 2. Always verify owned ephemeral runner absence (including after job success), removing it
+    //    ONLY after verifying exact ID, name, and scale_set_id ownership.
+    if let Some(runner_id) = owned.runner_id {
+        if let Err(err) = verify_and_remove_runner_by_id(
+            client,
+            scale_set_id,
+            runner_id,
+            owned.runner_name.as_deref(),
+        )
+        .await
+        {
+            tracing::warn!(
                 runner_id,
-                owned.runner_name.as_deref(),
-            )
-            .await
+                code = err.code(),
+                "owned ephemeral runner verification/removal failed"
+            );
+            first_error.get_or_insert(err);
+        }
+    } else if owned.generate_jit_attempted {
+        if let Some(runner_name) = owned.runner_name.as_deref() {
+            if let Err(err) =
+                verify_and_remove_runner_by_name(client, scale_set_id, runner_name).await
             {
                 tracing::warn!(
-                    runner_id,
+                    runner_name,
                     code = err.code(),
-                    "owned ephemeral runner verification/removal failed"
+                    "interrupted ephemeral runner verification/removal failed"
                 );
                 first_error.get_or_insert(err);
             }
-        } else if owned.generate_jit_attempted
-            && let Some(runner_name) = owned.runner_name.as_deref()
-            && let Err(err) =
-                verify_and_remove_runner_by_name(client, scale_set_id, runner_name).await
-        {
-            tracing::warn!(
-                runner_name,
-                code = err.code(),
-                "interrupted ephemeral runner verification/removal failed"
-            );
-            first_error.get_or_insert(err);
+        } else {
+            first_error.get_or_insert_with(|| {
+                ScaleSetError::Quarantined(
+                    "interrupted JIT generation missing persisted runner_name; cannot verify runner absence"
+                        .into(),
+                )
+            });
         }
     }
 
@@ -989,14 +1322,19 @@ async fn verify_and_remove_runner_by_id(
     let Some(runner) = client.get_runner(runner_id).await? else {
         return Ok(());
     };
-    let name_ok = expected_name.is_none_or(|name| runner.name == name);
-    let set_ok = runner
-        .runner_scale_set_id
-        .is_none_or(|sid| sid == scale_set_id);
-    if !(name_ok && set_ok) {
+    let Some(expected_name) = expected_name else {
         return Err(ScaleSetError::Quarantined(format!(
-            "runner {runner_id} ({}) does not belong to owned Scale Set {scale_set_id}; refusing to delete foreign runner",
+            "runner {runner_id} ({}) cannot be verified without persisted runner_name; refusing to delete",
             runner.name
+        )));
+    };
+    if runner.id != runner_id
+        || runner.name != expected_name
+        || runner.runner_scale_set_id != Some(scale_set_id)
+    {
+        return Err(ScaleSetError::Quarantined(format!(
+            "runner {runner_id} ({}, scale_set {:?}) does not match owned runner {expected_name:?} on Scale Set {scale_set_id}; refusing to delete foreign runner",
+            runner.name, runner.runner_scale_set_id
         )));
     }
     client.remove_runner(runner_id).await?;
