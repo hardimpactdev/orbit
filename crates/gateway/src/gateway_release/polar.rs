@@ -73,6 +73,14 @@ const STEP_PREPARED: &str = "prepared";
 /// Step key recorded in `operation_steps` once `phase = "deliver"` succeeds.
 const STEP_DELIVERED: &str = "delivered";
 
+/// Error code returned by `nick`'s `at_most_once` journal when an order started and the agent
+/// restarted before storing a receipt.
+const AGENT_INTERRUPTED_CODE: &str = orbit_gateway_core::operations::interrupt::CODE;
+
+/// Step key bounding `deliver` worker-ledger recovery after an agent-reported
+/// `operation.interrupted` receipt to at most one recovery probe.
+const STEP_DELIVER_INTERRUPTED_RECOVERY: &str = "deliver-interrupted-recovery";
+
 /// Process-local wake signal so an open Polar release job in backoff rechecks immediately when
 /// automation sees a newer commit or resumes.
 static POLAR_WAKE: OnceLock<Arc<Notify>> = OnceLock::new();
@@ -83,11 +91,21 @@ pub(crate) fn polar_wake() -> &'static Arc<Notify> {
 
 /// Exclusive in-process lock key held ONLY while a Polar order is actively dispatched to `nick`.
 ///
-/// Uses `ResourceKind::MacosSigning` scoped to `"nick"`, disjoint from `mini` (`SIGNING_HOST`)
-/// and separate from `ResourceKind::Node` so `nick` can update its agent between attempts.
+/// Uses `ResourceKind::MacosSigning` scoped to `"nick"`, disjoint from `mini` (`SIGNING_HOST`).
+/// Claimed atomically together with [`polar_node_lock_key`] during active phase dispatch and
+/// released immediately between attempts so `nick` can update its agent between phases/retries
+/// without ever interrupting an in-flight build or delivery.
 #[must_use]
 pub(crate) fn polar_lock_key() -> Key {
     Key::new(ResourceKind::MacosSigning, POLAR_HOST)
+}
+
+/// Exclusive `Node` lock key for `nick` claimed atomically alongside [`polar_lock_key`] only
+/// during active `prepare` / `deliver` dispatch so fleet `tool.update` never restarts `nick`'s
+/// agent mid-phase while still allowing unrelated fleet work and `mini` signing to proceed.
+#[must_use]
+pub(crate) fn polar_node_lock_key() -> Key {
+    Key::new(ResourceKind::Node, POLAR_HOST)
 }
 
 /// Canonical durable idempotency key for one logical Polar release (`auto:commander-ios-arm64:<commit>`).
@@ -273,9 +291,7 @@ pub(crate) async fn check_polar_host_ready(
             "Polar host {POLAR_HOST} is offline or unkeyed"
         )));
     }
-    if gateway
-        .locks
-        .held(&Key::new(ResourceKind::Node, POLAR_HOST))
+    if gateway.locks.held(&polar_node_lock_key())
         || db::has_running_node_operation(POLAR_HOST).await?
     {
         return Ok(PolarHostReadiness::BusyNode);
@@ -828,7 +844,7 @@ where
                 if code == orbit_proto::rpc::CANCELLED {
                     return Err(orbit_proto::rpc::cancelled());
                 }
-                if error_code::is_transient(code) {
+                if error_code::is_transient(code) || code == AGENT_INTERRUPTED_CODE {
                     record_settled_transient("prepare", attempt, code).await?;
                     uncertain_replays = 0;
                     let delay = backoff.delay_for(wait_index);
@@ -839,7 +855,7 @@ where
                         attempt,
                         error_code = code,
                         delay_secs = delay.as_secs(),
-                        "Polar prepare settled with transient error; advancing step after backoff"
+                        "Polar prepare settled with retryable error; advancing step after backoff"
                     );
                     let _ = record_operation_transient(operation_id, input, code, msg).await;
                     wait_for_retry_or_return(gateway, delay, presence_rx, code == error_code::BUSY)
@@ -1078,6 +1094,49 @@ where
                         .await?;
                     continue;
                 }
+                if code == AGENT_INTERRUPTED_CODE {
+                    // Agent journaled `operation.interrupted` after restarting mid-deliver.
+                    // Allow at most ONE bounded recovery step through nick's worker ledger:
+                    // nick replays `AlreadyInstalled` when confirmed or fails closed with
+                    // `polar.deliver_failed` on ambiguous state (never blindly re-signing).
+                    let already_recovered =
+                        operations::load_step(STEP_DELIVER_INTERRUPTED_RECOVERY)
+                            .await
+                            .map_err(|err| JobError::coded("polar.db_error", err))?
+                            .is_some();
+                    if already_recovered {
+                        return Err(fail_and_audit(
+                            operation_id,
+                            input,
+                            error_code::DELIVER_FAILED,
+                            "Polar deliver was interrupted again during worker-ledger recovery; refusing further automatic retries".into(),
+                        )
+                        .await);
+                    }
+                    operations::record_step(
+                        STEP_DELIVER_INTERRUPTED_RECOVERY,
+                        &json!({
+                            "from_attempt": attempt,
+                            "at": Utc::now(),
+                        }),
+                    )
+                    .await
+                    .map_err(|err| JobError::coded("polar.db_error", err))?;
+                    record_settled_transient("deliver", attempt, code).await?;
+                    uncertain_replays = 0;
+                    let delay = backoff.delay_for(wait_index);
+                    wait_index = wait_index.saturating_add(1);
+                    tracing::warn!(
+                        id = %operation_id,
+                        commit = %input.source_commit,
+                        attempt,
+                        delay_secs = delay.as_secs(),
+                        "Polar deliver interrupted on nick; scheduling single worker-ledger recovery step after backoff"
+                    );
+                    let _ = record_operation_transient(operation_id, input, code, msg).await;
+                    wait_for_retry_or_return(gateway, delay, presence_rx, false).await?;
+                    continue;
+                }
                 // Permanent failure (including polar.deliver_failed / policy / evidence): never
                 // silently re-sign or retry.
                 return Err(fail_and_audit(operation_id, input, code, msg.to_owned()).await);
@@ -1213,7 +1272,14 @@ where
     }
 }
 
-/// Verifies `nick` readiness and claims the scoped Polar lock for one active phase dispatch.
+/// Verifies `nick` readiness and atomically claims both [`polar_lock_key`] and
+/// [`polar_node_lock_key`] (`Node:nick`) for one active phase dispatch.
+///
+/// Holding `Node:nick` alongside `polar_lock_key` prevents fleet `tool.update` from restarting
+/// `nick`'s agent mid-build or mid-deliver while leaving unrelated nodes and `mini` signing
+/// unblocked. Callers drop the returned claim immediately after the phase order returns so locks
+/// are never held across backoff intervals or phase transitions (preventing self-deadlock with
+/// [`check_polar_host_ready`]).
 ///
 /// Returns `Ok(Some(claim))` when ready, `Ok(None)` after waiting with locks released when `nick`
 /// is offline/busy/outdated, or `Err` on permanent host refusal.
@@ -1232,15 +1298,36 @@ async fn acquire_nick_for_dispatch(
         .await
         .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?
     {
-        PolarHostReadiness::Ready => match gateway.locks.try_claim([polar_lock_key()]) {
-            Ok(claim) => Ok(Some(claim)),
-            Err(_) => {
-                let delay = backoff.delay_for(*wait_index);
-                *wait_index = wait_index.saturating_add(1);
-                wait_for_retry_or_return(gateway, delay, presence_rx, true).await?;
-                Ok(None)
+        PolarHostReadiness::Ready => {
+            match gateway
+                .locks
+                .try_claim([polar_lock_key(), polar_node_lock_key()])
+            {
+                Ok(claim) => {
+                    // Close the TOCTOU window between readiness and lock acquisition against any
+                    // database-recorded node operation on `nick`.
+                    let node_op_running = db::has_running_node_operation(POLAR_HOST)
+                        .await
+                        .map_err(|err| {
+                            JobError::coded("polar.db_error", operations::db_err(err))
+                        })?;
+                    if node_op_running {
+                        drop(claim);
+                        let delay = backoff.delay_for(*wait_index);
+                        *wait_index = wait_index.saturating_add(1);
+                        wait_for_retry_or_return(gateway, delay, presence_rx, true).await?;
+                        return Ok(None);
+                    }
+                    Ok(Some(claim))
+                }
+                Err(_) => {
+                    let delay = backoff.delay_for(*wait_index);
+                    *wait_index = wait_index.saturating_add(1);
+                    wait_for_retry_or_return(gateway, delay, presence_rx, true).await?;
+                    Ok(None)
+                }
             }
-        },
+        }
         PolarHostReadiness::NotRegistered => Err(fail_and_audit(
             operation_id,
             input,
@@ -1380,7 +1467,7 @@ async fn wait_for_retry_or_return(
                     if !released {
                         return Ok(());
                     }
-                    if !gateway.locks.held(&Key::new(ResourceKind::Node, POLAR_HOST))
+                    if !gateway.locks.held(&polar_node_lock_key())
                         && !gateway.locks.held(&polar_lock_key())
                     {
                         return Ok(());

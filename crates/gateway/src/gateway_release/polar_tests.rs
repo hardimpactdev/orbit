@@ -921,6 +921,395 @@ async fn malformed_receipt_with_app_launched_true_fails_permanently(app: Applica
     assert_eq!(agent.wire_orders().len(), 2);
 }
 
+#[laravel::test(app = crate::app::testing)]
+async fn active_phase_blocks_nick_fleet_overlap_allows_unrelated_work_and_releases_between_attempts(
+    app: Application,
+) {
+    use orbit_gateway_core::locks::{Key, ResourceKind};
+    use orbit_proto::macos_signing::SIGNING_HOST;
+
+    record_serving().await;
+    change(Change::Enable).await.expect("enable");
+
+    let base_gateway = (*state(&app).await).clone();
+    let locks_for_agent = base_gateway.locks.clone();
+    let prep_calls = Arc::new(AtomicUsize::new(0));
+    let pc = Arc::clone(&prep_calls);
+    let saw_locks_during_prepare = Arc::new(AtomicBool::new(false));
+    let saw_locks_during_deliver = Arc::new(AtomicBool::new(false));
+    let saw_prep = Arc::clone(&saw_locks_during_prepare);
+    let saw_deliv = Arc::clone(&saw_locks_during_deliver);
+
+    let agent = Agent::new(move |_kind, params| {
+        let order: PolarOrder = serde_json::from_value(params.clone()).expect("order");
+
+        // During ANY active phase dispatch, BOTH polar_lock_key and Node:nick must be held,
+        // blocking fleet `tool.update` on nick while unrelated nodes and mini signing proceed.
+        assert!(locks_for_agent.held(&polar_lock_key()));
+        assert!(locks_for_agent.held(&polar_node_lock_key()));
+        assert!(
+            locks_for_agent
+                .try_claim_all(ResourceKind::Node, &[POLAR_HOST.to_owned()])
+                .is_err(),
+            "fleet update on nick must be refused while Polar phase is active"
+        );
+        let mini_node = locks_for_agent
+            .try_claim_all(ResourceKind::Node, &[SIGNING_HOST.to_owned()])
+            .expect("unrelated mini node work must proceed");
+        let mini_sign = locks_for_agent
+            .try_claim([Key::new(ResourceKind::MacosSigning, SIGNING_HOST)])
+            .expect("unrelated mini signing must proceed");
+        let linux_node = locks_for_agent
+            .try_claim_all(ResourceKind::Node, &["web-1".to_owned()])
+            .expect("unrelated Linux fleet rollout must proceed");
+        drop((mini_node, mini_sign, linux_node));
+
+        match &order {
+            PolarOrder::Prepare { .. } => {
+                saw_prep.store(true, Ordering::SeqCst);
+                if pc.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(JobError::coded(error_code::BUSY, "nick-vm busy"))
+                } else {
+                    Ok(ok_prepare_receipt(&order, "152"))
+                }
+            }
+            PolarOrder::Deliver { .. } => {
+                saw_deliv.store(true, Ordering::SeqCst);
+                Ok(ok_deliver_receipt(&order, "152", DeliveryStatus::Installed))
+            }
+        }
+    });
+
+    let mut gateway = base_gateway;
+    gateway.bus = Arc::new(
+        Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(Arc::clone(&agent)),
+    );
+    setup_nick(
+        &gateway,
+        &agent,
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+    )
+    .await;
+
+    let candidate = verified_candidate(COMMIT_NEW, 907, 1);
+    let inspection = inspection_for(&[COMMIT_NEW], candidate.clone());
+    let input =
+        PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into())).expect("input");
+    let op = operations::record(
+        POLAR_HOST,
+        kinds::MACOS_POLAR_RELEASE,
+        serde_json::to_value(&input).expect("json"),
+    )
+    .await
+    .expect("record");
+
+    let op_id = op.id;
+    let locks_between = gateway.locks.clone();
+    let reval_calls = Arc::new(AtomicUsize::new(0));
+    let rc = Arc::clone(&reval_calls);
+    let saw_released_between_attempts = Arc::new(AtomicBool::new(false));
+    let saw_released = Arc::clone(&saw_released_between_attempts);
+
+    let finished = operations::run_and_wait(&gateway, op, move |state| {
+        run_polar_operation(
+            state,
+            op_id,
+            input,
+            fast_backoff(),
+            || async { Ok(true) },
+            move |_, _, _| {
+                let n = rc.fetch_add(1, Ordering::SeqCst);
+                if n >= 1 {
+                    // Between retry attempts and between prepare -> deliver, BOTH locks must be
+                    // released so fleet updates on nick can run and readiness never self-deadlocks.
+                    let claim = locks_between
+                        .try_claim([polar_lock_key(), polar_node_lock_key()])
+                        .expect("locks must be released between attempts and phases");
+                    drop(claim);
+                    saw_released.store(true, Ordering::SeqCst);
+                }
+                let insp = inspection.clone();
+                async move { Ok(PolarRevalidation::Eligible(insp)) }
+            },
+        )
+    })
+    .await
+    .expect("join");
+
+    assert_eq!(finished.status, Status::Succeeded, "{finished:?}");
+    assert!(saw_locks_during_prepare.load(Ordering::SeqCst));
+    assert!(saw_locks_during_deliver.load(Ordering::SeqCst));
+    assert!(saw_released_between_attempts.load(Ordering::SeqCst));
+    assert!(!gateway.locks.held(&polar_lock_key()));
+    assert!(!gateway.locks.held(&polar_node_lock_key()));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn agent_interrupted_prepare_advances_to_next_settled_step_and_succeeds(app: Application) {
+    record_serving().await;
+    change(Change::Enable).await.expect("enable");
+
+    let prep_calls = Arc::new(AtomicUsize::new(0));
+    let pc = Arc::clone(&prep_calls);
+    let agent = Agent::new(move |_kind, params| {
+        let order: PolarOrder = serde_json::from_value(params.clone()).expect("order");
+        match &order {
+            PolarOrder::Prepare { .. } => {
+                if pc.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(JobError::coded(
+                        AGENT_INTERRUPTED_CODE,
+                        "macos.polar_release was interrupted before completion; inspect state or send a fresh order with a new id",
+                    ))
+                } else {
+                    Ok(ok_prepare_receipt(&order, "153"))
+                }
+            }
+            PolarOrder::Deliver { .. } => {
+                Ok(ok_deliver_receipt(&order, "153", DeliveryStatus::Installed))
+            }
+        }
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+    setup_nick(
+        &gateway,
+        &agent,
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+    )
+    .await;
+
+    let candidate = verified_candidate(COMMIT_NEW, 908, 1);
+    let inspection = inspection_for(&[COMMIT_NEW], candidate.clone());
+    let input =
+        PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into())).expect("input");
+    let op = operations::record(
+        POLAR_HOST,
+        kinds::MACOS_POLAR_RELEASE,
+        serde_json::to_value(&input).expect("json"),
+    )
+    .await
+    .expect("record");
+
+    let op_id = op.id;
+    let finished = operations::run_and_wait(&gateway, op, move |state| {
+        run_polar_operation(
+            state,
+            op_id,
+            input,
+            fast_backoff(),
+            || async { Ok(true) },
+            move |_, _, _| {
+                let insp = inspection.clone();
+                async move { Ok(PolarRevalidation::Eligible(insp)) }
+            },
+        )
+    })
+    .await
+    .expect("join");
+
+    assert_eq!(finished.status, Status::Succeeded, "{finished:?}");
+    let wire_ids: Vec<String> = agent
+        .wire_orders()
+        .into_iter()
+        .map(|w| w.order.id)
+        .collect();
+    assert_eq!(
+        wire_ids,
+        vec![
+            format!("{op_id}.macos.polar-release.prepare-0"),
+            format!("{op_id}.macos.polar-release.prepare-1"),
+            format!("{op_id}.macos.polar-release.deliver-0"),
+        ]
+    );
+    assert!(!gateway.locks.held(&polar_lock_key()));
+    assert!(!gateway.locks.held(&polar_node_lock_key()));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn agent_interrupted_deliver_recovers_via_worker_ledger_and_refuses_ambiguous_or_repeated_interrupt(
+    app: Application,
+) {
+    record_serving().await;
+    change(Change::Enable).await.expect("enable");
+
+    #[derive(Clone, Copy)]
+    enum SecondDeliverBehavior {
+        LedgerAlreadyInstalled,
+        LedgerAmbiguousRefusal,
+        InterruptedAgain,
+    }
+
+    for (idx, (commit, behavior)) in [
+        (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            SecondDeliverBehavior::LedgerAlreadyInstalled,
+        ),
+        (
+            "cccccccccccccccccccccccccccccccccccccccc",
+            SecondDeliverBehavior::LedgerAmbiguousRefusal,
+        ),
+        (
+            "dddddddddddddddddddddddddddddddddddddddd",
+            SecondDeliverBehavior::InterruptedAgain,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let deliv_calls = Arc::new(AtomicUsize::new(0));
+        let dc = Arc::clone(&deliv_calls);
+        let build = format!("{}", 154 + idx);
+        let build_clone = build.clone();
+        let agent = Agent::new(move |_kind, params| {
+            let order: PolarOrder = serde_json::from_value(params.clone()).expect("order");
+            match &order {
+                PolarOrder::Prepare { .. } => panic!("prepare already recorded"),
+                PolarOrder::Deliver { .. } => {
+                    let n = dc.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        Err(JobError::coded(
+                            AGENT_INTERRUPTED_CODE,
+                            "macos.polar_release was interrupted before completion; inspect state or send a fresh order with a new id",
+                        ))
+                    } else {
+                        match behavior {
+                            SecondDeliverBehavior::LedgerAlreadyInstalled => {
+                                Ok(ok_deliver_receipt(
+                                    &order,
+                                    &build_clone,
+                                    DeliveryStatus::AlreadyInstalled,
+                                ))
+                            }
+                            SecondDeliverBehavior::LedgerAmbiguousRefusal => Err(JobError::coded(
+                                error_code::DELIVER_FAILED,
+                                "prior Polar delivery ended ambiguously without confirmed install; refusing fresh signing",
+                            )),
+                            SecondDeliverBehavior::InterruptedAgain => Err(JobError::coded(
+                                AGENT_INTERRUPTED_CODE,
+                                "macos.polar_release was interrupted before completion; inspect state or send a fresh order with a new id",
+                            )),
+                        }
+                    }
+                }
+            }
+        });
+
+        let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+        // Re-setup nick seal key & presence for this subcase's fresh fake agent.
+        let now = Utc::now();
+        let seal_key = agent.seal_key(POLAR_HOST);
+        if db::get_node(POLAR_HOST).await.expect("get").is_none() {
+            setup_nick(
+                &gateway,
+                &agent,
+                true,
+                Some(AGENT_FRESH),
+                Some(AGENT_FRESH),
+                Some(AGENT_FRESH),
+            )
+            .await;
+        } else {
+            db::sql("UPDATE nodes SET seal_key = ?1 WHERE name = ?2")
+                .expect("sql")
+                .bind(&seal_key)
+                .bind(POLAR_HOST)
+                .update()
+                .await
+                .expect("update seal key");
+            let mut hb = orbit_gateway_core::presence::test_beat(POLAR_HOST);
+            hb.seal_key = seal_key;
+            hb.runtime_version = Some(AGENT_FRESH.into());
+            gateway.presence.test_put(hb, now);
+        }
+
+        let candidate = verified_candidate(commit, 910 + idx as u64, 1);
+        let inspection = inspection_for(&[commit], candidate.clone());
+        let input = PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into()))
+            .expect("input");
+        let op = operations::record(
+            POLAR_HOST,
+            kinds::MACOS_POLAR_RELEASE,
+            serde_json::to_value(&input).expect("json"),
+        )
+        .await
+        .expect("record");
+        let prepared = PreparedStepRecord {
+            release_id: input.release_id.clone(),
+            source_commit: input.source_commit.clone(),
+            marketing_version: "0.1.0".into(),
+            build_number: build,
+            unsigned_sha256: sha(UNSIGNED_SHA),
+            evidence_sha256: sha(EVIDENCE_SHA),
+            unsigned_bytes: 12_345_678,
+            attempt: 0,
+        };
+        db::put_operation_step(
+            op.id,
+            STEP_PREPARED,
+            &serde_json::to_value(&prepared).expect("json"),
+            Utc::now(),
+        )
+        .await
+        .expect("put prepared");
+
+        let op_id = op.id;
+        let finished = operations::run_and_wait(&gateway, op, move |state| {
+            run_polar_operation(
+                state,
+                op_id,
+                input,
+                fast_backoff(),
+                || async { Ok(true) },
+                move |_, _, _| {
+                    let insp = inspection.clone();
+                    async move { Ok(PolarRevalidation::Eligible(insp)) }
+                },
+            )
+        })
+        .await
+        .expect("join");
+
+        // All three cases send at most deliver-0 and ONE worker-ledger recovery step deliver-1.
+        let wire_ids: Vec<String> = agent
+            .wire_orders()
+            .into_iter()
+            .map(|w| w.order.id)
+            .collect();
+        assert_eq!(
+            wire_ids,
+            vec![
+                format!("{op_id}.macos.polar-release.deliver-0"),
+                format!("{op_id}.macos.polar-release.deliver-1"),
+            ]
+        );
+        assert!(!gateway.locks.held(&polar_lock_key()));
+        assert!(!gateway.locks.held(&polar_node_lock_key()));
+        assert!(!automation::is_paused().await.expect("is_paused"));
+
+        match behavior {
+            SecondDeliverBehavior::LedgerAlreadyInstalled => {
+                assert_eq!(finished.status, Status::Succeeded, "{finished:?}");
+                let rec: DeliveredStepRecord =
+                    serde_json::from_value(finished.result.expect("result")).expect("rec");
+                assert_eq!(rec.status, DeliveryStatus::AlreadyInstalled);
+            }
+            SecondDeliverBehavior::LedgerAmbiguousRefusal
+            | SecondDeliverBehavior::InterruptedAgain => {
+                assert_eq!(finished.status, Status::Failed, "{finished:?}");
+                assert_eq!(
+                    finished.error_code.as_deref(),
+                    Some(error_code::DELIVER_FAILED)
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn backoff_doubles_and_caps_at_max() {
     let b = PolarBackoff::default();
