@@ -4018,9 +4018,11 @@ async fn private_repo_cancellation_cleanup_failure_and_restart_recovery() {
 
             let rec = sdb::get(op.id).await.unwrap().unwrap();
             assert_eq!(rec.phase, Phase::Quarantined);
-            let st = gh.state.lock().unwrap();
-            assert_eq!(st.org_installation_calls, 0);
-            assert!(!st.scale_sets[&owned_ss_id].deleted);
+            {
+                let st = gh.state.lock().unwrap();
+                assert_eq!(st.org_installation_calls, 0);
+                assert!(!st.scale_sets[&owned_ss_id].deleted);
+            }
 
             let (status, reply) = call(
                 &s,
