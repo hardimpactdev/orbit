@@ -115,11 +115,13 @@ holds the identity and a read-only token, nothing that can write to GitHub.
   folder.
 
   Both checks match the extracted executables to their archive hashes and compare copies after
-  `codesign --remove-signature`. Apple can leave the larger signature’s allocation in
+  `codesign --remove-signature`. Apple can leave each signature’s allocation in
   `__LINKEDIT.vmsize`. If the stripped bytes differ, `release-lib.mjs` requires each thin arm64
   executable to have a final `__LINKEDIT` ending at EOF and a terminal `LC_CODE_SIGNATURE`.
   It checks each original allocation against that segment’s file size rounded up to 16 KiB,
-  including the signature slot. Each stripped copy must match removal of that command, slot
+  including the signature slot. Padding after the linker’s SuperBlob must be zero. After
+  signing, each nonzero padding byte must match the original signature slot at the same
+  file offset. Each stripped copy must match removal of that command, slot
   and alignment padding, retaining its original allocation. Every byte outside the eight-byte
   `vmsize` field must match between copies.
 - **The four files, attested and checked in public.** After the hosted Mac's verification, a

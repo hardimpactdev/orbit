@@ -418,11 +418,11 @@ TeamIdentifier=9SVJ4SYB9B
 `;
 const PRINTED_DR = `designated => ${R.designatedRequirement().replaceAll(" exists", " /* exists */")}`;
 
-// A linker signature ending on a 16 KiB boundary and a larger codesign slot.
+// Model signatures on opposite sides of a 16 KiB boundary.
 // The stand-in strips the command, signature and eight alignment bytes. Both
 // copies retain their original __LINKEDIT allocation. No real code is signed.
-function executable(slot) {
-  const original = Buffer.alloc(0x7c00 + slot);
+function executable(slot, dataoff = 0x7c00) {
+  const original = Buffer.alloc(dataoff + slot);
   const words = (at, ...values) => values.forEach((v, i) => original.writeUInt32LE(v, at + i * 4));
   words(0, 0xfeedfacf, 0x0100000c, 0, 2, 5, 496, 0x200085);
   function segment(at, name, address, vmSize, start, size, protection, sections = 0) {
@@ -440,19 +440,20 @@ function executable(slot) {
     words(at + 32, 0x1000 + i * 4, 1, 4, 0, 0x1000 + i * 4, 2);
   }
   words(0x1000, 0xd65f03c0); // ret
-  segment(416, "__LINKEDIT", 0x100004000, slot === 0x400 ? 0x4000 : 0x8000, 0x4000, 0x3c00 + slot, 1);
-  words(488, 2, 24, 0x4000, 0, 0x4000, 0x3bf8); // LC_SYMTAB
-  words(512, 0x1d, 16, 0x7c00, slot);
-  original.write("fade0cc000000040000000010000000000000014fade0c020000002c", 0x7c00, "hex");
-  const stripped = Buffer.from(original.subarray(0, 0x7bf8));
+  const payload = dataoff - 8 - 0x4000;
+  segment(416, "__LINKEDIT", 0x100004000, original.length <= 32768 ? 0x4000 : 0x8000, 0x4000, original.length - 0x4000, 1);
+  words(488, 2, 24, 0x4000, 0, 0x4000, payload); // LC_SYMTAB
+  words(512, 0x1d, 16, dataoff, slot);
+  original.write("fade0cc000000040000000010000000000000014fade0c020000002c", dataoff, "hex");
+  const stripped = Buffer.from(original.subarray(0, dataoff - 8));
   stripped.writeUInt32LE(4, 16);
   stripped.writeUInt32LE(480, 20);
-  stripped.writeBigUInt64LE(0x3bf8n, 464);
+  stripped.writeBigUInt64LE(BigInt(payload), 464);
   stripped.fill(0, 512, 528);
   return { original, stripped };
 }
 
-function verify(fake = {}, candidate = executable(0x2400)) {
+function verify(fake = {}, candidate = executable(0x2400), linker = executable(0x400)) {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-verify-test-"));
   const bin = NodePath.join(root, "bin");
   NodeFS.mkdirSync(bin);
@@ -469,7 +470,6 @@ case "$*" in
   "--remove-signature "*) cp "$HOME/\${2##*/}" "$2" ;;
   *) echo "unexpected codesign $*" >&2; exit 98 ;;
 esac`);
-  const linker = executable(0x400);
   NodeFS.writeFileSync(NodePath.join(root, "unsigned-exe"), linker.stripped);
   NodeFS.writeFileSync(NodePath.join(root, "signed-exe"), candidate.stripped);
   const unsigned = artifact(NodePath.join(root, "unsigned"), { members: app({ exe: linker.original }) });
@@ -528,6 +528,41 @@ test("verify-signed: accepts retained page rounding but refuses a re-signed inst
   const changed = verify({}, candidate);
   NodeAssert.equal(changed.status, 1);
   NodeAssert.match(changed.stderr, /differs beyond its signature/);
+});
+
+test("verify-signed: Apple can retain the linker byte at the end of a shorter signature slot", () => {
+  // Measured arm64 layout. The ad-hoc SuperBlob occupies 335 of 336 bytes.
+  const linker = executable(376, 32416);
+  const candidate = executable(336, 32416);
+  function blob(file, at, ...words) {
+    words.forEach((v, i) => file.original.writeUInt32BE(v, 32416 + at + i * 4));
+  }
+  blob(linker, 0, 0xfade0cc0, 376, 1, 0, 20);
+  blob(linker, 20, 0xfade0c02, 356);
+  blob(candidate, 0, 0xfade0cc0, 335, 3, 0, 36, 2, 315, 0x10000, 327);
+  blob(candidate, 36, 0xfade0c02, 279);
+  blob(candidate, 315, 0xfade0c01, 12, 0);
+  blob(candidate, 327, 0xfade0b01, 8);
+  linker.original[32750] = 0xa8; // A match at a different offset is insufficient.
+  linker.original[32751] = candidate.original[32751] = 0xa7;
+  NodeAssert.deepEqual([...candidate.stripped.keys()].filter((i) => candidate.stripped[i] !== linker.stripped[i]), [449]);
+  const clean = verify({}, candidate, linker);
+  NodeAssert.equal(clean.status, 0, clean.stderr);
+  NodeAssert.match(clean.stdout, /ok verified __LINKEDIT\.vmsize rounding/);
+
+  const entries = (file) => [{ path: R.APP_EXECUTABLE, type: "file", mode: 0o755, sha256: R.sha256(file.original) }];
+  const unsigned = entries(linker);
+  const compare = () => R.signedProblems(unsigned, entries(candidate), { unsigned: linker, signed: candidate });
+  candidate.original[32751] = 0;
+  NodeAssert.deepEqual(compare(), []);
+  candidate.original[32751] = 0xa8;
+  NodeAssert.match(compare()[0], /differs beyond its signature/);
+  candidate.original[32751] = 0xa7;
+  for (const bytes of [candidate.original, candidate.stripped]) bytes[0x1000] ^= 1;
+  NodeAssert.match(compare()[0], /differs beyond its signature/);
+  for (const bytes of [candidate.original, candidate.stripped]) bytes[0x1000] ^= 1;
+  linker.original[32751] ^= 1;
+  NodeAssert.match(compare()[0], /differs from archive/);
 });
 
 test("retained rounding needs two valid layouts and identical bytes outside vmsize", () => {

@@ -417,10 +417,10 @@ export function manifestProblems(manifest, { version, tag, commit, repository, z
   return problems;
 }
 
-// codesign can grow __LINKEDIT to fit a larger signature and leave that allocation
-// in place on removal. Prove the allocation from the original, then reproduce the
+// codesign can resize __LINKEDIT for a different signature and leave that
+// allocation in place on removal. Prove the allocation from the original, then reproduce the
 // strip byte for byte. Only the release linker's thin arm64 layout qualifies.
-function retainedVMSizeOffset({ original: file, stripped }) {
+function retainedLayout({ original: file, stripped }) {
   const page = 16384;
   if (file.length < 32 || !isArm64MachO(file) || file.readUInt32LE(8) !== 0 ||
       file.readUInt32LE(12) !== 2) return null; // CPU_SUBTYPE_ARM64_ALL, MH_EXECUTE
@@ -467,11 +467,10 @@ function retainedVMSizeOffset({ original: file, stripped }) {
       file.subarray(stripped.length, offset).some((byte) => byte !== 0)) return null;
 
   // Bound the big-endian SuperBlob and its index. Apple verifies the signed
-  // app separately. Unused space in the reserved slot must be zero.
+  // app separately. Compare the unused space only after checking both slots.
   const used = file.readUInt32BE(offset + 4);
   const blobs = file.readUInt32BE(offset + 8);
-  if (file.readUInt32BE(offset) !== 0xfade0cc0 || !blobs || used < 12 + blobs * 8 ||
-      used > size || file.subarray(offset + used).some((byte) => byte !== 0)) return null;
+  if (file.readUInt32BE(offset) !== 0xfade0cc0 || !blobs || used < 12 + blobs * 8 || used > size) return null;
 
   // Only the header and load commands need a scratch copy.
   if (!file.subarray(end, stripped.length).equals(stripped.subarray(end))) return null;
@@ -480,16 +479,28 @@ function retainedVMSizeOffset({ original: file, stripped }) {
   expected.writeUInt32LE(end - 32 - 16, 20);
   expected.fill(0, signature, end);
   expected.writeBigUInt64LE(BigInt(stripped.length - linkedit.start), linkedit.command + 48);
-  return expected.equals(stripped.subarray(0, end)) ? linkedit.command + 32 : null;
+  if (!expected.equals(stripped.subarray(0, end))) return null;
+  return { vmSizeOffset: linkedit.command + 32, slotStart: offset, paddingStart: offset + used };
 }
 
 function sameExecutable(unsigned, signed) {
   const a = unsigned.stripped, b = signed.stripped;
   if (a.length !== b.length || a.length < 32 || !isArm64MachO(a)) return false;
   if (a.equals(b)) return true;
-  const offset = retainedVMSizeOffset(unsigned);
-  return offset !== null && offset === retainedVMSizeOffset(signed) &&
-    a.subarray(0, offset).equals(b.subarray(0, offset)) && a.subarray(offset + 8).equals(b.subarray(offset + 8));
+  const linker = retainedLayout(unsigned);
+  const candidate = retainedLayout(signed);
+  if (!linker || !candidate || linker.slotStart !== candidate.slotStart ||
+      linker.vmSizeOffset !== candidate.vmSizeOffset) return false;
+
+  // codesign can leave bytes from the old signature after the new SuperBlob.
+  // Both slots end at EOF. Only the manifest-bound linker file can supply residue.
+  if (unsigned.original.subarray(linker.paddingStart).some((byte) => byte !== 0)) return false;
+  for (let i = candidate.paddingStart; i < signed.original.length; i++) {
+    const byte = signed.original[i];
+    if (byte !== 0 && (i >= unsigned.original.length || byte !== unsigned.original[i])) return false;
+  }
+  const offset = linker.vmSizeOffset;
+  return a.subarray(0, offset).equals(b.subarray(0, offset)) && a.subarray(offset + 8).equals(b.subarray(offset + 8));
 }
 
 /**
