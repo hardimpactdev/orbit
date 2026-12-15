@@ -17,44 +17,58 @@ sequenceDiagram
   C->>G: Start bounded single-job Scale Set proof<br/>POST /api/v1/ci/scaleset/proof
   %%> Request:
   %%> - `POST /api/v1/ci/scaleset/proof` with optional `Idempotency-Key`
-  %%> - selects target Linux node, unique scale set name, approved synthetic job tuple, verified runner image alias + SHA-256 fingerprint, resource limits, and bounded waits
-  %%> - accepts no secrets, tokens, keys, or JIT config
-  Note over G: Admit WireGuard peer, validate target & claim Max-1 slot<br/>403 · 404 · 409 · 422
+  %%> - supports two approved scopes: public organization (`hardimpactdev/orbit`, ID `1486801149`) and pinned private repository on `sabre` (`hardimpactdev/orbit-ci-sabre-proof-20261215`, ID `1498393018`)
+  %%> - selects target Linux node, scale set name, approved synthetic job tuple, verified runner image alias + SHA-256 fingerprint, resource limits, and bounded waits
+  %%> - rejects unknown fields and accepts no secrets, tokens, keys, or JIT config
+  Note over G: Admit WireGuard peer, validate dual-scope pins, node & App, claim Max-1 slot<br/>403 · 404 · 409 · 422
   %%> Checks:
-  %%> - requires WireGuard peer identity with Gateway authority (`403`)
-  %%> - enforces approved organization, installation ID, repository, and repository ID (`422`)
-  %%> - validates unique scale set name, workflow path, ref, head SHA, run ID, attempt, job, image fingerprint, limits, and timeout bounds (`422`)
-  %%> - verifies target node is online Linux with `app-dev` role and seal key (`404` / `409`)
-  %%> - checks durable `ci_scaleset_proofs` slot (`409 ci.scaleset_quarantined` if prior proof needs verified cleanup, `409 ci.scaleset_busy` if active)
+  %%> - requires WireGuard peer identity with Gateway authority (`403 node_access.required`)
+  %%> - public organization scope enforces approved organization (`hardimpactdev`), installation (`164772419`), repository (`hardimpactdev/orbit`), repository ID (`1486801149`), unique `orbit-ci-*` name, workflow path, ref, 40-hex head SHA, run ID, attempt, job name, optional positive `job_id`, image fingerprint, limits, and timeout bounds (`422 validation.failed`)
+  %%> - private repository scope allows zero silent defaults and requires exact pins: node `sabre`, organization `hardimpactdev`, installation `164772419`, repository `hardimpactdev/orbit-ci-sabre-proof-20261215`, positive pinned `repository_id` (`1498393018`), `scale_set_name` (`orbit-ci-sabre-6ca419be`), `workflow_path` (`.github/workflows/orbit-sabre-proof.yml`), `git_ref` (`refs/heads/main`), `head_sha` (`7f53dbc7aafed29125647916abdd3726c6df9efc`), `job_name` (`sabre-proof-6ca419be`), `run_attempt` (`1`), and positive numeric `job_id` (`422 validation.failed` on any omission or pin drift)
+  %%> - verifies target node exists (`404 not_found`) and is an online Linux `app-dev` node with an active seal key (`409 ci.node_unavailable`)
+  %%> - verifies a GitHub App is configured (`409 github.app_missing`); for private repository scope requires pinned App ID `5011494` (`409 scaleset.not_authorized` on mismatch)
+  %%> - claims atomic Max-1 locks (`global` and `node:<name>`) and checks durable `ci_scaleset_proofs` gate (`409 ci.scaleset_quarantined` if prior proof needs verified cleanup, `409 ci.scaleset_busy` if active)
   alt admission refused
     G--xC: Refusal reply<br/>403 · 404 · 409 · 422
   else admitted
     G->>D: Commit ci.scaleset_proof Operation & durable proof record
     G-->>C: 202 Accepted<br/>Operation view (secret-free)
     G->>D: Load encrypted GitHub App credentials
-    G->>GH: Verify org installation & two-step v0.5.0 Actions Service auth<br/>registration-token · RemoteAuth · admin JWT
-    %%> Auth:
-    %%> - reuses stored GitHub App key to sign App JWT in Hub memory only (small clock skew tolerated)
-    %%> - confirms installation ID, organization login, active status, and runner write grant
-    %%> - mints org token restricted solely to `organization_self_hosted_runners: write`, posts `POST /orgs/{org}/actions/runners/registration-token`, and exchanges it at `POST /actions/runner-registration` (`Authorization: RemoteAuth`, web org URL, `runner_event=register`) for the Actions Service URL and admin JWT
+    alt public organization scope
+      G->>GH: Verify org installation & org two-step v0.5.0 Actions Service auth<br/>orgs registration-token · RemoteAuth · admin JWT
+      %%> Public organization auth:
+      %%> - signs App JWT in Hub memory only (bounded clock-skew tolerance; fails closed on HTTP `3xx` redirects and untrusted Actions Service origins)
+      %%> - `GET /orgs/{org}/installation` confirms installation ID, Organization account, active status, and `organization_self_hosted_runners: write`
+      %%> - mints org token restricted solely to `organization_self_hosted_runners: write` and repo token restricted solely to `actions: read`
+      %%> - posts `POST /orgs/{org}/actions/runners/registration-token` (`201`) and exchanges it at `POST /actions/runner-registration` (`Authorization: RemoteAuth`, web org URL, `runner_event=register`) for the Actions Service URL and admin JWT
+    else private repository scope (pinned Sabre)
+      G->>GH: Verify repo installation, mint repo-only tokens, check live visibility & repo RemoteAuth<br/>repository_ids · live private check · repos registration-token · RemoteAuth
+      %%> Private repository auth (no org token or org fallback):
+      %%> - `GET /repos/{owner}/{repo}/installation` verifies pinned App ID (`5011494`), installation ID (`164772419`), immutable org owner ID (`217877383`), active status (`suspended_at: null`), `administration: write`, and `actions: read` (or `write` to downscope); fails closed on redirects or mismatch (`scaleset.not_authorized`)
+      %%> - mints two independent installation tokens scoped via `repository_ids: [1498393018]`: one restricted solely to `administration: write` and one solely to `actions: read` (plus optional implicit `metadata: read`), validating `repository_selection == "selected"`, single-repo audience matching immutable ID/owner/name, private visibility, and expiry bounds
+      %%> - performs live `GET /repos/{owner}/{repo}` visibility check confirming positive immutable repo ID, org owner ID/login/type, exact name, `private == true`, `visibility == "private"`, and neither archived nor disabled
+      %%> - posts `POST /repos/{owner}/{repo}/actions/runners/registration-token` (`201`) with the repo admin token and exchanges it at `POST /actions/runner-registration` (`Authorization: RemoteAuth`, web repo URL `https://github.com/{owner}/{repo}`, `runner_event=register`) for the Actions Service URL and admin JWT
+    end
     G->>D: Persist durable pre-side-effect intent & returned IDs
     G->>GH: Check scale set name unused, create unique Scale Set & session<br/>RunnerSetting.disableUpdate=true · ownerName
     %%> Lifecycle guard:
-    %%> - refuses if a Scale Set with the requested name already exists (`runnerGroupId` + `name` lookup) to protect existing runner resources
-    %%> - persists intent before each create, then records returned `scale_set_id` and `session_id` immediately; on restart, resumes exact-identity cleanup without replay and quarantines ambiguous states
+    %%> - refuses with `scaleset.already_exists` if a Scale Set with the requested name already exists (`runnerGroupId` + `name` lookup) without mutating foreign resources
+    %%> - persists intent (`CreatingScaleSet`, `CreatingSession`) before each create, then records returned `scale_set_id` and `session_id` immediately
     loop bounded wait for exact synthetic job
-      G->>GH: Long-poll message queue (X-ScaleSetMaxCapacity: 1) & delete processed message
-      Note over G: Correlate repo ID, workflow, ref, head SHA, run, attempt & job
-      %%> Fail-closed correlation:
-      %%> - sends `X-ScaleSetMaxCapacity: 1` header (never query), refreshes session via `PATCH` on `401`, and rejects non-`RunnerScaleSetJobMessages` payloads
-      %%> - verifies Scale Set message and GitHub Actions REST run/attempt/jobs match the exact approved tuple with zero ambiguity
-      %%> - deduplicates repeated messages for the dispatched request; fails closed on foreign or extra jobs
+      G->>GH: Long-poll message queue (X-ScaleSetMaxCapacity: 1) & inspect full batch
+      Note over G: Full-batch correlation: queue message + REST workflow/repo checks + live visibility
+      %%> Fail-closed full-batch correlation:
+      %%> - sends `X-ScaleSetMaxCapacity: 1` header (never query), refreshes session via `PATCH` on `401`, rejects non-`RunnerScaleSetJobMessages` payloads, and inspects every entry in a message batch before selecting or acknowledging
+      %%> - deduplicates repeated `JobAvailable`/`JobAssigned` for the exact same `runnerRequestId` (checking matching queue `jobId`); fails closed on foreign or second jobs (`scaleset.unexpected_job`), and in private scope rejects pre-dispatch `JobStarted`, `JobCompleted`, or unknown message types
+      %%> - verifies queue message repository, `workflowRunId`, `jobWorkflowRef`, `jobDisplayName`, and labels (private scope additionally requires `eventName == "workflow_dispatch"`, non-empty queue `jobId`, and sole pinned `requestLabels`)
+      %%> - verifies GitHub Actions REST run attempt and jobs (`.../attempts/{run_attempt}` and `.../jobs?per_page=100`, refusing `3xx` redirects and >100 jobs): exact `repository` and `head_repository` ID/name (no forks), exact `path`, `head_sha`, `head_branch`, single matching runnable job, and labels
+      %%> - private scope additionally enforces REST `event == "workflow_dispatch"`, pinned `actor` and `triggering_actor`, private `repository` and `head_repository` owned by pinned org ID, exact single-job attempt (`total_count == 1`, `jobs.len() == 1`), matching positive `job_id`, sole pinned label, and a fresh live `GET /repos/{owner}/{repo}` visibility check right before acquisition
     end
     alt correlated job acquired
-      G->>GH: Acquire single job (session queue token) & generate one-use JIT config
+      G->>GH: Acquire single job (session queue token), delete acked message & generate one-use JIT config
       %%> Sealed dispatch:
-      %%> - acquires job using the session `messageQueueAccessToken` (refreshing on `401`) and verifies returned `runner.runnerScaleSetId`
-      %%> - wraps one-use `encodedJITConfig` in a libsodium sealed `ci.scaleset_run` order bound to the selected Technician's X25519 key and zeroizes transient JSON copies before awaiting completion
+      %%> - persists `AcquiringJob`, acquires job via session `messageQueueAccessToken` (refreshing on `401`), deletes the processed queue message only after verification and acquisition, persists `runner_name` and `container_name` (`GeneratingJit`), and verifies returned `runner.runnerScaleSetId`
+      %%> - wraps one-use `encodedJITConfig` in a libsodium-sealed `ci.scaleset_run` order bound to the selected Technician's X25519 key, persists `runner_id` and deterministic `order_id` (`DispatchingOrder`), and zeroizes transient JSON copies before awaiting completion
       %%> - never writes secrets to SQLite, NATS plaintext, logs, diagnostics, or receipts
       G->>A: Send sealed ci.scaleset_run order (at-most-once journal)
       A->>I: Verify orbit-ci ACL & profile (refuse unowned/shared/drifted without mutation), verify image fingerprint & refuse existing name
@@ -73,13 +87,23 @@ sequenceDiagram
       %%> Safe reconciliation boundaries (no blanket override):
       %%> - Technician emits `CleanupEvidence` bound to `(run_id, container_name, runner_name, image_alias, image_fingerprint)` ONLY when it refused before `instance_create` on a clear store OR completed identity-checked deletion with read-back absence and removed durable intent
       %%> - Hub NEVER infers container absence from error codes or classes alone; lost/uncertain replies, missing/mismatched evidence, identity mismatch, or incomplete teardown keep the proof quarantined with no blanket unlock override
-      G->>GH: Wait bounded for authoritative JobCompleted ("succeeded") matching dispatched job & runner
+      G->>GH: Wait bounded for full-batch JobCompleted ("succeeded") & private REST completion
       %%> Authoritative completion:
-      %%> - runner exit 0 alone never certifies proof success; missing `JobCompleted`, missing conclusion, non-`"succeeded"` conclusion, or runner/job mismatch fails closed
+      %%> - runner exit 0 alone never certifies proof success (`ci.runner_nonzero_exit` or `ci.runner_cleanup_failed` fail closed)
+      %%> - inspects the full message batch before claiming success or acknowledging, deduplicates verified redeliveries, rejects foreign jobs (`scaleset.unexpected_job`), conflicting conclusions, or unknown private message types, and verifies `JobCompleted` (`scaleset.completion_unverified` on timeout/missing conclusion, `scaleset.job_not_succeeded` on non-`"succeeded"`)
+      %%> - private scope requires strict `JobCompleted` runner ID/name, queue `jobId`, run ID, repository, job name, workflow ref, and `workflow_dispatch` event, and then polls GitHub REST `.../attempts/1/jobs?per_page=100` bounded to confirm `total_count == 1`, exact job/runner/label identity, `status == "completed"`, and `conclusion == "success"`
     else timeout, mismatch, ambiguity, or cancellation
       Note over G: Fail closed without issuing JIT config
     end
-    Note over G: Bounded settling teardown on all paths
-    G->>GH: Delete owned session, remove owned ephemeral runner (/distributedtask/pools/0/agents) & delete verified owned Scale Set
-    G->>D: Mark cleaned ONLY when Hub teardown & explicit assignment-bound Technician cleanup are both verified (else quarantine, no blanket override); preserve original failure/cancellation outcome
+    Note over G: Bounded settling teardown on all paths (phase TearingDown)
+    G->>GH: Verify owned Scale Set identity, delete session, verify owned runner absence & delete Scale Set
+    %%> Ownership-verified teardown & runner absence:
+    %%> - if Scale Set creation was ambiguous without a persisted `scale_set_id`, checks `find_scale_set_by_name` and quarantines if found without deleting unverified resources
+    %%> - reads back `scale_set_id` to verify exact persisted `name` and `runner_group_id` before deleting session or Scale Set (quarantines on mismatch without mutating foreign resources)
+    %%> - unconditionally verifies owned ephemeral runner absence (including after job success) via `/distributedtask/pools/0/agents`: looks up by `runner_id` (or persisted `runner_name` if interrupted during JIT generation), verifies exact `id`, `name`, and `runnerScaleSetId` before removing, and confirms read-back absence
+    %%> - deletes owned Scale Set and confirms read-back absence
+    G->>D: Mark Cleaned ONLY when Hub teardown & explicit assignment-bound Technician cleanup both verify (else Quarantine); preserve primary outcome
+    %%> Quarantine & Hub restart recovery:
+    %%> - incomplete Hub/Technician teardown, missing/mismatched `CleanupEvidence`, lost replies, or ownership ambiguity persist `Quarantined` and block new single-proof admission across restarts (`409 ci.scaleset_quarantined`, no blanket override) while preserving any primary execution/cancellation failure
+    %%> - on Gateway startup, `resume_interrupted_proof` reconciles any `ci.scaleset_proof` left `running` without replaying the proof, minting JIT config, or resending `ci.scaleset_run`: validates durable target pins, re-verifies live private visibility even before GitHub side effects, authenticates with scope-appropriate admin auth (repo-only for private), runs ownership-verified Hub teardown on exact persisted IDs, and marks `Cleaned` (`scaleset.interrupted_recovered`) only when both Hub and Technician sides verify clean (else `scaleset.quarantined`)
   end
