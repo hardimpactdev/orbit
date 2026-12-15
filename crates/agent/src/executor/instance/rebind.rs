@@ -9,6 +9,7 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
 
 use super::super::roles::{Settings, egress, instances};
 use super::render::{self, Names, Web};
@@ -227,6 +228,40 @@ fn keep_backup(reason: &str) -> bool {
     false
 }
 
+/// Outcome of reading a regular file up to a byte limit.
+enum CappedRead {
+    Missing,
+    TooLarge,
+    Held(Held),
+}
+
+/// `path`'s bytes and owner, distinguishing an absent file from one larger than `limit` bytes.
+fn read_capped_checked(
+    client: &orbit_incus::Local,
+    path: orbit_incus::FilePath<'_>,
+    limit: usize,
+    deadline: Instant,
+) -> Result<CappedRead, String> {
+    let mut held = Capped {
+        bytes: Vec::new(),
+        limit,
+        over: false,
+    };
+    let Some(owner) = client
+        .get_file(path, &mut held, deadline)
+        .map_err(incus::incus_error)?
+    else {
+        return Ok(CappedRead::Missing);
+    };
+    if held.over {
+        return Ok(CappedRead::TooLarge);
+    }
+    Ok(CappedRead::Held(Held {
+        bytes: held.bytes,
+        owner,
+    }))
+}
+
 /// `path`'s bytes and owner, or `None` when it is missing or holds more than `limit` bytes.
 fn read_capped(
     client: &orbit_incus::Local,
@@ -234,18 +269,10 @@ fn read_capped(
     limit: usize,
     deadline: Instant,
 ) -> Result<Option<Held>, String> {
-    let mut held = Capped {
-        bytes: Vec::new(),
-        limit,
-        over: false,
-    };
-    let owner = client
-        .get_file(path, &mut held, deadline)
-        .map_err(incus::incus_error)?;
-    Ok(owner.filter(|_| !held.over).map(|owner| Held {
-        bytes: held.bytes,
-        owner,
-    }))
+    match read_capped_checked(client, path, limit, deadline)? {
+        CappedRead::Held(held) => Ok(Some(held)),
+        CappedRead::Missing | CappedRead::TooLarge => Ok(None),
+    }
 }
 
 /// Fails unless `path` holds exactly `bytes` with `owner`.
@@ -575,43 +602,71 @@ fn sync_conn_provider_config(
     Ok(changed)
 }
 
+const MODEL_ENV_MAX: usize = 64 * 1024;
+const SNAPSHOT_ROLLBACK_MIN_BUDGET: Duration = Duration::from_secs(30);
+const SNAPSHOT_RESTORE_PER_FILE_MIN_BUDGET: Duration = Duration::from_secs(15);
+
 /// A credential file removed from a default Instance before taking a seed snapshot and restored afterward.
 pub(super) struct SnapshotSecret {
     path: String,
-    bytes: Vec<u8>,
+    bytes: Zeroizing<Vec<u8>>,
     owner: orbit_incus::FileOwner,
 }
 
-/// Pulls and removes every per-Instance model credential file (`MODEL_ENV`, the Conn Antigravity secret file, and any
-/// legacy `/home/agent/.orbit-model.env`) so a seed snapshot never captures a default Instance's credential.
-pub(super) fn pull_and_delete_snapshot_secrets(
+impl std::fmt::Debug for SnapshotSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotSecret")
+            .field("path", &self.path)
+            .field("bytes_len", &self.bytes.len())
+            .field("owner", &self.owner)
+            .finish()
+    }
+}
+
+struct SnapshotSecretPlan {
+    restorable: Vec<SnapshotSecret>,
+    remove_legacy_env: bool,
+}
+
+/// Preflight-reads and validates every per-Instance credential path without modifying the container.
+/// Fails closed on any unreadable, non-regular, symlinked, or oversized credential file so a seed snapshot never
+/// leaks credentials and no file is deleted before preflight succeeds.
+fn plan_snapshot_secrets(
     client: &orbit_incus::Local,
     project: &str,
     name: &str,
     deadline: Instant,
-) -> Result<Vec<SnapshotSecret>, String> {
-    let mut saved = Vec::new();
+) -> Result<SnapshotSecretPlan, String> {
+    let mut restorable = Vec::new();
 
     let env_path = orbit_incus::FilePath::new(project, name, orbit_ai_forwarder::MODEL_ENV)
         .map_err(incus::incus_error)?;
-    if let Some(info) = client
+    match client
         .stat_file(env_path, deadline)
         .map_err(incus::incus_error)?
-        && info.kind == orbit_incus::FileKind::File
     {
-        let mut bytes = Vec::new();
-        if let Some(owner) = client
-            .get_file(env_path, &mut bytes, deadline)
-            .map_err(incus::incus_error)?
-        {
-            client
-                .delete_file(env_path, deadline)
-                .map_err(incus::incus_error)?;
-            saved.push(SnapshotSecret {
-                path: orbit_ai_forwarder::MODEL_ENV.into(),
-                bytes,
-                owner,
-            });
+        None => {}
+        Some(info) if info.kind == orbit_incus::FileKind::File => {
+            match read_capped_checked(client, env_path, MODEL_ENV_MAX, deadline)? {
+                CappedRead::Missing => {}
+                CappedRead::TooLarge => {
+                    return Err(format!(
+                        "snapshot.secret_too_large: {} exceeds {MODEL_ENV_MAX} bytes",
+                        orbit_ai_forwarder::MODEL_ENV
+                    ));
+                }
+                CappedRead::Held(held) => restorable.push(SnapshotSecret {
+                    path: orbit_ai_forwarder::MODEL_ENV.into(),
+                    bytes: Zeroizing::new(held.bytes),
+                    owner: held.owner,
+                }),
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "snapshot.secret_not_regular: {} is not a regular file",
+                orbit_ai_forwarder::MODEL_ENV
+            ));
         }
     }
 
@@ -622,7 +677,7 @@ pub(super) fn pull_and_delete_snapshot_secrets(
     ) {
         let conn_dir = super::conn::STATE_PARENT;
         let instance_dir = format!("{conn_dir}/{name}");
-        let mut dirs_ok = true;
+        let mut dirs_present = true;
         for dir in [
             AGENT_HOME,
             conn_dir,
@@ -630,38 +685,191 @@ pub(super) fn pull_and_delete_snapshot_secrets(
             &userdata_dir,
             &secrets_dir,
         ] {
-            if !ensure_agent_dir(client, project, name, dir, AGENT_DIR, false, deadline)? {
-                dirs_ok = false;
-                break;
+            let dir_path =
+                orbit_incus::FilePath::new(project, name, dir).map_err(incus::incus_error)?;
+            match client
+                .stat_file(dir_path, deadline)
+                .map_err(incus::incus_error)?
+            {
+                Some(info) if info.kind == orbit_incus::FileKind::Directory => {}
+                None => {
+                    dirs_present = false;
+                    break;
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "snapshot.secret_path_unsafe: {dir} is not a directory"
+                    ));
+                }
             }
         }
-        if dirs_ok {
+        if dirs_present {
             let secret_file = orbit_incus::FilePath::new(project, name, &secret_path)
                 .map_err(incus::incus_error)?;
-            if let Some(info) = client
+            match client
                 .stat_file(secret_file, deadline)
                 .map_err(incus::incus_error)?
-                && info.kind == orbit_incus::FileKind::File
-                && let Some(held) = read_capped(client, secret_file, CONN_SECRET_MAX, deadline)?
             {
-                client
-                    .delete_file(secret_file, deadline)
-                    .map_err(incus::incus_error)?;
-                saved.push(SnapshotSecret {
-                    path: secret_path,
-                    bytes: held.bytes,
-                    owner: held.owner,
-                });
+                None => {}
+                Some(info) if info.kind == orbit_incus::FileKind::File => {
+                    match read_capped_checked(client, secret_file, CONN_SECRET_MAX, deadline)? {
+                        CappedRead::Missing => {}
+                        CappedRead::TooLarge => {
+                            return Err(format!(
+                                "snapshot.secret_too_large: {secret_path} exceeds {CONN_SECRET_MAX} bytes"
+                            ));
+                        }
+                        CappedRead::Held(held) => restorable.push(SnapshotSecret {
+                            path: secret_path,
+                            bytes: Zeroizing::new(held.bytes),
+                            owner: held.owner,
+                        }),
+                    }
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "snapshot.secret_not_regular: {secret_path} is not a regular file"
+                    ));
+                }
             }
         }
     }
 
-    remove_legacy_model_env(client, project, name, deadline)?;
-    Ok(saved)
+    let legacy = orbit_incus::FilePath::new(project, name, orbit_ai_forwarder::LEGACY_MODEL_ENV)
+        .map_err(incus::incus_error)?;
+    let remove_legacy_env = matches!(
+        client
+            .stat_file(legacy, deadline)
+            .map_err(incus::incus_error)?,
+        Some(info) if info.kind == orbit_incus::FileKind::File
+    );
+
+    Ok(SnapshotSecretPlan {
+        restorable,
+        remove_legacy_env,
+    })
+}
+
+fn rollback_removed_secrets(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    removed: &[SnapshotSecret],
+    primary_error: String,
+    deadline: Instant,
+) -> String {
+    if removed.is_empty() {
+        return primary_error;
+    }
+    let restore_deadline = deadline.max(Instant::now() + SNAPSHOT_ROLLBACK_MIN_BUDGET);
+    match restore_snapshot_secrets(client, project, name, removed, restore_deadline) {
+        Ok(()) => primary_error,
+        Err(restore_error) => format!(
+            "{primary_error}; restoring removed snapshot credentials failed: {restore_error}"
+        ),
+    }
+}
+
+fn delete_planned_secrets(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    planned: Vec<SnapshotSecret>,
+    deadline: Instant,
+) -> Result<Vec<SnapshotSecret>, String> {
+    let mut removed = Vec::with_capacity(planned.len());
+    for secret in planned {
+        let path = match orbit_incus::FilePath::new(project, name, &secret.path) {
+            Ok(path) => path,
+            Err(error) => {
+                return Err(rollback_removed_secrets(
+                    client,
+                    project,
+                    name,
+                    &removed,
+                    incus::incus_error(error),
+                    deadline,
+                ));
+            }
+        };
+        match client.delete_file(path, deadline) {
+            Ok(true) => removed.push(secret),
+            Ok(false) => {}
+            Err(error) => {
+                let delete_error = incus::incus_error(error);
+                let check_deadline =
+                    deadline.max(Instant::now() + SNAPSHOT_RESTORE_PER_FILE_MIN_BUDGET);
+                // A timed-out or interrupted DELETE may still have unlinked the file on Incus;
+                // include it in rollback unless a read-back stat confirms it is still present.
+                let still_present = matches!(
+                    client.stat_file(path, check_deadline),
+                    Ok(Some(info)) if info.kind == orbit_incus::FileKind::File
+                );
+                if !still_present {
+                    removed.push(secret);
+                }
+                return Err(rollback_removed_secrets(
+                    client,
+                    project,
+                    name,
+                    &removed,
+                    delete_error,
+                    deadline,
+                ));
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Pulls and removes every per-Instance model credential file (`MODEL_ENV`, the Conn Antigravity secret file, and any
+/// legacy `/home/agent/.orbit-model.env`) so a seed snapshot never captures a default Instance's credential.
+///
+/// Performs read-only preflight across every target before deleting anything, deletes the disposable legacy env file
+/// before restorable secrets, and restores every already-removed secret if a later removal fails.
+pub(super) fn pull_and_delete_snapshot_secrets(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    deadline: Instant,
+) -> Result<Vec<SnapshotSecret>, String> {
+    let plan = plan_snapshot_secrets(client, project, name, deadline)?;
+    if plan.remove_legacy_env {
+        let legacy =
+            orbit_incus::FilePath::new(project, name, orbit_ai_forwarder::LEGACY_MODEL_ENV)
+                .map_err(incus::incus_error)?;
+        client
+            .delete_file(legacy, deadline)
+            .map_err(incus::incus_error)?;
+    }
+    delete_planned_secrets(client, project, name, plan.restorable, deadline)
+}
+
+fn restore_one_snapshot_secret(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    secret: &SnapshotSecret,
+    deadline: Instant,
+) -> Result<(), String> {
+    let path =
+        orbit_incus::FilePath::new(project, name, &secret.path).map_err(incus::incus_error)?;
+    client
+        .publish_file(path, secret.owner, &secret.bytes, deadline)
+        .map_err(incus::incus_error)?;
+    expect_held_labeled(
+        client,
+        path,
+        &secret.bytes,
+        secret.owner,
+        "snapshot credential",
+        deadline,
+    )
 }
 
 /// Restores the per-Instance model credential files removed by [`pull_and_delete_snapshot_secrets`] with their exact
-/// original ownership and mode.
+/// original ownership and mode. Attempts every file even if an earlier restore fails and returns a safe error listing
+/// any failed paths without secret contents.
 pub(super) fn restore_snapshot_secrets(
     client: &orbit_incus::Local,
     project: &str,
@@ -669,22 +877,20 @@ pub(super) fn restore_snapshot_secrets(
     saved: &[SnapshotSecret],
     deadline: Instant,
 ) -> Result<(), String> {
+    let mut failures = Vec::new();
     for secret in saved {
-        let path =
-            orbit_incus::FilePath::new(project, name, &secret.path).map_err(incus::incus_error)?;
-        client
-            .publish_file(path, secret.owner, &secret.bytes, deadline)
-            .map_err(incus::incus_error)?;
-        expect_held_labeled(
-            client,
-            path,
-            &secret.bytes,
-            secret.owner,
-            "snapshot credential",
-            deadline,
-        )?;
+        let file_deadline = deadline.max(Instant::now() + SNAPSHOT_RESTORE_PER_FILE_MIN_BUDGET);
+        if let Err(error) =
+            restore_one_snapshot_secret(client, project, name, secret, file_deadline)
+        {
+            failures.push(format!("{}: {error}", secret.path));
+        }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("snapshot.restore_failed: {}", failures.join("; ")))
+    }
 }
 
 /// A buffer that keeps at most `limit` bytes and notes whether there were more, so a larger file is left alone.
@@ -696,8 +902,9 @@ struct Capped {
 
 impl std::io::Write for Capped {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.bytes.len() + buf.len() > self.limit {
+        if self.over || buf.len() > self.limit.saturating_sub(self.bytes.len()) {
             self.over = true;
+            self.bytes.clear();
         } else {
             self.bytes.extend_from_slice(buf);
         }
@@ -2246,7 +2453,7 @@ mod tests {
             exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
         };
 
-        // Pull and delete both MODEL_ENV and the Antigravity secret file, plus check legacy env.
+        // Preflight reads every credential target and stats legacy env before any deletion.
         ex("HEAD", ENV_PATH, &[], b"", &file_resp("0600", b""));
         ex(
             "GET",
@@ -2255,7 +2462,6 @@ mod tests {
             b"",
             &file_resp("0600", env_body.as_bytes()),
         );
-        ex("DELETE", ENV_PATH, &[], b"", OK);
         for (dir, reply) in [
             (AGENT_HOME_PATH, &agent_dir),
             (CONN_ROOT_PATH, &agent_dir),
@@ -2273,8 +2479,10 @@ mod tests {
             b"",
             &agent_resp("file", "0600", token.as_bytes()),
         );
-        ex("DELETE", INST_AGY_SECRET_PATH, &[], b"", OK);
         ex("HEAD", LEGACY_PATH, &[], b"", MISSING);
+        // Destructive deletes run only after preflight succeeds.
+        ex("DELETE", ENV_PATH, &[], b"", OK);
+        ex("DELETE", INST_AGY_SECRET_PATH, &[], b"", OK);
 
         let saved = pull_and_delete_snapshot_secrets(&local, "orbit-dev", INST_NAME, deadline)
             .expect("strip secrets");
@@ -2322,6 +2530,386 @@ mod tests {
 
         restore_snapshot_secrets(&local, "orbit-dev", INST_NAME, &saved, deadline)
             .expect("restore secrets");
+        fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn snapshot_secrets_preflight_fails_closed_on_oversized_auth_file_without_deleting() {
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let token = orbit_ai_forwarder::placeholder("seed-oversized", INST_NAME);
+        let env_body =
+            orbit_ai_forwarder::container_environment(Ipv4Addr::new(10, 253, 7, 1), &token);
+        let agent_dir = agent_resp("directory", "0755", b"");
+        let secret_dir = agent_resp("directory", "0700", b"");
+        let agent_file = agent_resp("file", "0600", b"");
+        let marker = b"personal-oversized-secret-marker";
+        let mut oversized = marker.to_vec();
+        oversized.resize(CONN_SECRET_MAX + 1, b'x');
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
+        };
+
+        ex("HEAD", ENV_PATH, &[], b"", &file_resp("0600", b""));
+        ex(
+            "GET",
+            ENV_PATH,
+            &[],
+            b"",
+            &file_resp("0600", env_body.as_bytes()),
+        );
+        for (dir, reply) in [
+            (AGENT_HOME_PATH, &agent_dir),
+            (CONN_ROOT_PATH, &agent_dir),
+            (INST_CONN_DIR_PATH, &agent_dir),
+            (INST_USERDATA_PATH, &agent_dir),
+            (INST_SECRETS_PATH, &secret_dir),
+        ] {
+            ex("HEAD", dir, &[], b"", reply);
+        }
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", &oversized),
+        );
+
+        let error = pull_and_delete_snapshot_secrets(&local, "orbit-dev", INST_NAME, deadline)
+            .expect_err("oversized auth file must fail closed");
+        assert!(error.contains("snapshot.secret_too_large"), "{error}");
+        assert!(
+            !error.contains("personal-oversized-secret-marker"),
+            "error must not leak secret contents: {error}"
+        );
+        fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn snapshot_secrets_preflight_and_legacy_delete_faults_preserve_personal_key() {
+        let error_reply = b"HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let token = orbit_ai_forwarder::placeholder("seed-legacy-fault", INST_NAME);
+        let env_body =
+            orbit_ai_forwarder::container_environment(Ipv4Addr::new(10, 253, 7, 1), &token);
+        let personal_key = b"AIzaSy-personal-gemini-key-12345";
+        let agent_dir = agent_resp("directory", "0755", b"");
+        let secret_dir = agent_resp("directory", "0700", b"");
+        let agent_file = agent_resp("file", "0600", b"");
+
+        // 1. Legacy env stat fails during preflight: zero destructive calls run.
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
+        };
+        ex("HEAD", ENV_PATH, &[], b"", &file_resp("0600", b""));
+        ex(
+            "GET",
+            ENV_PATH,
+            &[],
+            b"",
+            &file_resp("0600", env_body.as_bytes()),
+        );
+        for (dir, reply) in [
+            (AGENT_HOME_PATH, &agent_dir),
+            (CONN_ROOT_PATH, &agent_dir),
+            (INST_CONN_DIR_PATH, &agent_dir),
+            (INST_USERDATA_PATH, &agent_dir),
+            (INST_SECRETS_PATH, &secret_dir),
+        ] {
+            ex("HEAD", dir, &[], b"", reply);
+        }
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", personal_key),
+        );
+        ex("HEAD", LEGACY_PATH, &[], b"", error_reply);
+
+        let error = pull_and_delete_snapshot_secrets(&local, "orbit-dev", INST_NAME, deadline)
+            .expect_err("legacy stat failure must abort before deleting");
+        assert!(
+            !error.contains("AIzaSy-personal-gemini-key-12345"),
+            "{error}"
+        );
+        fake.assert_file_exchanges_finished();
+
+        // 2. Legacy env delete fails: disposable legacy file is attempted first so neither
+        //    MODEL_ENV nor the user's personal AGY key is ever deleted.
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
+        };
+        ex("HEAD", ENV_PATH, &[], b"", &file_resp("0600", b""));
+        ex(
+            "GET",
+            ENV_PATH,
+            &[],
+            b"",
+            &file_resp("0600", env_body.as_bytes()),
+        );
+        for (dir, reply) in [
+            (AGENT_HOME_PATH, &agent_dir),
+            (CONN_ROOT_PATH, &agent_dir),
+            (INST_CONN_DIR_PATH, &agent_dir),
+            (INST_USERDATA_PATH, &agent_dir),
+            (INST_SECRETS_PATH, &secret_dir),
+        ] {
+            ex("HEAD", dir, &[], b"", reply);
+        }
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", personal_key),
+        );
+        ex("HEAD", LEGACY_PATH, &[], b"", &file_resp("0640", b""));
+        ex("DELETE", LEGACY_PATH, &[], b"", error_reply);
+
+        let error = pull_and_delete_snapshot_secrets(&local, "orbit-dev", INST_NAME, deadline)
+            .expect_err("legacy delete failure must abort before credential removal");
+        assert!(
+            !error.contains("AIzaSy-personal-gemini-key-12345"),
+            "{error}"
+        );
+        fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn snapshot_secrets_partial_delete_failure_rolls_back_removed_and_ambiguous_personal_secret() {
+        let error_reply = b"HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let token = orbit_ai_forwarder::placeholder("seed-rollback", INST_NAME);
+        let env_body =
+            orbit_ai_forwarder::container_environment(Ipv4Addr::new(10, 253, 7, 1), &token);
+        let personal_key = b"AIzaSy-personal-gemini-key-rollback";
+        let agent_dir = agent_resp("directory", "0755", b"");
+        let secret_dir = agent_resp("directory", "0700", b"");
+        let agent_file = agent_resp("file", "0600", b"");
+        let root_file_headers = [
+            "X-Incus-type: file",
+            "X-Incus-uid: 0",
+            "X-Incus-gid: 0",
+            "X-Incus-mode: 0600",
+        ];
+
+        // 1. DELETE of personal AGY secret errors after MODEL_ENV was removed, and stat confirms
+        //    the personal secret was actually unlinked on Incus: rollback restores BOTH files.
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
+        };
+        ex("HEAD", ENV_PATH, &[], b"", &file_resp("0600", b""));
+        ex(
+            "GET",
+            ENV_PATH,
+            &[],
+            b"",
+            &file_resp("0600", env_body.as_bytes()),
+        );
+        for (dir, reply) in [
+            (AGENT_HOME_PATH, &agent_dir),
+            (CONN_ROOT_PATH, &agent_dir),
+            (INST_CONN_DIR_PATH, &agent_dir),
+            (INST_USERDATA_PATH, &agent_dir),
+            (INST_SECRETS_PATH, &secret_dir),
+        ] {
+            ex("HEAD", dir, &[], b"", reply);
+        }
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", personal_key),
+        );
+        ex("HEAD", LEGACY_PATH, &[], b"", MISSING);
+        ex("DELETE", ENV_PATH, &[], b"", OK);
+        ex("DELETE", INST_AGY_SECRET_PATH, &[], b"", error_reply);
+        // Ambiguous DELETE check sees the personal secret is gone -> included in rollback.
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", MISSING);
+        // Rollback restores MODEL_ENV, then personal AGY secret.
+        ex("HEAD", ENV_PATH, &[], b"", MISSING);
+        ex(
+            "POST",
+            ENV_PATH,
+            &root_file_headers,
+            env_body.as_bytes(),
+            OK,
+        );
+        ex("HEAD", ENV_PATH, &[], b"", &file_resp("0600", b""));
+        ex(
+            "GET",
+            ENV_PATH,
+            &[],
+            b"",
+            &file_resp("0600", env_body.as_bytes()),
+        );
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", MISSING);
+        ex("POST", INST_AGY_SECRET_PATH, &AGENT_FILE, personal_key, OK);
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", personal_key),
+        );
+
+        let error = pull_and_delete_snapshot_secrets(&local, "orbit-dev", INST_NAME, deadline)
+            .expect_err("incomplete credential removal must fail");
+        assert!(
+            !error.contains("AIzaSy-personal-gemini-key-rollback"),
+            "{error}"
+        );
+        assert!(!error.contains(&token), "{error}");
+        fake.assert_file_exchanges_finished();
+
+        // 2. Rollback after personal secret was already deleted and a later removal fails: even if
+        //    restoring MODEL_ENV fails, rollback still restores the personal AGY secret and reports
+        //    only safe path errors.
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
+        };
+        let planned = vec![
+            SnapshotSecret {
+                path: orbit_ai_forwarder::MODEL_ENV.into(),
+                bytes: Zeroizing::new(env_body.as_bytes().to_vec()),
+                owner: orbit_incus::FileOwner {
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o600,
+                },
+            },
+            SnapshotSecret {
+                path: orbit_ai_forwarder::conn_antigravity_secret_path(INST_NAME).unwrap(),
+                bytes: Zeroizing::new(personal_key.to_vec()),
+                owner: AGENT_PRIVATE_FILE,
+            },
+            SnapshotSecret {
+                path: orbit_ai_forwarder::LEGACY_MODEL_ENV.into(),
+                bytes: Zeroizing::new(b"legacy".to_vec()),
+                owner: AGENT_PRIVATE_FILE,
+            },
+        ];
+        ex("DELETE", ENV_PATH, &[], b"", OK);
+        ex("DELETE", INST_AGY_SECRET_PATH, &[], b"", OK);
+        ex("DELETE", LEGACY_PATH, &[], b"", error_reply);
+        ex("HEAD", LEGACY_PATH, &[], b"", &agent_file);
+        // Rollback: MODEL_ENV restore fails, but personal AGY secret restore still runs and passes.
+        ex("HEAD", ENV_PATH, &[], b"", MISSING);
+        ex(
+            "POST",
+            ENV_PATH,
+            &root_file_headers,
+            env_body.as_bytes(),
+            error_reply,
+        );
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", MISSING);
+        ex("POST", INST_AGY_SECRET_PATH, &AGENT_FILE, personal_key, OK);
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", personal_key),
+        );
+
+        let error = delete_planned_secrets(&local, "orbit-dev", INST_NAME, planned, deadline)
+            .expect_err("later removal failure must fail and report partial restore error");
+        assert!(error.contains("snapshot.restore_failed"), "{error}");
+        assert!(error.contains(orbit_ai_forwarder::MODEL_ENV), "{error}");
+        assert!(
+            !error.contains("AIzaSy-personal-gemini-key-rollback"),
+            "{error}"
+        );
+        assert!(!error.contains(&token), "{error}");
+        fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn restore_snapshot_secrets_attempts_remaining_files_after_failure_with_safe_errors() {
+        let error_reply = b"HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let token = orbit_ai_forwarder::placeholder("seed-restore-fault", INST_NAME);
+        let env_body =
+            orbit_ai_forwarder::container_environment(Ipv4Addr::new(10, 253, 7, 1), &token);
+        let personal_key = b"AIzaSy-personal-gemini-key-99999";
+        let agent_file = agent_resp("file", "0600", b"");
+        let root_file_headers = [
+            "X-Incus-type: file",
+            "X-Incus-uid: 0",
+            "X-Incus-gid: 0",
+            "X-Incus-mode: 0600",
+        ];
+        let saved = vec![
+            SnapshotSecret {
+                path: orbit_ai_forwarder::MODEL_ENV.into(),
+                bytes: Zeroizing::new(env_body.as_bytes().to_vec()),
+                owner: orbit_incus::FileOwner {
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o600,
+                },
+            },
+            SnapshotSecret {
+                path: orbit_ai_forwarder::conn_antigravity_secret_path(INST_NAME).unwrap(),
+                bytes: Zeroizing::new(personal_key.to_vec()),
+                owner: AGENT_PRIVATE_FILE,
+            },
+        ];
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
+        };
+
+        // First file restore fails; second file (personal AGY key) must still be restored and verified.
+        ex("HEAD", ENV_PATH, &[], b"", MISSING);
+        ex(
+            "POST",
+            ENV_PATH,
+            &root_file_headers,
+            env_body.as_bytes(),
+            error_reply,
+        );
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", MISSING);
+        ex("POST", INST_AGY_SECRET_PATH, &AGENT_FILE, personal_key, OK);
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", personal_key),
+        );
+
+        let error = restore_snapshot_secrets(&local, "orbit-dev", INST_NAME, &saved, deadline)
+            .expect_err("failed MODEL_ENV restore must report error");
+        assert!(error.contains("snapshot.restore_failed"), "{error}");
+        assert!(error.contains(orbit_ai_forwarder::MODEL_ENV), "{error}");
+        assert!(
+            !error.contains("AIzaSy-personal-gemini-key-99999"),
+            "error must not leak personal key: {error}"
+        );
+        assert!(
+            !error.contains(&token),
+            "error must not leak token: {error}"
+        );
         fake.assert_file_exchanges_finished();
     }
 }

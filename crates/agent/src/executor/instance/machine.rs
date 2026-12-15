@@ -1745,9 +1745,15 @@ fi
             &saved,
             std::time::Instant::now() + std::time::Duration::from_secs(30),
         );
-        restored?;
-        taken?;
-        Ok(())
+        match (taken, restored) {
+            (Ok(_), Ok(())) => Ok(()),
+            (Ok(_), Err(restore_err)) => Err(restore_err.into()),
+            (Err(take_err), Ok(())) => Err(take_err.into()),
+            (Err(take_err), Err(restore_err)) => Err(format!(
+                "{take_err}; restoring snapshot credentials failed too: {restore_err}"
+            )
+            .into()),
+        }
     }
 
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError> {
