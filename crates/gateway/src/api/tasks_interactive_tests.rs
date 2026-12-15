@@ -166,11 +166,15 @@ fn queue_app() -> Application {
 }
 
 async fn seed_mac_task_instance(project: i64, task_id: i64, name: &str) -> i64 {
+    seed_task_instance(MAC, project, task_id, name).await
+}
+
+async fn seed_task_instance(host: &str, project: i64, task_id: i64, name: &str) -> i64 {
     let now = Utc::now();
     let instance = db::instances::insert(
         &db::instances::NewInstance {
             project_id: project,
-            node: MAC.into(),
+            node: host.into(),
             worker_node: None,
             name: name.into(),
             branch: Some(name.into()),
@@ -190,7 +194,7 @@ async fn seed_mac_task_instance(project: i64, task_id: i64, name: &str) -> i64 {
     db::instances::set_vm_template(instance.id, TEMPLATE)
         .await
         .unwrap();
-    db::conn::reserve(instance.id, MAC, "10.44.0.20", (3800, 3899), now)
+    db::conn::reserve(instance.id, host, "10.44.0.20", (3800, 3899), now)
         .await
         .unwrap()
         .unwrap();
@@ -205,7 +209,7 @@ async fn seed_mac_task_instance(project: i64, task_id: i64, name: &str) -> i64 {
     .bind(task_id)
     .bind(name)
     .bind(instance.id)
-    .bind(MAC)
+    .bind(host)
     .bind(now.to_rfc3339())
     .statement()
     .await
@@ -1650,4 +1654,271 @@ async fn automated_task_lost_ack_with_early_completion_replays_into_checking_aft
     })
     .await;
     server.abort();
+}
+
+/// The folders a check order may name in [`check_folder_app`]'s guests: the checkout root and a live web folder. The
+/// retired `apps/hud` web root is absent, as on task 74's instance.
+const PRESENT_FOLDERS: [&str; 2] = ["/srv/workspace", "/srv/workspace/apps/desk"];
+
+/// A fake node that answers `instance.check` as the agents do: it refuses before running anything unless the order names
+/// the clean candidate (`COMMIT_1`) and a folder that exists, and it accepts reviewer turns.
+fn check_folder_app() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        let agent = Agent::new(|kind, params| match kind {
+            action::INSTANCE_CHECK => {
+                let folder = params["application"].as_str().unwrap();
+                if params["candidate_commit"] != COMMIT_1 || !PRESENT_FOLDERS.contains(&folder) {
+                    return Err(orbit_proto::ActionError::coded(
+                        "instance.check_candidate_unavailable",
+                        "The delivery must name the current commit in a clean task checkout with an accessible application folder.",
+                    ));
+                }
+                Ok(json!({"exit_code": 0, "output": "swift tests green"}))
+            }
+            rpc::kind::TASK_TURN => Ok(json!({
+                "thread_id": format!("reviewer-{}", params["instance_id"]),
+                "run_id": params["request_id"],
+            })),
+            action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Finishing an idle interactive task whose candidate is `commit`, on `host`, sends exactly one `instance.check`. Returns
+/// its parameters, the settled `tasks.check` and the task.
+async fn finish_and_capture_check(
+    app: &Application,
+    s: &TestState,
+    project: i64,
+    host: &str,
+    instance_root: Option<&str>,
+    commit: &str,
+) -> (Value, db::Operation, Value) {
+    let task = interactive_todo(s, project, json!({})).await;
+    let task_id = task["id"].as_i64().unwrap();
+    let instance_id =
+        seed_task_instance(host, project, task_id, &format!("task-{task_id}-check")).await;
+    if let Some(root) = instance_root {
+        db::sql("UPDATE instances SET root = ?1 WHERE id = ?2")
+            .unwrap()
+            .bind(root)
+            .bind(instance_id)
+            .statement()
+            .await
+            .unwrap();
+    }
+    db::sql(
+        "UPDATE tasks SET status = 'running', started_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(task_id)
+    .statement()
+    .await
+    .unwrap();
+    let agent_id = db::sql(
+        "INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state, environment_id, conversation_id, created_at)
+         VALUES (?1, ?1, 'implementer', 'per_task_group', 'codex', 'gpt-6.2-sol', 'high', 'idle', ?2, ?3, '2026-01-01 00:00:00+00:00')
+         RETURNING id",
+    )
+    .unwrap()
+    .bind(task_id)
+    .bind(format!("env-{instance_id}"))
+    .bind(format!("thread-{task_id}"))
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap();
+    let handoff_id = db::sql(
+        "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+         VALUES (?1, ?1, ?2, 'run-1', 'delivery', ?3, '{}', '2026-01-01 00:00:00+00:00')
+         RETURNING id",
+    )
+    .unwrap()
+    .bind(task_id)
+    .bind(agent_id)
+    .bind(commit)
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap();
+    db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")
+        .unwrap()
+        .bind(task_id)
+        .bind(
+            json!({
+                "work": task_id,
+                "orchestration": {"implementer_agent": "per_task_group", "reviewer_agent": "per_task_group"},
+                "interactive": {"turns": 1, "last_run_id": "run-1"},
+                "step": {"InteractiveIdle": {"agent_id": agent_id, "candidate": {"handoff": handoff_id, "commit": commit}}},
+            })
+            .to_string(),
+        )
+        .statement()
+        .await
+        .unwrap();
+
+    let agent = s.bus.agent().unwrap();
+    let before = agent.runs().len();
+    let (status, body) = call(s, Method::POST, &format!("{T}/{task_id}/finish"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let finish = lifecycle_done(app, &body["data"], "tasks.finish").await;
+    assert_eq!(finish.status, orbit_extension::OperationStatus::Succeeded);
+    let check = settle_check(app, last_check().await).await;
+    let orders: Vec<_> = agent.runs().split_off(before);
+    let checks: Vec<_> = orders
+        .iter()
+        .filter(|r| r.kind == action::INSTANCE_CHECK)
+        .collect();
+    assert_eq!(
+        checks.len(),
+        1,
+        "one check order, no retry in another folder"
+    );
+    assert_eq!(checks[0].node, host);
+    assert!(
+        orders.iter().all(|r| r.kind != action::INSTANCE_CREATE),
+        "Finish never makes a new VM"
+    );
+    let turns = orders
+        .iter()
+        .filter(|r| r.kind == rpc::kind::TASK_TURN)
+        .map(|r| r.params.clone())
+        .collect::<Vec<_>>();
+    let mut shown = show(s, &json!(task_id)).await;
+    shown["turns_sent"] = json!(turns);
+    (checks[0].params.clone(), check, shown)
+}
+
+async fn set_task_check(s: &TestState, command: Option<&str>) {
+    let (status, body) = call(
+        s,
+        Method::PATCH,
+        "/api/v1/projects/shop",
+        Some(json!({"task_check": command})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["task_check"], json!(command));
+}
+
+fn assert_checked(check: &db::Operation, shown: &Value) {
+    assert_eq!(check.status, db::Status::Succeeded, "{check:?}");
+    assert_eq!(shown["status"], "reviewing", "{shown}");
+    let turns = shown["turns_sent"].as_array().unwrap();
+    assert_eq!(
+        turns.len(),
+        1,
+        "exactly one review and no new implementation turn"
+    );
+    assert!(
+        turns[0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Independently review checked commit {COMMIT_1}"))
+    );
+}
+
+fn assert_refused(check: &db::Operation, shown: &Value) {
+    assert_eq!(check.status, db::Status::Failed, "{check:?}");
+    assert_eq!(
+        check.error_code.as_deref(),
+        Some("instance.check_candidate_unavailable")
+    );
+    assert_eq!(shown["status"], "running", "{shown}");
+    assert_eq!(shown["attention"]["reason"], "check_failed", "{shown}");
+    assert_eq!(
+        shown["turns_sent"],
+        json!([]),
+        "no review after a refused check"
+    );
+}
+
+/// Regression for task 74: a macOS check with no Project command verifies the candidate at the checkout root, so a
+/// retired web root inherited from the Project cannot block Finish. The order keeps the locked SHA, and the node's
+/// commit, HEAD and clean-tree refusal still fails a dirty or wrong candidate. A configured command keeps the effective
+/// application folder (an Instance's own root first) and fails normally when it is missing; Linux is unchanged.
+#[laravel::test(app = check_folder_app)]
+async fn mac_commandless_check_verifies_the_candidate_at_the_checkout_root(app: Application) {
+    const LINUX: &str = "linux-runner";
+    let (s, project) = ready(&app).await;
+    branch_from_main().await;
+    node(&s, MAC, "macos", true).await;
+    node(&s, LINUX, "linux", true).await;
+    set_project_runner(&s, runner(MAC, TEMPLATE)).await;
+    db::sql("UPDATE projects SET root = 'apps/hud/public' WHERE slug = 'shop'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let order = |application: &str, commit: &str, command: Option<&str>, instance: &Value| {
+        json!({
+            "instance_id": instance, "candidate_commit": commit,
+            "application": application, "command": command,
+        })
+    };
+
+    // Mac, no command, inherited missing web root: the checkout root and the locked SHA; one review follows.
+    set_task_check(&s, None).await;
+    let (params, check, shown) =
+        finish_and_capture_check(&app, &s, project, MAC, None, COMMIT_1).await;
+    assert_eq!(
+        params,
+        order("/srv/workspace", COMMIT_1, None, &params["instance_id"])
+    );
+    assert_checked(&check, &shown);
+
+    // A dirty or wrong candidate still fails the node's verification at the checkout root, with its SHA unchanged.
+    let (params, check, shown) =
+        finish_and_capture_check(&app, &s, project, MAC, None, COMMIT_2).await;
+    assert_eq!(
+        params,
+        order("/srv/workspace", COMMIT_2, None, &params["instance_id"])
+    );
+    assert_refused(&check, &shown);
+
+    // A configured command keeps the application folder and fails normally when that folder is missing.
+    set_task_check(&s, Some("swift test")).await;
+    let (params, check, shown) =
+        finish_and_capture_check(&app, &s, project, MAC, None, COMMIT_1).await;
+    assert_eq!(
+        params,
+        order(
+            "/srv/workspace/apps/hud",
+            COMMIT_1,
+            Some("swift test"),
+            &params["instance_id"]
+        )
+    );
+    assert_refused(&check, &shown);
+
+    // An Instance's own root overrides the Project's for a configured command.
+    let (params, check, shown) =
+        finish_and_capture_check(&app, &s, project, MAC, Some("apps/desk/public"), COMMIT_1).await;
+    assert_eq!(
+        params,
+        order(
+            "/srv/workspace/apps/desk",
+            COMMIT_1,
+            Some("swift test"),
+            &params["instance_id"]
+        )
+    );
+    assert_checked(&check, &shown);
+
+    // Linux without a command keeps the application folder, as before.
+    set_task_check(&s, None).await;
+    let (params, check, shown) =
+        finish_and_capture_check(&app, &s, project, LINUX, None, COMMIT_1).await;
+    assert_eq!(
+        params,
+        order(
+            "/srv/workspace/apps/hud",
+            COMMIT_1,
+            None,
+            &params["instance_id"]
+        )
+    );
+    assert_refused(&check, &shown);
 }
