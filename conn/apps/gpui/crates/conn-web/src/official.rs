@@ -715,10 +715,6 @@ impl OfficialCacheLayout {
         self.slot_dir(config).join(NOTICES_DIR_NAME)
     }
 
-    pub(crate) fn manifest_path(&self, config: &OfficialRuntimeConfig) -> PathBuf {
-        self.slot_dir(config).join(MANIFEST_FILE_NAME)
-    }
-
     pub(crate) fn profile_dir(&self) -> PathBuf {
         self.cef_base.join("profile")
     }
@@ -1018,6 +1014,7 @@ fn check_owned_safe_dir(path: &Path) -> Result<(), WebError> {
 // Thin arm64 Mach-O Inspection
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ThinArm64Macho {
     pub(crate) filetype: u32,
@@ -1049,6 +1046,7 @@ pub(crate) fn is_macho_header(data: &[u8]) -> bool {
 }
 
 /// Validates a thin arm64 Mach-O header and load commands (`chromium_runtime.py` parity).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn parse_thin_arm64_macho(data: &[u8]) -> Option<ThinArm64Macho> {
     if data.len() < 32 {
@@ -2679,11 +2677,12 @@ struct OfficialCacheManifest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReuseHashMode {
     /// Hash unsealed files (`Info.plist`, `notices/*`, `_CodeSignature/CodeResources`)
-    /// and rely on `codesign --verify --strict --deep` + `CDHash` binding for the
+    /// and rely on `codesign --verify --strict` + `CDHash` binding for the
     /// framework Mach-Os and sealed resources.
     SignatureBound,
     /// Re-hash every single file in the slot against `manifest.json` in addition to
     /// signature and inventory verification.
+    #[cfg(test)]
     FullTree,
 }
 
@@ -3218,6 +3217,7 @@ fn verify_slot_contents(
                 )));
             }
             let must_hash_file = match hash_mode {
+                #[cfg(test)]
                 ReuseHashMode::FullTree => true,
                 ReuseHashMode::SignatureBound => {
                     rel == &web_plist_rel
