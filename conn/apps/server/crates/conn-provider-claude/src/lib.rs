@@ -179,13 +179,22 @@ impl Provider for ClaudeProvider {
     }
 
     /// A Claude selection takes effect at the next turn (`turnScopedSelectionTransition`).
-    /// An explicit effort the chosen model does not offer is refused here, before the thread
-    /// stores it: the turn would run at the model's default instead.
+    /// Refused here, before the thread stores it:
+    /// - a model the instance's last status names as needing a newer Claude Code (the turn
+    ///   would fail);
+    /// - an explicit effort the chosen model does not offer (the turn would run at the
+    ///   model's default instead).
     fn plan_selection_transition(
         &self,
         input: &conn_provider::SelectionTransitionInput,
     ) -> conn_provider::SelectionTransitionPlan {
         let target = conn_contract::to_json(&input.target);
+        let update_required = lock(&self.status).as_ref().and_then(|entry| {
+            update_required_refusal(self.instance_id.as_str(), entry, &target["model"])
+        });
+        if let Some(reason) = update_required {
+            return conn_provider::SelectionTransitionPlan::Reject { reason };
+        }
         match self
             .config
             .custom_models
@@ -531,6 +540,50 @@ pub fn pending_entry_for(
     entry
 }
 
+/// The refusal for a switch to `model` when the instance's status entry gives explicit
+/// evidence that its Claude Code is too old for it: no exact `models` entry for the slug, and
+/// every exact `updateRequiredModels` entry for it names the same nonblank `minVersion`.
+/// Anything less (an alias, an unlisted model, missing, blank or conflicting minimums, an
+/// entry without the list) is not refused here. Versions are not compared: the status probe
+/// did that.
+fn update_required_refusal(instance_id: &str, entry: &Value, model: &Value) -> Option<String> {
+    let slug = model.as_str().filter(|s| !s.trim().is_empty())?;
+    let listed = |key: &str| {
+        entry[key]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter(move |m| m["slug"].as_str() == Some(slug))
+    };
+    if listed("models").next().is_some() {
+        return None;
+    }
+    let mut minimum = None;
+    for required in listed("updateRequiredModels") {
+        let min = required["minVersion"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())?;
+        if minimum.is_some_and(|known| known != min) {
+            return None;
+        }
+        minimum = Some(min);
+    }
+    let minimum = minimum?;
+    let installed = entry["version"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| format!(" This instance reports Claude Code {v}."))
+        .unwrap_or_default();
+    Some(format!(
+        "Claude instance `{instance_id}` cannot switch to model `{slug}`: it requires Claude Code \
+         {minimum} or newer.{installed} Update Claude Code for this instance (for example with \
+         `claude update`) and refresh its provider status, or choose a model the instance lists \
+         as available. The current selection is unchanged."
+    ))
+}
+
 /// The `ServerProvider` entry (`packages/contracts/src/server.ts`) a client needs to offer
 /// Claude in its model picker and enable Send: enabled, installed, `status: "ready"`.
 /// It belongs in `ServerConfig.providers`, which `subscribeServerConfig` delivers.
@@ -770,6 +823,243 @@ mod tests {
         assert!(
             matches!(&refused, SelectionTransitionPlan::Reject { reason }
                 if reason.contains("max-only") && reason.contains("low") && reason.contains("max")),
+            "{refused:?}"
+        );
+    }
+
+    /// The status a Claude Code 2.1.200 discovery leaves: `models` without the catalog models
+    /// that need a newer CLI (custom overlays then applied, as `status::check` does), and
+    /// `updateRequiredModels` naming each with its catalog minimum.
+    fn stale_status(provider: &ClaudeProvider, update_required: Value) -> Value {
+        let mut entry = provider
+            .server_provider_entry("2026-12-15T00:00:00.000Z")
+            .unwrap();
+        let dropped: Vec<&str> = update_required
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["slug"].as_str())
+            .collect();
+        let models: Vec<Value> = entry["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| !m["slug"].as_str().is_some_and(|s| dropped.contains(&s)))
+            .cloned()
+            .collect();
+        entry["models"] = Value::Array(provider.config.custom_models.display(models));
+        entry["version"] = json!("2.1.200");
+        entry["status"] = json!("ready");
+        entry["updateRequiredModels"] = update_required;
+        entry
+    }
+
+    fn listed(provider: &ClaudeProvider, slug: &str) -> Option<Value> {
+        let entry = provider
+            .server_provider_entry("2026-12-15T00:00:00.000Z")
+            .unwrap();
+        entry["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["slug"] == slug)
+            .cloned()
+    }
+
+    /// A next-turn switch to a model the instance's CLI is explicitly too old for is refused
+    /// before the thread stores it; a supported correction and, once the instance offers the
+    /// model again, the original target are accepted.
+    #[test]
+    fn rejects_update_required_claude_model_on_correction() {
+        use conn_provider::{SelectionTransitionInput, SelectionTransitionPlan};
+        const INSTANCE: &str = "claude_work";
+        const OPUS: &str = "claude-opus-5-5";
+        let provider = probe_free_provider(INSTANCE, Some(&json!({"driver": "claudeAgent"})));
+
+        // The catalog's minimum for Opus 5.5.
+        let catalog = catalog::current(&provider.config.model_manifest, 0);
+        let minimum = catalog["compatibility"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["slug"] == OPUS)
+            .and_then(|b| b["minVersion"].as_str())
+            .map(str::to_owned);
+        assert_eq!(minimum.as_deref(), Some("2.1.280"));
+
+        let selection = |model: &str, options: Value| -> conn_contract::ModelSelection {
+            from_json(json!({"instanceId": INSTANCE, "model": model, "options": options})).unwrap()
+        };
+        let effort = |value: &str| json!([{"id": "effort", "value": value}]);
+        let plan_on = |provider: &ClaudeProvider,
+                       current: &conn_contract::ModelSelection,
+                       target: conn_contract::ModelSelection| {
+            provider.plan_selection_transition(&SelectionTransitionInput {
+                current: current.clone(),
+                target,
+                session_capabilities: capabilities(),
+            })
+        };
+        let plan = |current: &conn_contract::ModelSelection,
+                    target: conn_contract::ModelSelection| {
+            plan_on(&provider, current, target)
+        };
+        let sonnet = selection("claude-sonnet-4-6", effort("high"));
+        let opus_high = || selection(OPUS, effort("high"));
+
+        // While the instance offers Opus 5.5, the switch takes the next turn.
+        assert!(listed(&provider, OPUS).is_some());
+        assert_eq!(
+            plan(&sonnet, opus_high()),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+
+        // The same provider's status now reports CLI 2.1.200: Sonnet available, Opus 5.5
+        // explicitly needing 2.1.280.
+        let opus_needs =
+            json!([{"slug": OPUS, "name": "Claude Opus 5.5", "minVersion": "2.1.280"}]);
+        *lock(&provider.status) = Some(stale_status(&provider, opus_needs.clone()));
+        assert!(listed(&provider, "claude-sonnet-4-6").is_some());
+        assert!(listed(&provider, OPUS).is_none());
+        let entry = provider
+            .server_provider_entry("2026-12-15T00:00:00.000Z")
+            .unwrap();
+        assert_eq!(entry["updateRequiredModels"], opus_needs);
+
+        for target in [opus_high(), selection(OPUS, json!([]))] {
+            let refused = plan(&sonnet, target.clone());
+            let SelectionTransitionPlan::Reject { reason } = &refused else {
+                panic!("a model the CLI is too old for is refused, not saved: {refused:?}");
+            };
+            for needle in [
+                "`claude_work`",
+                "`claude-opus-5-5`",
+                "2.1.280",
+                "2.1.200",
+                "Update Claude Code",
+                "choose a model",
+            ] {
+                assert!(reason.contains(needle), "{needle}: {reason}");
+            }
+        }
+
+        // A supported correction from the original selection still takes the next turn.
+        assert_eq!(
+            plan(&sonnet, selection("claude-sonnet-4-6", effort("medium"))),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        // The #75 effort refusal still applies when the model is not refused for an upgrade.
+        let refused = plan(&sonnet, selection("claude-sonnet-4-6", effort("xhigh")));
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("claude-sonnet-4-6") && reason.contains("xhigh")
+                    && !reason.contains("Update Claude Code")),
+            "{refused:?}"
+        );
+
+        // Without exact upgrade evidence nothing new is refused: an alias, an unknown model,
+        // and a catalog model absent from the list but not named as update-required.
+        let mut without_haiku = stale_status(&provider, opus_needs.clone());
+        without_haiku["models"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m["slug"] != "claude-haiku-5-5");
+        *lock(&provider.status) = Some(without_haiku);
+        assert!(listed(&provider, "claude-haiku-5-5").is_none());
+        for model in ["opus", "claude-next-unknown", "claude-haiku-5-5"] {
+            assert_eq!(
+                plan(&sonnet, selection(model, json!([]))),
+                SelectionTransitionPlan::ApplyOnNextTurn,
+                "{model}"
+            );
+        }
+        // The alias keeps the effort check of the model it resolves to.
+        let refused = plan(&sonnet, selection("opus", effort("minimal")));
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("minimal") && !reason.contains("Update Claude Code")),
+            "{refused:?}"
+        );
+
+        // Missing, blank or conflicting minimums, and no upgrade list at all: not refused.
+        for update_required in [
+            json!([{"slug": OPUS, "name": "Claude Opus 5.5"}]),
+            json!([{"slug": OPUS, "minVersion": "  "}]),
+            json!([{"slug": OPUS, "minVersion": 2280}]),
+            json!([{"slug": OPUS, "minVersion": "2.1.280"}, {"slug": OPUS, "minVersion": "2.1.300"}]),
+            json!([{"slug": OPUS, "minVersion": "2.1.280"}, {"slug": OPUS}]),
+            json!({"slug": OPUS, "minVersion": "2.1.280"}),
+        ] {
+            *lock(&provider.status) = Some(stale_status(&provider, json!([])));
+            lock(&provider.status).as_mut().unwrap()["updateRequiredModels"] =
+                update_required.clone();
+            assert_eq!(
+                plan(&sonnet, opus_high()),
+                SelectionTransitionPlan::ApplyOnNextTurn,
+                "{update_required}"
+            );
+        }
+        let mut older = stale_status(&provider, json!([]));
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("updateRequiredModels");
+        *lock(&provider.status) = Some(older);
+        assert_eq!(
+            plan(&sonnet, opus_high()),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+        // Matching entries that agree on the minimum are still explicit.
+        *lock(&provider.status) = Some(stale_status(
+            &provider,
+            json!([{"slug": OPUS, "minVersion": "2.1.280"}, {"slug": OPUS, "minVersion": "2.1.280"}]),
+        ));
+        assert!(matches!(
+            plan(&sonnet, opus_high()),
+            SelectionTransitionPlan::Reject { .. }
+        ));
+
+        // Once the instance offers Opus 5.5 again, the original target is accepted.
+        *lock(&provider.status) = Some(pending_entry_for(
+            INSTANCE,
+            &status::StatusSettings::from_instance(Some(&json!({"driver": "claudeAgent"}))),
+            &provider.config,
+            "2026-12-15T00:00:00.000Z",
+        ));
+        assert!(listed(&provider, OPUS).is_some());
+        assert_eq!(
+            plan(&sonnet, opus_high()),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+
+        // A configured custom model in the available list wins over a conflicting upgrade
+        // entry for the same slug.
+        let custom = probe_free_provider(
+            INSTANCE,
+            Some(
+                &json!({"driver": "claudeAgent", "config": {"customModels": [
+                {"slug": OPUS, "name": "Work Opus"}]}}),
+            ),
+        );
+        *lock(&custom.status) = Some(stale_status(&custom, opus_needs.clone()));
+        let overlay = listed(&custom, OPUS).expect("the custom overlay is listed");
+        assert_eq!(overlay["isCustom"], true);
+        assert_eq!(
+            plan_on(&custom, &sonnet, opus_high()),
+            SelectionTransitionPlan::ApplyOnNextTurn
+        );
+
+        // The default instance gets the same check under its own id.
+        let default = probe_free_provider(DRIVER, None);
+        *lock(&default.status) = Some(stale_status(&default, opus_needs));
+        let current: conn_contract::ModelSelection =
+            from_json(json!({"instanceId": DRIVER, "model": "claude-sonnet-4-6"})).unwrap();
+        let target: conn_contract::ModelSelection =
+            from_json(json!({"instanceId": DRIVER, "model": OPUS})).unwrap();
+        let refused = plan_on(&default, &current, target);
+        assert!(
+            matches!(&refused, SelectionTransitionPlan::Reject { reason }
+                if reason.contains("`claudeAgent`") && reason.contains("2.1.280")),
             "{refused:?}"
         );
     }
