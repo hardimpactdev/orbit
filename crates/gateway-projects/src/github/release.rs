@@ -1,4 +1,5 @@
 mod assets;
+pub mod polar;
 pub mod signing;
 
 pub use assets::{Binary, Download, Platform};

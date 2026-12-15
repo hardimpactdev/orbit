@@ -6,6 +6,7 @@ pub(crate) mod automation;
 mod backup;
 mod install;
 pub(crate) mod macos_signing;
+pub(crate) mod polar;
 pub(crate) mod records;
 mod swap;
 

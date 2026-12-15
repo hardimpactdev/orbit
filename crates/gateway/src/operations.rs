@@ -50,6 +50,7 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
             );
             job.into()
         }
+        kinds::MACOS_POLAR_RELEASE => return crate::gateway_release::polar::resume(state, op),
         _ => return orbit_gateway_instances::operations::resumable(state, op).map(Resumed::from),
     })
 }
@@ -255,6 +256,25 @@ mod resume_tests {
         assert!(resumable(&state, &op(kind::NODE_ADD, json!({}))).is_none());
         assert!(resumable(&state, &op(kinds::instances::CREATE, json!({}))).is_none());
         assert!(resumable(&state, &op(kinds::INSTANCE_TRANSFER, json!({}))).is_none());
+        // Polar release is durable and resumes only on approved host `nick` with validated input.
+        assert!(DURABLE.contains(&kinds::MACOS_POLAR_RELEASE));
+        let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let polar_input = json!({
+            "release_id": format!("polar-{commit}"),
+            "source_commit": commit,
+            "ci_run_id": 900,
+            "ci_run_attempt": 1,
+            "checks_verdict_job_id": 2001,
+            "required_checks_job_id": 2002,
+            "idempotency_key": format!("auto:commander-ios-arm64:{commit}"),
+            "target_agent_sha": null
+        });
+        let mut nick_op = op(kinds::MACOS_POLAR_RELEASE, polar_input.clone());
+        nick_op.node = orbit_proto::polar_release::POLAR_HOST.into();
+        assert!(resumable(&state, &nick_op).is_some());
+        assert!(resumable(&state, &op(kinds::MACOS_POLAR_RELEASE, polar_input)).is_none());
+        nick_op.input = json!({});
+        assert!(resumable(&state, &nick_op).is_none());
         // node.add and node.converge hold their node; a held node cannot resume beside another job.
         let held = state
             .locks
