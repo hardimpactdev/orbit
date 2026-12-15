@@ -500,6 +500,99 @@ impl PendingRequest {
     }
 }
 
+/// How many settled or unconfirmed runtime requests [`RequestLedger`] remembers, so a replayed
+/// `pending` update of a recently settled request cannot reopen it.
+const SETTLED_REQUESTS_KEPT: usize = 256;
+
+/// What the thread last learned about one runtime request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RequestState {
+    /// Only an item names the request so far.
+    #[default]
+    Unknown,
+    Pending(PendingRequest),
+    /// Resolved, expired or cancelled, or its item or run ended. Only an authoritative snapshot
+    /// brings it back.
+    Settled,
+}
+
+/// One runtime request's bookkeeping, keyed by its server request id.
+#[derive(Clone, Debug, Default)]
+struct RequestRecord {
+    state: RequestState,
+    kind: Option<RuntimeRequestKind>,
+    /// `Some(true)` when the answer goes in as a new message (the request's `message` response
+    /// capability or its question item's `responseMode`), so it outlives its run. `None` when
+    /// neither the request nor its item said.
+    message_mode: Option<bool>,
+    /// The run the request belongs to: its event's run, else its bound item's run.
+    run_id: Option<String>,
+    /// The stream sequence of the last update applied to this request.
+    sequence: Option<i64>,
+}
+
+/// Private, bounded bookkeeping behind [`ThreadState::pending_requests`]: it keeps replayed,
+/// duplicated and out-of-order request updates and stale snapshots from rolling request state
+/// back. An authoritative snapshot replaces it.
+#[derive(Clone, Debug, Default)]
+struct RequestLedger {
+    records: HashMap<String, RequestRecord>,
+    /// Ids of records that are not pending, oldest first, for eviction.
+    idle: std::collections::VecDeque<String>,
+    /// The sequence of the last authoritative snapshot: request updates at or before it are
+    /// already in it.
+    floor: Option<i64>,
+}
+
+impl RequestLedger {
+    /// The record of `id`, created as unknown.
+    fn record(&mut self, id: &str) -> &mut RequestRecord {
+        if !self.records.contains_key(id) {
+            self.idle.push_back(id.to_owned());
+            self.evict();
+        }
+        self.records.entry(id.to_owned()).or_default()
+    }
+
+    /// Moves `id` to `state`, queuing it for eviction once it no longer waits.
+    fn set_state(&mut self, id: &str, state: RequestState) {
+        let record = self.record(id);
+        let was_pending = matches!(record.state, RequestState::Pending(_));
+        record.state = state;
+        if was_pending && !matches!(state, RequestState::Pending(_)) {
+            self.idle.push_back(id.to_owned());
+            self.evict();
+        }
+    }
+
+    /// Forgets the oldest records that no longer wait beyond [`SETTLED_REQUESTS_KEPT`].
+    fn evict(&mut self) {
+        while self.idle.len() > SETTLED_REQUESTS_KEPT {
+            let Some(id) = self.idle.pop_front() else {
+                break;
+            };
+            if self
+                .records
+                .get(&id)
+                .is_some_and(|record| !matches!(record.state, RequestState::Pending(_)))
+                && !self.idle.contains(&id)
+            {
+                self.records.remove(&id);
+            }
+        }
+    }
+
+    /// Whether `id` is known not to be an approval: a question or an authentication refresh.
+    fn is_not_approval(&self, id: &str) -> bool {
+        self.records.get(id).is_some_and(|record| {
+            matches!(
+                record.kind,
+                Some(RuntimeRequestKind::UserInput | RuntimeRequestKind::AuthRefresh)
+            )
+        })
+    }
+}
+
 /// A pending approval shown in the timeline, joined with its runtime request
 /// (Conn's `ThreadPendingApproval`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -797,7 +890,8 @@ pub struct ThreadState {
     pub feed_details: HashMap<String, crate::thread_feed::FeedDetail>,
     /// What each approval entry asks, by entry id.
     pub approval_details: HashMap<String, ApprovalDetails>,
-    /// Runtime requests that are still `pending`, by server request id.
+    /// Runtime requests that are still `pending`, by server request id. An authentication
+    /// refresh is never one: it is neither an approval nor a question.
     pub pending_requests: HashMap<String, PendingRequest>,
     /// Per-entry run association and start/completion timestamps (Unix ms).
     pub entry_timings: HashMap<String, EntryTiming>,
@@ -845,6 +939,8 @@ pub struct ThreadState {
     /// The server's timeline place of each of the thread's own rows, by entry id: a row that
     /// arrives late (a catch-up sends rows by when they last changed) still lands in order.
     ordinals: HashMap<String, i64>,
+    /// What keeps [`Self::pending_requests`] from going back to an older state.
+    requests: RequestLedger,
 }
 
 impl ThreadState {
@@ -870,6 +966,9 @@ impl ThreadState {
                     return None;
                 };
                 let request_id = self.approval_requests.get(id)?;
+                if self.requests.is_not_approval(request_id) {
+                    return None;
+                }
                 let pending = self.pending_requests.get(request_id)?;
                 Some(PendingApproval {
                     entry_id: id.clone(),
@@ -1302,7 +1401,7 @@ impl ThreadState {
 
     fn apply_snapshot_projection(
         &mut self,
-        projection: conn_contract::OrchestrationV2ThreadProjection,
+        mut projection: conn_contract::OrchestrationV2ThreadProjection,
         sequence: Option<i64>,
         cursor: Option<String>,
     ) {
@@ -1311,6 +1410,12 @@ impl ThreadState {
         self.thread = Some(Box::new(projection.thread.clone()));
         self.thread_id = projection.thread.id;
         self.active_provider_thread_id = projection.thread.active_provider_thread_id;
+        // The existing sequence rule: a snapshot older than what the stream already applied is
+        // stale. It still replaces the timeline, but cannot roll request state back.
+        let authoritative = match (sequence, self.sequence) {
+            (Some(seq), Some(applied)) => seq >= applied,
+            _ => true,
+        };
         if let Some(seq) = sequence {
             self.advance_sequence(seq);
         }
@@ -1345,13 +1450,8 @@ impl ThreadState {
         }
 
         self.schedule_calls.clear();
-        self.pending_requests = projection
-            .runtime_requests
-            .iter()
-            .filter_map(|request| {
-                PendingRequest::from_runtime_request(request).map(|p| (request.id.clone(), p))
-            })
-            .collect();
+        let runtime_requests = std::mem::take(&mut projection.runtime_requests);
+        let mut request_items: Vec<RequestItem> = Vec::new();
 
         // Index canonical message & subagent bodies so snapshots compacted with
         // `acceptDedupedBodies: true` (`textOmitted` / `promptOmitted` / `resultOmitted`)
@@ -1407,6 +1507,10 @@ impl ThreadState {
                     .insert(i.id.clone(), i.request_id.clone());
                 self.approval_details
                     .insert(i.id.clone(), ApprovalDetails::from_item(i));
+                request_items.push(RequestItem::approval(i));
+            }
+            if let ProjectionTurnItem::UserInputRequest(i) = &item {
+                request_items.push(RequestItem::question(i));
             }
             if let Some((id, timing)) = extract_projection_timing(&item) {
                 self.entry_timings.insert(id, timing);
@@ -1446,6 +1550,7 @@ impl ThreadState {
         for entry in &entries {
             self.task_links.observe_entry(entry);
         }
+        self.restore_requests(&runtime_requests, request_items, sequence, authoritative);
         self.entries = entries;
         self.history_cursor = cursor;
         self.history = History::default();
@@ -1638,7 +1743,8 @@ impl ThreadState {
             ThreadStreamItem::Event(event_item) => {
                 self.advance_sequence(event_item.sequence);
                 let before = self.entries.len();
-                let changed = self.apply_domain_event(event_item.event);
+                let changed =
+                    self.apply_domain_event_at(event_item.event, Some(event_item.sequence));
                 self.bound_live(before);
                 changed
             }
@@ -1959,9 +2065,17 @@ impl ThreadState {
         changed
     }
 
+    #[cfg(test)]
     fn apply_domain_event(&mut self, event: DomainEvent) -> bool {
+        self.apply_domain_event_at(event, None)
+    }
+
+    /// Applies one domain event delivered at stream `sequence`.
+    fn apply_domain_event_at(&mut self, event: DomainEvent, sequence: Option<i64>) -> bool {
         match event {
             DomainEvent::RunCreated(ev) => {
+                let requests_changed =
+                    self.settle_requests_of_ended_run(&ev.payload, sequence);
                 let run_changed = self.record_run(&ev.payload);
                 let timing_changed = self.record_run_timing(&ev.payload);
                 self.prune_schedule_calls();
@@ -1969,9 +2083,11 @@ impl ThreadState {
                 let working_changed = self.working != next_working;
                 self.working = next_working;
                 let queue_changed = self.reconcile_queued_runs(false);
-                run_changed || timing_changed || working_changed || queue_changed
+                run_changed || timing_changed || working_changed || queue_changed || requests_changed
             }
             DomainEvent::RunUpdated(ev) => {
+                let requests_changed =
+                    self.settle_requests_of_ended_run(&ev.payload, sequence);
                 let run_changed = self.record_run(&ev.payload);
                 let timing_changed = self.record_run_timing(&ev.payload);
                 self.prune_schedule_calls();
@@ -1979,16 +2095,10 @@ impl ThreadState {
                 let working_changed = self.working != next_working;
                 self.working = next_working;
                 let queue_changed = self.reconcile_queued_runs(false);
-                run_changed || timing_changed || working_changed || queue_changed
+                run_changed || timing_changed || working_changed || queue_changed || requests_changed
             }
             DomainEvent::RuntimeRequestUpdated(ev) => {
-                let request = ev.payload;
-                match PendingRequest::from_runtime_request(&request) {
-                    Some(pending) => {
-                        self.pending_requests.insert(request.id, pending) != Some(pending)
-                    }
-                    None => self.pending_requests.remove(&request.id).is_some(),
-                }
+                self.apply_request_update(&ev.payload, ev.run_id.as_deref(), sequence)
             }
             DomainEvent::MessageUpdated(ev) => {
                 self.record_message(&ev.payload);
@@ -1996,8 +2106,18 @@ impl ThreadState {
             }
             DomainEvent::TurnItemUpdated(ev) => {
                 let item_id = turn_item_id(&ev.payload).to_owned();
+                // A request's item reports on the request even outside the retained window.
+                let request_changed = match &ev.payload {
+                    TurnItem::ApprovalRequest(i) => {
+                        self.observe_request_item(RequestItem::approval(i), sequence)
+                    }
+                    TurnItem::UserInputRequest(i) => {
+                        self.observe_request_item(RequestItem::question(i), sequence)
+                    }
+                    _ => false,
+                };
                 if self.outside_window(&item_id, turn_item_ordinal(&ev.payload)) {
-                    return false;
+                    return request_changed;
                 }
                 let (item_run_id, item_message_id) = match &ev.payload {
                     TurnItem::UserMessage(i) => (i.run_id.clone(), Some(i.message_id.clone())),
@@ -2043,7 +2163,7 @@ impl ThreadState {
                 if let Some(entry) = map_turn_item(ev.payload) {
                     self.ordinals.insert(entry.id().to_owned(), ordinal);
                     self.task_links.observe_entry(&entry);
-                    let mut changed = compaction_changed || detail_changed;
+                    let mut changed = compaction_changed || detail_changed || request_changed;
                     if matches!(entry, TimelineEntry::User { .. }) {
                         let before = self.entries.len();
                         self.entries.retain(|existing| match existing {
@@ -2069,7 +2189,7 @@ impl ThreadState {
                     changed
                 } else {
                     self.schedule_calls.forget(&item_id);
-                    remove_entry(&mut self.entries, &item_id) || compaction_changed
+                    remove_entry(&mut self.entries, &item_id) || compaction_changed || request_changed
                 }
             }
             DomainEvent::CheckpointCaptured(ev) => self.record_checkpoint(&ev.payload),
@@ -2131,6 +2251,228 @@ impl ThreadState {
             | DomainEvent::ContextTransferCreated(_)
             | DomainEvent::ContextTransferUpdated(_) => false,
         }
+    }
+
+    /// Applies a `runtime-request.updated` delivered at `sequence` for `run_id`'s run.
+    ///
+    /// Only an authoritative snapshot reopens a settled request: a replayed `pending` update, or
+    /// one older than what the thread already knows of that request, changes nothing.
+    fn apply_request_update(
+        &mut self,
+        request: &RuntimeRequest,
+        run_id: Option<&str>,
+        sequence: Option<i64>,
+    ) -> bool {
+        if let Some(seq) = sequence
+            && self.requests.floor.is_some_and(|floor| seq <= floor)
+        {
+            return false;
+        }
+        let record = self.requests.record(&request.id);
+        if let (Some(seq), Some(last)) = (sequence, record.sequence)
+            && seq <= last
+        {
+            return false;
+        }
+        record.kind = Some(request.kind);
+        record.message_mode = Some(matches!(
+            request.response_capability,
+            ResponseCapability::Message(_)
+        ));
+        if record.run_id.is_none() {
+            record.run_id = run_id.filter(|id| !id.is_empty()).map(str::to_owned);
+        }
+        if sequence.is_some() {
+            record.sequence = sequence;
+        }
+        let settled = record.state == RequestState::Settled;
+        let state = match PendingRequest::from_runtime_request(request) {
+            Some(_) if settled || self.request_outlived_its_run(&request.id) => {
+                RequestState::Settled
+            }
+            Some(pending) => RequestState::Pending(pending),
+            None => RequestState::Settled,
+        };
+        self.requests.set_state(&request.id, state);
+        self.sync_pending_request(&request.id)
+    }
+
+    /// Binds a request's item to it. An answered item settles its request, and so does an item
+    /// that ended (completed, failed, interrupted or cancelled) unless the answer goes in as a
+    /// message: such a question waits for its request's own terminal update.
+    fn observe_request_item(&mut self, item: RequestItem, sequence: Option<i64>) -> bool {
+        if item.request_id.is_empty() {
+            return false;
+        }
+        let replayed = sequence.is_some_and(|seq| self.requests.floor.is_some_and(|f| seq <= f));
+        let record = self.requests.record(&item.request_id);
+        if record.run_id.is_none() {
+            record.run_id = item.run_id.filter(|id| !id.is_empty());
+        }
+        if record.message_mode.is_none() {
+            record.message_mode = item.message_mode;
+        }
+        let ended = item.answered || (item.status_ended && record.message_mode != Some(true));
+        if !ended || replayed {
+            return false;
+        }
+        if let Some(seq) = sequence {
+            record.sequence = Some(record.sequence.map_or(seq, |last| last.max(seq)));
+        }
+        self.requests
+            .set_state(&item.request_id, RequestState::Settled);
+        self.sync_pending_request(&item.request_id)
+    }
+
+    /// When `run` has ended, settles the pending requests of that run that only it could answer.
+    /// A message-mode request, another run's request and a request of unknown run or mode stay.
+    fn settle_requests_of_ended_run(&mut self, run: &Run, sequence: Option<i64>) -> bool {
+        if !has_run_ended(run.status)
+            || sequence.is_some_and(|seq| self.requests.floor.is_some_and(|f| seq <= f))
+        {
+            return false;
+        }
+        let ids: Vec<String> = self
+            .requests
+            .records
+            .iter()
+            .filter(|(_, record)| {
+                matches!(record.state, RequestState::Pending(_))
+                    && record.message_mode == Some(false)
+                    && record.run_id.as_deref() == Some(run.id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut changed = false;
+        for id in ids {
+            let record = self.requests.record(&id);
+            if let Some(seq) = sequence {
+                record.sequence = Some(record.sequence.map_or(seq, |last| last.max(seq)));
+            }
+            self.requests.set_state(&id, RequestState::Settled);
+            changed |= self.sync_pending_request(&id);
+        }
+        changed
+    }
+
+    /// Whether request `id` could only be answered by its run, and that run has ended.
+    fn request_outlived_its_run(&self, id: &str) -> bool {
+        self.requests.records.get(id).is_some_and(|record| {
+            record.message_mode == Some(false)
+                && record
+                    .run_id
+                    .as_deref()
+                    .and_then(|run| self.runs.get(run))
+                    .is_some_and(|run| has_run_ended(run.status))
+        })
+    }
+
+    /// Mirrors request `id`'s recorded state into [`Self::pending_requests`]; returns whether
+    /// that changed.
+    fn sync_pending_request(&mut self, id: &str) -> bool {
+        let pending = self
+            .requests
+            .records
+            .get(id)
+            .and_then(|record| match record.state {
+                RequestState::Pending(pending)
+                    if record.kind != Some(RuntimeRequestKind::AuthRefresh) =>
+                {
+                    Some(pending)
+                }
+                _ => None,
+            });
+        match pending {
+            Some(pending) => self.pending_requests.insert(id.to_owned(), pending) != Some(pending),
+            None => self.pending_requests.remove(id).is_some(),
+        }
+    }
+
+    /// Takes a snapshot's runtime requests and request items. An authoritative snapshot replaces
+    /// the request bookkeeping, and may list a request settled earlier as pending again. A stale
+    /// one only fills in what the thread learned no later than the snapshot, and never reopens a
+    /// settled request.
+    fn restore_requests(
+        &mut self,
+        requests: &[RuntimeRequest],
+        items: Vec<RequestItem>,
+        sequence: Option<i64>,
+        authoritative: bool,
+    ) {
+        if authoritative {
+            let floor = match (sequence, self.requests.floor) {
+                (Some(seq), _) => Some(seq),
+                (None, floor) => floor,
+            };
+            self.requests = RequestLedger {
+                floor,
+                ..RequestLedger::default()
+            };
+        }
+        for request in requests {
+            let state = match PendingRequest::from_runtime_request(request) {
+                Some(pending) => RequestState::Pending(pending),
+                None => RequestState::Settled,
+            };
+            let record = self.requests.record(&request.id);
+            let newer = !authoritative
+                && (record.state == RequestState::Settled
+                    || matches!((record.sequence, sequence), (Some(last), Some(seq)) if last > seq));
+            if newer {
+                continue;
+            }
+            record.kind = Some(request.kind);
+            record.message_mode = Some(matches!(
+                request.response_capability,
+                ResponseCapability::Message(_)
+            ));
+            record.sequence = sequence.or(record.sequence);
+            self.requests.set_state(&request.id, state);
+        }
+        if !authoritative {
+            // What the snapshot no longer lists and the thread learned no later than it has
+            // settled since.
+            let listed: HashSet<&str> = requests.iter().map(|r| r.id.as_str()).collect();
+            let gone: Vec<String> = self
+                .requests
+                .records
+                .iter()
+                .filter(|(id, record)| {
+                    matches!(record.state, RequestState::Pending(_))
+                        && !listed.contains(id.as_str())
+                        && matches!((record.sequence, sequence), (Some(last), Some(seq)) if last <= seq)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in gone {
+                self.requests.set_state(&id, RequestState::Settled);
+            }
+        }
+        for item in items {
+            if item.request_id.is_empty() {
+                continue;
+            }
+            let record = self.requests.record(&item.request_id);
+            if record.run_id.is_none() {
+                record.run_id = item.run_id.filter(|id| !id.is_empty());
+            }
+            if record.message_mode.is_none() {
+                record.message_mode = item.message_mode;
+            }
+        }
+        self.pending_requests = self
+            .requests
+            .records
+            .iter()
+            .filter_map(|(id, record)| match record.state {
+                RequestState::Pending(pending)
+                    if record.kind != Some(RuntimeRequestKind::AuthRefresh) =>
+                {
+                    Some((id.clone(), pending))
+                }
+                _ => None,
+            })
+            .collect();
     }
 
     /// Handles untyped/future `Event2` frames such as incremental text delta or completion
@@ -2277,6 +2619,45 @@ fn is_run_active(status: RunStatus) -> bool {
         status,
         RunStatus::Preparing | RunStatus::Starting | RunStatus::Running | RunStatus::Waiting
     )
+}
+
+/// Whether a run reached its end: neither active nor still queued.
+fn has_run_ended(status: RunStatus) -> bool {
+    !is_run_active(status) && status != RunStatus::Queued
+}
+
+/// What a request's turn item says about the request: the item-to-request binding.
+struct RequestItem {
+    request_id: String,
+    run_id: Option<String>,
+    /// From a question's `responseMode`; an approval item does not say.
+    message_mode: Option<bool>,
+    /// The question carries its answer.
+    answered: bool,
+    /// The item no longer waits: completed, failed, interrupted or cancelled.
+    status_ended: bool,
+}
+
+impl RequestItem {
+    fn approval(item: &ApprovalRequestItem) -> Self {
+        Self {
+            request_id: item.request_id.clone(),
+            run_id: item.run_id.clone(),
+            message_mode: None,
+            answered: false,
+            status_ended: !is_pending_item_status(item.status),
+        }
+    }
+
+    fn question(item: &UserInputRequestItem) -> Self {
+        Self {
+            request_id: item.request_id.clone(),
+            run_id: item.run_id.clone(),
+            message_mode: item.response_mode.is_some().then_some(true),
+            answered: item.question_answer.is_some(),
+            status_ended: !is_pending_item_status(item.status),
+        }
+    }
 }
 
 fn is_tracked_run_working(run: &TrackedRun) -> bool {
