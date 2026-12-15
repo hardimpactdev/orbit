@@ -59,6 +59,11 @@ cases:
       - api:
           method: POST
           path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: feature, nested_memory_cap_gib: 10}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: instances
           body: {project: no-such-project, node: app-dev, name: default}
           expect: {status: 422, code: validation.failed, request: none}
       - api:
@@ -243,7 +248,7 @@ cases:
     batch: service-fleet
     exclusive: true
     covers:
-      - "The app-dev runtime folder holds the pinned Claude Code as a root-owned release at /opt/orbit-runtime/claude/2.1.337/claude, linked by claude/current and bin/claude"
+      - "The app-dev runtime folder holds the pinned Claude Code as a root-owned release at /opt/orbit-runtime/claude/2.1.346/claude, linked by claude/current and bin/claude"
       - "A fresh feature copy's Conn Server environment (PATH php/<minor>/bin, then /opt/orbit-runtime/bin) resolves claude to that pinned release and runs it, with nothing installed in the container"
       - "Both runtime PATH shapes, a container's own selection (/opt/orbit-runtime/bin) and the default profile's (/opt/orbit-runtime/current/bin), resolve claude to the same pinned release; none resolves under /usr/local"
     timeout: 900
@@ -278,12 +283,12 @@ cases:
             '
             xargs -0 -a "/proc/$pid/environ" sh -c 'exec env -i "$@" setpriv --reuid=agent --regid=agent --init-groups sh -c "$0"' "$INNER"
           contains:
-            - "conn-resolved=/opt/orbit-runtime/claude/2.1.337/claude"
-            - "conn-version=2.1.337 (Claude Code)"
-            - "bin-resolved=/opt/orbit-runtime/claude/2.1.337/claude"
-            - "bin-version=2.1.337 (Claude Code)"
-            - "current-resolved=/opt/orbit-runtime/claude/2.1.337/claude"
-            - "current-version=2.1.337 (Claude Code)"
+            - "conn-resolved=/opt/orbit-runtime/claude/2.1.346/claude"
+            - "conn-version=2.1.346 (Claude Code)"
+            - "bin-resolved=/opt/orbit-runtime/claude/2.1.346/claude"
+            - "bin-version=2.1.346 (Claude Code)"
+            - "current-resolved=/opt/orbit-runtime/claude/2.1.346/claude"
+            - "current-version=2.1.346 (Claude Code)"
             - local-claude=absent
           lacks:
             - "-missing"
@@ -292,10 +297,10 @@ cases:
     expect:
       - node_sh:
           on: app-dev
-          cmd: stat -c '%U %a %n' /opt/orbit-runtime/claude/2.1.337/claude; readlink /opt/orbit-runtime/claude/current /opt/orbit-runtime/bin/claude
+          cmd: stat -c '%U %a %n' /opt/orbit-runtime/claude/2.1.346/claude; readlink /opt/orbit-runtime/claude/current /opt/orbit-runtime/bin/claude
           contains:
-            - root 755 /opt/orbit-runtime/claude/2.1.337/claude
-            - "2.1.337"
+            - root 755 /opt/orbit-runtime/claude/2.1.346/claude
+            - "2.1.346"
             - ../claude/current/claude
 
   - id: attach-on-create-invalid-databases-refused
@@ -418,7 +423,7 @@ cases:
   - id: nested-default-staged-promoted-two-copies-retry-and-teardown
     batch: service-fleet
     exclusive: true
-    pending: "not run: needs a host-level app-dev node (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all) with 2,000,000-id host ranges and shifted mounts, settings.nested_fleet applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair (the source, which keeps its name) made by the canonical fan-out tooling (dev/fanout at cf517a7f or later: /usr/local/sbin/orbit-runtime-refresh and /usr/local/sbin/fanout-fleet in the container), GitHub read access to hardimpactdev/orbit for the Project, and an agent whose fleet phase verifies the Gateway's identity and records runtime provenance (#101) reaching api.github.com and GitHub's release asset host through the node's egress proxy, with python3 3.11 or later and cargo in the source pair's container"
+    pending: "not run: needs a host-level app-dev node (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all) with 2,000,000-id host ranges and shifted mounts, settings.nested_fleet and settings.nested_memory_cap_gib=10 applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair (the source, which keeps its name) made by the canonical fan-out tooling (dev/fanout at cf517a7f or later: /usr/local/sbin/orbit-runtime-refresh and /usr/local/sbin/fanout-fleet in the container), GitHub read access to hardimpactdev/orbit for the Project, and an agent whose fleet phase verifies the Gateway's identity and records runtime provenance (#101) reaching api.github.com and GitHub's release asset host through the node's egress proxy, with python3 3.11 or later and cargo in the source pair's container"
     covers: [nested-fleet, main, succeeded, failed, clone-from-seed, retry, teardown, rollback, runtime-provenance, published-build, record-reuse]
     timeout: 28800
     summary: "On Orbit's own repository (a monorepo whose fleet phase runs cargo build): a plain default is made first; a staged default named orbit-default adopts the newest matched pair of the source orbit-instances-nested/orbit-base into <prefix>-nested, brings its inner fleet onto the commit and takes a paired seed; instance:promote renames it default and keeps the plain one as default-<id> for rollback; two copies each pass the fleet phase on their own inner volume, and the promoted default and a copy each run the runtime folder's Claude Code and Codex from their Conn Server's environment; a copy whose fleet names a guest that is not there fails and, once the fleet is named right again, its retry succeeds; destroying the copies removes them; promoting default-<id> rolls back. Runtime provenance: the staged default's result carries the fleet answer (each binary's source, kept or published), a redeploy of its seeded commit leaves the inner fleet alone, and every copy at the seed's commit (task branches, not main) keeps the runtime the seed's record names, with no build, publish, agent switch or converge. The docs-only keep across a new main commit, the published-pair selection, the repair of an unfinished publish and the trusted planner are proved by the agent's fleet unit tests, not here: they need main commits this case cannot make."
@@ -443,7 +448,7 @@ cases:
       - api:
           method: PATCH
           path: "projects/${proj.slug}"
-          body: {nested_fleet: {api: "http://10.232.2.11:8080", nodes: [app-dev, app-prod]}}
+          body: {nested_fleet: {api: "http://10.232.2.11:8080", nodes: [app-dev, app-prod], memory: 32GiB}}
           expect: {status: 200, request: none}
       - api:
           method: POST
@@ -522,6 +527,18 @@ cases:
               - {path: status, equals: succeeded}
               - {path: result.fleet.runtime.kept, equals: record}
               - {path: result.fleet.converged, equals: false}
+      - node_sh:
+          on: app-dev
+          timeout: 30
+          cmd: |
+            set -eu
+            test "$(incus config get --project orbit-nested instance-${staged} limits.memory)" = 32GiB
+            for id in "${one}" "${two}"; do
+              test "$(incus config get --project orbit-nested instance-$id limits.memory)" = 10GiB
+              test "$(incus exec --project orbit-nested instance-$id -- cat /sys/fs/cgroup/memory.max)" = 10737418240
+            done
+            echo "both copies capped"
+          contains: ["both copies capped"]
       # The nested project's containers mount the runtime folder too: Conn's PATH (and nothing else from its
       # environment) finds both agents. Each container answers for itself: a wrong Codex path or a missing Code Mode host
       # in either one prints its own marker, so one good copy cannot hide a bad one.
@@ -539,17 +556,17 @@ cases:
                 p=$(command -v $t) && echo "$t-resolved=$(readlink -f "$p")" || echo $t-missing
               done
               codex=$(readlink -f "$(command -v codex)")
-              [ "$codex" = /opt/orbit-runtime/codex/0.177.1/bin/codex ] || echo codex-wrong-path
+              [ "$codex" = /opt/orbit-runtime/codex/0.177.4/bin/codex ] || echo codex-wrong-path
               [ -x "$(dirname "$codex")/codex-code-mode-host" ] && echo code-mode-host=present || echo code-mode-host=missing
               echo "codex-version=$(codex --version)"
             '
             GUEST
             done
           contains:
-            - claude-resolved=/opt/orbit-runtime/claude/2.1.337/claude
-            - codex-resolved=/opt/orbit-runtime/codex/0.177.1/bin/codex
+            - claude-resolved=/opt/orbit-runtime/claude/2.1.346/claude
+            - codex-resolved=/opt/orbit-runtime/codex/0.177.4/bin/codex
             - code-mode-host=present
-            - codex-version=codex-cli 0.177.1
+            - codex-version=codex-cli 0.177.4
           lacks:
             - -missing
             - codex-wrong-path
@@ -623,3 +640,39 @@ cases:
             json:
               - {path: data.previous_default, equals: true}
               - {path: data.default, equals: false}
+
+  - id: php-data-bridge-development-web-only
+    batch: service-fleet
+    covers: [main, php-runtime]
+    timeout: 1200
+    summary: A new development web service loads the bridge, CLI stays clean and a same-revision deploy restores a missing archive.
+    setup:
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+    act:
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            mkdir -p /srv/workspace/public
+            cd /srv/workspace/public
+            echo '<?php echo PHP_SAPI, " ", defined("PHP_DATA_BRIDGE_VERSION") ? PHP_DATA_BRIDGE_VERSION : "off";' > bridge-test.php
+            test "$(php bridge-test.php)" = "cli off"
+            test "$(curl --noproxy '*' -fsS http://127.0.0.1:8080/bridge-test.php)" = "frankenphp 0.3.1"
+            rm /etc/orbit/php-data-bridge/*.tar.gz
+            test "$(curl --noproxy '*' -fsS http://127.0.0.1:8080/bridge-test.php)" = "frankenphp off"
+            rm bridge-test.php
+      - api:
+          method: POST
+          path: "instances/${inst.id}/deploy"
+          body: {}
+          operation_seconds: 300
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            cd /srv/workspace/public
+            echo '<?php echo PHP_DATA_BRIDGE_VERSION;' > bridge-test.php
+            test "$(curl --noproxy '*' -fsS http://127.0.0.1:8080/bridge-test.php)" = 0.3.1

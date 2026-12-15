@@ -6,6 +6,10 @@ use super::{Settings, Step, ai_forwarder, caddy, instances, mailpit, runtime};
 pub fn install(s: &Settings) -> Vec<Step> {
     let mut steps = caddy::install(s);
     steps.extend(runtime::install(s));
+    steps.push(super::fetch(
+        &super::pins::PHP_DATA_BRIDGE,
+        crate::executor::instance::php_bridge::cache(&s.prefix),
+    ));
     steps.extend(instances::install(s, runtime::Flavor::Development));
     // After the container host: Mailpit's SMTP listens on the bridge's address.
     steps.extend(mailpit::install(s));
@@ -17,6 +21,17 @@ pub fn install(s: &Settings) -> Vec<Step> {
 mod tests {
     use super::*;
     use crate::executor::roles::tests::settings;
+
+    #[test]
+    fn only_development_fetches_the_php_data_bridge_outside_the_shared_mount() {
+        let s = settings("orbit");
+        let bridge = |step: &Step| {
+            matches!(step, Step::Fetch { url, dest, .. }
+            if url.ends_with("/php-data-bridge.tar.gz") && dest.starts_with("/var/cache/orbit/"))
+        };
+        assert!(install(&s).iter().any(bridge));
+        assert!(!super::super::app_prod::install(&s).iter().any(bridge));
+    }
 
     #[test]
     fn installs_caddy_and_the_development_runtime() {

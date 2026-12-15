@@ -3151,6 +3151,7 @@ mod tests {
     #[test]
     fn session_meta_loads_conn_mcp_servers_eagerly_from_1_5_26() {
         let conn = conn_provider::McpServer {
+            desktop: Default::default(),
             device_tools: false,
             name: "conn".into(),
             url: "http://127.0.0.1:1/mcp".into(),

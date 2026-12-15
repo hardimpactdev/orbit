@@ -185,18 +185,7 @@ pub(crate) async fn handle(
         }
         "tools/list" => format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":{rpc_id},\"result\":{}}}",
-            match &caller {
-                Caller::Thread(thread)
-                    if header(headers, "t3-tool-exposure") == Some("deferred") =>
-                {
-                    let exposure = crate::lock(&service.exposure);
-                    catalog::list_filtered(|name| {
-                        exposure.listed(&thread.provider_session_id, name)
-                            && catalog::offered_to(name, &caller, service.links_enabled(), forge)
-                    })
-                }
-                _ => catalog::list_for(&caller, service.links_enabled(), forge),
-            }
+            list_tools(service, &caller, headers, forge)
         ),
         "tools/call" => {
             let params = message
@@ -225,6 +214,27 @@ pub(crate) async fn handle(
         };
     }
     Reply::json(StatusCode::OK, format!("{body}\n")).with(PROTOCOL_HEADER, PROTOCOL_VERSION.into())
+}
+
+/// The Codex direct registration only narrows discovery. Its credential and the ordinary
+/// registration's have the same scope, and calls still go through `offered_to`.
+fn list_tools(service: &McpService, caller: &Caller, headers: &HeaderMap, forge: bool) -> String {
+    let links = service.links_enabled();
+    if let Caller::Thread(thread) = caller {
+        let direct = header(headers, "t3-direct-tools").map(str::trim) == Some("1");
+        let deferred = header(headers, "t3-tool-exposure") == Some("deferred");
+        if direct || deferred {
+            let exposure = deferred.then(|| crate::lock(&service.exposure));
+            return catalog::list_filtered(|name| {
+                (!direct || matches!(name, "conn_thread_wait" | "delegate_task"))
+                    && exposure
+                        .as_ref()
+                        .is_none_or(|loaded| loaded.listed(&thread.provider_session_id, name))
+                    && catalog::offered_to(name, caller, links, forge)
+            });
+        }
+    }
+    catalog::list_for(caller, links, forge)
 }
 
 /// The tools were `t3_*` before the rename to `conn_*`. Callers that still use the old name

@@ -14935,6 +14935,7 @@
                   },
                   "web": {
                     "type": "object",
+                    "description": "Public HTTP/HTTPS ports and QUIC choice matching the Node's effective Caddy ports. Omit on Nodes without public exposure (including private app-prod, app-dev and websocket backends). Required on ingress in coexist mode and on non-ingress Nodes directly serving active public Routes in both modes; optional on ingress in enforce mode.",
                     "additionalProperties": false,
                     "properties": {
                       "http": {
@@ -18494,7 +18495,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Requires Gateway authority. Enable a same-Cluster app-dev destination for a verified default seed. Disabling immediately prevents new copies there and preserves existing Instances.",
+        "description": "Requires Gateway authority. Enable a same-Cluster app-dev destination for a verified default seed. Nested admission requires applied node settings, a memory limit below host RAM after applying nested_memory_cap_gib and space for 40 GiB plus the inner volume (instance.replica_capacity). Disabling immediately prevents new copies there and preserves existing Instances.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -28530,6 +28531,16 @@
             "pattern": "^[a-z0-9-]+/[A-Za-z][A-Za-z0-9-]*$",
             "description": "The matched pair a nested default is staged from, `<project>/<instance>` in the node's Incus (not the `default` project), such as `orbit-instances-nested/orbit-base`. Only read."
           },
+          "nested_memory_cap_gib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 1024,
+            "example": 10,
+            "description": "Optional ceiling in whole GiB for nested development copies. Replica admission and writable copies use the smaller of this cap and the Project request. Unset by default. Send null to clear. Run node:converge after changes. The default Instance and swap limit stay unchanged."
+          },
           "max_concurrent_vms": {
             "type": [
               "integer",
@@ -29446,7 +29457,8 @@
           "memory": {
             "type": "string",
             "pattern": "^[1-9][0-9]{0,5}(MiB|GiB|TiB)$",
-            "default": "12GiB"
+            "default": "12GiB",
+            "description": "Requested RAM. The node's applied nested_memory_cap_gib can lower the limit for feature copies."
           },
           "swap": {
             "type": "string",

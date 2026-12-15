@@ -83,14 +83,14 @@ const PLIST = (commit = SHA) => `<?xml version="1.0" encoding="UTF-8"?>
 </plist>
 `;
 
-function app({ extra = [], commit } = {}) {
+function app({ extra = [], commit, exe = MACHO } = {}) {
   const a = R.BUNDLE_NAME;
   return [
     { path: a, type: "dir" },
     { path: `${a}/Contents`, type: "dir" },
     { path: `${a}/Contents/Info.plist`, type: "file", data: PLIST(commit) },
     { path: `${a}/Contents/MacOS`, type: "dir" },
-    { path: `${a}/Contents/MacOS/conn-server`, type: "file", mode: 0o755, data: MACHO },
+    { path: `${a}/Contents/MacOS/conn-server`, type: "file", mode: 0o755, data: exe },
     { path: `${a}/Contents/Resources`, type: "dir" },
     { path: `${a}/Contents/Resources/AppIcon.icns`, type: "file", data: "icns" },
     { path: `${a}/Contents/Resources/sdk-host`, type: "dir" },
@@ -418,13 +418,47 @@ TeamIdentifier=9SVJ4SYB9B
 `;
 const PRINTED_DR = `designated => ${R.designatedRequirement().replaceAll(" exists", " /* exists */")}`;
 
-function verify(fake = {}) {
+// Model signatures on opposite sides of a 16 KiB boundary.
+// The stand-in strips the command, signature and eight alignment bytes. Both
+// copies retain their original __LINKEDIT allocation. No real code is signed.
+function executable(slot, dataoff = 0x7c00) {
+  const original = Buffer.alloc(dataoff + slot);
+  const words = (at, ...values) => values.forEach((v, i) => original.writeUInt32LE(v, at + i * 4));
+  words(0, 0xfeedfacf, 0x0100000c, 0, 2, 5, 496, 0x200085);
+  function segment(at, name, address, vmSize, start, size, protection, sections = 0) {
+    words(at, 0x19, 72 + 80 * sections);
+    original.write(name, at + 8);
+    [address, vmSize, start, size].forEach((v, i) => original.writeBigUInt64LE(BigInt(v), at + 24 + i * 8));
+    words(at + 56, protection, protection, sections);
+  }
+  segment(32, "__PAGEZERO", 0, 0x100000000, 0, 0, 0);
+  segment(104, "__TEXT", 0x100000000, 0x4000, 0, 0x4000, 5, 3);
+  for (const [i, name] of ["__text", "__const", "__cstring"].entries()) {
+    const at = 176 + i * 80;
+    original.write(name, at);
+    original.write("__TEXT", at + 16);
+    words(at + 32, 0x1000 + i * 4, 1, 4, 0, 0x1000 + i * 4, 2);
+  }
+  words(0x1000, 0xd65f03c0); // ret
+  const payload = dataoff - 8 - 0x4000;
+  segment(416, "__LINKEDIT", 0x100004000, original.length <= 32768 ? 0x4000 : 0x8000, 0x4000, original.length - 0x4000, 1);
+  words(488, 2, 24, 0x4000, 0, 0x4000, payload); // LC_SYMTAB
+  words(512, 0x1d, 16, dataoff, slot);
+  original.write("fade0cc000000040000000010000000000000014fade0c020000002c", dataoff, "hex");
+  const stripped = Buffer.from(original.subarray(0, dataoff - 8));
+  stripped.writeUInt32LE(4, 16);
+  stripped.writeUInt32LE(480, 20);
+  stripped.writeBigUInt64LE(BigInt(payload), 464);
+  stripped.fill(0, 512, 528);
+  return { original, stripped };
+}
+
+function verify(fake = {}, candidate = executable(0x2400), linker = executable(0x400)) {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-verify-test-"));
   const bin = NodePath.join(root, "bin");
   NodeFS.mkdirSync(bin);
   const write = (name, body) => { NodeFS.writeFileSync(NodePath.join(bin, name), `#!/bin/bash\n${body}\n`); NodeFS.chmodSync(NodePath.join(bin, name), 0o755); };
   write("uname", "echo Darwin");
-  write("shasum", 'shift 2; sha256sum "$@"');
   write("ditto", 'python3 -I -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "${@: -2:1}" "${@: -1}"');
   write("codesign", `
 echo "codesign $*" >> "$FAKE_LOG"
@@ -433,13 +467,15 @@ case "$*" in
   "-dvv "*) printf '%s' "$FAKE_DETAILS" >&2 ;;
   "-d -r- "*) printf '%s\\n' "$FAKE_DR" >&2 ;;
   "-d --entitlements - --xml "*) printf '%s' "$FAKE_ENTITLEMENTS" ;;
-  "--remove-signature "*) ;;
+  "--remove-signature "*) cp "$HOME/\${2##*/}" "$2" ;;
   *) echo "unexpected codesign $*" >&2; exit 98 ;;
 esac`);
-  const unsigned = artifact(NodePath.join(root, "unsigned"));
+  NodeFS.writeFileSync(NodePath.join(root, "unsigned-exe"), linker.stripped);
+  NodeFS.writeFileSync(NodePath.join(root, "signed-exe"), candidate.stripped);
+  const unsigned = artifact(NodePath.join(root, "unsigned"), { members: app({ exe: linker.original }) });
   const signedDir = NodePath.join(root, "signed");
   NodeFS.mkdirSync(signedDir);
-  const signedBytes = zipOf(app({ extra: [{ path: `${R.BUNDLE_NAME}/Contents/_CodeSignature`, type: "dir" }, { path: `${R.BUNDLE_NAME}/Contents/_CodeSignature/CodeResources`, type: "file", data: "<plist/>" }] }));
+  const signedBytes = zipOf(app({ exe: candidate.original, extra: [{ path: `${R.BUNDLE_NAME}/Contents/_CodeSignature`, type: "dir" }, { path: `${R.BUNDLE_NAME}/Contents/_CodeSignature/CodeResources`, type: "file", data: "<plist/>" }] }));
   NodeFS.writeFileSync(NodePath.join(signedDir, N.macosZip), signedBytes);
   NodeFS.writeFileSync(NodePath.join(signedDir, `${N.macosZip}.sha256`), `${R.sha256(signedBytes)}  ${N.macosZip}\n`);
   const log = NodePath.join(root, "log");
@@ -478,4 +514,117 @@ test("verify-signed: tests the explicit Developer ID requirement and refuses ent
   NodeAssert.match(noTimestamp.stderr, /no secure timestamp/);
   const appleDevelopment = verify({ FAKE_DETAILS: DETAILS.replaceAll("Developer ID", "Apple Development") });
   NodeAssert.match(appleDevelopment.stderr, /Developer ID chain/);
+});
+
+test("verify-signed: accepts retained page rounding but refuses a re-signed instruction change", () => {
+  const candidate = executable(0x2400);
+  const linker = executable(0x400);
+  NodeAssert.deepEqual([...candidate.stripped.keys()].filter((i) => candidate.stripped[i] !== linker.stripped[i]), [449]);
+  const accepted = verify({}, candidate);
+  NodeAssert.equal(accepted.status, 0, accepted.stderr);
+  NodeAssert.match(accepted.stdout, /ok verified __LINKEDIT\.vmsize rounding/);
+  NodeAssert.equal(accepted.log.match(/codesign --remove-signature/g)?.length, 2);
+  for (const bytes of [candidate.original, candidate.stripped]) bytes[0x1000] ^= 1;
+  const changed = verify({}, candidate);
+  NodeAssert.equal(changed.status, 1);
+  NodeAssert.match(changed.stderr, /differs beyond its signature/);
+});
+
+test("verify-signed: Apple can retain the linker byte at the end of a shorter signature slot", () => {
+  // Measured arm64 layout. The ad-hoc SuperBlob occupies 335 of 336 bytes.
+  const linker = executable(376, 32416);
+  const candidate = executable(336, 32416);
+  function blob(file, at, ...words) {
+    words.forEach((v, i) => file.original.writeUInt32BE(v, 32416 + at + i * 4));
+  }
+  blob(linker, 0, 0xfade0cc0, 376, 1, 0, 20);
+  blob(linker, 20, 0xfade0c02, 356);
+  blob(candidate, 0, 0xfade0cc0, 335, 3, 0, 36, 2, 315, 0x10000, 327);
+  blob(candidate, 36, 0xfade0c02, 279);
+  blob(candidate, 315, 0xfade0c01, 12, 0);
+  blob(candidate, 327, 0xfade0b01, 8);
+  linker.original[32750] = 0xa8; // A match at a different offset is insufficient.
+  linker.original[32751] = candidate.original[32751] = 0xa7;
+  NodeAssert.deepEqual([...candidate.stripped.keys()].filter((i) => candidate.stripped[i] !== linker.stripped[i]), [449]);
+  const clean = verify({}, candidate, linker);
+  NodeAssert.equal(clean.status, 0, clean.stderr);
+  NodeAssert.match(clean.stdout, /ok verified __LINKEDIT\.vmsize rounding/);
+
+  const entries = (file) => [{ path: R.APP_EXECUTABLE, type: "file", mode: 0o755, sha256: R.sha256(file.original) }];
+  const unsigned = entries(linker);
+  const compare = () => R.signedProblems(unsigned, entries(candidate), { unsigned: linker, signed: candidate });
+  candidate.original[32751] = 0;
+  NodeAssert.deepEqual(compare(), []);
+  candidate.original[32751] = 0xa8;
+  NodeAssert.match(compare()[0], /differs beyond its signature/);
+  candidate.original[32751] = 0xa7;
+  for (const bytes of [candidate.original, candidate.stripped]) bytes[0x1000] ^= 1;
+  NodeAssert.match(compare()[0], /differs beyond its signature/);
+  for (const bytes of [candidate.original, candidate.stripped]) bytes[0x1000] ^= 1;
+  linker.original[32751] ^= 1;
+  NodeAssert.match(compare()[0], /differs from archive/);
+});
+
+test("retained rounding needs two valid layouts and identical bytes outside vmsize", () => {
+  const entries = ({ original }) => [{ path: R.APP_EXECUTABLE, type: "file", mode: 0o755, sha256: R.sha256(original) }];
+  const pair = () => ({ unsigned: executable(0x400), signed: executable(0x2400) });
+  const reject = (files, label) => {
+    const problems = R.signedProblems(entries(files.unsigned), entries(files.signed), files);
+    NodeAssert.match(problems[0], /differs beyond its signature/, label);
+  };
+  // Give both sides the same malformed layout. The stripped bytes still
+  // differ only at 449, so comparing everything else cannot catch this.
+  const layouts = {
+    "fat magic": (b) => b.writeUInt32BE(0xcafebabe),
+    "non-executable text layout": (b) => b.write("__DATA", 112),
+    "wrong CPU": (b) => b.writeUInt32LE(0x01000007, 4),
+    "arm64e": (b) => b.writeUInt32LE(2, 8),
+    "dylib": (b) => b.writeUInt32LE(6, 12),
+    "command count": (b) => b.writeUInt32LE(6, 16),
+    "command bounds": (b) => b.writeUInt32LE(0xffffffff, 20),
+    "short command": (b) => b.writeUInt32LE(0, 36),
+    "bad section count": (b) => b.writeUInt32LE(1, 480),
+    "duplicate linkedit": (b) => b.write("__LINKEDIT", 40),
+    "duplicate signature": (b) => b.writeUInt32LE(0x1d, 488),
+    "bad segment name": (b) => b[439] = 1,
+    "overlapping VM range": (b) => b.writeBigUInt64LE(0x100000000n, 440),
+    "executable linkedit": (b) => b.writeUInt32LE(5, 476),
+    "huge file offset": (b) => b.writeBigUInt64LE(1n << 63n, 456),
+    "misplaced segment": (b) => b.writeBigUInt64LE(0x2000n, 456),
+  };
+  for (const [name, mutate] of Object.entries(layouts)) {
+    const files = pair();
+    for (const { original, stripped } of Object.values(files)) {
+      mutate(original);
+      mutate(stripped);
+    }
+    reject(files, name);
+  }
+
+  const mutations = {
+    "extra aligned page": ({ original, stripped }) => {
+      for (const b of [original, stripped]) b.writeBigUInt64LE(0xc000n, 448);
+    },
+    "not rounded": ({ original, stripped }) => { original[448] ^= 1; stripped[448] ^= 1; },
+    "wrong retained size": ({ stripped }) => stripped.writeBigUInt64LE(0xc000n, 448),
+    "unrelated header byte": ({ original, stripped }) => { original[24] ^= 1; stripped[24] ^= 1; },
+    "changed linkedit content": ({ original, stripped }) => { original[0x4123] ^= 1; stripped[0x4123] ^= 1; },
+    "wrong file extent": ({ original }) => original[464] ^= 1,
+    "bad stripped length": (file) => file.stripped = file.stripped.subarray(0, -1),
+    "nonzero alignment padding": ({ original }) => original[0x7bf8] = 1,
+    "shifted signature ending at EOF": ({ original }) => {
+      original.writeUInt32LE(0x7bf0, 520);
+      original.writeUInt32LE(original.length - 0x7bf0, 524);
+    },
+    "signature past EOF": ({ original }) => original[524] ^= 1,
+    "invalid signature length": ({ original }) => original.writeUInt32BE(0xffffffff, 0x7c04),
+    "nonzero signature padding": ({ original }) => original[original.length - 1] = 1,
+  };
+  for (const [name, mutate] of Object.entries(mutations)) {
+    for (const side of ["unsigned", "signed"]) {
+      const files = pair();
+      mutate(files[side]);
+      reject(files, side + " " + name);
+    }
+  }
 });

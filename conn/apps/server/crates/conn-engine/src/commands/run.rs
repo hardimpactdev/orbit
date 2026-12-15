@@ -429,7 +429,7 @@ pub(crate) fn finish_run(
         run_id,
         status,
         status,
-        failure,
+        failure.map(Into::into),
         None,
         IdleWrite::WhileActive,
         RunEnd::Settled,
@@ -476,7 +476,7 @@ pub(crate) fn finish_run_as(
     run_id: &str,
     status: &str,
     persisted: &str,
-    failure: Option<Value>,
+    mut failure: Option<crate::runner::RunFailure>,
     stop_reason: Option<&str>,
     idle: IdleWrite,
     end: RunEnd,
@@ -543,6 +543,24 @@ pub(crate) fn finish_run_as(
         {
             open = false;
         }
+        // The retry and the terminal failure share one timeline position. Only consume
+        // the failure for the active attempt, leaving ordinary errors on their own row.
+        if status == "failed"
+            && item["type"] == "error"
+            && item["status"] == "running"
+            && let Some(retry) = failure.as_ref().and_then(|f| f.retry.as_ref())
+            && item["providerThreadId"] == retry.provider_thread_id.as_str()
+            && item["providerTurnId"] == retry.provider_turn_id.as_str()
+            && item["retry"] == conn_contract::to_json(&retry.retry)
+            && let Some(terminal) = failure.take()
+        {
+            item["title"] = if terminal.detail["class"] == "usage_limit" {
+                json!("Usage limit reached")
+            } else {
+                json!("Provider error")
+            };
+            item["failure"] = terminal.detail;
+        }
         if item["streaming"] == true || open {
             if item.get("streaming").is_some() {
                 item["streaming"] = json!(false);
@@ -598,7 +616,7 @@ pub(crate) fn finish_run_as(
                 "completedAt": now,
                 "updatedAt": now,
                 "type": "error",
-                "failure": failure,
+                "failure": failure.detail,
             }),
         ))?;
     }
@@ -681,4 +699,87 @@ pub(crate) fn failure(class: &str, message: &str, code: Option<&str>) -> Value {
 /// cancelled, never started.
 pub(super) fn is_legacy_annotation_run(run: &Value) -> bool {
     run["kind"] == "annotation"
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_failure_reuses_only_its_running_retry() {
+    use crate::runner::TerminalRetry;
+    use crate::store::Store;
+    use std::path::Path;
+
+    for (turn, status, has_retry, reset, merged) in [
+        ("turn", "running", true, Value::Null, true),
+        (
+            "turn",
+            "running",
+            true,
+            json!("2030-01-01T00:00:00.000Z"),
+            true,
+        ),
+        ("another", "running", true, Value::Null, false),
+        ("turn", "completed", true, Value::Null, false),
+        ("turn", "running", false, Value::Null, false),
+    ] {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut tx = store.tx().unwrap();
+        tx.append(Draft::new(
+            "t",
+            "run.updated",
+            json!({
+                "id":"run","status":"running","ordinal":1,"providerThreadId":"provider"
+            }),
+        ))
+        .unwrap();
+        let retry = json!({"attempt":10,"maxAttempts":10,"retryDelayMs":500});
+        tx.append(Draft::new("t", "turn-item.updated", json!({
+            "id":"retry","type":"error","runId":"run","providerThreadId":"provider",
+            "providerTurnId":turn,"status":status,"ordinal":7,"startedAt":"2026-01-01T00:00:00.000Z",
+            "title":"Provider retry","failure":{"message":"Retrying"},"retry":retry
+        }))).unwrap();
+        let failure = json!({"class":"usage_limit","code":"api_error_429","message":"Limited","resetAt":reset});
+        for first in [true, false] {
+            let terminal = has_retry.then(|| TerminalRetry {
+                provider_thread_id: "provider".into(),
+                provider_turn_id: "turn".into(),
+                retry: conn_contract::from_json(retry.clone()).unwrap(),
+            });
+            assert_eq!(
+                finish_run_as(
+                    &mut tx,
+                    "t",
+                    "run",
+                    "failed",
+                    "failed",
+                    Some(crate::runner::RunFailure {
+                        detail: failure.clone(),
+                        retry: terminal
+                    }),
+                    None,
+                    IdleWrite::TurnEnd,
+                    RunEnd::Settled
+                )
+                .unwrap(),
+                first
+            );
+        }
+        let rows = tx.entities_where("t", "turnItems", "runId", "run").unwrap();
+        assert_eq!(rows.len(), if merged { 1 } else { 2 });
+        let item = rows.iter().find(|row| row["id"] == "retry").unwrap();
+        assert_eq!(item["ordinal"], 7);
+        assert_eq!(item["startedAt"], "2026-01-01T00:00:00.000Z");
+        assert_eq!(item["retry"], retry);
+        if merged {
+            assert_eq!(item["failure"], failure);
+            assert_eq!(item["status"], "failed");
+            assert_eq!(item["title"], "Usage limit reached");
+            assert!(item["completedAt"].is_string());
+        } else {
+            assert_eq!(item["failure"]["message"], "Retrying");
+            assert!(
+                rows.iter()
+                    .any(|row| row["id"] == "turn-item:run:error" && row["failure"] == failure)
+            );
+        }
+    }
 }

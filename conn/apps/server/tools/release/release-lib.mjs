@@ -417,14 +417,99 @@ export function manifestProblems(manifest, { version, tag, commit, repository, z
   return problems;
 }
 
+// codesign can resize __LINKEDIT for a different signature and leave that
+// allocation in place on removal. Prove the allocation from the original, then reproduce the
+// strip byte for byte. Only the release linker's thin arm64 layout qualifies.
+function retainedLayout({ original: file, stripped }) {
+  const page = 16384;
+  if (file.length < 32 || !isArm64MachO(file) || file.readUInt32LE(8) !== 0 ||
+      file.readUInt32LE(12) !== 2) return null; // CPU_SUBTYPE_ARM64_ALL, MH_EXECUTE
+  const count = file.readUInt32LE(16);
+  const end = 32 + file.readUInt32LE(20);
+  if (end > stripped.length || end > file.length) return null;
+
+  let at = 32, segmentEnd = 0, vmEnd = 0n;
+  let linkedit, signature;
+  for (let i = 0; i < count; i++) {
+    if (at + 8 > end) return null;
+    const cmd = file.readUInt32LE(at);
+    const size = file.readUInt32LE(at + 4);
+    if (size < 8 || size % 8 || at + size > end) return null;
+    if (cmd === 0x19) { // LC_SEGMENT_64
+      if (linkedit || size < 72 || size !== 72 + 80 * file.readUInt32LE(at + 64)) return null;
+      const address = file.readBigUInt64LE(at + 24);
+      const allocation = file.readBigUInt64LE(at + 32);
+      const start = Number(file.readBigUInt64LE(at + 40));
+      const length = Number(file.readBigUInt64LE(at + 48));
+      if (start !== segmentEnd || start % page || start + length > file.length) return null;
+      if (address < vmEnd || address % BigInt(page) || allocation < BigInt(length)) return null;
+      vmEnd = address + allocation;
+      if (vmEnd >= (1n << 64n)) return null;
+      segmentEnd = start + length;
+      const name = file.subarray(at + 8, at + 24);
+      if (start === 0 && length && (!name.equals(Buffer.from("__TEXT".padEnd(16, "\0"))) || length < end)) return null;
+      if (name.equals(Buffer.from("__LINKEDIT".padEnd(16, "\0")))) {
+        if (size !== 72 || start < end || start >= stripped.length || segmentEnd !== file.length) return null;
+        if (allocation !== BigInt(Math.ceil(length / page) * page)) return null;
+        if (file.readUInt32LE(at + 56) !== 1 || file.readUInt32LE(at + 60) !== 1) return null; // read-only
+        linkedit = { command: at, start };
+      }
+    } else if (cmd === 0x1d) { // LC_CODE_SIGNATURE, last command and last data in __LINKEDIT
+      if (size !== 16 || at + size !== end) return null;
+      signature = at;
+    }
+    at += size;
+  }
+  if (at !== end || !linkedit || !signature) return null;
+  const offset = file.readUInt32LE(signature + 8);
+  const size = file.readUInt32LE(signature + 12);
+  if (offset !== Math.ceil(stripped.length / 16) * 16 || size < 12 || offset + size !== file.length ||
+      file.subarray(stripped.length, offset).some((byte) => byte !== 0)) return null;
+
+  // Bound the big-endian SuperBlob and its index. Apple verifies the signed
+  // app separately. Compare the unused space only after checking both slots.
+  const used = file.readUInt32BE(offset + 4);
+  const blobs = file.readUInt32BE(offset + 8);
+  if (file.readUInt32BE(offset) !== 0xfade0cc0 || !blobs || used < 12 + blobs * 8 || used > size) return null;
+
+  // Only the header and load commands need a scratch copy.
+  if (!file.subarray(end, stripped.length).equals(stripped.subarray(end))) return null;
+  const expected = Buffer.from(file.subarray(0, end));
+  expected.writeUInt32LE(count - 1, 16);
+  expected.writeUInt32LE(end - 32 - 16, 20);
+  expected.fill(0, signature, end);
+  expected.writeBigUInt64LE(BigInt(stripped.length - linkedit.start), linkedit.command + 48);
+  if (!expected.equals(stripped.subarray(0, end))) return null;
+  return { vmSizeOffset: linkedit.command + 32, slotStart: offset, paddingStart: offset + used };
+}
+
+function sameExecutable(unsigned, signed) {
+  const a = unsigned.stripped, b = signed.stripped;
+  if (a.length !== b.length || a.length < 32 || !isArm64MachO(a)) return false;
+  if (a.equals(b)) return true;
+  const linker = retainedLayout(unsigned);
+  const candidate = retainedLayout(signed);
+  if (!linker || !candidate || linker.slotStart !== candidate.slotStart ||
+      linker.vmSizeOffset !== candidate.vmSizeOffset) return false;
+
+  // codesign can leave bytes from the old signature after the new SuperBlob.
+  // Both slots end at EOF. Only the manifest-bound linker file can supply residue.
+  if (unsigned.original.subarray(linker.paddingStart).some((byte) => byte !== 0)) return false;
+  for (let i = candidate.paddingStart; i < signed.original.length; i++) {
+    const byte = signed.original[i];
+    if (byte !== 0 && (i >= unsigned.original.length || byte !== unsigned.original[i])) return false;
+  }
+  const offset = linker.vmSizeOffset;
+  return a.subarray(0, offset).equals(b.subarray(0, offset)) && a.subarray(offset + 8).equals(b.subarray(offset + 8));
+}
+
 /**
  * Problems of a signed bundle against the unsigned one. Every unsigned member must be in the
  * signed bundle with the same type and mode, and every file with the same bytes, except the
- * main executable, into which codesign writes the signature: its bytes are held equal through
- * `strippedDigests` (`codesign --remove-signature` of each, done on a Mac). The only new members
+ * main executable, compared after codesign removes each signature. The only new members
  * allowed are under Contents/_CodeSignature.
  */
-export function signedProblems(unsignedEntries, signedEntries, { strippedDigests } = {}) {
+export function signedProblems(unsignedEntries, signedEntries, executables) {
   const problems = [];
   const signed = new Map(signedEntries.map((e) => [e.path, e]));
   for (const u of unsignedEntries) {
@@ -434,8 +519,11 @@ export function signedProblems(unsignedEntries, signedEntries, { strippedDigests
     if (s.type !== u.type) { problems.push(`${u.path}: ${u.type} became ${s.type}`); continue; }
     if (s.mode !== u.mode) problems.push(`${u.path}: mode ${u.mode.toString(8)} became ${s.mode.toString(8)}`);
     if (u.path === APP_EXECUTABLE) {
-      if (!strippedDigests) problems.push(`${u.path}: no stripped-signature digests to compare`);
-      else if (!/^[0-9a-f]{64}$/.test(strippedDigests.unsigned ?? "") || strippedDigests.unsigned !== strippedDigests.signed) {
+      const { unsigned, signed: candidate } = executables ?? {};
+      if (!unsigned || !candidate) problems.push(`${u.path}: missing executable comparison`);
+      else if (sha256(unsigned.original) !== u.sha256 || sha256(candidate.original) !== s.sha256) {
+        problems.push(`${u.path}: extracted executable differs from archive`);
+      } else if (!sameExecutable(unsigned, candidate)) {
         problems.push(`${u.path}: differs beyond its signature`);
       }
     } else if (s.sha256 !== u.sha256) problems.push(`${u.path}: contents changed`);
@@ -932,11 +1020,34 @@ export const HOSTED_EXPRESSIONS = [
   "${{ github.event.repository.private && 'ubuntu-24.04-8core' || 'ubuntu-24.04' }}",
 ];
 
+/**
+ * The single reviewed non-hosted `runs-on` exception for a workflow with a `pull_request` trigger:
+ * `.github/workflows/ci.yml`'s read-only Rust `macos-agent` check may route to the dedicated
+ * `orbit-mini-vm` runner only under this exact expression (enabled on `hardimpactdev/orbit` for
+ * trusted human same-repo PRs or human pushes to `main`, falling back to `xcode-27` otherwise).
+ * Never treated as GitHub-hosted: `hostedRunsOn` stays false and `selfHostedJobs` still reports it.
+ */
+export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze({
+  workflow: ".github/workflows/ci.yml",
+  job: "macos-agent",
+  runsOn:
+    "${{ vars.ORBIT_MINI_VM_ENABLED == 'true' && github.repository == 'hardimpactdev/orbit' && github.actor != '' && !endsWith(github.actor, '[bot]') && github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && github.event.sender.type == 'User' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'User' && github.event.pull_request.user.login != '' && !endsWith(github.event.pull_request.user.login, '[bot]') && (github.event.pull_request.author_association == 'OWNER' || github.event.pull_request.author_association == 'MEMBER' || github.event.pull_request.author_association == 'COLLABORATOR' || (github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor)))) && 'orbit-mini-vm' || 'xcode-27' }}",
+});
+
 /** A job that calls a reusable workflow in the same repository's `.github/workflows`. */
 const LOCAL_REUSABLE = /^\.\/\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/;
 
 /** A job condition that keeps it off every pull request event. */
 const NOT_ON_PULL_REQUESTS = /^github\.event_name != 'pull_request'(\s*&&|$)/;
+
+function reviewedPullRequestSelfHostedRunsOn(name, job, runsOn, onText) {
+  return (
+    name === REVIEWED_PR_SELF_HOSTED_RUNS_ON.workflow &&
+    job === REVIEWED_PR_SELF_HOSTED_RUNS_ON.job &&
+    runsOn === REVIEWED_PR_SELF_HOSTED_RUNS_ON.runsOn &&
+    !/\b(pull_request_target|workflow_call)\b/.test(onText)
+  );
+}
 
 /** The top-level `key:` block of a workflow, or null. */
 function workflowSection(lines, key) {
@@ -982,16 +1093,19 @@ export function hostedRunsOn(runsOn) {
 
 /**
  * Problems of one workflow file: every job that a `pull_request` or `pull_request_target` event
- * can start must run on a GitHub-hosted runner, same-repository pull requests included. A
- * reusable workflow (`workflow_call`) counts as one a pull request can start. A job that calls a
- * reusable workflow of this repository's `.github/workflows` is checked through that file; any
- * other `uses:` is refused. A job whose `if:` starts with `github.event_name != 'pull_request'`
- * is exempt. Fails closed on anything it cannot read.
+ * can start must run on a GitHub-hosted runner, same-repository pull requests included, except the
+ * single reviewed `.github/workflows/ci.yml` `macos-agent` routing expression
+ * (`REVIEWED_PR_SELF_HOSTED_RUNS_ON`, which is never counted as GitHub-hosted). A reusable
+ * workflow (`workflow_call`) counts as one a pull request can start. A job that calls a reusable
+ * workflow of this repository's `.github/workflows` is checked through that file; any other
+ * `uses:` is refused. A job whose `if:` starts with `github.event_name != 'pull_request'` is
+ * exempt. Fails closed on anything it cannot read.
  */
 export function pullRequestRunnerProblems(name, text) {
   const on = workflowSection(text.split("\n"), "on");
   if (on === null) return [`${name}: no on: section`];
-  if (!/\b(pull_request(_target)?|workflow_call)\b/.test(on.join("\n").replace(/#.*$/gm, ""))) return [];
+  const onText = on.join("\n").replace(/#.*$/gm, "");
+  if (!/\b(pull_request(_target)?|workflow_call)\b/.test(onText)) return [];
   const jobs = workflowJobs(text);
   if (jobs === null) return [`${name}: no jobs: section`];
   const problems = [];
@@ -999,7 +1113,9 @@ export function pullRequestRunnerProblems(name, text) {
     if (condition !== undefined && NOT_ON_PULL_REQUESTS.test(condition)) continue;
     if (runsOn === undefined && uses !== undefined && LOCAL_REUSABLE.test(uses)) continue;
     if (runsOn === undefined) { problems.push(`${name}: job ${job} has no runs-on a pull request could use`); continue; }
-    if (!hostedRunsOn(runsOn)) problems.push(`${name}: job ${job} runs pull request code on ${runsOn}, not a GitHub-hosted runner`);
+    if (!hostedRunsOn(runsOn) && !reviewedPullRequestSelfHostedRunsOn(name, job, runsOn, onText)) {
+      problems.push(`${name}: job ${job} runs pull request code on ${runsOn}, not a GitHub-hosted runner`);
+    }
   }
   return problems;
 }

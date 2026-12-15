@@ -621,6 +621,11 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         // The address in the file comes from the bridge, which only the run reads; the plan digest covers the rest.
         Step::MailpitBind(bind) => owned_as(&bind.file),
         Step::ReverbContainer(r) => super::websocket::in_place(r),
+        // Creation and wake consume this small archive directly from the cache.
+        Step::Fetch { url, sha256, dest } if url == super::pins::PHP_DATA_BRIDGE.url => {
+            orbit_agent_tools::agent_install::runtime::sha256_file(Path::new(dest))
+                .is_ok_and(|found| found == *sha256)
+        }
         // OS check, downloads, runtime and Caddy installs, container hosts, image build, database removal,
         // stock units and waits
         // are not read: the plan digest of the last apply covers them.
@@ -783,6 +788,23 @@ mod tests {
             1
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn php_bridge_cache_drift_rechecks_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive");
+        let step = Step::Fetch {
+            url: roles::pins::PHP_DATA_BRIDGE.url.into(),
+            sha256: hex(&Sha256::digest(b"verified")),
+            dest: path.display().to_string(),
+        };
+        let matches = || in_place(&step, &Facts::default());
+        assert!(!matches());
+        fs::write(&path, "verified").unwrap();
+        assert!(matches());
+        fs::write(&path, "corrupt").unwrap();
+        assert!(!matches());
     }
 
     #[test]

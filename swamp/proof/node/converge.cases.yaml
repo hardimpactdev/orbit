@@ -345,3 +345,35 @@ cases:
           cmd: >-
             test "$(readlink /opt/orbit-agent/current)" = "${peer_previous}" &&
             systemctl is-active --quiet orbit-agent && test ! -e /opt/orbit-agent/s5-bad-release
+
+  - id: repair-existing-development-php-bridge
+    batch: service-fleet
+    exclusive: true
+    covers: [full, php-runtime]
+    timeout: 1200
+    summary: Full app-dev convergence repairs the stale shared prepend and a damaged development archive without losing other PHP settings.
+    setup:
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            mkdir -p /etc/orbit/php/conf.d /srv/workspace/public
+            printf '%s\n' 'memory_limit = 321M' 'auto_prepend_file = /opt/orbit-runtime/current/php-data-bridge/bridge/prepend.php' > /etc/orbit/php/conf.d/99-orbit-runtime.ini
+            for archive in /etc/orbit/php-data-bridge/*.tar.gz; do test -f "$archive"; echo bad > "$archive"; done
+            echo '<?php echo ini_get("memory_limit"), " ", defined("PHP_DATA_BRIDGE_VERSION") ? PHP_DATA_BRIDGE_VERSION : "off";' > /srv/workspace/public/bridge-test.php
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev], full: true}
+          operation_seconds: 600
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            test "$(php /srv/workspace/public/bridge-test.php)" = "321M off"
+            test "$(curl --retry 5 --retry-connrefused --noproxy '*' -fsS http://127.0.0.1:8080/bridge-test.php)" = "321M 0.3.1"

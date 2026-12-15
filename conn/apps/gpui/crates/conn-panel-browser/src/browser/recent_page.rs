@@ -718,9 +718,7 @@ mod tests {
                         },
                         cx,
                         move |window, cx| {
-                            cx.new(|cx| {
-                                BrowserPanel::new(tokens, None, Default::default(), window, cx)
-                            })
+                            cx.new(|cx| BrowserPanel::new(tokens, Default::default(), window, cx))
                         },
                     )
                     .expect("a window")

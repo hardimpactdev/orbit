@@ -1283,13 +1283,19 @@ pub fn removal_check(s: &Settings, flavor: Flavor) -> Step {
 /// Removes the container host and its ZFS ARC modprobe file ([`host_remove`]). The check runs again right before
 /// removal, so the host is still free when it goes.
 pub fn uninstall(s: &Settings, flavor: Flavor) -> Vec<Step> {
-    vec![
+    let mut steps = vec![
         removal_check(s, flavor),
         Step::Remove {
             path: zfs_arc_conf(s),
         },
         Step::InstanceHostRemove(Box::new(removal(s, flavor))),
-    ]
+    ];
+    if flavor == Flavor::Development {
+        steps.push(Step::Remove {
+            path: crate::executor::instance::php_bridge::cache_dir(&s.prefix),
+        });
+    }
+    steps
 }
 
 /// How long a removal's Incus calls may take together.
@@ -2235,7 +2241,15 @@ fn converge_existing_instances(
             "runtime environment",
             |name, running| {
                 let rt = runtimes.get(name).cloned().unwrap_or(Runtime::Legacy);
-                converge_container_runtime_env(host, &rt, proxy, dev_pkg_cache, name, running)
+                let changed =
+                    converge_container_runtime_env(host, &rt, proxy, dev_pkg_cache, name, running)?;
+                let bridge = crate::executor::instance::php_bridge::existing(
+                    &host.egress.prefix,
+                    &host.project,
+                    name,
+                    running,
+                )?;
+                Ok(changed || bridge)
             },
         )
     } else {

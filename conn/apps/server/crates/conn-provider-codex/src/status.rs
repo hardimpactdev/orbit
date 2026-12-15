@@ -57,7 +57,12 @@ const MAX_MODEL_PAGES: usize = 32;
 const DISPLAY_NAME: &str = "Codex";
 const CLIENT_NAME: &str = "T3 Code";
 /// `PREFERRED_DEFAULT_CODEX_MODELS`.
-const PREFERRED_DEFAULT_MODELS: [&str; 3] = ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra"];
+const PREFERRED_DEFAULT_MODELS: [&str; 4] = [
+    "gpt-6.3-astra",
+    "gpt-6-astra",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+];
 const DEFAULT_SERVICE_TIER: &str = "default";
 
 /// The model catalog from T3's bundled manifest (`tools/gen-model-catalog.mjs`).
@@ -135,6 +140,9 @@ fn resolved_environment(config: &CodexConfig, host: &[(String, String)]) -> Vec<
     let mut env = host.to_vec();
     for (name, value) in config.instance_env.iter() {
         set(&mut env, name, value);
+    }
+    if let Some(path) = config.search_path(get(host, "PATH"), get(host, "HOME")) {
+        set(&mut env, "PATH", &path);
     }
     set(&mut env, "MISE_OFFLINE", "1");
     env
@@ -351,6 +359,7 @@ fn effort_label(effort: &str) -> &str {
         "xhigh" => "Extra High",
         "max" => "Max",
         "ultra" => "Ultra",
+        "persistent" => "Persistent",
         other => other,
     }
 }
@@ -907,7 +916,7 @@ fn apply_catalog(entry: &mut Map<String, Value>, catalog: Option<&Value>) {
     if let Some(requested) = catalog.and_then(|c| c["defaultChatModel"].as_str()) {
         let slug = models
             .iter()
-            .find(|m| m["slug"] == requested)
+            .find(|m| m["isCustom"] != true && m["slug"] == requested)
             .or_else(|| {
                 models.iter().find(|m| {
                     m["isCustom"] != true
@@ -1797,11 +1806,14 @@ fn account_status(
 /// `MISE_OFFLINE=1` and the instance's home, in the server's working folder.
 fn probe_spec(input: &ProbeInput<'_>) -> LaunchSpec {
     let config = input.config;
-    let mut spec = launch::launch_spec(
+    // Use the same login snapshot as the fallback version command, even if a
+    // refresh runs between collecting the probe inputs and starting the CLI.
+    let env = launch::env_with_login(
         config,
-        config.launch_args_env().as_deref(),
         get(&input.host_env, launch::ORIGINATOR_ENV).is_some(),
+        |name| get(&input.host_env, name).map(str::to_owned),
     );
+    let mut spec = launch::app_server_spec(config, config.launch_args_env().as_deref(), env);
     spec.cwd = Some(input.cwd.to_string_lossy().into_owned());
     spec.env_set.push(("MISE_OFFLINE".into(), "1".into()));
     if let Some(home) = &config.home_path {
@@ -1959,6 +1971,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn probe_commands_share_the_supplied_login_snapshot() {
+        let config = CodexConfig::default();
+        let input = ProbeInput {
+            instance_id: "codex",
+            config: &config,
+            settings: &StatusSettings::default(),
+            host_env: vec![
+                ("HOME".into(), "/probe".into()),
+                ("PATH".into(), "/login".into()),
+                ("__MISE_DIFF".into(), "login".into()),
+            ],
+            cwd: "/".into(),
+            checked_at: String::new(),
+        };
+        let spec = probe_spec(&input);
+        let version = process_environment(&config, &resolved_environment(&config, &input.host_env));
+        for env in [&spec.env_set, &version] {
+            assert_eq!(get(env, "PATH"), Some("/login:/probe/.local/bin"));
+            assert_eq!(get(env, "__MISE_DIFF"), Some("login"));
+            assert_eq!(get(env, "MISE_OFFLINE"), Some("1"));
+        }
+        assert!(spec.env_remove.iter().any(|key| key == "JAVA_HOME"));
+    }
+
+    #[test]
     fn cli_versions() {
         assert_eq!(
             parse_cli_version("codex-cli 0.166.0\n").as_deref(),
@@ -2020,7 +2057,46 @@ mod tests {
             .iter()
             .filter_map(|m| m["slug"].as_str())
             .collect();
-        assert_eq!(required, ["gpt-6-luna"]);
+        assert_eq!(required, ["gpt-6.3-astra", "gpt-6-luna"]);
+
+        // 0.177.1 (with gpt-6-luna present, missing gpt-6.3-astra) surfaces the 0.177.3 hint.
+        let mut old_cli = Map::new();
+        old_cli.insert("version".into(), json!("0.177.1"));
+        old_cli.insert(
+            "models".into(),
+            json!([
+                {"slug": "gpt-6-astra", "name": "y", "isCustom": false, "isDefault": true, "capabilities": null},
+                {"slug": "gpt-6-luna", "name": "l", "isCustom": false, "capabilities": null}
+            ]),
+        );
+        apply_catalog(
+            &mut old_cli,
+            catalog(0, &conn_provider::LiveManifest::default()).as_ref(),
+        );
+        assert_eq!(old_cli["models"][0]["isDefault"], true);
+        assert_eq!(
+            old_cli["updateRequiredModels"],
+            json!([{"slug": "gpt-6.3-astra", "name": "GPT-6.3 Astra", "minVersion": "0.177.3"}])
+        );
+
+        // 0.177.4 (with gpt-6.3-astra present) keeps gpt-6.3-astra default with no upgrade hint.
+        let mut new_cli = Map::new();
+        new_cli.insert("version".into(), json!("0.177.4"));
+        new_cli.insert(
+            "models".into(),
+            json!([
+                {"slug": "gpt-6.3-astra", "name": "GPT-6.3-Astra", "isCustom": false, "isDefault": true, "capabilities": null},
+                {"slug": "gpt-6-astra", "name": "y", "isCustom": false, "capabilities": null},
+                {"slug": "gpt-6-luna", "name": "l", "isCustom": false, "capabilities": null}
+            ]),
+        );
+        apply_catalog(
+            &mut new_cli,
+            catalog(0, &conn_provider::LiveManifest::default()).as_ref(),
+        );
+        assert_eq!(new_cli["models"][0]["isDefault"], true);
+        assert!(new_cli["models"][0].get("isLegacy").is_none());
+        assert!(new_cli.get("updateRequiredModels").is_none());
     }
 
     /// T3 classifies with `ModelCatalog.current`: a manifest the server accepted replaces the
@@ -2110,5 +2186,120 @@ mod tests {
         };
         let (_status, auth, _message) = account_status(&snapshot, None);
         assert_eq!(auth["label"], "Google Cloud Vertex AI");
+    }
+
+    #[test]
+    fn codex_0177_4_catalog_prefers_gpt_6_3_astra_and_labels_persistent() {
+        let models = apply_preferred_default(parse_models(&json!({
+            "data": [
+                {
+                    "model": "gpt-6.3-astra",
+                    "displayName": "GPT-6.3-Astra",
+                    "isDefault": true,
+                    "defaultReasoningEffort": "low",
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "low", "description": ""},
+                        {"reasoningEffort": "high", "description": ""},
+                        {"reasoningEffort": "persistent", "description": ""}
+                    ]
+                },
+                {
+                    "model": "gpt-6-astra",
+                    "displayName": "GPT-6-Astra",
+                    "isDefault": false,
+                    "defaultReasoningEffort": "low",
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "low", "description": ""},
+                        {"reasoningEffort": "medium", "description": ""},
+                        {"reasoningEffort": "high", "description": ""}
+                    ]
+                }
+            ]
+        })));
+        assert_eq!(models[0]["slug"], "gpt-6.3-astra");
+        assert_eq!(models[0]["isDefault"], true);
+        assert!(models[1].get("isDefault").is_none());
+        let effort = &models[0]["capabilities"]["optionDescriptors"][0];
+        assert_eq!(effort["id"], "reasoningEffort");
+        assert_eq!(effort["currentValue"], "low");
+        let persistent = effort["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "persistent")
+            .expect("persistent option");
+        assert_eq!(persistent["label"], "Persistent");
+    }
+
+    #[test]
+    fn preferred_default_fallback_and_custom_models() {
+        // 0.177.1 catalog (no gpt-6.3-astra): T3 prefers gpt-6-astra over Codex isDefault.
+        let v0177_1 = apply_preferred_default(parse_models(&json!({
+            "data": [
+                {
+                    "model": "gpt-6.2-sol",
+                    "displayName": "GPT-6.2-Sol",
+                    "isDefault": true,
+                    "defaultReasoningEffort": "low",
+                    "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": ""}]
+                },
+                {
+                    "model": "gpt-6-astra",
+                    "displayName": "GPT-6-Astra",
+                    "isDefault": false,
+                    "defaultReasoningEffort": "low",
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "low", "description": ""},
+                        {"reasoningEffort": "medium", "description": ""}
+                    ]
+                }
+            ]
+        })));
+        assert!(v0177_1[0].get("isDefault").is_none());
+        assert_eq!(v0177_1[1]["isDefault"], true);
+        assert_eq!(
+            v0177_1[1]["capabilities"]["optionDescriptors"][0]["currentValue"],
+            "medium"
+        );
+
+        // When no preferred family is present, Codex isDefault is preserved.
+        let preserved = apply_preferred_default(vec![
+            json!({"slug": "custom-a", "name": "A", "isCustom": false, "capabilities": null}),
+            json!({"slug": "custom-b", "name": "B", "isCustom": false, "isDefault": true, "capabilities": null}),
+        ]);
+        assert!(preserved[0].get("isDefault").is_none());
+        assert_eq!(preserved[1]["isDefault"], true);
+
+        // When no preferred family and no isDefault marker exist, none is invented.
+        let unmarked = apply_preferred_default(vec![
+            json!({"slug": "custom-a", "name": "A", "isCustom": false, "capabilities": null}),
+        ]);
+        assert!(unmarked[0].get("isDefault").is_none());
+
+        // Custom entries never steal the preferred default or catalog default.
+        let custom = apply_preferred_default(vec![
+            json!({"slug": "gpt-6.3-astra", "name": "Custom", "isCustom": true, "capabilities": null}),
+            json!({"slug": "other-model", "name": "Other", "isCustom": false, "isDefault": true, "capabilities": null}),
+        ]);
+        assert!(custom[0].get("isDefault").is_none());
+        assert_eq!(custom[1]["isDefault"], true);
+
+        let mut catalog_entry = Map::new();
+        catalog_entry.insert("models".into(), Value::Array(custom));
+        let manifest_catalog = json!({
+            "defaultChatModel": "gpt-6.3-astra",
+            "models": [{"slug": "gpt-6.3-astra", "name": "GPT-6.3 Astra", "status": "current"}]
+        });
+        apply_catalog(&mut catalog_entry, Some(&manifest_catalog));
+        assert!(catalog_entry["models"][0].get("isDefault").is_none());
+        assert_eq!(catalog_entry["models"][1]["isDefault"], true);
+
+        // Bedrock family prefix matches gpt-6.3-astra.
+        let bedrock = apply_preferred_default(vec![
+            json!({"slug": "openai.gpt-6.3-astra", "name": "GPT-6.3 Astra", "isCustom": false, "capabilities": null}),
+            json!({"slug": "openai.gpt-6-astra", "name": "GPT-6-Astra", "isCustom": false, "isDefault": true, "capabilities": null}),
+        ]);
+        assert_eq!(bedrock[0]["isDefault"], true);
+        assert!(bedrock[1].get("isDefault").is_none());
     }
 }

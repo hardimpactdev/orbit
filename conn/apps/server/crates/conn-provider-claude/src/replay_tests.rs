@@ -1651,6 +1651,140 @@ fn a_command_finishing_during_the_final_reply_keeps_its_wake() {
     m.begin_continuation(&turn_input(2, &t, "continue", "full-access"), "default");
     assert!(!m.has_pending_background_work());
 }
+
+fn stopped_task() -> Value {
+    json!({"type":"system","subtype":"task_notification","task_id":"old","status":"stopped",
+        "summary":"Background shell command didn't finish before the previous session ended"})
+}
+
+fn empty_task_report() -> Value {
+    json!({"type":"result","subtype":"success","is_error":false,"num_turns":0,
+        "stop_reason":null,"duration_api_ms":0,"origin":{"kind":"task-notification"},"result":""})
+}
+
+fn first_resumed_turn() -> Mapper<FixedEnv> {
+    let mut m = Mapper::new(FixedEnv::default(), SESSION);
+    let mut input = turn_input(1, &provider_thread("resumed"), "hello again", "full-access");
+    input.native_thread_has_turns = Some(true);
+    m.begin_turn(&input, "default");
+    m.new_process_with_ledger(1, None);
+    m
+}
+
+/// SDK 0.3.321 with Claude Code 2.1.337 and 2.1.346, immediate prompt after
+/// a cold resume. The old command has no task_started in this process.
+#[test]
+fn an_empty_task_report_after_queue_ack_waits_for_the_echoed_reply() {
+    for version in ["2.1.337", "2.1.346"] {
+        let mut m = first_resumed_turn();
+        m.set_prompt_uuid("P");
+        for frame in [
+            stopped_task(),
+            json!({"type":"command_lifecycle","state":"queued","command_uuid":"P"}),
+            json!({"type":"system","subtype":"init","session_id":"resumed","claude_code_version":version}),
+            empty_task_report(),
+            json!({"type":"command_lifecycle","state":"started","command_uuid":"P"}),
+            json!({"type":"system","subtype":"init","session_id":"resumed","claude_code_version":version,"user_message_uuid":"P"}),
+            json!({"type":"assistant","parent_tool_use_id":null,"uuid":"a",
+                   "message":{"id":"m","content":[{"type":"text","text":"REPLY_OK"}]}}),
+        ] {
+            let out = m.handle(Inbound::from_value(frame));
+            assert!(m.turn_active(), "{version}: early terminal {out:?}");
+        }
+        let out = m.handle(Inbound::from_value(
+            json!({"type":"result","subtype":"success",
+            "is_error":false,"num_turns":1,"stop_reason":"end_turn","result":"REPLY_OK",
+            "terminal_reason":"completed","user_message_uuid":"P","user_message_uuids":["P"]}),
+        ));
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_))))
+        );
+    }
+}
+
+/// Vary the timing of the recorded empty report. The query can start while
+/// Station has opened the turn but has yet to offer its prompt.
+#[test]
+fn an_empty_task_report_before_prompt_offer_cannot_finish_the_turn() {
+    let mut m = first_resumed_turn();
+    m.handle(Inbound::from_value(stopped_task()));
+    m.handle(Inbound::from_value(
+        json!({"type":"system","subtype":"init","session_id":"resumed"}),
+    ));
+    let out = m.handle(Inbound::from_value(empty_task_report()));
+    assert!(m.turn_active(), "early terminal {out:?}");
+    m.set_prompt_uuid("P");
+    m.handle(Inbound::from_value(
+        json!({"type":"result","subtype":"success",
+        "num_turns":1,"result":"Immediate reply","user_message_uuid":"P"}),
+    ));
+    assert!(!m.turn_active());
+}
+
+/// Synthetic no-echo variant. An empty task report cannot complete a pending
+/// retry. The next ordinary result can still finish the prompt.
+#[test]
+fn an_empty_task_report_without_queue_ack_keeps_the_retry_open() {
+    let mut m = first_resumed_turn();
+    m.set_prompt_uuid("P");
+    m.handle(Inbound::from_value(stopped_task()));
+    m.handle(Inbound::from_value(
+        json!({"type":"system","subtype":"api_retry",
+        "attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":429,"error":"rate_limit"}),
+    ));
+    assert!(m.retry_active());
+    let out = m.handle(Inbound::from_value(empty_task_report()));
+    assert!(m.retry_active(), "premature recovery or terminal {out:?}");
+    m.handle(Inbound::from_value(
+        json!({"type":"assistant","uuid":"a","message":{"id":"m",
+        "content":[{"type":"text","text":"Immediate reply"}]}}),
+    ));
+    assert!(!m.retry_active());
+    assert!(m.turn_active());
+    m.handle(Inbound::from_value(
+        json!({"type":"result","subtype":"success",
+        "num_turns":1,"result":"Immediate reply"}),
+    ));
+    assert!(!m.turn_active());
+}
+
+#[test]
+fn immediate_results_on_resume_still_finish_the_prompt() {
+    let mut echoed = empty_task_report();
+    echoed["user_message_uuid"] = json!("P");
+    let wake = json!({"type":"result","subtype":"success","num_turns":1,
+        "origin":{"kind":"task-notification"},"result":"Wake"});
+    let compact = json!({"type":"result","subtype":"success","num_turns":0,
+        "result":"","local_command":"compact"});
+    let mut failed = empty_task_report();
+    failed["is_error"] = json!(true);
+    let mut nonempty = empty_task_report();
+    nonempty["result"] = json!("Immediate reply");
+    for (child, result) in [
+        (false, compact),
+        (false, echoed),
+        (false, failed),
+        (false, nonempty),
+        (false, wake.clone()),
+        (true, wake),
+    ] {
+        let mut m = first_resumed_turn();
+        m.set_prompt_uuid("P");
+        if child {
+            m.handle(Inbound::from_value(json!({"type":"system","subtype":"task_started",
+                "task_id":"child","task_type":"local_agent","tool_use_id":"tool","is_backgrounded":true})));
+            assert!(m.has_pending_background_work());
+        }
+        let out = m.handle(Inbound::from_value(result.clone()));
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_)))),
+            "child {child}: {result}"
+        );
+    }
+}
+
 /// A resumed CLI first reports a background task its previous process left unfinished: a
 /// synthetic `task-notification` result with no prompt echo, before the prompt's own output.
 /// On a fresh process the echo mode is unknown; the notification still belongs to another
@@ -2048,5 +2182,203 @@ fn claude_5_1_thinking_before_a_tool_call_shows_as_assistant_text() {
             .map(|(_, i)| (i["type"].as_str().unwrap(), i["text"].as_str().unwrap()))
             .collect();
         assert_eq!(shown, expected, "{model}");
+    }
+}
+
+#[test]
+fn an_unmarked_task_result_settles_a_prompt_only_before_echo_support_is_known() {
+    for (acknowledged, echo, settled) in [
+        (false, None, true),
+        (true, None, false),
+        (false, Some("other"), false),
+        (true, Some("prompt"), true),
+    ] {
+        let mut m = Mapper::new(FixedEnv::default(), SESSION);
+        m.begin_turn(
+            &turn_input(1, &provider_thread("queued"), "stop", "full-access"),
+            "default",
+        );
+        m.set_prompt_uuid("prompt");
+        if acknowledged {
+            m.handle(Inbound::from_value(
+                json!({"type":"command_lifecycle","command_uuid":"prompt","state":"started"}),
+            ));
+        }
+        let out = m.handle(Inbound::from_value(json!({
+            "type":"result","subtype":"success","num_turns":1,"result":"Stopped",
+            "origin":{"kind":"task-notification"},"user_message_uuid":echo
+        })));
+        assert_eq!(
+            out.iter()
+                .any(|o| matches!(o, Out::Event(ProviderEvent::TurnTerminal(_)))),
+            settled
+        );
+        assert_eq!(m.turn_active(), !settled);
+    }
+}
+
+fn retrying_mapper() -> Mapper<FixedEnv> {
+    let mut m = Mapper::new(FixedEnv::default(), SESSION);
+    m.begin_turn(
+        &turn_input(1, &provider_thread("retry"), "try", "full-access"),
+        "default",
+    );
+    m.handle(Inbound::from_value(json!({"type":"system","subtype":"api_retry",
+        "attempt":10,"max_retries":10,"retry_delay_ms":500,"error_status":429,"error":"rate_limit"})));
+    assert!(m.retry_active());
+    m
+}
+
+#[test]
+fn a_synthetic_limit_keeps_the_retry_for_the_failed_terminal() {
+    for (message, reset) in [
+        ("API Error: 429", Value::Null),
+        (
+            "API Error: Request rejected (429) · All credentials for model opus are cooling down (reset after 1m)",
+            json!("1970-01-01T00:01:00.000Z"),
+        ),
+    ] {
+        let mut m = retrying_mapper();
+        m.handle(Inbound::from_value(
+            json!({"type":"assistant","uuid":"a","error":"rate_limit",
+            "message":{"id":"m","model":"<synthetic>","content":[{"type":"text","text":message}]}}),
+        ));
+        assert!(m.retry_active());
+        let out = m.handle(Inbound::from_value(
+            json!({"type":"result","subtype":"success",
+            "is_error":true,"terminal_reason":"api_error","api_error_status":429,"result":message}),
+        ));
+        let terminal = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Event(ProviderEvent::TurnTerminal(t)) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(terminal.retry.as_ref().unwrap().attempt, 10);
+        let failure = to_json(terminal.failure.as_ref().unwrap());
+        assert_eq!(failure["class"], "usage_limit");
+        assert_eq!(failure["code"], "api_error_429");
+        assert_eq!(failure.get("resetAt"), Some(&reset));
+    }
+}
+
+#[test]
+fn real_assistant_output_recovers_a_retry_once_and_cancellation_stops_it() {
+    for (frame, expected) in [
+        (
+            json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m","model":"opus"}}}),
+            "completed",
+        ),
+        (
+            json!({"type":"assistant","uuid":"a","message":{"id":"m","model":"opus","content":[]}}),
+            "completed",
+        ),
+        (
+            json!({"type":"result","subtype":"error_during_execution","errors":["cancelled"]}),
+            "cancelled",
+        ),
+    ] {
+        let mut m = retrying_mapper();
+        let mut out = m.handle(Inbound::from_value(frame));
+        assert!(!m.retry_active());
+        if m.turn_active() {
+            out.extend(m.handle(Inbound::from_value(
+                json!({"type":"result","subtype":"success","result":"ok"}),
+            )));
+        }
+        let retries: Vec<_> = out
+            .iter()
+            .filter_map(|o| match o {
+                Out::Event(ProviderEvent::TurnItemUpdated { turn_item }) => {
+                    Some(to_json(turn_item))
+                }
+                _ => None,
+            })
+            .filter(|item| item["retry"].is_object())
+            .collect();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0]["status"], expected);
+        assert_eq!(
+            retries[0]["title"] == "Provider recovered",
+            expected == "completed"
+        );
+    }
+}
+
+#[test]
+fn claude_auth_failure_keeps_cli_and_api_key_guidance_and_preserves_forbidden_detail() {
+    for status in [401, 403] {
+        let mut m = Mapper::new(FixedEnv::default(), SESSION);
+        m.begin_turn(
+            &turn_input(1, &provider_thread("auth"), "hello", "full-access"),
+            "default",
+        );
+        m.handle(Inbound::from_value(
+            json!({"type":"assistant","uuid":"a","error":"authentication_failed",
+            "message":{"id":"m","model":"<synthetic>","content":[]}}),
+        ));
+        let out = m.handle(Inbound::from_value(json!({"type":"result","subtype":"success","is_error":true,
+            "terminal_reason":"api_error","api_error_status":status,"result":"Access denied by organization"})));
+        let failure = out
+            .iter()
+            .find_map(|o| match o {
+                Out::Event(ProviderEvent::TurnTerminal(t)) => t.failure.as_ref().map(to_json),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(failure["code"], format!("api_error_{status}"));
+        let message = failure["message"].as_str().unwrap();
+        if status == 403 {
+            assert_eq!(message, "Access denied by organization");
+        } else {
+            assert!(message.contains("claude auth login") && message.contains("API-key"));
+            assert!(!message.contains("provider's settings"));
+        }
+    }
+}
+
+#[test]
+fn auto_fallback_is_once_per_matching_native_session_on_an_auto_user_turn() {
+    let mut m = Mapper::new(FixedEnv::default(), SESSION);
+    let mut out = Vec::new();
+    for (n, native, runtime, expected) in [
+        (1, "a", "approval-required", 0),
+        (2, "a", "auto", 0),
+        (3, "a", "auto", 1),
+        (4, "a", "auto", 0),
+        (5, "b", "auto", 1),
+        (6, "a", "auto", 0),
+    ] {
+        let input = turn_input(n, &provider_thread(native), "work", runtime);
+        if n == 2 {
+            m.begin_continuation(&input, "auto");
+        } else {
+            m.begin_turn(&input, "auto");
+        }
+        assert!(m.take_auto_fallback("unrelated").is_none());
+        if let Some(fallback) = m.take_auto_fallback(native) {
+            out.push(fallback.notice(None));
+        }
+        assert!(m.take_auto_fallback(native).is_none());
+        assert_eq!(out.len(), expected, "turn {n}");
+        for event in out.drain(..) {
+            let Out::Event(ProviderEvent::TurnItemUpdated { turn_item }) = event else {
+                panic!()
+            };
+            let item = to_json(&turn_item);
+            assert_eq!(item["type"], "system_notice");
+            assert_eq!(item["status"], "completed");
+            assert_eq!(item["message"], item["title"]);
+            assert!(
+                item["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Asking about each action")
+            );
+        }
+        m.handle(Inbound::from_value(
+            json!({"type":"result","subtype":"success","result":"ok"}),
+        ));
     }
 }

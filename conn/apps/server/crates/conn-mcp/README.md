@@ -90,8 +90,9 @@ Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives
 The T3 server registers 87 tools. Context filters: `tool_search` is listed
 only to clients that send `t3-tool-exposure: deferred`; `conn_environment_links`/`conn_environment_unlink` are
 hidden while linked environments are off; `watch_pull_request`/`unwatch_pull_request` are hidden
-from delegated children. Preview, device and panel tools are listed to everyone and fail without
-the capability.
+from delegated children. Only main threads can discover or call Desktop tools. They can
+still discover browser tools when Agent browser access is off. The server checks the
+session’s `preview` capability when a tool tries to control a browser tab.
 
 Served tool definitions are copies of `apps/server`'s, hand-owned since upstream T3 Code
 `05e3674636`; files listed above were generated until then. Each served tool has a unit test.
@@ -162,7 +163,7 @@ server answers a hidden one.
 
 "Rule" is the access rule in `McpToolAccess.ts`. "Named" says which text we send to an agent
 names the tool: **O** the orchestration text (`instructions.txt`, Claude and Codex), **C**
-Claude's own texts (`claude-instructions.txt`), **B** Codex's browser text (sent by default),
+Claude's own texts (`claude-instructions.txt`), **B** Codex's browser text (sent with browser access),
 **D** Codex's device text (sent only with device tools), **P** the pull request text (Claude and
 Codex). `preview_*` in **O** names all 13 preview tools.
 
@@ -216,21 +217,21 @@ Codex). `preview_*` in **O** names all 13 preview tools.
 | `list_scheduled_tasks` | served | reads | | |
 | `delete_scheduled_task` | served | writes | | |
 | `run_scheduled_task_now` | served | writesEnvironment | | |
-| `preview_status` | not served | readsAsCaller | desktop client: previews | O, B |
-| `preview_open` | not served | actsAsCaller | desktop client: previews | O, B |
-| `preview_navigate`, `preview_resize`, `preview_set_appearance`, `preview_act`, `preview_evaluate`, `preview_dialog`, `preview_cdp_endpoint`, `preview_recording_start`, `preview_recording_stop` (9) | not served | actsAsCaller | desktop client: previews | O |
-| `preview_snapshot`, `preview_wait_for` (2) | not served | readsAsCaller | desktop client: previews | O |
-| `conn_preview_list` | not served | readsAsCaller | desktop client: previews | |
-| `conn_preview_close` | not served | actsAsCaller | desktop client: previews | |
+| `preview_status` | served | readsAsCaller | `preview` | O, B |
+| `preview_open` | served | actsAsCaller | `preview` | O, B |
+| `preview_navigate`, `preview_resize`, `preview_set_appearance`, `preview_act`, `preview_evaluate`, `preview_dialog`, `preview_cdp_endpoint`, `preview_recording_start`, `preview_recording_stop` (9) | served | actsAsCaller | `preview` | O |
+| `preview_snapshot`, `preview_wait_for` (2) | served | readsAsCaller | `preview` | O |
+| `conn_preview_list` | served | readsAsCaller | `preview` | |
+| `conn_preview_close` | served | actsAsCaller | `preview` | |
 | `device_list` | served | readsAsCaller | `conn-devices` | D |
 | `device_open` | served | actsAsCaller | `conn-devices` | D |
 | `device_screenshot` | served | readsAsCaller | `conn-devices` | D |
 | `device_close` | served | actsAsCaller | `conn-devices` | |
-| `panel_open` | served | actsAsCaller | desktop client: panels | |
+| `panel_open` | served | actsAsCaller | Desktop panel broker, plus `preview` for `url` or `tabId` | |
 | `database_query` | served | actsAsCaller | desktop client: panels (the database panel) | |
 | `mcp_connect` | not served | actsAsCaller | desktop client: panels (the MCP panel) | |
 | `mcp_call` | not served | actsAsCaller | desktop client: panels (the MCP panel) | |
-| `html_preview` | not served | readsAsCaller | server: HTML renders (`HtmlRender`) | O |
+| `html_preview` | served | readsAsCaller | server-side headless browser | O |
 | `html_render` | served | actsAsCaller | `conn-files::html` publication | O |
 | `annotations_list` | served | readsAsCaller | | |
 | `annotations_claim` | served | actsAsCaller | | |
@@ -418,14 +419,20 @@ Effect decodes `create_threads`' `threads`.
 clients and checks that the caller still owns a live run. Plan mode may pass inline HTML;
 only full-access threads may pass a file path. The files service prepares the page and saves
 its attachment. The result is the normal client render reference and T3's success message.
-No preview capability is advertised. `html_preview` and the browser tools remain unserved.
+`html_preview` runs on the server without the session’s `preview` capability. Delegated
+children can use it and ask their parent to publish with `html_render`.
 
 ## Secret requests and panels
 
-Secret-provider reference answers are not advertised. Browser URLs and tab ids fail with
-`capability_denied`: they need the desktop preview relay and current-tab pinning, which are
-not served. [conn-features](../conn-features/README.md#secret-requests-and-panels) lists the
-secret and panel bounds that differ from T3.
+Secret-provider reference answers are not advertised.
+
+A main thread can use `panel_open` to show Files or the Browser panel with Agent browser
+access off. Passing `url` or `tabId` to the Browser panel requires `preview`. Without it,
+the server returns the [browser refusal](src/preview-unavailable.txt) before sending a
+panel request or contacting a tab. With access, the [desktop relay](../conn-preview/README.md)
+navigates the thread’s tab to `url` or selects the tab named by `tabId`. Either makes that
+tab current for the agent.
+
 `mcp_call` and `mcp_connect` go through the same panel broker, with T3's 90-second action
 timeout.
 
@@ -435,7 +442,7 @@ timeout.
 metadata only. They are hidden from outside clients; saving requires a live calling
 thread, while listing also works after its run ends. Both require the session’s `preview`
 capability, captured from global or project “Agent browser access” at session start.
-`fill_credential` and the site credential RPCs remain unserved until the desktop preview relay exists.
+`fill_credential` also requires `preview` and can fill the current desktop tab through the relay.
 
 `database_query` sends the SQL and connection name to the existing desktop panel broker,
 waits up to 90 seconds, and returns the desktop's result with `shownOn`. The desktop owns

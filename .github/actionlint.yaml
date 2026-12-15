@@ -1,8 +1,11 @@
-# actionlint's runner list predates GitHub's ubuntu-26.04 image, which static-php.yml uses, and
-# GitHub's xcode-27 image (the GA macOS 27 arm64 runner), which every hosted Apple job uses. Both
-# are GitHub-hosted; this list only teaches actionlint the names. The hosted-only rules are
-# tools/ci-plan/test_workflows.py and conn/apps/server/tools/release (HOSTED_LABEL).
+# actionlint's built-in runner list predates GitHub's ubuntu-26.04 image (static-php.yml) and
+# xcode-27 image (the GA macOS 27 arm64 GitHub-hosted runner). Those two are GitHub-hosted.
+# orbit-mini-vm is a dedicated self-hosted Mini VM runner label, allowed only for ci.yml's
+# macos-agent job via its exact reviewed routing expression (never treated as GitHub-hosted).
+# The runner policy rules live in tools/ci-plan/test_workflows.py and
+# conn/apps/server/tools/release/{release-lib.mjs,workflows.test.mjs}.
 self-hosted-runner:
   labels:
     - ubuntu-26.04
     - xcode-27
+    - orbit-mini-vm

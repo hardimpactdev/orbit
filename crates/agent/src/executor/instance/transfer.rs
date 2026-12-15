@@ -559,11 +559,8 @@ pub(super) fn prepare_seed(
     seed: &SeedArchive,
 ) -> Result<(), String> {
     let checkout_mark = format!("/var/lib/{}/workspace-checkout", ctx.roles.prefix);
-    // The source's fleet-wide PHP settings load its own data bridge, which is not part of this runtime.
-    let source_files = [
-        checkout_mark.as_str(),
-        "/etc/orbit/php/conf.d/99-orbit-runtime.ini",
-    ];
+    // The shared ini can also hold application settings. The create path removes only Orbit's stale prepend.
+    let source_files = [checkout_mark.as_str()];
     let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let local = orbit_incus::NodeSystem::new(orbit_incus::DEFAULT_SOCKET, until);
     if let Err(error) = local.prepare_seed(project, name, &seed.sha256, settings(), &source_files) {

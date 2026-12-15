@@ -295,6 +295,10 @@ def match(path: str, pattern: str) -> bool:
         fnmatch.fnmatchcase(part, glob) for part, glob in zip(parts, globs))
 
 
+def conn_chart(path: str) -> bool:
+    return path.startswith("conn/docs/flows/") and path.endswith(".mmd")
+
+
 def under(path: str, folder: str) -> bool:
     return folder in (".", "") or path == folder or path.startswith(folder + "/")
 
@@ -794,6 +798,8 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             hit = True
         if path.startswith("conn/docs/"):
             result.conn_docs = True
+            if conn_chart(path):
+                result.orbit_paths.add(path)  # shared renderer corpus in the docs job
             hit = True
         if any(match(path, pattern) for pattern in CONN_INERT):
             hit = True

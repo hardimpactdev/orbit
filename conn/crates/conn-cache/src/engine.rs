@@ -3244,4 +3244,558 @@ mod tests {
             "incremental_vacuum shrank page_count from {pages_before} to {pages_after}"
         );
     }
+
+    /// Open-thread detail and its open-only `ThreadRecord` fallback retain Station goals across
+    /// between-turn updates, cached reopens, delayed/superseded opens, reconnects, missed updates,
+    /// cold snapshot restores, and history seeks, while cleared goals stay cleared and superseded
+    /// streams cannot resurrect stale goals.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn goal_replay_retains_updates_reopen_recovery_and_guards_stale_streams() {
+        use conn_contract::OrchestrationV2ProviderGoalStatus as GoalStatus;
+        use conn_state::thread_details::ThreadRecord;
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("goal-replay.sqlite3");
+        let fixture = stream("thread_turn_stream.json");
+        let base_snap = fixture[0].clone();
+        let tid = base_snap["projection"]["thread"]["id"]
+            .as_str()
+            .unwrap_or("t1")
+            .to_owned();
+        let active_pt = "provider-thread:codex:t1";
+        let fixed_ts = "2027-01-15T08:00:00.000Z";
+
+        let goal_json = |objective: &str, status: &str| {
+            json!({
+                "objective": objective,
+                "status": status,
+                "tokensUsed": 12,
+                "tokenBudget": null,
+                "timeUsedSeconds": 3,
+            })
+        };
+        let make_pt = |goal: Option<Value>| {
+            let mut row = json!({
+                "id": active_pt,
+                "driver": "codex",
+                "providerInstanceId": "codex",
+                "providerSessionId": "provider-session:t1:run:t1:1",
+                "appThreadId": tid,
+                "ownerNodeId": null,
+                "nativeThreadRef": null,
+                "nativeConversationHeadRef": null,
+                "status": "idle",
+                "firstRunOrdinal": 1,
+                "lastRunOrdinal": 1,
+                "handoffIds": [],
+                "forkedFrom": null,
+                "createdAt": fixed_ts,
+                "updatedAt": fixed_ts,
+            });
+            if let Some(goal) = goal {
+                row["goal"] = goal;
+            }
+            row
+        };
+        let make_snapshot = |seq: i64, goal: Option<Value>| -> Item {
+            let mut snap = base_snap.clone();
+            snap["snapshotSequence"] = json!(seq);
+            snap["projection"]["thread"]["activeProviderThreadId"] = json!(active_pt);
+            snap["projection"]["providerThreads"] = json!([make_pt(goal)]);
+            snap["projection"]["runs"] = json!([]);
+            from_json(snap).unwrap_or_else(|e| panic!("snapshot: {e}"))
+        };
+        let make_pt_event = |seq: i64, goal: Option<Value>| -> Item {
+            from_json(json!({
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": format!("event:{seq}"),
+                    "type": "provider-thread.updated",
+                    "threadId": tid,
+                    "providerInstanceId": "codex",
+                    "occurredAt": fixed_ts,
+                    "payload": make_pt(goal),
+                }
+            }))
+            .unwrap_or_else(|e| panic!("event: {e}"))
+        };
+        let sync_item = || -> Item {
+            from_json(json!({ "kind": "synchronized" })).unwrap_or_else(|e| panic!("sync: {e}"))
+        };
+        let empty_shell = ShellState::default();
+        let open_goal = |e: &Engine| {
+            let state = e.thread(&tid).unwrap_or_else(|| panic!("held thread"));
+            let record = ThreadRecord::resolve(&empty_shell, Some(state), &tid)
+                .unwrap_or_else(|| panic!("open fallback"));
+            assert!(matches!(record, ThreadRecord::Open(_)) && record.listed().is_none());
+            (
+                state.goal().cloned(),
+                state.goal_field().map(|goal| goal.cloned()),
+                record.goal().cloned(),
+                record.goal_field().map(|goal| goal.cloned()),
+            )
+        };
+
+        // 1. Empty cold start -> initial snapshot omitting `goal` (old-snapshot compatible).
+        let mut e = engine(&path, Settings::default()).await;
+        open(&mut e, &tid).await;
+        let g = e.sub_generation[&tid];
+        assert!(e.handle_for(&tid, Some(g), make_snapshot(20, None)));
+        assert!(!e.handle_for(&tid, Some(g), sync_item()));
+        let (sg, sf, rg, rf) = open_goal(&e);
+        assert_eq!(sg, None);
+        assert_eq!(sf, None);
+        assert_eq!(rg, None);
+        assert_eq!(rf, None);
+
+        // 2. Live between-turn lifecycle at fixed timestamps: Alpha -> Beta -> paused -> complete -> clear.
+        for (seq, wire, expected_obj, expected_status, explicit_null) in [
+            (
+                21,
+                Some(goal_json("Alpha", "active")),
+                Some("Alpha"),
+                Some(GoalStatus::Active),
+                false,
+            ),
+            (
+                22,
+                Some(goal_json("Beta", "active")),
+                Some("Beta"),
+                Some(GoalStatus::Active),
+                false,
+            ),
+            (
+                23,
+                Some(goal_json("Beta", "paused")),
+                Some("Beta"),
+                Some(GoalStatus::Paused),
+                false,
+            ),
+            (
+                24,
+                Some(goal_json("Beta", "complete")),
+                Some("Beta"),
+                Some(GoalStatus::Complete),
+                false,
+            ),
+            (25, Some(Value::Null), None, None, true),
+        ] {
+            let g = e.sub_generation[&tid];
+            assert!(
+                e.handle_for(&tid, Some(g), make_pt_event(seq, wire)),
+                "goal update at seq {seq} must signal change"
+            );
+            let (sg, sf, rg, rf) = open_goal(&e);
+            assert_eq!(sg, rg);
+            assert_eq!(sf, rf);
+            assert_eq!(sg.as_ref().map(|x| x.objective.as_str()), expected_obj);
+            assert_eq!(sg.as_ref().map(|x| x.status), expected_status);
+            if explicit_null {
+                assert_eq!(sf, Some(None));
+            }
+        }
+        settle(&e, &tid).await;
+        drop(e);
+
+        // 3. Cached reopen after clear (peek + Engine::open + synchronized-only reconnect): cleared stays cleared.
+        let peeked = peek(&path, "env", Some(&tid))
+            .await
+            .thread
+            .unwrap_or_else(|| panic!("peeked thread"));
+        assert_eq!(peeked.sequence, Some(25));
+        assert_eq!(peeked.goal(), None);
+        assert_eq!(peeked.goal_field(), Some(None));
+
+        let mut e = engine(&path, Settings::default()).await;
+        open(&mut e, &tid).await;
+        assert_eq!(e.source(&tid), Some("device"));
+        let g = e.sub_generation[&tid];
+        assert!(!e.handle_for(&tid, Some(g), sync_item()));
+        let (sg, sf, rg, rf) = open_goal(&e);
+        assert_eq!(sg, None);
+        assert_eq!(sf, Some(None));
+        assert_eq!(rg, None);
+        assert_eq!(rf, Some(None));
+
+        // 4. Snapshot recovery back to paused (23), reopen with obsolete device ticket refused
+        //    and buffered missed clear (25) replayed once the valid ticket finishes.
+        let g = e.sub_generation[&tid];
+        assert!(e.handle_for(
+            &tid,
+            Some(g),
+            make_snapshot(23, Some(goal_json("Beta", "paused"))),
+        ));
+        let (sg, _, rg, _) = open_goal(&e);
+        assert_eq!(sg.as_ref().map(|x| x.objective.as_str()), Some("Beta"));
+        assert_eq!(sg.as_ref().map(|x| x.status), Some(GoalStatus::Paused));
+        assert_eq!(sg, rg);
+        settle(&e, &tid).await;
+        drop(e);
+
+        let mut e = engine(&path, Settings::default()).await;
+        let obsolete = e
+            .open_thread(&tid)
+            .unwrap_or_else(|| panic!("first open"))
+            .await
+            .unwrap_or_else(|err| panic!("first read: {err}"))
+            .unwrap_or_else(|| panic!("first window"));
+        e.close_thread(&tid);
+        let valid = e
+            .open_thread(&tid)
+            .unwrap_or_else(|| panic!("second open"))
+            .await
+            .unwrap_or_else(|err| panic!("second read: {err}"))
+            .unwrap_or_else(|| panic!("second window"));
+        assert!(
+            !e.finish_open(&tid, Some(obsolete)),
+            "obsolete ticket ignored"
+        );
+        let g = e.sub_generation[&tid];
+        // Buffered missed clear + synchronized arrive while the valid device read is pending.
+        assert!(!e.handle_for(&tid, Some(g), make_pt_event(25, Some(Value::Null))));
+        assert!(!e.handle_for(&tid, Some(g), sync_item()));
+        assert!(e.finish_open(&tid, Some(valid)));
+        let (sg, sf, rg, rf) = open_goal(&e);
+        assert_eq!(sg, None);
+        assert_eq!(sf, Some(None));
+        assert_eq!(rg, None);
+        assert_eq!(rf, Some(None));
+
+        // 5. Superseded stream generation cannot resurrect stale Alpha after clear.
+        let old_gen = e.sub_generation[&tid];
+        assert!(e.resubscribe(&tid));
+        let rev_before = e.thread(&tid).unwrap_or_else(|| panic!("held")).revision;
+        assert!(!e.handle_for(
+            &tid,
+            Some(old_gen),
+            make_pt_event(21, Some(goal_json("Alpha", "active"))),
+        ));
+        assert_eq!(
+            e.thread(&tid).unwrap_or_else(|| panic!("held")).revision,
+            rev_before
+        );
+        let (sg, sf, _, _) = open_goal(&e);
+        assert_eq!(sg, None);
+        assert_eq!(sf, Some(None));
+
+        // 6. Valid new Gamma after clear is accepted.
+        let g = e.sub_generation[&tid];
+        assert!(e.handle_for(
+            &tid,
+            Some(g),
+            make_pt_event(26, Some(goal_json("Gamma", "active"))),
+        ));
+        let (sg, _, rg, _) = open_goal(&e);
+        assert_eq!(sg.as_ref().map(|x| x.objective.as_str()), Some("Gamma"));
+        assert_eq!(sg, rg);
+
+        // 7. Delayed latest history page cannot undo seq 27 replacement row omitting `goal`.
+        let page = e
+            .latest(&tid)
+            .unwrap_or_else(|| panic!("latest read"))
+            .await
+            .unwrap_or_else(|err| panic!("latest page: {err}"));
+        assert!(e.handle_for(&tid, Some(g), make_pt_event(27, None)));
+        assert!(e.finish_seek(&tid, page));
+        let (sg, sf, rg, rf) = open_goal(&e);
+        assert_eq!(sg, None);
+        assert_eq!(sf, None);
+        assert_eq!(rg, None);
+        assert_eq!(rf, None);
+        settle(&e, &tid).await;
+        drop(e);
+
+        // 8. Cold restore on a fresh SQLite file recovers paused (23) then clear (25).
+        let cold_path = dir.path().join("cold-goal-replay.sqlite3");
+        let mut cold = engine(&cold_path, Settings::default()).await;
+        open(&mut cold, &tid).await;
+        let cg = cold.sub_generation[&tid];
+        assert!(cold.handle_for(
+            &tid,
+            Some(cg),
+            make_snapshot(23, Some(goal_json("Beta", "paused"))),
+        ));
+        let (sg, _, rg, _) = open_goal(&cold);
+        assert_eq!(sg.as_ref().map(|x| x.objective.as_str()), Some("Beta"));
+        assert_eq!(sg.as_ref().map(|x| x.status), Some(GoalStatus::Paused));
+        assert_eq!(sg, rg);
+        assert!(cold.handle_for(&tid, Some(cg), make_snapshot(25, Some(Value::Null))));
+        let (sg, sf, rg, rf) = open_goal(&cold);
+        assert_eq!(sg, None);
+        assert_eq!(sf, Some(None));
+        assert_eq!(rg, None);
+        assert_eq!(rf, Some(None));
+
+        // 9. Missed-updates catch-up: Alpha (21) -> missed edit -> paused (23), and initial (20) -> full gap -> clear (25).
+        assert!(cold.handle_for(
+            &tid,
+            Some(cg),
+            make_snapshot(21, Some(goal_json("Alpha", "active"))),
+        ));
+        assert!(cold.handle_for(
+            &tid,
+            Some(cg),
+            make_pt_event(23, Some(goal_json("Beta", "paused"))),
+        ));
+        let (sg, _, _, _) = open_goal(&cold);
+        assert_eq!(sg.as_ref().map(|x| x.objective.as_str()), Some("Beta"));
+        assert_eq!(sg.as_ref().map(|x| x.status), Some(GoalStatus::Paused));
+
+        assert!(cold.handle_for(&tid, Some(cg), make_snapshot(20, None)));
+        assert!(cold.handle_for(&tid, Some(cg), make_pt_event(25, Some(Value::Null))));
+        let (sg, sf, _, _) = open_goal(&cold);
+        assert_eq!(sg, None);
+        assert_eq!(sf, Some(None));
+    }
+
+    /// Switching providers between turns clears `activeProviderThreadId`, and subsequent old-row
+    /// background roster cleanup (both release-style same-timestamp and restart-style newer
+    /// timestamp) must never revive the old goal in live state, cached reopen, or open-only
+    /// `ThreadRecord` fallback; genuinely new provider activation promotes only after
+    /// `thread.metadata-updated`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn provider_switch_old_roster_cleanup_preserves_cache_and_reopen_parity() {
+        use conn_contract::OrchestrationV2ProviderGoalStatus as GoalStatus;
+        use conn_state::thread_details::ThreadRecord;
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let fixture = stream("thread_turn_stream.json");
+        let base_snap = fixture[0].clone();
+        let tid = base_snap["projection"]["thread"]["id"]
+            .as_str()
+            .unwrap_or("t1")
+            .to_owned();
+        let fixed_ts = "2027-01-15T08:00:00.000Z";
+        let restart_ts = "2027-01-15T08:05:00.000Z";
+        let claude_pt = "provider-thread:claudeAgent:t1";
+        let codex_pt = "provider-thread:codex:t1";
+        let nonempty_roster = json!([{
+            "taskId": "bg-1",
+            "kind": "command",
+            "command": "npm test -- --watch",
+            "description": "watch",
+            "runId": "run:t1:1",
+            "awaited": true,
+        }]);
+        let beta = json!({
+            "objective": "Beta",
+            "status": "paused",
+            "tokensUsed": 12,
+            "tokenBudget": null,
+            "timeUsedSeconds": 3,
+        });
+        let gamma = json!({
+            "objective": "Gamma",
+            "status": "active",
+            "tokensUsed": 20,
+            "tokenBudget": null,
+            "timeUsedSeconds": 5,
+        });
+        let make_pt = |id: &str,
+                       instance: &str,
+                       status: &str,
+                       goal: Option<Value>,
+                       roster: Value,
+                       updated_at: &str| {
+            let mut row = json!({
+                "id": id,
+                "driver": instance,
+                "providerInstanceId": instance,
+                "providerSessionId": format!("provider-session:{id}"),
+                "appThreadId": tid,
+                "ownerNodeId": null,
+                "nativeThreadRef": null,
+                "nativeConversationHeadRef": null,
+                "status": status,
+                "firstRunOrdinal": 1,
+                "lastRunOrdinal": 1,
+                "handoffIds": [],
+                "forkedFrom": null,
+                "pendingBackgroundTasks": roster,
+                "createdAt": fixed_ts,
+                "updatedAt": updated_at,
+            });
+            if let Some(goal) = goal {
+                row["goal"] = goal;
+            }
+            row
+        };
+        let make_ev = |seq: i64, ty: &str, payload: Value| -> Item {
+            from_json(json!({
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": format!("event:{seq}"),
+                    "type": ty,
+                    "threadId": tid,
+                    "occurredAt": fixed_ts,
+                    "payload": payload,
+                }
+            }))
+            .unwrap_or_else(|e| panic!("event: {e}"))
+        };
+        let sync_item = || -> Item {
+            from_json(json!({ "kind": "synchronized" })).unwrap_or_else(|e| panic!("sync: {e}"))
+        };
+        let empty_shell = ShellState::default();
+
+        for (label, db_name, cleanup_ts) in [
+            ("release-same-ts", "switch-release.sqlite3", fixed_ts),
+            ("restart-new-ts", "switch-restart.sqlite3", restart_ts),
+        ] {
+            let path = dir.path().join(db_name);
+            let mut snap = base_snap.clone();
+            snap["snapshotSequence"] = json!(20);
+            snap["projection"]["thread"]["providerInstanceId"] = json!("claudeAgent");
+            snap["projection"]["thread"]["activeProviderThreadId"] = json!(claude_pt);
+            snap["projection"]["providerThreads"] = json!([make_pt(
+                claude_pt,
+                "claudeAgent",
+                "idle",
+                Some(beta.clone()),
+                nonempty_roster.clone(),
+                fixed_ts,
+            )]);
+            snap["projection"]["runs"] = json!([]);
+
+            let mut e = engine(&path, Settings::default()).await;
+            open(&mut e, &tid).await;
+            let g = e.sub_generation[&tid];
+            assert!(e.handle_for(
+                &tid,
+                Some(g),
+                from_json(snap.clone()).unwrap_or_else(|err| panic!("snap: {err}")),
+            ));
+            assert!(!e.handle_for(&tid, Some(g), sync_item()));
+            assert_eq!(
+                e.thread(&tid)
+                    .unwrap_or_else(|| panic!("held"))
+                    .goal()
+                    .map(|x| x.objective.as_str()),
+                Some("Beta")
+            );
+
+            // Seq 21: between-turns provider switch clears activeProviderThreadId.
+            let mut switched = snap["projection"]["thread"].clone();
+            switched["providerInstanceId"] = json!("codex");
+            switched["activeProviderThreadId"] = Value::Null;
+            switched["updatedAt"] = json!(fixed_ts);
+            assert!(
+                e.handle_for(
+                    &tid,
+                    Some(g),
+                    make_ev(21, "thread.provider-switched", switched.clone()),
+                ),
+                "{label}: provider-switched away from Beta must signal redraw"
+            );
+
+            // Seq 22: old Claude roster cleanup with Beta still set on old row.
+            let cleaned = make_pt(
+                claude_pt,
+                "claudeAgent",
+                "idle",
+                Some(beta.clone()),
+                json!([]),
+                cleanup_ts,
+            );
+            let changed = e.handle_for(
+                &tid,
+                Some(g),
+                make_ev(22, "provider-thread.updated", cleaned),
+            );
+            assert_eq!(changed, cleanup_ts != fixed_ts, "{label}: redraw signal");
+
+            let live_state = e.thread(&tid).unwrap_or_else(|| panic!("held"));
+            let live_open = ThreadRecord::resolve(&empty_shell, Some(live_state), &tid)
+                .unwrap_or_else(|| panic!("open"));
+            assert_eq!(live_state.goal(), None, "{label}: live goal must stay None");
+            assert_eq!(
+                live_open.goal(),
+                None,
+                "{label}: open-only goal must stay None"
+            );
+            assert_eq!(live_open.goal_field(), None);
+            settle(&e, &tid).await;
+            drop(e);
+
+            // Cached peek + reopen + synchronized-only reconnect must agree with live (None).
+            let peeked = peek(&path, "env", Some(&tid))
+                .await
+                .thread
+                .unwrap_or_else(|| panic!("peeked"));
+            assert_eq!(peeked.sequence, Some(22));
+            assert_eq!(peeked.goal(), None, "{label}: peeked goal must stay None");
+            assert_eq!(peeked.goal_field(), None);
+
+            let mut e = engine(&path, Settings::default()).await;
+            open(&mut e, &tid).await;
+            assert_eq!(e.source(&tid), Some("device"));
+            let g = e.sub_generation[&tid];
+            assert!(!e.handle_for(&tid, Some(g), sync_item()));
+            let reopened_state = e.thread(&tid).unwrap_or_else(|| panic!("reopened"));
+            let reopened_open = ThreadRecord::resolve(&empty_shell, Some(reopened_state), &tid)
+                .unwrap_or_else(|| panic!("reopened open"));
+            assert_eq!(reopened_state.goal(), None, "{label}: reopened goal None");
+            assert_eq!(
+                reopened_open.goal(),
+                None,
+                "{label}: reopened open-only None"
+            );
+            assert_eq!(reopened_open.goal_field(), None);
+
+            // Seq 23-24: genuinely new Codex provider row + metadata-updated activation.
+            assert!(e.handle_for(
+                &tid,
+                Some(g),
+                make_ev(
+                    23,
+                    "provider-thread.updated",
+                    make_pt(
+                        codex_pt,
+                        "codex",
+                        "active",
+                        Some(gamma.clone()),
+                        json!([]),
+                        cleanup_ts,
+                    ),
+                ),
+            ));
+            assert_eq!(
+                e.thread(&tid).unwrap_or_else(|| panic!("held")).goal(),
+                None,
+                "{label}: provider-thread.updated alone must not promote Gamma"
+            );
+
+            let mut activated = switched;
+            activated["activeProviderThreadId"] = json!(codex_pt);
+            assert!(
+                e.handle_for(
+                    &tid,
+                    Some(g),
+                    make_ev(24, "thread.metadata-updated", activated)
+                ),
+                "{label}: metadata-updated activating codex_pt with Gamma must signal redraw"
+            );
+            let final_state = e.thread(&tid).unwrap_or_else(|| panic!("final"));
+            let final_open = ThreadRecord::resolve(&empty_shell, Some(final_state), &tid)
+                .unwrap_or_else(|| panic!("final open"));
+            let goal = final_open.goal().unwrap_or_else(|| panic!("Gamma goal"));
+            assert_eq!(goal.objective, "Gamma");
+            assert_eq!(goal.status, GoalStatus::Active);
+            settle(&e, &tid).await;
+            drop(e);
+
+            // Reopen after Codex activation persists Gamma and never old Beta.
+            let peeked_after = peek(&path, "env", Some(&tid))
+                .await
+                .thread
+                .unwrap_or_else(|| panic!("peeked after"));
+            assert_eq!(peeked_after.sequence, Some(24));
+            assert_eq!(
+                peeked_after.goal().map(|x| x.objective.as_str()),
+                Some("Gamma")
+            );
+        }
+    }
 }

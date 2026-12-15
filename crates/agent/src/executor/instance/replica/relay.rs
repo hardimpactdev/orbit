@@ -1,21 +1,24 @@
 //! A short-lived endpoint for exactly one Incus migration. Never bind or reconfigure
 //! core.https_address. An established stream reaches only an upgraded migration websocket.
-use super::{ActionError, invalid, lan_error};
+use super::{ActionError, Ticket, invalid, lan_error};
 use crate::executor::{firewall, roles::Settings};
+use futures::{Sink, SinkExt, Stream, StreamExt};
 use orbit_firewall::policy::LanPeerPort;
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     net::{Ipv4Addr, TcpListener},
     num::NonZeroU16,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
     sync::oneshot,
 };
+use tokio_websockets::{ClientBuilder, Message, WebSocketStream};
 use uuid::Uuid;
 
 struct Session {
@@ -83,6 +86,7 @@ pub(super) fn open(
     secrets: &BTreeMap<String, String>,
     roles: Option<&Settings>,
 ) -> Result<(String, u16), ActionError> {
+    validate_secrets(secrets)?;
     let addr = listener.local_addr().map_err(|_| lan_error())?;
     listener.set_nonblocking(true).map_err(|_| lan_error())?;
     let cert =
@@ -102,9 +106,6 @@ pub(super) fn open(
         .values()
         .map(|secret| format!("GET {operation}/websocket?secret={secret} HTTP/1.1"))
         .collect();
-    if urls.is_empty() || urls.len() != secrets.len() {
-        return Err(invalid());
-    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -226,4 +227,164 @@ async fn serve(
     drop(permit);
     while work.join_next().await.is_some() {}
     Ok(())
+}
+
+// Stopped containers and filesystem volumes have exactly these two channels.
+// Never allow a ticket to supply extra query parameters in an upgrade.
+pub(super) fn validate_secrets(secrets: &BTreeMap<String, String>) -> Result<(), ActionError> {
+    let control = secrets.get("control").ok_or_else(invalid)?;
+    let fs = secrets.get("fs").ok_or_else(invalid)?;
+    if secrets.len() != 2
+        || control == fs
+        || secrets.values().any(|s| {
+            s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn failed() -> ActionError {
+    ActionError::coded(
+        "incus.api_failed",
+        "Could not connect the replica WebSockets.",
+    )
+}
+
+fn timeout() -> ActionError {
+    ActionError::coded("incus.operation_timeout", "Replica relay timed out.")
+}
+
+pub(super) fn bridge(
+    ticket: &Ticket,
+    operation: &str,
+    secrets: &BTreeMap<String, String>,
+    until: Instant,
+) -> Result<(), ActionError> {
+    validate_secrets(secrets)?;
+    // The synchronous executor may already be inside Tokio. Keep all four streams
+    // on one scoped runtime so an error or timeout drops the whole transfer.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("replica-receive".into())
+            .spawn_scoped(scope, || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| failed())?;
+                runtime.block_on(async {
+                    tokio::time::timeout_at(until.into(), connect(ticket, operation, secrets))
+                        .await
+                        .map_err(|_| timeout())?
+                })
+            })
+            .map_err(|_| failed())?
+            .join()
+            .map_err(|_| failed())?
+    })
+}
+
+async fn connect(
+    ticket: &Ticket,
+    operation: &str,
+    secrets: &BTreeMap<String, String>,
+) -> Result<(), ActionError> {
+    let cert =
+        CertificateDer::from_pem_slice(ticket.certificate.as_bytes()).map_err(|_| invalid())?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.clone()).map_err(|_| invalid())?;
+    #[expect(deprecated, reason = "Use the same ring provider as the agent")]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| invalid())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let ip = ticket.plan.source_ip;
+    let mut work = tokio::task::JoinSet::new();
+    tokio::time::timeout(Duration::from_secs(90), async {
+        for channel in ["control", "fs"] {
+            let tcp = tokio::net::TcpStream::connect((ip, ticket.port))
+                .await
+                .map_err(|_| failed())?;
+            tcp.set_nodelay(true).map_err(|_| failed())?;
+            let stream = tls.connect(ip.into(), tcp).await.map_err(|_| {
+                ActionError::coded("incus.api_failed", "Replica relay TLS handshake failed.")
+            })?;
+            if stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                != Some(&cert)
+            {
+                return Err(invalid());
+            }
+            let secret = ticket.secrets.get(channel).ok_or_else(invalid)?;
+            let source = upgrade(stream, &ticket.operation, secret).await?;
+            let unix = UnixStream::connect(orbit_incus::DEFAULT_SOCKET)
+                .await
+                .map_err(|_| failed())?;
+            let target = upgrade(unix, operation, &secrets[channel]).await?;
+            work.spawn(proxy(source, target));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| timeout())??;
+    // A socket close is not proof of success. The caller checks the Incus operation.
+    while let Some(done) = work.join_next().await {
+        done.map_err(|_| failed())?;
+    }
+    Ok(())
+}
+
+async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    operation: &str,
+    secret: &str,
+) -> Result<WebSocketStream<S>, ActionError> {
+    let url = format!("ws://incus{operation}/websocket?secret={secret}");
+    ClientBuilder::new()
+        .uri(&url)
+        .map_err(|_| invalid())?
+        .connect_on(stream)
+        .await
+        .map(|(socket, _)| socket)
+        .map_err(|_| failed())
+}
+
+// Both ends are servers. Reframe and mask as a client in each direction, preserving
+// binary messages and the empty text barriers that delimit filesystem streams.
+async fn proxy(
+    source: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+    target: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+) {
+    let (to_source, from_source) = source.split();
+    let (to_target, from_target) = target.split();
+    tokio::select! {
+        _ = forward(from_source, to_target) => {},
+        _ = forward(from_target, to_source) => {},
+    }
+}
+
+async fn forward(
+    mut from: impl Stream<Item = Result<Message, tokio_websockets::Error>> + Unpin,
+    mut to: impl Sink<Message> + Unpin,
+) {
+    // WebSocket ping and pong are hop-local. A close or I/O error drops the
+    // pair so Incus can settle the operation on the other channel.
+    while let Some(Ok(message)) = from.next().await {
+        if message.is_close() {
+            break;
+        }
+        if (message.is_binary() || message.is_text()) && to.send(message).await.is_err() {
+            break;
+        }
+    }
 }

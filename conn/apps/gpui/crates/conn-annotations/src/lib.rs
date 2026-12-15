@@ -506,7 +506,9 @@ pub fn toggle_annotation_dictation<V: 'static>(
 
 /// Callbacks wired into the floating Annotation Queue popover.
 pub struct QueuePopoverCallbacks {
-    pub on_toggle_annotating: Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>,
+    /// Toggles in-surface annotation creation mode (Device and Files/Mermaid).
+    /// `None` for surfaces that use standalone macOS Annotator (Browser).
+    pub on_toggle_annotating: Option<Rc<dyn Fn(&mut Window, &mut gpui_kit::App)>>,
     pub on_remove_ids: Rc<dyn Fn(Vec<String>, &mut Window, &mut gpui_kit::App)>,
     /// Claim, Release or Complete on one annotation's row.
     pub on_change_claim: Rc<dyn Fn(String, ClaimChange, &mut Window, &mut gpui_kit::App)>,
@@ -530,8 +532,7 @@ pub enum QueuePopoverAnchor {
     LeftOfRail,
 }
 
-/// Conn's `isAnnotationToggleShortcut` (`apps/web/src/annotations/browserAnnotationKeyboard.ts`):
-/// `Cmd/Ctrl+Shift+A`, without Option. The page overlay binds the same chord.
+/// `Cmd/Ctrl+Shift+A`, without Option. Used by diagram annotation mode.
 #[must_use]
 pub fn is_annotation_toggle_shortcut(keystroke: &gpui_kit::Keystroke) -> bool {
     let m = &keystroke.modifiers;
@@ -917,6 +918,11 @@ pub fn render_queue_popover(
     card = card.child(div().w_full().h(px(1.0)).bg(divider));
 
     if !state.project_ready {
+        let message = if callbacks.on_toggle_annotating.is_some() {
+            "Select a thread to view or create project annotations."
+        } else {
+            "Select a thread to view project annotations."
+        };
         card = card.child(
             div()
                 .px(px(18.0))
@@ -924,9 +930,17 @@ pub fn render_queue_popover(
                 .text_size(px(UI_TEXT_PX))
                 .line_height(px(UI_LINE_HEIGHT_PX))
                 .text_color(muted)
-                .child("Select a thread to view or create project annotations."),
+                .child(message),
         );
     } else if state.annotations.is_empty() {
+        let empty_message = if callbacks.on_toggle_annotating.is_some() {
+            format!(
+                "No annotations yet. Turn on Annotate, then click anywhere on the {}.",
+                state.subject.noun(),
+            )
+        } else {
+            "No annotations yet. Use Annotator to capture this page.".to_owned()
+        };
         card = card.child(
             div()
                 .px(px(18.0))
@@ -934,10 +948,7 @@ pub fn render_queue_popover(
                 .text_size(px(UI_TEXT_PX))
                 .line_height(px(UI_LINE_HEIGHT_PX))
                 .text_color(muted)
-                .child(format!(
-                    "No annotations yet. Turn on Annotate, then click anywhere on the {}.",
-                    state.subject.noun(),
-                )),
+                .child(empty_message),
         );
     } else {
         let mut list = v_flex()
@@ -1131,29 +1142,33 @@ pub fn render_queue_popover(
         card = card.child(list);
     }
 
-    // The Annotate switch: the mode. A new pin queues in this thread on its own.
-    let annotate_subline = match state.subject {
-        AnnotationSubject::Page => "Click elements on the page to leave an annotation".to_owned(),
-        AnnotationSubject::Device => "Click the screen to leave an annotation".to_owned(),
-        AnnotationSubject::Diagram => {
-            "Click a step in the diagram to leave an annotation".to_owned()
-        }
-    };
-    card = card.child(div().w_full().h(px(1.0)).bg(divider)).child(
-        v_flex()
-            .id("annotations-queue-switches")
-            .px(px(8.0))
-            .py(px(8.0))
-            .child(annotation_switch_row(
-                "annotate",
-                "Annotate",
-                annotate_subline,
-                state.annotating,
-                state.project_ready,
-                tokens,
-                callbacks.on_toggle_annotating.clone(),
-            )),
-    );
+    if let Some(on_toggle_annotating) = callbacks.on_toggle_annotating {
+        // The Annotate switch: the mode. A new pin queues in this thread on its own.
+        let annotate_subline = match state.subject {
+            AnnotationSubject::Page => {
+                "Click elements on the page to leave an annotation".to_owned()
+            }
+            AnnotationSubject::Device => "Click the screen to leave an annotation".to_owned(),
+            AnnotationSubject::Diagram => {
+                "Click a step in the diagram to leave an annotation".to_owned()
+            }
+        };
+        card = card.child(div().w_full().h(px(1.0)).bg(divider)).child(
+            v_flex()
+                .id("annotations-queue-switches")
+                .px(px(8.0))
+                .py(px(8.0))
+                .child(annotation_switch_row(
+                    "annotate",
+                    "Annotate",
+                    annotate_subline,
+                    state.annotating,
+                    state.project_ready,
+                    tokens,
+                    on_toggle_annotating,
+                )),
+        );
+    }
 
     let positioned = match anchor {
         QueuePopoverAnchor::BelowRight => div().absolute().top(px(38.0)).right(px(0.0)).child(card),

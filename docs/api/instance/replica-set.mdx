@@ -15,9 +15,29 @@ curl -X POST -H 'Content-Type: application/json' \
 
 Both nodes need an active managed Linux `app-dev` role in the same Cluster. The source needs a recorded private LAN address. Both nodes must have a direct Ethernet route to each other. The destination uses its local address for the route to the source. If the destination records a LAN address, it must match. This check leaves Cluster settings unchanged. Nested copies also require the destination to have applied its nested fleet settings.
 
-For each transfer the source agent opens a temporary TLS listener on its LAN address. It tries 16 TCP ports starting at the Incus peer port (normally 8444 through 8459), skipping occupied ports and Caddy listeners. The first port moves up if Caddy reserves it. Only the selected destination can connect, and only for the offered snapshot. Admission closes once the migration websockets connect or after 90 seconds. The agent leaves Incus listener settings untouched.
+For each transfer the source agent opens a temporary TLS listener on its LAN address. It tries 16 TCP ports starting at the Incus peer port (normally 8444 through 8459), skipping occupied ports and Caddy listeners. The first port moves up if Caddy reserves it. Only the selected destination can connect, and only for the offered snapshot. Admission closes once the control and filesystem WebSockets connect or after 90 seconds.
+
+The destination agent verifies the source certificate from the sealed offer and connects each WebSocket to the matching local Incus operation. Both nodes keep their Incus project restrictions and listener settings. The destination needs no inbound port for replication.
 
 When Orbit enforces the firewall it grants temporary access to the destination address. On shared hosts the existing firewall must allow the destination to reach a free port in that range. Simultaneous pulls each need a free port.
+
+## Limit memory on a destination
+
+To run light-duty copies of a 32 GiB Project on a smaller node, set a per-copy ceiling on that node. For example, on a node that already hosts nested Instances, apply a 10 GiB cap before enabling the replica.
+
+```sh
+curl -X PATCH -H 'Content-Type: application/json' \
+  -d '{"nested_memory_cap_gib":10}' \
+  https://gateway.example/api/v1/nodes/dev-2/settings
+curl -X POST -H 'Content-Type: application/json' \
+  -d '{}' https://gateway.example/api/v1/nodes/dev-2/converge
+```
+
+Wait for [convergence](/api/node/converge) and a fresh report of the applied settings. Until then, nested admission can return `409 instance.nested_fleet_unavailable`. Send `null` and converge again to clear the cap.
+
+The destination uses the smaller of the Project's `nested_fleet.memory` (default `12GiB`) and its applied cap for replica admission and each writable nested copy. With no cap it uses the Project request. The limit must be below total host RAM. Unknown RAM, insufficient RAM or insufficient pool space fails admission with `instance.replica_capacity`. A copy from a ready replica checks RAM again. A retry keeps a tighter existing limit. A running copy above the limit must stop before retry. The default, seed and running Instances keep their settings.
+
+The cap covers RAM per copy. Two 10 GiB copies can use 20 GiB of RAM plus up to 24 GiB of swap at the Project's default `12GiB` swap limit, subject to host availability. Allow room for the host and other workloads. Orbit does not reserve this capacity or limit the number of copies.
 
 ## Start a feature Instance
 

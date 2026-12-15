@@ -1,11 +1,14 @@
-// Renderer tests for docs/flow.js. Run from the repository root: node --test docs/flows/render_test.mjs
+// Renderer tests for docs/sequence-diagram.js + docs/flow.js. Run from the repository root:
+//   node --test docs/flows/render_test.mjs
 // The file ends in .mjs so the docs site, which loads every .js file under docs/, leaves it alone.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import '../../tools/sequence-diagram/test/renderer.test.mjs';
 
-const SOURCE = readFileSync(new URL('../flow.js', import.meta.url), 'utf8');
+const BUNDLE = readFileSync(new URL('../sequence-diagram.js', import.meta.url), 'utf8');
+const ADAPTER = readFileSync(new URL('../flow.js', import.meta.url), 'utf8');
 
 // The few DOM calls flow.js makes: enough to mount one chart and read back its SVG and panel.
 function element(tag) {
@@ -25,8 +28,8 @@ function element(tag) {
   return node;
 }
 
-// Renders `src` as the chart placed at `name` and answers its SVG and the step panel.
-function render(src) {
+// Mount a chart with the two scripts in either load order.
+function render(src, scripts = [BUNDLE, ADAPTER]) {
   const at = element('div');
   at.dataset.chart = 'test/chart';
   const window = { orbitFlows: { charts: { 'test/chart': { kind: 'test.chart', src } } } };
@@ -39,7 +42,11 @@ function render(src) {
   class MutationObserver {
     observe() {}
   }
-  vm.runInNewContext(SOURCE, { window, document, MutationObserver });
+  const context = vm.createContext({ window, globalThis: window, document, MutationObserver, TextEncoder });
+  for (const script of scripts) vm.runInContext(script, context);
+  assert.equal(at.children.length, 1);
+  window.orbitMountFlows();
+  assert.equal(at.children.length, 1);
   const [root] = at.children;
   const [, host, panel] = root.children;
   return { svg: host.innerHTML, root, panel };
@@ -67,6 +74,10 @@ test('every supported arrow draws one step', () => {
   A--)N: async reply
 `);
   assert.equal(count(svg, '<g class="step"'), 6);
+  assert.equal(count(svg, 'class="edge"'), 3);
+  assert.equal(count(svg, 'class="edge ret"'), 3);
+  assert.equal(count(svg, 'class="x"'), 2);
+  assert.equal(count(svg, 'class="open"'), 2);
   for (const label of ['call', 'reply', 'failed call', 'failed reply', 'async', 'async reply']) {
     assert.ok(svg.includes(`>${label}</text>`), label);
   }
@@ -132,9 +143,27 @@ test('entities in a label show as their characters', () => {
 test('a lane icon the renderer knows draws a glyph', () => {
   const { svg } = render(`sequenceDiagram
   %% lane GH icon=cloud tone=green
+  %% lane D icon=desktop tone=blue
   participant GH as GitHub
-  Note over GH: Answer
+  participant D as Desktop
+  Note over GH,D: Answer
 `);
   assert.equal(count(svg, 'class="glyph-t"'), 0);
-  assert.equal(count(svg, 'class="glyph"'), 1);
+  assert.equal(count(svg, 'class="glyph"'), 2);
+});
+
+test('the adapter can load first and keeps every error line in the SVG and panel', () => {
+  const src = readFileSync(new URL('realtime/auth.mmd', import.meta.url), 'utf8');
+  const { svg, root, panel } = render(src, [ADAPTER, BUNDLE]);
+  const step = svg.split('<g class="step"').find((s) => s.includes('>Error reply</text>'));
+  assert.match(step, />403 peer\.identity_unknown.*<\/text>.*>422 validation\.failed<\/text>/);
+  const index = step.match(/data-step="(\d+)"/)[1];
+  root.children[1].listeners.click({ target: { closest: () => ({ dataset: { step: index } }) } });
+  assert.match(text(panel), /403 peer\.identity_unknown.*\n422 validation\.failed/);
+});
+
+test('nested calls to the same receiver close in reverse order', () => {
+  const { svg } = render(LANES + 'G->>N: outer\nG->>N: inner\nN-->>G: one\nN-->>G: two');
+  const bars = [...svg.matchAll(/class="act"[^>]*height="(\d+)"/g)];
+  assert.deepEqual(bars.map((bar) => Number(bar[1])), [56, 136]);
 });

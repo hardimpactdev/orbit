@@ -8,8 +8,9 @@ use conn_contract::{
     OrchestrationV2AppThread as AppThread, OrchestrationV2AppThreadLineage as Lineage,
     OrchestrationV2AppThreadLineageRelationshipToParent as Relationship,
     OrchestrationV2PendingRuntimeRequestSummaryKind as RequestKind,
-    OrchestrationV2ShellThreadStatus as ShellStatus, OrchestrationV2TurnItemForkSource,
-    PullRequestState, ThreadLinkedPullRequest, ThreadPullRequestLink,
+    OrchestrationV2ProviderGoal as ProviderGoal, OrchestrationV2ShellThreadStatus as ShellStatus,
+    OrchestrationV2TurnItemForkSource, PullRequestState, ThreadLinkedPullRequest,
+    ThreadPullRequestLink,
 };
 
 use crate::{
@@ -25,13 +26,42 @@ pub fn format_thread_link(environment_id: &str, thread_id: &str) -> String {
     format!("conn://thread/{environment_id}/{thread_id}")
 }
 
+/// An open thread's own record without a shell row, paired with the active provider thread's
+/// retained goal when resolved from a [`ThreadState`].
+#[derive(Clone, Copy, Debug)]
+pub struct OpenThreadRecord<'a> {
+    thread: &'a AppThread,
+    goal: Option<Option<&'a ProviderGoal>>,
+}
+
+impl<'a> OpenThreadRecord<'a> {
+    /// The underlying open thread record.
+    #[must_use]
+    pub fn thread(self) -> &'a AppThread {
+        self.thread
+    }
+
+    /// The active provider thread's current Station goal, when set.
+    #[must_use]
+    pub fn goal(self) -> Option<&'a ProviderGoal> {
+        self.goal.flatten()
+    }
+
+    /// The active provider thread's wire-level goal field: `None` when omitted, `Some(None)`
+    /// when explicitly cleared to `null`, or `Some(Some(goal))` when set.
+    #[must_use]
+    pub fn goal_field(self) -> Option<Option<&'a ProviderGoal>> {
+        self.goal
+    }
+}
+
 /// The thread a details panel describes: its shell row, else the open thread's own record. A
 /// thread can be open without a shell row: an older settled thread the shell leaves out, one
 /// opened from search or a link, or any thread while a new connection's shell has not arrived.
 #[derive(Clone, Copy, Debug)]
 pub enum ThreadRecord<'a> {
     Listed(&'a ThreadShell),
-    Open(&'a AppThread),
+    Open(OpenThreadRecord<'a>),
 }
 
 impl<'a> From<&'a ThreadShell> for ThreadRecord<'a> {
@@ -42,7 +72,7 @@ impl<'a> From<&'a ThreadShell> for ThreadRecord<'a> {
 
 impl<'a> From<&'a AppThread> for ThreadRecord<'a> {
     fn from(thread: &'a AppThread) -> Self {
-        Self::Open(thread)
+        Self::Open(OpenThreadRecord { thread, goal: None })
     }
 }
 
@@ -51,7 +81,7 @@ macro_rules! record_field {
     ($record:expr, $field:ident) => {
         match $record {
             ThreadRecord::Listed(thread) => &thread.$field,
-            ThreadRecord::Open(thread) => &thread.$field,
+            ThreadRecord::Open(open) => &open.thread.$field,
         }
     };
 }
@@ -65,11 +95,12 @@ impl<'a> ThreadRecord<'a> {
         thread_id: &str,
     ) -> Option<Self> {
         shell.find_thread(thread_id).map(Self::Listed).or_else(|| {
-            timeline
-                .filter(|t| t.thread_id == thread_id && !t.deleted)
-                .and_then(ThreadState::thread)
-                .filter(|t| t.id == thread_id)
-                .map(Self::Open)
+            let timeline = timeline.filter(|t| t.thread_id == thread_id && !t.deleted)?;
+            let thread = timeline.thread().filter(|t| t.id == thread_id)?;
+            Some(Self::Open(OpenThreadRecord {
+                thread,
+                goal: timeline.goal_field(),
+            }))
         })
     }
 
@@ -110,6 +141,25 @@ impl<'a> ThreadRecord<'a> {
         match self {
             Self::Listed(thread) => Some(thread),
             Self::Open(_) => None,
+        }
+    }
+
+    /// The thread's current Station goal, when set.
+    ///
+    /// A listed thread reads its authoritative shell row; an open-only thread falls back to its
+    /// active provider thread's retained goal.
+    #[must_use]
+    pub fn goal(self) -> Option<&'a ProviderGoal> {
+        self.goal_field().flatten()
+    }
+
+    /// The wire-level goal field: `None` when omitted, `Some(None)` when explicitly cleared to
+    /// `null`, or `Some(Some(goal))` when set.
+    #[must_use]
+    pub fn goal_field(self) -> Option<Option<&'a ProviderGoal>> {
+        match self {
+            Self::Listed(thread) => thread.goal.as_ref().map(Option::as_ref),
+            Self::Open(open) => open.goal,
         }
     }
 
@@ -1304,5 +1354,425 @@ mod tests {
         assert_eq!(prs.len(), 1);
         assert_eq!(prs[0].line(), "#7");
         assert_eq!(prs[0].host, None);
+    }
+
+    #[test]
+    fn open_only_thread_record_retains_goal_and_preserves_shell_authority() {
+        use crate::{ThreadActivity, ThreadStreamItem, sidebar_rows::has_unseen_completion};
+        use conn_contract::OrchestrationV2ProviderGoalStatus as GoalStatus;
+
+        let frames: Vec<Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/thread_turn_stream.json"))
+                .expect("fixture decodes");
+        let mut snap = frames[0].clone();
+        let tid = snap["projection"]["thread"]["id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let active_pt = "provider-thread:codex:t1";
+        let fixed_ts = "2027-01-15T08:00:00.000Z";
+        let goal_json = |objective: &str, status: &str| {
+            json!({
+                "objective": objective,
+                "status": status,
+                "tokensUsed": 12,
+                "tokenBudget": null,
+                "timeUsedSeconds": 3,
+            })
+        };
+        let make_pt = |goal: Option<Value>| {
+            let mut row = json!({
+                "id": active_pt,
+                "driver": "codex",
+                "providerInstanceId": "codex",
+                "providerSessionId": "provider-session:t1:run:t1:1",
+                "appThreadId": tid,
+                "ownerNodeId": null,
+                "nativeThreadRef": null,
+                "nativeConversationHeadRef": null,
+                "status": "idle",
+                "firstRunOrdinal": 1,
+                "lastRunOrdinal": 1,
+                "handoffIds": [],
+                "forkedFrom": null,
+                "createdAt": fixed_ts,
+                "updatedAt": fixed_ts,
+            });
+            if let Some(goal) = goal {
+                row["goal"] = goal;
+            }
+            row
+        };
+        let pt_event = |seq: i64, goal: Option<Value>| {
+            serde_json::from_value::<ThreadStreamItem>(json!({
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": format!("event:{seq}"),
+                    "type": "provider-thread.updated",
+                    "threadId": tid,
+                    "providerInstanceId": "codex",
+                    "occurredAt": fixed_ts,
+                    "payload": make_pt(goal),
+                }
+            }))
+            .expect("provider-thread.updated decodes")
+        };
+
+        let empty_shell = ShellState::default();
+        let mut timeline = ThreadState::new(&tid);
+        assert!(ThreadRecord::resolve(&empty_shell, Some(&timeline), &tid).is_none());
+
+        // Initial snapshot with omitted goal on providerThreads.
+        snap["snapshotSequence"] = json!(20);
+        snap["projection"]["thread"]["activeProviderThreadId"] = json!(active_pt);
+        snap["projection"]["providerThreads"] = json!([make_pt(None)]);
+        timeline.apply(serde_json::from_value(snap).expect("snapshot decodes"));
+
+        let open = ThreadRecord::resolve(&empty_shell, Some(&timeline), &tid)
+            .expect("open-only fallback resolves");
+        assert!(matches!(open, ThreadRecord::Open(_)) && open.listed().is_none());
+        assert_eq!(open.goal(), None);
+        assert_eq!(open.goal_field(), None);
+
+        // From<&AppThread> remains compatible and carries no invented goal.
+        let bare = ThreadRecord::from(timeline.thread().expect("app thread"));
+        assert!(matches!(bare, ThreadRecord::Open(_)));
+        assert_eq!(bare.goal(), None);
+        assert_eq!(bare.goal_field(), None);
+
+        // Step through Alpha -> Beta -> paused -> complete -> explicit null -> Gamma -> omitted,
+        // verifying open-only fallback and shell/list parity at every stage.
+        let stages: &[(i64, Option<(&str, &str, GoalStatus)>, bool)] = &[
+            (21, Some(("Alpha", "active", GoalStatus::Active)), false),
+            (22, Some(("Beta", "active", GoalStatus::Active)), false),
+            (23, Some(("Beta", "paused", GoalStatus::Paused)), false),
+            (24, Some(("Beta", "complete", GoalStatus::Complete)), false),
+            (25, None, true),
+            (26, Some(("Gamma", "active", GoalStatus::Active)), false),
+            (27, None, false),
+        ];
+        for &(seq, expected_goal, explicit_null) in stages {
+            let wire = match expected_goal {
+                Some((obj, st, _)) => Some(goal_json(obj, st)),
+                None if explicit_null => Some(Value::Null),
+                None => None,
+            };
+            assert!(timeline.apply(pt_event(seq, wire.clone())));
+
+            let open = ThreadRecord::resolve(&empty_shell, Some(&timeline), &tid)
+                .expect("open fallback resolves");
+            let ThreadRecord::Open(open_inner) = open else {
+                panic!("expected open-only fallback at seq {seq}");
+            };
+            assert_eq!(open_inner.thread().id, tid);
+
+            let listed_row = thread(&tid, "p", |row| {
+                if let Some(goal) = &wire {
+                    row["goal"] = goal.clone();
+                } else {
+                    row.as_object_mut().expect("object").remove("goal");
+                }
+            });
+            let shell = ShellState::from_parts(Vec::new(), vec![listed_row], Vec::new(), Some(seq));
+            let listed =
+                ThreadRecord::resolve(&shell, Some(&timeline), &tid).expect("listed resolves");
+            assert!(listed.listed().is_some());
+
+            // Exact parity between Listed and Open fallback, including explicit null vs omission.
+            assert_eq!(open.goal(), listed.goal(), "goal parity at seq {seq}");
+            assert_eq!(
+                open.goal_field(),
+                listed.goal_field(),
+                "wire goal_field parity at seq {seq}"
+            );
+            assert_eq!(open_inner.goal(), open.goal());
+            assert_eq!(open_inner.goal_field(), open.goal_field());
+
+            match expected_goal {
+                Some((obj, _, status)) => {
+                    let g = open.goal().expect("goal present");
+                    assert_eq!(g.objective, obj);
+                    assert_eq!(g.status, status);
+                }
+                None if explicit_null => {
+                    assert_eq!(open.goal(), None);
+                    assert_eq!(open.goal_field(), Some(None));
+                }
+                None => {
+                    assert_eq!(open.goal(), None);
+                    assert_eq!(open.goal_field(), None);
+                }
+            }
+        }
+
+        // Shell authority: when listed shell holds Alpha while open detail is cleared (null),
+        // ThreadRecord::resolve returns Listed and preserves the shell's goal.
+        assert!(timeline.apply(pt_event(28, Some(Value::Null))));
+        assert_eq!(timeline.goal_field(), Some(None));
+        let lagging_shell_row = thread(&tid, "p", |row| {
+            row["goal"] = goal_json("Alpha", "active");
+        });
+        let lagging_shell =
+            ShellState::from_parts(Vec::new(), vec![lagging_shell_row], Vec::new(), Some(21));
+        let authoritative =
+            ThreadRecord::resolve(&lagging_shell, Some(&timeline), &tid).expect("listed resolves");
+        assert!(authoritative.listed().is_some());
+        assert_eq!(
+            authoritative.goal().map(|g| g.objective.as_str()),
+            Some("Alpha")
+        );
+
+        // Independence from attention and unread state: Beta active + guest attention + 1 ms unread
+        // coexist on the listed row without interfering with goal resolution.
+        let attention_row = thread(&tid, "p", |row| {
+            row["status"] = json!("completed");
+            row["latestRunCompletedAt"] = json!("2027-01-15T08:00:00.000Z");
+            row["lastVisitedAt"] = json!("2027-01-15T07:59:59.999Z");
+            row["pendingGuestMessageCount"] = json!(1);
+            row["goal"] = goal_json("Beta", "active");
+        });
+        let attention_shell =
+            ShellState::from_parts(Vec::new(), vec![attention_row], Vec::new(), Some(22));
+        assert_eq!(
+            attention_shell.activity(&tid),
+            ThreadActivity::NeedsAttention
+        );
+        assert!(has_unseen_completion(
+            attention_shell.thread(&tid).expect("shell row")
+        ));
+        assert_eq!(
+            ThreadRecord::resolve(&attention_shell, Some(&timeline), &tid)
+                .expect("listed")
+                .goal()
+                .map(|g| g.objective.as_str()),
+            Some("Beta")
+        );
+
+        // Deleted open timeline cannot resolve as an open-only fallback.
+        timeline.deleted = true;
+        assert!(ThreadRecord::resolve(&empty_shell, Some(&timeline), &tid).is_none());
+    }
+
+    #[test]
+    fn provider_switch_old_roster_cleanup_keeps_open_listed_and_reopened_records_aligned() {
+        use conn_contract::{
+            OrchestrationV2ProviderGoalStatus as GoalStatus,
+            OrchestrationV2ThreadStreamItem as ThreadStreamItem,
+        };
+
+        let frames: Vec<Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/thread_turn_stream.json"))
+                .expect("fixture decodes");
+        let base_snap = frames[0].clone();
+        let tid = base_snap["projection"]["thread"]["id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let fixed_ts = "2027-01-15T08:00:00.000Z";
+        let restart_ts = "2027-01-15T08:05:00.000Z";
+        let claude_pt = "provider-thread:claudeAgent:t1";
+        let codex_pt = "provider-thread:codex:t1";
+        let nonempty_roster = json!([{
+            "taskId": "bg-1",
+            "kind": "command",
+            "command": "npm test -- --watch",
+            "description": "watch",
+            "runId": "run:t1:1",
+            "awaited": true,
+        }]);
+        let beta = json!({
+            "objective": "Beta",
+            "status": "paused",
+            "tokensUsed": 12,
+            "tokenBudget": null,
+            "timeUsedSeconds": 3,
+        });
+        let gamma = json!({
+            "objective": "Gamma",
+            "status": "active",
+            "tokensUsed": 20,
+            "tokenBudget": null,
+            "timeUsedSeconds": 5,
+        });
+        let make_pt = |id: &str,
+                       instance: &str,
+                       status: &str,
+                       goal: Option<Value>,
+                       roster: Value,
+                       updated_at: &str| {
+            let mut row = json!({
+                "id": id,
+                "driver": instance,
+                "providerInstanceId": instance,
+                "providerSessionId": format!("provider-session:{id}"),
+                "appThreadId": tid,
+                "ownerNodeId": null,
+                "nativeThreadRef": null,
+                "nativeConversationHeadRef": null,
+                "status": status,
+                "firstRunOrdinal": 1,
+                "lastRunOrdinal": 1,
+                "handoffIds": [],
+                "forkedFrom": null,
+                "pendingBackgroundTasks": roster,
+                "createdAt": fixed_ts,
+                "updatedAt": updated_at,
+            });
+            if let Some(goal) = goal {
+                row["goal"] = goal;
+            }
+            row
+        };
+        let make_ev = |seq: i64, ty: &str, payload: Value| {
+            serde_json::from_value::<ThreadStreamItem>(json!({
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": format!("event:{seq}"),
+                    "type": ty,
+                    "threadId": tid,
+                    "occurredAt": fixed_ts,
+                    "payload": payload,
+                }
+            }))
+            .expect("event decodes")
+        };
+
+        let empty_shell = ShellState::default();
+        // Station shell rule (`shell.rs:345-351`): `goal: null` when `activeProviderThreadId` is null.
+        let listed_null_shell = ShellState::from_parts(
+            Vec::new(),
+            vec![thread(&tid, "p", |row| {
+                row["providerInstanceId"] = json!("codex");
+                row["activeProviderThreadId"] = Value::Null;
+                row["goal"] = Value::Null;
+            })],
+            Vec::new(),
+            Some(22),
+        );
+
+        for (label, cleanup_ts) in [
+            ("release-same-ts", fixed_ts),
+            ("restart-new-ts", restart_ts),
+        ] {
+            let mut snap = base_snap.clone();
+            snap["snapshotSequence"] = json!(20);
+            snap["projection"]["thread"]["providerInstanceId"] = json!("claudeAgent");
+            snap["projection"]["thread"]["activeProviderThreadId"] = json!(claude_pt);
+            snap["projection"]["providerThreads"] = json!([make_pt(
+                claude_pt,
+                "claudeAgent",
+                "idle",
+                Some(beta.clone()),
+                nonempty_roster.clone(),
+                fixed_ts,
+            )]);
+            snap["projection"]["runs"] = json!([]);
+
+            let mut live = ThreadState::new(&tid);
+            assert!(live.apply(serde_json::from_value(snap.clone()).expect("snap decodes")));
+            let open_before =
+                ThreadRecord::resolve(&empty_shell, Some(&live), &tid).expect("open before");
+            assert_eq!(
+                open_before.goal().map(|g| g.objective.as_str()),
+                Some("Beta")
+            );
+
+            let mut switched = snap["projection"]["thread"].clone();
+            switched["providerInstanceId"] = json!("codex");
+            switched["activeProviderThreadId"] = Value::Null;
+            switched["updatedAt"] = json!(fixed_ts);
+            assert!(live.apply(make_ev(21, "thread.provider-switched", switched.clone())));
+
+            let cleaned_pt = make_pt(
+                claude_pt,
+                "claudeAgent",
+                "idle",
+                Some(beta.clone()),
+                json!([]),
+                cleanup_ts,
+            );
+            let changed = live.apply(make_ev(22, "provider-thread.updated", cleaned_pt.clone()));
+            assert_eq!(
+                changed,
+                cleanup_ts != fixed_ts,
+                "{label}: redraw signal should match whether tracked provider row changed"
+            );
+
+            // Fresh snapshot/reopen of seq 22.
+            let mut resnap = snap.clone();
+            resnap["snapshotSequence"] = json!(22);
+            resnap["projection"]["thread"] = switched.clone();
+            resnap["projection"]["providerThreads"] = json!([cleaned_pt]);
+            let mut reopened = ThreadState::new(&tid);
+            assert!(reopened.apply(serde_json::from_value(resnap).expect("resnap decodes")));
+
+            let open_live = ThreadRecord::resolve(&empty_shell, Some(&live), &tid).expect("open");
+            let open_reopened =
+                ThreadRecord::resolve(&empty_shell, Some(&reopened), &tid).expect("reopened");
+            let listed =
+                ThreadRecord::resolve(&listed_null_shell, Some(&live), &tid).expect("listed");
+            assert!(matches!(open_live, ThreadRecord::Open(_)));
+            assert!(matches!(open_reopened, ThreadRecord::Open(_)));
+            assert!(matches!(listed, ThreadRecord::Listed(_)));
+
+            assert_eq!(
+                open_live.goal(),
+                None,
+                "{label}: open-only must not revive Beta"
+            );
+            assert_eq!(
+                open_reopened.goal(),
+                None,
+                "{label}: reopened must have no goal"
+            );
+            assert_eq!(listed.goal(), None, "{label}: listed shell has no goal");
+            assert_eq!(open_live.goal_field(), open_reopened.goal_field());
+            assert_eq!(open_live.goal_field(), None);
+
+            // New Codex provider activation: provider-thread.updated alone does not promote Gamma;
+            // follow-up thread.metadata-updated activates Codex and aligns open, listed, reopened.
+            let codex_row = make_pt(
+                codex_pt,
+                "codex",
+                "active",
+                Some(gamma.clone()),
+                json!([]),
+                cleanup_ts,
+            );
+            assert!(live.apply(make_ev(23, "provider-thread.updated", codex_row.clone())));
+            assert_eq!(
+                ThreadRecord::resolve(&empty_shell, Some(&live), &tid)
+                    .expect("open pre-activate")
+                    .goal(),
+                None,
+                "{label}: provider-thread.updated alone must not promote Gamma"
+            );
+
+            let mut activated = switched;
+            activated["activeProviderThreadId"] = json!(codex_pt);
+            assert!(live.apply(make_ev(24, "thread.metadata-updated", activated.clone())));
+
+            let listed_gamma_shell = ShellState::from_parts(
+                Vec::new(),
+                vec![thread(&tid, "p", |row| {
+                    row["providerInstanceId"] = json!("codex");
+                    row["activeProviderThreadId"] = json!(codex_pt);
+                    row["goal"] = gamma.clone();
+                })],
+                Vec::new(),
+                Some(24),
+            );
+            let open_after =
+                ThreadRecord::resolve(&empty_shell, Some(&live), &tid).expect("open after");
+            let listed_after = ThreadRecord::resolve(&listed_gamma_shell, Some(&live), &tid)
+                .expect("listed after");
+            assert_eq!(open_after.goal(), listed_after.goal());
+            assert_eq!(open_after.goal_field(), listed_after.goal_field());
+            let g = open_after.goal().expect("Gamma active");
+            assert_eq!(g.objective, "Gamma");
+            assert_eq!(g.status, GoalStatus::Active);
+        }
     }
 }

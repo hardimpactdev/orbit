@@ -369,12 +369,12 @@ impl FilesPanel {
         }
         let entity = cx.entity();
         let callbacks = QueuePopoverCallbacks {
-            on_toggle_annotating: {
+            on_toggle_annotating: Some({
                 let entity = entity.clone();
                 Rc::new(move |window, cx| {
                     entity.update(cx, |this, cx| this.toggle_diagram_annotating(window, cx));
                 })
-            },
+            }),
             on_remove_ids: {
                 let entity = entity.clone();
                 Rc::new(move |ids, _, cx| {
