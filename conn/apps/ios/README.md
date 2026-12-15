@@ -63,4 +63,6 @@ To add one, add its `.symbolset` and list its SF name in `ConnSymbolNames.swift`
 
 The feature inventory, ported from the legacy mobile app: [docs/features.md](docs/features.md).
 
+Automated signing on `nick` and in-place Polar updates: [docs/polar-release.md](docs/polar-release.md) (`scripts/ios_release.py`).
+
 Conn’s superheroicons are distributed under their [MIT license](../gpui/crates/conn-assets/assets/icons/superhero/LICENSE).
