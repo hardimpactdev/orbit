@@ -41,6 +41,7 @@ pub mod nested_fleet;
 pub mod object;
 pub mod pki;
 pub mod production;
+pub mod replica;
 pub mod role_settings;
 pub mod rpc;
 pub mod runtimes;
@@ -410,6 +411,8 @@ pub mod action {
     /// With `mail` (`mailpit`, the default, or `project`), its `mail` phase sets up the container's mail path to the node's
     /// Mailpit and, for `mailpit`, points the stock `.env` mailer line at it.
     pub const INSTANCE_CREATE: &str = "instance.create";
+    /// A step of a sealed, point-to-point development seed migration.
+    pub const INSTANCE_REPLICA: &str = "instance.replica";
     /// Params `{"instance_id", "application", "mail"}`. Sets up or repairs one Instance's use of the node's Mailpit: the
     /// node's Mailpit runs, the container's mail proxies are in place and reach it, and with `mail` `mailpit` the stock
     /// `.env` mailer line points at it. Replaces Orbit's `instance.mail_update`.
@@ -629,6 +632,7 @@ pub mod action {
         DATABASE_WRITE,
         WEBSOCKET_LISTENER,
         INSTANCE_CREATE,
+        INSTANCE_REPLICA,
         INSTANCE_MAILPIT_SETUP,
         INSTANCE_DEPLOY,
         INSTANCE_DESTROY,

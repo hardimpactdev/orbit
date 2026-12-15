@@ -4,6 +4,7 @@ pub mod auto_deploy;
 pub mod deployments;
 pub mod instances;
 pub mod production;
+pub mod replicas;
 pub mod transfer;
 pub use orbit_gateway_processes::operations::processes;
 pub use orbit_gateway_schedules::operations::schedules;

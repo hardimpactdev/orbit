@@ -4253,7 +4253,7 @@
                   },
                   "node": {
                     "type": "string",
-                    "description": "Target node name with an active `app-dev` role.",
+                    "description": "Target node with an active `app-dev` role. Copies on another node require a ready replica in the default\u2019s Cluster.",
                     "example": "app-dev"
                   },
                   "name": {
@@ -18379,6 +18379,186 @@
           }
         },
         "x-orbit-http-only": false
+      }
+    },
+    "/api/v1/instances/{instance}/replicas": {
+      "get": {
+        "operationId": "instance-replica-list",
+        "summary": "List development replicas of a default Instance",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Requires Gateway authority. Returns each destination, its latest Operation, versions and readiness.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One row per configured destination.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "source",
+                          "destination",
+                          "intended_version",
+                          "verified_version",
+                          "readiness",
+                          "operation_id",
+                          "error",
+                          "error_code",
+                          "source_instance_id",
+                          "cluster_id",
+                          "enabled"
+                        ],
+                        "properties": {
+                          "source": {
+                            "type": "string"
+                          },
+                          "destination": {
+                            "type": "string"
+                          },
+                          "intended_version": {
+                            "type": "string"
+                          },
+                          "verified_version": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "readiness": {
+                            "type": "string",
+                            "enum": [
+                              "ready",
+                              "refreshing",
+                              "disabled",
+                              "failed",
+                              "stale"
+                            ]
+                          },
+                          "operation_id": {
+                            "type": "string"
+                          },
+                          "error": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "error_code": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "source_instance_id": {
+                            "type": "integer"
+                          },
+                          "cluster_id": {
+                            "type": "integer"
+                          },
+                          "enabled": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "operationId": "instance-replica-set",
+        "summary": "Enable, retry or disable one development replica",
+        "tags": [
+          "Instances"
+        ],
+        "description": "Requires Gateway authority. Enable a same-Cluster app-dev destination for a verified default seed. Disabling immediately prevents new copies there and preserves existing Instances.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/InstanceId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "destination",
+                  "enabled"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "destination": {
+                    "type": "string",
+                    "description": "Destination Node name."
+                  },
+                  "enabled": {
+                    "type": "boolean",
+                    "description": "Enable or retry replication, or disable new starts."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The instance.replica Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The destination or source is ineligible (instance.replica_ineligible), its nested fleet is unavailable (instance.nested_fleet_unavailable), the default seed is unsettled (instance.default_seed_in_flight), or an Idempotency-Key conflicts (operation.idempotency_conflict).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
       }
     },
     "/api/v1/instances/{instance}/transfer": {

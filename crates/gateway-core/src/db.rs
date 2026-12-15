@@ -29,6 +29,7 @@ pub mod node_settings;
 pub mod pki;
 pub mod processes;
 pub mod projects;
+pub mod replicas;
 pub mod routes;
 pub mod schedules;
 pub mod secrets;
@@ -905,10 +906,26 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         crate::state::AutoDeployWakeReason::OperationFinished
     };
     let seeded = admission_instance(op);
+    let cleanup = matches!(
+        op.kind.as_str(),
+        orbit_proto::action::INSTANCE_REPLICA | crate::operations::kinds::instances::DESTROY
+    ) || crate::operations::kinds::instances::seed_instance(&op.kind, &op.input)
+        .is_some();
+    let deployed =
+        op.kind == crate::operations::kinds::instances::DEPLOY && op.status == Status::Succeeded;
     laravel::db::after_commit(move || async move {
         // The Operation ended: its holds go, and every waiter checks again.
         if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
             state.locks.release(id);
+            if cleanup {
+                state.replica_cleanup.notify_one();
+            }
+            if deployed
+                && let Some(source) = seeded
+                && let Some(refresh) = state.hooks.refresh_replicas
+            {
+                refresh((*state).clone(), source);
+            }
             if let Some(wake) = state.hooks.wake_auto_deploy {
                 for instance in instances {
                     wake(instance, wake_reason).await;

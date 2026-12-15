@@ -305,6 +305,10 @@ pub fn serve(
             crate::api::github::spawn_webhook_catchup((*state).clone());
             laravel::task::spawn(crate::api::github::observe_webhook_events((*state).clone()));
             operations::resume(&state).await?;
+            // Only after resume has restored the seed holds of every running copy.
+            laravel::task::spawn(orbit_gateway_instances::operations::replicas::recover(
+                (*state).clone(),
+            ));
             let deploys = (*state).clone();
             let wake = app.resolve::<AutoDeployWake>().await?;
             laravel::task::spawn(async move {
@@ -393,6 +397,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
                 }
             })
         }),
+        refresh_replicas: Some(orbit_gateway_instances::api::instances::replicas::refresh),
         wake_auto_deploy: Some(|id, reason| {
             Box::pin(async move {
                 if let Ok(wake) = laravel::container::resolve::<AutoDeployWake>().await {
@@ -764,6 +769,9 @@ mod tests {
             "DROP TRIGGER instances_update_removing_node".to_owned(),
             "ALTER TABLE instances DROP COLUMN worker_node".to_owned(),
             "ALTER TABLE instances DROP COLUMN metrics".to_owned(),
+            "DROP TABLE instance_replica_resources".to_owned(),
+            "DROP TABLE instance_replicas".to_owned(),
+            "ALTER TABLE instances DROP COLUMN seed_revision".to_owned(),
             "CREATE TRIGGER nodes_delete_instances BEFORE DELETE ON nodes
                 WHEN EXISTS (SELECT 1 FROM instances WHERE node = OLD.name)
                 BEGIN SELECT RAISE(ABORT, 'node.has_instances'); END"

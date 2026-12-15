@@ -733,6 +733,8 @@ pub fn list(ctx: &Context) -> Result<Report, String> {
 
 /// Loads the persisted policy and rules before connecting to NATS.
 pub fn restore(roles: &roles::Settings) -> Result<(), String> {
+    // Replica relays are process-owned. Their sockets cannot survive an agent restart.
+    remove_lan_peers_with_prefix(roles, "replica:")?;
     let changed = HostFirewall::system(roles).restore_with(probe_mode, || {
         if !super::processes::egress::descriptor(roles)
             .try_exists()
@@ -1052,6 +1054,15 @@ pub(crate) mod tests {
         );
         assert!(has_peer_rule());
         assert!(host.lan_peers_path().exists());
+
+        // Agent restart invalidates both temporary receivers but leaves the independent peer.
+        host.set_lan_peer("replica:first", Some(peer)).unwrap();
+        host.set_lan_peer("replica:second", Some(peer)).unwrap();
+        assert_eq!(host.remove_lan_peers_with_prefix("replica:").unwrap(), 2);
+        assert_eq!(host.remove_lan_peers_with_prefix("replica:").unwrap(), 0);
+        let remaining = host.lan_peers().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining["incus-peer:worker-1"], peer);
 
         // A later firewall converge reloads lan_peers.json and retains the rule.
         host.configure(None, || None).unwrap();

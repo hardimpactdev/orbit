@@ -92,6 +92,11 @@ sequenceDiagram
       %%> Result:
       %%> - in one transaction, updates `seed_snapshot` and `seed_commit`, applies planned Process specs (`active` with observed `runtime_status`), and deletes removed Project-process copies (even when `deployed` is `false`); marks `instance.deploy` `succeeded`; a nested default's result also carries the agent's `fleet` answer
       %%> - once the Operation's holds are released, sends enabled extensions the typed signal that copy admission may have reopened (the tasks extension rechecks waiting task starts)
+      opt Enabled development replicas
+        G->>D: Invalidate earlier generations with the seed update
+        G->>N: After success start one independent instance.replica per destination
+        %%> A failed destination blocks only new copies there. See instance:replica:set.
+      end
     else deploy fails or times out
       G->>D: Mark Operation failed<br/>previous seed and records stay
       %%> Result:

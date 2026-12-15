@@ -291,10 +291,13 @@ impl Inner {
     /// A copy's inner volume: `inner-<default>/<snapshot>` copied as this Instance's own. A volume an earlier run left
     /// without its container goes first, so the copy is always of this seed. Refuses a seed whose volume half is gone.
     pub fn copy_from(&self, default_id: u64, snapshot: &str) -> Result<(), ActionError> {
+        self.copy_snapshot(&nested_fleet::volume(default_id), snapshot)
+    }
+
+    pub fn copy_snapshot(&self, source: &str, snapshot: &str) -> Result<(), ActionError> {
         let local = Local::default();
-        let source = nested_fleet::volume(default_id);
         let halves = local
-            .volume_snapshot_list(&self.project, &self.pool, &source, deadline(60))
+            .volume_snapshot_list(&self.project, &self.pool, source, deadline(60))
             .map_err(|f| {
                 ActionError::coded(UNPAIRED, format_args!("{source}: {}", incus_error(f)))
             })?;
