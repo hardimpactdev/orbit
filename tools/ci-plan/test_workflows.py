@@ -30,7 +30,7 @@ RUST_HOSTED_RUNS_ON = "${{ github.event.repository.private && 'ubuntu-24.04-8cor
 MACOS_AGENT_MINI_VM_RUNS_ON = (
     "${{ vars.ORBIT_MINI_VM_ENABLED == 'true'"
     " && github.repository == 'hardimpactdev/orbit'"
-    " && github.actor != ''"
+    " && ((github.actor != ''"
     " && !endsWith(github.actor, '[bot]')"
     " && github.triggering_actor != ''"
     " && !endsWith(github.triggering_actor, '[bot]')"
@@ -46,7 +46,18 @@ MACOS_AGENT_MINI_VM_RUNS_ON = (
     " || github.event.pull_request.author_association == 'COLLABORATOR'"
     " || (github.event.pull_request.user.id == 18613261"
     " && github.actor_id == '18613261'"
-    " && github.triggering_actor == github.actor))))"
+    " && github.triggering_actor == github.actor)))))"
+    " || (github.event_name == 'pull_request'"
+    " && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'"
+    " && github.event.pull_request.user.type == 'Bot'"
+    " && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'"
+    " && github.event.pull_request.user.id == 331678173"
+    " && github.actor == 'orbit-nckrtl[bot]'"
+    " && github.actor_id == '331678173'"
+    " && github.triggering_actor == 'orbit-nckrtl[bot]'"
+    " && github.event.sender.type == 'Bot'"
+    " && github.event.sender.login == 'orbit-nckrtl[bot]'"
+    " && github.event.sender.id == 331678173))"
     " && 'orbit-mini-vm' || 'xcode-27' }}"
 )
 
@@ -424,7 +435,28 @@ class WorkflowTests(unittest.TestCase):
             MACOS_AGENT_MINI_VM_RUNS_ON.replace(
                 "&& github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' ",
                 "",
+                1,
             ),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace(
+                "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
+                "|| (github.event_name == 'pull_request' && github.event.pull_request.user.type == 'Bot'",
+            ),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace(
+                "|| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
+                "|| ((github.event_name == 'pull_request' || github.event_name == 'push') && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot'",
+            ),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.pull_request.user.type == 'Bot' ", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.pull_request.user.login == 'orbit-nckrtl[bot]' ", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.pull_request.user.id == 331678173 ", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.actor == 'orbit-nckrtl[bot]' ", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.actor_id == '331678173' ", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.triggering_actor == 'orbit-nckrtl[bot]' ", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.sender.type == 'Bot' ", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("&& github.event.sender.login == 'orbit-nckrtl[bot]' ", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace(" && github.event.sender.id == 331678173", ""),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("331678173", "5011494"),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("331678173", "164772419"),
+            MACOS_AGENT_MINI_VM_RUNS_ON.replace("orbit-nckrtl[bot]", "dependabot[bot]"),
             MACOS_AGENT_MINI_VM_RUNS_ON.replace("github.event_name == 'push'",
                                                 "(github.event_name == 'push' || github.event_name == 'merge_group')"),
             MACOS_AGENT_MINI_VM_RUNS_ON.replace("github.event_name == 'push'",
@@ -464,6 +496,22 @@ class WorkflowTests(unittest.TestCase):
             "github.event.pull_request.user.id": 18613261,
             "github.event.pull_request.author_association": "CONTRIBUTOR",
         }
+        official_app_bot_pr = {
+            "vars.ORBIT_MINI_VM_ENABLED": "true",
+            "github.repository": "hardimpactdev/orbit",
+            "github.event_name": "pull_request",
+            "github.actor": "orbit-nckrtl[bot]",
+            "github.actor_id": "331678173",
+            "github.triggering_actor": "orbit-nckrtl[bot]",
+            "github.event.sender.type": "Bot",
+            "github.event.sender.login": "orbit-nckrtl[bot]",
+            "github.event.sender.id": 331678173,
+            "github.event.pull_request.head.repo.full_name": "hardimpactdev/orbit",
+            "github.event.pull_request.user.type": "Bot",
+            "github.event.pull_request.user.login": "orbit-nckrtl[bot]",
+            "github.event.pull_request.user.id": 331678173,
+            "github.event.pull_request.author_association": "CONTRIBUTOR",
+        }
         push_base = {
             "vars.ORBIT_MINI_VM_ENABLED": "true",
             "github.repository": "hardimpactdev/orbit",
@@ -491,6 +539,28 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(
             str(eval_github_expression(expr, verified_id_pr | {"github.triggering_actor": "VERIFIED-HUMAN"})),
+            "orbit-mini-vm",
+        )
+        for association in ("CONTRIBUTOR", "NONE", "FIRST_TIME_CONTRIBUTOR"):
+            ctx = official_app_bot_pr | {"github.event.pull_request.author_association": association}
+            self.assertEqual(str(eval_github_expression(expr, ctx)), "orbit-mini-vm", f"official app bot {association}")
+        self.assertEqual(
+            str(eval_github_expression(
+                expr,
+                {k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.author_association"},
+            )),
+            "orbit-mini-vm",
+        )
+        self.assertEqual(
+            str(eval_github_expression(
+                expr,
+                official_app_bot_pr | {
+                    "github.actor": "ORBIT-NCKRTL[BOT]",
+                    "github.triggering_actor": "Orbit-Nckrtl[bot]",
+                    "github.event.sender.login": "ORBIT-NCKRTL[BOT]",
+                    "github.event.pull_request.user.login": "Orbit-Nckrtl[bot]",
+                },
+            )),
             "orbit-mini-vm",
         )
         self.assertEqual(str(eval_github_expression(expr, push_base)), "orbit-mini-vm")
@@ -606,19 +676,162 @@ class WorkflowTests(unittest.TestCase):
             ("missing user.type", {k: v for k, v in pr_base.items() if k != "github.event.pull_request.user.type"}),
             ("missing user.login", {k: v for k, v in pr_base.items() if k != "github.event.pull_request.user.login"}),
             ("missing ref on push", {k: v for k, v in push_base.items() if k != "github.ref"}),
+            ("official app bot flag false", official_app_bot_pr | {"vars.ORBIT_MINI_VM_ENABLED": "false"}),
+            ("official app bot flag empty", official_app_bot_pr | {"vars.ORBIT_MINI_VM_ENABLED": ""}),
+            ("official app bot flag 1", official_app_bot_pr | {"vars.ORBIT_MINI_VM_ENABLED": "1"}),
+            ("official app bot flag missing", {k: v for k, v in official_app_bot_pr.items() if k != "vars.ORBIT_MINI_VM_ENABLED"}),
+            ("official app bot alternate repo", official_app_bot_pr | {
+                "github.repository": "other-org/orbit",
+                "github.event.pull_request.head.repo.full_name": "other-org/orbit",
+            }),
+            ("official app bot fork PR", official_app_bot_pr | {
+                "github.event.pull_request.head.repo.full_name": "outsider/orbit",
+            }),
+            ("official app bot missing head repo", {
+                k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.head.repo.full_name"
+            }),
+            ("official app bot push to main", push_base | {
+                "github.actor": "orbit-nckrtl[bot]",
+                "github.actor_id": "331678173",
+                "github.triggering_actor": "orbit-nckrtl[bot]",
+                "github.event.sender.type": "Bot",
+                "github.event.sender.login": "orbit-nckrtl[bot]",
+                "github.event.sender.id": 331678173,
+            }),
+            ("official app bot merge_group", official_app_bot_pr | {
+                "github.event_name": "merge_group",
+                "github.ref": "refs/heads/gh-readonly-queue/main/pr-153",
+            }),
+            ("official app bot workflow_dispatch", official_app_bot_pr | {"github.event_name": "workflow_dispatch"}),
+            ("official app bot pull_request_target", official_app_bot_pr | {"github.event_name": "pull_request_target"}),
+            ("official app bot schedule", official_app_bot_pr | {"github.event_name": "schedule"}),
+            ("impersonator human named orbit-nckrtl", official_app_bot_pr | {
+                "github.actor": "orbit-nckrtl",
+                "github.actor_id": "99999999",
+                "github.triggering_actor": "orbit-nckrtl",
+                "github.event.sender.type": "User",
+                "github.event.sender.login": "orbit-nckrtl",
+                "github.event.sender.id": 99999999,
+                "github.event.pull_request.user.type": "User",
+                "github.event.pull_request.user.login": "orbit-nckrtl",
+                "github.event.pull_request.user.id": 99999999,
+            }),
+            ("impersonator App ID 5011494 instead of bot user ID", official_app_bot_pr | {
+                "github.actor_id": "5011494",
+                "github.event.sender.id": 5011494,
+                "github.event.pull_request.user.id": 5011494,
+            }),
+            ("impersonator installation ID 164772419 instead of bot user ID", official_app_bot_pr | {
+                "github.actor_id": "164772419",
+                "github.event.sender.id": 164772419,
+                "github.event.pull_request.user.id": 164772419,
+            }),
+            ("impersonator bot login with wrong PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 331678174}),
+            ("impersonator bot login with missing PR user.id", {
+                k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.user.id"
+            }),
+            ("impersonator bot login with zero PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 0}),
+            ("impersonator bot login with wrong actor_id", official_app_bot_pr | {"github.actor_id": "331678174"}),
+            ("impersonator bot login with leading-zero actor_id", official_app_bot_pr | {"github.actor_id": "0331678173"}),
+            ("impersonator bot login with empty actor_id", official_app_bot_pr | {"github.actor_id": ""}),
+            ("impersonator bot login with missing actor_id", {
+                k: v for k, v in official_app_bot_pr.items() if k != "github.actor_id"
+            }),
+            ("impersonator bot login with wrong sender.id", official_app_bot_pr | {"github.event.sender.id": 331678174}),
+            ("impersonator bot login with missing sender.id", {
+                k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.id"
+            }),
+            ("impersonator bot ID with User PR user.type", official_app_bot_pr | {"github.event.pull_request.user.type": "User"}),
+            ("impersonator bot ID with missing PR user.type", {
+                k: v for k, v in official_app_bot_pr.items() if k != "github.event.pull_request.user.type"
+            }),
+            ("impersonator bot ID with User sender.type", official_app_bot_pr | {"github.event.sender.type": "User"}),
+            ("impersonator bot ID with missing sender.type", {
+                k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.type"
+            }),
+            ("impersonator bot ID with wrong PR user.login", official_app_bot_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
+            ("impersonator bot ID with wrong actor", official_app_bot_pr | {"github.actor": "dependabot[bot]"}),
+            ("impersonator bot ID with wrong sender.login", official_app_bot_pr | {"github.event.sender.login": "dependabot[bot]"}),
+            ("other bot renovate[bot] PR", official_app_bot_pr | {
+                "github.actor": "renovate[bot]",
+                "github.actor_id": "29139614",
+                "github.triggering_actor": "renovate[bot]",
+                "github.event.sender.login": "renovate[bot]",
+                "github.event.sender.id": 29139614,
+                "github.event.pull_request.user.login": "renovate[bot]",
+                "github.event.pull_request.user.id": 29139614,
+            }),
+            ("other bot orbit-other[bot] PR", official_app_bot_pr | {
+                "github.actor": "orbit-other[bot]",
+                "github.actor_id": "331678999",
+                "github.triggering_actor": "orbit-other[bot]",
+                "github.event.sender.login": "orbit-other[bot]",
+                "github.event.sender.id": 331678999,
+                "github.event.pull_request.user.login": "orbit-other[bot]",
+                "github.event.pull_request.user.id": 331678999,
+            }),
+            ("mismatched trigger: human re-running official app bot PR", official_app_bot_pr | {
+                "github.triggering_actor": "nckrtl",
+            }),
+            ("mismatched trigger: other bot re-running official app bot PR", official_app_bot_pr | {
+                "github.triggering_actor": "github-actions[bot]",
+            }),
+            ("mismatched trigger: missing triggering_actor on official app bot PR", {
+                k: v for k, v in official_app_bot_pr.items() if k != "github.triggering_actor"
+            }),
+            ("mismatched trigger: human acting on official app bot PR", official_app_bot_pr | {
+                "github.actor": "nckrtl",
+                "github.actor_id": "18613261",
+                "github.triggering_actor": "nckrtl",
+                "github.event.sender.type": "User",
+                "github.event.sender.login": "nckrtl",
+                "github.event.sender.id": 18613261,
+            }),
+            ("mismatched trigger: official app bot acting on OWNER human PR", pr_base | {
+                "github.actor": "orbit-nckrtl[bot]",
+                "github.actor_id": "331678173",
+                "github.triggering_actor": "orbit-nckrtl[bot]",
+                "github.event.sender.type": "Bot",
+                "github.event.sender.login": "orbit-nckrtl[bot]",
+                "github.event.sender.id": 331678173,
+            }),
+            ("mismatched trigger: official app bot acting on verified human PR", verified_id_pr | {
+                "github.actor": "orbit-nckrtl[bot]",
+                "github.actor_id": "331678173",
+                "github.triggering_actor": "orbit-nckrtl[bot]",
+                "github.event.sender.type": "Bot",
+                "github.event.sender.login": "orbit-nckrtl[bot]",
+                "github.event.sender.id": 331678173,
+            }),
+            ("mismatched trigger: official app bot acting on dependabot PR", official_app_bot_pr | {
+                "github.event.pull_request.user.login": "dependabot[bot]",
+                "github.event.pull_request.user.id": 49699333,
+            }),
+            ("mismatched trigger: human sender on official app bot PR", official_app_bot_pr | {
+                "github.event.sender.type": "User",
+                "github.event.sender.login": "nckrtl",
+                "github.event.sender.id": 18613261,
+            }),
             ("empty metadata", {}),
         ]
         for label, ctx in negatives:
             with self.subTest(label):
                 self.assertEqual(str(eval_github_expression(expr, ctx)), "xcode-27", label)
 
-        # Boolean-only account_match diagnostic agrees with the verified-account guard.
+        # Boolean-only account_match and app_bot_match diagnostics agree with their guards.
         env_step = self.jobs["macos-agent"]["steps"][0]
         account_match_expr = env_step["env"]["ROUTE_PR_ACCOUNT_MATCH"]
+        app_bot_match_expr = env_step["env"]["ROUTE_PR_APP_BOT_MATCH"]
         self.assertIn("account_match=${ROUTE_PR_ACCOUNT_MATCH:-unset}", env_step["run"])
+        self.assertIn("app_bot_match=${ROUTE_PR_APP_BOT_MATCH:-unset}", env_step["run"])
+        for env_key, env_expr in env_step["env"].items():
+            self.assertTrue(env_key.startswith("ROUTE_"), env_key)
+            for sample in (pr_base, verified_id_pr, official_app_bot_pr, push_base, {}):
+                self.assertIsInstance(eval_github_expression(env_expr, sample), bool, (env_key, sample))
         self.assertIs(eval_github_expression(account_match_expr, verified_id_pr), True)
         for label, ctx in (
             ("non-exception PR", pr_base),
+            ("official app bot PR", official_app_bot_pr),
             ("wrong PR author id", verified_id_pr | {"github.event.pull_request.user.id": 18613262}),
             ("absent PR author id", {k: v for k, v in verified_id_pr.items() if k != "github.event.pull_request.user.id"}),
             ("wrong actor_id", verified_id_pr | {"github.actor_id": "18613262"}),
@@ -629,6 +842,37 @@ class WorkflowTests(unittest.TestCase):
         ):
             with self.subTest(diagnostic=label):
                 self.assertIs(eval_github_expression(account_match_expr, ctx), False, label)
+
+        self.assertIs(eval_github_expression(app_bot_match_expr, official_app_bot_pr), True)
+        for label, ctx in (
+            ("human OWNER PR", pr_base),
+            ("verified human PR", verified_id_pr),
+            ("App ID 5011494", official_app_bot_pr | {
+                "github.actor_id": "5011494",
+                "github.event.sender.id": 5011494,
+                "github.event.pull_request.user.id": 5011494,
+            }),
+            ("installation ID 164772419", official_app_bot_pr | {
+                "github.actor_id": "164772419",
+                "github.event.sender.id": 164772419,
+                "github.event.pull_request.user.id": 164772419,
+            }),
+            ("wrong PR user.id", official_app_bot_pr | {"github.event.pull_request.user.id": 331678174}),
+            ("wrong PR user.type", official_app_bot_pr | {"github.event.pull_request.user.type": "User"}),
+            ("wrong PR user.login", official_app_bot_pr | {"github.event.pull_request.user.login": "dependabot[bot]"}),
+            ("wrong actor", official_app_bot_pr | {"github.actor": "dependabot[bot]"}),
+            ("wrong actor_id", official_app_bot_pr | {"github.actor_id": "331678174"}),
+            ("leading-zero actor_id", official_app_bot_pr | {"github.actor_id": "0331678173"}),
+            ("mismatched triggering_actor", official_app_bot_pr | {"github.triggering_actor": "nckrtl"}),
+            ("wrong sender.type", official_app_bot_pr | {"github.event.sender.type": "User"}),
+            ("wrong sender.login", official_app_bot_pr | {"github.event.sender.login": "dependabot[bot]"}),
+            ("wrong sender.id", official_app_bot_pr | {"github.event.sender.id": 331678174}),
+            ("missing sender.id", {k: v for k, v in official_app_bot_pr.items() if k != "github.event.sender.id"}),
+            ("push event", push_base),
+            ("empty metadata", {}),
+        ):
+            with self.subTest(app_bot_diagnostic=label):
+                self.assertIs(eval_github_expression(app_bot_match_expr, ctx), False, label)
 
     def test_macos_agent_job_invariants_clt_toolchain_isolation_and_nonzero_tests(self):
         job = self.jobs["macos-agent"]

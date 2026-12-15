@@ -2,6 +2,7 @@
 //! local Unix-socket IPC for `Orbit.app`, NATS nkey auth, and JetStream KV presence & state.
 
 mod ai_forwarder;
+pub(crate) mod app_sign;
 pub mod config;
 pub mod host;
 pub mod ipc;
@@ -568,12 +569,21 @@ async fn serve(
         }
     }));
 
+    let journal = crate::journal::Journal::open(&nats::journal_dir(&state_dir))
+        .with_context(|| format!("open macOS order journal in {state_dir}"))?;
+    let in_flight = nats::InFlight::default();
+
     let _rpc_loop = AbortOnDrop(tokio::spawn({
         let client = client.clone();
         let prefix = subject_prefix.clone();
         let node = node.clone();
         let seal = Arc::clone(&seal);
-        let handler = Arc::new(nats::MacRpcHandler::new(Arc::clone(&ctx), relay));
+        let handler = Arc::new(nats::MacRpcHandler::new(
+            Arc::clone(&ctx),
+            relay,
+            journal.clone(),
+            in_flight.clone(),
+        ));
         async move {
             loop {
                 if let Err(err) = rpc::serve(
@@ -620,7 +630,6 @@ async fn serve(
         let ctx = Arc::clone(&ctx);
         let changed = Arc::clone(&changed);
         let node_removed = Arc::clone(&node_removed);
-        let in_flight = nats::InFlight::default();
         async move {
             loop {
                 if let Err(err) = nats::run_orders(
@@ -630,6 +639,7 @@ async fn serve(
                     Arc::clone(&ctx),
                     Arc::clone(&changed),
                     Arc::clone(&node_removed),
+                    journal.clone(),
                     in_flight.clone(),
                 )
                 .await

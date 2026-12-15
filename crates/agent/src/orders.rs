@@ -121,6 +121,7 @@ pub trait OrderHandler: Send + Sync + 'static {
         delivery: &D,
         claim: &Self::Claim,
         resuming: bool,
+        expires_at: chrono::DateTime<chrono::Utc>,
         request: ActionRequest,
         ack_wait: Duration,
     ) -> impl Future<Output = (ActionResult, Option<Self::After>)> + Send;
@@ -220,6 +221,7 @@ where
             }
         };
         let resuming = recall == Recall::Resume;
+        let expires_at = order.expires_at;
         let answered = answer(
             &self.journal,
             &self.node,
@@ -228,7 +230,7 @@ where
             recall,
             |request| {
                 self.handler
-                    .execute(&delivery, &claim, resuming, request, ack_wait)
+                    .execute(&delivery, &claim, resuming, expires_at, request, ack_wait)
             },
         )
         .await;
@@ -482,6 +484,7 @@ mod tests {
             _delivery: &D,
             _claim: &Self::Claim,
             _resuming: bool,
+            _expires_at: chrono::DateTime<chrono::Utc>,
             request: ActionRequest,
             _ack_wait: Duration,
         ) -> (ActionResult, Option<Self::After>) {

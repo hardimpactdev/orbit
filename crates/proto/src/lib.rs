@@ -34,6 +34,7 @@ pub mod instance_check;
 pub mod instance_publish;
 pub mod jetstream;
 pub mod kv;
+pub mod macos_signing;
 pub mod maintenance;
 pub mod managed;
 pub mod metrics;
@@ -599,6 +600,9 @@ pub mod action {
     /// [`INSTANCE_SPLIT_WEB_DEPLOY`]: `quiesce_previous`, `rollback_prepare`,
     /// `activate_candidate`, and `abort_candidate`.
     pub const INSTANCE_SPLIT_WORKER_CUTOVER: &str = "instance.split_worker_cutover";
+    /// Signs one Gateway-approved macOS `.app` ZIP on `mini` via shared JetStream object channels
+    /// ([`super::macos_signing::AppSignOrder`] -> [`super::macos_signing::AppSignReceipt`]).
+    pub const MACOS_APP_SIGN: &str = "macos.app_sign";
 
     /// Every action kind the Gateway sends to an agent.
     pub const ALL: &[&str] = &[
@@ -691,6 +695,7 @@ pub mod action {
         INSTANCE_SPLIT_WORKER_PREPARE,
         INSTANCE_SPLIT_WEB_DEPLOY,
         INSTANCE_SPLIT_WORKER_CUTOVER,
+        MACOS_APP_SIGN,
     ];
 }
 

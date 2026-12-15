@@ -11,9 +11,9 @@ description: "Update one or more fields on a Project."
 - **Execution**: Updates the Project record in the Gateway database and returns HTTP `200 OK` with the updated Project. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields and `null` values are rejected with `422`, except `instructions: null`, which clears the instructions.
 - **Rules**:
   - Send at least one updatable field (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, or `instructions`). An empty body returns `422` (`project.update_required`).
-  - A Project cannot switch `type` between `generic` and a repository type.
+  - A `generic` Project can become a repository Project once, through a conversion request (see [Converting a generic Project](#converting-a-generic-project)). A repository Project can never become `generic`: sending `type: "generic"` to it fails validation.
   - `instructions` follows the rules of [`project:create`](/api/project/create): omitting it keeps the stored text, and `null` clears it. Every Project type accepts it, alone or alongside any other field.
-  - A `generic` Project accepts only `name`, `code`, `instructions`, and `type: "generic"`; sending `slug`, `repository_url`, `source_access`, `default_branch`, or `root` fails validation.
+  - Outside a conversion, a `generic` Project accepts only `name`, `code`, `instructions`, and `type: "generic"`; sending `slug`, `repository_url`, `source_access`, `default_branch`, or `root` fails validation.
   - On repository Projects, `code` cannot be updated in the same request as source fields (`type`, `slug`, `repository_url`, `source_access`, `default_branch`, or `root`); doing so returns `422` (`project.code_update_separate`). Updating `code` alongside `name` or `instructions` is allowed.
   - Changing `type` away from a package type (`laravel-package` or `node-package`) while the stored `root` is `.` requires sending a valid web `root` in the same request.
   - Setting `source_access` to `gh_cli` requires the resulting `repository_url` to be a `github.com` URL.
@@ -30,6 +30,38 @@ description: "Update one or more fields on a Project."
 
 - **`nested_fleet`**: `null`, or `{api, nodes, gateway?, inner_size?, memory?, swap?}`. `api` is the inner Gateway's `http://<private IPv4>:<port>`, and `nodes` lists the inner app nodes. The Project's plain Instances stay plain. A change applies at each nested Instance's next fleet phase. Clearing it while a nested Instance exists returns `409 project.nested_fleet_in_use`. See [Nested-fleet defaults](/concepts/projects-and-instances#nested-fleet-defaults).
 
+## Converting a generic Project
+
+A `generic` Project that starts to track a Git repository keeps its identity when it is converted in place. Send a repository `type` together with `repository_url`, `source_access`, `default_branch`, and `root`, and nothing else:
+
+```http
+PATCH /api/v1/projects/vault
+Content-Type: application/json
+
+{
+  "type": "monorepo",
+  "repository_url": "https://github.com/nckrtl/vault.git",
+  "source_access": "github_app",
+  "default_branch": "main",
+  "root": "Mac"
+}
+```
+
+The reply is `200 OK` with the same Project, now of type `monorepo`. Make sure the source access works for the repository first: for `github_app`, the [GitHub App](/concepts/github-app) must be installed on it. Orbit does not read the repository during the update.
+
+### What a conversion requires
+
+- **All five fields together.** `type` must be a repository type, and `repository_url`, `source_access`, `default_branch`, and `root` follow the rules of [`project:create`](/api/project/create): an https or `github.com` SSH origin, `gh_cli` only for a `github.com` URL, and `root` `.` only for `laravel-package` and `node-package`. A missing field, or a repository field sent without a repository `type`, returns `422 validation.failed`. A repository URL alone never converts a Project.
+- **No other field.** Sending `code` with the conversion returns `422 project.code_update_separate`. Any other field, such as `name`, `slug`, `instructions`, or an extension setting, returns `422 validation.failed`. Change them in a separate request.
+- **A repository no other Project owns.** Repository URLs are compared in normalized form, so another spelling of a repository that another Project already owns returns `409 project.repository_identity_conflict`.
+- **Nothing running on the Project.** The conversion returns `409 project.type_in_use` while the Project is assigned to a node, has an Instance in any state, or has a task that has not ended (any status other than `completed` or `cancelled`). Tasks are checked whether or not the [Tasks](/concepts/tasks) extension is enabled.
+
+### What a conversion keeps
+
+The Project keeps its ID, `slug`, `code`, `name`, and `instructions`, along with its [Documents](/concepts/documents) and their versions, its ended tasks and their history, links that point at it, and its extension settings such as `task_runner` and `task_orchestration`. Only `type` and the four source fields change.
+
+A refused conversion changes nothing: every check runs before the Project is saved, in the same transaction. Sending the same conversion again after it succeeded is an ordinary update of a repository Project that changes nothing, returns `200 OK` with the same Project, and never creates a second one.
+
 ## Flow
 
 <div className="flow-at" data-chart="project/update"></div>
@@ -38,6 +70,7 @@ description: "Update one or more fields on a Project."
 - Replaced the CLI lane with `HTTP / MCP`.
 - Dropped the `engine_composed` rollout switch (all Operations run natively without Swamp). The remote default-branch read and Instance source reconciliation are not built yet: a change that running Instances would have to follow is refused while they exist (task settings are also not built yet).
 - Added `instructions` as a nullable Project field (`null` clears it), replacing Project Documents `agent/AGENTS.md`.
+- Added the one-way conversion of a `generic` Project to a repository Project, refused with `409 project.type_in_use` while the Project has an assigned node, an Instance, or a task that has not ended. The reverse stays refused.
 - Added the built refusal branch (`403`, `404`, `409`, `422`, `500`) including uniqueness conflicts, the eight Instance-held source-change conflicts (`route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`), `project.update_required`, and `project.code_update_separate`.
 </Accordion>
 
@@ -52,13 +85,13 @@ description: "Update one or more fields on a Project."
 | `409` | `project.repository_identity_conflict` | Another Project already owns the requested repository. |
 | `409` | `route.target_web_root_unsupported` | A routed Instance that inherits the root would be left without a web root. |
 | `409` | `project.type_requires_route` | The new type serves web pages and an active Instance has no Route. |
-| `409` | `project.type_in_use` | The type change would change what the Project's Instances run. |
+| `409` | `project.type_in_use` | The type change would change what the Project's Instances run, or a conversion from `generic` found an assigned node, an Instance, or a task that has not ended. |
 | `409` | `project.source_switch_failed` | The default development Instance follows the default branch. |
 | `409` | `project.production_repository_mismatch` | A production Instance serves the current repository. |
 | `409` | `project.repository_preflight_failed` | The Project's Instances hold checkouts of the current repository. |
 | `409` | `project.slug_projection_failed` | The Project has Instances. |
 | `409` | `project.root_in_use` | An Instance inherits the Project's root. |
 | `422` | `project.update_required` | Request body contained no updatable fields. |
-| `422` | `project.code_update_separate` | `code` was combined with source fields in one request. |
+| `422` | `project.code_update_separate` | `code` was combined with source fields, or with a conversion from `generic`, in one request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — a field is invalid, `null` (other than `instructions`), unknown, or disallowed for the Project type (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |

@@ -4,6 +4,24 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
+## Unsigned release assembly and CEF hardened-runtime blocker, 15 December 2026
+
+Added `--unsigned-release` (`release --unsigned`) to `scripts/bundle-app.sh` (with `--version`,
+`--commit`, `--out`, and `--zip`) to assemble a clean, unsigned `Conn GPUI.app` (`com.nckrtl.conn`)
+carrying `CFBundleShortVersionString`, `OrbitSourceCommit`, both required helpers
+(`conn-browser-panel`, `conn-database-helper`), normalized permissions, zero
+`Contents/_CodeSignature`, and a `ditto -c -k --keepParent --norsrc --noextattr --noacl` ZIP
+matching Orbit's `macos.app_sign` contract while preserving default signed dev behavior. Verified
+offline on Linux via `scripts/test-bundle-app.sh`.
+
+**Blocker before Commander release:** Validated from source that only `conn-app` (and its
+runtime-copied `Conn Helper*.app` subprocesses) loads CEF (`conn-browser-panel` and
+`conn-database-helper` do not). Because `conn-web` `dlopen`s an unsigned/third-party Spotify CDN
+`Chromium Embedded Framework` at runtime, signing `conn-app` under hardened runtime with zero
+entitlements will fail macOS Library Validation on any CEF-backed browser or web-panel surface.
+Resolving this requires an explicit architecture/security policy decision and hardware verification
+before Commander can be released.
+
 ## Browser annotations use standalone Annotator, 15 December 2026
 
 Removed Conn Desktop’s injected `@t3tools/annotation-overlay` bundle (`assets/annotation-overlay/`), in-page pin/composer injection, dead overlay RPC/mode bridge hooks, Browser popover Annotate creation switch, and Browser-specific `Cmd/Ctrl+Shift+A` shortcut so standalone macOS Annotator is the single browser annotation capture tool (invoked via its configurable global shortcut, default `⌥⌘A`). Retained nonvisual Annotator surface registration (`annotator_surfaces.rs`), CDP DOM hit-testing (`annotator_hit_test.js`), web anchors, generations, credential/privacy redaction, historical Browser queue access, and unrelated Files/Mermaid and Device annotation workflows. Mac-only GPUI compilation/test/clippy and live `⌥⌘A` Annotator verification await a macOS run.

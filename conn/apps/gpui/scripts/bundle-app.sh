@@ -1,23 +1,170 @@
 #!/usr/bin/env bash
-# Wraps a built conn-app binary in a signed macOS .app bundle so it launches like a normal
-# app (Dock icon, activation, keyboard focus, `conn://` URLs) and satisfies Vault's
-# `--conn-bridge` caller signature check (`com.nckrtl.conn.dev` signed by team `9SVJ4SYB9B`,
-# matching `apps/desktop/scripts/electron-launcher.mjs`).
+# Wraps a built conn-app binary in a macOS .app bundle so it launches like a normal
+# app (Dock icon, activation, keyboard focus, `conn://` URLs) and, in default signed mode,
+# satisfies Vault's `--conn-bridge` caller signature check (`com.nckrtl.conn.dev` signed by
+# team `9SVJ4SYB9B`, matching `apps/desktop/scripts/electron-launcher.mjs`).
 #
 #   scripts/bundle-app.sh [debug|release] [--install]
+#   scripts/bundle-app.sh --unsigned-release --version <semver> --commit <40-hex-sha> [--out <dir>] [--zip <archive.zip>]
+#   scripts/bundle-app.sh release --unsigned --version <semver> --commit <40-hex-sha> [--out <dir>] [--zip <archive.zip>]
 #
-# With `--install`, installs the signed bundle to `/Applications/Conn GPUI.app` so sandboxed
-# macOS apps like Vault (`Vault --conn-bridge`) can verify its code signature on disk.
-# Override signing with `CONN_DEV_SIGNING_IDENTITY` (`-` forces ad-hoc signing).
+# Default mode signs the assembled `Conn GPUI.app` locally (`--timestamp=none`, no hardened
+# runtime). With `--install` (or `CONN_INSTALL_APPLICATIONS=1`), it installs the signed bundle
+# to `/Applications/Conn GPUI.app` so sandboxed macOS apps like Vault (`Vault --conn-bridge`)
+# can verify its code signature on disk. Override signing with `CONN_DEV_SIGNING_IDENTITY`
+# (`-` forces ad-hoc signing).
+#
+# Unsigned release assembly (`--unsigned-release` or `release --unsigned`) builds a clean,
+# unsigned `Conn GPUI.app` (`CFBundleIdentifier=com.nckrtl.conn`, URL scheme `conn`) in a fresh
+# staging tree for Orbit's `macos.app_sign` signing contract:
+#   - requires the `release` profile, an approved semver `--version`, and an exact 40-character
+#     lowercase hex `--commit`, and refuses `--install` or non-release `CONN_BUNDLE_ID`;
+#   - sets `CFBundleShortVersionString` to `--version` and records `--commit` in `OrbitSourceCommit`
+#     in `Contents/Info.plist` (default signed mode is unchanged);
+#   - builds and requires both approved helpers (`conn-browser-panel`, `conn-database-helper`);
+#   - never runs `codesign` or `security` and guarantees no `Contents/_CodeSignature`;
+#   - normalizes Unix modes (`0755` dirs and approved executables, `0644` all other files) and
+#     rejects symlinks, AppleDouble/resource-fork entries, and disallowed nested bundles/dylibs;
+#   - writes `<out>/Conn GPUI.app` (default `target/release/unsigned`) and/or packages a clean
+#     resource-fork-free ZIP at `--zip <archive.zip>` via
+#     `ditto -c -k --keepParent --norsrc --noextattr --noacl`.
 set -euo pipefail
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PROFILE="${1:-debug}"
+REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
+
+die() {
+  echo "bundle-app: $*" >&2
+  exit 1
+}
+
+usage() {
+  cat >&2 <<'USAGE'
+usage:
+  scripts/bundle-app.sh [debug|release] [--install]
+  scripts/bundle-app.sh --unsigned-release --version <semver> --commit <40-hex-sha> [--out <dir>] [--zip <archive.zip>]
+  scripts/bundle-app.sh release --unsigned --version <semver> --commit <40-hex-sha> [--out <dir>] [--zip <archive.zip>]
+USAGE
+}
+
+PROFILE=""
 INSTALL=0
-if [[ "${2:-}" == "--install" || "${CONN_INSTALL_APPLICATIONS:-0}" == "1" ]]; then
-  INSTALL=1
+UNSIGNED=0
+UNSIGNED_IMPLIED_RELEASE=0
+OUT_DIR=""
+ZIP_OUT=""
+RELEASE_VERSION=""
+RELEASE_COMMIT=""
+
+while (($#)); do
+  case "$1" in
+    debug | release)
+      [[ -z "$PROFILE" ]] || die "unexpected extra profile argument '$1' (already '$PROFILE')"
+      PROFILE="$1"
+      shift
+      ;;
+    --install)
+      INSTALL=1
+      shift
+      ;;
+    --unsigned)
+      UNSIGNED=1
+      shift
+      ;;
+    --unsigned-release)
+      UNSIGNED=1
+      UNSIGNED_IMPLIED_RELEASE=1
+      shift
+      ;;
+    --out)
+      [[ $# -ge 2 && -n "${2:-}" ]] || die "--out requires a directory path"
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    --zip)
+      [[ $# -ge 2 && -n "${2:-}" ]] || die "--zip requires a .zip file path"
+      ZIP_OUT="$2"
+      shift 2
+      ;;
+    --version)
+      [[ $# -ge 2 && -n "${2:-}" ]] || die "--version requires a semantic version"
+      RELEASE_VERSION="$2"
+      shift 2
+      ;;
+    --commit)
+      [[ $# -ge 2 && -n "${2:-}" ]] || die "--commit requires a 40-character lowercase hex commit SHA"
+      RELEASE_COMMIT="$2"
+      shift 2
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage
+      die "unknown argument '$1'"
+      ;;
+  esac
+done
+
+SEMVER_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+COMMIT_PATTERN='^[0-9a-f]{40}$'
+
+if [[ "$UNSIGNED" == "1" ]]; then
+  if [[ -z "$PROFILE" && "$UNSIGNED_IMPLIED_RELEASE" == "1" ]]; then
+    PROFILE="release"
+  fi
+  [[ "$PROFILE" == "release" ]] || die "unsigned release assembly requires the release profile (got '${PROFILE:-debug}')"
+  if [[ "$INSTALL" == "1" || "${CONN_INSTALL_APPLICATIONS:-0}" == "1" ]]; then
+    die "unsigned release assembly cannot be combined with --install or CONN_INSTALL_APPLICATIONS=1"
+  fi
+  if [[ -n "${CONN_BUNDLE_ID:-}" && "$CONN_BUNDLE_ID" != "com.nckrtl.conn" ]]; then
+    die "unsigned release assembly requires bundle id com.nckrtl.conn (got '$CONN_BUNDLE_ID')"
+  fi
+  if [[ -z "$RELEASE_VERSION" ]]; then
+    die "unsigned release assembly requires --version <semver>"
+  fi
+  if (( ${#RELEASE_VERSION} > 64 )) || [[ ! "$RELEASE_VERSION" =~ $SEMVER_PATTERN ]]; then
+    die "--version '$RELEASE_VERSION' must be a valid semantic version (1..64 chars, e.g. 0.1.0 or 0.1.0-rc.1)"
+  fi
+  if [[ -z "$RELEASE_COMMIT" ]]; then
+    die "unsigned release assembly requires --commit <40-hex-sha>"
+  fi
+  if [[ ! "$RELEASE_COMMIT" =~ $COMMIT_PATTERN ]]; then
+    die "--commit '$RELEASE_COMMIT' must be a full 40-character lowercase hexadecimal Git SHA"
+  fi
+  if [[ -n "$OUT_DIR" ]]; then
+    OUT_DIR="${OUT_DIR%/}"
+    [[ -n "$OUT_DIR" ]] || die "--out cannot be '/'"
+    [[ ! -f "$OUT_DIR" && ! -L "$OUT_DIR" ]] || die "--out '$OUT_DIR' must be a directory path"
+  fi
+  if [[ -n "$ZIP_OUT" ]]; then
+    [[ "$ZIP_OUT" == *.zip ]] || die "--zip '$ZIP_OUT' must end with .zip"
+    [[ ! -d "$ZIP_OUT" && ! -L "$ZIP_OUT" ]] || die "--zip '$ZIP_OUT' must be a regular file path"
+  fi
+else
+  PROFILE="${PROFILE:-debug}"
+  if [[ "${CONN_INSTALL_APPLICATIONS:-0}" == "1" ]]; then
+    INSTALL=1
+  fi
+  if [[ -n "$OUT_DIR" || -n "$ZIP_OUT" || -n "$RELEASE_VERSION" || -n "$RELEASE_COMMIT" ]]; then
+    die "--out, --zip, --version, and --commit are only supported with --unsigned-release or 'release --unsigned'"
+  fi
 fi
-BIN="$ROOT/target/$PROFILE/conn-app"
-APP="$ROOT/target/$PROFILE/Conn GPUI.app"
+
+# Anchor relative CARGO_TARGET_DIR at apps/gpui (matching dev-daily.sh) so lookups stay consistent
+# across the apps/gpui and repo-root workspaces.
+if [[ -n "${CARGO_TARGET_DIR:-}" && "$CARGO_TARGET_DIR" != /* ]]; then
+  export CARGO_TARGET_DIR="$ROOT/$CARGO_TARGET_DIR"
+fi
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+
+BIN="$TARGET_DIR/$PROFILE/conn-app"
+if [[ ! -x "$BIN" && "$TARGET_DIR" != "$ROOT/target" && -x "$ROOT/target/$PROFILE/conn-app" ]]; then
+  BIN="$ROOT/target/$PROFILE/conn-app"
+fi
+BUNDLE_NAME="Conn GPUI.app"
+APP="$ROOT/target/$PROFILE/$BUNDLE_NAME"
 TEAM_ID="${CONN_APPLE_TEAM_ID:-9SVJ4SYB9B}"
 
 if [[ "$PROFILE" == "release" ]]; then
@@ -29,12 +176,177 @@ else
 fi
 
 [[ -x "$BIN" ]] || { echo "missing $BIN; build conn-app first" >&2; exit 1; }
+
+find_helper_bin() {
+  local name="$1"
+  local candidates=()
+  if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    candidates+=("$CARGO_TARGET_DIR/$PROFILE/$name")
+  fi
+  candidates+=(
+    "$REPO_ROOT/target/$PROFILE/$name"
+    "$ROOT/target/$PROFILE/$name"
+  )
+  local candidate
+  for candidate in "${candidates[@]}"; do
+    if [[ -x "$candidate" ]]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+write_info_plist() {
+  local app_dir="$1"
+  local short_version="0.1.0"
+  local commit_entry=""
+  if [[ "$UNSIGNED" == "1" ]]; then
+    short_version="$RELEASE_VERSION"
+    commit_entry="  <key>OrbitSourceCommit</key><string>${RELEASE_COMMIT}</string>"$'\n'
+  fi
+  cat > "$app_dir/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>conn-app</string>
+  <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
+  <key>CFBundleName</key><string>Conn GPUI</string>
+  <key>CFBundleIconFile</key><string>Conn</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${short_version}</string>
+${commit_entry}  <key>LSMinimumSystemVersion</key><string>27.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>${BUNDLE_ID}</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>${URL_SCHEME}</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>
+PLIST
+  # Seal the canonical XML that Chromium re-serializes from NSBundle; see dev-daily.sh.
+  plutil -convert xml1 "$app_dir/Contents/Info.plist"
+}
+
+if [[ "$UNSIGNED" == "1" ]]; then
+  STAGE_WORK="$(mktemp -d)"
+  TMP_ZIP=""
+  TMP_OUT_APP=""
+  cleanup_unsigned() {
+    [[ -z "$TMP_ZIP" ]] || rm -f "$TMP_ZIP"
+    [[ -z "$TMP_OUT_APP" ]] || rm -rf "$TMP_OUT_APP"
+    rm -rf "$STAGE_WORK"
+  }
+  trap cleanup_unsigned EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  trap 'exit 129' HUP
+
+  # Build every prerequisite before staging or touching any output path.
+  PANEL_CACHE="$STAGE_WORK/bundled-panels"
+  "$ROOT/scripts/stage-panels.sh" "$PANEL_CACHE"
+
+  HELPER_BUILD=(
+    cargo build --locked --release
+    -p conn-browser-panel -p conn-database
+    --bin conn-browser-panel --bin conn-database-helper
+  )
+  (cd "$REPO_ROOT" && "${HELPER_BUILD[@]}") || {
+    echo "failed to build release helpers (conn-browser-panel, conn-database-helper): ${HELPER_BUILD[*]}" >&2
+    exit 1
+  }
+
+  BROWSER_PANEL_BIN="$(find_helper_bin conn-browser-panel)" || {
+    echo "missing conn-browser-panel (release) after building it" >&2
+    exit 1
+  }
+  DATABASE_HELPER_BIN="$(find_helper_bin conn-database-helper)" || {
+    echo "missing conn-database-helper (release) after building it" >&2
+    exit 1
+  }
+
+  STAGE_APP="$STAGE_WORK/$BUNDLE_NAME"
+  mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
+  cp "$BIN" "$STAGE_APP/Contents/MacOS/conn-app"
+  cp "$BROWSER_PANEL_BIN" "$STAGE_APP/Contents/MacOS/conn-browser-panel"
+  cp "$DATABASE_HELPER_BIN" "$STAGE_APP/Contents/MacOS/conn-database-helper"
+  cp "$ROOT/icons/Conn.icns" "$STAGE_APP/Contents/Resources/Conn.icns"
+  "$ROOT/scripts/stage-panels.sh" --publish "$PANEL_CACHE" "$STAGE_APP/Contents/Resources/panels"
+  write_info_plist "$STAGE_APP"
+
+  # Enforce macos.app_sign bundle containment and policy invariants before packaging.
+  [[ ! -e "$STAGE_APP/Contents/_CodeSignature" ]] \
+    || die "unsigned release bundle must not contain Contents/_CodeSignature"
+  bad_links="$(find "$STAGE_APP" -type l -print -quit)"
+  [[ -z "$bad_links" ]] || die "unsigned release bundle contains symlink: $bad_links"
+  bad_special="$(find "$STAGE_APP" ! -type f ! -type d -print -quit)"
+  [[ -z "$bad_special" ]] || die "unsigned release bundle contains non-regular entry: $bad_special"
+  bad_appledouble="$(find "$STAGE_APP" \( -name '__MACOSX' -o -name '._*' -o -name '.DS_Store' \) -print -quit)"
+  [[ -z "$bad_appledouble" ]] || die "unsigned release bundle contains disallowed metadata entry: $bad_appledouble"
+  bad_nested="$(find "$STAGE_APP/Contents" -type d \( \
+    -iname '*.app' -o -iname '*.xpc' -o -iname '*.framework' -o -iname '*.appex' \
+    -o -iname '*.plugin' -o -iname '*.kext' -o -iname '*.qlgenerator' -o -iname '*.mdimporter' \
+    \) -print -quit)"
+  [[ -z "$bad_nested" ]] || die "unsigned release bundle contains disallowed nested bundle: $bad_nested"
+  bad_bundle_outside_res="$(find "$STAGE_APP/Contents" -type d -iname '*.bundle' ! -path "$STAGE_APP/Contents/Resources/*" -print -quit)"
+  [[ -z "$bad_bundle_outside_res" ]] || die "unsigned release bundle contains .bundle outside Contents/Resources: $bad_bundle_outside_res"
+  bad_shlib="$(find "$STAGE_APP" -type f \( -iname '*.dylib' -o -iname '*.so' \) -print -quit)"
+  [[ -z "$bad_shlib" ]] || die "unsigned release bundle contains disallowed shared library: $bad_shlib"
+  macos_entries="$(find "$STAGE_APP/Contents/MacOS" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | tr '\n' ' ')"
+  [[ "$macos_entries" == "conn-app conn-browser-panel conn-database-helper " ]] \
+    || die "unexpected Contents/MacOS entries: $macos_entries"
+
+  # Normalize Unix permissions for macos.app_sign: 0755 dirs and the 3 approved executables only;
+  # every other regular file is 0644 (world-readable, non-writable by group/other, non-executable).
+  find "$STAGE_APP" -type d -exec chmod 755 {} +
+  find "$STAGE_APP" -type f -exec chmod 644 {} +
+  chmod 755 \
+    "$STAGE_APP/Contents/MacOS/conn-app" \
+    "$STAGE_APP/Contents/MacOS/conn-browser-panel" \
+    "$STAGE_APP/Contents/MacOS/conn-database-helper"
+
+  if [[ -z "$OUT_DIR" && -z "$ZIP_OUT" ]]; then
+    OUT_DIR="$TARGET_DIR/release/unsigned"
+  fi
+
+  if [[ -n "$OUT_DIR" ]]; then
+    mkdir -p "$OUT_DIR"
+    TMP_OUT_APP="$OUT_DIR/.${BUNDLE_NAME}.tmp.$$"
+    rm -rf "$TMP_OUT_APP"
+    ditto --norsrc --noextattr --noacl "$STAGE_APP" "$TMP_OUT_APP"
+    OUT_APP="$OUT_DIR/$BUNDLE_NAME"
+    rm -rf "$OUT_APP"
+    mv "$TMP_OUT_APP" "$OUT_APP"
+    TMP_OUT_APP=""
+  fi
+
+  if [[ -n "$ZIP_OUT" ]]; then
+    mkdir -p "$(dirname "$ZIP_OUT")"
+    TMP_ZIP="$ZIP_OUT.tmp.$$"
+    rm -f "$TMP_ZIP"
+    ditto -c -k --keepParent --norsrc --noextattr --noacl "$STAGE_APP" "$TMP_ZIP"
+    mv -f "$TMP_ZIP" "$ZIP_OUT"
+    TMP_ZIP=""
+    echo "$ZIP_OUT"
+  else
+    echo "$OUT_APP"
+  fi
+  exit 0
+fi
+
 # Build every prerequisite before touching the bundle, so a failed build leaves a working app.
 PANEL_CACHE="$ROOT/target/$PROFILE/bundled-panels"
 "$ROOT/scripts/stage-panels.sh" "$PANEL_CACHE"
 # The declarative browser is the default, so every bundle ships its out-of-process child.
 # `conn-browser-panel` lives in the repo-root workspace and builds into its target dir.
-REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
 BROWSER_PANEL_BUILD=(cargo build -p conn-browser-panel)
 if [[ "$PROFILE" == "release" ]]; then
   BROWSER_PANEL_BUILD+=(--release)
@@ -67,6 +379,7 @@ mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/conn-app"
 HELPER_BIN=""
 for candidate in \
+  ${CARGO_TARGET_DIR:+"$CARGO_TARGET_DIR/$PROFILE/conn-database-helper"} \
   "$ROOT/target/$PROFILE/conn-database-helper" \
   "$ROOT/../../target/$PROFILE/conn-database-helper"; do
   if [[ -x "$candidate" ]]; then
@@ -81,35 +394,7 @@ cp "$BROWSER_PANEL_BIN" "$APP/Contents/MacOS/conn-browser-panel"
 mkdir -p "$APP/Contents/Resources"
 cp "$ROOT/icons/Conn.icns" "$APP/Contents/Resources/Conn.icns"
 "$ROOT/scripts/stage-panels.sh" --publish "$PANEL_CACHE" "$APP/Contents/Resources/panels"
-cat > "$APP/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleExecutable</key><string>conn-app</string>
-  <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
-  <key>CFBundleName</key><string>Conn GPUI</string>
-  <key>CFBundleIconFile</key><string>Conn</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>LSMinimumSystemVersion</key><string>27.0</string>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>NSPrincipalClass</key><string>NSApplication</string>
-  <key>CFBundleURLTypes</key>
-  <array>
-    <dict>
-      <key>CFBundleURLName</key><string>${BUNDLE_ID}</string>
-      <key>CFBundleURLSchemes</key>
-      <array>
-        <string>${URL_SCHEME}</string>
-      </array>
-    </dict>
-  </array>
-</dict>
-</plist>
-PLIST
-# Seal the canonical XML that Chromium re-serializes from NSBundle; see dev-daily.sh.
-plutil -convert xml1 "$APP/Contents/Info.plist"
+write_info_plist "$APP"
 
 pick_signing_identity() {
   if [[ -n "${CONN_DEV_SIGNING_IDENTITY:-}" ]]; then

@@ -6,11 +6,35 @@
 //! are package names and versions, which are not secret. See `dev/converge-contract.md`.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
-pub use orbit_gateway_operations::KernelObservation;
+pub use orbit_gateway_operations::{
+    DnsObservation, KernelObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint,
+    TimeObservation, TimeSourceKind,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// Whether `ip` is a public routable unicast IPv4 or IPv6 address (excludes loopback/stub,
+/// RFC1918 private, CGNAT `100.64.0.0/10`, link-local, ULA, multicast, broadcast, unspecified,
+/// and IPv4-mapped IPv6).
+#[must_use]
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            !v.is_private()
+                && !v.is_link_local()
+                && !v.is_loopback()
+                && !v.is_multicast()
+                && !v.is_broadcast()
+                && v.octets()[0] != 0
+                && v.octets()[0] < 240
+                && !(v.octets()[0] == 100 && (64..128).contains(&v.octets()[1]))
+        }
+        IpAddr::V6(v) => v.segments()[0] & 0xe000 == 0x2000,
+    }
+}
 
 /// How often the observer reads the node again and republishes its state when nothing changed.
 pub const STATE_INTERVAL_SECS: u64 = 30;
@@ -33,6 +57,12 @@ pub struct NodeState {
     /// Kernel observation from an agent that supports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<KernelObservation>,
+    /// Linux time synchronization observation from an agent that supports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<TimeObservation>,
+    /// Linux public DNS upstream observation from an agent that supports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsObservation>,
     pub node: String,
     pub observed_at: DateTime<Utc>,
     /// Each role the agent installed (it holds a role mark), by role name.
@@ -188,6 +218,8 @@ mod tests {
             fleet_root_ca_sha256: None,
             reboot_required: false,
             kernel: None,
+            time: None,
+            dns: None,
             wireguard_peer: None,
             node: "n1".into(),
             observed_at: Utc::now(),

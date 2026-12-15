@@ -15,6 +15,7 @@ struct Plan {
     inventory: Inventory,
     scope: policy::Scope,
     web_approval: policy::StoredWebApproval,
+    coverage: policy::UdpReturnCoverage,
     before: Policy,
     desired: Policy,
     fingerprint: String,
@@ -36,11 +37,26 @@ async fn inspect(s: &Selection, c: &Credentials) -> HostResult<Plan> {
     let (inventory, before) = read?;
     let scope = host.scope(&s.profile, s.approvals.as_ref())?;
     let desired = host.compile(&s.profile, &inventory, &scope, store::staged(s).await?)?;
+    let coverage = host.udp_return_coverage(&s.profile, &inventory);
+    if s.web_context == policy::WebContext::New
+        && coverage.status != policy::CoverageStatus::Covered
+    {
+        return Err(coverage.refusal());
+    }
+    if coverage.status != policy::CoverageStatus::Covered {
+        tracing::warn!(
+            node = s.node,
+            status = ?coverage.status,
+            gaps = coverage.gaps.len(),
+            "UpCloud udp_returns coverage incomplete or uncovered on owned selection"
+        );
+    }
     let fingerprint = fingerprint(s, &scope, &host, &inventory, &before, &desired);
     Ok(Plan {
         inventory,
         scope,
         web_approval: host.web_approval,
+        coverage,
         before,
         desired,
         fingerprint,
@@ -98,8 +114,30 @@ pub(super) async fn preview(host: &dyn Host, s: &Selection) -> HostResult<Value>
     Ok(
         json!({"node":s.node,"profile":s.profile,"preview_id":s.id,"expires_at":expires,
         "inventory":plan.inventory,"current":plan.before.visible(),"desired":plan.desired.visible(),
-        "pending_allow_ids":plan.scope.pending,"positions":provider::changes(&plan.before,&plan.desired),"adoption_required":plan.before.needs_adoption()}),
+        "pending_allow_ids":plan.scope.pending,"positions":provider::changes(&plan.before,&plan.desired),
+        "adoption_required":plan.before.needs_adoption(),"udp_return_coverage":plan.coverage}),
     )
+}
+
+pub(super) async fn show(node: &str) -> HostResult<Value> {
+    let mut view = store::history(node).await.map_err(storage)?;
+    let selected = store::selected(Some(node)).await.map_err(storage)?;
+    let coverage = if let Some(sel) = selected.into_iter().next() {
+        let state = laravel::resolve::<orbit_gateway_core::AppState>()
+            .await
+            .map_err(storage)?;
+        let fresh = state.node_states.fresh(node, chrono::Utc::now());
+        Some(policy::evaluate_udp_return_coverage(
+            &sel.profile,
+            fresh.as_ref().and_then(|s| s.time.as_ref()),
+            fresh.as_ref().and_then(|s| s.dns.as_ref()),
+            None,
+        ))
+    } else {
+        None
+    };
+    view["udp_return_coverage"] = json!(coverage);
+    Ok(view)
 }
 
 pub(super) async fn select(
@@ -138,7 +176,7 @@ pub(super) async fn select(
             )
         }
     })?;
-    store::history(&s.node).await.map_err(storage)
+    show(&s.node).await
 }
 
 async fn apply(s: &Selection, c: &Credentials, plan: &Plan) -> HostResult<()> {

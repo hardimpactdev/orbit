@@ -2267,6 +2267,9 @@ mod publish;
 #[path = "tasks_runner_tests.rs"]
 mod runner;
 
+#[path = "tasks_project_conversion_tests.rs"]
+mod project_conversion;
+
 #[path = "tasks_vm_queue_tests.rs"]
 mod vm_queue;
 
@@ -2323,6 +2326,8 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             fleet_root_ca_sha256: None,
             reboot_required: false,
             kernel: None,
+            time: None,
+            dns: None,
             wireguard_peer: None,
             instance_power: Default::default(),
             node: "dev".into(),

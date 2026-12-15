@@ -53,7 +53,7 @@ whose derived slots are emptied it writes the same bytes on every run, and runni
 output changes nothing.
 
 The published digest of `docs/openapi.json` at this tree is
-`92b4f60fd3cfa91fc7a3d061a7291b16617b52dda83e08ec82504deb8c0af45f`. `openapi.source` and
+`5519c4124b3f66ff62ef7f1392ae2efad032052b68c523e3b4db7b73c3bb0f61`. `openapi.source` and
 `typescript/gateway-bridge.export.ts` pin it, and the Gateway serves it in
 `X-Orbit-OpenAPI-SHA256`. Any later change to the document changes all four together.
 

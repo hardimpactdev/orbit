@@ -54,6 +54,8 @@ Keep SSH inside WireGuard. Orbit checks the configured VPN hub, the hub and spok
 
 The spoke kernel can choose a different UDP port at each boot. Orbit allows UDP from the verified hub address and source port to any local UDP port before evaluating operator denies. This preserves the tunnel when the spoke restarts. It grants the hub that specific exception across all local UDP ports. The provider firewall is stateless except for TCP replies. Orbit allows explicitly scoped UDP replies, DHCP replies and ICMP for each public family, preserves traffic to Utility addresses and allows outgoing traffic. The host still filters those packets.
 
+Fresh previews and selections validate your explicit `udp_returns` entries against the Node's fresh observed public DNS upstreams (`data.dns`) and fixed public NTP sources (`data.time`), including IPv4 and IPv6 addresses, remote UDP ports, and local UDP source port ranges or Chrony `acquisitionport`. Fresh selection refuses with `upcloud.unsafe` and structured coverage gaps in `error.details.udp_return_coverage` when observations are missing, when the host uses rotating pool or hostname NTP sources, or when any active public DNS or NTP endpoint or local port range is uncovered. You may include extra manual entries (such as old and new resolver or NTP addresses during a planned rotation); Orbit preserves explicit supersets without broadening or mutating rules from observations. Existing selected Nodes continue reconciling, tightening obsolete public web exposure, and staging VPN endpoint rotations even if telemetry is missing or incomplete, while `GET /upcloud/firewalls/{node}` reports `udp_return_coverage` honestly.
+
 <div className="flow-at" data-chart="upcloud/preview"></div>
 
 ## Change the VPN endpoint

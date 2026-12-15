@@ -111,6 +111,17 @@ pub fn operation_facts(op: db::Operation) -> OperationFacts {
     }
 }
 
+/// The folder an `instance.check` order names. A macOS check with no Project command runs nothing there, so it uses
+/// the checkout root: a stale web root cannot block the commit and clean-tree verification. A configured command, and
+/// every Linux check, keeps the Instance's effective application folder.
+fn check_folder(macos: bool, command: Option<&str>, application: String) -> String {
+    if macos && command.is_none() {
+        orbit_proto::INSTANCE_WORKSPACE.to_owned()
+    } else {
+        application
+    }
+}
+
 fn operation_refusal(error: orbit_proto::ActionError) -> Refusal {
     let code = match error.code() {
         orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
@@ -644,10 +655,19 @@ impl<S: Resources> Host for GatewayHost<S> {
             crate::operations::require_online(&self.state, &instance.node)
                 .await
                 .map_err(operation_refusal)?;
+            let macos = db::get_node(&instance.node)
+                .await
+                .map_err(db_error)?
+                .is_some_and(|node| node.platform == "macos");
+            let application = check_folder(
+                macos,
+                command.as_deref(),
+                crate::operations::instances::application(&instance, &project),
+            );
             let check = Check {
                 instance_id: u64::try_from(id).map_err(|_| unavailable())?,
                 candidate_commit,
-                application: crate::operations::instances::application(&instance, &project),
+                application,
                 command,
                 merge_round,
             };

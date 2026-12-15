@@ -28,7 +28,12 @@ export const DEVELOPER_ID_CA_OID = "1.2.840.113635.100.6.2.6";
 export const DEVELOPER_ID_APPLICATION_OID = "1.2.840.113635.100.6.1.13";
 
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const MAX_VERSION_LENGTH = 64;
 const COMMIT = /^[0-9a-f]{40}$/;
+
+function isReleaseVersion(value) {
+  return typeof value === "string" && value.length <= MAX_VERSION_LENGTH && SEMVER.test(value);
+}
 
 export class ReleaseError extends Error {}
 
@@ -42,12 +47,12 @@ function refuse(message) {
 export function tagVersion(name) {
   if (typeof name !== "string" || !name.startsWith(TAG_PREFIX)) return null;
   const version = name.slice(TAG_PREFIX.length);
-  return SEMVER.test(version) ? version : null;
+  return isReleaseVersion(version) ? version : null;
 }
 
 /** Release file names, one place for the workflow, the signer and the checks. */
 export function names(version) {
-  if (!SEMVER.test(version ?? "")) refuse(`not a release version: ${JSON.stringify(version)}`);
+  if (!isReleaseVersion(version)) refuse(`not a release version: ${JSON.stringify(version)}`);
   const linux = `conn-server-${version}-linux-x64`;
   const macos = `conn-server-${version}-macos-arm64`;
   return {
@@ -71,7 +76,7 @@ export function names(version) {
 export function workspaceVersion(cargoToml) {
   const section = /^\[workspace\.package\]\s*$([\s\S]*?)(?=^\[|(?![\s\S]))/m.exec(cargoToml)?.[1] ?? "";
   const version = /^version\s*=\s*"([^"]+)"\s*$/m.exec(section)?.[1];
-  if (version === undefined || !SEMVER.test(version)) refuse("no release version in [workspace.package] of Cargo.toml");
+  if (!isReleaseVersion(version)) refuse("no release version in [workspace.package] of Cargo.toml");
   return version;
 }
 
@@ -96,7 +101,7 @@ export const PUBLISH_APPROVED = false;
 
 export function gate({ event, refType, refName, sha, crateVersion, onMain, publishApproved = PUBLISH_APPROVED }) {
   if (!COMMIT.test(sha ?? "")) refuse(`not a commit: ${JSON.stringify(sha)}`);
-  if (!SEMVER.test(crateVersion ?? "")) refuse(`not a crate version: ${JSON.stringify(crateVersion)}`);
+  if (!isReleaseVersion(crateVersion)) refuse(`not a crate version: ${JSON.stringify(crateVersion)}`);
   if (event === "workflow_dispatch") {
     return { mode: "dry-run", version: crateVersion, tag: null, reason: `dry run on ${refType} ${refName}` };
   }
@@ -271,16 +276,43 @@ export function layout(kind, version) {
         required: ["Contents/Info.plist", "Contents/MacOS/conn-server", "Contents/Resources/AppIcon.icns", "Contents/Resources/sdk-host/index.mjs", "Contents/Resources/sdk-host/package.json", ...(kind === "macos-signed" ? ["Contents/_CodeSignature/CodeResources"] : [])],
         executables: ["Contents/MacOS/conn-server"],
         forbidden: kind === "macos-unsigned" ? ["Contents/_CodeSignature"] : [],
+        macosBundle: true,
       };
     default:
       refuse(`unknown archive kind ${kind}`);
   }
 }
 
+const DISALLOWED_NESTED_BUNDLE_SUFFIXES = [".app", ".xpc", ".framework", ".appex", ".plugin", ".kext", ".qlgenerator", ".mdimporter"];
+
+function isDisallowedNestedBundleDir(rel) {
+  const last = rel.split("/").at(-1).toLowerCase();
+  if (DISALLOWED_NESTED_BUNDLE_SUFFIXES.some((ext) => last.endsWith(ext))) return true;
+  return last.endsWith(".bundle") && !rel.startsWith("Contents/Resources/");
+}
+
+/** Mach-O or Fat Mach-O header (mirrors crates/agent/src/macos/app_sign.rs `is_macho_header`). */
+export function isMachO(bytes) {
+  if (!bytes || bytes.length < 4) return false;
+  const magic = bytes.readUInt32BE(0);
+  if (magic === 0xfeedface || magic === 0xcefaedfe || magic === 0xfeedfacf || magic === 0xcffaedfe || magic === 0xcafebabf || magic === 0xbfbafeca) return true;
+  if (magic === 0xcafebabe && bytes.length >= 8) {
+    const nfat = bytes.readUInt32BE(4);
+    return nfat >= 1 && nfat <= 32;
+  }
+  if (magic === 0xbebafeca && bytes.length >= 8) {
+    const nfat = bytes.readUInt32LE(4);
+    return nfat >= 1 && nfat <= 32;
+  }
+  return false;
+}
+
 /** Problems of one archive's members against its layout; an empty list is a pass. */
-export function archiveProblems(members, { top, required, executables, forbidden }) {
+export function archiveProblems(members, { top, required, executables, forbidden, macosBundle = false }) {
   const problems = [];
   const seen = new Map();
+  const seenLower = new Set();
+  const allowedExecutables = new Set(executables.map((rel) => `${top}/${rel}`));
   for (const m of members) {
     const path = m.path;
     const segments = path.split("/");
@@ -291,11 +323,23 @@ export function archiveProblems(members, { top, required, executables, forbidden
     if (segments[0] !== top) { problems.push(`${path}: outside ${top}/`); continue; }
     if (segments.some((s) => s === "__MACOSX" || s.startsWith("._"))) { problems.push(`${path}: AppleDouble or resource-fork member`); continue; }
     if (seen.has(path)) { problems.push(`${path}: listed twice`); continue; }
+    const lowerPath = path.toLowerCase();
+    if (macosBundle && seenLower.has(lowerPath)) { problems.push(`${path}: case-colliding member path`); continue; }
     seen.set(path, m);
+    seenLower.add(lowerPath);
     if (m.type !== "file" && m.type !== "dir") { problems.push(`${path}: ${m.type} members are not accepted${m.link ? ` (-> ${m.link})` : ""}`); continue; }
     if (m.mode & 0o7000) problems.push(`${path}: setuid, setgid or sticky mode ${m.mode.toString(8)}`);
     if (m.mode & 0o022) problems.push(`${path}: group or world writable mode ${m.mode.toString(8)}`);
     if (m.type === "file" && (m.mode & 0o444) !== 0o444) problems.push(`${path}: not readable by all (mode ${m.mode.toString(8)})`);
+    if (macosBundle) {
+      if (m.type === "dir" && path.startsWith(`${top}/`) && isDisallowedNestedBundleDir(path.slice(top.length + 1))) {
+        problems.push(`${path}: nested code bundle outside policy`);
+      }
+      if (m.type === "file" && !allowedExecutables.has(path)) {
+        if ((m.mode & 0o111) !== 0) problems.push(`${path}: unexpected executable mode ${m.mode.toString(8)} outside signing policy`);
+        if ((m.data && isMachO(m.data)) || /\.(dylib|so)$/i.test(path)) problems.push(`${path}: unexpected native binary outside signing policy`);
+      }
+    }
   }
   for (const rel of required) {
     const m = seen.get(`${top}/${rel}`);
@@ -351,6 +395,8 @@ export function isArm64MachO(bytes) {
 /** Problems of the bundle's metadata against what this release must be. */
 export function bundleProblems(members, { version, commit }) {
   const problems = [];
+  if (!isReleaseVersion(version)) problems.push(`release version ${JSON.stringify(version)} must be a valid semantic version (1..=${MAX_VERSION_LENGTH} chars)`);
+  if (!COMMIT.test(commit ?? "")) problems.push(`commit ${JSON.stringify(commit)} must be a 40-character lowercase hex SHA`);
   const info = members.find((m) => m.path === `${BUNDLE_NAME}/Contents/Info.plist`);
   const exe = members.find((m) => m.path === APP_EXECUTABLE);
   if (!info?.data) return ["Contents/Info.plist: missing"];
@@ -1024,14 +1070,16 @@ export const HOSTED_EXPRESSIONS = [
  * The single reviewed non-hosted `runs-on` exception for a workflow with a `pull_request` trigger:
  * `.github/workflows/ci.yml`'s read-only Rust `macos-agent` check may route to the dedicated
  * `orbit-mini-vm` runner only under this exact expression (enabled on `hardimpactdev/orbit` for
- * trusted human same-repo PRs or human pushes to `main`, falling back to `xcode-27` otherwise).
- * Never treated as GitHub-hosted: `hostedRunsOn` stays false and `selfHostedJobs` still reports it.
+ * trusted human same-repo PRs, same-repo PRs authored and triggered by the official
+ * `orbit-nckrtl[bot]` GitHub App user ID 331678173, or human pushes to `main`, falling back to
+ * `xcode-27` otherwise). Never treated as GitHub-hosted: `hostedRunsOn` stays false and
+ * `selfHostedJobs` still reports it.
  */
 export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze({
   workflow: ".github/workflows/ci.yml",
   job: "macos-agent",
   runsOn:
-    "${{ vars.ORBIT_MINI_VM_ENABLED == 'true' && github.repository == 'hardimpactdev/orbit' && github.actor != '' && !endsWith(github.actor, '[bot]') && github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && github.event.sender.type == 'User' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'User' && github.event.pull_request.user.login != '' && !endsWith(github.event.pull_request.user.login, '[bot]') && (github.event.pull_request.author_association == 'OWNER' || github.event.pull_request.author_association == 'MEMBER' || github.event.pull_request.author_association == 'COLLABORATOR' || (github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor)))) && 'orbit-mini-vm' || 'xcode-27' }}",
+    "${{ vars.ORBIT_MINI_VM_ENABLED == 'true' && github.repository == 'hardimpactdev/orbit' && ((github.actor != '' && !endsWith(github.actor, '[bot]') && github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && github.event.sender.type == 'User' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'User' && github.event.pull_request.user.login != '' && !endsWith(github.event.pull_request.user.login, '[bot]') && (github.event.pull_request.author_association == 'OWNER' || github.event.pull_request.author_association == 'MEMBER' || github.event.pull_request.author_association == 'COLLABORATOR' || (github.event.pull_request.user.id == 18613261 && github.actor_id == '18613261' && github.triggering_actor == github.actor))))) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot' && github.event.pull_request.user.login == 'orbit-nckrtl[bot]' && github.event.pull_request.user.id == 331678173 && github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && github.triggering_actor == 'orbit-nckrtl[bot]' && github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173)) && 'orbit-mini-vm' || 'xcode-27' }}",
 });
 
 /** A job that calls a reusable workflow in the same repository's `.github/workflows`. */

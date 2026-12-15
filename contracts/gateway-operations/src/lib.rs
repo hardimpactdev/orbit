@@ -25,9 +25,13 @@ pub mod operation_show;
 #[cfg(feature = "schema")]
 pub mod schema;
 pub mod task;
+mod time;
 mod wire;
 
 pub use kernel::KernelObservation;
+pub use time::{
+    DnsObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint, TimeObservation, TimeSourceKind,
+};
 pub use wire::{
     BoundProfile, ConnMe, DecodeError, ErrorBody, ErrorDetail, HeldSession, OperationRecord,
     OperationStatus, ProgressPhase, Reply, TokenType,

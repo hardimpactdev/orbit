@@ -60,6 +60,12 @@ pub struct UnprivilegedUser {
     home: String,
 }
 
+impl UnprivilegedUser {
+    pub fn home(&self) -> &str {
+        &self.home
+    }
+}
+
 pub fn resolve_unprivileged_user(name: &str) -> Result<UnprivilegedUser, String> {
     if name.is_empty()
         || name.starts_with('-')

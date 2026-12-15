@@ -10,20 +10,21 @@ sequenceDiagram
   participant B as NATS<br/>Node state
   participant N as Linux node<br/>orbit-agent
   opt Independent agent observation
-    Note over N: Read the running Linux release<br/>and fully installed images
+    Note over N: Read kernel, time sync, and public DNS state
     %%> - Select the newest applicable installed image and record its release and package version. Keep unknown fields null.
+    %%> - Observe host time synchronization (active service, sync status, offset where reliable, fixed vs rotating sources, active public NTP IPs, local UDP ports, and warnings) and active public DNS upstreams (IPv4/IPv6, excluding stub, LAN, tunnel, and split-DNS links) read-only.
     alt Ubuntu security evidence available
       Note over N: Compare the security image package<br/>with the installed image package
       %%> - Report true and the target version for a newer security image, or false and a null target if none is newer.
     else Inconclusive check
       Note over N: Keep availability and target unknown
     end
-    N->>B: Publish node state<br/>kernel · separate OS reboot flag
-    %%> - Observation and security check times can differ. The check installs nothing and never reboots the node.
+    N->>B: Publish node state<br/>kernel · time · dns · reboot flag
+    %%> - Observation and security check times can differ. The check installs nothing, writes no host time or DNS config, and never reboots the node.
     B-->>G: Update the recorded state
-    opt Kernel facts or reboot flag changed
+    opt Observed facts or reboot flag changed
       G->>B: Publish node.updated
-      %%> - Changes to sampling times alone do not trigger this event.
+      %%> - Changes to sampling times or sub-threshold clock offset jitter alone do not trigger this event.
     end
   end
   C->>G: doctor<br/>GET /api/v1/nodes/{node}/doctor
@@ -36,13 +37,13 @@ sequenceDiagram
     G--xC: 500 internal
   else Node found
     Note over G: Read the same record as node:show
-    %%> - No live probe or Operation. Missing kernel evidence does not fail the read.
+    %%> - No live probe or Operation. Missing kernel, time, or DNS evidence does not fail the read or mark the node unhealthy.
     alt Fresh managed Linux report
-      Note over G: Include the reported kernel if available
+      Note over G: Include reported kernel, time, and dns if available
     else Report missing or at least 75 seconds old
-      Note over G: Return null for kernel and reboot_required
+      Note over G: Return null for kernel, time, dns, and reboot_required
     else Other platform or operator node
-      Note over G: Return null for kernel
+      Note over G: Return null for kernel, time, and dns
     end
-    G-->>C: 200 Node<br/>health · drift · kernel · reboot_required
+    G-->>C: 200 Node<br/>health · drift · kernel · time · dns · reboot_required
   end

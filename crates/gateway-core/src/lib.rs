@@ -39,6 +39,7 @@ pub mod firewall;
 pub mod lan;
 pub mod locks;
 pub mod logs;
+pub mod macos_signing;
 pub mod managed;
 pub mod nats_auth;
 pub mod nats_config;

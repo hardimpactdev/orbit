@@ -686,6 +686,8 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "health": health,
                 "reboot_required": fresh.map(|(report, _)| report.reboot_required),
                 "kernel": fresh.and_then(|(report, _)| converge::kernel_observation(&db_node, report)),
+                "time": fresh.and_then(|(report, _)| converge::time_observation(&db_node, report)),
+                "dns": fresh.and_then(|(report, _)| converge::dns_observation(&db_node, report)),
                 "agent": liveness.agent_json(),
                 "wireguard_ip": n.wireguard_ip,
                 "lan_ip": n.lan_ip,

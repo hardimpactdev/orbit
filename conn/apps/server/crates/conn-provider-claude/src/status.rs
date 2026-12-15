@@ -12,9 +12,13 @@
 //!
 //! Not ported, on purpose: reset credits (`readClaudeResetCredits` calls Anthropic's API) and
 //! the organization id (`readClaudeOrganizationId` reads Claude's account file), the version
-//! advisory (a registry lookup), skills discovery, custom models, and the effort caps of
-//! Claude's settings (`capClaudeCatalogEffort`: the host reads them, the entry does not
-//! apply them yet).
+//! advisory (a registry lookup), skills discovery and custom models.
+//!
+//! Each settings source's effort caps (`maxEffortLevel`, and per model in `modelSettings`)
+//! trim the ranked effort choices the entry advertises (`capClaudeCatalogEffort`): every
+//! ceiling that applies to a model holds, a model key matches a slug or an alias as a
+//! selection does, and a default above the ceiling is dropped. Prompt values such as
+//! `ultrathink` and boolean options are not ranked and stay. A failed probe caps nothing.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -468,6 +472,113 @@ fn effort_cap(settings: &Value) -> Option<EffortCap> {
         .filter_map(|(model, entry)| Some((model.clone(), level(&entry["maxEffortLevel"])?)))
         .collect();
     (max.is_some() || !per_model.is_empty()).then_some(EffortCap { max, per_model })
+}
+
+/// The rank of a ranked effort level; `None` for a prompt value or anything else.
+fn effort_rank(level: &str) -> Option<usize> {
+    EFFORT_LEVELS.iter().position(|l| *l == level)
+}
+
+/// `capClaudeCatalogEffort`: each model's ranked effort choices above the lowest ceiling that
+/// applies to it go. A model key names a model as a selection does: its slug, else an alias in
+/// any case. A model no ceiling trims is returned as it was.
+fn cap_effort(models: Vec<Value>, caps: &[EffortCap]) -> Vec<Value> {
+    if caps.is_empty() {
+        return models;
+    }
+    let global = caps
+        .iter()
+        .filter_map(|c| c.max.as_deref().and_then(effort_rank))
+        .min();
+    let target = |key: &str| -> Option<&str> {
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        models
+            .iter()
+            .find(|m| m["slug"] == key)
+            .or_else(|| {
+                models.iter().find(|m| {
+                    m["aliases"].as_array().is_some_and(|aliases| {
+                        aliases
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|a| a.eq_ignore_ascii_case(key))
+                    })
+                })
+            })
+            .and_then(|m| m["slug"].as_str())
+    };
+    let per_model: Vec<(String, usize)> = caps
+        .iter()
+        .flat_map(|c| &c.per_model)
+        .filter_map(|(key, level)| Some((target(key)?.to_owned(), effort_rank(level)?)))
+        .collect();
+    models
+        .into_iter()
+        .map(|model| {
+            let slug = model["slug"].as_str().unwrap_or_default();
+            let ceiling = per_model
+                .iter()
+                .filter(|(s, _)| s == slug)
+                .map(|(_, rank)| *rank)
+                .chain(global)
+                .min();
+            match ceiling {
+                Some(ceiling) => cap_model(model, ceiling),
+                None => model,
+            }
+        })
+        .collect()
+}
+
+/// One model's `effort` select without the ranked choices above `ceiling`; untouched when
+/// none is above it.
+fn cap_model(mut model: Value, ceiling: usize) -> Value {
+    let above = |option: &Value| {
+        option["id"]
+            .as_str()
+            .and_then(effort_rank)
+            .is_some_and(|rank| rank > ceiling)
+    };
+    let Some(descriptors) = model
+        .pointer_mut("/capabilities/optionDescriptors")
+        .and_then(Value::as_array_mut)
+    else {
+        return model;
+    };
+    let mut emptied = false;
+    for descriptor in descriptors.iter_mut() {
+        if descriptor["id"] != "effort" || descriptor["type"] != "select" {
+            continue;
+        }
+        let Some(options) = descriptor.get_mut("options").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if !options.iter().any(above) {
+            continue;
+        }
+        // The default is an optional flag: a removed choice takes it with it.
+        options.retain(|o| !above(o));
+        emptied |= options.is_empty();
+        let current_removed = descriptor["currentValue"]
+            .as_str()
+            .and_then(effort_rank)
+            .is_some_and(|rank| rank > ceiling);
+        if current_removed && let Some(fields) = descriptor.as_object_mut() {
+            fields.remove("currentValue");
+        }
+    }
+    // A select the ceiling left without choices would accept any value, so it goes.
+    if emptied {
+        descriptors.retain(|d| {
+            d["id"] != "effort"
+                || d["type"] != "select"
+                || d["options"].as_array().is_none_or(|o| !o.is_empty())
+        });
+    }
+    model
 }
 
 impl Capabilities {
@@ -1176,7 +1287,10 @@ where
             &caps.models,
         ));
     }
-    let models = settings.custom_models.display(models);
+    let mut models = settings.custom_models.display(models);
+    if let Some(caps) = &caps {
+        models = cap_effort(models, &caps.effort_caps);
+    }
     let Some(caps) = caps else {
         let message = match &answer {
             Err(e) if e.contains("timeout") => format!(
@@ -1513,6 +1627,353 @@ mod tests {
         assert_eq!(
             usage_limits(Some(&json!({"rate_limits_available": false})), "t")["unavailable"],
             json!({"reason": "unsupported"})
+        );
+    }
+
+    /// Runs [`check`] for the custom `claudeReview` instance against a stub `claude` that
+    /// prints a version, with the host's successful answer carrying `settings` (`None`: a
+    /// failed host call).
+    #[cfg(unix)]
+    async fn probe_with(settings: Option<Value>) -> Value {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "conn-claude-status-caps-{}",
+            conn_support::uuid_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let program = root.join("claude");
+        std::fs::write(&program, "#!/bin/sh\necho '9.0.0 (Claude Code)'\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let status_settings = StatusSettings {
+            binary_path: program.to_string_lossy().into_owned(),
+            home_path: "/claude-review-home".into(),
+            display_name: Some("Claude Review".into()),
+            custom_models: crate::catalog::CustomModels::parse(&json!([{
+                "slug": "review-model", "name": "Review Model",
+                "capabilities": {"optionDescriptors": [
+                    {"id": "effort", "label": "Reasoning", "type": "select", "options": [
+                        {"id": "low", "label": "Low"},
+                        {"id": "max", "label": "Max", "isDefault": true}]},
+                    {"id": "contextWindow", "label": "Context Window", "type": "select",
+                        "options": [{"id": "200k", "label": "200k", "isDefault": true}]}]}},
+                {"slug": "max-only", "name": "Max Only", "capabilities": {"optionDescriptors": [
+                    {"id": "effort", "label": "Reasoning", "type": "select",
+                        "options": [{"id": "max", "label": "Max", "isDefault": true}]},
+                    {"id": "fastMode", "label": "Fast Mode", "type": "boolean"}]}}])),
+            ..StatusSettings::default()
+        };
+        let manifest = conn_provider::LiveManifest::default();
+        let input = ProbeInput {
+            instance_id: "claudeReview",
+            settings: &status_settings,
+            host_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            settings_entrypoint: None,
+            settings_base_url: None,
+            cwd: Some(root.clone()),
+            checked_at: "2026-12-15T00:00:00.000Z".into(),
+            manifest: &manifest,
+        };
+        let answer = settings.map(|settings| {
+            json!({
+                "account": {"email": "dev@example.com", "tokenSource": "claude.ai",
+                    "subscriptionType": "max"},
+                "commands": [],
+                "models": [{"value": "gateway-model", "displayName": "Gateway",
+                    "supportsEffort": true,
+                    "supportedEffortLevels": ["low", "medium", "high", "max"]}],
+                "settings": settings,
+            })
+        });
+        let entry = check(input, |_, _, _| async move {
+            answer.ok_or_else(|| "host failed".to_owned())
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(entry["instanceId"], "claudeReview", "{entry}");
+        assert_eq!(entry["driver"], "claudeAgent", "{entry}");
+        assert_eq!(entry["displayName"], "Claude Review", "{entry}");
+        entry
+    }
+
+    fn model<'a>(entry: &'a Value, slug: &str) -> &'a Value {
+        entry["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["slug"] == slug)
+            .unwrap_or_else(|| panic!("{slug} missing from {entry}"))
+    }
+
+    fn effort(entry: &Value, slug: &str) -> Value {
+        model(entry, slug)["capabilities"]["optionDescriptors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == "effort")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    /// The effort choice ids the returned entry offers for `slug`, in order.
+    fn choices(entry: &Value, slug: &str) -> Vec<String> {
+        effort(entry, slug)["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|o| o["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn ranked(entry: &Value, slug: &str) -> Vec<String> {
+        choices(entry, slug)
+            .into_iter()
+            .filter(|c| EFFORT_LEVELS.contains(&c.as_str()))
+            .collect()
+    }
+
+    fn default_choice(entry: &Value, slug: &str) -> Option<String> {
+        effort(entry, slug)["options"]
+            .as_array()?
+            .iter()
+            .find(|o| o["isDefault"] == true)
+            .and_then(|o| o["id"].as_str())
+            .map(str::to_owned)
+    }
+
+    /// Every descriptor but `effort`, which a cap must leave as it was.
+    fn others(entry: &Value, slug: &str) -> Vec<Value> {
+        model(entry, slug)["capabilities"]["optionDescriptors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["id"] != "effort")
+            .cloned()
+            .collect()
+    }
+
+    fn global(level: Value) -> Value {
+        json!({"sources": [{"settings": {"maxEffortLevel": level, "modelSettings": {}}}]})
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_global_effort_cap_trims_every_models_ranked_choices() {
+        let uncapped = probe_with(Some(json!({"sources": []}))).await;
+        let capped = probe_with(Some(global(json!("high")))).await;
+        assert_eq!(
+            ranked(&uncapped, "claude-opus-5-5"),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(
+            ranked(&capped, "claude-opus-5-5"),
+            ["low", "medium", "high"]
+        );
+        // Ultrathink is a prompt, not a ranked level: it stays, after the levels, as before.
+        assert_eq!(
+            choices(&capped, "claude-opus-5-5"),
+            ["low", "medium", "high", "ultrathink"]
+        );
+        let opus = effort(&capped, "claude-opus-5-5");
+        assert_eq!(opus["promptInjectedValues"], json!(["ultrathink"]));
+        assert_eq!(opus["label"], "Reasoning");
+        assert_eq!(opus["type"], "select");
+        assert_eq!(
+            default_choice(&capped, "claude-opus-5-5").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            ranked(&capped, "claude-sonnet-5-5"),
+            ["low", "medium", "high"]
+        );
+        assert_eq!(
+            default_choice(&capped, "claude-sonnet-5-5").as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            ranked(&capped, "claude-opus-4-6"),
+            ["low", "medium", "high"]
+        );
+        // Custom and reported models are Claude models of this instance too.
+        assert_eq!(ranked(&capped, "review-model"), ["low"]);
+        assert_eq!(ranked(&capped, "gateway-model"), ["low", "medium", "high"]);
+        assert_eq!(
+            choices(&capped, "gateway-model"),
+            ["default", "low", "medium", "high"]
+        );
+        assert_eq!(
+            default_choice(&capped, "gateway-model").as_deref(),
+            Some("default")
+        );
+        // A select the ceiling empties would accept anything, so the model offers no effort.
+        assert_eq!(ranked(&uncapped, "max-only"), ["max"]);
+        assert_eq!(effort(&capped, "max-only"), Value::Null);
+        // Booleans, context windows and every other field are as the uncapped probe gave them.
+        let all = |entry: &Value| -> Vec<String> {
+            entry["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["slug"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(all(&capped), all(&uncapped));
+        for slug in all(&uncapped) {
+            assert_eq!(others(&capped, &slug), others(&uncapped, &slug), "{slug}");
+            let strip = |entry: &Value| {
+                let mut m = model(entry, &slug).clone();
+                m["capabilities"] = Value::Null;
+                m
+            };
+            assert_eq!(strip(&capped), strip(&uncapped), "{slug}");
+        }
+        assert_eq!(
+            model(&capped, "claude-haiku-4-5"),
+            model(&uncapped, "claude-haiku-4-5")
+        );
+        let mut rest = capped;
+        rest["models"] = Value::Null;
+        let mut control = uncapped;
+        control["models"] = Value::Null;
+        assert_eq!(rest, control);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_model_cap_trims_only_that_model() {
+        let uncapped = probe_with(Some(json!({"sources": []}))).await;
+        let capped = probe_with(Some(json!({"sources": [{"settings": {
+            "modelSettings": {"claude-opus-5-5": {"maxEffortLevel": "medium"}}}}]})))
+        .await;
+        assert_eq!(ranked(&capped, "claude-opus-5-5"), ["low", "medium"]);
+        assert_eq!(
+            default_choice(&capped, "claude-opus-5-5").as_deref(),
+            Some("medium")
+        );
+        for slug in [
+            "claude-sonnet-5-5",
+            "claude-fable-5-2",
+            "review-model",
+            "gateway-model",
+        ] {
+            assert_eq!(model(&capped, slug), model(&uncapped, slug), "{slug}");
+        }
+        // A key matches as the catalog matches a selection: the slug, or an alias in any case.
+        let alias = probe_with(Some(json!({"effective": {
+            "modelSettings": {"Sonnet": {"maxEffortLevel": "low"}}}})))
+        .await;
+        assert_eq!(ranked(&alias, "claude-sonnet-5-5"), ["low"]);
+        assert_eq!(
+            model(&alias, "claude-opus-5-5"),
+            model(&uncapped, "claude-opus-5-5")
+        );
+        assert_eq!(
+            model(&alias, "claude-sonnet-5"),
+            model(&uncapped, "claude-sonnet-5")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_applicable_ceiling_holds() {
+        let capped = probe_with(Some(json!({"sources": [
+            {"settings": {"maxEffortLevel": "xhigh", "modelSettings": {}}},
+            {"settings": {"modelSettings": {"claude-opus-5-5": {"maxEffortLevel": "high"}}}},
+            {"settings": {"maxEffortLevel": "max",
+                "modelSettings": {"claude-sonnet-5-5": {"maxEffortLevel": "max"}}}},
+        ]})))
+        .await;
+        assert_eq!(
+            ranked(&capped, "claude-opus-5-5"),
+            ["low", "medium", "high"]
+        );
+        assert_eq!(
+            ranked(&capped, "claude-sonnet-5-5"),
+            ["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            ranked(&capped, "claude-fable-5-2"),
+            ["low", "medium", "high", "xhigh"]
+        );
+        // A lower global ceiling wins over a higher model ceiling.
+        let lower = probe_with(Some(json!({"sources": [{"settings": {
+            "maxEffortLevel": "medium",
+            "modelSettings": {"claude-sonnet-5-5": {"maxEffortLevel": "xhigh"}}}}]})))
+        .await;
+        assert_eq!(ranked(&lower, "claude-sonnet-5-5"), ["low", "medium"]);
+        assert_eq!(ranked(&lower, "claude-opus-5-5"), ["low", "medium"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_default_above_the_ceiling_is_dropped() {
+        let uncapped = probe_with(Some(json!({"sources": []}))).await;
+        let capped = probe_with(Some(global(json!("low")))).await;
+        assert_eq!(choices(&capped, "claude-opus-5-5"), ["low", "ultrathink"]);
+        assert_eq!(default_choice(&capped, "claude-opus-5-5"), None);
+        assert_eq!(default_choice(&capped, "claude-sonnet-5-5"), None);
+        assert_eq!(default_choice(&capped, "review-model"), None);
+        let opus = effort(&capped, "claude-opus-5-5");
+        assert!(
+            opus["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|o| o.get("isDefault").is_none()),
+            "{opus}"
+        );
+        assert!(opus.get("currentValue").is_none(), "{opus}");
+        // The model-level default flag is not an effort choice and stays.
+        assert_eq!(model(&capped, "claude-opus-5-5")["isDefault"], true);
+        assert_eq!(
+            others(&capped, "claude-opus-5-5"),
+            others(&uncapped, "claude-opus-5-5")
+        );
+        // At the ceiling the default is kept.
+        let at = probe_with(Some(global(json!("medium")))).await;
+        assert_eq!(
+            default_choice(&at, "claude-opus-5-5").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(default_choice(&at, "claude-sonnet-5-5"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_a_recognized_cap_the_models_are_unchanged() {
+        let uncapped = probe_with(Some(json!({"sources": []}))).await;
+        for settings in [
+            json!(null),
+            json!({}),
+            json!({"effective": {}}),
+            json!({"effective": {"maxEffortLevel": "max", "modelSettings": {}}}),
+            global(json!("turbo")),
+            global(json!("ultrathink")),
+            global(json!("ultracode")),
+            global(json!("HIGH")),
+            global(json!(true)),
+            global(json!(2)),
+            global(json!(null)),
+            json!({"sources": [{"settings": {"modelSettings": {
+                "claude-opus-5-5": {"maxEffortLevel": "bogus"},
+                "claude-sonnet-5-5": {"maxEffortLevel": false},
+                "claude-nothing": {"maxEffortLevel": "low"},
+                "anthropic/claude-opus-5-5": {"maxEffortLevel": "low"}}}}]}),
+            json!({"sources": "high"}),
+        ] {
+            let entry = probe_with(Some(settings.clone())).await;
+            assert_eq!(entry["models"], uncapped["models"], "{settings}");
+        }
+        // A failed probe advertises what it did before.
+        let failed = probe_with(None).await;
+        let catalog = probe_with(Some(json!({"sources": []}))).await;
+        assert_eq!(failed["status"], "warning");
+        assert_eq!(
+            model(&failed, "claude-opus-5-5"),
+            model(&catalog, "claude-opus-5-5")
+        );
+        assert_eq!(
+            ranked(&failed, "claude-opus-5-5"),
+            ["low", "medium", "high", "xhigh", "max"]
         );
     }
 }

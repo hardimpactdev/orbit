@@ -44,6 +44,9 @@ cases:
               - {path: data.drift, type: object}
               - {path: data.kernel.running_release, type: string, min_len: 1}
               - {path: data.kernel.security_update_available, in: [true, false, null]}
+              - {path: data.time.service, in: [chrony, systemd-timesyncd, ntpd, ntpsec, openntpd, host, none, null]}
+              - {path: data.time.synchronized, in: [true, false, null]}
+              - {path: data.dns.resolver, in: [systemd-resolved, resolv.conf, null]}
     expect:
       - unchanged: {since: act, what: [operations]}
 
