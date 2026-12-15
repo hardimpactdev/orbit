@@ -33,6 +33,7 @@ sequenceDiagram
         G->>N: In-place sealed process.update order for existing cAdvisor Process
         %%> Triggered only by explicit `metrics:exporter:enable` calls when the stored active cAdvisor spec differs from the desired spec, such as adding the private WireGuard `http://<wireguard_ip>:19102/healthz` Docker `HEALTHCHECK`. Automatic post-converge hooks (`node:add`, `node:converge`) leave an already active running cAdvisor Process and its stored spec unchanged.
         N->>D: Park current container, start replacement with WireGuard /healthz HEALTHCHECK, verify stability and Docker health
+        %%> After the 5-second stability check, the replacement candidate uses a bounded 75-second Docker health window because it carries Orbit's `startup.healthcheck_command` with no explicit Process `health_check`, allowing inherited 30-second Docker probe intervals (t35/t65) to finish while succeeding immediately once `healthy`. Rollback verification keeps the standard 30-second Docker health deadline.
         alt Candidate passes stability and Docker health check
           D-->>N: Running and healthy
           N-->>G: Journaled receipt (applied) · remove parked container
