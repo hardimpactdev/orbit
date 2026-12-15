@@ -35,7 +35,8 @@ esac
 [[ "$sha" = tip || "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full upstream commit SHA, got '$sha'." >&2; exit 2; }
 
 checkout="$(mktemp -d "${TMPDIR:-/tmp}/conn-t3-audit.XXXXXX")"
-trap 'rm -rf "$checkout"' EXIT
+fallback_dirs=()
+trap 'rm -rf -- "$checkout" "${fallback_dirs[@]}"' EXIT
 git -C "$checkout" init -q
 git -C "$checkout" remote add origin "$url"
 git -C "$checkout" fetch --quiet --filter=blob:none --no-tags origin refs/heads/main:refs/remotes/origin/main
@@ -50,18 +51,19 @@ git -C "$checkout" checkout --quiet --detach "$sha"
 if "$install"; then
   install_env=(CI=1 VP_NO_UPDATE_CHECK=1)
   if [ -n "${pnpm_config_store_dir:-}" ] && ! dir_writable_or_creatable "$pnpm_config_store_dir"; then
-    fallback_store="${TMPDIR:-/tmp}/conn-t3-pnpm-store-$(id -u)"
-    (umask 077 && mkdir -p "$fallback_store")
+    fallback_store="$(mktemp -d "${TMPDIR:-/tmp}/conn-t3-pnpm-store.XXXXXXXX")"
+    fallback_dirs+=("$fallback_store")
     echo "pnpm_config_store_dir ($pnpm_config_store_dir) is not writable; using $fallback_store" >&2
     install_env+=("pnpm_config_store_dir=$fallback_store")
   fi
   if [ -n "${VP_HOME:-}" ] && ! dir_writable_or_creatable "$VP_HOME"; then
-    fallback_vp_home="${TMPDIR:-/tmp}/conn-t3-vp-home-$(id -u)"
-    (umask 077 && mkdir -p "$fallback_vp_home")
+    fallback_vp_home="$(mktemp -d "${TMPDIR:-/tmp}/conn-t3-vp-home.XXXXXXXX")"
+    fallback_dirs+=("$fallback_vp_home")
     echo "VP_HOME ($VP_HOME) is not writable; using $fallback_vp_home" >&2
     install_env+=("VP_HOME=$fallback_vp_home")
   fi
   (cd "$checkout" && env "${install_env[@]}" vp i --frozen-lockfile) >&2
+  rm -rf -- "${fallback_dirs[@]}"
 fi
 echo "Upstream T3 $sha" >&2
 printf '%s\n' "$checkout"

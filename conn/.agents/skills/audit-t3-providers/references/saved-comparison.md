@@ -132,6 +132,8 @@ for pair in conn-server/t3_fixture_replay conn-provider-codex/conformance; do
   sha256sum "$D/bin/$pair"
 done
 
+engine=crates/conn-engine/tools/t3-fixture-replay/check.mjs
+codex=crates/conn-provider-codex/tools/conformance.mjs
 for tree in "$D/base" "$D/claude"; do
   upstream node tools/sdk-pin.mjs
   for selector in \
@@ -141,12 +143,44 @@ for tree in "$D/base" "$D/claude"; do
     claude_background_wake_before_queued_prompt_no_echo/claudeAgent
   do
     echo "$tree $selector"
-    upstream node crates/conn-engine/tools/t3-fixture-replay/check.mjs --only "$selector"
+    upstream node "$engine" --keep --only "$selector"
   done
 done
 ```
 
-Expect SDK `0.3.321` twice and **1 of 1** for each case-sensitive selector. The historical 401 guidance agrees exactly. The target prints `INTENTIONAL DIFF` on exit 0 only for the exact extra T3 settings-login instruction. Orbit owns provider accounts. Require the default credential path, complete matching SDK frames, a failed first run classified as `api_error_401`, exact Station CLI login and API-key guidance, and the full upstream assertion including recovery on a copy. Report the target's separate `ThreadMergeBack.integration.test.ts` warning for both missing sibling variants. Neither is exercised by these selectors.
+Expect SDK `0.3.321` twice and **1 of 1** for each case-sensitive selector. The historical 401 guidance agrees exactly. The target prints `INTENTIONAL DIFF` on exit 0 only for the exact extra T3 settings-login instruction. Orbit owns provider accounts. Require the default credential path, complete matching SDK frames, a failed first run classified as `api_error_401`, exact Station CLI login and API-key guidance, and the full upstream assertion including recovery on a copy.
+
+### Check what actually ran
+
+Count only the requested results. Unselected fixture callbacks return immediately and still appear in Vitest totals. At `$BASE`, the imported `ThreadMergeBack.integration.test.ts` runs outside the `--only` filter. Both `thread_merge_back_siblings/codex` and `thread_merge_back_siblings/claudeAgent` write plans and results even for an unmatched selector. Expect three driver results per positive run and two per unmatched run. At `$CL`, report the warning that both siblings are absent. Expect one result per positive run and zero per unmatched run.
+
+`--keep` prints a private work folder even on success. Find the exact selector in `variants.json` and its single passed assertion in `report.json`. Check its own `plan.json` and `result.json` in the matching scenario directory. Require `host-result.json` to show completion without a mismatch and a cursor equal to both the total and the line count of `transcript.ndjson`. For the 401 case compare `actual` and `expected` in the work folder's `claude-401.json`. Keep raw captures private.
+
+Run these controls separately. Require exit 2 **and** the expected diagnostic so an unrelated setup failure cannot pass. Count no coverage for these calls.
+
+```bash
+expect_gap() {
+  local diagnostic=$1 output status=0
+  shift
+  output=$(upstream node "$@" 2>&1) || status=$?
+  printf '%s\nexit=%s\n' "$output" "$status"
+  [[ $status == 2 && $output == *"$diagnostic"* ]]
+}
+for tree in "$D/base" "$D/claude"; do
+  for selector in usage_limit/claudeagent missing_baseline_case/claudeAgent; do
+    expect_gap "no fixture variants match --only $selector" "$engine" --keep --only "$selector"
+  done
+done
+tree="$D/claude"
+for driver in codex claudeAgent; do
+  expect_gap "no ThreadMergeBack.integration.test.ts" "$engine" --only "thread_merge_back_siblings/$driver"
+done
+tree="$D/tip"
+expect_gap "duplicate scenario selection" "$codex" mcp mcp
+expect_gap "unknown scenario Device" "$codex" mcp Device
+```
+
+### Compare Codex captures
 
 Run both Codex scenarios **together** twice per revision. Keep both exit codes and record the first open field. The block returns 1 if either revision has an open difference.
 
@@ -155,7 +189,7 @@ comparison_status=0
 for tree in "$D/base" "$D/tip"; do
   for attempt in 1 2; do
     status=0
-    upstream node crates/conn-provider-codex/tools/conformance.mjs mcp device || status=$?
+    upstream node "$codex" --keep mcp device || status=$?
     echo "$tree mcp device attempt=$attempt exit=$status"
     case "$status" in
       0) ;;
@@ -167,5 +201,7 @@ done
 sha256sum docs/upkeep.md "$D/bin/"*/*
 (exit "$comparison_status")
 ```
+
+In each work folder, check both `mcp/` and `device/`. Inspect `ts/stub.ndjson` and `rust/stub.ndjson` for ordered frames and one successful runtime exit per process. Confirm one completed turn per side in `ts/calls.json` and `rust/events.json`.
 
 Distinguish named `RAW` differences from `OPEN`. Check the [reviewed Codex MCP and device differences](../../../../apps/server/crates/conn-provider-codex/README.md#codex-mcp-and-device-comparison) for the Conn revision under test. Report both runs, including intermittent failures. Exit 1 with complete evidence is a real finding, even at the checkpoint. Exit 2 means missing coverage. Neither result alone attributes a change to vendor packages. Save sanitized findings, verify the checkpoint hash stayed unchanged, then remove only your private `$D` with `rm -rf -- "${D:?}"`.

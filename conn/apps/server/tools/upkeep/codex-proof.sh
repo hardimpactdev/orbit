@@ -53,7 +53,14 @@ while (( $# > 0 )); do
 done
 
 stage=$(/usr/bin/mktemp -d /tmp/conn-proof-stage.XXXXXXXX)
-trap '/usr/bin/rm -rf -- "$stage"' EXIT
+cleanup_stage() {
+  local result=$?
+  # cp --parents can leave read-only directories even on failure. Skip links.
+  /usr/bin/find -P "$stage" -type d ! -perm -0700 -exec /usr/bin/chmod u+rwx -- {} \; || :
+  /usr/bin/rm -rf -- "$stage" || :
+  exit "$result"
+}
+trap cleanup_stage EXIT
 printf 'outside\n' > "$stage/canary"
 input=$stage/input
 /usr/bin/mkdir "$input"

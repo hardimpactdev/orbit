@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -178,4 +178,38 @@ test("t3-checkout.sh validates --rev before touching the network", () => {
   });
   assert.equal(run.status, 2);
   assert.match(run.stderr, /Expected a full upstream commit SHA/);
+});
+
+test("t3-checkout.sh uses private fallback stores only for unusable paths", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "conn-t3-install-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const blocked = join(dir, "file");
+  writeFileSync(blocked, "");
+  for (const name of ["pnpm-store", "vp-home"]) {
+    symlinkSync(dir, join(dir, `conn-t3-${name}-${process.getuid()}`));
+  }
+  writeFileSync(join(dir, "git"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  writeFileSync(join(dir, "vp"), `#!/bin/bash
+set -eu
+[[ "$*" == "i --frozen-lockfile" ]]
+for store in "$pnpm_config_store_dir" "$VP_HOME"; do
+  [[ $store == "$TMPDIR"/* && -d $store && ! -L $store && -O $store ]]
+  [[ $(stat -c %a "$store") == 700 ]]
+done
+[[ "$pnpm_config_store_dir" != "$VP_HOME" ]]
+printf '%s\\n' "$pnpm_config_store_dir" "$VP_HOME" > "$TMPDIR/stores"
+`, { mode: 0o700 });
+  const install = (pnpm, vp) => {
+    execFileSync("bash", [join(import.meta.dirname, "t3-checkout.sh"), "--install"], {
+      env: { HOME: dir, TMPDIR: dir, PATH: `${dir}:/usr/bin:/bin`, pnpm_config_store_dir: pnpm, VP_HOME: vp },
+      stdio: "pipe",
+    });
+    return readFileSync(join(dir, "stores"), "utf8").trim().split("\n");
+  };
+  const stores = [...install(blocked, blocked), ...install(blocked, blocked)];
+  assert.equal(new Set(stores).size, 4);
+  assert.ok(!stores.some(existsSync));
+  const configured = ["pnpm", "vp-home"].map((name) => mkdtempSync(join(dir, name)));
+  assert.deepEqual(install(...configured), configured);
+  assert.ok(configured.every(existsSync));
 });
