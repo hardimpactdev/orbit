@@ -27,7 +27,13 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
-import { t3Root } from "../../../tools/t3.mjs";
+import {
+  t3Root,
+  t3ServerRelativeImport,
+  t3ServerTestkitDir,
+  t3ServerTestkitFixturesDir,
+  t3VpBin,
+} from "../../../tools/t3.mjs";
 import { gitEnv, sealedNodeEnv } from "../../../tools/sealed-env.mjs";
 import { readScenarios, scenarioTestSource } from "./scenarios.mjs";
 
@@ -50,19 +56,23 @@ if (harness === undefined) {
 }
 
 const MONOREPO = t3Root();
+const TESTKIT_DIR = t3ServerTestkitDir(MONOREPO);
+const FIXTURES_DIR = t3ServerTestkitFixturesDir(MONOREPO);
+const VP_BIN = t3VpBin(MONOREPO);
 
 const CRATE = NodePath.dirname(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)));
 
 const TEST_SOURCE = `
 import * as fs from "node:fs";
 import * as NodeUrl from "node:url";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
-import { ${harness.name} as HARNESS } from "../Adapters/${harness.file}";
-import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
+import { ${harness.name} as HARNESS } from "${t3ServerRelativeImport(TESTKIT_DIR, `src/orchestration-v2/Adapters/${harness.file}`, MONOREPO)}";
+import * as ProviderAdapterRegistry from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/ProviderAdapterRegistry.ts", MONOREPO)}";
 import { itRunsReplayFixtures, runReplayFixture } from "./ProviderReplayFixtures.ts";
 
 const OUT = __OUT__;
@@ -132,6 +142,7 @@ const capture = (input: any) => {
     const log: Array<unknown> = [];
     const transcripts: Array<unknown> = [];
     return runReplayFixture({ ...input, harness: tapped(log, transcripts) as any }).pipe(
+      Effect.provide(NodeCrypto.layer),
       Effect.exit,
       Effect.tap((exit) =>
         Effect.sync(() =>
@@ -159,7 +170,7 @@ __SCENARIO_TESTS__
 `;
 
 const server = NodePath.join(MONOREPO, "apps/server");
-const testkit = NodePath.join(server, "src/orchestration-v2/testkit");
+const testkit = TESTKIT_DIR;
 // The name carries this run's PID, so runs side by side on one checkout do not collide.
 const testFile = NodePath.join(testkit, `ConnAcpCapture${flavor}.${process.pid}.tmp.test.ts`);
 const scenarios = readScenarios(flavor, harness.transcript).filter((s) => only.length === 0 || only.includes(s.name));
@@ -180,7 +191,7 @@ NodeFS.writeFileSync(
 );
 let status = 0;
 try {
-  NodeChildProcess.execFileSync("vp", ["test", "run", NodePath.relative(server, testFile)], {
+  NodeChildProcess.execFileSync(process.execPath, [VP_BIN, "test", "run", NodePath.relative(server, testFile)], {
     cwd: server,
     stdio: "inherit",
     // Sealed: T3's code and the stub it starts get a throwaway HOME and only what node needs.
@@ -195,7 +206,7 @@ try {
 
 // `release_replay_gate` steps of a fixture's input.ts, in order, with the run before each.
 function fixtureGates(name) {
-  const file = NodePath.join(testkit, "fixtures", name, "input.ts");
+  const file = NodePath.join(FIXTURES_DIR, name, "input.ts");
   if (!NodeFS.existsSync(file)) return [];
   const source = NodeFS.readFileSync(file, "utf8");
   const constant = (id) => {

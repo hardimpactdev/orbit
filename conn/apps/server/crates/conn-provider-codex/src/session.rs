@@ -433,17 +433,14 @@ impl CodexSession {
                 .await?;
         }
         inner.check_open()?;
-        // TS: `hasT3Mcp` when the thread has an MCP session; the engine passes it as the
-        // `conn` server, with the session's `device` capability. Browser tools on: the
-        // session carries no finer answer (TS reads `browserToolsAvailable`).
         let t3_tools = inner
             .lock()
             .mcp_servers
             .iter()
             .find(|s| s.name == "conn")
             .map(|s| ToolAvailability {
+                desktop: s.desktop,
                 device: s.device_tools,
-                ..ToolAvailability::default()
             });
         let catalog = crate::lock(&inner.catalog).clone();
         // An orphan turn can start, and the goal can end or change, at any point before the
@@ -2622,13 +2619,15 @@ impl Session for CodexSession {
                     &model,
                 )
                 .await?;
-            if input
+            params["threadSource"] = if input
                 .thread_id
                 .as_str()
                 .starts_with("thread:delegated-task:")
             {
-                params["threadSource"] = json!("subagent");
-            }
+                json!("subagent")
+            } else {
+                json!("user")
+            };
             let result = inner
                 .server
                 .request("thread/start", params)
@@ -4817,6 +4816,9 @@ done
         assert_eq!(resumes.len(), 1, "{resumes:?}");
         assert_eq!(resumes[0]["config"]["model_reasoning_effort"], "high");
         assert_eq!(resumes[0]["excludeTurns"], true);
+        for params in forks.iter().chain(&resumes) {
+            assert!(params.get("threadSource").is_none());
+        }
         let starts = sent("thread/start");
         assert!(
             starts[0]["config"].get("model_reasoning_effort").is_none(),

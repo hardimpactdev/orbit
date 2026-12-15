@@ -32,13 +32,46 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import { parseArgs } from "node:util";
 
 import { exampleBinary } from "../../../../tools/check-binaries.mjs";
-import { t3Root, repoRoot } from "../../../../tools/t3.mjs";
+import {
+  t3Root,
+  repoRoot,
+  t3ServerRelativeImport,
+  t3ServerTestkitDir,
+  t3VpBin,
+} from "../../../../tools/t3.mjs";
 import { sealedNodeEnv } from "../../../../tools/sealed-env.mjs";
 import { GUARD_IMPORT } from "../../../../tools/no-outside-fetch.mjs";
+import { replayEvidence } from "./evidence.mjs";
 
-const MONOREPO = t3Root();
+function requireCoverage(read, work) {
+  try {
+    return read();
+  } catch (error) {
+    console.error(`MISSING COVERAGE: t3-fixture-replay: ${error.message}`);
+    if (work) console.error(`work folder: ${work}`);
+    process.exit(2);
+  }
+}
+
+function options() {
+  const { values } = parseArgs({
+    options: { keep: { type: "boolean" }, only: { type: "string", multiple: true } },
+  });
+  if (values.only && (values.only.length !== 1 || !values.only[0])) {
+    throw new Error("expected one --only <fixture>/<driver> or --only '*/<driver>'");
+  }
+  return { keep: values.keep, only: values.only?.[0] ?? null };
+}
+
+const { keep, only } = requireCoverage(options);
+const MONOREPO = requireCoverage(t3Root);
+const TESTKIT_DIR = requireCoverage(() => t3ServerTestkitDir(MONOREPO));
+const VP_BIN = requireCoverage(() => t3VpBin(MONOREPO));
+const HAS_GROK_HARNESS = NodeFS.existsSync(NodePath.join(MONOREPO, "apps/server/src/orchestration-v2/Adapters/GrokAdapterV2.testkit.ts"));
+const HAS_MERGE_BACK_TEST = NodeFS.existsSync(NodePath.join(TESTKIT_DIR, "ThreadMergeBack.integration.test.ts"));
 const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const CODEX_STUB = NodePath.join(repoRoot, "crates/conn-provider-codex/tools/codex-stub.mjs");
 const CLAUDE_FAKE_HOST = NodePath.join(
@@ -49,18 +82,21 @@ const ACP_STUB = NodePath.join(repoRoot, "crates/conn-provider-acp/tools/acp-stu
 const ACP_REPLAY_AGENT = NodePath.join(MONOREPO, "apps/server/scripts/acp-replay-agent.ts");
 const EXPECTED = NodePath.join(HERE, "expected-failures.txt");
 
-const args = process.argv.slice(2);
-const keep = args.includes("--keep");
-const onlyAt = args.indexOf("--only");
-const only = onlyAt === -1 ? null : args[onlyAt + 1];
+if (!HAS_MERGE_BACK_TEST) {
+  const missing = ["thread_merge_back_siblings/codex", "thread_merge_back_siblings/claudeAgent"];
+  console.warn(`MISSING COVERAGE: upstream testkit has no ThreadMergeBack.integration.test.ts. Not run: ${missing.join(", ")}`);
+  if (missing.includes(only)) process.exit(2);
+}
 
-const binary = exampleBinary("conn-server", "t3_fixture_replay");
+const binary = requireCoverage(() => exampleBinary("conn-server", "t3_fixture_replay"));
 
 const work = NodeFS.realpathSync(
   NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-t3-fixture-replay-")),
 );
 const config = {
   work,
+  claude401: "claude_result_is_error/claudeAgent",
+  claude401Report: NodePath.join(work, "claude-401.json"),
   driverBinary: binary,
   codexStub: CODEX_STUB,
   claudeFakeHost: CLAUDE_FAKE_HOST,
@@ -72,21 +108,30 @@ const config = {
 };
 NodeFS.writeFileSync(NodePath.join(work, "config.json"), JSON.stringify(config));
 
+const CLAUDE_TESTKIT_IMPORT = t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/ClaudeAdapterV2.testkit.ts", MONOREPO);
+const CODEX_TESTKIT_IMPORT = t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/CodexAdapterV2.testkit.ts", MONOREPO);
+const GROK_TESTKIT_IMPORT = HAS_GROK_HARNESS
+  ? `import { GrokOrchestratorReplayHarness } from ${JSON.stringify(t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/GrokAdapterV2.testkit.ts", MONOREPO))};`
+  : "";
+const MERGE_BACK_IMPORT = HAS_MERGE_BACK_TEST ? 'import "./ThreadMergeBack.integration.test.ts";' : "";
+
 const TEST_SOURCE = String.raw`
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as cp from "node:child_process";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, vi } from "vitest";
 import * as Effect from "effect/Effect";
+import { assertClaude401Frames, compareClaude401 } from "__CLAUDE_401_IMPORT__";
 
 import { materializeReplayTranscriptWorkspace } from "@t3tools/provider-testing/replayTranscript";
-import { ClaudeOrchestratorReplayHarness } from "../Adapters/ClaudeAdapterV2.testkit.ts";
-import { CodexOrchestratorReplayHarness } from "../Adapters/CodexAdapterV2.testkit.ts";
-import { GrokOrchestratorReplayHarness } from "../Adapters/GrokAdapterV2.testkit.ts";
+import { ClaudeOrchestratorReplayHarness } from "__CLAUDE_TESTKIT_IMPORT__";
+import { CodexOrchestratorReplayHarness } from "__CODEX_TESTKIT_IMPORT__";
+__GROK_TESTKIT_IMPORT__
 import { ORCHESTRATOR_REPLAY_FIXTURES } from "./fixtures/index.ts";
 import { itRunsReplayFixtures, runReplayFixture } from "./ProviderReplayFixtures.ts";
-// T3's merge-back test, run on this engine through the mock above.
-import "./ThreadMergeBack.integration.test.ts";
+// T3's merge-back test, run on this engine through the mock above (when present in the checkout).
+__MERGE_BACK_IMPORT__
 
 vi.mock("./ProviderReplayHarness.ts", async (importOriginal) => {
   const original: any = await importOriginal();
@@ -342,6 +387,11 @@ vi.mock("./ProviderReplayHarness.ts", async (importOriginal) => {
         }
       }
       if (raw.error) throw new Error("conn driver: " + raw.error + " [" + dir + "]");
+      if (scenario.name === CONFIG.claude401) {
+        if (code !== 0) throw new Error("Claude 401 driver exit " + code);
+        const host = JSON.parse(fs.readFileSync(path.join(dir, "host-result.json"), "utf8"));
+        assertClaude401Frames(host, scenario.transcript.entries, plan.instanceEnv);
+      }
       const storedEvents = decodeEvents(raw.storedEvents);
       const projections = new Map(
         Object.entries(raw.projections).map(([id, p]) => [id, decodeProjection(p)]),
@@ -388,8 +438,7 @@ fs.writeFileSync(
   JSON.stringify(
     [
       ...ORCHESTRATOR_REPLAY_FIXTURES.flatMap((f) => f.providers.map((p) => f.name + "/" + p.driver)),
-      "thread_merge_back_siblings/codex",
-      "thread_merge_back_siblings/claudeAgent",
+      ...(__HAS_MERGE_BACK_TEST__ ? ["thread_merge_back_siblings/codex", "thread_merge_back_siblings/claudeAgent"] : []),
     ],
   ),
 );
@@ -401,21 +450,40 @@ describe("conn engine: T3 replay fixtures", () => {
         return Effect.void;
       }
       // Each driver as its own T3 test file runs it.
-      if (driver === "codex") {
-        return runReplayFixture({
-          ...input,
-          harness: CodexOrchestratorReplayHarness,
-          materializeWorkspace: (transcript: any, workspace: string) =>
-            Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
-        });
-      }
-      if (driver === "claudeAgent") {
-        return runReplayFixture({ ...input, harness: ClaudeOrchestratorReplayHarness });
-      }
-      if (driver === "grok") {
-        return runReplayFixture({ ...input, harness: GrokOrchestratorReplayHarness });
-      }
-      return runReplayFixture({ ...input, harness: generic(driver) as any });
+      const run = (() => {
+        if (driver === "codex") {
+          return runReplayFixture({
+            ...input,
+            harness: CodexOrchestratorReplayHarness,
+            materializeWorkspace: (transcript: any, workspace: string) =>
+              Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
+          });
+        }
+        if (driver === "claudeAgent") {
+          if (input.fixtureName + "/" + driver === CONFIG.claude401) {
+            const assertOutput = (result: any, transcript: any) => {
+              const comparison = compareClaude401(result, (output: any) =>
+                input.driver.assertOutput(output, transcript),
+              );
+              fs.writeFileSync(CONFIG.claude401Report, JSON.stringify(comparison));
+            };
+            return runReplayFixture({
+              ...input,
+              driver: { ...input.driver, assertOutput },
+              harness: ClaudeOrchestratorReplayHarness,
+            });
+          }
+          return runReplayFixture({ ...input, harness: ClaudeOrchestratorReplayHarness });
+        }
+        if (driver === "grok") {
+          if (!__HAS_GROK_HARNESS__) {
+            throw new Error("Upstream T3 checkout has no GrokAdapterV2.testkit.ts");
+          }
+          return runReplayFixture({ ...input, harness: __GROK_HARNESS_EXPR__ });
+        }
+        return runReplayFixture({ ...input, harness: generic(driver) as any });
+      })();
+      return run.pipe(Effect.provide(NodeCrypto.layer));
     });
   }
 });
@@ -424,8 +492,7 @@ describe("conn engine: T3 replay fixtures", () => {
 const server = NodePath.join(MONOREPO, "apps/server");
 // The name carries this run's PID, so runs side by side on one checkout do not collide.
 const testFile = NodePath.join(
-  server,
-  "src/orchestration-v2/testkit",
+  TESTKIT_DIR,
   `ConnEngineFixtureReplay.${process.pid}.tmp.test.ts`,
 );
 const cleanup = () => NodeFS.rmSync(testFile, { force: true });
@@ -439,12 +506,23 @@ const reportFile = NodePath.join(work, "report.json");
 NodeFS.writeFileSync(
   testFile,
   GUARD_IMPORT +
-    TEST_SOURCE.replaceAll("__CONFIG__", JSON.stringify(NodePath.join(work, "config.json"))),
+    TEST_SOURCE
+      .replaceAll("__CONFIG__", JSON.stringify(NodePath.join(work, "config.json")))
+      .replace("__CLAUDE_401_IMPORT__", new URL("./claude-401.mjs", import.meta.url).href)
+      .replace("__CLAUDE_TESTKIT_IMPORT__", CLAUDE_TESTKIT_IMPORT)
+      .replace("__CODEX_TESTKIT_IMPORT__", CODEX_TESTKIT_IMPORT)
+      .replace("__GROK_TESTKIT_IMPORT__", GROK_TESTKIT_IMPORT)
+      .replace("__MERGE_BACK_IMPORT__", MERGE_BACK_IMPORT)
+      .replace("__HAS_MERGE_BACK_TEST__", String(HAS_MERGE_BACK_TEST))
+      .replace("__HAS_GROK_HARNESS__", String(HAS_GROK_HARNESS))
+      .replace("__GROK_HARNESS_EXPR__", HAS_GROK_HARNESS ? "GrokOrchestratorReplayHarness" : "null as any"),
 );
+let run;
 try {
-  NodeChildProcess.spawnSync(
-    "vp",
+  run = NodeChildProcess.spawnSync(
+    process.execPath,
     [
+      VP_BIN,
       "test",
       "run",
       NodePath.relative(server, testFile),
@@ -463,32 +541,7 @@ try {
 } finally {
   cleanup();
 }
-if (!NodeFS.existsSync(reportFile)) {
-  console.error(`t3-fixture-replay: vitest wrote no report; work folder: ${work}`);
-  process.exit(1);
-}
-
-// ---------------------------------------------------------------------------------------
-// Compare with the expected failures.
-// ---------------------------------------------------------------------------------------
-
-const report = JSON.parse(NodeFS.readFileSync(reportFile, "utf8"));
-const results = new Map();
-for (const file of report.testResults ?? []) {
-  for (const test of file.assertionResults ?? []) {
-    const title = test.title ?? test.fullName ?? "";
-    const message = (test.failureMessages ?? []).join("\n").split("\n")[0] ?? "";
-    const merge = /merges two sibling fork deltas into the original (\S+) thread/.exec(title);
-    if (merge !== null) {
-      results.set(`thread_merge_back_siblings/${merge[1]}`, { status: test.status, message });
-      continue;
-    }
-    const m = /runs (\S+)\/(\S+) through/.exec(title);
-    if (m === null) continue;
-    results.set(`${m[1]}/${m[2]}`, { status: test.status, message });
-  }
-}
-const variants = JSON.parse(NodeFS.readFileSync(NodePath.join(work, "variants.json"), "utf8"));
+const { variants, selected, results, difference } = requireCoverage(() => replayEvidence(config, run), work);
 
 const expected = new Map();
 for (const line of NodeFS.readFileSync(EXPECTED, "utf8").split("\n")) {
@@ -501,13 +554,15 @@ for (const line of NodeFS.readFileSync(EXPECTED, "utf8").split("\n")) {
 const byDriver = new Map();
 let open = 0;
 const lines = [];
-for (const variant of variants) {
-  if (only !== null && variant !== only && only !== `*/${variant.split("/").at(-1)}`) continue;
+for (const variant of selected) {
   const driver = variant.split("/").at(-1);
   const counts = byDriver.get(driver) ?? { passed: 0, total: 0 };
   counts.total += 1;
-  const result = results.get(variant) ?? { status: "missing", message: "no test result" };
+  const result = results.get(variant);
   const passed = result.status === "passed";
+  if (variant === config.claude401 && difference !== null) {
+    lines.push(`INTENTIONAL DIFF  ${variant} (Orbit owns provider accounts)\n  ${difference}`);
+  }
   if (passed) counts.passed += 1;
   byDriver.set(driver, counts);
   // `*/<driver>` lists every variant of a provider this server does not offer.

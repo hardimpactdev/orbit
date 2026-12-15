@@ -43,7 +43,7 @@ async fn workspace_mcp_and_delegated_start_receive_their_own_thread_identity() {
                 .is_none()
         );
     }
-    assert!(starts[0]["params"].get("threadSource").is_none());
+    assert_eq!(starts[0]["params"]["threadSource"], "user");
     assert_eq!(starts[1]["params"]["threadSource"], "subagent");
     other.close().await;
     f.finish().await;

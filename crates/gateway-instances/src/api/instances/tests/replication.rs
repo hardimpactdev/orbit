@@ -285,26 +285,43 @@ async fn replica_nested_pair_requires_convergence_and_both_verifications(app: Ap
     let s = state(&app).await;
     let (id, _) = fixture(&s).await;
     let project = idb::get(id).await.unwrap().unwrap().project_id;
-    let fleet =
-        serde_json::from_value(json!({"api":"http://10.42.1.1:8080","nodes":["app-dev"]})).unwrap();
+    let fleet = serde_json::from_value(json!({
+        "api":"http://10.42.1.1:8080","nodes":["app-dev"],"memory":"32GiB"
+    }))
+    .unwrap();
     db::nested_fleets::set(project, Some(&fleet)).await.unwrap();
     db::nested_fleets::mark(id, false).await.unwrap();
+    let path = format!("{I}/{id}/replicas");
     let (_, body) = call(
         &s,
         Method::POST,
-        &format!("{I}/{id}/replicas"),
+        &path,
         Some(json!({"destination":"remote","enabled":true})),
     )
     .await;
     assert_eq!(code(&body), "instance.nested_fleet_unavailable");
-    let settings = orbit_proto::RoleSettings {
+    let previous = orbit_proto::RoleSettings {
         nested_fleet: Some(true),
         ..Default::default()
+    };
+    let settings = orbit_proto::RoleSettings {
+        nested_memory_cap_gib: Some(10),
+        ..previous.clone()
     };
     for node in ["remote", "broken"] {
         db::node_settings::set_settings(node, &settings)
             .await
             .unwrap();
+        s.node_states
+            .record(applied_report(node, &previous, true), Utc::now());
+        let (_, body) = call(
+            &s,
+            Method::POST,
+            &format!("{I}/{id}/replicas"),
+            Some(json!({"destination":node,"enabled":true})),
+        )
+        .await;
+        assert_eq!(code(&body), "instance.nested_fleet_unavailable");
         s.node_states
             .record(applied_report(node, &settings, true), Utc::now());
         let op = set(&s, id, node, true).await;
@@ -322,6 +339,19 @@ async fn replica_nested_pair_requires_convergence_and_both_verifications(app: Ap
     let rows = list(&s, id).await;
     assert_eq!(rows[0]["readiness"], "failed");
     assert!(rows[0]["verified_version"].is_null());
+    let mut overridden = feature("remote");
+    overridden["nested_memory_cap_gib"] = json!(32);
+    assert_eq!(code(&create(&s, overridden).await.1), "validation.failed");
+    let (_, body) = call(
+        &s,
+        Method::POST,
+        &path,
+        Some(json!({
+            "destination":"remote","enabled":true,"nested_memory_cap_gib":32
+        })),
+    )
+    .await;
+    assert_eq!(code(&body), "validation.failed");
     let (_, body) = create(&s, feature("remote")).await;
     let result = done(&s, &body["data"]).await;
     assert_eq!(result["status"], "succeeded", "{result}");

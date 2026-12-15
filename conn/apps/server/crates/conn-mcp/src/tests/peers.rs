@@ -482,32 +482,34 @@ async fn desktop_tools_are_only_available_to_main_threads_on_a_linked_server() {
     let main_id = launch_as_swamp(&mut link, "Main", "hang", "full-access", "default").await;
     until_provider_turn(&f, &main_id).await;
     let mut main = Client::open(&f.service, provider_caller(&main_id)).await;
-    let desktop_tools = [
-        "panel_open",
-        "panel_list_tools",
-        "panel_call_tool",
-        "panel_set_route",
-        "preview_run",
-        "preview_act",
-        "conn_preview_list",
-        "conn_preview_close",
-        "files_selection",
-        "files_reveal",
-        "files_definition",
-        "database_query",
-        "mcp_connect",
-        "mcp_call",
-        "device_list",
-        "device_open",
-        "device_screenshot",
-        "device_close",
-        "html_render",
-        "request_secret",
-        "request_credentials",
-        "fill_credential",
-    ];
-    let listed = main.request("tools/list", json!({})).await;
-    for name in desktop_tools {
+    let desktop_calls = |tab: &str| {
+        browser_calls(tab).into_iter().chain([
+            ("panel_open", json!({"panel":"files"})),
+            ("panel_open", json!({"panel":"browser"})),
+            ("panel_list_tools", json!({})),
+            (
+                "panel_call_tool",
+                json!({"panelId":"api","tool":"api_request","arguments":{}}),
+            ),
+            ("panel_set_route", json!({"panelId":"orbit","url":null})),
+            ("files_selection", json!({})),
+            ("files_reveal", json!({})),
+            ("files_definition", json!({})),
+            ("database_query", json!({})),
+            ("mcp_connect", json!({})),
+            ("mcp_call", json!({})),
+            ("device_list", json!({})),
+            ("device_open", json!({})),
+            ("device_screenshot", json!({})),
+            ("device_close", json!({})),
+            ("html_render", json!({})),
+            ("request_secret", json!({})),
+            ("request_credentials", json!({})),
+            ("fill_credential", json!({})),
+        ])
+    };
+    let listed = check_desktop_discovery(&mut main, true).await;
+    for (name, _) in desktop_calls("main-tab") {
         assert!(
             listed["result"]["tools"]
                 .as_array()
@@ -541,13 +543,31 @@ async fn desktop_tools_are_only_available_to_main_threads_on_a_linked_server() {
     let remote_id = remote["threadId"].as_str().unwrap();
     until_provider_turn(&f, remote_id).await;
 
-    for caller in [local, provider_caller(remote_id)] {
+    let preview = f.service.config.features.preview.as_ref().unwrap();
+    let environment = &f.service.config.environment_id;
+    for (id, caller, tab) in [
+        (local_id, local, "local-tab"),
+        (remote_id, provider_caller(remote_id), "remote-tab"),
+    ] {
+        // Give each child a real target. Any relay request would be visible on this feed.
+        let registered = preview
+            .desktop_register(
+                "mac",
+                environment,
+                &desktop_binding(environment, id, tab),
+                conn_preview::relay::SecretAccess::Allowed,
+            )
+            .unwrap();
+        let mut feed = preview.desktop_requests("mac", &registered).unwrap();
+        assert_eq!(feed.receiver.try_recv().unwrap()["type"], "connected");
         let mut child = Client::open(&f.service, caller).await;
-        let listed = child.request("tools/list", json!({})).await;
+        let listed = check_desktop_discovery(&mut child, false).await;
         let tools = listed["result"]["tools"].as_array().unwrap();
-        for name in desktop_tools {
+        let tabs = preview.list(id);
+        for (name, args) in desktop_calls(tab) {
             assert!(!tools.iter().any(|t| t["name"] == name), "{name}");
-            let (_, message) = rpc_error(&mut child, name, json!({})).await;
+            let (code, message) = rpc_error(&mut child, name, args).await;
+            assert_eq!(code, -32602, "{name}");
             assert_eq!(
                 message,
                 "Only main threads can use the Conn Desktop. Ask your parent agent to do this.",
@@ -565,11 +585,14 @@ async fn desktop_tools_are_only_available_to_main_threads_on_a_linked_server() {
         assert_eq!(search["tools"], json!([]));
         assert!(tools.iter().any(|t| t["name"] == "conn_environment_read"));
         // html_preview captures with server-side headless Chrome; html_render displays in Conn.
-        assert!(tools.iter().any(|t| t["name"] == "html_preview"));
+        check_headless_html_preview(&mut child).await;
+        assert_eq!(preview.list(id), tabs);
+        assert!(feed.receiver.is_empty());
+        assert!(desktop.is_empty());
         assert!(tools.iter().any(|t| t["name"] == "save_test_login"));
         child.ok("conn_environment_read", json!({})).await;
     }
-    assert!(desktop.try_recv().is_err());
+
     f.service.config.engine.shutdown().await;
 }
 

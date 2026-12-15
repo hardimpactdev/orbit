@@ -31,6 +31,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       if (cmd.options.systemPrompt?.append?.includes("DEVICE_TEST_INSTRUCTIONS"))
         log(`device prompt; child context=${cmd.subagentStartContext ?? "absent"}`);
       log(`open resume=${cmd.options.resume ?? "-"}`);
+      if (fs.existsSync(LOG + ".resolved")) log(`requested ${cmd.options.permissionMode}`);
       // A resume Claude Code reports gone while the query still boots.
       if (cmd.options.resume && fs.existsSync(LOG + ".missing-on-open")) {
         const session = sessions.get(cmd.sessionId);
@@ -137,6 +138,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         for (const frame of JSON.parse(fs.readFileSync(LOG + ".frames", "utf8")))
           write({ch:"sdk",t:"msg",...sessions.get(cmd.sessionId),m:{...frame,session_id:cmd.message.session_id}});
       }
+      if (cmd.message.message.content === "auto-approval")
+        write({ch:"sdk",t:"request",...sessions.get(cmd.sessionId),kind:"canUseTool",id:"auto-tool",args:{toolName:"Bash",input:{command:"git status"},options:{toolUseID:"check"}}});
       break;
     case "call":
       log(`call ${cmd.method}`);
@@ -167,6 +170,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       break;
     }
     case "response":
+      if (cmd.id === "auto-tool") {
+        log(`approval ${cmd.value?.behavior}`);
+        write({ch:"sdk",t:"msg",...sessions.get(cmd.sessionId),m:{type:"result",subtype:"success",is_error:false,result:"done"}});
+      }
       if(cmd.id==="stop-hook") {
         log("hook "+JSON.stringify(cmd.value));
         write({ch:"sdk",t:"msg",...sessions.get(cmd.sessionId),m:{type:"result",subtype:"success",is_error:false,result:"done"}});
@@ -174,6 +181,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       break;
     case "fn":
       log(`fn ${cmd.name}`);
+      if (cmd.name === "resolveSettings" && fs.existsSync(LOG + ".resolved")) {
+        const resolved = JSON.parse(fs.readFileSync(LOG + ".resolved", "utf8"));
+        if (resolved === null) write({ch:"reply",id:cmd.id,ok:false,error:{message:"settings unavailable"}});
+        else reply(cmd.id, resolved);
+        break;
+      }
       setTimeout(
         () => reply(cmd.id, cmd.name === "resolveSettings" ? { effective: {}, provenance: {}, sources: [] } : null),
         FN_DELAY,
@@ -260,6 +273,159 @@ async fn running_turn_id(events: &mut mpsc::Receiver<conn_provider::ProviderEven
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn auto_fallback_explains_the_disabling_settings_once() {
+    use serde_json::json;
+
+    if !node_available() {
+        return;
+    }
+    const MANAGED: &str = "Asking about each action: your organization's Claude settings turn auto mode off. Switch this thread to Supervised or Auto-accept edits.";
+    const USER: &str = "Asking about each action: your Claude settings turn auto mode off. Switch this thread to Supervised or Auto-accept edits, or change the setting.";
+    const PROJECT: &str = "Asking about each action: this project's Claude settings turn auto mode off. Switch this thread to Supervised or Auto-accept edits, or change the setting.";
+    const OTHER: &str = "Asking about each action: Claude's settings turn auto mode off. Switch this thread to Supervised or Auto-accept edits, or change the setting.";
+    const UNKNOWN: &str = "Asking about each action: Claude's auto mode is unavailable here, and Claude did not say why. Some models have none. Switch this thread to Supervised or Auto-accept edits, or try another model.";
+
+    let disabled = json!({"permissions":{"disableAutoMode":"disable"}});
+    let resolved = |sources: &[&str]| {
+        let sources: Vec<_> = sources
+            .iter()
+            .map(|source| json!({"source":source,"settings":disabled}))
+            .collect();
+        json!({"effective":disabled, "sources":sources, "provenance":{}})
+    };
+    let empty = json!({"effective":{}, "sources":[], "provenance":{}});
+    let mut overridden = resolved(&["project"]);
+    overridden["effective"] = json!({"disableAutoMode":false});
+    for (case, sdk, reported, expected) in [
+        ("remote", empty.clone(), "default", Some(MANAGED)),
+        ("home", resolved(&["project"]), "default", Some(USER)),
+        ("launch", empty.clone(), "default", Some(USER)),
+        (
+            "managed",
+            resolved(&["local", "user", "managed"]),
+            "default",
+            Some(MANAGED),
+        ),
+        (
+            "user",
+            resolved(&["project", "user"]),
+            "default",
+            Some(USER),
+        ),
+        ("project", resolved(&["project"]), "default", Some(PROJECT)),
+        ("local", resolved(&["local"]), "default", Some(PROJECT)),
+        ("other", resolved(&["other"]), "default", Some(OTHER)),
+        ("effective", resolved(&[]), "default", Some(OTHER)),
+        ("invalid", empty.clone(), "default", Some(UNKNOWN)),
+        ("unknown", empty, "default", Some(UNKNOWN)),
+        ("overridden", overridden, "default", Some(UNKNOWN)),
+        ("failed", json!(null), "default", Some(UNKNOWN)),
+        ("auto", resolved(&["managed"]), "auto", None),
+    ] {
+        let dir = Scratch::new(&format!("auto-fallback-{case}"));
+        let (helper, log) = fake_host(&dir.0, true);
+        let mut config = ClaudeConfig {
+            home_path: Some(dir.0.clone()),
+            ..ClaudeConfig::default()
+        };
+        match case {
+            "remote" => {
+                std::fs::write(dir.0.join("remote-settings.json"), disabled.to_string()).unwrap()
+            }
+            "invalid" => std::fs::write(
+                dir.0.join("settings.json"),
+                r#"{"disableAutoMode":"disable","permissions":false}"#,
+            )
+            .unwrap(),
+            "home" => std::fs::write(
+                dir.0.join("settings.json"),
+                r#"{/* user */ "disableAutoMode":"disable",}"#,
+            )
+            .unwrap(),
+            "launch" => {
+                std::fs::write(dir.0.join("override.json"), disabled.to_string()).unwrap();
+                config.launch_args = "--settings override.json".into();
+            }
+            _ => {}
+        }
+        std::fs::write(format!("{}.resolved", log.display()), sdk.to_string()).unwrap();
+        std::fs::write(
+            format!("{}.frames", log.display()),
+            json!([
+                {"type":"system","subtype":"init","permissionMode":reported},
+                {"type":"system","subtype":"init","permissionMode":reported}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let (tx, mut events) = mpsc::channel(crate::session::EVENT_CAPACITY);
+        let session = ClaudeSession::open(
+            "provider-session-auto".into(),
+            "claudeAgent",
+            config,
+            helper,
+            tx,
+            vec![],
+            Default::default(),
+        );
+        let cwd = dir.cwd();
+        let thread = new_thread(&session, "auto", &cwd).await;
+        for n in 1..=2 {
+            session
+                .start_turn(turn(n, &thread, "auto-approval", "auto", &cwd))
+                .await
+                .unwrap();
+            let mut seen = until(&mut events, |e| {
+                e["type"] == "runtime_request.updated" || is_terminal(e)
+            })
+            .await;
+            let request = &seen.last().unwrap()["runtimeRequest"];
+            assert_eq!(request["kind"], "command", "{case}");
+            session
+                .respond_to_runtime_request(conn_provider::RuntimeRequestResponse {
+                    request_id: request["id"].as_str().unwrap().into(),
+                    decision: Some(conn_contract::from_json(json!("decline")).unwrap()),
+                    feedback: None,
+                    answers: None,
+                })
+                .await
+                .unwrap();
+            seen.extend(until(&mut events, is_terminal).await);
+            assert_eq!(seen.last().unwrap()["status"], "completed", "{case}");
+            let notices: Vec<_> = seen
+                .iter()
+                .map(|event| &event["turnItem"])
+                .filter(|item| item["type"] == "system_notice")
+                .collect();
+            assert_eq!(
+                notices.len(),
+                usize::from(n == 1 && expected.is_some()),
+                "{case} turn {n}"
+            );
+            for item in notices {
+                assert_eq!(item["title"], item["message"]);
+                assert_eq!(item["message"], expected.unwrap(), "{case}");
+            }
+        }
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls.matches("fn resolveSettings").count(),
+            usize::from(expected.is_some() && case != "invalid"),
+            "{case}"
+        );
+        assert_eq!(
+            calls.lines().filter(|line| *line == "input").count(),
+            2,
+            "{case}"
+        );
+        assert_eq!(calls.matches("requested auto").count(), 1, "{case}");
+        assert_eq!(calls.matches("approval deny").count(), 2, "{case}");
+        assert!(!calls.contains("call setPermissionMode"), "{case}: {calls}");
+        session.close().await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn main_device_prompt_is_not_sent_as_subagent_start_context() {
     if !node_available() {
         return;
@@ -277,6 +443,7 @@ async fn main_device_prompt_is_not_sent_as_subagent_start_context() {
         helper,
         tx,
         vec![conn_provider::McpServer {
+            desktop: Default::default(),
             device_tools: true,
             name: "conn".into(),
             url: "http://127.0.0.1:9/mcp".into(),
@@ -545,6 +712,7 @@ async fn an_abandoned_start_aborts_the_booting_query() {
         helper.clone(),
         tx,
         vec![conn_provider::McpServer {
+            desktop: Default::default(),
             device_tools: false,
             name: "t3".into(),
             url: "http://127.0.0.1:9/mcp".into(),
@@ -1243,6 +1411,7 @@ async fn an_unavailable_conn_server_is_reconnected_once() {
         helper.clone(),
         tx,
         vec![conn_provider::McpServer {
+            desktop: Default::default(),
             device_tools: false,
             name: crate::launch::T3_MCP_SERVER.into(),
             url: "http://127.0.0.1:9/mcp".into(),
@@ -2584,6 +2753,7 @@ async fn a_conversation_missing_during_the_mcp_boot_is_recoverable_and_remembere
                 helper.clone(),
                 tx,
                 vec![conn_provider::McpServer {
+                    desktop: Default::default(),
                     device_tools: false,
                     name: "t3".into(),
                     url: "http://127.0.0.1:9/mcp".into(),

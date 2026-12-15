@@ -6942,6 +6942,7 @@ mod spawn_tests {
             name: name.into(),
             url: format!("http://127.0.0.1:9999/{name}"),
             headers: Vec::new(),
+            desktop: Default::default(),
             device_tools: false,
         };
         let mut cfg = config();
@@ -6981,6 +6982,7 @@ mod mcp_tests {
     #[test]
     fn grok_gets_t3s_stdio_bridge() {
         let server = conn_provider::McpServer {
+            desktop: Default::default(),
             device_tools: false,
             name: "conn".into(),
             url: "http://127.0.0.1:1/mcp".into(),
@@ -7015,6 +7017,7 @@ mod mcp_tests {
     #[test]
     fn antigravity_gets_the_stdio_bridge_without_a_bearer() {
         let server = conn_provider::McpServer {
+            desktop: Default::default(),
             device_tools: false,
             name: "conn".into(),
             url: "http://127.0.0.1:1/mcp".into(),
@@ -7051,6 +7054,7 @@ mod mcp_tests {
     #[test]
     fn thread_environment_carries_both_credential_names() {
         let server = conn_provider::McpServer {
+            desktop: Default::default(),
             device_tools: false,
             name: "conn".into(),
             url: "http://127.0.0.1:1/mcp".into(),

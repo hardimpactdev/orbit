@@ -1,10 +1,11 @@
-//! Sealed Incus snapshot pull. Neither peer receives authority over the other's Incus
+//! Sealed Incus snapshot relay. Neither peer receives authority over the other's Incus
 //! project. The only reachable object is the one offered by the source for this generation.
 use super::{
     Context, FLAVOR,
     copy::{self, Stopped},
     incus::{self, incus_error},
     instances,
+    nested::FeatureMemory,
 };
 mod relay;
 use crate::executor::instance_lock;
@@ -225,26 +226,17 @@ impl Store {
         .driver)
     }
 
-    fn capacity(&self, p: &Plan) -> Result<(), ActionError> {
+    fn capacity(&self, ctx: &Context, p: &Plan) -> Result<(), ActionError> {
         let space = self
             .local
             .pool_space(&self.pool, deadline(30))
             .map_err(incus_error)?;
-        let inner = match &p.nested {
-            Some(fleet) => {
-                let ram = orbit_incus::parse_size_bytes(fleet.memory()).ok_or_else(invalid)?;
-                if super::host_mem_bytes().is_none_or(|m| ram >= m) {
-                    return Err(capacity_error());
-                }
-                orbit_incus::parse_size_bytes(fleet.inner_size()).ok_or_else(invalid)?
-            }
-            None => 0,
-        };
-        // A refresh never reclaims its predecessor to make room for an incoming generation.
-        if space.total.saturating_sub(space.used) < inner.saturating_add(40 * super::GIB) {
-            return Err(capacity_error());
-        }
-        Ok(())
+        check_capacity(
+            &ctx.roles,
+            p.nested.as_ref(),
+            super::host_mem_bytes(),
+            space.total.saturating_sub(space.used),
+        )
     }
 
     fn owned(&self, name: &str, p: &Plan) -> Result<(), ActionError> {
@@ -345,15 +337,37 @@ impl Store {
         let ticket: Ticket = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         let (url, body) = self.pull_request(p, part, &ticket, &offer.operation)?;
         route(p.source_ip, p.destination_ip)?;
-        self.local
-            .change("POST", &url, Some(&body), None, deadline(7000))
-            .map_err(|e| {
+        self.receive(&ticket, &url, &body, deadline(7000))
+    }
+
+    fn receive(
+        &self,
+        ticket: &Ticket,
+        url: &str,
+        body: &Value,
+        until: Instant,
+    ) -> Result<(), ActionError> {
+        let (operation, secrets) = self.local.migration_sink(url, body, until).map_err(|e| {
+            ActionError::coded(
+                e.code,
+                format_args!("Incus could not open the {:?} receiver.", ticket.part),
+            )
+        })?;
+        let result = relay::bridge(ticket, &operation, &secrets, until).and_then(|()| {
+            self.local.finish_migration(&operation, until).map_err(|e| {
                 ActionError::coded(
                     e.code,
-                    format_args!("Incus could not receive the {part:?} snapshot."),
+                    format_args!("Incus could not receive the {:?} snapshot.", ticket.part),
                 )
-            })?;
-        Ok(())
+            })
+        });
+        if result.is_err() {
+            // A failed handshake can leave Incus waiting for a socket that will never arrive.
+            let _ = self
+                .local
+                .change::<Value>("DELETE", &operation, None, None, deadline(10));
+        }
+        result
     }
 
     fn pull_request(
@@ -520,6 +534,36 @@ impl Store {
     }
 }
 
+fn check_capacity(
+    settings: &super::Settings,
+    nested: Option<&nested_fleet::NestedFleet>,
+    host_ram: Option<u64>,
+    free: u64,
+) -> Result<(), ActionError> {
+    let inner = match nested {
+        Some(fleet) => {
+            check_memory(&FeatureMemory::resolve(settings, fleet)?, host_ram)?;
+            orbit_incus::parse_size_bytes(fleet.inner_size()).ok_or_else(invalid)?
+        }
+        None => 0,
+    };
+    // A refresh never reclaims its predecessor to make room for an incoming generation.
+    if free < inner.saturating_add(40 * super::GIB) {
+        return Err(capacity_error());
+    }
+    Ok(())
+}
+
+pub(super) fn check_memory(
+    memory: &FeatureMemory,
+    host_ram: Option<u64>,
+) -> Result<(), ActionError> {
+    if host_ram.is_none_or(|ram| memory.bytes >= ram) {
+        return Err(capacity_error());
+    }
+    Ok(())
+}
+
 fn capacity_error() -> ActionError {
     ActionError::coded(
         "instance.replica_capacity",
@@ -600,9 +644,7 @@ pub(super) fn prepare_feature(
         format!("{name}\n").as_bytes(),
     )?;
     let local = Local::default();
-    let mut limits = super::release_settings();
     if let Some((pool, id)) = inner {
-        limits.remove("limits.memory");
         let path = format!(
             "/1.0/storage-pools/{pool}/volumes/custom/{}?project={project}",
             nested_fleet::volume(id)
@@ -633,16 +675,28 @@ pub(super) fn prepare_feature(
         return Err(invalid());
     }
     let config = instance["config"].as_object_mut().ok_or_else(invalid)?;
+    prepare_feature_config(config, inner.is_some(), super::release_settings());
+    local
+        .change("PUT", &path, Some(&instance), tag.as_deref(), deadline(60))
+        .map_err(incus_error)?;
+    Ok(())
+}
+
+fn prepare_feature_config(
+    config: &mut serde_json::Map<String, Value>,
+    nested: bool,
+    mut limits: BTreeMap<String, String>,
+) {
+    // The stopped nested copy already has its own Project and node limit.
+    if nested {
+        limits.remove("limits.memory");
+    }
     for key in [MARK, BRIDGE, "boot.autostart"] {
         config.remove(key);
     }
     for (key, value) in limits {
         config.insert(key, Value::String(value));
     }
-    local
-        .change("PUT", &path, Some(&instance), tag.as_deref(), deadline(60))
-        .map_err(incus_error)?;
-    Ok(())
 }
 
 fn digest(meta: &Value, snapshot: &str) -> Result<String, ActionError> {
@@ -756,11 +810,12 @@ impl Ticket {
         {
             return Err(invalid());
         }
+        relay::validate_secrets(&self.secrets)?;
+        // Restricted projects accept a push receiver. Keep the remote operation,
+        // certificate and secrets in the agent, out of the local Incus request.
         Ok(
-            json!({"type":"migration","mode":"pull","refresh":false,"live":false,
-            "instance_only":true,"volume_only":true,"certificate":self.certificate,
-            "operation":format!("https://{}:{}{}",p.source_ip,self.port,operation),
-            "secrets":self.secrets}),
+            json!({"type":"migration","mode":"push","refresh":false,"live":false,
+            "instance_only":true,"volume_only":true}),
         )
     }
 }
@@ -862,7 +917,7 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
     match action {
         Step::Probe => {
             let ip = route(p.source_ip, p.destination_ip)?;
-            store.capacity(&p)?;
+            store.capacity(ctx, &p)?;
             return Ok(json!(ip));
         }
         Step::Inspect => return Ok(json!(store.source(&p)?)),

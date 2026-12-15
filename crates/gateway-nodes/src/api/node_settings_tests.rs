@@ -408,6 +408,46 @@ async fn nested_fleet_turns_on_with_app_dev_and_stays_on_while_it_is_active(app:
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn nested_memory_cap_is_a_nullable_node_setting(app: Application) {
+    let state = state(&app).await;
+    node("sabre", &["app-dev"]).await;
+    let cap = async |value: Value| {
+        call(
+            &state,
+            Method::PATCH,
+            "/api/v1/nodes/sabre/settings",
+            Some(json!({"nested_memory_cap_gib":value})),
+        )
+        .await
+    };
+    let (status, body) = cap(json!(10)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["settings"]["nested_memory_cap_gib"], 10);
+    for value in [
+        json!(0),
+        json!(-1),
+        json!(10.5),
+        json!(1025),
+        json!("10GiB"),
+        json!(true),
+    ] {
+        let (status, body) = cap(value).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["error"]["code"], "validation.failed");
+    }
+    let (_, body) = patch(&state, "sabre", json!({"settings":{"nested_fleet":true}})).await;
+    assert_eq!(body["data"]["settings"]["nested_memory_cap_gib"], 10);
+    let (status, body) = cap(Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["data"]["settings"]
+            .get("nested_memory_cap_gib")
+            .is_none()
+    );
+    assert_eq!(body["data"]["settings"]["nested_fleet"], true);
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn converge_plan_detects_changed_role_settings(app: Application) {
     let _ = app;
     let rs = orbit_proto::RoleSettings {

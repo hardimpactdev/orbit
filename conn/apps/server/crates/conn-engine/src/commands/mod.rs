@@ -267,7 +267,7 @@ pub(super) fn decode<T: for<'de> Deserialize<'de>>(command: Value) -> Result<T, 
     serde_json::from_value(command).or_else(|e| reject(format!("invalid command: {e}")))
 }
 
-/// `ModelSelection` decodes the legacy `{provider, model}` form to `{instanceId, model}`.
+/// T3's `ModelSelection` decodes legacy provider names and MCP's option map before storage.
 pub(crate) fn normalize_model_selection(selection: &Value) -> Value {
     let mut out = selection.clone();
     if out["instanceId"].is_null() && out["provider"].is_string() {
@@ -275,6 +275,23 @@ pub(crate) fn normalize_model_selection(selection: &Value) -> Value {
     }
     if let Some(map) = out.as_object_mut() {
         map.remove("provider");
+        if let Some(Value::Object(options)) = map.get("options") {
+            let mut entries = Vec::new();
+            for (id, value) in options {
+                let id = id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                match value {
+                    Value::String(s) if !s.trim().is_empty() => {
+                        entries.push(json!({"id": id, "value": s.trim()}));
+                    }
+                    Value::Bool(_) => entries.push(json!({"id": id, "value": value})),
+                    _ => {}
+                }
+            }
+            map.insert("options".into(), Value::Array(entries));
+        }
     }
     out
 }

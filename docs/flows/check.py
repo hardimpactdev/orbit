@@ -5,13 +5,12 @@ Fails when:
 
 - docs/flows-data.js is not what `docs/flows/build.py` writes now;
 - a page places a chart that has no `docs/flows/<path>.mmd`;
-- a chart has a line the renderer (docs/flow.js) does not draw: an arrow outside its `ARROWS` list, an unknown
+- a chart has a line the renderer (docs/sequence-diagram.js) does not draw: an arrow outside its `ARROWS` list, an unknown
   statement, a participant that is not declared, an unbalanced block, or a lane tone or icon it has no style for;
 - a Swamp proof spec (`swamp/proof/<family>/*.cases.yaml`) names a chart that does not exist, unless
   docs/flows/uncharted.txt lists the spec. A listed spec whose chart exists fails too, so the list only shrinks.
 
-The renderer draws a subset of Mermaid's sequenceDiagram. A line it does not match is dropped without an error in the
-browser, so this check is the only place such a line is caught.
+Check the supported Mermaid subset before publication and report source paths and line numbers.
 """
 import re
 import sys
@@ -37,20 +36,20 @@ CHART = re.compile(r'^chart:\s*(\S+)\s*$', re.M)
 
 
 def renderer_arrows(source: str) -> list[str]:
-    """The arrows docs/flow.js draws, from its `ARROWS` list."""
-    match = re.search(r'const ARROWS = \[([^\]]*)\];', source)
+    """The arrows docs/sequence-diagram.js draws, from its `ARROWS` list."""
+    match = re.search(r'const ARROWS = \[([^\]]*)\]\s*;', source)
     if not match:
-        raise SystemExit('docs/flow.js: no `const ARROWS = [...]` list')
+        raise SystemExit('docs/sequence-diagram.js: no `const ARROWS = [...]` list')
     arrows = re.findall(r"'([^']+)'", match.group(1))
     if not arrows:
-        raise SystemExit('docs/flow.js: the ARROWS list is empty')
+        raise SystemExit('docs/sequence-diagram.js: the ARROWS list is empty')
     return arrows
 
 
 def renderer_icons(source: str) -> set[str]:
-    """The lane icons docs/flow.js draws: the keys of the path table in its `icon` function."""
+    """The lane icons docs/sequence-diagram.js draws: the keys of the path table in its `icon` function."""
     start = source.index('function icon(')
-    table = source[start:source.index('}[name];', start)]
+    table = source[start:source.index('};', start)]
     return set(re.findall(r'^\s+(\w+): `', table, re.M))
 
 
@@ -128,9 +127,9 @@ def check_chart(path: Path, arrows: list[str], icons: set[str], tones: set[str])
             known(number, match.group(3))
             continue
         if match := OTHER_MESSAGE.match(line):
-            problem(number, f'arrow `{match.group(1)}` is not drawn by docs/flow.js (it draws {" ".join(arrows)})')
+            problem(number, f'arrow `{match.group(1)}` is not drawn by docs/sequence-diagram.js (it draws {" ".join(arrows)})')
             continue
-        problem(number, f'docs/flow.js does not draw this line: {line}')
+        problem(number, f'docs/sequence-diagram.js does not draw this line: {line}')
 
     for number in open_blocks:
         problem(number, 'block is never closed with `end`')
@@ -145,7 +144,7 @@ def check_chart(path: Path, arrows: list[str], icons: set[str], tones: set[str])
             problem(number, f'tone `{tone}` has no --{tone} variable in docs/flow.css for both themes')
         icon = options.get('icon')
         if icon is not None and icon not in icons:
-            problem(number, f'icon `{icon}` is not drawn by docs/flow.js')
+            problem(number, f'icon `{icon}` is not drawn by docs/sequence-diagram.js')
     return problems
 
 
@@ -195,7 +194,7 @@ def check_proofs(charts: set[str]) -> list[str]:
 
 
 def main() -> int:
-    renderer = (DOCS / 'flow.js').read_text()
+    renderer = (DOCS / 'sequence-diagram.js').read_text()
     arrows = renderer_arrows(renderer)
     icons = renderer_icons(renderer)
     tones = stylesheet_tones((DOCS / 'flow.css').read_text())
@@ -216,7 +215,7 @@ def main() -> int:
         return 1
     placed = set(build.placements())
     print(
-        f'docs/flows: {len(charts)} chart(s) drawn by docs/flow.js ({" ".join(arrows)}), '
+        f'docs/flows: {len(charts)} chart(s) drawn by docs/sequence-diagram.js ({" ".join(arrows)}), '
         f'{len(charts - placed)} not placed on a page, {len(uncharted())} proof spec(s) without a chart'
     )
     return 0

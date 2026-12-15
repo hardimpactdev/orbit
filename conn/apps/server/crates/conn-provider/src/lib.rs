@@ -483,6 +483,15 @@ pub struct UploadFeedbackInput {
     pub reason: Option<String>,
 }
 
+/// Desktop tools available to a Conn session. Device access has its own setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DesktopAccess {
+    #[default]
+    WithBrowser,
+    WithoutBrowser,
+    Unavailable,
+}
+
 /// One MCP server a session passes to its agent (`McpServerConfig`, HTTP transport).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServer {
@@ -490,6 +499,9 @@ pub struct McpServer {
     pub url: String,
     #[serde(default)]
     pub headers: Vec<(String, String)>,
+    /// Local instruction selection only. This is not part of the MCP transport.
+    #[serde(skip)]
+    pub desktop: DesktopAccess,
     /// The session may use the device tools (T3's `device` MCP capability): the agent then
     /// gets T3's device text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

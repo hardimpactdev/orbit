@@ -273,7 +273,15 @@ impl<'a> Client<'a> {
             .map(|(_, v)| v.clone());
         (
             reply.status,
-            reply.body.map(|b| serde_json::from_str(&b).unwrap()),
+            reply.body.map(|body| {
+                // A successful search sends tools/list_changed before the JSON-RPC response.
+                let response = body
+                    .lines()
+                    .rev()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap_or(&body);
+                serde_json::from_str(response).unwrap()
+            }),
             session,
         )
     }
@@ -1000,6 +1008,66 @@ async fn a_run_reports_the_model_its_provider_turn_ran() {
     );
 }
 
+/// T3's ModelSelection decoder accepts MCP's object map and stores an array for providers.
+#[tokio::test(flavor = "current_thread")]
+async fn object_model_options_survive_launch_configure_and_the_next_turn() {
+    let codex = || FakeProvider::new("codex").with_driver("codex");
+    let f = fixture_with("model-options", None, codex());
+    let mut c = Client::open(&f.service, client(true)).await;
+    let selection =
+        |options: Value| json!({"instanceId": "codex", "model": "gpt-6-astra", "options": options});
+    let launched = c
+        .ok(
+            "conn_thread_launch",
+            json!({"projectId": project_id(), "title": "Options", "message": "first",
+                "modelSelection": selection(json!({"reasoningEffort": "high"}))}),
+        )
+        .await;
+    let thread = launched["threadId"].as_str().unwrap();
+    let first = selection(json!([{"id": "reasoningEffort", "value": "high"}]));
+    assert_eq!(launched["modelSelection"], first);
+    let wait =
+        |run: &Value| json!({"threadId": thread, "runId": run["runId"], "timeoutMs": 10_000});
+    assert_eq!(
+        c.ok("conn_thread_wait", wait(&launched)).await["status"],
+        "completed"
+    );
+
+    c.ok(
+        "conn_thread_configure",
+        json!({"threadId": thread, "modelSelection": selection(json!({
+            "fastMode": false, "futureOption": true, "reasoningEffort ": " low ",
+            " ": true, "blank": " ", "nested": {}, "list": [], "number": 1, "null": null
+        }))}),
+    )
+    .await;
+    let next = selection(json!([
+        {"id": "fastMode", "value": false},
+        {"id": "futureOption", "value": true},
+        {"id": "reasoningEffort", "value": "low"}
+    ]));
+    drop(c);
+    let f = reopen(f, codex()).await;
+    let mut c = Client::open(&f.service, client(true)).await;
+    let saved = projection_of(&f, thread).await;
+    assert_eq!(saved["runs"][0]["modelSelection"], first);
+    assert_eq!(saved["thread"]["modelSelection"], next);
+    let sent = c
+        .ok(
+            "conn_thread_send",
+            json!({"threadId": thread, "message": "second"}),
+        )
+        .await;
+    assert_eq!(
+        c.ok("conn_thread_wait", wait(&sent)).await["status"],
+        "completed"
+    );
+    assert_eq!(
+        projection_of(&f, thread).await["runs"][1]["modelSelection"],
+        next
+    );
+}
+
 /// Launches a thread from Swamp in the given modes with a first message; returns its id.
 async fn launch_as_swamp(
     swamp: &mut Client<'_>,
@@ -1022,11 +1090,15 @@ async fn launch_as_swamp(
 }
 
 fn agent_of(f: &Fixture, thread_id: &str) -> Caller {
+    agent_with_preview(f, thread_id, true)
+}
+
+fn agent_with_preview(f: &Fixture, thread_id: &str, preview: bool) -> Caller {
     let entry = f.service.issue_thread_credential(ThreadCredentialRequest {
         thread_id: thread_id.to_owned(),
         provider_instance_id: "claudeAgent".into(),
         subagent: false,
-        preview: true,
+        preview,
         device: false,
     });
     let token = entry.authorization.strip_prefix("Bearer ").unwrap();
@@ -2413,7 +2485,7 @@ fn annotation(id: &str, comment: &str) -> conn_contract::AnnotationCapture {
     conn_contract::from_json(json!({"id": id, "comment": comment})).unwrap()
 }
 
-/// A failure the annotation toolkit renders as plain text.
+/// A tool failure rendered as plain text.
 async fn plain_failure(c: &mut Client<'_>, tool: &str, args: Value) -> String {
     let reply = c
         .request("tools/call", json!({"name": tool, "arguments": args}))
@@ -2672,6 +2744,7 @@ impl conn_engine::EngineHost for CredentialHost {
             .issue_thread_credential(credential_request(&session));
         Some(conn_engine::AgentTools {
             servers: vec![conn_provider::McpServer {
+                desktop: Default::default(),
                 device_tools: !session.subagent,
                 name: crate::SERVER_NAME.to_owned(),
                 url: entry.url,
@@ -3734,19 +3807,7 @@ async fn html_preview_validates_before_launch_and_reads_without_a_live_turn() {
             json!({"isError":true,"content":[{"type":"text","text":message}],"structuredContent":{"error":{"_tag":"OrchestratorMcpFailure","operation":"preview","failureCount":1,"message":message}}})
         );
     }
-    let reply = agent
-        .request(
-            "tools/call",
-            json!({"name":"html_preview","arguments":{"html":"<div style='height:100vh'>"}}),
-        )
-        .await;
-    assert_eq!(reply["result"]["isError"], true);
-    assert!(
-        reply["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("viewport height unit (100vh)")
-    );
+    check_headless_html_preview(&mut agent).await;
     let preview = f
         .service
         .config
@@ -3777,22 +3838,6 @@ async fn browser_tools_share_t3_empty_results_and_failures_without_launching_chr
     let mut client = Client::open(&f.service, client(true)).await;
     let launched=client.ok("conn_thread_launch",json!({"projectId":project_id(),"message":"hang","title":"Preview tools","runtimeMode":"full-access"})).await;
     let thread = launched["threadId"].as_str().unwrap();
-    let mut blocked = agent_of(&f, thread);
-    if let Caller::Thread(caller) = &mut blocked {
-        caller.preview = false;
-    }
-    let mut denied = Client::open(&f.service, blocked).await;
-    let reply = denied
-        .request(
-            "tools/call",
-            json!({"name":"preview_status","arguments":{}}),
-        )
-        .await;
-    assert_eq!(reply["result"]["isError"], true);
-    assert_eq!(
-        reply["result"]["content"][0]["text"],
-        include_str!("preview-unavailable.txt")
-    );
     let mut agent = Client::open(&f.service, agent_of(&f, thread)).await;
     let status = agent.ok("preview_status", json!({})).await;
     assert_eq!(status["available"], false);
@@ -7138,6 +7183,125 @@ fn error_text(reply: &Value) -> String {
         .to_owned()
 }
 
+fn browser_calls(tab: &str) -> [(&'static str, Value); 10] {
+    [
+        ("preview_status", json!({})),
+        ("preview_open", json!({"url":"http://localhost:5173"})),
+        (
+            "preview_navigate",
+            json!({"tabId":tab,"url":"http://localhost:5173"}),
+        ),
+        ("preview_snapshot", json!({"tabId":tab})),
+        ("preview_act", json!({"action":"click","x":1,"y":1})),
+        ("preview_run", json!({"goal":"Read the title"})),
+        ("conn_preview_list", json!({})),
+        ("conn_preview_close", json!({"tabId":tab})),
+        (
+            "panel_open",
+            json!({"panel":"browser","url":"http://localhost:5173"}),
+        ),
+        ("panel_open", json!({"panel":"browser","tabId":tab})),
+    ]
+}
+
+/// The preview grant is checked on use. Only delegation removes Desktop tools from discovery.
+async fn check_desktop_discovery(agent: &mut Client<'_>, desktop: bool) -> Value {
+    let listed = agent.request("tools/list", json!({})).await;
+    let names = [
+        "preview_open",
+        "preview_run",
+        "conn_preview_list",
+        "panel_open",
+        "panel_list_tools",
+        "panel_call_tool",
+        "panel_set_route",
+        "html_render",
+        "html_preview",
+    ];
+    let found = agent
+        .ok("tool_search", json!({"query":names.join(" ")}))
+        .await;
+    for (source, tools) in [
+        ("tools/list", &listed["result"]["tools"]),
+        ("tool_search", &found["tools"]),
+    ] {
+        for name in names {
+            assert_eq!(
+                tools.as_array().unwrap().iter().any(|t| t["name"] == name),
+                desktop || name == "html_preview",
+                "{source}: {name}"
+            );
+        }
+    }
+    listed
+}
+
+async fn check_headless_html_preview(agent: &mut Client<'_>) {
+    // Reach server-side HTML preparation without installing or launching Chrome.
+    let message = plain_failure(
+        agent,
+        "html_preview",
+        json!({"html":"<div style='height:100vh'>"}),
+    )
+    .await;
+    assert!(
+        message.contains("viewport height unit (100vh)"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn preview_off_keeps_files_panel_and_blocks_browser_calls_before_desktop_delivery() {
+    let rig = desktop_rig("desktop-preview-off").await;
+    rig.host("mac", "desk-1");
+    let mut desktop = rig.broker.subscribe_tab_host().unwrap();
+    let caller = agent_with_preview(&rig.fixture, &rig.thread, false);
+    let mut agent = Client::open(&rig.fixture.service, caller).await;
+    check_desktop_discovery(&mut agent, true).await;
+    check_headless_html_preview(&mut agent).await;
+    let tabs = rig.preview.list(&rig.thread);
+    for (name, args) in browser_calls("desk-1") {
+        assert_eq!(
+            plain_failure(&mut agent, name, args).await,
+            include_str!("preview-unavailable.txt"),
+            "{name}"
+        );
+    }
+    assert!(rig.log.lock().unwrap().is_empty());
+    assert!(desktop.is_empty());
+    assert_eq!(rig.preview.list(&rig.thread), tabs);
+
+    for (panel, kind) in [
+        ("files", conn_contract::AgentPanelKind::Files),
+        ("browser", conn_contract::AgentPanelKind::Browser),
+    ] {
+        let (result, ()) = tokio::join!(agent.ok("panel_open", json!({"panel":panel})), async {
+            let request = desktop.recv().await.unwrap();
+            assert_eq!(request.thread_id, rig.thread);
+            assert_eq!(request.panel.panel, kind);
+            assert_eq!(request.panel.tab_id, None);
+            rig.broker.respond(
+                from_json(json!({"requestId":request.request_id,"ok":true,"deviceName":"Mac"}))
+                    .unwrap(),
+            );
+        });
+        assert_eq!(result, json!({"panel":panel,"shownOn":"Mac"}));
+    }
+    assert!(rig.log.lock().unwrap().is_empty());
+    assert_eq!(rig.preview.list(&rig.thread), tabs);
+
+    // A different credential for the same live thread can still drive that tab.
+    let mut enabled = rig.agent().await;
+    check_headless_html_preview(&mut enabled).await;
+    enabled
+        .ok(
+            "preview_navigate",
+            json!({"tabId":"desk-1","url":"http://localhost:5173"}),
+        )
+        .await;
+    assert_eq!(rig.log.lock().unwrap()[0].1, "navigate");
+}
+
 /// The Electron desktop answers a Browser panel request `ok` and never registers a tab. A
 /// desktop that does not advertise tab hosting is never asked, and a call never waits for it.
 #[tokio::test]
@@ -7541,6 +7705,7 @@ async fn panel_open_browser_with_url_or_tab_drives_the_threads_desktop_tab() {
         reply["result"]["structuredContent"]["tabId"], "desk-1",
         "{reply}"
     );
+    assert_eq!(rig.log.lock().unwrap().last().unwrap().1, "status");
     // desk-1 is current, though desk-2 registered last.
     let reply = agent
         .request(

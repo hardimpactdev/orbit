@@ -603,6 +603,8 @@ pub struct ResultMsg {
     /// Who started the turn: `{"kind": "human" | "task-notification" | ...}`.
     #[serde(default)]
     pub origin: Option<Value>,
+    #[serde(default, rename = "queueTranscriptOnly")]
+    pub queue_transcript_only: bool,
     /// Set when a local command (`/compact`, ...) ran instead of a model turn.
     #[serde(default)]
     pub local_command: Option<Value>,

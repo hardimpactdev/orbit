@@ -28,11 +28,12 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 import { exampleBinary } from "../../../tools/check-binaries.mjs";
-import { t3Root, repoRoot } from "../../../tools/t3.mjs";
+import { t3Root, repoRoot, t3VpBin } from "../../../tools/t3.mjs";
 import { sealedNodeEnv } from "../../../tools/sealed-env.mjs";
 import { GUARD_IMPORT } from "../../../tools/no-outside-fetch.mjs";
 
 const MONOREPO = t3Root();
+const VP_BIN = t3VpBin(MONOREPO);
 const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const STUB = NodePath.join(HERE, "acp-stub.mjs");
 const REPLAY_AGENT = NodePath.join(MONOREPO, "apps/server/scripts/acp-replay-agent.ts");
@@ -152,7 +153,7 @@ fs.writeFileSync(__PARENT_ENV__, JSON.stringify(process.env));
 const layer = Layer.mergeAll(
   NodeServices.layer,
   NodeCrypto.layer,
-  IdAllocator.layer,
+  IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
   McpProviderSessions.layer,
   TestProviderHost.layer().pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
@@ -280,7 +281,7 @@ NodeFS.writeFileSync(
 );
 let upstreamPassed = true;
 try {
-  NodeChildProcess.execFileSync("vp", ["test", "run", NodePath.relative(server, testFile)], {
+  NodeChildProcess.execFileSync(process.execPath, [VP_BIN, "test", "run", NodePath.relative(server, testFile)], {
     cwd: server,
     stdio: ["ignore", t3Only ? "inherit" : "ignore", "inherit"],
     env: sealedNodeEnv(NodePath.join(work, "ts-env")),
