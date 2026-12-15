@@ -142,11 +142,14 @@ pub(super) async fn create(cx: &Cx<'_>, args: &Args) -> ToolResult {
             "targetThreadId":thread_id,"targetRunId":child_run.map(|r| &r["id"]),
         })).await.map_err(|e| indexed_dispatch_error(e, &format!("Unable to record thread {} in the parent timeline", index + 1)))?;
         let thread = &projection["thread"];
+        // A run reports the selection it stored, never the thread's next choice; only an idle
+        // thread without a run reports its current choice.
+        let selection = child_run.map_or(&thread["modelSelection"], |r| &r["modelSelection"]);
         created.push(json!({
             "threadId":thread_id,"link":cx.link(&thread_id,thread["title"].as_str().unwrap_or_default()),
             "runId":child_run.map(|r| &r["id"]),"status":child_run.map_or(json!("idle"),|r|r["status"].clone()),
             "title":thread["title"],"createdBy":thread["createdBy"],"creationSource":thread["creationSource"],
-            "providerInstanceId":thread["modelSelection"]["instanceId"],"model":thread["modelSelection"]["model"],
+            "providerInstanceId":selection["instanceId"],"model":selection["model"],
         }));
     }
     Ok(json!({"threads":created}))

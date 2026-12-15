@@ -134,6 +134,252 @@ async fn create_threads_inherits_checkout_records_timeline_and_retries() {
     assert_eq!(projection["runs"].as_array().unwrap().len(), 0);
 }
 
+/// Two custom instances on fake providers that both list [`ALPHA`] and [`BETA`], so existing
+/// admission accepts the original model on either instance when a batch is retried.
+const EAST: &str = "studio-east";
+const WEST: &str = "studio-west";
+const ALPHA: &str = "model-alpha";
+const BETA: &str = "model-beta";
+
+/// A Station with the default Claude parent instance and the [`EAST`] and [`WEST`] instances.
+struct BatchStation {
+    f: Fixture,
+    sessions: Vec<Arc<std::sync::atomic::AtomicUsize>>,
+    calls: Vec<Arc<std::sync::Mutex<Vec<String>>>>,
+}
+
+/// What a batch retry must not add: child threads, child runs, child messages, provider
+/// sessions and turn starts on the custom instances, and parent timeline records.
+#[derive(Debug, PartialEq)]
+struct BatchWork {
+    threads: u64,
+    runs: usize,
+    messages: usize,
+    sessions: usize,
+    starts: usize,
+    recorded: usize,
+}
+
+fn batch_station(name: &str) -> BatchStation {
+    let models = json!([
+        {"slug": ALPHA, "name": ALPHA, "isCustom": true},
+        {"slug": BETA, "name": BETA, "isCustom": true},
+    ]);
+    let east = FakeProvider::new(EAST);
+    let west = FakeProvider::new(WEST);
+    let sessions = vec![east.sessions.clone(), west.sessions.clone()];
+    let calls = vec![east.calls.clone(), west.calls.clone()];
+    let mut listed = default_listing();
+    listed.push(listing(
+        EAST,
+        "claudeAgent",
+        "authenticated",
+        models.clone(),
+    ));
+    listed.push(listing(WEST, "claudeAgent", "authenticated", models));
+    let f = fixture_with_providers(
+        name,
+        None,
+        vec![
+            Arc::new(FakeProvider::new("claudeAgent")),
+            Arc::new(east),
+            Arc::new(west),
+        ],
+        listed,
+        None,
+    );
+    BatchStation { f, sessions, calls }
+}
+
+impl BatchStation {
+    async fn work(&self, c: &mut Client<'_>, parent: &Value, child: &str) -> BatchWork {
+        let listed = c
+            .ok(
+                "conn_thread_list",
+                json!({"projectId": project_id(), "limit": 1}),
+            )
+            .await;
+        let child = projection_of(&self.f, child).await;
+        let parent = projection_of(&self.f, parent["threadId"].as_str().unwrap()).await;
+        BatchWork {
+            threads: listed["total"].as_u64().unwrap(),
+            runs: child["runs"].as_array().unwrap().len(),
+            messages: child["messages"].as_array().unwrap().len(),
+            sessions: self
+                .sessions
+                .iter()
+                .map(|s| s.load(std::sync::atomic::Ordering::SeqCst))
+                .sum(),
+            starts: self
+                .calls
+                .iter()
+                .flat_map(|calls| calls.lock().unwrap().clone())
+                .filter(|call| call.starts_with("start "))
+                .count(),
+            recorded: parent["turnItems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["type"] == "thread_created")
+                .count(),
+        }
+    }
+}
+
+/// Configures `thread` to run [`BETA`] on [`WEST`] next, without sending, and checks the saved
+/// thread shows it.
+async fn configure_west_beta(s: &BatchStation, c: &mut Client<'_>, thread: &str) -> Value {
+    let beta = json!({"instanceId": WEST, "model": BETA});
+    c.ok(
+        "conn_thread_configure",
+        json!({"threadId": thread, "modelSelection": beta}),
+    )
+    .await;
+    let saved = projection_of(&s.f, thread).await;
+    assert_eq!(saved["thread"]["modelSelection"]["instanceId"], WEST);
+    assert_eq!(saved["thread"]["modelSelection"]["model"], BETA);
+    saved["thread"]["modelSelection"].clone()
+}
+
+/// A batch retried after its thread's next model changed reports the model its stored run
+/// used, not the thread's next choice. The retry adds no work, and the next turn uses the new
+/// choice.
+#[tokio::test(flavor = "current_thread")]
+async fn batch_replay_reports_original_run_selection() {
+    let s = batch_station("batch-replay-selection");
+    let (parent, caller) = running_parent(&s.f).await;
+    let mut agent = Client::open(&s.f.service, caller).await;
+    let mut user = Client::open(&s.f.service, client(true)).await;
+    let input = json!({
+        "threads": [{"prompt": "hello", "target": {"providerInstanceId": EAST, "model": ALPHA}}],
+        "clientRequestId": "replay-selection",
+    });
+    let first = agent.ok("create_threads", input.clone()).await;
+    let made = &first["threads"][0];
+    let thread = made["threadId"].as_str().unwrap().to_owned();
+    settle(
+        &mut user,
+        &json!({"threadId": thread, "runId": made["runId"]}),
+    )
+    .await;
+    assert_eq!(
+        (&made["providerInstanceId"], &made["model"]),
+        (&json!(EAST), &json!(ALPHA))
+    );
+    let stored = projection_of(&s.f, &thread).await["runs"][0].clone();
+    assert_eq!(stored["id"], made["runId"]);
+    assert_eq!(stored["status"], "completed");
+    assert_eq!(stored["modelSelection"]["instanceId"], EAST);
+    assert_eq!(stored["modelSelection"]["model"], ALPHA);
+
+    let beta = configure_west_beta(&s, &mut user, &thread).await;
+    let before = s.work(&mut user, &parent, &thread).await;
+    assert_eq!((before.runs, before.messages, before.starts), (1, 2, 1));
+
+    let retry = agent.ok("create_threads", input).await;
+    assert_eq!(retry["threads"].as_array().unwrap().len(), 1, "{retry}");
+    let replayed = &retry["threads"][0];
+    assert_eq!(replayed["threadId"], thread.as_str());
+    assert_eq!(replayed["runId"], stored["id"]);
+    assert_eq!(replayed["status"], "completed");
+    assert_eq!(
+        (&replayed["providerInstanceId"], &replayed["model"]),
+        (&json!(EAST), &json!(ALPHA)),
+        "the retry paired run {} with the thread's next choice: {replayed}",
+        stored["id"]
+    );
+    assert_eq!(s.work(&mut user, &parent, &thread).await, before);
+    let after = projection_of(&s.f, &thread).await;
+    assert_eq!(after["runs"][0], stored);
+    assert_eq!(after["thread"]["modelSelection"], beta);
+
+    let sent = user
+        .ok(
+            "conn_thread_send",
+            json!({"threadId": thread, "message": "next"}),
+        )
+        .await;
+    settle(
+        &mut user,
+        &json!({"threadId": thread, "runId": sent["runId"]}),
+    )
+    .await;
+    let next = projection_of(&s.f, &thread).await;
+    let runs = next["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(runs[0], stored);
+    assert_eq!(runs[1]["id"], sent["runId"]);
+    assert_eq!(runs[1]["modelSelection"]["instanceId"], WEST);
+    assert_eq!(runs[1]["modelSelection"]["model"], BETA);
+}
+
+/// A retried batch whose only run failed reports that failure with the run's stored selection,
+/// and a retried idle, message-free batch reports the thread's current choice without work.
+#[tokio::test(flavor = "current_thread")]
+async fn batch_replay_reports_failed_run_and_idle_current_choice() {
+    let s = batch_station("batch-replay-failed-idle");
+    let (parent, caller) = running_parent(&s.f).await;
+    let mut agent = Client::open(&s.f.service, caller).await;
+    let mut user = Client::open(&s.f.service, client(true)).await;
+    let alpha = json!({"providerInstanceId": EAST, "model": ALPHA});
+
+    let failing = json!({"threads": [{"prompt": "fail", "target": alpha}], "clientRequestId": "replay-failed"});
+    let first = agent.ok("create_threads", failing.clone()).await;
+    let made = &first["threads"][0];
+    let thread = made["threadId"].as_str().unwrap().to_owned();
+    let waited = user
+        .ok(
+            "conn_thread_wait",
+            json!({"threadId": thread, "runId": made["runId"], "timeoutMs": 10_000}),
+        )
+        .await;
+    assert_eq!(waited["status"], "failed", "{waited}");
+    let stored = projection_of(&s.f, &thread).await["runs"][0].clone();
+    assert_eq!(stored["status"], "failed");
+    assert_eq!(stored["modelSelection"]["instanceId"], EAST);
+    assert_eq!(stored["modelSelection"]["model"], ALPHA);
+    let beta = configure_west_beta(&s, &mut user, &thread).await;
+    let before = s.work(&mut user, &parent, &thread).await;
+    let retry = agent.ok("create_threads", failing).await;
+    let replayed = &retry["threads"][0];
+    assert_eq!(
+        (
+            &replayed["threadId"],
+            &replayed["runId"],
+            &replayed["status"]
+        ),
+        (&json!(thread), &stored["id"], &json!("failed"))
+    );
+    assert_eq!(
+        (&replayed["providerInstanceId"], &replayed["model"]),
+        (&json!(EAST), &json!(ALPHA)),
+        "{replayed}"
+    );
+    assert_eq!(s.work(&mut user, &parent, &thread).await, before);
+    let after = projection_of(&s.f, &thread).await;
+    assert_eq!(after["runs"][0], stored);
+    assert_eq!(after["thread"]["modelSelection"], beta);
+
+    let idle = json!({"threads": [{"target": alpha}], "clientRequestId": "replay-idle"});
+    let first = agent.ok("create_threads", idle.clone()).await;
+    let thread = first["threads"][0]["threadId"].as_str().unwrap().to_owned();
+    assert_eq!(first["threads"][0]["model"], ALPHA);
+    configure_west_beta(&s, &mut user, &thread).await;
+    let before = s.work(&mut user, &parent, &thread).await;
+    assert_eq!((before.runs, before.messages), (0, 0));
+    let retry = agent.ok("create_threads", idle).await;
+    let replayed = &retry["threads"][0];
+    assert_eq!(replayed["threadId"], thread.as_str());
+    assert_eq!(replayed["runId"], Value::Null);
+    assert_eq!(replayed["status"], "idle");
+    assert_eq!(
+        (&replayed["providerInstanceId"], &replayed["model"]),
+        (&json!(WEST), &json!(BETA)),
+        "{replayed}"
+    );
+    assert_eq!(s.work(&mut user, &parent, &thread).await, before);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn attachment_upload_is_owned_by_preparing_caller() {
     let f = fixture("upload-owner");
