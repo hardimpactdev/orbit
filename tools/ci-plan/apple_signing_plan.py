@@ -60,7 +60,7 @@ TARGETS = {
     rs.TECHNICIAN_DARWIN: {
         "output_key": "apple_sign_technician",
         "signing_enabled": True,
-        "stage_artifact_prefix": "release-orbit-agent-darwin-arm64",
+        "stage_artifact_prefix": "release-orbit-agent-darwin-arm64-attempt",
         "verified_artifact_prefix": "apple-signing-verified-technician-darwin-arm64",
         "build_job": "Build orbit-agent for macOS",
         "attest_job": f"{CALLER_JOB_NAME} / Attest Darwin Technician provenance",

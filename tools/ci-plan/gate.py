@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 from surfaces import CHECK_JOBS
@@ -27,11 +28,15 @@ APPLE_SIGNING_JOBS = ("apple-signing-inputs",)
 VERDICT_JOB = "verdict"
 CANONICAL_REPOSITORY = "hardimpactdev/orbit"
 MAIN_REF = "refs/heads/main"
+ATTEMPT_RE = re.compile(r"^[1-9][0-9]*$")
 
 
 def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_changed=False, publish=None,
             ref=MAIN_REF, repo=CANONICAL_REPOSITORY,
             apple_sign_station=False, apple_sign_technician=False, apple_sign_commander=False,
+            apple_deliver_polar=False,
+            run_attempt=None, plan_attempt=None, verdict_attempt=None,
+            station_attempt=None, technician_attempt=None, commander_attempt=None,
             checks_only=False):
     """A list of problems; empty when the run passes."""
     problems = []
@@ -81,16 +86,12 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
             problems.append(f"{job}: runs only for a main push that changed it while publishing is on, "
                             f"but it is {state}")
 
-    apple_signing_wanted = (
-        event == "push"
-        and ref == MAIN_REF
-        and repo == CANONICAL_REPOSITORY
-        and (
-            apple_sign_station
-            or (apple_sign_technician and agent_changed and publish is True)
-            or apple_sign_commander
-        )
-    )
+    canonical_main_push = event == "push" and ref == MAIN_REF and repo == CANONICAL_REPOSITORY
+    station_wanted = canonical_main_push and apple_sign_station
+    technician_wanted = canonical_main_push and apple_sign_technician and agent_changed and publish is True
+    commander_wanted = canonical_main_push and apple_sign_commander
+    polar_wanted = canonical_main_push and apple_deliver_polar
+    apple_signing_wanted = station_wanted or technician_wanted or commander_wanted
     for job in APPLE_SIGNING_JOBS:
         state = result(job)
         if state is None:
@@ -102,6 +103,35 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
         elif not apple_signing_wanted and state != "skipped":
             problems.append(f"{job}: runs only for a main push on {CANONICAL_REPOSITORY} affecting a Mac target, "
                             f"but it is {state}")
+
+    # Same-attempt provenance binding: on canonical main pushes affecting Apple signing or Polar
+    # delivery, every gate and target verification must have executed in the current run attempt.
+    # Unrelated partial reruns ("Re-run failed jobs") fail closed so no prior attempt can be
+    # promoted or redispatched; only a full workflow rerun ("Re-run all jobs") restores provenance.
+    if (apple_signing_wanted or polar_wanted) and run_attempt is not None:
+        current = str(run_attempt)
+        if not ATTEMPT_RE.fullmatch(current):
+            problems.append(f"partial workflow rerun check failed: invalid current run attempt {current!r}")
+        else:
+            required_attempts = [
+                ("plan", plan_attempt),
+                (VERDICT_JOB, verdict_attempt),
+            ]
+            if station_wanted:
+                required_attempts.append(("apple-signing-inputs (station)", station_attempt))
+            if technician_wanted:
+                required_attempts.append(("apple-signing-inputs (technician)", technician_attempt))
+            if commander_wanted:
+                required_attempts.append(("apple-signing-inputs (commander)", commander_attempt))
+            for label, recorded in required_attempts:
+                got = "" if recorded is None else str(recorded)
+                if got != current:
+                    problems.append(
+                        f"{label}: partial workflow rerun refused (ran in attempt {got or 'missing'}, "
+                        f"current attempt is {current}); same-attempt provenance fails closed so no "
+                        f"prior attempt can be promoted or redispatched—run a full workflow rerun "
+                        f"('Re-run all jobs') to restore provenance"
+                    )
     return problems
 
 
@@ -128,12 +158,26 @@ def main(argv=None):
         apple_sign_station=os.environ.get("APPLE_SIGN_STATION") == "true",
         apple_sign_technician=os.environ.get("APPLE_SIGN_TECHNICIAN") == "true",
         apple_sign_commander=os.environ.get("APPLE_SIGN_COMMANDER") == "true",
+        apple_deliver_polar=os.environ.get("APPLE_DELIVER_POLAR") == "true",
+        run_attempt=os.environ.get("RUN_ATTEMPT", ""),
+        plan_attempt=os.environ.get("PLAN_ATTEMPT", ""),
+        verdict_attempt=os.environ.get("VERDICT_ATTEMPT", ""),
+        station_attempt=os.environ.get("APPLE_SIGNING_STATION_ATTEMPT", ""),
+        technician_attempt=os.environ.get("APPLE_SIGNING_TECHNICIAN_ATTEMPT", ""),
+        commander_attempt=os.environ.get("APPLE_SIGNING_COMMANDER_ATTEMPT", ""),
         checks_only=checks_only,
     )
     for job in sorted(needs):
         print(f"{job}: {needs[job].get('result') if isinstance(needs[job], dict) else needs[job]}")
     for problem in problems:
         print(f"::error::{problem}")
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    partial = [p for p in problems if "partial workflow rerun" in p]
+    if summary_path and partial:
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write("### Partial Workflow Rerun Refused\n")
+            for p in partial:
+                fh.write(f"- {p}\n")
     return 1 if problems else 0
 
 

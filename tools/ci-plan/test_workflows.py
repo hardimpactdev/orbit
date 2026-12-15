@@ -2023,13 +2023,18 @@ class WorkflowTests(unittest.TestCase):
             "github.event_name": "push",
             "github.ref": "refs/heads/main",
             "github.repository": "hardimpactdev/orbit",
+            "github.run_attempt": "2",
             "needs.plan.result": "success",
             "needs.verdict.result": "success",
+            "needs.plan.outputs.run_attempt": "2",
+            "needs.verdict.outputs.run_attempt": "2",
             "needs.plan.outputs.apple_deliver_polar": "true",
         }
         self.assertTrue(eval_marker(good, prior_steps_ok=True))
         for label, prior_ok, override in (
             ("Verify every stage failed", False, {}),
+            ("partial rerun plan from attempt 1", True, {"needs.plan.outputs.run_attempt": "1"}),
+            ("partial rerun verdict from attempt 1", True, {"needs.verdict.outputs.run_attempt": "1"}),
             ("apple_deliver_polar false", True, {"needs.plan.outputs.apple_deliver_polar": "false"}),
             ("apple_deliver_polar empty", True, {"needs.plan.outputs.apple_deliver_polar": ""}),
             ("plan failed", True, {"needs.plan.result": "failure"}),
@@ -2050,6 +2055,191 @@ class WorkflowTests(unittest.TestCase):
             ["conn-ios-checks.yml"],
         )
         self.assertNotIn("apple_deliver_polar", self.jobs["apple-signing-inputs"]["if"])
+
+    def test_rerun_same_attempt_guards_and_full_rerun_artifact_immutability(self):
+        """Partial reruns fail closed with explicit actionable output ('Re-run all jobs') across
+        publish, attest-*, and verify-*, while full reruns succeed cleanly using immutable
+        per-attempt release-* and apple-signing-* artifact names without changing publication semantics."""
+        import hashlib
+        import io
+        import json
+        import tarfile
+        from unittest import mock
+
+        wf = load("apple-signing-inputs.yml")
+
+        # 1. Immutable per-attempt release-* artifact names avoid 409 Conflict on full rerun
+        #    without ever using overwrite: true, and publish downloads only the current attempt.
+        bin_upload = next(
+            s for s in self.jobs["release-binaries"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        )
+        darwin_upload = next(
+            s for s in self.jobs["release-agent-darwin"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        )
+        pub_download = next(
+            s for s in self.jobs["publish"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/download-artifact@")
+        )
+        self.assertEqual(bin_upload["with"]["name"], "release-${{ matrix.binary }}-attempt-${{ github.run_attempt }}")
+        self.assertNotIn("overwrite", bin_upload["with"])
+        self.assertEqual(darwin_upload["with"]["name"], "release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}")
+        self.assertNotIn("overwrite", darwin_upload["with"])
+        self.assertEqual(pub_download["with"]["pattern"], "release-*-attempt-${{ github.run_attempt }}")
+
+        for job_key in ("attest-technician", "verify-technician"):
+            dl = next(
+                s for s in wf["jobs"][job_key]["steps"]
+                if str(s.get("uses", "")).startswith("actions/download-artifact@")
+            )
+            self.assertEqual(dl["with"]["name"], "release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}", job_key)
+
+        # Reusable workflow exports per-target attempts and accepts technician_build_attempt.
+        self.assertIn("technician_build_attempt", wf["on"]["workflow_call"]["inputs"])
+        self.assertEqual(
+            self.jobs["apple-signing-inputs"]["with"]["technician_build_attempt"],
+            "${{ needs.release-agent-darwin.outputs.run_attempt || '' }}",
+        )
+        self.assertEqual(
+            set(wf["on"]["workflow_call"]["outputs"]),
+            {"station_attempt", "technician_attempt", "commander_attempt"},
+        )
+
+        # 2. Execute the real "Require same run attempt" step scripts across publish, attest-*, verify-*.
+        pub_guard = next(
+            s["run"] for s in self.jobs["publish"]["steps"]
+            if s.get("name") == "Require same run attempt for release artifacts"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            base_env = {"PATH": "/usr/bin:/bin", "GITHUB_STEP_SUMMARY": str(summary)}
+            # Full rerun attempt 2 passes (gateway-only and agent).
+            for env_extra in (
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
+            ):
+                p = subprocess.run(["bash", "-c", pub_guard], env=base_env | env_extra, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, (env_extra, p.stdout, p.stderr))
+            # Partial rerun fails closed with actionable message.
+            for env_extra in (
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "1", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "1", "AGENT_CHANGED": "true"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
+            ):
+                summary.write_text("")
+                p = subprocess.run(["bash", "-c", pub_guard], env=base_env | env_extra, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 1, env_extra)
+                self.assertIn("::error::", p.stdout)
+                self.assertIn("Re-run all jobs", p.stdout)
+                self.assertIn("Partial Workflow Rerun Refused", summary.read_text())
+
+        for job_key in (
+            "attest-station", "verify-station",
+            "attest-technician", "verify-technician",
+            "attest-commander", "verify-commander",
+        ):
+            steps = wf["jobs"][job_key]["steps"]
+            self.assertEqual(steps[0]["name"], "Require same run attempt", job_key)
+            guard = steps[0]["run"]
+            is_verify = job_key.startswith("verify-")
+            with tempfile.TemporaryDirectory() as tmp:
+                gh_out = Path(tmp) / "out"
+                summary = Path(tmp) / "summary.md"
+                base_env = {
+                    "PATH": "/usr/bin:/bin",
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                }
+                # Same attempt (1 or full rerun 2) succeeds and records run_attempt.
+                for attempt in ("1", "2"):
+                    gh_out.write_text("")
+                    env = base_env | {"GITHUB_RUN_ATTEMPT": attempt, "BUILD_ATTEMPT": attempt}
+                    if is_verify:
+                        env["ATTEST_ATTEMPT"] = attempt
+                    p = subprocess.run(["bash", "-c", guard], env=env, capture_output=True, text=True)
+                    self.assertEqual(p.returncode, 0, (job_key, attempt, p.stdout, p.stderr))
+                    self.assertIn(f"run_attempt={attempt}", gh_out.read_text())
+                # Partial rerun (prior build or prior attest or missing) fails closed with actionable guidance.
+                bad_cases = [{"GITHUB_RUN_ATTEMPT": "2", "BUILD_ATTEMPT": "1"}]
+                if is_verify:
+                    bad_cases[0]["ATTEST_ATTEMPT"] = "2"
+                    bad_cases.append({"GITHUB_RUN_ATTEMPT": "2", "BUILD_ATTEMPT": "2", "ATTEST_ATTEMPT": "1"})
+                    bad_cases.append({"GITHUB_RUN_ATTEMPT": "2", "BUILD_ATTEMPT": "1", "ATTEST_ATTEMPT": "1"})
+                for bad_env in bad_cases:
+                    summary.write_text("")
+                    p = subprocess.run(["bash", "-c", guard], env=base_env | bad_env, capture_output=True, text=True)
+                    self.assertEqual(p.returncode, 1, (job_key, bad_env))
+                    self.assertIn("::error::", p.stdout)
+                    self.assertIn("Re-run all jobs", p.stdout)
+                    self.assertIn("Partial Workflow Rerun Refused", summary.read_text())
+
+        # 3. Verify full rerun publishing succeeds cleanly with immutable per-attempt directories
+        #    and already-published builds-main assets (preserving existing publication semantics).
+        sha = "c" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            assets_dir = Path(tmp) / "assets"
+            # Attempt 2 download pattern `release-*-attempt-2` yields only attempt-2 folders.
+            linux_dir = assets_dir / "release-orbit-agent-attempt-2"
+            darwin_dir = assets_dir / "release-orbit-agent-darwin-arm64-attempt-2"
+            linux_dir.mkdir(parents=True)
+            darwin_dir.mkdir(parents=True)
+
+            def make_ustar_gz(payload):
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
+                    info = tarfile.TarInfo("orbit-agent")
+                    info.size = len(payload)
+                    tf.addfile(info, io.BytesIO(payload))
+                return buf.getvalue()
+
+            linux_name = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
+            darwin_name = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+            linux_bytes_a2 = make_ustar_gz(b"linux-attempt-2")
+            darwin_bytes_a2 = make_ustar_gz(b"darwin-attempt-2")
+            (linux_dir / linux_name).write_bytes(linux_bytes_a2)
+            (linux_dir / f"{linux_name}.sha256").write_text(
+                f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
+            )
+            (darwin_dir / darwin_name).write_bytes(darwin_bytes_a2)
+            (darwin_dir / f"{darwin_name}.sha256").write_text(
+                f"{hashlib.sha256(darwin_bytes_a2).hexdigest()}  {darwin_name}\n"
+            )
+
+            # Simulate Attempt 1 already having published immutable assets to builds-main.
+            linux_a1_sha = hashlib.sha256(b"linux-attempt-1").hexdigest()
+            darwin_a1_sha = hashlib.sha256(b"darwin-attempt-1").hexdigest()
+            linux_a1_csum = f"{linux_a1_sha}  {linux_name}\n".encode()
+            darwin_a1_csum = f"{darwin_a1_sha}  {darwin_name}\n".encode()
+            existing = [
+                {"id": 1, "name": linux_name, "state": "uploaded", "digest": f"sha256:{linux_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
+                {"id": 2, "name": f"{linux_name}.sha256", "state": "uploaded", "digest": f"sha256:{hashlib.sha256(linux_a1_csum).hexdigest()}", "created_at": "2026-12-15T00:00:00Z"},
+                {"id": 3, "name": darwin_name, "state": "uploaded", "digest": f"sha256:{darwin_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
+                {"id": 4, "name": f"{darwin_name}.sha256", "state": "uploaded", "digest": f"sha256:{hashlib.sha256(darwin_a1_csum).hexdigest()}", "created_at": "2026-12-15T00:00:00Z"},
+            ]
+            uploaded = []
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
+                mock.patch.object(github, "rolling_release", return_value=77),
+                mock.patch.object(github, "assets", return_value=existing),
+                mock.patch.object(github, "upload", side_effect=lambda *a: uploaded.append(a)),
+            ):
+                github.publish(assets_dir, sha, ["orbit-agent"])
+            # Already-published Attempt 1 assets stay immutable; full rerun succeeds with zero overwrites.
+            self.assertEqual(uploaded, [])
+
+            # Negative control: if attempt-1 and attempt-2 were mixed (broken pattern), publish refuses.
+            dup_dir = assets_dir / "release-orbit-agent-attempt-1"
+            dup_dir.mkdir()
+            (dup_dir / linux_name).write_bytes(linux_bytes_a2)
+            (dup_dir / f"{linux_name}.sha256").write_text(
+                f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
+            )
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
+                self.assertRaises(ValueError),
+            ):
+                github.publish(assets_dir, sha, ["orbit-agent"])
 
     def test_apple_signing_verify_scripts_offline_positive_and_negative(self):
         """Execute the real inline verification and artifact-confirmation scripts from

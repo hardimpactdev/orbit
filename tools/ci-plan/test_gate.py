@@ -244,6 +244,92 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(check(needs(selected), selected, event=event, ref=ref, repo=repo, station=True), [])
                 self.assertTrue(check(ok, selected, event=event, ref=ref, repo=repo, station=True))
 
+    def test_partial_rerun_fails_closed_with_actionable_message_and_full_rerun_passes(self):
+        import tempfile
+
+        selected = ["rust"]
+        ok_station = needs(selected, apple_signing=APPLE_SIGNING_JOBS)
+        # Full rerun on attempt 2 where plan, verdict, and station all ran in attempt 2 passes.
+        self.assertEqual(
+            verdict(
+                ok_station, selected, proved=False, event="push", publish=True,
+                apple_sign_station=True,
+                run_attempt="2", plan_attempt="2", verdict_attempt="2", station_attempt="2",
+            ),
+            [],
+        )
+        # Unrelated partial rerun (any upstream stayed on attempt 1 while Required checks is attempt 2) fails closed.
+        for field_name in ("plan_attempt", "verdict_attempt", "station_attempt"):
+            with self.subTest(partial_station=field_name):
+                kwargs = dict(run_attempt="2", plan_attempt="2", verdict_attempt="2", station_attempt="2")
+                kwargs[field_name] = "1"
+                problems = verdict(
+                    ok_station, selected, proved=False, event="push", publish=True,
+                    apple_sign_station=True, **kwargs,
+                )
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("partial workflow rerun", problems[0])
+                self.assertIn("Re-run all jobs", problems[0])
+
+        # Technician + Commander partial rerun checks.
+        ok_tech = needs(selected, releases=RELEASE_JOBS, apple_signing=APPLE_SIGNING_JOBS)
+        self.assertEqual(
+            verdict(
+                ok_tech, selected, proved=False, event="push", agent_changed=True, publish=True,
+                apple_sign_technician=True, apple_sign_commander=True,
+                run_attempt="2", plan_attempt="2", verdict_attempt="2",
+                technician_attempt="2", commander_attempt="2",
+            ),
+            [],
+        )
+        problems = verdict(
+            ok_tech, selected, proved=False, event="push", agent_changed=True, publish=True,
+            apple_sign_technician=True, apple_sign_commander=True,
+            run_attempt="2", plan_attempt="2", verdict_attempt="2",
+            technician_attempt="1", commander_attempt="2",
+        )
+        self.assertTrue(any("technician" in p and "Re-run all jobs" in p for p in problems), problems)
+
+        # Polar delivery unrelated partial rerun fails closed too.
+        ok_polar = needs(selected)
+        self.assertEqual(
+            verdict(
+                ok_polar, selected, proved=False, event="push", publish=True,
+                apple_deliver_polar=True, run_attempt="2", plan_attempt="2", verdict_attempt="2",
+            ),
+            [],
+        )
+        polar_problems = verdict(
+            ok_polar, selected, proved=False, event="push", publish=True,
+            apple_deliver_polar=True, run_attempt="2", plan_attempt="1", verdict_attempt="1",
+        )
+        self.assertEqual(len(polar_problems), 2, polar_problems)
+        self.assertTrue(all("Re-run all jobs" in p for p in polar_problems))
+
+        # CLI writes ::error:: and GITHUB_STEP_SUMMARY on partial rerun.
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            env = {
+                **os.environ,
+                "NEEDS": json.dumps(ok_station),
+                "SELECTED": json.dumps(selected),
+                "EVENT": "push",
+                "REF": "refs/heads/main",
+                "REPO": "hardimpactdev/orbit",
+                "PUBLISH": "true",
+                "APPLE_SIGN_STATION": "true",
+                "RUN_ATTEMPT": "2",
+                "PLAN_ATTEMPT": "1",
+                "VERDICT_ATTEMPT": "1",
+                "APPLE_SIGNING_STATION_ATTEMPT": "1",
+                "GITHUB_STEP_SUMMARY": str(summary),
+            }
+            proc = subprocess.run([sys.executable, str(HERE / "gate.py")], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("::error::", proc.stdout)
+            self.assertIn("Re-run all jobs", proc.stdout)
+            self.assertIn("Partial Workflow Rerun Refused", summary.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()
