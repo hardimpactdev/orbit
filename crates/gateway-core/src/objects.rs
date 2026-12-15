@@ -108,7 +108,7 @@ pub async fn put_verified_for_node(
     use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};
-    use tokio::io::{AsyncRead, AsyncReadExt as _, ReadBuf};
+    use tokio::io::{AsyncRead, ReadBuf};
 
     if !object::is_out_name(name) {
         return Err(format!("object name {name} is not one valid subject token"));
@@ -120,6 +120,7 @@ pub async fn put_verified_for_node(
     let target = object::in_bucket(&state.subject_prefix, node);
     #[cfg(any(test, feature = "test-fixtures"))]
     if let Some(agent) = state.bus.agent() {
+        use tokio::io::AsyncReadExt as _;
         let mut bytes = Vec::new();
         data.take(limit.saturating_add(1))
             .read_to_end(&mut bytes)

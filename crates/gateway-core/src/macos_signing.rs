@@ -1,37 +1,45 @@
-//! Hub-side policy, authorization, transfer, and idempotent dispatch for `macos.app_sign`.
+//! Hub-internal policy, authorization, transfer, and idempotent dispatch for `macos.app_sign`.
 //!
-//! Only trusted Hub control-plane callers ([`crate::access::has_control_plane_authority`]) may
-//! invoke this release entry point. Policy is compiled statically for the approved Agent Station
-//! and Commander macOS release bundles under `hardimpactdev/orbit`, team `9SVJ4SYB9B`, and node
-//! `mini`. Callers cannot select arbitrary repositories, signing identities, target nodes, bundle
-//! identifiers, helpers, flags, or commands.
+//! This module is restricted to trusted Hub Rust release orchestration under strict control-plane
+//! authority ([`crate::access::has_control_plane_authority`]). Policy is compiled statically under
+//! `hardimpactdev/orbit`, team `9SVJ4SYB9B`, and node `mini`. Agent Station (`Conn Server.app`) is
+//! the sole operable release target; Commander (`Conn GPUI.app`) remains in the closed target
+//! schema to preserve unsigned packaging preparation, while release signing execution is
+//! explicitly refused pending owner decision because Commander's on-demand CEF framework is
+//! incompatible with hardened runtime under the current no-entitlements policy. Callers cannot
+//! select arbitrary repositories, signing identities, target nodes, bundle identifiers, helpers,
+//! flags, or commands, and must supply a validated [`ApprovedRelease`] binding an immutable
+//! `expected_input_sha256`.
 //!
 //! Artifacts travel exclusively through the existing JetStream object channels (`<prefix>-in-mini`
 //! and `<prefix>-out-mini`) with immutable byte-count and SHA-256 verification on both ends.
-//! Sealed [`AppSignOrder`] payloads and SQLite `operations` records never store raw archive bytes.
+//! Sealed [`AppSignOrder`] payloads and SQLite `operations` records never store raw archive bytes,
+//! and the Hub never retains signed ZIP bytes after returning them once.
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use axum::http::StatusCode;
 use data_encoding::HEXLOWER;
 use orbit_proto::action;
 use orbit_proto::macos_signing::{
     AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper, DEVELOPER_ID_APPLICATION_OID,
     DEVELOPER_ID_CA_OID, InputArchive, MAX_ARCHIVE_BYTES, ObjectKey, SIGNING_HOST, Sha256Hex,
-    TRUSTED_TEAM_ID,
+    TRANSFER_TIMEOUT, TRUSTED_TEAM_ID, is_valid_release_version, is_valid_source_commit,
 };
 use orbit_proto::object;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::access::{self, Caller};
-use crate::api::constant_time_eq;
+use crate::api::{ApiError, constant_time_eq};
 use crate::db::{self, Operation, Status, idempotency as idb};
 use crate::locks::{Claim, Key, ResourceKind};
 use crate::objects::{self, Expected, Place, TakeVerifiedError};
@@ -56,6 +64,9 @@ pub const APPROVED_DEVELOPER_ID_CA_OID: &str = DEVELOPER_ID_CA_OID;
 /// Required Apple Developer ID Application leaf certificate OID.
 pub const APPROVED_DEVELOPER_ID_APPLICATION_OID: &str = DEVELOPER_ID_APPLICATION_OID;
 
+/// Default best-effort bound for deleting each temporary transfer object on cleanup.
+pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Local ZIP file header signature (`PK\x03\x04`).
 const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
 
@@ -71,15 +82,25 @@ pub mod error_code {
     pub const OUTPUT_UNAVAILABLE: &str = "macos_signing.output_unavailable";
     /// Signed archive bytes did not match the receipt's size or SHA-256 digest, or were not a ZIP.
     pub const OUTPUT_MISMATCH: &str = "macos_signing.output_mismatch";
+    /// Prior signing succeeded for this idempotency key, but its signed ZIP was already consumed
+    /// and is not retained by the Hub.
+    pub const ARTIFACT_NOT_RETAINED: &str = "macos_signing.artifact_not_retained";
 }
 
-/// Closed set of Hub-approved macOS release targets under `hardimpactdev/orbit`.
+/// Closed set of Hub-recognized macOS release targets under `hardimpactdev/orbit`.
+///
+/// Only [`Self::AgentStation`] is currently operable for release signing execution.
+/// [`Self::Commander`] is kept in the schema to preserve unsigned preparation while release
+/// signing execution is explicitly refused pending owner decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReleaseTarget {
-    /// Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`, no nested helpers).
+    /// Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`, no nested helpers) — sole
+    /// operable release target.
     AgentStation,
-    /// Commander (`Conn GPUI.app`, `com.nckrtl.conn`, browser-panel + database-helper).
+    /// Commander (`Conn GPUI.app`, `com.nckrtl.conn`, browser-panel + database-helper) — schema
+    /// retained for unsigned preparation; release signing execution is refused pending owner
+    /// decision due to on-demand CEF framework incompatibility with hardened runtime.
     Commander,
 }
 
@@ -147,9 +168,20 @@ impl ReleaseTarget {
             Self::Commander => &COMMANDER_POLICY,
         }
     }
+
+    /// Whether release signing execution is currently operable for this target.
+    #[must_use]
+    pub const fn is_release_signing_enabled(self) -> bool {
+        self.policy().is_release_signing_enabled()
+    }
 }
 
 impl ApprovedPolicy {
+    /// Whether release signing execution is currently operable for this policy's bundle.
+    #[must_use]
+    pub const fn is_release_signing_enabled(&self) -> bool {
+        self.bundle.is_release_signing_enabled()
+    }
     /// Exact top-level `.app` bundle name expected in the archive.
     #[must_use]
     pub const fn bundle_name(&self) -> &'static str {
@@ -166,6 +198,12 @@ impl ApprovedPolicy {
     #[must_use]
     pub const fn executable_name(&self) -> &'static str {
         self.bundle.executable_name()
+    }
+
+    /// Exact `Contents/Info.plist` key carrying the approved source commit SHA.
+    #[must_use]
+    pub const fn source_commit_plist_key(&self) -> &'static str {
+        self.bundle.source_commit_plist_key()
     }
 
     /// Strict Apple Developer ID designated requirement for this policy's outer bundle.
@@ -218,25 +256,159 @@ impl ApprovedPolicy {
     }
 }
 
-/// Typed Hub-only request to sign one expected unsigned macOS `.app` ZIP on `mini`.
+/// Validated, immutable release binding for one unsigned macOS `.app` ZIP under
+/// [`APPROVED_REPOSITORY`].
 ///
-/// Only the closed [`ReleaseTarget`], release metadata (`repository`, `version`, `commit`),
-/// idempotency key, and optional expected input SHA-256 are caller-supplied; node, team,
-/// signing identity, bundle ID, helpers, hardened runtime, and entitlements are fixed by policy.
+/// Construction enforces the static policy, approved repository, semantic `release_version`,
+/// 40-character lowercase `source_commit`, and mandatory `expected_input_sha256` digest so
+/// unapproved or unpinned inputs are unrepresentable at signing boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedRelease {
+    target: ReleaseTarget,
+    repository: &'static str,
+    release_version: String,
+    source_commit: String,
+    expected_input_sha256: Sha256Hex,
+}
+
+impl ApprovedRelease {
+    /// Validates and binds one approved macOS release target to its exact source commit and
+    /// expected unsigned ZIP digest.
+    ///
+    /// # Errors
+    /// Returns [`SignError::PolicyViolation`] for an unapproved repository or policy violation, or
+    /// [`SignError::ValidationFailed`] for a malformed `release_version` or `source_commit`.
+    pub fn new(
+        target: ReleaseTarget,
+        repository: &str,
+        release_version: impl Into<String>,
+        source_commit: impl Into<String>,
+        expected_input_sha256: Sha256Hex,
+    ) -> Result<Self, SignError> {
+        let policy = target.policy();
+        policy
+            .verify_requirements()
+            .map_err(SignError::PolicyViolation)?;
+        if !policy.is_release_signing_enabled() {
+            return Err(SignError::PolicyViolation(format!(
+                "release signing execution for target {target:?} ({}) is refused pending owner decision: Commander's on-demand CEF framework is incompatible with hardened runtime under the current no-entitlements policy; only Agent Station ({}) is operable",
+                policy.bundle_name(),
+                ReleaseTarget::AgentStation.policy().bundle_name(),
+            )));
+        }
+        if repository != policy.repository {
+            return Err(SignError::PolicyViolation(format!(
+                "repository {repository:?} is not approved; only {:?} is permitted",
+                policy.repository
+            )));
+        }
+        let release_version = release_version.into();
+        if !is_valid_release_version(&release_version) {
+            return Err(SignError::ValidationFailed(format!(
+                "release_version {release_version:?} must be a valid semantic version (for example 0.7.8)"
+            )));
+        }
+        let source_commit = source_commit.into();
+        if !is_valid_source_commit(&source_commit) {
+            return Err(SignError::ValidationFailed(
+                "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
+            ));
+        }
+        Ok(Self {
+            target,
+            repository: policy.repository,
+            release_version,
+            source_commit,
+            expected_input_sha256,
+        })
+    }
+
+    /// Closed release target selector (`AgentStation` or `Commander`).
+    #[must_use]
+    pub const fn target(&self) -> ReleaseTarget {
+        self.target
+    }
+
+    /// Static Hub policy enforced for this release.
+    #[must_use]
+    pub const fn policy(&self) -> &'static ApprovedPolicy {
+        self.target.policy()
+    }
+
+    /// Approved source repository (`hardimpactdev/orbit`).
+    #[must_use]
+    pub const fn repository(&self) -> &'static str {
+        self.repository
+    }
+
+    /// Immutable semantic release version verified against `CFBundleShortVersionString`.
+    #[must_use]
+    pub fn release_version(&self) -> &str {
+        &self.release_version
+    }
+
+    /// Immutable 40-character lowercase Git commit SHA verified against `Info.plist`.
+    #[must_use]
+    pub fn source_commit(&self) -> &str {
+        &self.source_commit
+    }
+
+    /// Mandatory expected SHA-256 of the unsigned input ZIP, verified before dispatch.
+    #[must_use]
+    pub const fn expected_input_sha256(&self) -> &Sha256Hex {
+        &self.expected_input_sha256
+    }
+}
+
+/// Typed Hub-internal request to sign one [`ApprovedRelease`] unsigned macOS `.app` ZIP on `mini`.
+///
+/// Node, team, certificate class, bundle ID, helpers, hardened runtime, and entitlements are fixed
+/// by static policy; release metadata and expected input SHA-256 come strictly from [`ApprovedRelease`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignReleaseRequest {
-    /// Closed static policy selector (`AgentStation` or `Commander`).
-    pub target: ReleaseTarget,
-    /// Source repository; must equal [`APPROVED_REPOSITORY`] (`hardimpactdev/orbit`).
-    pub repository: String,
-    /// Release semantic version (for example `0.7.8` or `0.1.0-rc.1`).
-    pub version: String,
-    /// Full 40-character lowercase Git commit SHA.
-    pub commit: String,
+    /// Approved immutable release binding with mandatory `expected_input_sha256`.
+    pub release: ApprovedRelease,
     /// Idempotency key (`1..=128` ASCII characters from `A-Za-z0-9._:-`).
     pub idempotency_key: String,
-    /// Optional expected SHA-256 of the unsigned input ZIP, verified before dispatch.
-    pub expected_input_sha256: Option<Sha256Hex>,
+}
+
+impl SignReleaseRequest {
+    /// Builds a validated signing request from an [`ApprovedRelease`] and `idempotency_key`.
+    ///
+    /// # Errors
+    /// Returns [`SignError::ValidationFailed`] if `idempotency_key` is invalid.
+    pub fn new(
+        release: ApprovedRelease,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Self, SignError> {
+        let request = Self {
+            release,
+            idempotency_key: idempotency_key.into(),
+        };
+        validate_request(&request)?;
+        Ok(request)
+    }
+}
+
+/// Time budgets covering Hub-side transfer staging, spawned Operation execution, and cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SigningTimeouts {
+    /// Budget for one Hub-side transfer (input staging/hashing, out-bucket setup, or output read).
+    pub transfer: Duration,
+    /// Overall budget for the spawned Operation (agent order + transfers + signed output readback).
+    pub operation: Duration,
+    /// Best-effort budget for each post-run JetStream object deletion.
+    pub cleanup: Duration,
+}
+
+impl Default for SigningTimeouts {
+    fn default() -> Self {
+        Self {
+            transfer: TRANSFER_TIMEOUT,
+            operation: operations::action_timeout(action::MACOS_APP_SIGN) + TRANSFER_TIMEOUT,
+            cleanup: CLEANUP_TIMEOUT,
+        }
+    }
 }
 
 /// Result of a newly executed Hub-authorized signing run on `mini`.
@@ -250,24 +422,6 @@ pub struct SignedRelease {
     pub receipt: AppSignReceipt,
     /// Verified final signed `.app` ZIP bytes whose length and SHA-256 match `receipt`.
     pub archive: Vec<u8>,
-}
-
-/// Result of an idempotent replay for an earlier request with the same caller, key, and fingerprint.
-#[derive(Debug, Clone)]
-pub struct ReplayedRelease {
-    /// Stored Gateway Operation recorded by the original request.
-    pub operation: Operation,
-    /// Verified typed receipt recorded in `operation.result`, if the original run succeeded.
-    pub receipt: Option<AppSignReceipt>,
-}
-
-/// Outcome of [`sign_release`].
-#[derive(Debug, Clone)]
-pub enum SignOutcome {
-    /// A new signing run completed and produced a verified signed `.app` ZIP.
-    Signed(SignedRelease),
-    /// An earlier request with the same `(caller, key, fingerprint)` was replayed without re-signing.
-    Replayed(ReplayedRelease),
 }
 
 /// Errors returned by Hub-side macOS release signing.
@@ -293,17 +447,35 @@ pub enum SignError {
     },
     /// Another signing operation is currently in flight on `mini`.
     Busy(String),
+    /// A signing request for this `(caller, idempotency_key)` is already in progress (either
+    /// currently in-flight or recorded as `queued`/`running`).
+    InProgress {
+        /// Recorded Operation ID if already persisted in SQLite.
+        operation_id: Option<Uuid>,
+        /// Human-readable reason.
+        message: String,
+    },
     /// `Idempotency-Key` was already used for a different target, release, commit, or input ZIP.
     IdempotencyConflict(String),
+    /// A prior signing run for this `Idempotency-Key` succeeded, and its signed ZIP was already
+    /// consumed and deleted (not retained by the Hub).
+    ArtifactNotRetained {
+        /// Settled `succeeded` Operation recorded by the original signing run.
+        operation: Box<Operation>,
+        /// Verified typed receipt recorded in `operation.result`, if present.
+        receipt: Option<Box<AppSignReceipt>>,
+    },
     /// Unsigned input archive was empty, oversized, truncated, or not a ZIP archive.
     ArchiveInvalid(String),
     /// Unsigned input archive SHA-256 did not match `expected_input_sha256`.
     InputDigestMismatch {
-        /// Digest expected by the Hub caller.
+        /// Digest required by the [`ApprovedRelease`].
         expected: Sha256Hex,
         /// Actual SHA-256 computed over the immutable input bytes.
         actual: Sha256Hex,
     },
+    /// Input staging, repeat hashing, or signing/output transfer exceeded its timeout budget.
+    TimedOut(String),
     /// Object transfer or local file I/O failed before or after the signing order.
     TransferFailed {
         /// Machine-readable error code.
@@ -311,7 +483,8 @@ pub enum SignError {
         /// Human-readable reason.
         message: String,
     },
-    /// The recorded signing Operation failed (agent failure, bad receipt, or signed output mismatch).
+    /// The recorded signing Operation failed (agent failure, bad receipt, timeout, cancellation,
+    /// or signed output mismatch), on either the initial run or a repeat of the same key.
     OperationFailed {
         /// Settled Gateway Operation record.
         operation: Box<Operation>,
@@ -334,12 +507,21 @@ impl SignError {
             Self::ValidationFailed(_) => error_code::VALIDATION_FAILED,
             Self::NodeUnavailable { code, .. } | Self::TransferFailed { code, .. } => code,
             Self::Busy(_) => "operation.target_busy",
+            Self::InProgress { .. } => "operation.in_progress",
             Self::IdempotencyConflict(_) => "operation.idempotency_conflict",
+            Self::ArtifactNotRetained { .. } => error_code::ARTIFACT_NOT_RETAINED,
             Self::ArchiveInvalid(_) => error_code::ARCHIVE_INVALID,
             Self::InputDigestMismatch { .. } => error_code::INPUT_MISMATCH,
+            Self::TimedOut(_) => "operation.timed_out",
             Self::OperationFailed { code, .. } => code.as_str(),
             Self::Internal(_) => "internal",
         }
+    }
+
+    /// Returns the canonical non-2xx HTTP status code corresponding to this error.
+    #[must_use]
+    pub fn http_status(&self) -> StatusCode {
+        status_for_error_code(self.code())
     }
 }
 
@@ -354,7 +536,22 @@ impl fmt::Display for SignError {
             | Self::Busy(msg)
             | Self::IdempotencyConflict(msg)
             | Self::ArchiveInvalid(msg)
+            | Self::TimedOut(msg)
             | Self::Internal(msg) => write!(f, "{}: {msg}", self.code()),
+            Self::InProgress {
+                operation_id: Some(id),
+                message,
+            } => write!(f, "{} (operation {id}): {message}", self.code()),
+            Self::InProgress {
+                operation_id: None,
+                message,
+            } => write!(f, "{}: {message}", self.code()),
+            Self::ArtifactNotRetained { operation, .. } => write!(
+                f,
+                "{}: signed archive for operation {} was already consumed and is not retained",
+                self.code(),
+                operation.id
+            ),
             Self::NodeUnavailable { code, message } | Self::TransferFailed { code, message } => {
                 write!(f, "{code}: {message}")
             }
@@ -373,6 +570,157 @@ impl fmt::Display for SignError {
 }
 
 impl std::error::Error for SignError {}
+
+/// Maps a machine-readable `macos.app_sign` error code to its canonical non-2xx HTTP status.
+#[must_use]
+pub fn status_for_error_code(code: &str) -> StatusCode {
+    match code {
+        error_code::CALLER_FORBIDDEN => StatusCode::FORBIDDEN,
+        error_code::VALIDATION_FAILED
+        | error_code::POLICY_VIOLATION
+        | error_code::HOST_REFUSED
+        | error_code::ARCHIVE_INVALID
+        | error_code::INPUT_MISMATCH => StatusCode::UNPROCESSABLE_ENTITY,
+        "operation.target_busy"
+        | "operation.in_progress"
+        | "operation.idempotency_conflict"
+        | orbit_proto::rpc::CANCELLED => StatusCode::CONFLICT,
+        error_code::ARTIFACT_NOT_RETAINED => StatusCode::GONE,
+        "node.not_found"
+        | "node.offline"
+        | error_code::SESSION_UNAVAILABLE
+        | error_code::IDENTITY_UNAVAILABLE => StatusCode::SERVICE_UNAVAILABLE,
+        "operation.timed_out" => StatusCode::GATEWAY_TIMEOUT,
+        error_code::INPUT_UNAVAILABLE
+        | error_code::SIGN_FAILED
+        | error_code::VERIFY_FAILED
+        | error_code::OUTPUT_FAILED
+        | error_code::BAD_RECEIPT
+        | error_code::OUTPUT_UNAVAILABLE
+        | error_code::OUTPUT_MISMATCH => StatusCode::BAD_GATEWAY,
+        "internal" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
+/// Maps a stored Operation error code string onto its static Orbit error code constant.
+#[must_use]
+pub fn static_error_code(code: &str) -> &'static str {
+    match code {
+        error_code::CALLER_FORBIDDEN => error_code::CALLER_FORBIDDEN,
+        error_code::VALIDATION_FAILED => error_code::VALIDATION_FAILED,
+        error_code::HOST_REFUSED => error_code::HOST_REFUSED,
+        error_code::SESSION_UNAVAILABLE => error_code::SESSION_UNAVAILABLE,
+        error_code::IDENTITY_UNAVAILABLE => error_code::IDENTITY_UNAVAILABLE,
+        error_code::INPUT_UNAVAILABLE => error_code::INPUT_UNAVAILABLE,
+        error_code::INPUT_MISMATCH => error_code::INPUT_MISMATCH,
+        error_code::ARCHIVE_INVALID => error_code::ARCHIVE_INVALID,
+        error_code::POLICY_VIOLATION => error_code::POLICY_VIOLATION,
+        error_code::SIGN_FAILED => error_code::SIGN_FAILED,
+        error_code::VERIFY_FAILED => error_code::VERIFY_FAILED,
+        error_code::OUTPUT_FAILED => error_code::OUTPUT_FAILED,
+        error_code::BAD_RECEIPT => error_code::BAD_RECEIPT,
+        error_code::OUTPUT_UNAVAILABLE => error_code::OUTPUT_UNAVAILABLE,
+        error_code::OUTPUT_MISMATCH => error_code::OUTPUT_MISMATCH,
+        error_code::ARTIFACT_NOT_RETAINED => error_code::ARTIFACT_NOT_RETAINED,
+        "operation.target_busy" => "operation.target_busy",
+        "operation.in_progress" => "operation.in_progress",
+        "operation.idempotency_conflict" => "operation.idempotency_conflict",
+        "operation.timed_out" => "operation.timed_out",
+        "node.offline" => "node.offline",
+        "node.not_found" => "node.not_found",
+        "internal" => "internal",
+        orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
+        _ => error_code::SIGN_FAILED,
+    }
+}
+
+/// Converts a [`SignError`] into an Orbit [`ApiError`] with its canonical non-2xx HTTP status.
+///
+/// Repeated requests never become HTTP `200 OK`: prior failures preserve their original code and
+/// status, in-progress/queued/busy keys return `409 operation.in_progress`, and prior succeeded
+/// runs whose ZIP was already consumed return `410 macos_signing.artifact_not_retained`.
+#[must_use]
+pub fn sign_error_to_api(error: SignError) -> ApiError {
+    match error {
+        SignError::Forbidden { message, .. } => {
+            ApiError::new(StatusCode::FORBIDDEN, error_code::CALLER_FORBIDDEN, message)
+        }
+        SignError::PolicyViolation(message) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            error_code::POLICY_VIOLATION,
+            message,
+        ),
+        SignError::ValidationFailed(message) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            error_code::VALIDATION_FAILED,
+            message,
+        ),
+        SignError::NodeUnavailable { code, message } => {
+            ApiError::new(status_for_error_code(code), code, message)
+        }
+        SignError::Busy(message) => ApiError::conflict("operation.target_busy", message),
+        SignError::InProgress {
+            operation_id,
+            message,
+        } => {
+            let api = ApiError::conflict("operation.in_progress", message);
+            match operation_id {
+                Some(id) => api.with_details(json!({ "operation_id": id })),
+                None => api,
+            }
+        }
+        SignError::IdempotencyConflict(message) => {
+            ApiError::conflict("operation.idempotency_conflict", message)
+        }
+        SignError::ArtifactNotRetained { operation, receipt } => ApiError::new(
+            StatusCode::GONE,
+            error_code::ARTIFACT_NOT_RETAINED,
+            format!(
+                "Signed archive for operation {} was already consumed and is not retained. Use a new Idempotency-Key to run a fresh signing operation.",
+                operation.id
+            ),
+        )
+        .with_details(json!({
+            "operation_id": operation.id,
+            "receipt": receipt,
+        })),
+        SignError::ArchiveInvalid(message) => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            error_code::ARCHIVE_INVALID,
+            message,
+        ),
+        SignError::InputDigestMismatch { expected, actual } => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            error_code::INPUT_MISMATCH,
+            format!("unsigned input SHA-256 {actual} did not match expected {expected}"),
+        ),
+        SignError::TimedOut(message) => {
+            ApiError::new(StatusCode::GATEWAY_TIMEOUT, "operation.timed_out", message)
+        }
+        SignError::TransferFailed { code, message } => {
+            ApiError::new(status_for_error_code(code), code, message)
+        }
+        SignError::OperationFailed {
+            operation,
+            code,
+            message,
+        } => {
+            let static_code = static_error_code(&code);
+            ApiError::new(status_for_error_code(static_code), static_code, message)
+                .with_details(json!({ "operation_id": operation.id }))
+        }
+        SignError::Internal(message) => {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
+        }
+    }
+}
+
+impl From<SignError> for ApiError {
+    fn from(error: SignError) -> Self {
+        sign_error_to_api(error)
+    }
+}
 
 /// Resolves the authenticated Hub control-plane [`Caller`] for internal Hub release entry points.
 ///
@@ -469,30 +817,38 @@ pub async fn authorize_caller(state: &AppState, caller: &Caller) -> Result<(), S
 /// Validates static policy and syntactic invariants on `request`, returning its [`ApprovedPolicy`].
 ///
 /// # Errors
-/// Returns [`SignError::PolicyViolation`] for unapproved repositories or
-/// [`SignError::ValidationFailed`] for malformed versions, commits, or idempotency keys.
+/// Returns [`SignError::PolicyViolation`] for policy violations or [`SignError::ValidationFailed`]
+/// for malformed idempotency keys or release metadata.
 pub fn validate_request(
     request: &SignReleaseRequest,
 ) -> Result<&'static ApprovedPolicy, SignError> {
-    let policy = request.target.policy();
+    let policy = request.release.policy();
     policy
         .verify_requirements()
         .map_err(SignError::PolicyViolation)?;
-    if request.repository != policy.repository {
+    if !policy.is_release_signing_enabled() {
+        return Err(SignError::PolicyViolation(format!(
+            "release signing execution for target {:?} ({}) is refused pending owner decision",
+            request.release.target(),
+            policy.bundle_name(),
+        )));
+    }
+    if request.release.repository() != policy.repository {
         return Err(SignError::PolicyViolation(format!(
             "repository {:?} is not approved; only {:?} is permitted",
-            request.repository, policy.repository
+            request.release.repository(),
+            policy.repository
         )));
     }
-    if !is_valid_semver(&request.version) {
+    if !is_valid_release_version(request.release.release_version()) {
         return Err(SignError::ValidationFailed(format!(
-            "version {:?} must be a valid semantic version (for example 0.7.8)",
-            request.version
+            "release_version {:?} must be a valid semantic version (for example 0.7.8)",
+            request.release.release_version()
         )));
     }
-    if !is_valid_commit(&request.commit) {
+    if !is_valid_source_commit(request.release.source_commit()) {
         return Err(SignError::ValidationFailed(
-            "commit must be a 40-character lowercase hexadecimal Git SHA".into(),
+            "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
         ));
     }
     if !idb::is_valid_key(&request.idempotency_key) {
@@ -503,29 +859,52 @@ pub fn validate_request(
     Ok(policy)
 }
 
-type SignedArtifactSlot = Arc<Mutex<Option<(AppSignReceipt, Vec<u8>)>>>;
-
-/// Hub internal release entry point: signs one expected unsigned macOS `.app` ZIP on `mini`
+/// Hub internal release entry point: signs one approved unsigned macOS `.app` ZIP on `mini`
 /// using the existing Gateway authorization, idempotency, Operation, sealed order bus, and
 /// JetStream object transfer channels.
 ///
+/// Repeated requests with an already-seen `(caller, idempotency_key)` never return a new
+/// [`SignedRelease`]: concurrent or running/queued repeats fail with [`SignError::InProgress`],
+/// failed repeats return [`SignError::OperationFailed`] with the original code, mismatching inputs
+/// fail with [`SignError::IdempotencyConflict`], and already-consumed successes fail with
+/// [`SignError::ArtifactNotRetained`].
+///
 /// # Errors
-/// Returns [`SignError`] on authorization failure, policy/validation error, idempotency conflict,
-/// unavailable `mini`, archive or digest mismatch, agent failure, bad receipt, or output mismatch.
+/// Returns [`SignError`] on authorization failure, policy/validation error, idempotency conflict or
+/// non-reusable repeat, unavailable or busy `mini`, archive/digest mismatch, transfer or operation
+/// timeout, agent failure, bad receipt, or signed output mismatch.
 pub async fn sign_release<R>(
     state: &AppState,
     caller: &Caller,
     request: SignReleaseRequest,
     input: R,
-) -> Result<SignOutcome, SignError>
+) -> Result<SignedRelease, SignError>
+where
+    R: AsyncRead + Unpin,
+{
+    sign_release_with_timeouts(state, caller, request, input, SigningTimeouts::default()).await
+}
+
+/// [`sign_release`] with explicit [`SigningTimeouts`] for transfer, operation, and cleanup bounds.
+///
+/// # Errors
+/// Returns [`SignError`] under the same conditions as [`sign_release`].
+pub async fn sign_release_with_timeouts<R>(
+    state: &AppState,
+    caller: &Caller,
+    request: SignReleaseRequest,
+    input: R,
+    timeouts: SigningTimeouts,
+) -> Result<SignedRelease, SignError>
 where
     R: AsyncRead + Unpin,
 {
     authorize_caller(state, caller).await?;
     let policy = validate_request(&request)?;
 
-    let _key_claim =
-        acquire_idempotency_key(state, &caller.idempotency_scope, &request.idempotency_key).await?;
+    let key_claim =
+        try_acquire_idempotency_key(state, &caller.idempotency_scope, &request.idempotency_key)
+            .await?;
 
     // Check idempotency before touching NATS object storage or node locks.
     if let Some(existing) = idb::find(
@@ -536,7 +915,7 @@ where
     .await
     .map_err(|err| SignError::Internal(err.to_string()))?
     {
-        return replay_or_conflict(&request, policy, existing, input).await;
+        return handle_existing_key(&request, policy, existing, input, timeouts.transfer).await;
     }
 
     ensure_signing_node_ready(state, policy).await?;
@@ -551,56 +930,130 @@ where
             ))
         })?;
 
-    let mut checked_input = sniff_zip_reader(input).await?;
     let input_object = fresh_object_key("sign-in")?;
     let output_object = fresh_object_key("sign-out")?;
+    let mut staging_guard = StagingCleanupGuard {
+        state: state.clone(),
+        node: policy.signing_node,
+        object: Some(input_object.clone()),
+        timeout: timeouts.cleanup,
+    };
 
-    let written = objects::put_verified_for_node(
-        state,
-        policy.signing_node,
-        input_object.as_str(),
-        &mut checked_input,
-        MAX_ARCHIVE_BYTES,
-    )
-    .await
-    .map_err(|err| {
-        if err.contains("must hold 1 to") {
-            SignError::ArchiveInvalid(err)
-        } else {
-            SignError::TransferFailed {
-                code: error_code::INPUT_UNAVAILABLE,
-                message: err,
+    let written = match tokio::time::timeout(timeouts.transfer, async {
+        let mut checked_input = sniff_zip_reader(input).await?;
+        objects::put_verified_for_node(
+            state,
+            policy.signing_node,
+            input_object.as_str(),
+            &mut checked_input,
+            MAX_ARCHIVE_BYTES,
+        )
+        .await
+        .map_err(|err| {
+            if err.contains("must hold 1 to") {
+                SignError::ArchiveInvalid(err)
+            } else {
+                SignError::TransferFailed {
+                    code: error_code::INPUT_UNAVAILABLE,
+                    message: err,
+                }
             }
+        })
+    })
+    .await
+    {
+        Ok(Ok(written)) => written,
+        Ok(Err(err)) => {
+            delete_object_bounded(
+                state,
+                Place::In(policy.signing_node),
+                input_object.as_str(),
+                timeouts.cleanup,
+            )
+            .await;
+            staging_guard.disarm();
+            return Err(err);
         }
-    })?;
+        Err(_) => {
+            delete_object_bounded(
+                state,
+                Place::In(policy.signing_node),
+                input_object.as_str(),
+                timeouts.cleanup,
+            )
+            .await;
+            staging_guard.disarm();
+            return Err(SignError::TimedOut(format!(
+                "timed out staging unsigned archive after {}s",
+                timeouts.transfer.as_secs()
+            )));
+        }
+    };
 
     let input_sha256 = Sha256Hex::parse(&written.sha256)
         .ok_or_else(|| SignError::Internal("computed input SHA-256 was not valid hex".into()))?;
-    if let Some(expected) = &request.expected_input_sha256
-        && !constant_time_eq(
-            input_sha256.as_str().as_bytes(),
-            expected.as_str().as_bytes(),
+    let expected = request.release.expected_input_sha256();
+    if !constant_time_eq(
+        input_sha256.as_str().as_bytes(),
+        expected.as_str().as_bytes(),
+    ) {
+        delete_object_bounded(
+            state,
+            Place::In(policy.signing_node),
+            input_object.as_str(),
+            timeouts.cleanup,
         )
-    {
-        objects::delete(state, Place::In(policy.signing_node), input_object.as_str()).await;
+        .await;
+        staging_guard.disarm();
         return Err(SignError::InputDigestMismatch {
             expected: expected.clone(),
             actual: input_sha256,
         });
     }
 
-    if let Err(err) = objects::ensure_out_bucket(state, policy.signing_node).await {
-        objects::delete(state, Place::In(policy.signing_node), input_object.as_str()).await;
-        return Err(SignError::TransferFailed {
-            code: error_code::OUTPUT_UNAVAILABLE,
-            message: err,
-        });
+    match tokio::time::timeout(
+        timeouts.transfer,
+        objects::ensure_out_bucket(state, policy.signing_node),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            delete_object_bounded(
+                state,
+                Place::In(policy.signing_node),
+                input_object.as_str(),
+                timeouts.cleanup,
+            )
+            .await;
+            staging_guard.disarm();
+            return Err(SignError::TransferFailed {
+                code: error_code::OUTPUT_UNAVAILABLE,
+                message: err,
+            });
+        }
+        Err(_) => {
+            delete_object_bounded(
+                state,
+                Place::In(policy.signing_node),
+                input_object.as_str(),
+                timeouts.cleanup,
+            )
+            .await;
+            staging_guard.disarm();
+            return Err(SignError::TimedOut(format!(
+                "timed out preparing signing out-bucket after {}s",
+                timeouts.transfer.as_secs()
+            )));
+        }
     }
 
     let order = AppSignOrder {
         bundle: policy.bundle,
         helpers: policy.helpers.to_vec(),
         expected_bundle_id: policy.bundle_id().to_owned(),
+        release_version: request.release.release_version().to_owned(),
+        source_commit: request.release.source_commit().to_owned(),
         input: InputArchive {
             object: input_object.clone(),
             sha256: input_sha256.clone(),
@@ -609,7 +1062,14 @@ where
         output_object: output_object.clone(),
     };
     if let Err(err) = order.validate() {
-        objects::delete(state, Place::In(policy.signing_node), input_object.as_str()).await;
+        delete_object_bounded(
+            state,
+            Place::In(policy.signing_node),
+            input_object.as_str(),
+            timeouts.cleanup,
+        )
+        .await;
+        staging_guard.disarm();
         return Err(SignError::PolicyViolation(err));
     }
 
@@ -620,9 +1080,9 @@ where
         "bundle_id": policy.bundle_id(),
         "team_id": policy.team_id,
         "helpers": policy.helpers,
-        "repository": request.repository,
-        "version": request.version,
-        "commit": request.commit,
+        "repository": request.release.repository(),
+        "release_version": request.release.release_version(),
+        "source_commit": request.release.source_commit(),
         "input": {
             "object": input_object.as_str(),
             "sha256": input_sha256.as_str(),
@@ -642,44 +1102,79 @@ where
     {
         Ok(op) => op,
         Err(err) => {
-            objects::delete(state, Place::In(policy.signing_node), input_object.as_str()).await;
+            delete_object_bounded(
+                state,
+                Place::In(policy.signing_node),
+                input_object.as_str(),
+                timeouts.cleanup,
+            )
+            .await;
+            staging_guard.disarm();
             return Err(err);
         }
     };
 
-    let signed_slot: SignedArtifactSlot = Arc::new(Mutex::new(None));
-    let job_slot = Arc::clone(&signed_slot);
+    // Ownership of cleanup and both claims transfers atomically to the spawned Operation task.
+    // Dropping this caller future (for example on client disconnect) detaches the spawned task
+    // without releasing `mini` or the idempotency key until the operation and cleanup settle.
+    staging_guard.disarm();
+    let (artifact_tx, artifact_rx) = oneshot::channel();
     let job_order = order.clone();
     let job_request = request.clone();
+    let claims = (signing_claim, key_claim);
 
-    let settled = operations::run_and_wait(state, op, move |s| async move {
-        let outcome = execute_signing_job(&s, policy, &job_request, &job_order, &job_slot).await;
-        // Always clean up both transfer objects on success or failure.
-        objects::delete(
+    let settled = operations::run_held_and_wait(state, op, claims, move |s| async move {
+        let outcome = match tokio::time::timeout(
+            timeouts.operation,
+            execute_signing_job(
+                &s,
+                policy,
+                &job_request,
+                &job_order,
+                timeouts.transfer,
+                artifact_tx,
+            ),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(JobError::coded(
+                "operation.timed_out",
+                format!(
+                    "macOS release signing exceeded the {}s operation budget",
+                    timeouts.operation.as_secs()
+                ),
+            )),
+        };
+        // Always clean up both transfer objects on success, failure, timeout, or caller disconnect.
+        delete_object_bounded(
             &s,
             Place::In(policy.signing_node),
             job_order.input.object.as_str(),
+            timeouts.cleanup,
         )
         .await;
-        objects::delete(
+        delete_object_bounded(
             &s,
             Place::Out(policy.signing_node),
             job_order.output_object.as_str(),
+            timeouts.cleanup,
         )
         .await;
         outcome
     })
     .await;
 
-    drop(signing_claim);
-
     let operation =
         settled.map_err(|err| SignError::Internal(format!("signing task failed: {err}")))?;
     if operation.status != Status::Succeeded {
-        let code = operation
-            .error_code
-            .clone()
-            .unwrap_or_else(|| error_code::SIGN_FAILED.to_owned());
+        let code = operation.error_code.clone().unwrap_or_else(|| {
+            if operation.status == Status::Cancelled {
+                orbit_proto::rpc::CANCELLED.to_owned()
+            } else {
+                error_code::SIGN_FAILED.to_owned()
+            }
+        });
         let message = operation
             .error
             .clone()
@@ -691,20 +1186,16 @@ where
         });
     }
 
-    let (receipt, archive) = signed_slot
-        .lock()
-        .expect("signed artifact slot lock poisoned")
-        .take()
-        .ok_or_else(|| {
-            SignError::Internal("signing operation succeeded without a verified archive".into())
-        })?;
+    let (receipt, archive) = artifact_rx.await.map_err(|_| {
+        SignError::Internal("signing operation succeeded without a verified archive".into())
+    })?;
 
-    Ok(SignOutcome::Signed(SignedRelease {
+    Ok(SignedRelease {
         operation,
         policy,
         receipt,
         archive,
-    }))
+    })
 }
 
 /// Convenience entry point for signing an in-memory unsigned `.app` ZIP byte slice.
@@ -716,16 +1207,16 @@ pub async fn sign_release_bytes(
     caller: &Caller,
     request: SignReleaseRequest,
     input: &[u8],
-) -> Result<SignOutcome, SignError> {
+) -> Result<SignedRelease, SignError> {
     sign_release(state, caller, request, std::io::Cursor::new(input)).await
 }
 
 /// File-based Hub internal release entry point: reads one regular unsigned `.app` ZIP from
-/// `unsigned_zip`, signs it on `mini` under Hub control-plane authority, and on a newly signed
-/// result writes the verified signed ZIP to `signed_zip_out` plus its `.sha256` sidecar.
+/// `unsigned_zip`, signs it on `mini` under Hub control-plane authority, and writes the verified
+/// signed ZIP to `signed_zip_out` plus its `.sha256` sidecar.
 ///
 /// Refuses symlinks for `unsigned_zip` and refuses overwriting an existing `signed_zip_out` or
-/// sidecar file. Writes nothing on failure or replay.
+/// sidecar file. Writes nothing on failure or repeated idempotency key.
 ///
 /// # Errors
 /// Returns [`SignError`] if input/output paths are unsafe, authorization fails, or signing fails.
@@ -735,7 +1226,7 @@ pub async fn sign_release_to_path(
     request: SignReleaseRequest,
     unsigned_zip: &Path,
     signed_zip_out: &Path,
-) -> Result<SignOutcome, SignError> {
+) -> Result<SignedRelease, SignError> {
     let meta = tokio::fs::symlink_metadata(unsigned_zip)
         .await
         .map_err(|err| {
@@ -769,16 +1260,57 @@ pub async fn sign_release_to_path(
     let file = tokio::fs::File::open(unsigned_zip).await.map_err(|err| {
         SignError::ArchiveInvalid(format!("open {}: {err}", unsigned_zip.display()))
     })?;
-    let outcome = sign_release(state, caller, request, file).await?;
-    if let SignOutcome::Signed(ref signed) = outcome {
-        write_new_file(signed_zip_out, &signed.archive).await?;
-        let sidecar = format!("{}  {file_name}\n", signed.receipt.sha256);
-        if let Err(err) = write_new_file(&sidecar_path, sidecar.as_bytes()).await {
-            let _ = tokio::fs::remove_file(signed_zip_out).await;
-            return Err(err);
+    let signed = sign_release(state, caller, request, file).await?;
+    write_new_file(signed_zip_out, &signed.archive).await?;
+    let sidecar = format!("{}  {file_name}\n", signed.receipt.sha256);
+    if let Err(err) = write_new_file(&sidecar_path, sidecar.as_bytes()).await {
+        let _ = tokio::fs::remove_file(signed_zip_out).await;
+        return Err(err);
+    }
+    Ok(signed)
+}
+
+/// Deletes a staged input object if the request future drops before spawning the Operation task.
+struct StagingCleanupGuard {
+    state: AppState,
+    node: &'static str,
+    object: Option<ObjectKey>,
+    timeout: Duration,
+}
+
+impl StagingCleanupGuard {
+    fn disarm(&mut self) {
+        self.object = None;
+    }
+}
+
+impl Drop for StagingCleanupGuard {
+    fn drop(&mut self) {
+        let Some(object) = self.object.take() else {
+            return;
+        };
+        let state = self.state.clone();
+        let node = self.node;
+        let timeout = self.timeout;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                delete_object_bounded(&state, Place::In(node), object.as_str(), timeout).await;
+            });
         }
     }
-    Ok(outcome)
+}
+
+async fn delete_object_bounded(state: &AppState, place: Place<'_>, name: &str, timeout: Duration) {
+    if tokio::time::timeout(timeout, objects::delete(state, place, name))
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            object = name,
+            timeout_secs = timeout.as_secs(),
+            "timed out deleting macOS signing transfer object; it will expire by bucket max_age"
+        );
+    }
 }
 
 async fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), SignError> {
@@ -810,7 +1342,9 @@ async fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), SignError> {
     Ok(())
 }
 
-async fn acquire_idempotency_key(
+/// Immediately claims `(caller_scope, key)` without waiting; rejects concurrent same-key requests
+/// immediately with `409 operation.in_progress`.
+async fn try_acquire_idempotency_key(
     state: &AppState,
     caller_scope: &str,
     key: &str,
@@ -819,28 +1353,59 @@ async fn acquire_idempotency_key(
         ResourceKind::IdempotencyKey,
         format!("{caller_scope}\0{key}"),
     );
-    state
-        .locks
-        .claim([lock], None)
-        .await
-        .map_err(|_| SignError::Busy("idempotency key lock interrupted".into()))
+    match state.locks.try_claim([lock]) {
+        Ok(claim) => Ok(claim),
+        Err(_) => {
+            let operation_id = idb::find(caller_scope, action::MACOS_APP_SIGN, key)
+                .await
+                .ok()
+                .flatten()
+                .map(|record| record.operation_id);
+            Err(SignError::InProgress {
+                operation_id,
+                message: format!(
+                    "a macOS release signing request for Idempotency-Key {key:?} is already in progress"
+                ),
+            })
+        }
+    }
 }
 
-async fn replay_or_conflict<R: AsyncRead + Unpin>(
+/// Handles a repeated request whose `(caller, idempotency_key)` is already recorded in SQLite.
+///
+/// Never returns `Ok`: mismatches fail with `operation.idempotency_conflict`, queued/running
+/// operations fail with `operation.in_progress`, failed/cancelled operations return their original
+/// failure code, and succeeded operations fail with `macos_signing.artifact_not_retained`.
+async fn handle_existing_key<R: AsyncRead + Unpin>(
     request: &SignReleaseRequest,
     policy: &'static ApprovedPolicy,
     existing: idb::Record,
     mut input: R,
-) -> Result<SignOutcome, SignError> {
-    let (bytes, sha256) = hash_bounded_zip(&mut input, MAX_ARCHIVE_BYTES).await?;
-    if let Some(expected) = &request.expected_input_sha256
-        && !constant_time_eq(sha256.as_str().as_bytes(), expected.as_str().as_bytes())
+    transfer_timeout: Duration,
+) -> Result<SignedRelease, SignError> {
+    let (bytes, sha256) = match tokio::time::timeout(
+        transfer_timeout,
+        hash_bounded_zip(&mut input, MAX_ARCHIVE_BYTES),
+    )
+    .await
     {
+        Ok(result) => result?,
+        Err(_) => {
+            return Err(SignError::TimedOut(format!(
+                "timed out reading unsigned archive after {}s",
+                transfer_timeout.as_secs()
+            )));
+        }
+    };
+
+    let expected = request.release.expected_input_sha256();
+    if !constant_time_eq(sha256.as_str().as_bytes(), expected.as_str().as_bytes()) {
         return Err(SignError::InputDigestMismatch {
             expected: expected.clone(),
             actual: sha256,
         });
     }
+
     let fingerprint = request_fingerprint(policy, request, sha256.as_str(), bytes);
     if !constant_time_eq(existing.fingerprint.as_bytes(), fingerprint.as_bytes()) {
         return Err(SignError::IdempotencyConflict(
@@ -848,19 +1413,51 @@ async fn replay_or_conflict<R: AsyncRead + Unpin>(
                 .into(),
         ));
     }
+
     let operation = db::get_operation(existing.operation_id)
         .await
         .map_err(|err| SignError::Internal(err.to_string()))?
         .ok_or_else(|| SignError::Internal("stored idempotency operation is missing".into()))?;
-    let receipt = operation
-        .result
-        .as_ref()
-        .and_then(|res| res.get("receipt"))
-        .and_then(|val| serde_json::from_value::<AppSignReceipt>(val.clone()).ok());
-    Ok(SignOutcome::Replayed(ReplayedRelease {
-        operation,
-        receipt,
-    }))
+
+    match operation.status {
+        Status::Queued | Status::Running => Err(SignError::InProgress {
+            operation_id: Some(operation.id),
+            message: format!(
+                "macOS release signing operation {} is already in progress",
+                operation.id
+            ),
+        }),
+        Status::Failed | Status::Cancelled => {
+            let code = operation.error_code.clone().unwrap_or_else(|| {
+                if operation.status == Status::Cancelled {
+                    orbit_proto::rpc::CANCELLED.to_owned()
+                } else {
+                    error_code::SIGN_FAILED.to_owned()
+                }
+            });
+            let message = operation
+                .error
+                .clone()
+                .unwrap_or_else(|| "macOS release signing failed".to_owned());
+            Err(SignError::OperationFailed {
+                operation: Box::new(operation),
+                code,
+                message,
+            })
+        }
+        Status::Succeeded => {
+            let receipt = operation
+                .result
+                .as_ref()
+                .and_then(|res| res.get("receipt"))
+                .and_then(|val| serde_json::from_value::<AppSignReceipt>(val.clone()).ok())
+                .map(Box::new);
+            Err(SignError::ArtifactNotRetained {
+                operation: Box::new(operation),
+                receipt,
+            })
+        }
+    }
 }
 
 async fn ensure_signing_node_ready(
@@ -935,7 +1532,8 @@ async fn execute_signing_job(
     policy: &ApprovedPolicy,
     request: &SignReleaseRequest,
     order: &AppSignOrder,
-    signed_slot: &SignedArtifactSlot,
+    transfer_timeout: Duration,
+    artifact_tx: oneshot::Sender<(AppSignReceipt, Vec<u8>)>,
 ) -> JobResult {
     let order_json = serde_json::to_value(order)
         .map_err(|err| JobError::coded(error_code::VALIDATION_FAILED, err))?;
@@ -950,17 +1548,30 @@ async fn execute_signing_job(
     let expected_bucket = object::out_bucket(&state.subject_prefix, policy.signing_node);
     let receipt = validate_receipt(policy, order, &expected_bucket, &raw_receipt)?;
 
-    let archive = objects::take_verified_node_object(
-        state,
-        policy.signing_node,
-        receipt.output.object.as_str(),
-        Expected {
-            bytes: receipt.bytes,
-            sha256: receipt.sha256.as_str(),
-        },
-        MAX_ARCHIVE_BYTES,
+    let archive = tokio::time::timeout(
+        transfer_timeout,
+        objects::take_verified_node_object(
+            state,
+            policy.signing_node,
+            receipt.output.object.as_str(),
+            Expected {
+                bytes: receipt.bytes,
+                sha256: receipt.sha256.as_str(),
+            },
+            MAX_ARCHIVE_BYTES,
+        ),
     )
     .await
+    .map_err(|_| {
+        JobError::coded(
+            "operation.timed_out",
+            format!(
+                "timed out reading signed archive {} after {}s",
+                receipt.output.object.as_str(),
+                transfer_timeout.as_secs()
+            ),
+        )
+    })?
     .map_err(|err| match err {
         TakeVerifiedError::Unavailable(msg) => JobError::coded(error_code::OUTPUT_UNAVAILABLE, msg),
         TakeVerifiedError::Refused(msg) | TakeVerifiedError::Mismatch(msg) => {
@@ -977,17 +1588,17 @@ async fn execute_signing_job(
 
     let summary = json!({
         "policy": policy.id,
-        "repository": request.repository,
-        "version": request.version,
-        "commit": request.commit,
+        "repository": request.release.repository(),
+        "release_version": request.release.release_version(),
+        "source_commit": request.release.source_commit(),
         "input_sha256": order.input.sha256.as_str(),
         "input_bytes": order.input.bytes,
         "receipt": receipt,
     });
 
-    *signed_slot
-        .lock()
-        .expect("signed artifact slot lock poisoned") = Some((receipt, archive));
+    // If the caller disconnected before completion, dropping `archive` here releases the buffer
+    // immediately while the settled Operation record stays truthful in SQLite.
+    let _ = artifact_tx.send((receipt, archive));
 
     Ok(summary)
 }
@@ -1095,8 +1706,8 @@ struct RequestFingerprint<'a> {
     policy: &'a str,
     bundle: ApprovedBundle,
     repository: &'a str,
-    version: &'a str,
-    commit: &'a str,
+    release_version: &'a str,
+    source_commit: &'a str,
     input_sha256: &'a str,
     input_bytes: u64,
 }
@@ -1111,9 +1722,9 @@ fn request_fingerprint(
         scope: action::MACOS_APP_SIGN,
         policy: policy.id,
         bundle: policy.bundle,
-        repository: &request.repository,
-        version: &request.version,
-        commit: &request.commit,
+        repository: request.release.repository(),
+        release_version: request.release.release_version(),
+        source_commit: request.release.source_commit(),
         input_sha256,
         input_bytes,
     };
@@ -1125,46 +1736,6 @@ fn fresh_object_key(prefix: &str) -> Result<ObjectKey, SignError> {
     let raw = format!("{prefix}-{}", Uuid::new_v4().simple());
     ObjectKey::parse(&raw)
         .ok_or_else(|| SignError::Internal(format!("generated invalid object key {raw:?}")))
-}
-
-fn is_valid_commit(commit: &str) -> bool {
-    commit.len() == 40
-        && commit
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn is_valid_semver(version: &str) -> bool {
-    if version.is_empty() || version.len() > 64 {
-        return false;
-    }
-    let (core, pre) = match version.split_once('-') {
-        Some((core, pre)) => (core, Some(pre)),
-        None => (version, None),
-    };
-    let mut parts = core.split('.');
-    let valid_num = |s: &str| {
-        !s.is_empty()
-            && s.bytes().all(|b| b.is_ascii_digit())
-            && (s.len() == 1 || !s.starts_with('0'))
-    };
-    let core_ok = matches!(
-        (parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some(major), Some(minor), Some(patch), None)
-            if valid_num(major) && valid_num(minor) && valid_num(patch)
-    );
-    if !core_ok {
-        return false;
-    }
-    match pre {
-        None => true,
-        Some(pre) => {
-            !pre.is_empty()
-                && pre.split('.').all(|id| {
-                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                })
-        }
-    }
 }
 
 /// Reader that replays already-sniffed header bytes before streaming the remaining input.

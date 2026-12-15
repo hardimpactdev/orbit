@@ -1,151 +1,155 @@
-//! Internal Hub-only HTTP release entry point for authorized macOS `.app` signing on `mini`.
+//! Hub-internal Rust release-layer orchestration facade for `macos.app_sign`.
 //!
-//! Registered directly on the Gateway router (outside `catalogue()`, `docs/openapi.json`, and
-//! MCP, following [`crate::model_forwarder`]) so there is no public management service, policy
-//! CRUD API, or separate permanent store. Reuses WireGuard peer authentication
-//! (`identify_caller`), browser origin/Host enforcement, strict Hub control-plane authorization
-//! (`has_control_plane_authority`), `Idempotency-Key` validation and storage, existing Gateway
-//! `operations`, sealed JetStream orders, and JetStream object transfer channels.
+//! No HTTP or MCP route is registered on the production Gateway router because Orbit does not yet
+//! have a live trusted release manifest/approval gate that can verify HTTP-supplied macOS `.app`
+//! release bindings. Keeping the production boundary internal to typed Hub Rust release code
+//! prevents any general Hub peer or CI caller from bypassing release approval.
+//!
+//! Agent Station (`Conn Server.app`) is the sole operable release target. Commander
+//! (`Conn GPUI.app`) stays in the shared target enum to preserve unsigned preparation, while
+//! release signing execution is explicitly refused pending owner decision due to Commander's
+//! on-demand CEF framework incompatibility with hardened runtime under the no-entitlements policy.
 
-use std::io;
-use std::time::Duration;
+use std::path::Path;
 
-use axum::body::Body;
-use axum::extract::Query;
-use axum::extract::rejection::QueryRejection;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use futures::TryStreamExt as _;
-use laravel::container::Inject;
-use laravel::http::middleware::{LimitBody, Timeout};
-use laravel::http::{Next, Request, middleware};
-use laravel::routing::Router;
 use orbit_gateway_core::access::Caller;
 use orbit_gateway_core::macos_signing::{
-    ReleaseTarget, SignError, SignOutcome, SignReleaseRequest, authorize_caller, error_code,
-    sign_release,
+    ApprovedRelease, SignError, SignReleaseRequest, SignedRelease, SigningTimeouts, hub_caller,
+    sign_error_to_api, sign_release, sign_release_bytes, sign_release_to_path,
+    sign_release_with_timeouts,
 };
-use orbit_proto::macos_signing::Sha256Hex;
-use serde::Deserialize;
-use serde_json::json;
-use tokio_util::io::StreamReader;
+use tokio::io::AsyncRead;
 
 use crate::AppState;
-use crate::api::{ApiError, ApiResult, idempotency};
 
-/// Internal Hub-only release signing endpoint path.
-pub(crate) const ROUTE_PATH: &str = "/internal/releases/macos/sign";
-
-/// Extra margin above the agent action timeout for streaming the unsigned and signed archives.
-const ROUTE_TIMEOUT: Duration = Duration::from_secs(
-    orbit_proto::macos_signing::ACTION_TIMEOUT.as_secs()
-        + crate::operations::ACTION_TIMEOUT.as_secs()
-        + 60,
-);
-
-/// Registers the internal Hub-only macOS release signing route directly on the Gateway router,
-/// outside the public OpenAPI catalogue and MCP tool surface.
-pub(crate) fn routes(router: &mut Router) {
-    router
-        .middleware(LimitBody::none())
-        .middleware(Timeout::after(ROUTE_TIMEOUT))
-        .middleware(crate::api::identify_caller)
-        .middleware(require_hub_control_plane)
-        .group(|router| {
-            router.post(ROUTE_PATH, sign);
-        });
+/// Signs one [`ApprovedRelease`] stream using an explicit Hub control-plane [`Caller`].
+///
+/// # Errors
+/// Returns [`SignError`] on authorization failure, policy/target refusal, invalid or mismatched
+/// input, non-reusable idempotency repeat, timeout, or signing failure.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Hub-internal Rust release orchestration entry point; intentionally not exposed on the HTTP router until a trusted release approval gate exists"
+    )
+)]
+pub(crate) async fn sign_approved_release<R>(
+    state: &AppState,
+    caller: &Caller,
+    release: ApprovedRelease,
+    idempotency_key: impl Into<String>,
+    input: R,
+) -> Result<SignedRelease, SignError>
+where
+    R: AsyncRead + Unpin,
+{
+    let request = SignReleaseRequest::new(release, idempotency_key)?;
+    sign_release(state, caller, request, input).await
 }
 
-#[middleware]
-async fn require_hub_control_plane(
-    state: Inject<AppState>,
-    request: Request,
-    next: Next,
-) -> laravel::http::Response {
-    match admit(&state, &request).await {
-        Ok(()) => next.run(request).await,
-        Err(error) => laravel::http::Response::from_http(error.into_response()),
-    }
+/// [`sign_approved_release`] with explicit transfer, operation, and cleanup timeouts.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Hub-internal Rust release orchestration entry point; intentionally not exposed on the HTTP router until a trusted release approval gate exists"
+    )
+)]
+pub(crate) async fn sign_approved_release_with_timeouts<R>(
+    state: &AppState,
+    caller: &Caller,
+    release: ApprovedRelease,
+    idempotency_key: impl Into<String>,
+    input: R,
+    timeouts: SigningTimeouts,
+) -> Result<SignedRelease, SignError>
+where
+    R: AsyncRead + Unpin,
+{
+    let request = SignReleaseRequest::new(release, idempotency_key)?;
+    sign_release_with_timeouts(state, caller, request, input, timeouts).await
 }
 
-async fn admit(state: &AppState, request: &Request) -> ApiResult<()> {
-    let caller = request.extension::<Caller>().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::FORBIDDEN,
-            "peer.identity_unknown",
-            "Active WireGuard peer identity required.",
-        )
-    })?;
-    if !crate::api::browser_origin_allowed(request) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "peer.origin_forbidden",
-            "Cross-origin browser requests are forbidden.",
-        ));
-    }
-    authorize_caller(state, caller)
-        .await
-        .map_err(sign_error_to_api)
+/// Signs one in-memory [`ApprovedRelease`] unsigned `.app` ZIP byte slice.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Hub-internal Rust release orchestration entry point; intentionally not exposed on the HTTP router until a trusted release approval gate exists"
+    )
+)]
+pub(crate) async fn sign_approved_release_bytes(
+    state: &AppState,
+    caller: &Caller,
+    release: ApprovedRelease,
+    idempotency_key: impl Into<String>,
+    input: &[u8],
+) -> Result<SignedRelease, SignError> {
+    let request = SignReleaseRequest::new(release, idempotency_key)?;
+    sign_release_bytes(state, caller, request, input).await
 }
 
-/// Strictly closed query metadata for [`ROUTE_PATH`]; rejects unknown keys so callers cannot
-/// supply arbitrary nodes, teams, certificate identities, bundle IDs, helpers, flags, or commands.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SignQuery {
-    target: ReleaseTarget,
-    repository: String,
-    version: String,
-    commit: String,
-    #[serde(default)]
-    expected_input_sha256: Option<Sha256Hex>,
+/// Signs one [`ApprovedRelease`] stream by resolving the active Hub control-plane caller.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Hub-internal Rust release orchestration entry point; intentionally not exposed on the HTTP router until a trusted release approval gate exists"
+    )
+)]
+pub(crate) async fn sign_approved_release_as_hub<R>(
+    state: &AppState,
+    release: ApprovedRelease,
+    idempotency_key: impl Into<String>,
+    input: R,
+) -> Result<SignedRelease, SignError>
+where
+    R: AsyncRead + Unpin,
+{
+    let caller = hub_caller(state).await?;
+    sign_approved_release(state, &caller, release, idempotency_key, input).await
 }
 
-async fn sign(
-    state: Inject<AppState>,
-    axum::extract::Extension(caller): axum::extract::Extension<Caller>,
-    headers: HeaderMap,
-    query: Result<Query<SignQuery>, QueryRejection>,
-    body: Body,
-) -> ApiResult<Response> {
-    let Query(query) = query
-        .map_err(|err| ApiError::validation("query", format!("invalid signing query: {err}")))?;
-    let key = idempotency::select_idempotency_key(
-        headers
-            .get_all(idempotency::HEADER)
-            .iter()
-            .map(|value| value.to_str().unwrap_or_default()),
-    )?
-    .ok_or_else(|| {
-        ApiError::validation(
-            "Idempotency-Key",
-            "Idempotency-Key header is required for macOS release signing.",
-        )
-    })?
-    .to_owned();
-
-    let request = SignReleaseRequest {
-        target: query.target,
-        repository: query.repository,
-        version: query.version,
-        commit: query.commit,
-        idempotency_key: key,
-        expected_input_sha256: query.expected_input_sha256,
-    };
-
-    let stream = body.into_data_stream().map_err(io::Error::other);
-    let reader = StreamReader::new(stream);
-
-    let outcome = sign_release(&state, &caller, request, reader)
-        .await
-        .map_err(sign_error_to_api)?;
-
-    Ok(render_outcome(outcome))
+/// Signs one regular unsigned `.app` ZIP on disk and writes the verified signed ZIP plus its
+/// `.sha256` sidecar to `signed_zip_out`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Hub-internal Rust release orchestration entry point; intentionally not exposed on the HTTP router until a trusted release approval gate exists"
+    )
+)]
+pub(crate) async fn sign_approved_release_to_path(
+    state: &AppState,
+    caller: &Caller,
+    release: ApprovedRelease,
+    idempotency_key: impl Into<String>,
+    unsigned_zip: &Path,
+    signed_zip_out: &Path,
+) -> Result<SignedRelease, SignError> {
+    let request = SignReleaseRequest::new(release, idempotency_key)?;
+    sign_release_to_path(state, caller, request, unsigned_zip, signed_zip_out).await
 }
 
-fn render_outcome(outcome: SignOutcome) -> Response {
-    match outcome {
-        SignOutcome::Signed(signed) => {
+/// Renders a signing result into an HTTP response using the canonical non-2xx error contract.
+///
+/// Only a newly signed [`SignedRelease`] returns `200 OK` (`application/zip`). Repeated requests
+/// never return `200 OK` JSON: prior failures return their original code and status, running,
+/// queued, or busy same-key repeats return `409 operation.in_progress`, and consumed prior
+/// successes return `410 macos_signing.artifact_not_retained`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Canonical HTTP error/response mapping preserved for release-gated transport; not mounted on the production router without an approval gate"
+    )
+)]
+pub(crate) fn render_signed_response(result: Result<SignedRelease, SignError>) -> Response {
+    match result {
+        Ok(signed) => {
             let mut response = (StatusCode::OK, signed.archive).into_response();
             let headers = response.headers_mut();
             headers.insert(
@@ -169,112 +173,19 @@ fn render_outcome(outcome: SignOutcome) -> Response {
             );
             insert_header(headers, "x-orbit-bundle-id", &signed.receipt.bundle_id);
             insert_header(headers, "x-orbit-team-id", &signed.receipt.team_id);
-            headers.insert(
-                axum::http::HeaderName::from_static("x-orbit-signing-replay"),
-                HeaderValue::from_static("false"),
-            );
             response
         }
-        SignOutcome::Replayed(replayed) => {
-            let body = axum::Json(json!({
-                "data": {
-                    "replayed": true,
-                    "operation": replayed.operation,
-                    "receipt": replayed.receipt,
-                }
-            }));
-            let mut response = (StatusCode::OK, body).into_response();
-            let headers = response.headers_mut();
-            insert_header(
-                headers,
-                "x-orbit-operation-id",
-                &replayed.operation.id.to_string(),
-            );
-            headers.insert(
-                axum::http::HeaderName::from_static("x-orbit-signing-replay"),
-                HeaderValue::from_static("true"),
-            );
-            response
-        }
+        Err(error) => sign_error_to_api(error).into_response(),
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Used by render_signed_response")
+)]
 fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
     if let Ok(header_value) = HeaderValue::from_str(value) {
         headers.insert(axum::http::HeaderName::from_static(name), header_value);
-    }
-}
-
-fn sign_error_to_api(error: SignError) -> ApiError {
-    match error {
-        SignError::Forbidden { message, .. } => {
-            ApiError::new(StatusCode::FORBIDDEN, error_code::CALLER_FORBIDDEN, message)
-        }
-        SignError::PolicyViolation(message) => ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            error_code::POLICY_VIOLATION,
-            message,
-        ),
-        SignError::ValidationFailed(message) => ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            error_code::VALIDATION_FAILED,
-            message,
-        ),
-        SignError::NodeUnavailable { code, message } => {
-            let status = if code == error_code::HOST_REFUSED {
-                StatusCode::UNPROCESSABLE_ENTITY
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
-            };
-            ApiError::new(status, code, message)
-        }
-        SignError::Busy(message) => ApiError::conflict("operation.target_busy", message),
-        SignError::IdempotencyConflict(message) => {
-            ApiError::conflict("operation.idempotency_conflict", message)
-        }
-        SignError::ArchiveInvalid(message) => ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            error_code::ARCHIVE_INVALID,
-            message,
-        ),
-        SignError::InputDigestMismatch { expected, actual } => ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            error_code::INPUT_MISMATCH,
-            format!("unsigned input SHA-256 {actual} did not match expected {expected}"),
-        ),
-        SignError::TransferFailed { code, message } => {
-            ApiError::new(StatusCode::BAD_GATEWAY, code, message)
-        }
-        SignError::OperationFailed { code, message, .. } => {
-            ApiError::new(StatusCode::BAD_GATEWAY, static_error_code(&code), message)
-        }
-        SignError::Internal(message) => {
-            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
-        }
-    }
-}
-
-fn static_error_code(code: &str) -> &'static str {
-    match code {
-        error_code::VALIDATION_FAILED => error_code::VALIDATION_FAILED,
-        error_code::HOST_REFUSED => error_code::HOST_REFUSED,
-        error_code::SESSION_UNAVAILABLE => error_code::SESSION_UNAVAILABLE,
-        error_code::IDENTITY_UNAVAILABLE => error_code::IDENTITY_UNAVAILABLE,
-        error_code::INPUT_UNAVAILABLE => error_code::INPUT_UNAVAILABLE,
-        error_code::INPUT_MISMATCH => error_code::INPUT_MISMATCH,
-        error_code::ARCHIVE_INVALID => error_code::ARCHIVE_INVALID,
-        error_code::POLICY_VIOLATION => error_code::POLICY_VIOLATION,
-        error_code::SIGN_FAILED => error_code::SIGN_FAILED,
-        error_code::VERIFY_FAILED => error_code::VERIFY_FAILED,
-        error_code::OUTPUT_FAILED => error_code::OUTPUT_FAILED,
-        error_code::BAD_RECEIPT => error_code::BAD_RECEIPT,
-        error_code::OUTPUT_UNAVAILABLE => error_code::OUTPUT_UNAVAILABLE,
-        error_code::OUTPUT_MISMATCH => error_code::OUTPUT_MISMATCH,
-        "operation.timed_out" => "operation.timed_out",
-        "node.offline" => "node.offline",
-        "node.not_found" => "node.not_found",
-        orbit_proto::rpc::CANCELLED => orbit_proto::rpc::CANCELLED,
-        _ => error_code::SIGN_FAILED,
     }
 }
 
@@ -282,30 +193,42 @@ fn static_error_code(code: &str) -> &'static str {
 mod tests {
     use std::net::Ipv4Addr;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
-    use axum::http::{Method, StatusCode};
+    use axum::http::{Method, StatusCode, header};
     use chrono::Utc;
     use data_encoding::HEXLOWER;
     use laravel::Application;
-    use orbit_gateway_core::macos_signing::APPROVED_REPOSITORY;
+    use orbit_gateway_core::macos_signing::{APPROVED_REPOSITORY, ReleaseTarget, error_code};
     use orbit_proto::macos_signing::{
         AppSignOrder, AppSignReceipt, OutputObjectRef, SIGNING_HOST, Sha256Hex, TRUSTED_TEAM_ID,
     };
-    use orbit_proto::{action, object};
+    use orbit_proto::{ActionError, action, object};
     use serde_json::Value;
     use sha2::{Digest as _, Sha256};
 
-    use super::ROUTE_PATH;
+    use super::*;
     use crate::api::tests::{GatewayRequests, SERVING_IP, SERVING_NODE, state};
     use crate::bus::{Bus, fake::Agent};
-    use crate::db;
+    use crate::db::{self, Status, idempotency as idb};
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
-    const UNSIGNED_ZIP: &[u8] = b"PK\x03\x04gateway-http-unsigned-app";
-    const SIGNED_ZIP: &[u8] = b"PK\x03\x04gateway-http-signed-app-ok";
+    const UNSIGNED_ZIP: &[u8] = b"PK\x03\x04gateway-release-unsigned-station";
+    const SIGNED_ZIP: &[u8] = b"PK\x03\x04gateway-release-signed-station-ok";
 
     fn sha256_hex(bytes: &[u8]) -> Sha256Hex {
         Sha256Hex::parse(&HEXLOWER.encode(&Sha256::digest(bytes))).expect("valid sha256")
+    }
+
+    fn approved_station(bytes: &[u8]) -> ApprovedRelease {
+        ApprovedRelease::new(
+            ReleaseTarget::AgentStation,
+            APPROVED_REPOSITORY,
+            "0.7.8",
+            COMMIT,
+            sha256_hex(bytes),
+        )
+        .expect("valid approved station release")
     }
 
     fn signing_app() -> Application {
@@ -317,6 +240,9 @@ mod tests {
                 assert_eq!(kind, action::MACOS_APP_SIGN);
                 let order: AppSignOrder =
                     serde_json::from_value(params.clone()).expect("valid AppSignOrder");
+                order.validate().expect("order validates");
+                assert_eq!(order.release_version, "0.7.8");
+                assert_eq!(order.source_commit, COMMIT);
                 let agent = slot_cb
                     .lock()
                     .expect("slot")
@@ -366,20 +292,21 @@ mod tests {
             .expect("heartbeat mini");
     }
 
-    fn station_url(extra: &str) -> String {
-        let expected = sha256_hex(UNSIGNED_ZIP);
-        format!(
-            "{ROUTE_PATH}?target=agent-station&repository={APPROVED_REPOSITORY}&version=0.7.8&commit={COMMIT}&expected_input_sha256={expected}{extra}"
-        )
+    async fn decode_http_error(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        assert!(
+            !status.is_success(),
+            "repeated or failed signing response must never be 2xx, got {status}"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("read error body");
+        let body: Value = serde_json::from_slice(&bytes).expect("error JSON");
+        (status, body)
     }
 
-    #[laravel::test(app = signing_app)]
-    async fn internal_route_enforces_hub_boundary_idempotency_and_closed_query(app: Application) {
-        let s = state(&app).await;
-        let agent = Arc::clone(s.bus.agent().expect("fake agent"));
-        seed_mini(&agent).await;
-
-        // Register a CI peer with a gateway grant; it must still be refused by the Hub-only boundary.
+    #[laravel::test(app = crate::app::testing)]
+    async fn no_http_or_mcp_signing_endpoint_is_exposed_on_production_router(app: Application) {
         let ci_ip = Ipv4Addr::new(10, 44, 0, 55);
         db::access::insert_operator_node("ci-peer", &ci_ip.to_string(), "linux", Utc::now())
             .await
@@ -388,105 +315,340 @@ mod tests {
             .await
             .expect("grant ci-peer");
 
-        // 1. Unknown peer refused.
-        app.request(Method::POST, station_url(""))
-            .with_ip(Ipv4Addr::new(10, 44, 0, 250))
-            .header("Idempotency-Key", "http-unauth-1")
-            .body(UNSIGNED_ZIP.to_vec())
-            .await
-            .assert_status(StatusCode::FORBIDDEN)
-            .assert_json_path("error.code", "peer.identity_unknown");
+        let url = format!(
+            "/internal/releases/macos/sign?target=agent-station&repository={APPROVED_REPOSITORY}&version=0.7.8&commit={COMMIT}&expected_input_sha256={}",
+            sha256_hex(UNSIGNED_ZIP)
+        );
+        for ip in [SERVING_IP, ci_ip, Ipv4Addr::new(10, 44, 0, 250)] {
+            app.request(Method::POST, &url)
+                .with_ip(ip)
+                .header("Idempotency-Key", "unexposed-route-check")
+                .body(UNSIGNED_ZIP.to_vec())
+                .await
+                .assert_status(StatusCode::NOT_FOUND);
+        }
 
-        // 2. Non-control-plane peer (even with gateway grant) refused.
-        app.request(Method::POST, station_url(""))
-            .with_ip(ci_ip)
-            .header("Idempotency-Key", "http-ci-1")
-            .body(UNSIGNED_ZIP.to_vec())
-            .await
-            .assert_status(StatusCode::FORBIDDEN)
-            .assert_json_path("error.code", "macos_signing.caller_forbidden");
+        // Neither the OpenAPI/MCP catalogue nor any public route exposes macOS signing.
+        assert!(
+            !crate::api::catalogue().iter().any(|op| {
+                op.name.contains("macos")
+                    || op.name.contains("app_sign")
+                    || op.path.contains("macos")
+            }),
+            "macOS release signing must not appear in the public API or MCP catalogue"
+        );
+        assert_eq!(crate::api::tests::operation_count().await, 0);
+    }
 
-        // 3. Cross-origin browser request refused even from Hub IP.
-        app.request(Method::POST, station_url(""))
-            .with_ip(SERVING_IP)
-            .header("origin", "https://evil.example")
-            .header("Idempotency-Key", "http-origin-1")
-            .body(UNSIGNED_ZIP.to_vec())
-            .await
-            .assert_status(StatusCode::FORBIDDEN)
-            .assert_json_path("error.code", "peer.origin_forbidden");
+    #[laravel::test(app = signing_app)]
+    async fn release_layer_signs_station_refuses_commander_and_enforces_hub_authority(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        let agent = Arc::clone(s.bus.agent().expect("fake agent"));
+        seed_mini(&agent).await;
 
-        // 4. Arbitrary extra query parameter (identity/flags/node selection) refused.
-        app.request(Method::POST, station_url("&node=other"))
-            .with_ip(SERVING_IP)
-            .header("Idempotency-Key", "http-extra-1")
-            .body(UNSIGNED_ZIP.to_vec())
-            .await
-            .assert_status(StatusCode::UNPROCESSABLE_ENTITY)
-            .assert_json_path("error.code", "validation.failed");
+        // Commander release execution is explicitly refused pending owner decision.
+        let commander_err = ApprovedRelease::new(
+            ReleaseTarget::Commander,
+            APPROVED_REPOSITORY,
+            "0.7.8",
+            COMMIT,
+            sha256_hex(UNSIGNED_ZIP),
+        )
+        .unwrap_err();
+        assert_eq!(commander_err.code(), error_code::POLICY_VIOLATION);
+        let (status, body) = decode_http_error(render_signed_response(Err(commander_err))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"]["code"], error_code::POLICY_VIOLATION);
 
-        // 5. Missing Idempotency-Key refused.
-        app.request(Method::POST, station_url(""))
-            .with_ip(SERVING_IP)
-            .body(UNSIGNED_ZIP.to_vec())
+        // Non-control-plane peer (even with a gateway grant) is refused.
+        let ci_ip = Ipv4Addr::new(10, 44, 0, 55);
+        db::access::insert_operator_node("ci-peer", &ci_ip.to_string(), "linux", Utc::now())
             .await
-            .assert_status(StatusCode::UNPROCESSABLE_ENTITY)
-            .assert_json_path("error.code", "validation.failed");
-
+            .expect("insert ci-peer");
+        db::access::add_grant("ci-peer", SERVING_NODE, Utc::now())
+            .await
+            .expect("grant ci-peer");
+        let ci_caller = crate::access::caller(ci_ip.into())
+            .await
+            .expect("lookup")
+            .expect("ci caller");
+        let err = sign_approved_release_bytes(
+            &s,
+            &ci_caller,
+            approved_station(UNSIGNED_ZIP),
+            "release-layer-ci-denied",
+            UNSIGNED_ZIP,
+        )
+        .await
+        .unwrap_err();
+        let (status, body) = decode_http_error(render_signed_response(Err(err))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"]["code"], error_code::CALLER_FORBIDDEN);
         assert!(agent.runs().is_empty());
 
-        // 6. Hub control-plane caller signs and receives verified ZIP + headers.
-        let res = app
-            .request(Method::POST, station_url(""))
-            .with_ip(SERVING_IP)
-            .header("Idempotency-Key", "http-sign-1")
-            .body(UNSIGNED_ZIP.to_vec())
-            .await;
-        res.assert_ok()
-            .assert_header("content-type", "application/zip")
-            .assert_header("x-orbit-signing-replay", "false")
-            .assert_header("x-orbit-signed-sha256", sha256_hex(SIGNED_ZIP).as_str())
-            .assert_header("x-orbit-bundle-id", "com.nckrtl.conn-server")
-            .assert_header("x-orbit-team-id", TRUSTED_TEAM_ID);
-        let op_id = res
-            .headers()
-            .get("x-orbit-operation-id")
-            .and_then(|v| v.to_str().ok())
-            .expect("operation id header")
-            .to_owned();
-        assert_eq!(res.text().as_bytes(), SIGNED_ZIP);
+        // Hub control-plane caller signs Agent Station through the release layer.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let in_path = dir
+            .path()
+            .join("conn-server-0.7.8-macos-arm64-unsigned.zip");
+        let out_path = dir.path().join("conn-server-0.7.8-macos-arm64.zip");
+        std::fs::write(&in_path, UNSIGNED_ZIP).expect("write unsigned zip");
+        let hub = hub_caller(&s).await.expect("hub caller");
+        let signed = sign_approved_release_to_path(
+            &s,
+            &hub,
+            approved_station(UNSIGNED_ZIP),
+            "release-layer-station-1",
+            &in_path,
+            &out_path,
+        )
+        .await
+        .expect("station signing succeeds");
+        assert_eq!(signed.archive, SIGNED_ZIP);
+        assert_eq!(std::fs::read(&out_path).expect("signed zip"), SIGNED_ZIP);
         assert_eq!(agent.runs().len(), 1);
         assert_eq!(agent.stored_object_count(), 0);
+    }
 
-        // 7. Replay with same Idempotency-Key returns JSON replay without re-running on mini.
-        let replay = app
-            .request(Method::POST, station_url(""))
-            .with_ip(SERVING_IP)
-            .header("Idempotency-Key", "http-sign-1")
-            .body(UNSIGNED_ZIP.to_vec())
-            .await;
-        replay
-            .assert_ok()
-            .assert_header("x-orbit-signing-replay", "true")
-            .assert_header("x-orbit-operation-id", &op_id);
-        let body: Value = serde_json::from_str(&replay.text()).expect("replay json");
-        assert_eq!(body["data"]["replayed"], true);
-        assert_eq!(body["data"]["operation"]["id"], op_id);
-        assert_eq!(agent.runs().len(), 1);
+    #[laravel::test(app = signing_app)]
+    async fn repeated_requests_never_return_200_json_and_preserve_http_status_and_codes(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        let agent = Arc::clone(s.bus.agent().expect("fake agent"));
+        seed_mini(&agent).await;
+        let hub = hub_caller(&s).await.expect("hub caller");
 
-        // 8. Reusing key with different ZIP bytes conflicts with 409.
-        let different = b"PK\x03\x04other-zip-bytes";
-        let diff_url = format!(
-            "{ROUTE_PATH}?target=agent-station&repository={APPROVED_REPOSITORY}&version=0.7.8&commit={COMMIT}&expected_input_sha256={}",
-            sha256_hex(different)
+        // 1. Original Agent Station signing succeeds with 200 application/zip.
+        let first = sign_approved_release_as_hub(
+            &s,
+            approved_station(UNSIGNED_ZIP),
+            "repeat-contract-1",
+            std::io::Cursor::new(UNSIGNED_ZIP),
+        )
+        .await;
+        let op_id = first.as_ref().expect("first sign succeeds").operation.id;
+        let first_resp = render_signed_response(first);
+        assert_eq!(first_resp.status(), StatusCode::OK);
+        assert_eq!(
+            first_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/zip")
         );
-        app.request(Method::POST, diff_url)
-            .with_ip(SERVING_IP)
-            .header("Idempotency-Key", "http-sign-1")
-            .body(different.to_vec())
+        let zip_bytes = axum::body::to_bytes(first_resp.into_body(), 1024 * 1024)
             .await
-            .assert_status(StatusCode::CONFLICT)
-            .assert_json_path("error.code", "operation.idempotency_conflict");
+            .expect("zip body");
+        assert_eq!(zip_bytes.as_ref(), SIGNED_ZIP);
         assert_eq!(agent.runs().len(), 1);
+
+        // 2. Repeating a succeeded key returns explicit non-2xx 410 artifact_not_retained (NEVER 200 JSON).
+        let repeat_ok = sign_approved_release_bytes(
+            &s,
+            &hub,
+            approved_station(UNSIGNED_ZIP),
+            "repeat-contract-1",
+            UNSIGNED_ZIP,
+        )
+        .await;
+        let (status, body) = decode_http_error(render_signed_response(repeat_ok)).await;
+        assert_eq!(status, StatusCode::GONE);
+        assert_eq!(body["error"]["code"], error_code::ARTIFACT_NOT_RETAINED);
+        assert_eq!(body["error"]["details"]["operation_id"], op_id.to_string());
+        assert_eq!(
+            body["error"]["details"]["receipt"]["sha256"],
+            sha256_hex(SIGNED_ZIP).as_str()
+        );
+        assert_eq!(agent.runs().len(), 1);
+
+        // 3. Reusing the key with different ZIP bytes returns 409 operation.idempotency_conflict.
+        let other_zip = b"PK\x03\x04different-unsigned-station-zip";
+        let conflict = sign_approved_release_bytes(
+            &s,
+            &hub,
+            approved_station(other_zip),
+            "repeat-contract-1",
+            other_zip,
+        )
+        .await;
+        let (status, body) = decode_http_error(render_signed_response(conflict)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "operation.idempotency_conflict");
+        assert_eq!(agent.runs().len(), 1);
+
+        // 4. Concurrent same-key request while an operation is in-flight is rejected immediately with 409 operation.in_progress.
+        agent.hold_kind(action::MACOS_APP_SIGN);
+        let s_bg = s.clone();
+        let hub_bg = hub.clone();
+        let inflight = laravel::task::spawn(async move {
+            sign_approved_release_bytes(
+                &s_bg,
+                &hub_bg,
+                approved_station(UNSIGNED_ZIP),
+                "repeat-in-flight-1",
+                UNSIGNED_ZIP,
+            )
+            .await
+        });
+        agent.wait_for_held_receipt().await;
+
+        let busy_same_key = tokio::time::timeout(
+            Duration::from_secs(2),
+            sign_approved_release_bytes(
+                &s,
+                &hub,
+                approved_station(UNSIGNED_ZIP),
+                "repeat-in-flight-1",
+                UNSIGNED_ZIP,
+            ),
+        )
+        .await
+        .expect("same-key busy must reject immediately, never block");
+        let (status, body) = decode_http_error(render_signed_response(busy_same_key)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "operation.in_progress");
+        assert!(body["error"]["details"]["operation_id"].is_string());
+
+        s.bus.release_held();
+        let finished = inflight
+            .await
+            .expect("join inflight")
+            .expect("inflight succeeds");
+        assert_eq!(finished.archive, SIGNED_ZIP);
+
+        // 4b. Explicit timeouts through the release layer return 504 operation.timed_out.
+        agent.hold_kind(action::MACOS_APP_SIGN);
+        let timed_out = sign_approved_release_with_timeouts(
+            &s,
+            &hub,
+            approved_station(UNSIGNED_ZIP),
+            "repeat-timeout-1",
+            std::io::Cursor::new(UNSIGNED_ZIP),
+            SigningTimeouts {
+                transfer: Duration::from_millis(50),
+                operation: Duration::from_millis(50),
+                cleanup: Duration::from_secs(2),
+            },
+        )
+        .await;
+        let (status, body) = decode_http_error(render_signed_response(timed_out)).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body["error"]["code"], "operation.timed_out");
+        agent.hold(false);
+        agent.drain_pending();
+
+        // 5. Stored Running and Queued operations return 409 operation.in_progress (NEVER 200 JSON).
+        let stored_record = idb::find(
+            &hub.idempotency_scope,
+            action::MACOS_APP_SIGN,
+            "repeat-contract-1",
+        )
+        .await
+        .expect("lookup")
+        .expect("record exists");
+        for status_value in [Status::Running, Status::Queued] {
+            db::sql("UPDATE operations SET status = ?1 WHERE id = ?2")
+                .expect("update status")
+                .bind(status_value.as_str())
+                .bind(stored_record.operation_id.to_string())
+                .update()
+                .await
+                .expect("set status");
+            let res = sign_approved_release_bytes(
+                &s,
+                &hub,
+                approved_station(UNSIGNED_ZIP),
+                "repeat-contract-1",
+                UNSIGNED_ZIP,
+            )
+            .await;
+            let (status, body) = decode_http_error(render_signed_response(res)).await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "stored {status_value:?} must map to 409"
+            );
+            assert_eq!(body["error"]["code"], "operation.in_progress");
+            assert_eq!(body["error"]["details"]["operation_id"], op_id.to_string());
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn repeated_failed_signing_returns_original_code_and_http_status(app: Application) {
+        let mode: Arc<Mutex<(&'static str, StatusCode)>> = Arc::new(Mutex::new((
+            error_code::IDENTITY_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE,
+        )));
+        let mode_cb = Arc::clone(&mode);
+        let agent = Agent::new_with_node(move |_node, _kind, _params| {
+            let (code, _) = *mode_cb.lock().expect("mode");
+            Err(ActionError::coded(code, format!("simulated {code}")))
+        });
+
+        let ts = state(&app).await;
+        let mut s = (*ts).clone();
+        s.bus =
+            Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(Arc::clone(&agent)));
+        seed_mini(&agent).await;
+        let hub = hub_caller(&s).await.expect("hub caller");
+
+        for (idx, (code, expected_status)) in [
+            (
+                error_code::IDENTITY_UNAVAILABLE,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                error_code::POLICY_VIOLATION,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (error_code::VERIFY_FAILED, StatusCode::BAD_GATEWAY),
+            ("operation.timed_out", StatusCode::GATEWAY_TIMEOUT),
+            (orbit_proto::rpc::CANCELLED, StatusCode::CONFLICT),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            *mode.lock().expect("mode") = (code, expected_status);
+            let key = format!("repeat-fail-case-{idx}");
+
+            let first = sign_approved_release_bytes(
+                &s,
+                &hub,
+                approved_station(UNSIGNED_ZIP),
+                &key,
+                UNSIGNED_ZIP,
+            )
+            .await;
+            let (first_status, first_body) = decode_http_error(render_signed_response(first)).await;
+            assert_eq!(first_status, expected_status, "initial {code}");
+            assert_eq!(first_body["error"]["code"], code);
+
+            let runs_before = agent.runs().len();
+            let repeat = sign_approved_release_bytes(
+                &s,
+                &hub,
+                approved_station(UNSIGNED_ZIP),
+                &key,
+                UNSIGNED_ZIP,
+            )
+            .await;
+            let (repeat_status, repeat_body) =
+                decode_http_error(render_signed_response(repeat)).await;
+            assert_eq!(repeat_status, expected_status, "repeat {code}");
+            assert_eq!(repeat_body["error"]["code"], code);
+            assert_eq!(
+                repeat_body["error"]["details"]["operation_id"],
+                first_body["error"]["details"]["operation_id"]
+            );
+            assert_eq!(
+                agent.runs().len(),
+                runs_before,
+                "failed repeat must not re-run on mini"
+            );
+            assert_eq!(agent.stored_object_count(), 0);
+        }
     }
 }

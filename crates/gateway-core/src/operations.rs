@@ -123,7 +123,13 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::INSTANCE_SETUP
         | action::INSTANCE_DESTROY => STEPS_ACTION_TIMEOUT,
         action::INSTANCE_CHECK => orbit_proto::instance_check::TIMEOUT + ACTION_TIMEOUT,
-        action::MACOS_APP_SIGN => orbit_proto::macos_signing::ACTION_TIMEOUT + ACTION_TIMEOUT,
+        // mini downloads the input ZIP (TRANSFER_TIMEOUT), signs and verifies (ACTION_TIMEOUT),
+        // and uploads the signed ZIP (TRANSFER_TIMEOUT), plus Gateway delivery margin.
+        action::MACOS_APP_SIGN => {
+            orbit_proto::macos_signing::ACTION_TIMEOUT
+                + orbit_proto::macos_signing::TRANSFER_TIMEOUT * 2
+                + ACTION_TIMEOUT
+        }
         action::PROJECT_SOURCE
         | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
         | action::INSTANCE_ROLLBACK
@@ -542,6 +548,21 @@ where
     Fut: Future<Output = JobResult> + Send + 'static,
 {
     spawn(state, op, job(state.clone()), ()).await
+}
+
+/// Runs a recorded Operation for a caller waiting on its outcome while keeping `guard` alive
+/// inside the spawned task until the Operation settles, even if the caller drops its future early.
+pub async fn run_held_and_wait<G, Fut>(
+    state: &AppState,
+    op: Operation,
+    guard: G,
+    job: impl FnOnce(AppState) -> Fut,
+) -> Result<Operation, tokio::task::JoinError>
+where
+    G: Send + 'static,
+    Fut: Future<Output = JobResult> + Send + 'static,
+{
+    spawn(state, op, job(state.clone()), guard).await
 }
 
 /// Runs a local job whose external effects must finish before the lock can be released.

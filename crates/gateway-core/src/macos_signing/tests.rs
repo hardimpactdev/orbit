@@ -1,14 +1,19 @@
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
+use axum::http::StatusCode;
 use chrono::Utc;
 use data_encoding::HEXLOWER;
 use laravel::Application;
 use orbit_proto::macos_signing::{
-    AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper, OutputObjectRef, SIGNING_HOST,
-    Sha256Hex, TRUSTED_TEAM_ID,
+    ACTION_TIMEOUT, AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper, OutputObjectRef,
+    SIGNING_HOST, Sha256Hex, TRANSFER_TIMEOUT, TRUSTED_TEAM_ID,
 };
 use orbit_proto::{ActionError, action, object};
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, ReadBuf};
 
 use super::*;
 use crate::bus::{Bus, fake::Agent};
@@ -24,15 +29,19 @@ fn sha256_hex(bytes: &[u8]) -> Sha256Hex {
     Sha256Hex::parse(&HEXLOWER.encode(&Sha256::digest(bytes))).expect("valid sha256")
 }
 
-fn sample_request(target: ReleaseTarget, key: &str) -> SignReleaseRequest {
-    SignReleaseRequest {
-        target,
-        repository: APPROVED_REPOSITORY.into(),
-        version: "0.7.8".into(),
-        commit: SAMPLE_COMMIT.into(),
-        idempotency_key: key.into(),
-        expected_input_sha256: Some(sha256_hex(UNSIGNED_ZIP)),
-    }
+fn approved_station(bytes: &[u8]) -> ApprovedRelease {
+    ApprovedRelease::new(
+        ReleaseTarget::AgentStation,
+        APPROVED_REPOSITORY,
+        "0.7.8",
+        SAMPLE_COMMIT,
+        sha256_hex(bytes),
+    )
+    .expect("valid approved Agent Station release")
+}
+
+fn sample_request(key: &str) -> SignReleaseRequest {
+    SignReleaseRequest::new(approved_station(UNSIGNED_ZIP), key).expect("valid request")
 }
 
 async fn register_mini(agent: &Agent, platform: &str, managed_agent: bool, online: bool) {
@@ -125,8 +134,31 @@ fn happy_mini_handler(
     }
 }
 
+/// Async reader that emits a ZIP header prefix and then stalls forever to test transfer timeouts
+/// and mid-staging disconnects deterministically.
+struct StalledZipReader {
+    offset: usize,
+}
+
+impl AsyncRead for StalledZipReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        const PREFIX: &[u8] = b"PK\x03\x04stalled-zip-prefix";
+        if self.offset < PREFIX.len() {
+            let take = buf.remaining().min(PREFIX.len() - self.offset);
+            buf.put_slice(&PREFIX[self.offset..self.offset + take]);
+            self.offset += take;
+            return Poll::Ready(Ok(()));
+        }
+        Poll::Pending
+    }
+}
+
 #[test]
-fn narrow_static_policies_enforce_certificate_class_team_and_identifier_requirements() {
+fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution() {
     let station = ReleaseTarget::AgentStation.policy();
     assert_eq!(station.id, "agent-station");
     assert_eq!(station.repository, "hardimpactdev/orbit");
@@ -142,13 +174,18 @@ fn narrow_static_policies_enforce_certificate_class_team_and_identifier_requirem
     assert_eq!(station.bundle_name(), "Conn Server.app");
     assert_eq!(station.bundle_id(), "com.nckrtl.conn-server");
     assert_eq!(station.executable_name(), "conn-server");
+    assert_eq!(station.source_commit_plist_key(), "ConnServerCommit");
     assert!(station.helpers.is_empty());
+    assert!(station.is_release_signing_enabled());
+    assert!(ReleaseTarget::AgentStation.is_release_signing_enabled());
     station.verify_requirements().expect("station policy valid");
     assert_eq!(
         station.designated_requirement(),
         r#"anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
     );
 
+    // Commander schema is retained for unsigned preparation, but release signing execution is
+    // explicitly refused pending owner decision (no weakened entitlements or library validation).
     let commander = ReleaseTarget::Commander.policy();
     assert_eq!(commander.id, "commander");
     assert_eq!(commander.repository, "hardimpactdev/orbit");
@@ -159,6 +196,9 @@ fn narrow_static_policies_enforce_certificate_class_team_and_identifier_requirem
     assert_eq!(commander.bundle_name(), "Conn GPUI.app");
     assert_eq!(commander.bundle_id(), "com.nckrtl.conn");
     assert_eq!(commander.executable_name(), "conn-app");
+    assert_eq!(commander.source_commit_plist_key(), "OrbitSourceCommit");
+    assert!(!commander.is_release_signing_enabled());
+    assert!(!ReleaseTarget::Commander.is_release_signing_enabled());
     assert_eq!(
         commander.helpers,
         &[
@@ -168,62 +208,106 @@ fn narrow_static_policies_enforce_certificate_class_team_and_identifier_requirem
     );
     commander
         .verify_requirements()
-        .expect("commander policy valid");
-    assert_eq!(
-        commander.designated_requirement(),
-        r#"anchor apple generic and identifier "com.nckrtl.conn" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
+        .expect("commander policy retains strict Developer ID requirements");
+
+    let err = ApprovedRelease::new(
+        ReleaseTarget::Commander,
+        APPROVED_REPOSITORY,
+        "0.7.8",
+        SAMPLE_COMMIT,
+        sha256_hex(UNSIGNED_ZIP),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+    assert_eq!(err.http_status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Timeout budgets account for both agent transfers (in + out) and Hub output retrieval.
+    let order_budget = operations::action_timeout(action::MACOS_APP_SIGN);
+    assert!(
+        order_budget >= ACTION_TIMEOUT + TRANSFER_TIMEOUT * 2 + operations::ACTION_TIMEOUT,
+        "order budget {order_budget:?} must cover agent signing + both transfers + margin"
     );
-    assert_eq!(
-        ApprovedHelper::ConnBrowserPanel.designated_requirement(),
-        r#"anchor apple generic and identifier "com.nckrtl.conn.browser-panel" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
-    );
-    assert_eq!(
-        ApprovedHelper::ConnDatabaseHelper.designated_requirement(),
-        r#"anchor apple generic and identifier "com.nckrtl.conn.database-helper" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
+    let defaults = SigningTimeouts::default();
+    assert_eq!(defaults.transfer, TRANSFER_TIMEOUT);
+    assert!(
+        defaults.operation >= order_budget + TRANSFER_TIMEOUT,
+        "operation budget {:?} must exceed order budget + Hub output transfer",
+        defaults.operation
     );
 }
 
 #[test]
-fn request_validation_refuses_unapproved_repo_bad_version_commit_and_key() {
-    let ok = sample_request(ReleaseTarget::AgentStation, "release-0.7.8:attempt-1");
-    assert!(validate_request(&ok).is_ok());
+fn release_binding_refuses_unapproved_repo_commander_bad_version_commit_and_key() {
+    let digest = sha256_hex(UNSIGNED_ZIP);
 
-    let mut wrong_repo = ok.clone();
-    wrong_repo.repository = "evil/orbit".into();
-    let err = validate_request(&wrong_repo).unwrap_err();
-    assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+    let ok = ApprovedRelease::new(
+        ReleaseTarget::AgentStation,
+        APPROVED_REPOSITORY,
+        "0.7.8",
+        SAMPLE_COMMIT,
+        digest.clone(),
+    )
+    .expect("valid binding");
+    assert_eq!(ok.release_version(), "0.7.8");
+    assert_eq!(ok.source_commit(), SAMPLE_COMMIT);
+    assert_eq!(ok.expected_input_sha256(), &digest);
+
+    let wrong_repo = ApprovedRelease::new(
+        ReleaseTarget::AgentStation,
+        "evil/orbit",
+        "0.7.8",
+        SAMPLE_COMMIT,
+        digest.clone(),
+    )
+    .unwrap_err();
+    assert_eq!(wrong_repo.code(), error_code::POLICY_VIOLATION);
 
     for bad_version in ["", "v0.7.8", "0.7", "01.2.3", "0.7.8+meta", "0.7.8-"] {
-        let mut req = ok.clone();
-        req.version = bad_version.into();
+        let err = ApprovedRelease::new(
+            ReleaseTarget::AgentStation,
+            APPROVED_REPOSITORY,
+            bad_version,
+            SAMPLE_COMMIT,
+            digest.clone(),
+        )
+        .unwrap_err();
         assert_eq!(
-            validate_request(&req).unwrap_err().code(),
+            err.code(),
             error_code::VALIDATION_FAILED,
             "version {bad_version:?}"
         );
     }
-    let mut prerelease = ok.clone();
-    prerelease.version = "0.7.8-rc.1".into();
-    assert!(validate_request(&prerelease).is_ok());
+
+    assert!(
+        ApprovedRelease::new(
+            ReleaseTarget::AgentStation,
+            APPROVED_REPOSITORY,
+            "0.7.8-rc.1",
+            SAMPLE_COMMIT,
+            digest.clone(),
+        )
+        .is_ok()
+    );
 
     for bad_commit in ["", "abc123", &"A".repeat(40), &"g".repeat(40)] {
-        let mut req = ok.clone();
-        req.commit = bad_commit.into();
+        let err = ApprovedRelease::new(
+            ReleaseTarget::AgentStation,
+            APPROVED_REPOSITORY,
+            "0.7.8",
+            bad_commit,
+            digest.clone(),
+        )
+        .unwrap_err();
         assert_eq!(
-            validate_request(&req).unwrap_err().code(),
+            err.code(),
             error_code::VALIDATION_FAILED,
             "commit {bad_commit:?}"
         );
     }
 
     for bad_key in ["", "bad key", "../escape", &"a".repeat(129)] {
-        let mut req = ok.clone();
-        req.idempotency_key = bad_key.into();
-        assert_eq!(
-            validate_request(&req).unwrap_err().code(),
-            error_code::VALIDATION_FAILED,
-            "key {bad_key:?}"
-        );
+        let err = SignReleaseRequest::new(ok.clone(), bad_key).unwrap_err();
+        assert_eq!(err.code(), error_code::VALIDATION_FAILED, "key {bad_key:?}");
     }
 }
 
@@ -235,7 +319,6 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
     let (s, agent) = state_with_agent(&app, agent).await;
     register_mini(&agent, "macos", true, true).await;
 
-    // Seed an external CI runner / operator peer AND grant it node_access to both gateway-host and mini.
     db::access::insert_operator_node("ci-runner", "10.44.0.50", "linux", Utc::now())
         .await
         .expect("insert ci-runner");
@@ -263,30 +346,21 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
         idempotency_scope: "10.44.0.99 2026-01-01".into(),
     };
 
-    // Even with gateway/mini grants, non-control-plane peers and mini itself are refused.
     for denied in [ci_caller, mini_caller, forged_hub, unknown_caller] {
-        let err = sign_release_bytes(
-            &s,
-            &denied,
-            sample_request(ReleaseTarget::AgentStation, "auth-check-1"),
-            UNSIGNED_ZIP,
-        )
-        .await
-        .unwrap_err();
+        let err = sign_release_bytes(&s, &denied, sample_request("auth-check-1"), UNSIGNED_ZIP)
+            .await
+            .unwrap_err();
         assert_eq!(
             err.code(),
             error_code::CALLER_FORBIDDEN,
             "{denied:?}: {err}"
         );
+        assert_eq!(err.http_status(), StatusCode::FORBIDDEN);
     }
-    assert!(
-        agent.runs().is_empty(),
-        "refused callers must send no orders"
-    );
+    assert!(agent.runs().is_empty());
     assert_eq!(agent.stored_object_count(), 0);
     assert_eq!(crate::testing::operation_count().await, 0);
 
-    // Before any active `gateway`-role node exists, `hub_caller` resolves the serving node.
     let serving = hub_caller(&s).await.expect("hub caller resolves");
     assert_eq!(serving.node, SERVING_NODE);
     assert_eq!(
@@ -297,7 +371,6 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
             .expect("serving caller")
     );
 
-    // An active `gateway`-role node is admitted as Hub control-plane authority and preferred by `hub_caller`.
     db::insert_node("hub-2", "10.44.0.8", &["gateway".into()], Utc::now())
         .await
         .expect("insert hub-2");
@@ -316,7 +389,7 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn signing_signs_station_and_commander_with_sealed_order_cleanup_and_replay(
+async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repeats_with_non_2xx(
     app: Application,
 ) {
     let agent = make_agent(happy_mini_handler("orbit", SIGNED_ZIP));
@@ -325,13 +398,10 @@ async fn signing_signs_station_and_commander_with_sealed_order_cleanup_and_repla
     let caller = hub_caller(&s).await.expect("hub caller");
 
     // 1. Agent Station happy path.
-    let station_req = sample_request(ReleaseTarget::AgentStation, "station-0.7.8");
-    let outcome = sign_release_bytes(&s, &caller, station_req.clone(), UNSIGNED_ZIP)
+    let station_req = sample_request("station-0.7.8");
+    let signed = sign_release_bytes(&s, &caller, station_req.clone(), UNSIGNED_ZIP)
         .await
         .expect("station signing succeeds");
-    let SignOutcome::Signed(signed) = outcome else {
-        panic!("expected Signed outcome, got {outcome:?}");
-    };
     assert_eq!(signed.operation.status, Status::Succeeded);
     assert_eq!(signed.operation.node, SIGNING_HOST);
     assert_eq!(signed.operation.kind, action::MACOS_APP_SIGN);
@@ -341,13 +411,13 @@ async fn signing_signs_station_and_commander_with_sealed_order_cleanup_and_repla
     assert!(signed.receipt.signed_helpers.is_empty());
     assert_eq!(signed.receipt.sha256, sha256_hex(SIGNED_ZIP));
     assert_eq!(signed.archive, SIGNED_ZIP);
-    assert_eq!(
-        agent.stored_object_count(),
-        0,
-        "both in-bucket and out-bucket objects are cleaned up"
-    );
+    assert_eq!(agent.stored_object_count(), 0);
 
-    // Wire order is sealed and neither wire order nor opened params nor SQLite hold artifact bytes.
+    // Order carries exact release_version and source_commit; no raw archive bytes appear anywhere.
+    let sent_order: AppSignOrder =
+        serde_json::from_value(agent.runs()[0].params.clone()).expect("sent AppSignOrder");
+    assert_eq!(sent_order.release_version, "0.7.8");
+    assert_eq!(sent_order.source_commit, SAMPLE_COMMIT);
     let wire_json = serde_json::to_string(&agent.wire_orders()[0].order).expect("wire json");
     let run_json = serde_json::to_string(&agent.runs()[0].params).expect("run json");
     assert!(!wire_json.contains("unsigned-app-bundle"));
@@ -356,62 +426,292 @@ async fn signing_signs_station_and_commander_with_sealed_order_cleanup_and_repla
     crate::testing::assert_operations_hold_none_of(&["unsigned-app-bundle", "signed-app-bundle"])
         .await;
 
-    // 2. Idempotent replay with identical key + input does NOT re-run on mini.
-    let replay = sign_release_bytes(&s, &caller, station_req.clone(), UNSIGNED_ZIP)
+    // 2. Repeating the succeeded key refuses with explicit non-2xx 410 artifact_not_retained.
+    let err = sign_release_bytes(&s, &caller, station_req.clone(), UNSIGNED_ZIP)
         .await
-        .expect("replay succeeds");
-    let SignOutcome::Replayed(replayed) = replay else {
-        panic!("expected Replayed outcome, got {replay:?}");
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::ARTIFACT_NOT_RETAINED);
+    assert_eq!(err.http_status(), StatusCode::GONE);
+    let SignError::ArtifactNotRetained { operation, receipt } = err else {
+        panic!("expected ArtifactNotRetained");
     };
-    assert_eq!(replayed.operation.id, signed.operation.id);
-    assert_eq!(replayed.receipt.as_ref(), Some(&signed.receipt));
-    assert_eq!(agent.runs().len(), 1, "replay must not re-dispatch to mini");
-    assert_eq!(agent.stored_object_count(), 0);
+    assert_eq!(operation.id, signed.operation.id);
+    assert_eq!(receipt.as_deref(), Some(&signed.receipt));
+    assert_eq!(agent.runs().len(), 1, "repeat must not re-dispatch to mini");
 
-    // 3. Reusing the same key with different ZIP bytes, commit, or target conflicts (409).
+    // 3. Reusing the key with different ZIP bytes, version, or commit conflicts (409).
     let other_zip = b"PK\x03\x04different-unsigned-zip-bytes";
-    let mut changed_zip_req = station_req.clone();
-    changed_zip_req.expected_input_sha256 = Some(sha256_hex(other_zip));
+    let changed_zip_req = SignReleaseRequest::new(approved_station(other_zip), "station-0.7.8")
+        .expect("valid changed zip req");
     let err = sign_release_bytes(&s, &caller, changed_zip_req, other_zip)
         .await
         .unwrap_err();
     assert_eq!(err.code(), "operation.idempotency_conflict");
+    assert_eq!(err.http_status(), StatusCode::CONFLICT);
 
-    let mut changed_commit = station_req.clone();
-    changed_commit.commit = OTHER_COMMIT.into();
-    let err = sign_release_bytes(&s, &caller, changed_commit, UNSIGNED_ZIP)
-        .await
-        .unwrap_err();
+    let changed_commit_release = ApprovedRelease::new(
+        ReleaseTarget::AgentStation,
+        APPROVED_REPOSITORY,
+        "0.7.8",
+        OTHER_COMMIT,
+        sha256_hex(UNSIGNED_ZIP),
+    )
+    .expect("valid release");
+    let err = sign_release_bytes(
+        &s,
+        &caller,
+        SignReleaseRequest::new(changed_commit_release, "station-0.7.8").expect("req"),
+        UNSIGNED_ZIP,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.code(), "operation.idempotency_conflict");
 
-    let mut changed_target = station_req;
-    changed_target.target = ReleaseTarget::Commander;
-    let err = sign_release_bytes(&s, &caller, changed_target, UNSIGNED_ZIP)
-        .await
-        .unwrap_err();
+    let changed_version_release = ApprovedRelease::new(
+        ReleaseTarget::AgentStation,
+        APPROVED_REPOSITORY,
+        "0.7.9",
+        SAMPLE_COMMIT,
+        sha256_hex(UNSIGNED_ZIP),
+    )
+    .expect("valid release");
+    let err = sign_release_bytes(
+        &s,
+        &caller,
+        SignReleaseRequest::new(changed_version_release, "station-0.7.8").expect("req"),
+        UNSIGNED_ZIP,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.code(), "operation.idempotency_conflict");
-    assert_eq!(agent.runs().len(), 1, "conflicts must not dispatch to mini");
+    assert_eq!(agent.runs().len(), 1);
 
-    // 4. Commander happy path verifies both approved nested helpers.
-    let commander_req = sample_request(ReleaseTarget::Commander, "commander-0.7.8");
-    let SignOutcome::Signed(commander) =
-        sign_release_bytes(&s, &caller, commander_req, UNSIGNED_ZIP)
+    // 4. Stored Running and Queued operations return 409 operation.in_progress.
+    for status in [Status::Running, Status::Queued] {
+        db::sql("UPDATE operations SET status = ?1 WHERE id = ?2")
+            .expect("update status")
+            .bind(status.as_str())
+            .bind(signed.operation.id.to_string())
+            .update()
             .await
-            .expect("commander signing succeeds")
-    else {
-        panic!("expected Signed outcome for commander");
-    };
-    assert_eq!(commander.receipt.bundle, ApprovedBundle::ConnGpui);
-    assert_eq!(commander.receipt.bundle_id, "com.nckrtl.conn");
-    assert_eq!(
-        commander.receipt.signed_helpers,
-        vec![
-            ApprovedHelper::ConnBrowserPanel,
-            ApprovedHelper::ConnDatabaseHelper,
-        ]
+            .expect("set status");
+        let err = sign_release_bytes(&s, &caller, station_req.clone(), UNSIGNED_ZIP)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "operation.in_progress");
+        assert_eq!(err.http_status(), StatusCode::CONFLICT);
+    }
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn disconnect_keeps_mini_and_key_claims_until_spawned_operation_settles_and_cleans_up(
+    app: Application,
+) {
+    let agent = make_agent(happy_mini_handler("orbit", SIGNED_ZIP));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    agent.hold_kind(action::MACOS_APP_SIGN);
+
+    let s_bg = s.clone();
+    let caller_bg = caller.clone();
+    let request_handle = laravel::task::spawn(async move {
+        sign_release_bytes(
+            &s_bg,
+            &caller_bg,
+            sample_request("disconnect-key-1"),
+            UNSIGNED_ZIP,
+        )
+        .await
+    });
+
+    agent.wait_for_held_receipt().await;
+
+    // Simulate client disconnect by aborting/dropping the request future while mini is still running.
+    request_handle.abort();
+    let _ = request_handle.await;
+
+    // Mini claim and idempotency key claim MUST remain held by the spawned Operation task.
+    let mini_lock = Key::new(ResourceKind::MacosSigning, SIGNING_HOST);
+    assert!(
+        s.locks.held(&mini_lock),
+        "mini signing claim must survive request disconnect"
     );
-    assert_eq!(agent.runs().len(), 2);
+
+    // A different key is rejected with 409 operation.target_busy.
+    let busy_err = sign_release_bytes(
+        &s,
+        &caller,
+        sample_request("disconnect-other-key"),
+        UNSIGNED_ZIP,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(busy_err.code(), "operation.target_busy");
+    assert_eq!(busy_err.http_status(), StatusCode::CONFLICT);
+
+    // The same key is rejected immediately with 409 operation.in_progress (never waits).
+    let same_key_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        sign_release_bytes(
+            &s,
+            &caller,
+            sample_request("disconnect-key-1"),
+            UNSIGNED_ZIP,
+        ),
+    )
+    .await
+    .expect("same-key busy rejects immediately")
+    .unwrap_err();
+    assert_eq!(same_key_err.code(), "operation.in_progress");
+    assert_eq!(same_key_err.http_status(), StatusCode::CONFLICT);
+
+    // Release mini's receipt so the detached spawned Operation completes and cleans up.
+    let rec = idb::find(
+        &caller.idempotency_scope,
+        action::MACOS_APP_SIGN,
+        "disconnect-key-1",
+    )
+    .await
+    .expect("lookup")
+    .expect("recorded key");
+    s.bus.release_held();
+    let settled = operations::wait_settled(&s, rec.operation_id, Duration::from_secs(5))
+        .await
+        .expect("spawned operation settles");
+    assert_eq!(settled.status, Status::Succeeded);
+
+    // Wait briefly for the spawned task to drop its guard after `finish`.
+    assert!(
+        s.locks
+            .wait_until(Some(Duration::from_secs(5)), || {
+                if s.locks.held(&mini_lock) {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .is_ok(),
+        "mini claim releases once spawned operation finishes"
+    );
+    assert_eq!(
+        agent.stored_object_count(),
+        0,
+        "both transfer objects cleaned up after disconnected operation finishes"
+    );
+
+    // Repeating the disconnected key now reports 410 artifact_not_retained.
+    let err = sign_release_bytes(
+        &s,
+        &caller,
+        sample_request("disconnect-key-1"),
+        UNSIGNED_ZIP,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::ARTIFACT_NOT_RETAINED);
+    assert_eq!(err.http_status(), StatusCode::GONE);
+
+    // A fresh key can now sign normally on mini.
+    let fresh = sign_release_bytes(
+        &s,
+        &caller,
+        sample_request("after-disconnect-2"),
+        UNSIGNED_ZIP,
+    )
+    .await
+    .expect("mini is free for new signing after cleanup");
+    assert_eq!(fresh.archive, SIGNED_ZIP);
     assert_eq!(agent.stored_object_count(), 0);
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn timeouts_bound_input_transfers_and_spawned_operations_with_full_cleanup(app: Application) {
+    let agent = make_agent(happy_mini_handler("orbit", SIGNED_ZIP));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let short = SigningTimeouts {
+        transfer: Duration::from_millis(50),
+        operation: Duration::from_millis(50),
+        cleanup: Duration::from_secs(2),
+    };
+
+    // 1. Stalled input stream times out during staging, cleans up, and frees claims.
+    let err = sign_release_with_timeouts(
+        &s,
+        &caller,
+        sample_request("timeout-input-1"),
+        StalledZipReader { offset: 0 },
+        short,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), "operation.timed_out");
+    assert_eq!(err.http_status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(agent.runs().len(), 0);
+    assert_eq!(agent.stored_object_count(), 0);
+    assert!(
+        !s.locks
+            .held(&Key::new(ResourceKind::MacosSigning, SIGNING_HOST))
+    );
+
+    // 2. Disconnecting mid-staging releases claims cleanly without leaking objects.
+    let s_stage = s.clone();
+    let caller_stage = caller.clone();
+    let stage_task = laravel::task::spawn(async move {
+        sign_release_with_timeouts(
+            &s_stage,
+            &caller_stage,
+            sample_request("disconnect-staging-1"),
+            StalledZipReader { offset: 0 },
+            SigningTimeouts::default(),
+        )
+        .await
+    });
+    tokio::task::yield_now().await;
+    stage_task.abort();
+    let _ = stage_task.await;
+    assert!(
+        !s.locks
+            .held(&Key::new(ResourceKind::MacosSigning, SIGNING_HOST))
+    );
+    assert_eq!(agent.stored_object_count(), 0);
+
+    // 3. Stalled spawned operation (agent/transfer timeout) settles as failed with
+    //    `operation.timed_out`, cleans up both transfer objects, releases claims, and repeats with
+    //    the exact same 504 `operation.timed_out`.
+    agent.hold_kind(action::MACOS_APP_SIGN);
+    let err = sign_release_with_timeouts(
+        &s,
+        &caller,
+        sample_request("timeout-op-1"),
+        std::io::Cursor::new(UNSIGNED_ZIP),
+        short,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), "operation.timed_out");
+    assert_eq!(err.http_status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        !s.locks
+            .held(&Key::new(ResourceKind::MacosSigning, SIGNING_HOST))
+    );
+    assert_eq!(agent.stored_object_count(), 0);
+    agent.hold(false);
+    agent.drain_pending();
+
+    // Repeat of timed-out key returns original 504 operation.timed_out without re-dispatching.
+    let runs_before = agent.runs().len();
+    let repeat_err = sign_release_bytes(&s, &caller, sample_request("timeout-op-1"), UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
+    assert_eq!(repeat_err.code(), "operation.timed_out");
+    assert_eq!(repeat_err.http_status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(agent.runs().len(), runs_before);
 }
 
 #[laravel::test(app = crate::testing::testing)]
@@ -422,23 +722,48 @@ async fn input_digest_mismatch_and_non_zip_refuse_and_clean_up_before_dispatch(a
     let caller = hub_caller(&s).await.expect("hub caller");
 
     // Wrong expected input digest: staged object is deleted immediately, zero orders sent.
-    let mut bad_digest = sample_request(ReleaseTarget::AgentStation, "bad-input-sha");
-    bad_digest.expected_input_sha256 = Some(sha256_hex(b"not-the-same-bytes"));
-    let err = sign_release_bytes(&s, &caller, bad_digest, UNSIGNED_ZIP)
-        .await
-        .unwrap_err();
+    let bad_release = ApprovedRelease::new(
+        ReleaseTarget::AgentStation,
+        APPROVED_REPOSITORY,
+        "0.7.8",
+        SAMPLE_COMMIT,
+        sha256_hex(b"not-the-same-bytes"),
+    )
+    .expect("valid release");
+    let err = sign_release_bytes(
+        &s,
+        &caller,
+        SignReleaseRequest::new(bad_release, "bad-input-sha").expect("req"),
+        UNSIGNED_ZIP,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.code(), error_code::INPUT_MISMATCH);
+    assert_eq!(err.http_status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(agent.runs().len(), 0);
     assert_eq!(agent.stored_object_count(), 0);
     assert_eq!(crate::testing::operation_count().await, 0);
 
     // Non-ZIP input is refused before staging or dispatch.
-    let mut non_zip = sample_request(ReleaseTarget::AgentStation, "non-zip");
-    non_zip.expected_input_sha256 = None;
-    let err = sign_release_bytes(&s, &caller, non_zip, b"not-a-zip-archive")
-        .await
-        .unwrap_err();
+    let non_zip_bytes = b"not-a-zip-archive";
+    let non_zip_release = ApprovedRelease::new(
+        ReleaseTarget::AgentStation,
+        APPROVED_REPOSITORY,
+        "0.7.8",
+        SAMPLE_COMMIT,
+        sha256_hex(non_zip_bytes),
+    )
+    .expect("valid release");
+    let err = sign_release_bytes(
+        &s,
+        &caller,
+        SignReleaseRequest::new(non_zip_release, "non-zip").expect("req"),
+        non_zip_bytes,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+    assert_eq!(err.http_status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(agent.runs().len(), 0);
     assert_eq!(agent.stored_object_count(), 0);
     assert_eq!(crate::testing::operation_count().await, 0);
@@ -480,7 +805,8 @@ async fn bad_receipts_are_rejected_and_clean_up_both_transfer_objects(app: Appli
 
     let bad_cases = [
         ("wrong-team", json!({"team_id": "EVILTEAM00"})),
-        ("wrong-bundle", json!({"bundle": "orbit"})),
+        ("wrong-bundle-conn-gpui", json!({"bundle": "conn_gpui"})),
+        ("out-of-scope-bundle", json!({"bundle": "orbit"})),
         (
             "wrong-bundle-id",
             json!({"bundle_id": "com.nckrtl.conn.dev"}),
@@ -502,7 +828,7 @@ async fn bad_receipts_are_rejected_and_clean_up_both_transfer_objects(app: Appli
         let err = sign_release_bytes(
             &s,
             &caller,
-            sample_request(ReleaseTarget::AgentStation, &format!("bad-receipt-{case}")),
+            sample_request(&format!("bad-receipt-{case}")),
             UNSIGNED_ZIP,
         )
         .await
@@ -517,7 +843,7 @@ async fn bad_receipts_are_rejected_and_clean_up_both_transfer_objects(app: Appli
 }
 
 #[laravel::test(app = crate::testing::testing)]
-async fn output_digest_mismatch_and_agent_failure_clean_up_and_replay_failed_operation(
+async fn output_digest_mismatch_and_agent_failure_clean_up_and_repeat_original_error(
     app: Application,
 ) {
     let mode: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("mismatch"));
@@ -526,7 +852,6 @@ async fn output_digest_mismatch_and_agent_failure_clean_up_and_replay_failed_ope
         let out_bucket = object::out_bucket("orbit", node);
         match *mode_cb.lock().expect("mode") {
             "mismatch" => {
-                // Agent uploads tampered bytes while claiming SIGNED_ZIP's digest in the receipt.
                 agent.put_object(
                     &out_bucket,
                     order.output_object.as_str(),
@@ -547,7 +872,6 @@ async fn output_digest_mismatch_and_agent_failure_clean_up_and_replay_failed_ope
                 Ok(serde_json::to_value(receipt).expect("serialize"))
             }
             "missing" => {
-                // Agent returns receipt without writing output object.
                 let receipt = AppSignReceipt {
                     bundle: order.bundle,
                     bundle_id: order.expected_bundle_id.clone(),
@@ -580,54 +904,58 @@ async fn output_digest_mismatch_and_agent_failure_clean_up_and_replay_failed_ope
     let caller = hub_caller(&s).await.expect("hub caller");
 
     // 1. Output digest mismatch fails Operation and cleans up both objects.
-    let req = sample_request(ReleaseTarget::AgentStation, "out-mismatch-1");
+    let req = sample_request("out-mismatch-1");
     let err = sign_release_bytes(&s, &caller, req.clone(), UNSIGNED_ZIP)
         .await
         .unwrap_err();
     assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    assert_eq!(err.http_status(), StatusCode::BAD_GATEWAY);
     let SignError::OperationFailed { operation, .. } = err else {
         panic!("expected OperationFailed");
     };
     assert_eq!(operation.status, Status::Failed);
     assert_eq!(agent.stored_object_count(), 0);
 
-    // Replaying the failed idempotency key returns the stored failed Operation without re-running.
-    let SignOutcome::Replayed(replayed) = sign_release_bytes(&s, &caller, req, UNSIGNED_ZIP)
+    // Repeating the failed idempotency key returns the original error code and status without re-running.
+    let repeat_err = sign_release_bytes(&s, &caller, req, UNSIGNED_ZIP)
         .await
-        .expect("replay returns failed op")
+        .unwrap_err();
+    assert_eq!(repeat_err.code(), error_code::OUTPUT_MISMATCH);
+    assert_eq!(repeat_err.http_status(), StatusCode::BAD_GATEWAY);
+    let SignError::OperationFailed {
+        operation: repeated_op,
+        ..
+    } = repeat_err
     else {
-        panic!("expected Replayed");
+        panic!("expected OperationFailed on repeat");
     };
-    assert_eq!(replayed.operation.id, operation.id);
-    assert_eq!(replayed.operation.status, Status::Failed);
-    assert!(replayed.receipt.is_none());
+    assert_eq!(repeated_op.id, operation.id);
     assert_eq!(agent.runs().len(), 1);
 
     // 2. Missing output object fails cleanly and removes input object.
     *mode.lock().expect("mode") = "missing";
-    let err = sign_release_bytes(
-        &s,
-        &caller,
-        sample_request(ReleaseTarget::AgentStation, "out-missing-1"),
-        UNSIGNED_ZIP,
-    )
-    .await
-    .unwrap_err();
+    let err = sign_release_bytes(&s, &caller, sample_request("out-missing-1"), UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), error_code::OUTPUT_UNAVAILABLE);
+    assert_eq!(err.http_status(), StatusCode::BAD_GATEWAY);
     assert_eq!(agent.stored_object_count(), 0);
 
-    // 3. Agent failure preserves error code and cleans up both in and partial out objects.
+    // 3. Agent failure preserves original error code & status (503) and cleans up both objects.
     *mode.lock().expect("mode") = "fail";
-    let err = sign_release_bytes(
-        &s,
-        &caller,
-        sample_request(ReleaseTarget::AgentStation, "agent-fail-1"),
-        UNSIGNED_ZIP,
-    )
-    .await
-    .unwrap_err();
+    let fail_req = sample_request("agent-fail-1");
+    let err = sign_release_bytes(&s, &caller, fail_req.clone(), UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), error_code::IDENTITY_UNAVAILABLE);
+    assert_eq!(err.http_status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(agent.stored_object_count(), 0);
+
+    let repeat_fail = sign_release_bytes(&s, &caller, fail_req, UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
+    assert_eq!(repeat_fail.code(), error_code::IDENTITY_UNAVAILABLE);
+    assert_eq!(repeat_fail.http_status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[laravel::test(app = crate::testing::testing)]
@@ -636,30 +964,19 @@ async fn refuses_offline_or_non_macos_mini_and_busy_signing_lock(app: Applicatio
     let (s, agent) = state_with_agent(&app, agent).await;
     let caller = hub_caller(&s).await.expect("hub caller");
 
-    // Missing mini node.
-    let err = sign_release_bytes(
-        &s,
-        &caller,
-        sample_request(ReleaseTarget::AgentStation, "mini-missing"),
-        UNSIGNED_ZIP,
-    )
-    .await
-    .unwrap_err();
+    let err = sign_release_bytes(&s, &caller, sample_request("mini-missing"), UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), "node.not_found");
+    assert_eq!(err.http_status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    // Non-macOS mini node is refused.
     register_mini(&agent, "linux", true, true).await;
-    let err = sign_release_bytes(
-        &s,
-        &caller,
-        sample_request(ReleaseTarget::AgentStation, "mini-linux"),
-        UNSIGNED_ZIP,
-    )
-    .await
-    .unwrap_err();
+    let err = sign_release_bytes(&s, &caller, sample_request("mini-linux"), UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), error_code::HOST_REFUSED);
+    assert_eq!(err.http_status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // Switch mini to macOS but offline.
     db::sql("UPDATE nodes SET platform = 'macos' WHERE name = ?1")
         .expect("update mini")
         .bind(SIGNING_HOST)
@@ -667,17 +984,12 @@ async fn refuses_offline_or_non_macos_mini_and_busy_signing_lock(app: Applicatio
         .await
         .expect("update");
     s.presence.forget(SIGNING_HOST);
-    let err = sign_release_bytes(
-        &s,
-        &caller,
-        sample_request(ReleaseTarget::AgentStation, "mini-offline"),
-        UNSIGNED_ZIP,
-    )
-    .await
-    .unwrap_err();
+    let err = sign_release_bytes(&s, &caller, sample_request("mini-offline"), UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), "node.offline");
+    assert_eq!(err.http_status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    // Online macOS mini, but MacosSigning lock is already held.
     crate::presence::test_heartbeat(SIGNING_HOST, Utc::now())
         .await
         .expect("heartbeat");
@@ -685,15 +997,11 @@ async fn refuses_offline_or_non_macos_mini_and_busy_signing_lock(app: Applicatio
         .locks
         .try_claim([Key::new(ResourceKind::MacosSigning, SIGNING_HOST)])
         .expect("claim lock");
-    let err = sign_release_bytes(
-        &s,
-        &caller,
-        sample_request(ReleaseTarget::AgentStation, "mini-busy"),
-        UNSIGNED_ZIP,
-    )
-    .await
-    .unwrap_err();
+    let err = sign_release_bytes(&s, &caller, sample_request("mini-busy"), UNSIGNED_ZIP)
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), "operation.target_busy");
+    assert_eq!(err.http_status(), StatusCode::CONFLICT);
     assert!(agent.runs().is_empty());
 }
 
@@ -712,14 +1020,10 @@ async fn file_entry_point_writes_verified_signed_zip_and_sha256_sidecar(app: App
     let sidecar_path = dir.path().join("conn-server-0.7.8-macos-arm64.zip.sha256");
     std::fs::write(&input_path, UNSIGNED_ZIP).expect("write input");
 
-    let req = sample_request(ReleaseTarget::AgentStation, "file-sign-1");
-    let SignOutcome::Signed(signed) =
-        sign_release_to_path(&s, &caller, req.clone(), &input_path, &output_path)
-            .await
-            .expect("file sign succeeds")
-    else {
-        panic!("expected Signed");
-    };
+    let req = sample_request("file-sign-1");
+    let signed = sign_release_to_path(&s, &caller, req.clone(), &input_path, &output_path)
+        .await
+        .expect("file sign succeeds");
     assert_eq!(std::fs::read(&output_path).expect("read out"), SIGNED_ZIP);
     assert_eq!(
         std::fs::read_to_string(&sidecar_path).expect("read sidecar"),
@@ -729,11 +1033,19 @@ async fn file_entry_point_writes_verified_signed_zip_and_sha256_sidecar(app: App
         )
     );
 
+    // Repeating the same key refuses with 410 artifact_not_retained and writes nothing.
+    let out_repeat = dir.path().join("repeat.zip");
+    let err = sign_release_to_path(&s, &caller, req.clone(), &input_path, &out_repeat)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::ARTIFACT_NOT_RETAINED);
+    assert!(!out_repeat.exists());
+
     // Refuses overwriting an existing signed output path.
     let err = sign_release_to_path(
         &s,
         &caller,
-        sample_request(ReleaseTarget::AgentStation, "file-sign-2"),
+        sample_request("file-sign-2"),
         &input_path,
         &output_path,
     )
