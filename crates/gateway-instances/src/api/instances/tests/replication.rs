@@ -50,7 +50,7 @@ fn replica_app() -> Application {
                     ));
                 }
                 action::INSTANCE_CREATE => {
-                    json!({"container":format!("instance-{}",p["instance_id"]),"address":"10.253.0.32","branch":"feature",
+                    json!({"container":format!("instance-{}",p["instance_id"]),"address":"10.253.0.32","branch":p["branch"],
                     "commit":"abc1234","conn":{"environment_id":format!("env-{}",p["instance_id"])},"started":[]})
                 }
                 action::INSTANCE_DEPLOY => return unchanged(kind, p),
@@ -525,4 +525,174 @@ async fn replica_recovery_after_interruption_and_source_removal_is_generation_sc
     assert!(!cleanup(&s).await.unwrap());
     assert!(replicas::pending().await.unwrap().is_empty());
     assert_eq!(list(&s, other).await[0]["readiness"], "ready");
+}
+
+fn task_copy(
+    project: i64,
+    name: &str,
+    node: &str,
+    source: i64,
+) -> orbit_extension::RestrictedClone {
+    orbit_extension::RestrictedClone {
+        project,
+        name: name.into(),
+        files: Vec::new(),
+        runner: None,
+        placement: Some(orbit_extension::LinuxPlacement {
+            node: node.into(),
+            source,
+        }),
+        preview: true,
+    }
+}
+
+/// Core's refusal of a placed copy, as its error envelope.
+async fn refused(s: &TestState, clone: orbit_extension::RestrictedClone) -> Value {
+    let name = clone.name.clone();
+    let project = clone.project;
+    let error = crate::api::instances::clone_restricted(s, clone)
+        .await
+        .unwrap_err()
+        .body();
+    assert!(
+        idb::by_name(project, &name).await.unwrap().is_none(),
+        "a refused copy leaves no Instance: {error}"
+    );
+    error["error"].clone()
+}
+
+/// A placed task copy: core alone validates its node (the default's, or a ready replica's in its Cluster), waits on a
+/// refreshing or queued replica refresh, names every other unusable replica, keeps its recorded source, and reserves
+/// its preview as the copy's own private Route under the configured suffix.
+#[laravel::test(app=replica_app)]
+async fn placed_copies_wait_for_replica_refreshes_and_reserve_a_private_preview(app: Application) {
+    let s = state(&app).await;
+    let (id, cluster) = fixture(&s).await;
+    let project = idb::get(id).await.unwrap().unwrap().project_id;
+    let agent = s.bus.agent().unwrap();
+    let reason = |e: &Value| {
+        e["details"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    let e = refused(&s, task_copy(project, "task-1-a", "remote", id)).await;
+    assert_eq!(
+        (e["code"].as_str(), reason(&e).as_str()),
+        (Some("instance.default_elsewhere"), "missing")
+    );
+
+    // An enabled replica whose refresh runs keeps the copy waiting on that node.
+    agent.hold_kind(action::INSTANCE_REPLICA);
+    let op = set(&s, id, "remote", true).await;
+    agent.wait_for_held_receipt().await;
+    let e = refused(&s, task_copy(project, "task-1-a", "remote", id)).await;
+    assert_eq!(e["code"], "instance.default_seed_in_flight", "{e}");
+    assert_eq!(reason(&e), "replica_refreshing");
+    assert_eq!(e["details"]["destination"], "remote");
+    s.bus.release_held();
+    assert_eq!(done(&s, &op).await["status"], "succeeded");
+
+    // A recorded source that is no longer the default is refused, never moved to the new default.
+    let e = refused(&s, task_copy(project, "task-1-a", "remote", id + 1000)).await;
+    assert_eq!(e["code"], "instance.default_changed", "{e}");
+
+    // A ready replica: the copy runs there with its private preview Route bound to it alone.
+    let (copy, op) =
+        crate::api::instances::clone_restricted(&s, task_copy(project, "task-1-a", "remote", id))
+            .await
+            .unwrap();
+    assert_eq!(done(&s, &json!({"id": op.id})).await["status"], "succeeded");
+    let made = idb::get(copy).await.unwrap().unwrap();
+    assert_eq!(made.node, "remote");
+    assert_eq!(made.domain.as_deref(), Some("task-1-a.orbit"));
+    assert_eq!(made.source_instance_id, Some(id));
+    let routes = db::routes::for_instance(copy).await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(
+        (
+            routes[0].domain.as_str(),
+            routes[0].publication.as_str(),
+            routes[0].status.as_str()
+        ),
+        ("task-1-a.orbit", "private", "active")
+    );
+    // A retry replays the same copy; it never makes a second one.
+    let (again, _) =
+        crate::api::instances::clone_restricted(&s, task_copy(project, "task-1-a", "remote", id))
+            .await
+            .unwrap();
+    assert_eq!(again, copy);
+
+    // The default deployed and its enabled replica has not caught up: the refresh is queued, so the copy waits.
+    idb::set_seed(id, "seed-def5678", "def5678", Utc::now())
+        .await
+        .unwrap();
+    let e = refused(&s, task_copy(project, "task-2-b", "remote", id)).await;
+    assert_eq!(reason(&e), "replica_refreshing", "{e}");
+    let before = list(&s, id).await[0]["operation_id"].clone();
+    crate::api::instances::replicas::refresh((*s).clone(), id);
+    let refresh = loop {
+        let rows = list(&s, id).await;
+        if rows[0]["operation_id"] != before {
+            break rows[0]["operation_id"].clone();
+        }
+        tokio::task::yield_now().await;
+    };
+    finished(&s, refresh.as_str().unwrap()).await;
+    let (_, op) =
+        crate::api::instances::clone_restricted(&s, task_copy(project, "task-2-b", "remote", id))
+            .await
+            .unwrap();
+    assert_eq!(done(&s, &json!({"id": op.id})).await["status"], "succeeded");
+
+    // A failed refresh is stale, a node that left the Cluster is `cluster`, a disabled replica is `disabled`.
+    assert_eq!(
+        done(&s, &set(&s, id, "broken", true).await).await["status"],
+        "failed"
+    );
+    let e = refused(&s, task_copy(project, "task-3-c", "broken", id)).await;
+    assert_eq!(
+        (e["code"].as_str(), reason(&e).as_str()),
+        (Some("instance.default_elsewhere"), "stale")
+    );
+    clusters::remove_member(cluster, "broken", Utc::now())
+        .await
+        .unwrap();
+    let e = refused(&s, task_copy(project, "task-3-c", "broken", id)).await;
+    assert_eq!(reason(&e), "cluster", "{e}");
+    assert_eq!(
+        done(&s, &set(&s, id, "remote", false).await).await["status"],
+        "succeeded"
+    );
+    let e = refused(&s, task_copy(project, "task-3-c", "remote", id)).await;
+    assert_eq!(reason(&e), "disabled", "{e}");
+
+    // A preview domain another Route holds fails the copy: no Instance, no other name.
+    db::routes::insert(
+        &db::routes::NewRoute {
+            domain: "task-4-d.orbit".into(),
+            publication: "private".into(),
+            node: "dev".into(),
+            instance_id: None,
+            web_root: None,
+            upstream: Some("127.0.0.1:9".into()),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let e = refused(&s, task_copy(project, "task-4-d", "dev", id)).await;
+    assert_eq!(e["code"], "route.domain_conflict", "{e}");
+
+    // A package serves no web pages, so its copy takes no preview.
+    let package = instance_on("dev", "lib", "laravel-package", status::ACTIVE).await;
+    idb::set_seed(package, "seed-abc1234", "abc1234", Utc::now())
+        .await
+        .unwrap();
+    let lib = idb::get(package).await.unwrap().unwrap().project_id;
+    let e = refused(&s, task_copy(lib, "task-5-e", "dev", package)).await;
+    assert_eq!(e["code"], "validation.failed", "{e}");
 }

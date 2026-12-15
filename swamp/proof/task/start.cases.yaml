@@ -222,3 +222,47 @@ cases:
                   # `running` is recorded with the copy, before the implementer's turn: a turn that fails cannot pass
                   # as a failed start, and a failed start never reaches it.
                   - {path: data.status, in: [running, reviewing, waiting_for_review]}
+
+  - id: start-admits-interactive-linux-only-for-web-projects
+    batch: enrolled-nodes
+    timeout: 300
+    covers:
+      - "an interactive task of a package Project without a macOS runner is refused 422 tasks.macos_runner_required and reserves nothing"
+      - "a destination on an automated task is refused 422 validation.failed (details.field destination)"
+      - "a destination that is not one node name is refused 422 validation.failed before any reservation"
+    summary: >-
+      Refuse the interactive and destination cases that never reach core placement; the Linux preview start itself is
+      proven in the Gateway's isolated tests until a web Project fixture is enrolled.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - task_fixture: {as: interactive, project_id: "${proj.id}", title: Proof interactive package, mode: interactive}
+      - task_fixture: {as: automated, project_id: "${proj.id}", title: Proof automated destination}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${interactive.id}/start"
+              expect: {status: 422, code: tasks.macos_runner_required}
+          - api:
+              method: POST
+              path: "tasks/${automated.id}/start"
+              body: {destination: {node: app-dev}}
+              expect: {status: 422, code: validation.failed}
+          - api:
+              method: POST
+              path: "tasks/${automated.id}/start"
+              body: {destination: {node: "../app-dev"}}
+              expect: {status: 422, code: validation.failed}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${interactive.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.start_waiting, is_null: true}

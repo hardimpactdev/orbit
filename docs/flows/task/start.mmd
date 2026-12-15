@@ -4,7 +4,6 @@ sequenceDiagram
   %% deviation: a start refused only because the Project's default is refreshing its seed waits on the task record and resumes on the default's next successful create or deploy, instead of failing for the caller to retry
   %% not built yet: `task:start` on a `waiting_for_review` task flagged `needs_attention` `publish_failed` retries the publication; today `task:start` refuses it `409 tasks.not_ready`, and the flag's message points to `task:complete`
   %% not built yet: stage 3 builds the macOS runner code; `docs/flows/instance/create.mmd` (typed `vm_template`, the retryable `instance.vm_limit_reached`), `docs/flows/instance/destroy.mmd` (VMPal delete) and `docs/flows/node/update.mmd` (`max_concurrent_vms` validation and the wake signal) now define the core and agent contracts it implements
-  %% not built yet: interactive Linux web starts (a restricted copy with a private preview Route, the optional typed `destination`, its persisted placement and `tasks.destination_conflict`/`tasks.destination_stale`), and core's `replica_refreshing` wait with the copy-admission signal when a replica refresh ends (see `instance/create` and `instance/replica-set`); today an interactive task without a macOS runner is refused `422 tasks.macos_runner_required`
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -134,6 +133,7 @@ sequenceDiagram
           G->>D: Read the recorded placement<br/>destination node · source default
           %%> What it does:
           %%> - when the Project's `default` is no longer the recorded source Instance (a promotion or rollback made another Instance the default), the start fails `409 tasks.destination_stale` before any copy is asked for; it is not retried and never moves to the new default or another node: cancel the task and start a new one
+          %%> - core rechecks the same source when it creates the copy (`instance.default_changed`), which the start reports as `tasks.destination_stale` too, so a promotion between this read and the copy never clones the new default
           %%> - the preview domain is `{reserved name}.{private suffix}` (such as `task-42-<uuid>.orbit`): the stable reserved name under the Gateway's configured private suffix, so it is the same on every retry and no other task can derive it
         end
         G->>I: Clone the Project's default<br/>restricted copy · reserved name · interactive web: destination node · private preview domain

@@ -947,13 +947,17 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     Ok(())
 }
 
-/// The Instance whose ended create or deploy may have changed whether copies of its Project's default are admitted.
+/// The Instance whose ended create, deploy or replica refresh may have changed whether copies of its Project's default
+/// are admitted.
 /// A failed one counts too: copy admission decides whether the failure keeps copies waiting.
 fn admission_instance(op: &Operation) -> Option<i64> {
     use crate::operations::kinds::instances::{CREATE, DEPLOY};
-    matches!(op.kind.as_str(), CREATE | DEPLOY)
-        .then(|| op.input["instance_id"].as_i64())
-        .flatten()
+    match op.kind.as_str() {
+        CREATE | DEPLOY => op.input["instance_id"].as_i64(),
+        // A replica refresh (or disable) of the default ended: a copy waiting for that destination rechecks.
+        orbit_proto::action::INSTANCE_REPLICA => op.input["source_instance_id"].as_i64(),
+        _ => None,
+    }
 }
 
 /// One step a running Operation finished: its result and when it was done.

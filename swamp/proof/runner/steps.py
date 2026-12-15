@@ -700,7 +700,7 @@ TASK_BRIEF = ('**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It work
     'task_fixture',
     ('setup',),
     {'as', 'project_id'},
-    {'title'},
+    {'title', 'mode'},
     lock='global',
     binds=lambda args: (f"{args['as']}.id",),
 )
@@ -713,6 +713,8 @@ def task_fixture(run, args):
         'brief': TASK_BRIEF,
         'deliverables': [{'id': 'tests', 'type': 'command', 'description': 'Tests pass.', 'command': 'true'}],
     }
+    if args.get('mode'):
+        body['mode'] = str(args['mode'])
     request = {'method': 'POST', 'path': '/api/v1/tasks', 'body': body}
     reply = run.fleet.api(request)
     record_evidence(run, 'task-fixture', request, reply)

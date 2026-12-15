@@ -217,6 +217,8 @@ struct Create {
     stage_default: bool,
     /// A macOS runner: the Instance is a `VMPal` clone of the typed template on that node, not a copy of the default.
     runner: Option<orbit_extension::MacRunner>,
+    /// A restricted copy's default, as its caller read it: the create clones only this Instance.
+    source: Option<i64>,
 }
 
 /// Validates optional `databases` on `instance:create`: a list of at most 16 entries, each either
@@ -412,6 +414,7 @@ fn validate_create(b: &CreateBody) -> Result<Create, ApiError> {
         bun_version,
         stage_default,
         runner: None,
+        source: None,
     })
 }
 
@@ -838,6 +841,12 @@ pub async fn clone_restricted(
     }
     // A macOS runner clones its typed VMPal template on its own node; no default, seed or Linux role is involved.
     if let Some(runner) = clone.runner {
+        if clone.placement.is_some() || clone.preview {
+            return Err(ApiError::validation(
+                "runner",
+                "a macOS runner takes no Linux placement or preview",
+            ));
+        }
         let request = Create {
             project: project.slug,
             node: runner.node.clone(),
@@ -851,6 +860,7 @@ pub async fn clone_restricted(
             bun_version: None,
             stage_default: false,
             runner: Some(runner),
+            source: None,
         };
         return create_instance(state, request, Some(clone.files)).await;
     }
@@ -860,13 +870,24 @@ pub async fn clone_restricted(
             "The Project has no default Instance.",
         )
     })?;
+    if let Some(placement) = &clone.placement {
+        check_source(&seed, placement.source)?;
+    }
+    // The preview is the copy's own private Route under the configured suffix, named after its reserved name, so no
+    // caller picks a public or foreign domain and every retry asks for the same one.
+    let domain = clone
+        .preview
+        .then(|| format!("{}.{}", clone.name, state.domain_suffix));
+    let source = clone.placement.as_ref().map(|placement| placement.source);
     let request = Create {
         project: project.slug,
-        node: seed.node,
+        node: clone
+            .placement
+            .map_or(seed.node, |placement| placement.node),
         name: clone.name,
         branch: None,
         root: seed.root,
-        domain: None,
+        domain,
         seed_archive: None,
         databases: Vec::new(),
         // A restricted clone runs its default's minors.
@@ -874,8 +895,25 @@ pub async fn clone_restricted(
         bun_version: seed.bun_version,
         stage_default: false,
         runner: None,
+        source,
     };
     create_instance(state, request, Some(clone.files)).await
+}
+
+/// A copy recorded against default `source` clones only that Instance: once a promotion made another Instance the
+/// Project's default, it is refused rather than moved to the new default.
+fn check_source(default: &Instance, source: i64) -> ApiResult<()> {
+    if default.id == source {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "instance.default_changed",
+        format!(
+            "The Project's default is now Instance {}, not the recorded source Instance {source}.",
+            default.id
+        ),
+    )
+    .with_details(json!({"instance_id": default.id, "source_instance_id": source})))
 }
 
 async fn create_instance(
@@ -1114,6 +1152,9 @@ async fn create_instance(
             None
         } else {
             let default = source_default(state, &p, &node.name, &name, c.stage_default).await?;
+            if let (Some(source), Some(d)) = (c.source, &default) {
+                check_source(d, source)?;
+            }
             check_development_processes(p.id).await?;
             default
         };

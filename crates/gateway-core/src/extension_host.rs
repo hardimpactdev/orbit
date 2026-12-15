@@ -558,21 +558,23 @@ impl<S: Resources> Host for GatewayHost<S> {
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
         Box::pin(async move {
             let restricted = instances::restricted_guest(id).await.map_err(db_error)?;
-            Ok(instances::get(id).await.map_err(db_error)?.map(|i| {
-                let production = i.is_production();
-                InstanceFacts {
-                    id: i.id,
-                    project_id: i.project_id,
-                    node: i.node,
-                    name: i.name,
-                    branch: i.branch,
-                    domain: i.domain,
-                    production,
-                    restricted,
-                    status: i.status,
-                    power: i.power,
-                }
-            }))
+            Ok(instances::get(id)
+                .await
+                .map_err(db_error)?
+                .map(|i| instance_facts(i, restricted)))
+        })
+    }
+
+    fn project_default(&self, project: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
+        Box::pin(async move {
+            let Some(i) = instances::by_name(project, instances::DEFAULT)
+                .await
+                .map_err(db_error)?
+            else {
+                return Ok(None);
+            };
+            let restricted = instances::restricted_guest(i.id).await.map_err(db_error)?;
+            Ok(Some(instance_facts(i, restricted)))
         })
     }
 
@@ -1111,5 +1113,21 @@ impl<S: Resources> Host for GatewayHost<S> {
 
     fn publish_live(&self, event: PendingEvent) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(realtime::publish_extension(event))
+    }
+}
+
+fn instance_facts(i: instances::Instance, restricted: bool) -> InstanceFacts {
+    let production = i.is_production();
+    InstanceFacts {
+        id: i.id,
+        project_id: i.project_id,
+        node: i.node,
+        name: i.name,
+        branch: i.branch,
+        domain: i.domain,
+        production,
+        restricted,
+        status: i.status,
+        power: i.power,
     }
 }

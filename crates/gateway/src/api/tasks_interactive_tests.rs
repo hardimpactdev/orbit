@@ -242,6 +242,10 @@ fn approval_receipt(commit: &str) -> ReceiptFile {
 }
 
 async fn observe(instance_id: u64, event_id: &str, thread_id: &str, event: Event) {
+    observe_on(MAC, instance_id, event_id, thread_id, event).await;
+}
+
+async fn observe_on(node: &str, instance_id: u64, event_id: &str, thread_id: &str, event: Event) {
     let observation = Observation {
         instance_id,
         event_id: event_id.into(),
@@ -252,7 +256,7 @@ async fn observe(instance_id: u64, event_id: &str, thread_id: &str, event: Event
         initial: false,
         event,
     };
-    crate::conn_relay::observed(MAC, &observation)
+    crate::conn_relay::observed(node, &observation)
         .await
         .unwrap();
 }
@@ -301,23 +305,25 @@ async fn interactive_mac_task_requires_macos_runner_handles_offline_and_vm_queue
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
-    // Without a macOS runner, start is neither offered nor admitted (no silent Linux fallback).
+    // A web Project's task without a macOS runner would start on a Linux copy (see the web tests below); with the
+    // Project's runner set, it always starts on that runner and never falls back to Linux.
     let no_runner = interactive_todo(&s, project, json!({})).await;
     assert_eq!(no_runner["mode"], "interactive");
     assert_eq!(no_runner["interactive"]["phase"], "pending");
-    assert_eq!(
-        show(&s, &no_runner["id"]).await["hub"]["available_actions"],
-        json!(["cancel"])
-    );
-    let (status, body) = start(&s, &no_runner).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(code(&body), "tasks.macos_runner_required");
-    assert_eq!(reserved(&no_runner["id"]).await, None);
-    assert!(creates(&s).is_empty());
 
     // Offline Mac node refuses 503 node.unavailable without reserving.
     let (status, body) = set_project_runner(&s, runner(MAC, TEMPLATE)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // A task on a macOS runner takes no Linux destination.
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("{T}/{}/start", no_runner["id"]),
+        Some(json!({"destination": {"node": "dev"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(code(&body), "validation.failed");
     let (status, body) = start(&s, &no_runner).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(code(&body), "node.unavailable");
@@ -1921,4 +1927,564 @@ async fn mac_commandless_check_verifies_the_candidate_at_the_checkout_root(app: 
         )
     );
     assert_refused(&check, &shown);
+}
+
+// ---- interactive web tasks on a restricted Linux copy with a private preview ----
+
+const DEV: &str = "dev";
+
+/// What an app-dev node answers for a Linux copy it made: its container, address, checkout and Conn environment.
+fn copy_made(params: &Value) -> Value {
+    json!({
+        "container": format!("instance-{}", params["instance_id"]),
+        "address": "10.253.0.32",
+        "branch": params["branch"],
+        "commit": COMMIT_1,
+        "conn": {"environment_id": format!("env-{}", params["instance_id"])},
+        "started": [],
+    })
+}
+
+/// An online `app-dev` node with a private address, and Project `slug`'s active development default on it.
+async fn web_default(s: &TestState, slug: &str, kind: &str) -> (i64, i64) {
+    let now = Utc::now();
+    if db::get_node(DEV).await.unwrap().is_none() {
+        db::insert_node(DEV, "10.44.0.5", &["app-dev".into()], now)
+            .await
+            .unwrap();
+        db::set_role(DEV, "app-dev", "active", now).await.unwrap();
+        db::record_seal_key(DEV, &s.bus.agent().unwrap().seal_key(DEV))
+            .await
+            .unwrap();
+        crate::presence::test_seen(DEV, "0.1.0", now).await.unwrap();
+    }
+    let default = orbit_gateway_test_support::instance_on(DEV, slug, kind, "active").await;
+    db::instances::set_seed(default, &format!("seed-{COMMIT_1}"), COMMIT_1, now)
+        .await
+        .unwrap();
+    let project = db::instances::get(default)
+        .await
+        .unwrap()
+        .unwrap()
+        .project_id;
+    for extension in ["ai-router", "tasks"] {
+        let path = format!("/api/v1/extensions/{extension}/enable");
+        let (status, body) = call(s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    (default, project)
+}
+
+/// An interactive web task's active restricted copy on [`DEV`], its live private preview Route and its reservation
+/// with the recorded placement, as a start that went through leaves them.
+async fn seed_web_copy(project: i64, default: i64, task_id: i64, name: &str) -> i64 {
+    let now = Utc::now();
+    let domain = format!("{name}.orbit");
+    let instance = db::instances::insert(
+        &db::instances::NewInstance {
+            project_id: project,
+            node: DEV.into(),
+            worker_node: None,
+            name: name.into(),
+            branch: Some(name.into()),
+            root: None,
+            domain: Some(domain.clone()),
+            source_instance_id: Some(default),
+            environment: Default::default(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    db::instances::set_status(instance.id, "active", now)
+        .await
+        .unwrap();
+    db::instances::restrict_guest(instance.id).await.unwrap();
+    db::conn::reserve(instance.id, DEV, "10.44.0.5", (3800, 3899), now)
+        .await
+        .unwrap()
+        .unwrap();
+    db::conn::set_environment_id(instance.id, &format!("env-{}", instance.id), now)
+        .await
+        .unwrap();
+    let route = db::routes::insert(
+        &db::routes::NewRoute {
+            domain,
+            publication: "private".into(),
+            node: DEV.into(),
+            instance_id: Some(instance.id),
+            web_root: None,
+            upstream: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::routes::set_status(route, "active", now).await.unwrap();
+    db::sql(
+        "INSERT INTO task_instances (task_id, name, instance_id, destination_node, source_instance_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .unwrap()
+    .bind(task_id)
+    .bind(name)
+    .bind(instance.id)
+    .bind(DEV)
+    .bind(default)
+    .statement()
+    .await
+    .unwrap();
+    instance.id
+}
+
+async fn start_with(s: &TestState, task: i64, body: Option<Value>) -> (StatusCode, Value) {
+    call(s, Method::POST, &format!("{T}/{task}/start"), body).await
+}
+
+/// Full isolated Gateway HTTP + MCP + real `orbit_agent::conn_relay::Relay` run of an interactive web task with no macOS
+/// runner: a restricted Linux copy of the default with its private preview Route, edits on the same copy, thread and
+/// URL, no delivery before Finish, Finish holding the latest candidate without publication, and cancellation
+/// removing the copy, its Route and the preview.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
+    let conn_state = Arc::new(ConnMcpState::default());
+    let router = Router::new()
+        .route("/mcp", post(conn_mcp_handler))
+        .with_state(Arc::clone(&conn_state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let relay = Arc::new(Relay::new(LocalConn(origin), "/srv/workspace").unwrap());
+    let runtime = tokio::runtime::Handle::current();
+    let app = crate::app::testing_mcp_with(move |state| {
+        let relay = Arc::clone(&relay);
+        let rt = runtime.clone();
+        let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_TURN => {
+                let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
+                let relay = Arc::clone(&relay);
+                let rt = rt.clone();
+                let reply = std::thread::spawn(move || rt.block_on(relay.task_turn(call)))
+                    .join()
+                    .unwrap()
+                    .map_err(|e| orbit_proto::ActionError::coded("conn.unavailable", e))?;
+                Ok(serde_json::to_value(reply).unwrap())
+            }
+            action::INSTANCE_CREATE => Ok(copy_made(params)),
+            action::INSTANCE_CHECK => Ok(json!({"exit_code": 0, "output": "all checks green"})),
+            action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    });
+
+    app.scope(async || {
+        let s = crate::api::tests::state(&app).await;
+        let (default, project) = web_default(&s, "site", "laravel-app").await;
+
+        // An automated task takes no destination; its old path is unchanged.
+        let auto = interactive_todo(&s, project, json!({"mode": "automated"})).await;
+        let (status, body) = start_with(&s, auto["id"].as_i64().unwrap(), Some(json!({"destination": {"node": DEV}}))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(code(&body), "validation.failed");
+        assert_eq!(body["error"]["details"]["field"], "destination");
+
+        // A web Project's interactive task without a macOS runner is offered Start and starts on Linux.
+        let task = interactive_todo(&s, project, json!({})).await;
+        let task_id = task["id"].as_i64().unwrap();
+        assert_eq!(task["interactive"]["preview"], Value::Null);
+        assert_eq!(
+            show(&s, &json!(task_id)).await["hub"]["available_actions"],
+            json!(["start", "cancel"])
+        );
+        let (status, malformed) =
+            start_with(&s, task_id, Some(json!({"destination": {"node": "../etc"}}))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{malformed}");
+        assert_eq!(reserved(&json!(task_id)).await, None);
+
+        // The copy the start placed on the default's node (provisioning itself is proven in
+        // `interactive_web_start_places_a_restricted_copy_with_its_private_route`): seeded here, because the AI Router
+        // guard needs NATS.
+        let name = format!("task-{task_id}-web");
+        let instance_id = seed_web_copy(project, default, task_id, &name).await;
+        let url = format!("https://{name}.orbit");
+        let (started, is_err) = tool(&s, "task-start", json!({"task": task_id})).await;
+        assert!(!is_err, "{started}");
+        let op = lifecycle_done(&app, &started["operation"], "tasks.provision").await;
+        assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded, "{op:?}");
+        let result = db::get_operation(op.id).await.unwrap().unwrap().result.unwrap();
+        assert_eq!(result["preview_url"], url, "{result}");
+        let shown = show(&s, &json!(task_id)).await;
+        assert_eq!(shown["status"], "running");
+        assert_eq!(shown["instance_id"], instance_id);
+        assert_eq!(shown["interactive"]["preview"], json!({"url": url, "node": DEV}));
+        // A retry naming another node is refused: the recorded placement never switches.
+        let (status, body) = start_with(&s, task_id, Some(json!({"destination": {"node": "elsewhere"}}))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(code(&body), "tasks.destination_conflict");
+        assert_eq!(body["error"]["details"]["node"], DEV);
+
+        // An early Finish while turn 1 (marker A) works is refused.
+        let (refused, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
+        assert!(is_err && refused["error"]["code"] == "tasks.turn_in_progress", "{refused}");
+        let run_1 = shown["interactive"]["last_run_id"].as_str().unwrap().to_owned();
+        observe_on(DEV, instance_id as u64, "web-t1", "thread-1", Event::TurnFinished {
+            run_id: run_1,
+            receipt: delivery_receipt(COMMIT_1),
+        })
+        .await;
+        let idle = show(&s, &json!(task_id)).await;
+        assert_eq!(idle["interactive"]["phase"], "idle");
+        assert_eq!(idle["interactive"]["candidate_commit"], COMMIT_1);
+        assert_eq!(idle["interactive"]["preview"]["url"], url);
+
+        // Turn 2 (marker B) on the same copy, thread and URL; replaying its request UUID sends nothing more.
+        let request = Uuid::new_v4().to_string();
+        let turn = json!({"task": task_id, "prompt": "Add marker B next to marker A.", "request_id": request});
+        let (sent, is_err) = tool(&s, "task-turn", turn.clone()).await;
+        assert!(!is_err, "{sent}");
+        let op2 = lifecycle_done(&app, &sent["operation"], "tasks.turn").await;
+        let reply = db::get_operation(op2.id).await.unwrap().unwrap().result.unwrap();
+        assert_eq!(reply["thread_id"], "thread-1");
+        let (replayed, is_err) = tool(&s, "task-turn", turn).await;
+        assert!(!is_err, "{replayed}");
+        let op3 = lifecycle_done(&app, &replayed["operation"], "tasks.turn").await;
+        let again = db::get_operation(op3.id).await.unwrap().unwrap().result.unwrap();
+        assert_eq!(again["deduplicated"], true);
+        assert_eq!(conn_state.sends.lock().unwrap().len(), 2, "one new turn");
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        observe_on(DEV, instance_id as u64, "web-t2", "thread-1", Event::TurnFinished {
+            run_id: reply["run_id"].as_str().unwrap().into(),
+            receipt: delivery_receipt(COMMIT_2),
+        })
+        .await;
+
+        // A Gateway restart keeps the idle task, its copy and its preview; nothing was delivered before Finish.
+        crate::extensions::reconcile_runtime("tasks").await;
+        crate::extensions::settle_background().await;
+        let idle = show(&s, &json!(task_id)).await;
+        assert_eq!(idle["interactive"]["phase"], "idle");
+        assert_eq!(idle["interactive"]["turns"], 2);
+        assert_eq!(idle["interactive"]["candidate_commit"], COMMIT_2);
+        assert_eq!(idle["interactive"]["preview"], json!({"url": url, "node": DEV}));
+        assert_eq!(idle["instance_id"], instance_id);
+        assert_eq!(idle["pull_request"], Value::Null);
+        assert_eq!(count("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.check'").await, 0);
+        let creates = s.bus.agent().unwrap().runs().into_iter()
+            .filter(|r| r.kind == action::INSTANCE_CREATE).count();
+        assert_eq!(creates, 0, "no second copy");
+
+        // Finish hands the latest candidate (A+B) to check and an independent reviewer, and publishes nothing.
+        let (finished, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
+        assert!(!is_err, "{finished}");
+        let fin = lifecycle_done(&app, &finished["operation"], "tasks.finish").await;
+        let fin = db::get_operation(fin.id).await.unwrap().unwrap().result.unwrap();
+        assert_eq!(fin["candidate_commit"], COMMIT_2);
+        let check = settle_check(&app, last_check().await).await;
+        assert_eq!(check.status, db::Status::Succeeded);
+        let (refused, is_err) = tool(&s, "task-turn", json!({"task": task_id, "prompt": "Too late"})).await;
+        assert!(is_err && refused["error"]["code"] == "tasks.already_finishing", "{refused}");
+        let reviewer_run = conn_state.sends.lock().unwrap().iter()
+            .rfind(|(t, _, _)| t == "thread-2").unwrap().1.clone();
+        observe_on(DEV, instance_id as u64, "web-review", "thread-2", Event::TurnFinished {
+            run_id: reviewer_run,
+            receipt: approval_receipt(COMMIT_2),
+        })
+        .await;
+        let approved = show(&s, &json!(task_id)).await;
+        assert_eq!(approved["status"], "waiting_for_review");
+        assert_eq!(approved["pr_mode"], "review_before_pr");
+        assert_eq!(approved["pull_request"], Value::Null, "no pull request, push or merge");
+        assert_eq!(approved["interactive"]["preview"]["url"], url, "the preview stays through review");
+        let kinds: Vec<_> = s.bus.agent().unwrap().runs().into_iter().map(|r| r.kind).collect();
+        assert!(!kinds.iter().any(|k| k.contains("push") || k.contains("export")), "{kinds:?}");
+
+        // Cancel destroys the copy, withdraws only its Route and ends the preview.
+        let (status, body) = call(&s, Method::POST, &format!("{T}/{task_id}/cancel"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+        assert_eq!(done.status, orbit_extension::OperationStatus::Succeeded, "{done:?}");
+        let gone = show(&s, &json!(task_id)).await;
+        assert_eq!(gone["status"], "cancelled");
+        assert_eq!(gone["interactive"]["preview"], Value::Null);
+        assert!(db::instances::get(instance_id).await.unwrap().is_none());
+        assert!(db::routes::for_instance(instance_id).await.unwrap().is_empty());
+        assert!(db::instances::get(default).await.unwrap().is_some(), "the default stays");
+        assert_eq!(reserved(&json!(task_id)).await, None);
+    })
+    .await;
+
+    server.abort();
+}
+
+/// An interactive task of a package has no Linux preview: it still needs a macOS runner.
+#[laravel::test(app = queue_app)]
+async fn interactive_package_task_still_requires_a_macos_runner(app: Application) {
+    let s = crate::api::tests::state(&app).await;
+    let (_, project) = web_default(&s, "lib", "laravel-package").await;
+    let task = interactive_todo(&s, project, json!({})).await;
+    assert_eq!(
+        show(&s, &task["id"]).await["hub"]["available_actions"],
+        json!(["cancel"])
+    );
+    let (status, body) = start(&s, &task).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(code(&body), "tasks.macos_runner_required");
+    assert_eq!(reserved(&task["id"]).await, None);
+    assert!(creates(&s).is_empty());
+}
+
+/// What a Linux app-dev node answers: a copy it made, and the steps of a replica refresh it carries out.
+fn linux_answers(kind: &str, p: &Value) -> Result<Value, orbit_proto::ActionError> {
+    Ok(match kind {
+        action::INSTANCE_CREATE => copy_made(p),
+        action::INSTANCE_REPLICA => {
+            let identity = json!({"container": "c".repeat(64), "inner": null});
+            match p["action"]["step"].as_str().unwrap_or_default() {
+                "cleanup" => json!({"generation": p["plan"]["generation"]}),
+                "probe" => json!("192.168.42.11"),
+                "inspect" => identity,
+                "offer" => json!({"sealed": "fixture", "operation": "fixture"}),
+                "verify" => json!({"generation": p["plan"]["generation"], "identity": identity}),
+                _ => json!({}),
+            }
+        }
+        _ => json!({}),
+    })
+}
+
+fn linux_app() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new(linux_answers);
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// The recorded placement of a task's reservation.
+async fn placement(task: i64) -> (Option<String>, Option<i64>) {
+    let row = db::sql(
+        "SELECT destination_node, source_instance_id FROM task_instances WHERE task_id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .select_one()
+    .await
+    .unwrap()
+    .unwrap();
+    (row.try_get(0).unwrap(), row.try_get(1).unwrap())
+}
+
+/// Waits until the provision's copy is active with its Route live, as core's create leaves it.
+async fn copy_live(project: i64, name: &str) -> db::instances::Instance {
+    for _ in 0..500 {
+        if let Some(copy) = db::instances::by_name(project, name).await.unwrap()
+            && copy.status == "active"
+            && db::routes::for_instance(copy.id)
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.status == "active")
+        {
+            return copy;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the copy {name} did not become active");
+}
+
+/// A start of an interactive web task without a macOS runner records its placement with the reservation and asks core
+/// for a restricted copy of the default on the default's node, with the copy's own private Route under the suffix.
+/// The preview stays hidden until the task records its active copy. (The AI Router guard that follows needs NATS, so
+/// the start's end is proven live, not here.)
+#[laravel::test(app = linux_app)]
+async fn interactive_web_start_places_a_restricted_copy_with_its_private_route(app: Application) {
+    let s = crate::api::tests::state(&app).await;
+    let (default, project) = web_default(&s, "site", "laravel-app").await;
+    let task = interactive_todo(&s, project, json!({})).await;
+    let task_id = task["id"].as_i64().unwrap();
+    let (status, body) = start_with(&s, task_id, Some(json!({"destination": {"node": DEV}}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    created(&s, 1).await;
+    let orders = creates(&s);
+    assert_eq!(orders[0].node, DEV);
+    assert!(orders[0].params.get("vm_template").is_none());
+    let name = reserved(&task["id"]).await.unwrap();
+    assert_eq!(placement(task_id).await, (Some(DEV.into()), Some(default)));
+    let copy = copy_live(project, &name).await;
+    assert_eq!(
+        copy.domain.as_deref(),
+        Some(format!("{name}.orbit").as_str())
+    );
+    assert_eq!(copy.source_instance_id, Some(default));
+    assert!(db::instances::restricted_guest(copy.id).await.unwrap());
+    let routes = db::routes::for_instance(copy.id).await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(
+        (
+            routes[0].domain.clone(),
+            routes[0].publication.as_str(),
+            routes[0].node.as_str()
+        ),
+        (format!("{name}.orbit"), "private", DEV)
+    );
+    let shown = show(&s, &task["id"]).await;
+    assert_eq!(shown["interactive"]["preview"], Value::Null, "{shown}");
+}
+
+/// Where [`an_interactive_web_start_waits_for_its_destination_replica_refresh`] numbers its Project and tasks.
+const REPLICA_IDS: i64 = 5000;
+
+/// A start placed on a replica's node waits through the default's deploy and the replica refresh it starts, keeps
+/// its node, and clones there once the refresh's end signals; a missing replica fails without waiting or falling back,
+/// a retry cannot switch nodes, and a promoted default ends the start.
+#[laravel::test(app = linux_app)]
+async fn an_interactive_web_start_waits_for_its_destination_replica_refresh(app: Application) {
+    use super::{C2, deploy_ends, ids_from, running_deploy, task_settled};
+    use crate::db::clusters;
+
+    let s = crate::api::tests::state(&app).await;
+    ids_from(REPLICA_IDS, "project").await;
+    ids_from(REPLICA_IDS, "task").await;
+    let (default, project) = web_default(&s, "replicated", "laravel-app").await;
+    let now = Utc::now();
+    let cluster = clusters::insert(
+        &clusters::Fields {
+            name: "local".into(),
+            tld: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    clusters::add_member(cluster, DEV, now).await.unwrap();
+    db::node_settings::set_lan_ip(DEV, Some("192.168.42.10".parse().unwrap()))
+        .await
+        .unwrap();
+    for node in ["remote", "far"] {
+        db::insert_node(node, "10.44.0.7", &["app-dev".into()], now)
+            .await
+            .unwrap();
+        db::set_role(node, "app-dev", "active", now).await.unwrap();
+        db::record_seal_key(node, &s.bus.agent().unwrap().seal_key(node))
+            .await
+            .unwrap();
+        crate::presence::test_seen(node, "0.1.0", now)
+            .await
+            .unwrap();
+    }
+    clusters::add_member(cluster, "remote", now).await.unwrap();
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{default}/replicas"),
+        Some(json!({"destination": "remote", "enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let first = body["data"]["id"].as_str().unwrap().parse().unwrap();
+    let done = host
+        .wait_operation(first, std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        done.status,
+        orbit_extension::OperationStatus::Succeeded,
+        "{done:?}"
+    );
+
+    // The default deploys: the start placed on `remote` waits.
+    let deploy = running_deploy(default).await;
+    let task = interactive_todo(&s, project, json!({})).await;
+    let task_id = task["id"].as_i64().unwrap();
+    let result = super::start_task(
+        &app,
+        &s,
+        &task["id"],
+        Some(json!({"destination": {"node": "remote"}})),
+    )
+    .await;
+    assert_eq!(
+        result["waiting"]["code"], "instance.default_seed_in_flight",
+        "{result}"
+    );
+    assert_eq!(
+        placement(task_id).await,
+        (Some("remote".into()), Some(default))
+    );
+
+    // The deploy ends and starts the replica refresh: its signal finds the refresh running or queued, so the start
+    // keeps waiting on `remote` and nothing is cloned anywhere.
+    s.bus.agent().unwrap().hold_kind(action::INSTANCE_REPLICA);
+    deploy_ends(default, &deploy, C2, true).await;
+    s.bus.agent().unwrap().wait_for_held_receipt().await;
+    task_settled(&app, &task["id"]).await;
+    let waiting = show(&s, &task["id"]).await;
+    assert_eq!(waiting["status"], "todo", "{waiting}");
+    assert_eq!(
+        waiting["start_waiting"]["code"], "instance.default_seed_in_flight",
+        "{waiting}"
+    );
+    assert!(
+        waiting["start_waiting"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("replica on remote"),
+        "{waiting}"
+    );
+    assert!(creates(&s).is_empty());
+
+    // The refresh ends: its signal resumes the start, which clones on the same node from the refreshed replica.
+    s.bus.release_held();
+    created(&s, 1).await;
+    let order = &creates(&s)[0];
+    assert_eq!(order.node, "remote");
+    assert_eq!(order.params["source"]["instance_id"], default);
+    assert_ne!(
+        order.params["source"]["replica"]["generation"],
+        first.to_string()
+    );
+
+    // A node with no usable replica fails at once, without waiting or another node; the placement stays for a retry.
+    let other = interactive_todo(&s, project, json!({})).await;
+    let other_id = other["id"].as_i64().unwrap();
+    let (status, body) =
+        start_with(&s, other_id, Some(json!({"destination": {"node": "far"}}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = lifecycle_done(&app, &body["data"], "tasks.provision").await;
+    assert_eq!(
+        done.error_code.as_deref(),
+        Some("instance.default_elsewhere"),
+        "{done:?}"
+    );
+    assert_eq!(show(&s, &other["id"]).await["start_waiting"], Value::Null);
+    assert_eq!(creates(&s).len(), 1);
+    let (status, body) = start_with(
+        &s,
+        other_id,
+        Some(json!({"destination": {"node": "remote"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "tasks.destination_conflict");
+    assert_eq!(body["error"]["details"]["node"], "far");
+
+    // After a promotion the recorded source is no longer the default: the retry ends, it never moves.
+    db::sql("UPDATE instances SET name = 'default-' || id WHERE id = ?1")
+        .unwrap()
+        .bind(default)
+        .statement()
+        .await
+        .unwrap();
+    let (status, body) = start_with(&s, other_id, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let done = lifecycle_done(&app, &body["data"], "tasks.provision").await;
+    assert_eq!(
+        done.error_code.as_deref(),
+        Some("tasks.destination_stale"),
+        "{done:?}"
+    );
+    assert_eq!(creates(&s).len(), 1);
 }

@@ -173,6 +173,8 @@ fn clone(project: i64, node: &str, template: &str) -> RestrictedClone {
                 name: template.into(),
             },
         }),
+        placement: None,
+        preview: false,
     }
 }
 

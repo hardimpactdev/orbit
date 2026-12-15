@@ -2495,6 +2495,8 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
         "pending_request_id": pending_request_id,
         "last_run_id": last_run_id,
         "agent": implementer,
+        // Only an authorized task read fills it in, and only for this task's active copy and live private Route.
+        "preview": null,
     }))
 }
 

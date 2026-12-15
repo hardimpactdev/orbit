@@ -151,6 +151,9 @@ pub struct ProjectFacts {
     pub github_repository: Option<String>,
     /// Its configured source branch, if any.
     pub default_branch: Option<String>,
+    /// Whether its Instances serve web pages (every type but `laravel-package` and `node-package`), so a copy can
+    /// have a Route.
+    pub serves_web: bool,
 }
 
 /// Access to the GitHub merge queue for one Project's source repository.
@@ -232,8 +235,25 @@ pub struct RestrictedClone {
     /// Files to install in the agent user's home before workspace setup.
     pub files: Vec<AgentHomeFile>,
     /// The macOS node and `VMPal` template that run the Instance instead of a clone of the Project's default.
-    /// `None` clones the default onto its own node.
+    /// `None` clones the default onto its own node, or onto `destination`.
     pub runner: Option<MacRunner>,
+    /// A Linux copy's recorded placement. `None` clones the Project's current default onto its own node.
+    pub placement: Option<LinuxPlacement>,
+    /// Whether the copy serves a private HTTPS preview at `{name}.{domain suffix}`: core reserves it as the copy's
+    /// own private Route with the Instance and withdraws it with the Instance. Only for a Linux copy of a web-serving
+    /// Project.
+    pub preview: bool,
+}
+
+/// Where a Linux copy runs and what it copies, recorded once so every retry asks for the same placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxPlacement {
+    /// The Linux node that runs the copy: the default's own node, or one holding a current, enabled and ready replica
+    /// of `source` in the default's Cluster. Core validates it and never falls back to another node.
+    pub node: String,
+    /// The Instance ID of the Project's default the copy clones. A Project whose default is now another Instance
+    /// (after a promotion) is refused `409 instance.default_changed`.
+    pub source: i64,
 }
 
 /// A macOS node and the typed `VMPal` template its Instance clones.
@@ -647,6 +667,8 @@ pub trait Host: Transactions {
     ) -> BoxFuture<'a, HostResult<()>>;
     /// An Instance by ID.
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>>;
+    /// The Project's development `default` Instance, if it has one.
+    fn project_default(&self, project: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>>;
     /// Reads the lockfiles on the node owning an Instance through Core NATS.
     fn instance_dependencies<'a>(
         &'a self,

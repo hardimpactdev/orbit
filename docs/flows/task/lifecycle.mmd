@@ -6,7 +6,6 @@ sequenceDiagram
   %% not built yet: removing the unused `failed` status, so `completed` and `cancelled` are a task's only ends; today `failed` is still a stored status in the `Task` schema and the `status` filter of `task:list`, though no step moves a task to it
   %% not built yet: folding the `factory` extension into `tasks`, so the tasks extension owns every reaction to its own open pull request, with `auto_merge` and `maintenance` kept as separate per-Project settings (see `task/publish-and-merge`)
   %% not built yet: `task:cancel` closes an open pull request on GitHub (see `task/cancel`); today it leaves the pull request open
-  %% not built yet: the private preview of an interactive Linux web task and its recorded placement (see `task/start`)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue

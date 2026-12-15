@@ -167,25 +167,79 @@ async fn verified(state: &AppState, i: &Instance, row: &records::Replica) -> Api
     Ok(v.clone())
 }
 
+/// Core's one placement rule for a copy of default `i` on another node: the node holds a current, enabled, verified
+/// and ready replica of it in the default's Cluster. While that replica's refresh runs or is queued (the default
+/// deployed and its enabled replica has not caught up yet), the copy is refused retryable
+/// `409 instance.default_seed_in_flight` (`replica_refreshing`), and the refresh's end sends the copy-admission
+/// signal. Any other unusable replica is `409 instance.default_elsewhere` with `details.reason` (`missing`,
+/// `disabled`, `cluster`, `invalid`, `offline` or `stale`), which waiting does not fix. It never picks another node.
 pub(crate) async fn ready(
     state: &AppState,
     i: &Instance,
     destination: &str,
 ) -> ApiResult<Verified> {
-    let elsewhere = || {
+    let elsewhere = |reason: &str| {
         ApiError::conflict(
             "instance.default_elsewhere",
             format!(
-                "No current verified replica on {destination}. The default runs on {}.",
+                "No current verified replica on {destination} ({reason}). The default runs on {}.",
                 i.node
             ),
         )
+        .with_details(json!({"reason": reason, "instance_id": i.id, "destination": destination}))
     };
-    let row = records::list(i.id, Some(destination))
+    let Some(row) = records::list(i.id, Some(destination)).await?.pop() else {
+        return Err(elsewhere("missing"));
+    };
+    if !row.enabled {
+        return Err(elsewhere("disabled"));
+    }
+    let cluster = db::clusters::membership(&i.node)
         .await?
-        .pop()
-        .ok_or_else(elsewhere)?;
-    verified(state, i, &row).await.map_err(|_| elsewhere())
+        .and_then(|m| m.cluster_id);
+    let member = db::clusters::membership(destination)
+        .await?
+        .and_then(|m| m.cluster_id);
+    if cluster.is_none() || member != cluster || Some(row.cluster_id) != cluster {
+        return Err(elsewhere("cluster"));
+    }
+    if row.invalid {
+        return Err(elsewhere("invalid"));
+    }
+    if !state.presence.is_online(destination) {
+        return Err(elsewhere("offline"));
+    }
+    if row.source == i.node && refreshing(i, &row).await? {
+        return Err(ApiError::conflict(
+            "instance.default_seed_in_flight",
+            format!(
+                "The default's replica on {destination} is refreshing; create the copy there when the refresh ends."
+            ),
+        )
+        .with_details(json!({
+            "reason": "replica_refreshing",
+            "instance_id": i.id,
+            "seed_commit": i.seed_commit,
+            "destination": destination,
+            "operation_id": row.operation,
+        })));
+    }
+    verified(state, i, &row)
+        .await
+        .map_err(|_| elsewhere("stale"))
+}
+
+/// Whether the enabled replica's refresh runs, or is queued: its last refresh succeeded but the default has since
+/// retaken its seed, and the deploy that retook it starts the refresh once it commits. A failed refresh is not
+/// refreshing: it stays stale until someone enables the destination again.
+async fn refreshing(i: &Instance, row: &records::Replica) -> ApiResult<bool> {
+    let Some(op) = db::get_operation(row.operation).await? else {
+        return Ok(false);
+    };
+    if op.status.is_open() {
+        return Ok(true);
+    }
+    Ok(op.status == db::Status::Succeeded && records::revision(i.id).await? != row.revision)
 }
 
 async fn list(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult {

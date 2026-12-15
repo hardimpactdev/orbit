@@ -45,8 +45,8 @@ pub use host::{
     AcceptedTaskTurn, ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential,
     DatabaseCredentialKind, DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart,
     DockerVolume, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock,
-    HostResult, InstanceFacts, MacRunner, NodeFacts, OperationFacts, OperationOutput,
-    OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, RestrictedClone,
+    HostResult, InstanceFacts, LinuxPlacement, MacRunner, NodeFacts, OperationFacts,
+    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, RestrictedClone,
     ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret,
     StartProcess, TaskPullRequest, Transactions,
 };
@@ -245,9 +245,10 @@ pub trait Extension: Send + Sync + 'static {
     }
 
     /// The typed signal that copy admission for `project`'s default may have reopened, sent after the change
-    /// commits: the default's create or deploy ended, its automatic deployment's public tick result changed, or its
-    /// automatic deployment policy changed. It is only an invalidation: core clone admission still decides, and keeps
-    /// refusing `instance.default_seed_in_flight` while the seed is refreshing, failed or behind. The Gateway waits
+    /// commits: the default's create or deploy ended, an `instance.replica` refresh of it ended (succeeded or failed),
+    /// its automatic deployment's public tick result changed, or its automatic deployment policy changed. It is only an
+    /// invalidation: core clone admission still decides, and keeps refusing `instance.default_seed_in_flight` while the
+    /// seed is refreshing, failed or behind, or the copy's destination replica refreshes. The Gateway waits
     /// for the hook in a background task, so it may wait for the extension's own locks.
     fn copy_admission_may_have_reopened(&self, _project: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async { Ok(()) })

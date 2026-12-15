@@ -188,6 +188,13 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         "updated_at": r.updated_at,
     });
     if let Some(reader) = reader {
+        if r.mode.is_interactive()
+            && let Some(binding) = binding.as_ref()
+            && matches!(reader.host.gateway_access(reader.caller).await, Ok(true))
+            && let Ok(Some(preview)) = lifecycle::preview(reader.host, r, binding).await
+        {
+            view["interactive"]["preview"] = json!(preview);
+        }
         let hub = if project.is_some() && !status.ended() {
             hub_state(
                 reader,
@@ -274,8 +281,17 @@ async fn hub_state(
     if lifecycle::check_start(task, instance).is_ok()
         && (instance.is_some()
             || match runner {
-                Some(runner) => runner::admit(host, runner, task.project_id).await.is_ok(),
-                None => !task.mode.is_interactive(),
+                Some(runner) if binding.is_none_or(|b| b.placement.is_none()) => {
+                    runner::admit(host, runner, task.project_id).await.is_ok()
+                }
+                // An interactive task without a macOS runner starts on Linux only for a web-serving Project.
+                _ => {
+                    !task.mode.is_interactive()
+                        || binding.is_some_and(|b| b.placement.is_some())
+                        || lifecycle::serves_web(host, task.project_id)
+                            .await
+                            .unwrap_or(false)
+                }
             })
     {
         hub.available_actions.push(TaskAction::Start);

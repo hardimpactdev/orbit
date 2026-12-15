@@ -9,11 +9,12 @@ use std::{
 use chrono::Utc;
 use orbit_ext_ai_router::TaskPolicy;
 use orbit_extension::{
-    AgentHomeFile, Host, HostLock, HostResult, OperationFacts, OperationOutput, OperationStatus,
-    Refusal, RestrictedClone,
+    AgentHomeFile, Host, HostLock, HostResult, LinuxPlacement, OperationFacts, OperationOutput,
+    OperationStatus, Refusal, RestrictedClone,
 };
 use orbit_proto::instance::{INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::{
     SLUG, check,
@@ -27,10 +28,15 @@ const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
 const PROVISION: &str = "tasks.provision";
 const TURN: &str = "tasks.turn";
 const FINISH: &str = "tasks.finish";
-/// Core clone admission's refusal while the Project's default is creating, refreshing, failed or catching up.
+/// Core clone admission's refusal while the Project's default is creating, refreshing, failed or catching up, or the
+/// recorded destination's replica refreshes.
 const SEED_IN_FLIGHT: &str = "instance.default_seed_in_flight";
+/// Core clone admission's refusal when the Project's default is no longer the copy's recorded source.
+const DEFAULT_CHANGED: &str = "instance.default_changed";
+/// The longest node name: a node's name is its agent's NATS subject token.
+const NODE_MAX: usize = 63;
 
-/// A requested start's optional task model policy, as its validated request body.
+/// A requested start's optional task model policy and Linux destination, as its validated request body.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Start {
@@ -38,18 +44,32 @@ pub(crate) struct Start {
     allowed_models: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_requests: Option<u64>,
+    /// The typed Linux node of an interactive web task's copy. It is recorded on the reservation, never stored with
+    /// a waiting start's policy.
+    #[serde(skip)]
+    destination: Option<String>,
 }
 
 impl Start {
     pub(crate) fn parse(body: &[u8]) -> HostResult<Self> {
-        let start = if body.is_empty() {
+        let mut start = if body.is_empty() {
             Self::default()
         } else {
-            serde_json::from_slice(body).map_err(|_| {
-                crate::validation("Send an optional list of allowed_models and max_requests.")
-            })?
+            let mut fields: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(body).map_err(|_| shape())?;
+            let destination = fields.remove("destination");
+            let mut start: Self =
+                serde_json::from_value(serde_json::Value::Object(fields)).map_err(|_| shape())?;
+            start.destination = destination
+                .map(|d| destination_node(&d))
+                .transpose()?
+                .flatten();
+            start
         };
         start.policy()?;
+        if start.destination.as_deref() == Some("") {
+            start.destination = None;
+        }
         Ok(start)
     }
 
@@ -92,6 +112,42 @@ fn default_models() -> Vec<String> {
         .collect()
 }
 
+fn shape() -> Refusal {
+    crate::validation(
+        "Send an optional list of allowed_models, max_requests, and destination {\"node\": \"<Linux node>\"}.",
+    )
+}
+
+fn destination_refusal(message: impl Into<String>) -> Refusal {
+    Refusal::new(422, "validation.failed", message).with_details(json!({"field": "destination"}))
+}
+
+/// Reads `destination`: null, or exactly `{ "node": "<node>" }` naming a node (1 to 63 ASCII letters, digits, `-` or
+/// `_`), never a path, address or Cluster.
+fn destination_node(value: &serde_json::Value) -> HostResult<Option<String>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let node = value
+        .as_object()
+        .filter(|map| map.len() == 1)
+        .and_then(|map| map.get("node"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            destination_refusal("destination: must be {\"node\": \"<Linux node>\"} or null")
+        })?;
+    if !(1..=NODE_MAX).contains(&node.len())
+        || !node
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(destination_refusal(format!(
+            "destination.node: must name a node of 1 to {NODE_MAX} ASCII letters, digits, `-` or `_`"
+        )));
+    }
+    Ok(Some(node.to_owned()))
+}
+
 async fn group(id: i64) -> HostResult<Row> {
     let task = tasks::find(id).await?;
     if task.parent_id.is_some() {
@@ -129,8 +185,16 @@ enum Trigger {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 enum Outcome {
-    Started { task_id: i64, instance_id: i64 },
-    Waiting { task_id: i64, waiting: WaitingView },
+    Started {
+        task_id: i64,
+        instance_id: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview_url: Option<String>,
+    },
+    Waiting {
+        task_id: i64,
+        waiting: WaitingView,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -139,19 +203,101 @@ struct WaitingView {
     message: String,
 }
 
-/// An interactive task must target a macOS runner; it never falls back to a Linux Instance or host checkout.
-fn require_runner(
+/// Where a task's Instance runs: on its macOS runner, or on a Linux copy of the Project's default. An interactive
+/// task with a macOS runner always starts on it; without one it starts on Linux only for a web-serving Project, with a
+/// private preview. Any other interactive task is refused and never falls back to a Linux Instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Target {
+    Mac(runner::Runner),
+    Linux {
+        /// An interactive web task: a recorded placement and a private preview.
+        interactive: bool,
+    },
+}
+
+impl Target {
+    fn runner(&self) -> Option<&runner::Runner> {
+        match self {
+            Self::Mac(runner) => Some(runner),
+            Self::Linux { .. } => None,
+        }
+    }
+
+    fn interactive_web(&self) -> bool {
+        matches!(self, Self::Linux { interactive: true })
+    }
+}
+
+fn macos_runner_required() -> Refusal {
+    Refusal::new(
+        422,
+        "tasks.macos_runner_required",
+        "An interactive task needs a macOS runner (set runner on the task or task_runner on the Project), or a web-serving Project for a Linux copy with a private preview.",
+    )
+}
+
+/// Whether the task's Project serves web pages, so an interactive task without a macOS runner can run on Linux.
+pub(crate) async fn serves_web(host: &dyn Host, project: i64) -> HostResult<bool> {
+    Ok(host
+        .project_by_id(project)
+        .await?
+        .is_some_and(|project| project.serves_web))
+}
+
+/// The task's target. A recorded Linux placement keeps the task on Linux, so a retry never switches.
+pub(crate) async fn target(
+    host: &dyn Host,
     task: &Row,
-    runner: Option<runner::Runner>,
-) -> HostResult<Option<runner::Runner>> {
-    if task.mode.is_interactive() && runner.is_none() {
-        return Err(Refusal::new(
-            422,
-            "tasks.macos_runner_required",
-            "An interactive task requires a macOS runner (set runner on the task or task_runner on the Project).",
+    binding: Option<&store::TaskInstance>,
+) -> HostResult<Target> {
+    let interactive = task.mode.is_interactive();
+    if binding.is_some_and(|binding| binding.placement.is_some()) {
+        return Ok(Target::Linux { interactive });
+    }
+    if let Some(runner) = runner::effective(task).await? {
+        return Ok(Target::Mac(runner));
+    }
+    if interactive && !serves_web(host, task.project_id).await? {
+        return Err(macos_runner_required());
+    }
+    Ok(Target::Linux { interactive })
+}
+
+/// A `destination` belongs only to an interactive web task, and never switches the node an earlier start recorded.
+fn check_destination(
+    target: &Target,
+    binding: Option<&store::TaskInstance>,
+    destination: Option<&str>,
+) -> HostResult<()> {
+    let Some(node) = destination else {
+        return Ok(());
+    };
+    if !target.interactive_web() {
+        return Err(destination_refusal(
+            "destination: only an interactive task without a macOS runner takes a Linux destination",
         ));
     }
-    Ok(runner)
+    if let Some(recorded) = binding.and_then(|binding| binding.placement.as_ref())
+        && recorded.node != node
+    {
+        return Err(Refusal::conflict(
+            "tasks.destination_conflict",
+            format!(
+                "An earlier start placed this task's copy on node {}; a retry never switches nodes.",
+                recorded.node
+            ),
+        )
+        .with_details(json!({"node": recorded.node})));
+    }
+    Ok(())
+}
+
+fn destination_stale(recorded: i64, now: Option<i64>) -> Refusal {
+    Refusal::conflict(
+        "tasks.destination_stale",
+        "The Project's default is no longer the Instance this task's copy was placed against. Cancel the task and start a new one.",
+    )
+    .with_details(json!({"source_instance_id": recorded, "instance_id": now}))
 }
 
 pub(crate) async fn start(
@@ -161,13 +307,16 @@ pub(crate) async fn start(
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     let task = group(id).await?;
-    let instance = store::task_instance(id).await?.and_then(|i| i.instance_id);
+    let binding = store::task_instance(id).await?;
+    let instance = binding.as_ref().and_then(|i| i.instance_id);
     check_start(&task, instance)?;
+    let target = target(&*host, &task, binding.as_ref()).await?;
+    check_destination(&target, binding.as_ref(), start.destination.as_deref())?;
     // A task that already has its Instance no longer needs its runner node to take a new one.
     if instance.is_none()
-        && let Some(runner) = require_runner(&task, runner::effective(&task).await?)?
+        && let Some(runner) = target.runner()
     {
-        runner::admit(&*host, &runner, task.project_id).await?;
+        runner::admit(&*host, runner, task.project_id).await?;
     }
     let worker = Arc::clone(&host);
     host.start_operation_with_output(
@@ -384,9 +533,16 @@ async fn attempt(
                 turn_failed(id, trigger, &error).await?;
                 return Err(error);
             }
+            let preview_url = match (store::get(id).await?, store::task_instance(id).await?) {
+                (Some(task), Some(binding)) => preview(&**host, &task, &binding)
+                    .await?
+                    .map(|preview| preview.url),
+                _ => None,
+            };
             Ok(Outcome::Started {
                 task_id: id,
                 instance_id: instance,
+                preview_url,
             })
         }
         Ok(Provisioned::Waiting(waiting)) => Ok(Outcome::Waiting {
@@ -451,16 +607,26 @@ enum Provisioned {
 
 async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostResult<Provisioned> {
     let requested = start.is_some();
-    let (project, binding, runner) = tasks::transaction(async {
+    let destination = start.as_ref().and_then(|start| start.destination.clone());
+    let (project, binding, target) = tasks::transaction(async {
         let task = group(id).await?;
         let binding = store::task_instance(id).await?;
         check_start(&task, binding.as_ref().and_then(|i| i.instance_id))?;
-        let runner = if binding.as_ref().and_then(|i| i.instance_id).is_none() {
-            require_runner(&task, runner::effective(&task).await?)?
+        // A task that already has its Instance keeps it, whatever its runner configuration says now.
+        let target = if binding.as_ref().and_then(|i| i.instance_id).is_none() {
+            target(&**host, &task, binding.as_ref()).await?
         } else {
-            runner::effective(&task).await?
+            match runner::effective(&task).await? {
+                Some(runner) if binding.as_ref().is_none_or(|b| b.placement.is_none()) => {
+                    Target::Mac(runner)
+                }
+                _ => Target::Linux {
+                    interactive: task.mode.is_interactive(),
+                },
+            }
         };
-        let binding = if let Some(binding) = binding {
+        check_destination(&target, binding.as_ref(), destination.as_deref())?;
+        let mut binding = if let Some(binding) = binding {
             binding
         } else {
             let name = format!("task-{id}-{}", uuid::Uuid::new_v4().simple());
@@ -473,14 +639,20 @@ async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostR
                 start_policy: None,
                 host: None,
                 slot_held: false,
+                placement: None,
             }
         };
+        if binding.instance_id.is_none() && target.interactive_web() {
+            binding.placement =
+                Some(place(&**host, id, task.project_id, &binding, destination).await?);
+        }
         if requested && binding.instance_id.is_none() {
             store::request_start(id, Utc::now()).await?;
         }
-        Ok((task.project_id, binding, runner))
+        Ok((task.project_id, binding, target))
     })
     .await?;
+    let runner = target.runner().cloned();
     // A start without a policy keeps the one its waiting start stored.
     let start = match (start, binding.start_policy.as_deref()) {
         (Some(start), _) if start.requested() => start,
@@ -517,6 +689,11 @@ async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostR
             name: name.clone(),
             files: receipt_files(),
             runner: runner.as_ref().map(runner::Runner::target),
+            placement: binding.placement.as_ref().map(|placement| LinuxPlacement {
+                node: placement.node.clone(),
+                source: placement.source,
+            }),
+            preview: target.interactive_web(),
         })
         .await;
     let (instance, operation) = match cloned {
@@ -539,6 +716,17 @@ async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostR
                 code: SEED_IN_FLIGHT,
                 message: refusal.message,
             }));
+        }
+        Err(refusal) if refusal.code == DEFAULT_CHANGED => {
+            let recorded = binding
+                .placement
+                .as_ref()
+                .map_or(0, |placement| placement.source);
+            let now = refusal
+                .details
+                .as_ref()
+                .and_then(|details| details["instance_id"].as_i64());
+            return Err(destination_stale(recorded, now));
         }
         Err(refusal) => {
             if let Some(runner) = &runner {
@@ -577,6 +765,86 @@ async fn provision(host: &Arc<dyn Host>, id: i64, start: Option<Start>) -> HostR
     .await?;
     crate::relay::changed(&**host).await;
     Ok(Provisioned::Instance(instance))
+}
+
+/// The placement of an interactive web task's copy: the one an earlier start recorded, or, at the first start, the
+/// requested destination (the default's own node when none) and the Project's current default, recorded in the same
+/// transaction as the reservation. A default that is no longer the recorded source ends the start
+/// (`tasks.destination_stale`): the copy never moves to the new default or to another node.
+async fn place(
+    host: &dyn Host,
+    id: i64,
+    project: i64,
+    binding: &store::TaskInstance,
+    destination: Option<String>,
+) -> HostResult<store::Placement> {
+    let default = host.project_default(project).await?;
+    if let Some(recorded) = &binding.placement {
+        if default.as_ref().map(|d| d.id) != Some(recorded.source) {
+            return Err(destination_stale(
+                recorded.source,
+                default.as_ref().map(|d| d.id),
+            ));
+        }
+        return Ok(recorded.clone());
+    }
+    let default = default.ok_or_else(|| {
+        Refusal::conflict(
+            "instance.default_missing",
+            "The Project has no default Instance.",
+        )
+    })?;
+    let placement = store::Placement {
+        node: destination.unwrap_or(default.node),
+        source: default.id,
+    };
+    store::record_placement(id, &placement).await?;
+    Ok(placement)
+}
+
+/// The private preview of an interactive Linux task's copy: only once the copy is active and its own private Route
+/// under the configured suffix is live, bound to this task's Instance and node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Preview {
+    pub url: String,
+    pub node: String,
+}
+
+pub(crate) async fn preview(
+    host: &dyn Host,
+    task: &Row,
+    binding: &store::TaskInstance,
+) -> HostResult<Option<Preview>> {
+    let (Some(placement), Some(id)) = (&binding.placement, binding.instance_id) else {
+        return Ok(None);
+    };
+    if !task.mode.is_interactive() || tasks::status_of(task)?.ended() {
+        return Ok(None);
+    }
+    let Some(facts) = host.instance(id).await? else {
+        return Ok(None);
+    };
+    let domain = format!("{}.{}", binding.name, host.domain_suffix());
+    if facts.project_id != task.project_id
+        || facts.name != binding.name
+        || facts.node != placement.node
+        || !facts.restricted
+        || facts.production
+        || facts.status != "active"
+        || facts.domain.as_deref() != Some(domain.as_str())
+    {
+        return Ok(None);
+    }
+    let live = host.route(&domain).await?.is_some_and(|route| {
+        route.instance_id == Some(id)
+            && route.node == facts.node
+            && route.publication == "private"
+            && route.status == "active"
+    });
+    Ok(live.then(|| Preview {
+        url: format!("https://{domain}"),
+        node: facts.node,
+    }))
 }
 
 /// Takes a slot of the macOS host for the start, or queues it in FIFO order and answers its wait.
@@ -860,7 +1128,81 @@ fn receipt_files() -> Vec<AgentHomeFile> {
 
 #[cfg(test)]
 mod tests {
-    use super::Start;
+    use super::{Start, Target, check_destination};
+    use crate::store::{Placement, TaskInstance};
+
+    #[test]
+    fn a_destination_is_one_typed_node_never_stored_with_the_policy() {
+        let start =
+            Start::parse(br#"{"max_requests": 3, "destination": {"node": "dev-2"}}"#).unwrap();
+        assert_eq!(start.destination.as_deref(), Some("dev-2"));
+        assert_eq!(
+            start.stored_text().as_deref(),
+            Some(r#"{"max_requests":3}"#)
+        );
+        assert_eq!(
+            Start::parse(br#"{"destination": null}"#)
+                .unwrap()
+                .destination,
+            None
+        );
+        for body in [
+            &br#"{"destination": "dev"}"#[..],
+            br#"{"destination": {"node": "../dev"}}"#,
+            br#"{"destination": {"node": "10.0.0.1"}}"#,
+            br#"{"destination": {"node": "dev", "cluster": 1}}"#,
+            br#"{"destination": {}}"#,
+        ] {
+            let refused = Start::parse(body).unwrap_err();
+            assert_eq!(
+                refused.code,
+                "validation.failed",
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+            assert_eq!(refused.details.unwrap()["field"], "destination");
+        }
+        assert_eq!(
+            Start::parse(br#"{"node": "dev"}"#).unwrap_err().code,
+            "validation_failed"
+        );
+    }
+
+    #[test]
+    fn a_destination_belongs_to_an_interactive_web_task_and_never_switches() {
+        let binding = TaskInstance {
+            name: "task-1-a".into(),
+            instance_id: None,
+            requested: false,
+            waiting: None,
+            start_policy: None,
+            host: None,
+            slot_held: false,
+            placement: Some(Placement {
+                node: "dev".into(),
+                source: 7,
+            }),
+        };
+        let web = Target::Linux { interactive: true };
+        assert!(check_destination(&web, Some(&binding), Some("dev")).is_ok());
+        assert!(check_destination(&web, Some(&binding), None).is_ok());
+        let conflict = check_destination(&web, Some(&binding), Some("other")).unwrap_err();
+        assert_eq!(
+            (conflict.status, conflict.code),
+            (409, "tasks.destination_conflict")
+        );
+        assert_eq!(conflict.details.unwrap()["node"], "dev");
+        for target in [
+            Target::Linux { interactive: false },
+            Target::Mac(crate::runner::Runner {
+                node: "nick".into(),
+                vm_template: "nick-vm".into(),
+            }),
+        ] {
+            let refused = check_destination(&target, None, Some("dev")).unwrap_err();
+            assert_eq!((refused.status, refused.code), (422, "validation.failed"));
+        }
+    }
 
     #[test]
     fn a_waiting_start_keeps_only_a_requested_policy() {

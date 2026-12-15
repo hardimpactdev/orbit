@@ -4,7 +4,6 @@ sequenceDiagram
   %% not built yet: closing the task's open pull request on GitHub, and withdrawing it from the merge queue, before the Instance is destroyed; today `task:cancel` leaves the pull request open, and Factory's merge queue then treats it as outside any task
   %% not built yet: the refusal of a task whose recorded merge (`merged_at`) awaits cleanup (`409 tasks.not_cancellable`); today such a task can be cancelled
   %% not built yet: the same teardown runs when the task's pull request closes without merging (see `task/publish-and-merge`)
-  %% not built yet: the private preview of an interactive Linux web task and its recorded placement (see `task/start`)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue

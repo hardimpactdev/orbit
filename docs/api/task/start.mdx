@@ -7,10 +7,6 @@ description: "Start a task by kicking off tasks.provision and the Conn Server ev
 
 Start a `todo` task, or retry the publication of an approved task. The Gateway admits an Operation and returns HTTP `202 Accepted` with `poll_after_seconds`.
 
-<Note>
-Interactive tasks on Linux with a private preview are being built. Until then, an interactive task needs a macOS runner (`422 tasks.macos_runner_required`), `task:start` takes no `destination`, and `interactive.preview` is absent.
-</Note>
-
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
 ```

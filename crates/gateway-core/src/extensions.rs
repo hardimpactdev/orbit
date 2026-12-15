@@ -100,8 +100,8 @@ static ADMISSION_SIGNALS: LazyLock<tokio::sync::watch::Sender<usize>> =
     LazyLock::new(|| tokio::sync::watch::Sender::new(0));
 
 /// Sends the typed copy-admission signal for Instance `instance` once the caller's transaction commits (now, outside
-/// one). Call it wherever a change to a Project's default may reopen copy admission: its create or deploy ended, its
-/// automatic deployment's public tick result changed, or its automatic deployment policy changed. A non-default
+/// one). Call it wherever a change to a Project's default may reopen copy admission: its create, deploy or replica
+/// refresh ended, its automatic deployment's public tick result changed, or its automatic deployment policy changed. A non-default
 /// Instance sends nothing. Extensions recheck admission themselves; the signal never admits a copy.
 pub async fn copy_admission_may_reopen(instance: i64) -> crate::db::Result<()> {
     laravel::db::after_commit(move || async move {

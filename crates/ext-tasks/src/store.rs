@@ -441,6 +441,15 @@ pub(crate) struct TaskInstance {
     pub host: Option<String>,
     /// Whether the task's Instance holds one of the host's slots.
     pub slot_held: bool,
+    /// An interactive Linux task's placement, recorded by its first start: every retry asks for the same one.
+    pub placement: Option<Placement>,
+}
+
+/// The Linux node an interactive task's copy runs on and the source default it clones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Placement {
+    pub node: String,
+    pub source: i64,
 }
 
 /// Why a requested start waits, and since when.
@@ -454,7 +463,8 @@ pub(crate) struct Waiting {
 pub(crate) async fn task_instance(task: i64) -> Result<Option<TaskInstance>> {
     sql(
         "SELECT name, instance_id, waiting_code, waiting_message, waiting_since, start_policy,
-            start_requested_at IS NOT NULL AS requested, host, slot_taken_at IS NOT NULL AS slot_held
+            start_requested_at IS NOT NULL AS requested, host, slot_taken_at IS NOT NULL AS slot_held,
+            destination_node, source_instance_id
          FROM task_instances WHERE task_id = ?1",
     )?
     .bind(task)
@@ -478,9 +488,27 @@ pub(crate) async fn task_instance(task: i64) -> Result<Option<TaskInstance>> {
             requested: r.try_get::<i64>(6)? != 0,
             host: r.try_get(7)?,
             slot_held: r.try_get::<i64>(8)? != 0,
+            placement: match (r.try_get::<Option<String>>(9)?, r.try_get::<Option<i64>>(10)?) {
+                (Some(node), Some(source)) => Some(Placement { node, source }),
+                _ => None,
+            },
         })
     })
     .transpose()
+}
+
+/// Records an interactive Linux task's placement once, with its reservation: a recorded placement is never replaced.
+pub(crate) async fn record_placement(task: i64, placement: &Placement) -> Result<()> {
+    sql(
+        "UPDATE task_instances SET destination_node = ?2, source_instance_id = ?3
+         WHERE task_id = ?1 AND destination_node IS NULL",
+    )?
+    .bind(task)
+    .bind(&placement.node)
+    .bind(placement.source)
+    .statement()
+    .await?;
+    Ok(())
 }
 
 pub(crate) async fn reserve_instance(task: i64, name: &str) -> Result<()> {
