@@ -47,18 +47,44 @@ done
 [[ -f "$from/sdk-host/index.mjs" ]] || fail "no sdk-host/index.mjs in $from"
 [[ -f "$icon_icns" ]] || fail "no icon at $icon_icns"
 
-version="$("$from/conn-server" --version | awk '{print $2}')"
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || fail "unexpected --version output: $version"
+version="$("$from/conn-server" --version | awk 'NR == 1 {print $2}')"
+if ((unsigned)); then
+  semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+  (( ${#version} <= 64 )) && [[ "$version" =~ $semver_re ]] \
+    || fail "--unsigned requires a valid semantic version (1..64 chars, no +build metadata), not $version"
+  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] \
+    || fail "--unsigned requires --commit with a full 40-character lowercase hex git SHA"
+  umask 022
+else
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || fail "unexpected --version output: $version"
+  [[ -z "$commit" || "$commit" =~ ^[0-9a-f]{7,40}$ ]] || fail "--commit must be a hex git SHA, not $commit"
+fi
 build="${build:-${version%%[-+]*}}"
 # CFBundleVersion must parse as a build number (CFBundleGetVersionNumber), so no SHA in it.
 [[ "$build" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || fail "--build must be one to three dot-separated integers, not $build"
-[[ -z "$commit" || "$commit" =~ ^[0-9a-f]{7,40}$ ]] || fail "--commit must be a hex git SHA, not $commit"
 
-work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+work="$(mktemp -d)"
+tmp_out=""
+cleanup() {
+  if [[ -n "$tmp_out" && -e "$tmp_out" ]]; then
+    chmod -R u+w "$tmp_out" 2>/dev/null || true
+    rm -rf "$tmp_out"
+  fi
+  if [[ -n "$work" && -e "$work" ]]; then
+    chmod -R u+w "$work" 2>/dev/null || true
+    rm -rf "$work"
+  fi
+}
+trap cleanup EXIT
 app="$work/$NAME.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-ditto "$from/conn-server" "$app/Contents/MacOS/conn-server"
-ditto "$from/sdk-host" "$app/Contents/Resources/sdk-host"
+if ((unsigned)); then
+  ditto --norsrc --noextattr --noacl "$from/conn-server" "$app/Contents/MacOS/conn-server"
+  ditto --norsrc --noextattr --noacl "$from/sdk-host" "$app/Contents/Resources/sdk-host"
+else
+  ditto "$from/conn-server" "$app/Contents/MacOS/conn-server"
+  ditto "$from/sdk-host" "$app/Contents/Resources/sdk-host"
+fi
 
 cp "$icon_icns" "$app/Contents/Resources/AppIcon.icns"
 
@@ -110,9 +136,180 @@ PY
 
 # Signing the bundle signs its main executable with the bundle id and seals Resources.
 if ((unsigned)); then
+  # Enforce macos.app_sign bundle containment, metadata, resource-type, and executable policy
+  # before normalizing safe Unix modes on verified non-executable resources. Never strips +x
+  # from real executable content (native binaries, shared libraries, or scripts) to conceal it.
+  stage_check_unsigned() {
+    /usr/bin/python3 -I - "$1" "$BUNDLE_ID" "$version" "$commit" <<'PY'
+import os, plistlib, stat, struct, sys
+
+app_root = sys.argv[1]
+want_bundle_id, want_version, want_commit = sys.argv[2], sys.argv[3], sys.argv[4]
+
+FORBIDDEN_BUNDLE_SUFFIXES = (
+    ".app", ".xpc", ".framework", ".appex", ".plugin", ".kext", ".qlgenerator", ".mdimporter",
+)
+FORBIDDEN_NATIVE_SUFFIXES = (".dylib", ".so", ".node", ".exe", ".dll")
+FORBIDDEN_EXEC_SCRIPT_SUFFIXES = (
+    ".sh", ".bash", ".zsh", ".csh", ".ksh", ".command", ".tool", ".py", ".rb", ".pl", ".bat", ".cmd",
+)
+REQUIRED_FILES = (
+    "Contents/Info.plist",
+    "Contents/MacOS/conn-server",
+    "Contents/Resources/AppIcon.icns",
+    "Contents/Resources/sdk-host/index.mjs",
+)
+
+def fail(msg):
+    sys.stderr.write(f"macos-app: {msg}\n")
+    sys.exit(1)
+
+def is_arm64_macho(hdr):
+    return len(hdr) >= 8 and struct.unpack_from("<II", hdr, 0) == (0xFEEDFACF, 0x0100000C)
+
+def is_macho_header(hdr):
+    if len(hdr) < 4:
+        return False
+    magic = struct.unpack_from(">I", hdr, 0)[0]
+    if magic in (0xFEEDFACE, 0xCEFAEDFE, 0xFEEDFACF, 0xCFFAEDFE, 0xCAFEBABF, 0xBFBAFECA):
+        return True
+    if magic == 0xCAFEBABE and len(hdr) >= 8:
+        return 1 <= struct.unpack_from(">I", hdr, 4)[0] <= 32
+    if magic == 0xBEBAFECA and len(hdr) >= 8:
+        return 1 <= struct.unpack_from("<I", hdr, 4)[0] <= 32
+    return False
+
+def is_pe_executable(f, hdr):
+    if len(hdr) < 64 or hdr[:2] != b"MZ":
+        return False
+    pe_offset = struct.unpack_from("<I", hdr, 60)[0]
+    if pe_offset + 4 <= len(hdr):
+        return hdr[pe_offset : pe_offset + 4] == b"PE\x00\x00"
+    f.seek(pe_offset)
+    return f.read(4) == b"PE\x00\x00"
+
+def is_disallowed_nested_bundle(rel):
+    last = rel.rsplit("/", 1)[-1].lower()
+    if any(last.endswith(ext) for ext in FORBIDDEN_BUNDLE_SUFFIXES):
+        return True
+    return last.endswith(".bundle") and not rel.startswith("Contents/Resources/")
+
+root_st = os.lstat(app_root)
+if not stat.S_ISDIR(root_st.st_mode):
+    fail("staged bundle root is not a real directory")
+
+seen_lower = set()
+dirs = [app_root]
+non_exec_files = []
+files_seen = set()
+macos_children = []
+
+def walk(dir_bytes, rel_prefix):
+    for name_bytes in sorted(os.listdir(dir_bytes)):
+        try:
+            name = name_bytes.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            fail(f"non-UTF-8 filename in unsigned bundle under {rel_prefix or '.'}")
+        if name in ("__MACOSX", ".DS_Store") or name.startswith("._"):
+            fail(f"disallowed metadata entry in unsigned bundle: {rel_prefix + '/' if rel_prefix else ''}{name}")
+        if any(ord(ch) <= 0x1F or ord(ch) == 0x7F or ch in ("/", "\\") for ch in name):
+            fail(f"unsafe filename in unsigned bundle: {name!r}")
+        rel = f"{rel_prefix}/{name}" if rel_prefix else name
+        lower = rel.lower()
+        if lower in seen_lower:
+            fail(f"case-colliding entry in unsigned bundle: {rel}")
+        seen_lower.add(lower)
+        if rel == "Contents/_CodeSignature" or rel.startswith("Contents/_CodeSignature/"):
+            fail(f"unsigned bundle must not contain signature metadata: {rel}")
+
+        full_bytes = os.path.join(dir_bytes, name_bytes)
+        st = os.lstat(full_bytes)
+        mode = stat.S_IMODE(st.st_mode)
+        if stat.S_ISLNK(st.st_mode):
+            fail(f"symlinks are not permitted in unsigned bundle: {rel}")
+        if stat.S_ISDIR(st.st_mode):
+            if is_disallowed_nested_bundle(rel):
+                fail(f"disallowed nested bundle directory in unsigned bundle: {rel}")
+            dirs.append(full_bytes)
+            walk(full_bytes, rel)
+        elif stat.S_ISREG(st.st_mode):
+            files_seen.add(rel)
+            if rel_prefix == "Contents/MacOS":
+                macos_children.append(name)
+            try:
+                f = open(full_bytes, "rb")
+            except OSError as err:
+                fail(f"cannot read {rel}: {err}")
+            with f:
+                hdr = f.read(4096)
+                if rel == "Contents/MacOS/conn-server":
+                    if not is_arm64_macho(hdr):
+                        fail("Contents/MacOS/conn-server is not a thin arm64 Mach-O binary")
+                else:
+                    if rel.startswith("Contents/MacOS/"):
+                        fail(f"unexpected file in Contents/MacOS: {rel}")
+                    if is_macho_header(hdr):
+                        fail(f"unexpected Mach-O binary outside signing policy: {rel}")
+                    if hdr[:4] == b"\x7fELF":
+                        fail(f"unexpected ELF binary outside signing policy: {rel}")
+                    if is_pe_executable(f, hdr):
+                        fail(f"unexpected PE binary outside signing policy: {rel}")
+                    if any(lower.endswith(ext) for ext in FORBIDDEN_NATIVE_SUFFIXES):
+                        fail(f"unexpected native binary or shared library outside signing policy: {rel}")
+                    if hdr[:2] == b"#!":
+                        fail(f"unexpected executable script (#!) outside signing policy: {rel}")
+                    if (mode & 0o111) and any(lower.endswith(ext) for ext in FORBIDDEN_EXEC_SCRIPT_SUFFIXES):
+                        fail(f"unexpected executable script outside signing policy: {rel}")
+                    non_exec_files.append(full_bytes)
+        else:
+            fail(f"unsupported special file in unsigned bundle: {rel}")
+
+walk(os.fsencode(app_root), "")
+
+for required in REQUIRED_FILES:
+    if required not in files_seen:
+        fail(f"required file missing from unsigned bundle: {required}")
+if macos_children != ["conn-server"]:
+    fail(f"unexpected Contents/MacOS entries: {macos_children}")
+
+plist_path = os.path.join(app_root, "Contents/Info.plist")
+try:
+    with open(plist_path, "rb") as f:
+        info = plistlib.loads(f.read())
+except Exception as err:
+    fail(f"invalid Contents/Info.plist: {err}")
+
+expect = {
+    "CFBundleIdentifier": want_bundle_id,
+    "CFBundleExecutable": "conn-server",
+    "CFBundlePackageType": "APPL",
+    "CFBundleShortVersionString": want_version,
+    "ConnServerCommit": want_commit,
+    "LSUIElement": True,
+}
+for key, want in expect.items():
+    if info.get(key) != want:
+        fail(f"Info.plist {key} is {info.get(key)!r}, expected {want!r}")
+
+# Normalize Unix modes only after every content and policy check passed.
+for d in dirs:
+    os.chmod(d, 0o755)
+os.chmod(os.path.join(app_root, "Contents/MacOS/conn-server"), 0o755)
+for f in non_exec_files:
+    os.chmod(f, 0o644)
+PY
+  }
+
+  stage_check_unsigned "$app"
   mkdir -p "$out"
+  tmp_out="$out/.$NAME.app.tmp.$$"
+  rm -rf "$tmp_out"
+  ditto --norsrc --noextattr --noacl "$app" "$tmp_out"
+  # Re-verify and clear any special mode bits (such as setgid) inherited from $out.
+  stage_check_unsigned "$tmp_out"
   rm -rf "${out:?}/$NAME.app"
-  ditto --norsrc --noextattr --noacl "$app" "$out/$NAME.app"
+  mv "$tmp_out" "$out/$NAME.app"
+  tmp_out=""
   echo "$out/$NAME.app"
   exit 0
 fi
