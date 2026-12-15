@@ -51,7 +51,9 @@ use guest::{HostSource, VmGuest};
 pub(crate) use lifecycle::ModelFiles;
 use lifecycle::{Host, Services};
 use ports::{MIN_PORT, Ports, Reservation};
-pub(crate) use route::{Routes, tunnel_admit};
+pub(crate) use route::Routes;
+#[cfg(target_os = "macos")]
+pub(crate) use route::tunnel_admit;
 use system::SystemHost;
 
 /// What the Conn relay needs of this Mac's guests, and the workspace it finds in them.
