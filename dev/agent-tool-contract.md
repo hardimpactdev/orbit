@@ -55,11 +55,16 @@ The Tool:
    `<prefix>-agent-install.service`, running the previous version's binary (`orbit-agent agent-install-swap <plan>`). The
    swap restarts the agent; an order that comes back after the restart gets the journal's answer, never a second swap.
 5. The swap flips `current` with one rename, restarts `<agent unit>`, and waits up to 30 s for the unit's main process to
-   run the new binary and publish a heartbeat, then 5 s more in which that process must stay active. Then it restarts the
-   agent unit in every running container of `<prefix>-instances` that mounts the agent folder read-only (when the agent
-   runs there).
-6. On any failure it flips `current` back, restarts the agent and the container agents on the previous version, and
-   records `rolled_back` (or `rollback_failed` when the previous version does not come back either).
+   run the new binary and publish a heartbeat, then 5 s more in which that process must stay active. On Linux, if the
+   managed sibling egress proxy `<prefix>-proxy.service` was already running and needs the new binary, the swap restarts
+   it and waits up to 15 s for its main process to run the new binary and accept TCP connections on its `--listen`
+   address, then 2 s more of active/listener stability. An inactive, missing, or unrelated proxy service is never
+   enabled, started, or restarted.
+6. On any failure it flips `current` back, restores the previous agent (and restores `<prefix>-proxy.service` if it was
+   restarted), and records `rolled_back` (or `rollback_failed` when the previous version does not come back cleanly).
+   Superseded version folders are pruned only after a verified install and before recording `installed`, keeping
+   `current`, `previous`, and every version referenced by a running executable (failing closed if the process table is
+   unreadable).
 
 ## Heartbeat fields
 
@@ -79,7 +84,7 @@ Older agents send none of these; the fields default to `null`.
   it off with `tool.core`; the agent refuses `tool.remove` too.
 - Send the Tool in `tool.install`, `tool.update` or `tool.converge`. On `outcome: unchanged` the node is done. On
   `status: swapping`, keep `install_id` and wait for a heartbeat whose `install.id` is that id and whose outcome is not
-  `swapping` (allow about 60 s: up to 35 s of checks, and a rollback's 35 s more).
+  `swapping` (allow up to 120 s: forward agent + managed proxy checks, rollback checks, and a heartbeat interval).
   - `installed` with `runtime_version == desired_version`: done.
   - `rolled_back`: fail the node with `install.error`'s code. The previous version runs.
   - `rollback_failed`, or no such heartbeat in time: fail the node and alert; the node needs a person.
@@ -104,7 +109,7 @@ Older agents send none of these; the fields default to `null`.
 | `tool.agent_version_conflict` | The running version has another digest. |
 | `tool.agent_update_busy` | A swap runs on this node. |
 | `tool.agent_replace_failed` | A file step of the build or the flip failed. |
-| `tool.agent_health_check_failed` | (in `install.error`) The new agent did not come up, or a container agent did not restart. |
+| `tool.agent_health_check_failed` | (in `install.error`) The new agent or a previously running managed proxy did not come up and verify ready. |
 | `tool.agent_rollback_failed` | (in `install.error`) The previous version did not come back either. |
 | `tool.agent_swap_start_failed` | (in `install.error`) The swap unit did not start; the previous version runs. |
 

@@ -39,11 +39,11 @@ sequenceDiagram
       %%> What it does:
       %%> - Linux runs the agent under systemd; macOS runs it under launchd from the same runtime folder
       A-->>GW: Publish receipt<br/>status: swapping · install_id
-      Note over N: Swap the agent<br/>flip current · cycle agent
-      %%> The new agent must publish a heartbeat within 30 s and stay active 5 s more; on failure the swap flips `current` back.
+      Note over N: Swap the agent<br/>flip current · cycle agent · refresh proxy
+      %%> The new agent must publish a heartbeat within 30 s and stay active 5 s more; on Linux, an already-running managed `<prefix>-proxy.service` that needs the new binary is restarted and verified for active executable and TCP listener readiness (up to 15 s plus 2 s stability). On any failure the swap flips `current` back and restores the previous version.
       N-->>GW: Heartbeat<br/>install.id · outcome · runtime_version
       %%> What it does:
-      %%> - the Gateway waits up to 80 s for the heartbeat that reports this swap
+      %%> - the Gateway waits up to 120 s for the heartbeat that reports this swap
       %%> - `installed` at the desired version succeeds; `rolled_back`, `rollback_failed`, a wrong version or no heartbeat fails
     end
     alt update succeeds

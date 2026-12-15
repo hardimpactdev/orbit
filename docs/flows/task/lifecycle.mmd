@@ -19,7 +19,7 @@ sequenceDiagram
   participant GH as GitHub<br/>pull request · webhooks
   C->>G: task:create<br/>POST /api/v1/tasks
   %%> Request:
-  %%> - a body with `project_id`, `title`, `brief`, and either the task's own `deliverables` or a list of `subtasks`; `status` is `backlog` (the default) or `todo`
+  %%> - a body with `project_id`, `title`, `brief`, optional `mode` (`automated` default or `interactive`), optional `runner`, and either the task's own `deliverables` or a list of `subtasks` (`automated` only); `status` is `backlog` (the default) or `todo`
   %%> - MCP: `tools/call` `task-create`
   Note over G: Check the task<br/>Project · GitHub App · todo contract
   %%> Checks:
@@ -73,6 +73,14 @@ sequenceDiagram
   %%> - a start that must wait (the default is refreshing, or the macOS host has no free VM slot) keeps the task in `todo` with `start_waiting` and resumes on its own
   I-->>G: Instance active
   G->>D: Apply the model guard and mark running<br/>instance_id · started_at
+  opt interactive task (mode: interactive)
+    loop user-directed edit turns on the same guest and agent
+      G->>I: Interactive implementer turn<br/>task:start first turn · task:turn follow-ups · see task/turn
+      I-->>G: Turn finished<br/>interactive idle · optional delivery receipt · no early check or review
+    end
+    C->>G: task:finish<br/>tasks.finish · see task/finish
+    G->>D: Lock candidate commit and enter checking<br/>once only · refuses busy or unanswered turns
+  end
   loop each subtask in position order, or the task's own deliverables
     G->>I: Implementer agent turn<br/>running
     I-->>G: Delivery receipt<br/>candidate commit

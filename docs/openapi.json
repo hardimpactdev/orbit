@@ -20007,6 +20007,18 @@
             }
           },
           {
+            "name": "mode",
+            "in": "query",
+            "description": "Filter by task execution mode.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "automated",
+                "interactive"
+              ]
+            }
+          },
+          {
             "name": "needs_attention",
             "in": "query",
             "description": "Use true for tasks that need attention or false for tasks that do not.",
@@ -20188,6 +20200,18 @@
                       }
                     ],
                     "description": "A macOS runner for this task, checked when it is set (`422 validation.failed`). Omit or send null to use the Project's `task_runner`."
+                  },
+                  "mode": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "automated",
+                      "interactive",
+                      null
+                    ],
+                    "description": "Execution mode for a top-level task. Defaults to automated; interactive requires a macOS runner at start and takes its own deliverables without subtasks."
                   }
                 },
                 "additionalProperties": false,
@@ -20653,7 +20677,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. While the Project's default is creating, refreshing, failed or catching up, the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting`, and the Gateway resumes it with the same reserved Instance name when copy admission may have reopened (the default's create or deploy ended, its automatic deployment's tick result changed, or its automatic deployment policy changed), also after a Gateway restart. Any other failure ends the wait and is not retried. A task whose runner is a macOS node takes one of the node's VM slots (`max_concurrent_vms`, default `2`); with none free, or with starts queued ahead, it waits in the node's first-in, first-out queue with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A task that ends or is cancelled and whose VM is gone, a failed clone, or a higher cap starts the oldest queued start, never a timer; a host that refuses the VM at its own limit puts the start back at its original place.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. While the Project's default is creating, refreshing, failed or catching up, the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting`, and the Gateway resumes it with the same reserved Instance name when copy admission may have reopened (the default's create or deploy ended, its automatic deployment's tick result changed, or its automatic deployment policy changed), also after a Gateway restart. Any other failure ends the wait and is not retried. A task whose runner is a macOS node takes one of the node's VM slots (`max_concurrent_vms`, default `2`); with none free, or with starts queued ahead, it waits in the node's first-in, first-out queue with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A task that ends or is cancelled and whose VM is gone, a failed clone, or a higher cap starts the oldest queued start, never a timer; a host that refuses the VM at its own limit puts the start back at its original place. An interactive task (`mode: interactive`) requires a macOS runner (`422 tasks.macos_runner_required`) and never falls back to a Linux Instance; when its first turn completes, it pauses in interactive idle until `task:turn` or `task:finish`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -20729,6 +20753,166 @@
           },
           "503": {
             "description": "The task's macOS runner node is offline (`node.unavailable`; `details.node` names it). Nothing was reserved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{task}/turns": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "task-turn",
+        "summary": "Send an interactive follow-up turn",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Sends a user-directed follow-up edit prompt to an active interactive task, reusing the same macOS guest Instance and Conn agent thread in `/srv/workspace`. Does not trigger check, review, publication, or cleanup when the turn ends. Refuses active turns (`409 tasks.turn_in_progress`), unanswered input or approval waits (`409 tasks.awaiting_input`), or tasks that are already finishing (`409 tasks.already_finishing`). Pass `request_id` (UUID) or `Idempotency-Key` for safe retries after disconnects or lost replies.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "prompt"
+                ],
+                "properties": {
+                  "prompt": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 16000,
+                    "description": "Explicit edit instruction for the next interactive turn. Never send private conversation history."
+                  },
+                  "request_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "format": "uuid",
+                    "description": "Optional non-nil UUID for duplicate-safe retries across disconnects or restarts."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `tasks.turn` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Tasks is disabled, the task is not interactive, is not running, is already finishing, is waiting for input/approval (`tasks.awaiting_input`), has an active turn (`tasks.turn_in_progress`), has an unacknowledged dispatch that must be reconciled first (`tasks.dispatch_unacknowledged`), or reuses a request_id with a different prompt (`tasks.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID, prompt, or `request_id` (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{task}/finish": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "task-finish",
+        "summary": "Finish an interactive task",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Hands the latest verified delivery receipt candidate of an idle interactive task to the normal guarded Project check (`tasks.check`), independent reviewer, and publication flow once. Refuses busy turns (`409 tasks.turn_in_progress`), unanswered questions or approvals (`409 tasks.awaiting_input`), failed turns (`409 tasks.turn_failed`), or idle turns with no valid delivery receipt (`409 tasks.candidate_missing`). Safe to repeat after disconnects or restarts: confirms an in-progress finish or resumes an interrupted check without starting a second check or review.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the `tasks.finish` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Tasks is disabled, the task is not interactive or finishable, has an unacknowledged dispatch (`tasks.dispatch_unacknowledged`), has an active turn (`tasks.turn_in_progress`), is waiting for input/approval (`tasks.awaiting_input`), failed on its latest turn (`tasks.turn_failed`), has no delivery receipt ready (`tasks.candidate_missing`), or has no active Instance.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID (`validation_failed`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -21033,6 +21217,14 @@
                       }
                     ],
                     "description": "Changes the task's own macOS runner in backlog or todo (`409 tasks.runner_locked` after that). null clears it so the Project's `task_runner` applies."
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "automated",
+                      "interactive"
+                    ],
+                    "description": "Changes a backlog task execution mode (`409 tasks.not_in_backlog` after backlog). An interactive task cannot have subtasks."
                   }
                 },
                 "additionalProperties": false,
@@ -29297,6 +29489,25 @@
             ],
             "description": "The macOS runner the task starts on: the task's own, else its Project's `task_runner`; null starts a Linux Instance as before."
           },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "automated",
+              "interactive"
+            ],
+            "description": "Task execution mode. Defaults to automated; interactive enables user-directed follow-up turns on a macOS runner until explicit task:finish."
+          },
+          "interactive": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskInteractiveState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Durable interactive state for interactive tasks; null for automated tasks."
+          },
           "hub": {
             "type": "object",
             "required": [
@@ -30083,6 +30294,117 @@
             "items": {
               "$ref": "#/components/schemas/ProjectTaskInsights"
             }
+          }
+        }
+      },
+      "TaskInteractiveState": {
+        "type": "object",
+        "required": [
+          "phase",
+          "turns",
+          "candidate_commit",
+          "ready_to_finish",
+          "pending_request_id",
+          "last_run_id",
+          "agent"
+        ],
+        "properties": {
+          "phase": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "working",
+              "waiting_for_input",
+              "awaiting_approval",
+              "dispatch_failed",
+              "turn_failed",
+              "idle",
+              "finishing",
+              "ended"
+            ],
+            "description": "Current durable phase of an interactive task."
+          },
+          "turns": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Completed interactive turns before Finish."
+          },
+          "candidate_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "Latest valid delivery receipt commit ready for Finish, or the commit handed to Finish."
+          },
+          "ready_to_finish": {
+            "type": "boolean",
+            "description": "True when the interactive task is idle with a valid delivery candidate and no attention flag."
+          },
+          "pending_request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "UUID of an unacknowledged turn dispatch waiting to be reconciled with Conn; null once acknowledged or idle."
+          },
+          "last_run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The latest observed Conn run ID for an interactive turn."
+          },
+          "agent": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "id",
+              "state",
+              "environment_id",
+              "thread_id",
+              "link"
+            ],
+            "properties": {
+              "id": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "idle",
+                  "working",
+                  "asking_for_input",
+                  "awaiting_approval",
+                  "done",
+                  "failed",
+                  "stopped"
+                ]
+              },
+              "environment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "thread_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "link": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "description": "The single interactive implementer agent binding; omits prompt and conversation history."
           }
         }
       }

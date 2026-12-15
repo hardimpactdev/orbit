@@ -66,7 +66,7 @@ Tools are wired into converge. The Tool family's records (`db::tools`, `docs/api
 1. `converge::desired(node, tools)` builds `Desired::tools` from the node's Tool records: for each Tool `desired_tool` gives the comparison fields (`manager`, `package`, `desired_version`) and the plan carries `{"id", "manager"}`. `node:converge` with `roles` leaves Tools out (`Target::tools`).
 2. For the Tools that differ, the job loads the records and calls `operations::tools::converge_tools`, which builds the `tool.converge` params (`converge_params`: each Tool's input, and the repositories they use first, with their login and owned packages), marks each Tool `installing` or `updating`, and records each Tool's result.
 3. The observer reports `release` and `agent` next to `apt` (section 1), so `met_by` compares all three managers unchanged.
-4. The agent Tool answers a version change with `status: swapping` and an `install_id`. `converge_tools` waits for the presence put that reports that swap (`operations::tools::wait_for_swap`, up to 80 s; see `dev/agent-tool-contract.md`).
+4. The agent Tool answers a version change with `status: swapping` and an `install_id`. `converge_tools` waits for the presence put that reports that swap (`operations::tools::wait_for_swap`, up to 120 s; see `dev/agent-tool-contract.md`).
 5. Agent canary: see section 3. A node's agent change counts when its plan has a Tool with manager `agent`.
 6. `tool:converge` (`POST /nodes/{node}/tools/converge`) sends the chosen Tools without comparing; `node:converge` sends only those that differ.
 

@@ -1,0 +1,40 @@
+sequenceDiagram
+  %% command: task:finish
+  %% kind: tasks.finish
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane I icon=server pill=instance tone=amber
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>task records
+  participant I as Task Instance<br/>tasks.check · reviewer
+  C->>G: task:finish<br/>POST /api/v1/tasks/{task}/finish
+  %%> Request:
+  %%> - `POST /api/v1/tasks/{task}/finish` with optional `Idempotency-Key`
+  %%> - MCP: `tools/call` `task-finish` with `{ "task": <id> }`
+  Note over G: Authenticate and check finish readiness<br/>switch · interactive · idle · candidate · task lock
+  %%> Checks:
+  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`)
+  %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), uses `mode: interactive` (`409 tasks.not_interactive`), and is not in `backlog`, `todo`, `failed` or `cancelled` (`409 tasks.not_finishable`)
+  %%> - no other start, turn, finish, cancel or complete holds the task (`409 extension.busy`)
+  %%> - before finish: refuses an unacknowledged dispatch (`409 tasks.dispatch_unacknowledged`), an unanswered question or approval (`409 tasks.awaiting_input`), an active turn (`409 tasks.turn_in_progress`), a failed turn (`409 tasks.turn_failed`), or an idle turn without a valid delivery receipt (`409 tasks.candidate_missing`)
+  alt refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
+  else admitted
+    G-->>C: 202 Accepted<br/>tasks.finish
+    alt already finishing or finished
+      G->>D: Read existing finish state<br/>finished_commit · checking · reviewing · approved
+      %%> What it does:
+      %%> - if the check was committed before a restart without a running `tasks.check` Operation, starts `tasks.check` once for that commit
+      %%> - otherwise never starts a second check, review or publication
+      G-->>C: Operation succeeded<br/>already_finishing true · candidate_commit
+    else idle with one valid delivery candidate
+      G->>D: Transition permanently to checking<br/>finished_commit · Step Checking · agent done · task.updated
+      G->>I: Start guarded Project check<br/>tasks.check on candidate_commit
+      %%> What it does:
+      %%> - verifies the clean checkout at `candidate_commit`, runs `task_check`, then hands the checked commit to an independent reviewer agent and the existing pull request and merge policy
+      G-->>C: Operation succeeded<br/>task_id · candidate_commit · check_operation_id · already_finishing false
+    end
+  end

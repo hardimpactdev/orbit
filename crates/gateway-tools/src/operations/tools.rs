@@ -33,9 +33,10 @@ pub use orbit_gateway_core::operations::kinds::tools::INSTALL;
 pub use orbit_gateway_core::operations::kinds::tools::REMOVE;
 pub use orbit_gateway_core::operations::kinds::tools::UPDATE;
 
-/// How long a job waits for the heartbeat that reports an agent swap: up to 35 s of checks, a
-/// rollback's 35 s more, and a heartbeat interval.
-pub const SWAP_WAIT: Duration = Duration::from_secs(80);
+/// How long a job waits for the heartbeat that reports an agent swap: forward agent + managed
+/// proxy checks (up to 35 s + 17 s), rollback checks (up to 17 s + 35 s), and a heartbeat
+/// interval plus margin.
+pub const SWAP_WAIT: Duration = Duration::from_secs(120);
 
 /// Fails with `tool.node_offline` unless the node is known and online.
 async fn require_online(state: &AppState, node: &str) -> Result<(), JobError> {
