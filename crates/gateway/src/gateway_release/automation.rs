@@ -13,6 +13,7 @@ use tokio::{
 use uuid::Uuid;
 
 use super::macos_signing::auto as macos_auto;
+use super::macos_signing::chromium as chromium_auto;
 use super::polar as polar_auto;
 use super::records::{self, Admission, Record, Trigger};
 use super::{Outcome, agent_assets, release_id};
@@ -551,7 +552,7 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 let watermarks = macos_auto::settled_watermarks(&gateway)
                     .await
                     .unwrap_or_default();
-                let inspection = github::retry_webhook_read(
+                let station_tech_outcome = match github::retry_webhook_read(
                     || async {
                         time::timeout(
                             CHECK_TIMEOUT,
@@ -564,20 +565,59 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     },
                     retry,
                 )
-                .await;
-                let inspection = match inspection {
-                    Ok(inspection) => inspection,
+                .await
+                {
+                    Ok(inspection) => match macos_auto::reconcile(
+                        &gateway,
+                        release.settings.database_path(),
+                        target_agent_sha.as_deref(),
+                        &inspection,
+                        SigningTimeouts::default(),
+                        || async {
+                            let current = release
+                                .settings
+                                .current()
+                                .ok()
+                                .map(|version| version.commit);
+                            gate.open(current.as_deref()).await
+                        },
+                        |candidate, staging_dir| {
+                            let source = release.source.clone();
+                            let api = gateway.github_api.clone();
+                            let candidate = candidate.clone();
+                            let staging_dir = staging_dir.to_path_buf();
+                            async move {
+                                source
+                                    .download_signing_artifact_zip(&api, &candidate, &staging_dir)
+                                    .await
+                            }
+                        },
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            tracing::error!(%err, "automatic Station/Technician signing reconcile failed");
+                            macos_auto::ReconcileOutcome::Idle
+                        }
+                    },
                     Err(error) => {
                         tracing::warn!(%error, "could not check CI signing inputs on main");
-                        return Ok(macos_auto::ReconcileOutcome::Idle);
+                        macos_auto::ReconcileOutcome::Idle
                     }
                 };
-                macos_auto::reconcile(
+
+                // Reconcile pinned Chromium (CEF) runtime strictly after Station and Darwin
+                // Technician inside its own error-isolated boundary so Chromium errors never block
+                // Station, Technician, Polar, or main Gateway/fleet releases.
+                let chromium_policy = chromium_auto::compiled_policy();
+                let chromium_outcome = match chromium_auto::reconcile(
                     &gateway,
                     release.settings.database_path(),
                     target_agent_sha.as_deref(),
-                    &inspection,
+                    &chromium_policy,
                     SigningTimeouts::default(),
+                    macos_auto::RecoveryPolicy::default(),
                     || async {
                         let current = release
                             .settings
@@ -586,19 +626,82 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                             .map(|version| version.commit);
                         gate.open(current.as_deref()).await
                     },
-                    |candidate, staging_dir| {
+                    || {
                         let source = release.source.clone();
                         let api = gateway.github_api.clone();
-                        let candidate = candidate.clone();
+                        let policy = chromium_policy.clone();
+                        async move {
+                            github::retry_webhook_read(
+                                || async {
+                                    time::timeout(
+                                        CHECK_TIMEOUT,
+                                        source.inspect_chromium_release(&api, &policy),
+                                    )
+                                    .await
+                                    .unwrap_or(Err(github::GitHubError::Unavailable))
+                                },
+                                retry,
+                            )
+                            .await
+                        }
+                    },
+                    |staging_dir| {
+                        let policy = chromium_policy.clone();
                         let staging_dir = staging_dir.to_path_buf();
                         async move {
+                            github::release::chromium::download_chromium_upstream_tarball(
+                                &policy,
+                                &staging_dir,
+                            )
+                            .await
+                        }
+                    },
+                    || {
+                        let source = release.source.clone();
+                        let api = gateway.github_api.clone();
+                        let policy = chromium_policy.clone();
+                        async move { source.inspect_chromium_release_asset(&api, &policy).await }
+                    },
+                    |source_commit, signed_bytes| {
+                        let source = release.source.clone();
+                        let api = gateway.github_api.clone();
+                        let policy = chromium_policy.clone();
+                        async move {
                             source
-                                .download_signing_artifact_zip(&api, &candidate, &staging_dir)
+                                .publish_chromium_release_asset(
+                                    &api,
+                                    &policy,
+                                    &source_commit,
+                                    signed_bytes,
+                                )
                                 .await
+                        }
+                    },
+                    |expected_sha, expected_bytes| {
+                        let policy = chromium_policy.clone();
+                        async move {
+                            github::release::chromium::verify_public_chromium_download(
+                                &policy,
+                                &expected_sha,
+                                expected_bytes,
+                            )
+                            .await
                         }
                     },
                 )
                 .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        tracing::error!(%err, "automatic Chromium runtime signing reconcile failed");
+                        macos_auto::ReconcileOutcome::Idle
+                    }
+                };
+
+                Ok(merge_reconcile_outcomes(
+                    station_tech_outcome,
+                    chromium_outcome,
+                ))
             },
             async |target_agent_sha, gate| {
                 let inspection = github::retry_webhook_read(
@@ -912,6 +1015,38 @@ where
         }
     };
     Ok(combine_walker_work(signing_work, polar_retry))
+}
+
+fn merge_reconcile_outcomes(
+    first: macos_auto::ReconcileOutcome,
+    second: macos_auto::ReconcileOutcome,
+) -> macos_auto::ReconcileOutcome {
+    use macos_auto::ReconcileOutcome;
+    match (first, second) {
+        (ReconcileOutcome::WaitForMiniSigning, _) | (_, ReconcileOutcome::WaitForMiniSigning) => {
+            ReconcileOutcome::WaitForMiniSigning
+        }
+        (ReconcileOutcome::WaitForMiniNode, _) | (_, ReconcileOutcome::WaitForMiniNode) => {
+            ReconcileOutcome::WaitForMiniNode
+        }
+        (
+            ReconcileOutcome::RetryAfter {
+                deadline: d1,
+                presence: p1,
+            },
+            ReconcileOutcome::RetryAfter { deadline: d2, .. },
+        ) => ReconcileOutcome::RetryAfter {
+            deadline: d1.min(d2),
+            presence: p1,
+        },
+        (ReconcileOutcome::RetryAfter { deadline, presence }, _)
+        | (_, ReconcileOutcome::RetryAfter { deadline, presence }) => {
+            ReconcileOutcome::RetryAfter { deadline, presence }
+        }
+        (ReconcileOutcome::WaitForMiniPresence(p), _)
+        | (_, ReconcileOutcome::WaitForMiniPresence(p)) => ReconcileOutcome::WaitForMiniPresence(p),
+        (ReconcileOutcome::Idle, ReconcileOutcome::Idle) => ReconcileOutcome::Idle,
+    }
 }
 
 fn combine_walker_work(signing_work: Work, polar_retry: Option<Instant>) -> Work {

@@ -1066,6 +1066,7 @@ fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
 }
 
 pub(crate) mod auto;
+pub(crate) mod chromium;
 
 #[cfg(test)]
 mod tests;

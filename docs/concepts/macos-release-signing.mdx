@@ -14,7 +14,7 @@ General release signing stays internal to trusted Hub Rust orchestration only (`
 Every core signing call requires both of the following:
 
 - **Hub control-plane authority.** The caller must resolve to the serving Gateway Node or a Node holding an active `gateway` role, matching its registered canonical WireGuard identity. Ordinary peers, operator devices, CI runners (even with `node_access` grants to the Gateway or `mini`), and `mini` itself are refused by core signing with `403 macos_signing.caller_forbidden`.
-- **An immutable `ApprovedArtifact` binding.** Callers pass either a validated `ApprovedRelease` (`.app` bundle ZIP) or `ApprovedBinaryRelease` (standalone arm64 `orbit-agent` `tar.gz`) naming the closed target, the sole approved repository (`hardimpactdev/orbit`), a 40-character lowercase `source_commit`, a semantic `release_version` for `.app` bundles, and a mandatory `expected_input_sha256` digest of the unsigned archive. Callers cannot pick arbitrary nodes, teams, certificate identities, bundle or binary identifiers, helpers, entitlements, or signing flags.
+- **An immutable `ApprovedArtifact` binding.** Callers pass a validated `ApprovedRelease` (`.app` bundle ZIP), `ApprovedBinaryRelease` (standalone arm64 `orbit-agent` `tar.gz`), or `ApprovedChromiumRelease` (pinned upstream CEF `macosarm64_minimal.tar.bz2`) naming the closed target, the sole approved repository (`hardimpactdev/orbit`), a 40-character lowercase `source_commit`, a semantic `release_version` for `.app` bundles, and a mandatory `expected_input_sha256` digest of the unsigned archive. Callers cannot pick arbitrary nodes, teams, certificate identities, bundle or binary identifiers, helpers, entitlements, or signing flags.
 
 ### Private one-time operator proof route
 
@@ -37,13 +37,28 @@ Policy is compiled statically for team `9SVJ4SYB9B`, certificate class `Develope
 | --- | --- | --- | --- | --- |
 | `AgentStation` | `Conn Server.app` (`ConnServerCommit` plist key) | `com.nckrtl.conn-server` | `.zip` (max 512 MiB) | Operable. Enabled for automatic Hub release signing. |
 | `DarwinTechnician` | Standalone arm64 `orbit-agent` | `dev.hardimpact.orbit-agent` | Single-file ustar `0755` `.tar.gz` (max 256 MiB) | Operable. Enabled for automatic Hub release signing. |
+| `CefFrameworkArm64` | Pinned Chromium (CEF) runtime (`conn-cef-<version>-macosarm64/` with `Chromium Embedded Framework.framework/` and notices) | `org.cef.framework` | Upstream `.tar.bz2` input -> signed `.zip` output (max 256 MiB ZIP, 512 MiB extracted) | Operable. Enabled for automatic Hub signing and dedicated tag publication (`cef-156.0.26-g8ea0c73` / `conn-cef-macos-arm64.zip`). |
 | `Commander` | `Conn GPUI.app` (`OrbitSourceCommit` plist key) | `com.nckrtl.conn` | `.zip` | Refused (`422 macos_signing.policy_violation`) pending CEF proof. |
 
 Commander's on-demand CEF framework is incompatible with hardened runtime under Orbit's no-entitlements signing policy. Orbit keeps the `Commander` (`ConnGpui`) schema intact to preserve unsigned packaging preparation without weakening entitlements or library validation, and refuses release signing execution until its CEF proof settles the policy.
 
 ## Automatic release signing
 
-Automatic Hub signing for Agent Station and Darwin Technician runs inside the existing Gateway release automation loop (`gateway_release::automation`) only when automation is enabled, adopted, unpaused, and idle. It never runs in parallel with a Gateway self-update or a fleet rollout, adds no new background service or feature flag, never publishes public releases, and does not change autoswap behavior. Signing errors are recorded truthfully in `activities` (`gateway:auto-signing:reconcile`) and never pause main Gateway or fleet release automation.
+Automatic Hub signing for Agent Station, Darwin Technician, and the pinned Chromium (CEF) runtime runs inside the existing Gateway release automation loop (`gateway_release::automation`) only when automation is enabled, adopted, unpaused, and idle. It never runs in parallel with a Gateway self-update or a fleet rollout, adds no new background service or feature flag, and does not change autoswap behavior. Station and Darwin Technician are never published publicly and always run first in an isolated step so Chromium failures never block Station, Darwin Technician, Polar, or main Gateway and fleet releases. Signing errors are recorded truthfully in `activities` (`gateway:auto-signing:reconcile` and `gateway:auto-chromium:reconcile`) and never pause main Gateway or fleet release automation.
+
+### Pinned Chromium runtime signing and publication
+
+The standalone Chromium (CEF) runtime is signed once per pinned `(CEF_VERSION, CEF_PLATFORM)` independent of Conn or Orbit application commits:
+
+- **CI authorization marker and pin check.** Automation walks strictly along first-parent `refs/heads/main` history (at most three pages, using `O(log N)` lookup so 2-parent merge-queue merges are selected accurately even when deployed after newer commits, without scanning unrelated commits) to locate the exact first-parent push commit where `conn/apps/gpui/scripts/chromium-pin.json` transitioned to the compiled-in `CEF_*` constants, and verifies a unique successful `'Authorize pinned Chromium runtime'` step strictly after `'Verify every stage'` inside hosted `Required checks` and `Checks verdict` in the latest `(run_id, run_attempt)` of `.github/workflows/ci.yml`.
+- **Direct pinned upstream download and fresh-mini signing.** Before spending a key or downloading upstream, the Hub enforces the same fresh-heartbeat `mini` readiness check as Darwin Technician (`runtime_version` proven on `refs/heads/main` as the marker commit or a safe descendant, matching `confirmed_agent_binary()` when recorded, never relying on `node.version` such as `"0.1.0"`). The Hub downloads the exact pinned `.tar.bz2` directly from the official CEF CDN with zero credentials, verifies `BZh` magic, exact byte length, and constant-time SHA-256, and dispatches `SignOrder::Chromium` (`ApprovedChromiumRelease::new(source_commit)`) under durable key `auto:chromium:<64-char sha256(CEF_VERSION + NUL + CEF_PLATFORM)>`. `mini` runs the embedded `mini_sign_chromium_runtime.py` via root-owned `/Library/Developer/CommandLineTools/usr/bin/python3 -I` (3.9.6) with Library Validation enabled and zero entitlements, producing strictly `conn-cef-<version>-macosarm64/` (`Chromium Embedded Framework.framework/` and `notices/{LICENSE.txt,CREDITS.html,README.txt}`).
+- **Narrow single-repo publication and public verification.** After private retention succeeds, the Hub inspects `CEF_RELEASE_TAG` (`cef-156.0.26-g8ea0c73`) with a read token first. If the single asset (`conn-cef-macos-arm64.zip`, no `.sha256` sidecar) is missing (including crash recovery after signing already settled), the Hub loads and verifies the retained signed ZIP without re-signing on `mini`, mints a separate single-repo `contents: write`-only GitHub App token for `hardimpactdev/orbit` (verifying no extra write permissions, zeroized after use, never forwarded across redirects or logged), creates the release with `prerelease: true` and `make_latest: "false"`, and uploads `conn-cef-macos-arm64.zip`. Existing GitHub assets are never overwritten or reuploaded. The Hub always verifies the unauthenticated HTTPS public download (`https://github.com/hardimpactdev/orbit/releases/download/cef-156.0.26-g8ea0c73/conn-cef-macos-arm64.zip`) byte-for-byte against the retained signed ZIP, fails closed on any mismatch (`macos_signing.published_asset_mismatch`), and persists the verified trusted digest in `activities` and `<ORBIT_DB_dir>/macos-signing-retained/chromium-<pin_hash>.json` (`0600`) for consumer use. Subsequent ticks return `Idle` with zero GitHub API calls.
+
+### Polar iOS release automation
+
+Automated Commander iOS releases run inside the same adopted, enabled, unpaused release automation loop through the durable internal `macos.polar_release` Operation targeting `nick`. Like Chromium signing, Polar reconciliation runs in its own isolated phase so Polar errors never block or pause Agent Station, Darwin Technician, Chromium, or Gateway and fleet releases. See [Operations](/concepts/operations#durable-operations) for `macos.polar_release` resume rules.
+
+<div className="flow-at" data-chart="gateway/polar-release"></div>
 
 ### CI provenance and archive binding
 
@@ -134,6 +149,7 @@ Every failure maps to a stable machine-readable code and canonical non-2xx HTTP 
 | Maximum total extracted size across `.app` ZIP entries | 1 GiB |
 | Maximum `.app` ZIP archive entry count | 32,768 |
 | Maximum Darwin Technician `tar.gz` size (compressed or extracted) | 256 MiB (single regular `0755` `orbit-agent` entry) |
+| Maximum pinned Chromium runtime size | 256 MiB upstream `.tar.bz2` input; 256 MiB signed `.zip` output; 512 MiB extracted; 2,048 archive entries |
 | Concurrency on `mini` | 1 signing Operation at a time |
 | Transfer timeout (per Hub or agent upload/download) | 180 seconds |
 | Agent signing work budget (`ACTION_TIMEOUT`) | 600 seconds |
