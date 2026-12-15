@@ -70,8 +70,11 @@ impl SendOutcome {
 pub(crate) struct PendingSends {
     next_id: u64,
     generated: Vec<GeneratedSend>,
-    /// The device database the outbox lives in; `None` keeps it in memory (tests, the demo).
+    /// The device database the outbox lives in; without one, sends are refused.
     path: Option<PathBuf>,
+    /// Keeps the outbox in memory when there is no `path` (tests only): a message saved there
+    /// would not outlive the process.
+    memory_without_path: bool,
     /// The open outbox and the account it was opened for.
     store: Option<Outbox>,
     /// The outbox's entries for the current account, in send order, as last read.
@@ -115,10 +118,11 @@ impl conn_cache::Transport for Wire {
 }
 
 impl PendingSends {
-    /// The outbox in the device database at `path` (in memory without one).
+    /// The outbox in the device database at `path`, opened whether or not threads are cached.
     pub(crate) fn with_path(path: Option<PathBuf>) -> Self {
         Self {
             path,
+            memory_without_path: cfg!(test),
             ..Self::default()
         }
     }
@@ -141,10 +145,17 @@ impl PendingSends {
         {
             return Ok(store.clone());
         }
-        let path = self
-            .path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(":memory:"));
+        // Without the file the app refuses the send and keeps the draft.
+        let path = match self.path.clone() {
+            Some(path) => path,
+            None if self.memory_without_path => PathBuf::from(":memory:"),
+            None => {
+                return Err(
+                    "Could not save the message on this device: it has no app support folder."
+                        .to_owned(),
+                );
+            }
+        };
         // Another account's messages are not this one's to show or send.
         self.store = None;
         self.entries.clear();
@@ -728,6 +739,19 @@ mod tests {
             entries,
             ..PendingSends::default()
         }
+    }
+
+    /// Without a device database file a typed message is not "saved" in memory: the send is
+    /// refused, so the caller keeps the draft.
+    #[test]
+    fn without_a_device_database_a_send_is_refused_not_kept_in_memory() {
+        let mut sends = PendingSends::default();
+        let refused = sends.store("orbit:server-1").err().unwrap_or_default();
+        assert!(
+            refused.starts_with("Could not save the message on this device"),
+            "{refused}"
+        );
+        assert!(sends.store.is_none());
     }
 
     #[test]

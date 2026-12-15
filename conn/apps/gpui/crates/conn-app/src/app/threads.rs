@@ -77,12 +77,13 @@ impl Threads {
     /// Keeps the device database under the app's support folder, and deletes the folder the
     /// previous offline layer kept there. Tests and the demo keep none.
     pub(super) fn new(enabled: bool) -> Self {
-        if !enabled || (cfg!(test) && std::env::var_os("CONN_GPUI_CONFIG_DIR").is_none()) {
+        if !enabled {
             return Self::default();
         }
-        let dir = conn_desktop::orbit::OrbitSessionStore::default_path()
-            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-        if let Some(old) = dir.as_ref().map(|dir| dir.join("offline-v1"))
+        let Some(db) = Self::device_db() else {
+            return Self::default();
+        };
+        if let Some(old) = db.parent().map(|dir| dir.join("offline-v1"))
             && old.exists()
         {
             crate::live::RT.spawn_blocking(move || {
@@ -92,14 +93,20 @@ impl Threads {
             });
         }
         Self {
-            db: dir.map(|dir| dir.join("threads.sqlite3")),
+            db: Some(db),
             ..Self::default()
         }
     }
 
-    /// The device database, where the outbox lives too.
-    pub(super) fn db_path(&self) -> Option<PathBuf> {
-        self.db.clone()
+    /// Where the device database lives under the app's support folder, whether or not this
+    /// session caches threads: the outbox keeps typed messages there from the first send, even
+    /// when the app started without a server. Tests keep none unless they set a config folder.
+    pub(super) fn device_db() -> Option<PathBuf> {
+        if cfg!(test) && std::env::var_os("CONN_GPUI_CONFIG_DIR").is_none() {
+            return None;
+        }
+        conn_desktop::orbit::OrbitSessionStore::default_path()
+            .and_then(|p| p.parent().map(|dir| dir.join("threads.sqlite3")))
     }
 
     /// Ends every engine and plain subscription, keeping where the database lives.

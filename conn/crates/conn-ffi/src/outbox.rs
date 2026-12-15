@@ -234,20 +234,115 @@ pub(crate) fn keep_files(
         .collect()
 }
 
-/// Deletes the kept files of messages no longer on their way.
-fn sweep_files(files_dir: &Path, entries: &[OutboxEntry]) {
-    let Ok(dirs) = std::fs::read_dir(files_dir) else {
-        return;
-    };
-    let live: HashSet<&str> = entries.iter().map(|e| e.message_id.as_str()).collect();
-    for dir in dirs.flatten() {
-        if dir
-            .file_name()
-            .to_str()
-            .is_some_and(|name| !live.contains(name))
-        {
-            let _ = std::fs::remove_dir_all(dir.path());
+/// The message ids whose files are being copied while their row is not yet saved: the sweep
+/// leaves their folders alone.
+#[derive(Clone, Default)]
+pub(crate) struct Saving(Arc<std::sync::Mutex<HashSet<String>>>);
+
+impl Saving {
+    /// Marks `message_id` as being saved until the returned guard drops.
+    pub(crate) fn hold(&self, message_id: &str) -> SavingGuard {
+        self.lock().insert(message_id.to_owned());
+        SavingGuard {
+            saving: self.clone(),
+            message_id: message_id.to_owned(),
         }
+    }
+
+    fn snapshot(&self) -> HashSet<String> {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Ends one [`Saving::hold`] after the row is saved or its folder removed.
+pub(crate) struct SavingGuard {
+    saving: Saving,
+    message_id: String,
+}
+
+impl Drop for SavingGuard {
+    fn drop(&mut self) {
+        self.saving.lock().remove(&self.message_id);
+    }
+}
+
+/// The folders under `files_dir`, read before anything that decides which may go.
+fn file_folders(files_dir: &Path) -> Vec<String> {
+    std::fs::read_dir(files_dir)
+        .map(|dirs| {
+            dirs.flatten()
+                .filter_map(|dir| dir.file_name().to_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Deletes the kept files of messages no longer on their way. `folders` must be read before
+/// `saving` and `entries`: a reply holds its id in `saving` from before its folder exists until
+/// after its row is saved, so a folder read here is either held or listed. A folder stays while
+/// any entry's file points into it, so an edit that gives a message new ids keeps its files.
+fn sweep_files(
+    files_dir: &Path,
+    folders: &[String],
+    saving: &HashSet<String>,
+    entries: &[OutboxEntry],
+) {
+    let mut live: HashSet<&str> = entries.iter().map(|e| e.message_id.as_str()).collect();
+    for entry in entries {
+        for file in &entry.files {
+            if let OutboxFile::Local { path, .. } = file
+                && let Ok(rest) = Path::new(path).strip_prefix(files_dir)
+                && let Some(std::path::Component::Normal(folder)) = rest.components().next()
+                && let Some(folder) = folder.to_str()
+            {
+                live.insert(folder);
+            }
+        }
+    }
+    for folder in folders {
+        if !live.contains(folder.as_str()) && !saving.contains(folder) {
+            let _ = std::fs::remove_dir_all(files_dir.join(folder));
+        }
+    }
+}
+
+/// Lists the outbox and sweeps the files no entry needs. `None` when the list would not read:
+/// then nothing is deleted.
+async fn list_and_sweep(
+    outbox: &Outbox,
+    files_dir: &Path,
+    saving: &Saving,
+) -> Option<Vec<OutboxEntry>> {
+    let folders = file_folders(files_dir);
+    let held = saving.snapshot();
+    match outbox.list().await {
+        Ok(entries) => {
+            sweep_files(files_dir, &folders, &held, &entries);
+            Some(entries)
+        }
+        Err(err) => {
+            eprintln!("conn-ffi: outbox read failed: {err}");
+            None
+        }
+    }
+}
+
+/// How long the delivery task sleeps when nothing wakes it: until the next retry falls due.
+/// A retry that is already due waits for a wake instead: offline, the connection's change wakes
+/// the task; online, this pass already started every due head that could go, and the rest wait
+/// on a delivery ending, a nudge or an echo.
+fn idle_wait(next_retry_at: Option<i64>, now: i64, connected: bool) -> Duration {
+    match next_retry_at {
+        Some(at) if connected && at > now => {
+            Duration::from_millis(u64::try_from(at - now).unwrap_or(0)).min(IDLE_WAKE)
+        }
+        _ => IDLE_WAKE,
     }
 }
 
@@ -325,6 +420,8 @@ pub(crate) struct Durable {
     pub(crate) outbox: Outbox,
     pub(crate) files_dir: PathBuf,
     pub(crate) nudge: Arc<Notify>,
+    /// Replies whose files are copied but whose row is not saved yet.
+    pub(crate) saving: Saving,
 }
 
 /// What the delivery task shows: every entry's row, by thread.
@@ -348,6 +445,7 @@ pub(crate) async fn run(durable: Durable, mut live: Live) {
         outbox,
         files_dir,
         nudge,
+        saving,
     } = durable;
     if let Err(err) = outbox.recover().await {
         eprintln!("conn-ffi: outbox recovery failed: {err}");
@@ -389,21 +487,16 @@ pub(crate) async fn run(durable: Durable, mut live: Live) {
                 Err(err) => eprintln!("conn-ffi: outbox read failed: {err}"),
             }
         }
-        let entries = outbox.list().await.unwrap_or_default();
-        sweep_files(&files_dir, &entries);
-        if live
-            .rows
-            .send(rows_by_thread(&entries, connected, &delivering))
-            .is_err()
+        // A failed read keeps the rows shown last time and deletes no files.
+        if let Some(entries) = list_and_sweep(&outbox, &files_dir, &saving).await
+            && live
+                .rows
+                .send(rows_by_thread(&entries, connected, &delivering))
+                .is_err()
         {
             return;
         }
-        let wait = match outbox.next_retry_at().await.ok().flatten() {
-            Some(at) if at > now => Duration::from_millis(u64::try_from(at - now).unwrap_or(0)),
-            Some(_) => Duration::from_millis(50),
-            None => IDLE_WAKE,
-        }
-        .min(IDLE_WAKE);
+        let wait = idle_wait(outbox.next_retry_at().await.ok().flatten(), now, connected);
         tokio::select! {
             () = nudge.notified() => {}
             changed = live.status.changed() => {
@@ -581,10 +674,146 @@ mod tests {
         };
         assert_eq!(std::fs::read(path).unwrap_or_default(), b"png");
         assert_eq!(*size_bytes, 3);
-        sweep_files(&files_dir, &[entry("msg-1", OutboxState::Pending)]);
+        let none = HashSet::new();
+        let folders = file_folders(&files_dir);
+        sweep_files(
+            &files_dir,
+            &folders,
+            &none,
+            &[entry("msg-1", OutboxState::Pending)],
+        );
         assert!(Path::new(path).exists(), "still on its way");
-        sweep_files(&files_dir, &[]);
+        sweep_files(&files_dir, &folders, &none, &[]);
         assert!(!Path::new(path).exists(), "gone with its message");
+    }
+
+    fn kept_file(files_dir: &Path, message_id: &str) -> OutboxFile {
+        let dir = files_dir.join(message_id);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.join("0");
+        std::fs::write(&path, b"png").unwrap_or_else(|e| panic!("{e}"));
+        OutboxFile::Local {
+            path: path.display().to_string(),
+            name: "shot.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size_bytes: 3,
+        }
+    }
+
+    /// The reviewer's race: the delivery task sweeps while a reply's files are copied and its
+    /// row is not yet saved. The folder is held, so the row commits pointing at real files.
+    #[test]
+    fn a_sweep_while_a_reply_is_being_saved_keeps_its_files() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let files_dir = dir.path().join("outbox-files");
+        let saving = Saving::default();
+        let guard = saving.hold("message-new");
+        let file = kept_file(&files_dir, "message-new");
+        // The sweep reads the folders, then who is saving, then the rows: none lists it yet.
+        let folders = file_folders(&files_dir);
+        sweep_files(&files_dir, &folders, &saving.snapshot(), &[]);
+        let OutboxFile::Local { path, .. } = &file else {
+            panic!("a local file");
+        };
+        assert!(
+            Path::new(path).exists(),
+            "a reply being saved keeps its files"
+        );
+        // Saved: the hold ends and the row lists it.
+        drop(guard);
+        let mut saved = entry("message-new", OutboxState::Pending);
+        saved.files = vec![file.clone()];
+        sweep_files(
+            &files_dir,
+            &file_folders(&files_dir),
+            &saving.snapshot(),
+            &[saved],
+        );
+        assert!(Path::new(path).exists(), "a saved reply keeps its files");
+        // A folder neither held nor listed (an abandoned copy) still goes.
+        sweep_files(
+            &files_dir,
+            &file_folders(&files_dir),
+            &saving.snapshot(),
+            &[],
+        );
+        assert!(!Path::new(path).exists());
+    }
+
+    /// An edit of a refused reply gives it new ids; its files stay in the old folder and must
+    /// survive the sweep.
+    #[test]
+    fn a_reply_edited_to_new_ids_keeps_its_files() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let files_dir = dir.path().join("outbox-files");
+        let file = kept_file(&files_dir, "message-old");
+        let mut edited = entry("message-renamed", OutboxState::Pending);
+        edited.files = vec![file.clone()];
+        sweep_files(
+            &files_dir,
+            &file_folders(&files_dir),
+            &HashSet::new(),
+            &[edited],
+        );
+        let OutboxFile::Local { path, .. } = &file else {
+            panic!("a local file");
+        };
+        assert!(Path::new(path).exists());
+    }
+
+    /// A read error never looks like an empty outbox: nothing is deleted.
+    #[test]
+    fn a_failed_read_deletes_no_files() {
+        let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| panic!("{e}"));
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+            let files_dir = dir.path().join("outbox-files");
+            let outbox = Outbox::open(
+                &dir.path().join("device.sqlite3"),
+                conn_cache::OutboxScope::new("a", "e"),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+            let file = kept_file(&files_dir, "message-pending");
+            let OutboxFile::Local { path, .. } = &file else {
+                panic!("a local file");
+            };
+            outbox.close().await;
+            assert!(
+                list_and_sweep(&outbox, &files_dir, &Saving::default())
+                    .await
+                    .is_none()
+            );
+            assert!(Path::new(path).exists(), "kept through a failed read");
+        });
+    }
+
+    /// Offline, a due retry waits for the connection instead of polling; online it waits for
+    /// what is left to fall due.
+    #[test]
+    fn the_task_does_not_poll_for_a_due_retry() {
+        let now = 1_000_000;
+        assert_eq!(
+            idle_wait(Some(0), now, false),
+            IDLE_WAKE,
+            "offline after a restart"
+        );
+        assert_eq!(
+            idle_wait(Some(now + 5_000), now, false),
+            IDLE_WAKE,
+            "offline, later"
+        );
+        assert_eq!(
+            idle_wait(Some(now - 1), now, true),
+            IDLE_WAKE,
+            "due and already started"
+        );
+        assert_eq!(
+            idle_wait(Some(now + 2_000), now, true),
+            Duration::from_secs(2)
+        );
+        assert_eq!(idle_wait(Some(now + 120_000), now, true), IDLE_WAKE);
+        assert_eq!(idle_wait(None, now, true), IDLE_WAKE);
     }
 
     /// A fake Conn Server that keeps a receipt per `commandId`, and records what landed.
@@ -685,6 +914,7 @@ mod tests {
                 outbox,
                 files_dir,
                 nudge: nudge.clone(),
+                saving: Saving::default(),
             },
             Live {
                 uploads: conn_client::uploads::Uploads::new(connection.clone()),

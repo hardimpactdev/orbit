@@ -293,6 +293,10 @@ impl ConnCore {
         let saved = |err: String| FfiError::InvalidInput {
             message: format!("Could not save the message on this device: {err}"),
         };
+        // Held from before its folder exists until its row is saved or the folder removed, so
+        // the delivery task's sweep cannot delete the copies in between.
+        let _saving = durable.saving.hold(&message_id);
+        // A copy that fails leaves its folder to the sweep: the same draft saved before may own it.
         let kept = crate::outbox::keep_files(&durable.files_dir, &message_id, files)
             .map_err(|err| saved(err.to_string()))?;
         let message = conn_cache::NewMessage {
@@ -351,6 +355,7 @@ impl ConnCore {
             outbox: engine.outbox(identity),
             files_dir: directory.join("outbox-files"),
             nudge: Arc::new(tokio::sync::Notify::new()),
+            saving: crate::outbox::Saving::default(),
         };
         let (rows_tx, mut rows_rx) = mpsc::unbounded_channel();
         let (echoed_tx, echoed_rx) = mpsc::unbounded_channel();
@@ -901,12 +906,16 @@ impl ConnCore {
                 )
                 .await
                 {
-                    Ok(engine) => Ok(engine),
+                    Ok(engine) => Ok((engine, true)),
                     // A device that cannot open the file (full, damaged) still shows threads,
-                    // from memory: nothing survives a relaunch, everything else works.
+                    // from memory: nothing survives a relaunch. Replies then get no outbox, as
+                    // one in memory would lose a saved reply with the process; they go straight
+                    // to the server and keep their draft when they cannot.
                     Err(e) => {
                         eprintln!("conn-ffi: device database failed ({e}); threads stay in memory");
-                        conn_cache::Engine::open_in_memory(&identity, connection, settings).await
+                        conn_cache::Engine::open_in_memory(&identity, connection, settings)
+                            .await
+                            .map(|engine| (engine, false))
                     }
                 }
             })
@@ -915,7 +924,10 @@ impl ConnCore {
             .map_err(|e| FfiError::Connection {
                 message: e.to_string(),
             })?;
-        self.start_outbox(&engine, &identity_for_outbox, &outbox_dir);
+        let (engine, on_disk) = engine;
+        if on_disk {
+            self.start_outbox(&engine, &identity_for_outbox, &outbox_dir);
+        }
         let reader = crate::OfflineReader::new(engine.images(), self.connection.clone());
         self.ctrl_tx
             .send(PumpControl::EnableEngine(Box::new(engine), reader.clone()))
@@ -1163,6 +1175,16 @@ impl ConnCore {
                 .enqueue_reply(&durable, thread_id, *mode, &key, &text, &files)
                 .await
                 .map(|()| thread_id.clone());
+        }
+        // Without a device outbox nothing keeps a reply while the server is away: it is refused
+        // at once and the caller keeps the draft, instead of waiting on a reconnect.
+        if matches!(target, FfiComposerTarget::Reply { .. })
+            && !matches!(*self.status_watch.borrow(), FfiConnectionStatus::Connected)
+        {
+            return Err(FfiError::InvalidInput {
+                message: "Not connected, and this device cannot save the message to send later."
+                    .to_owned(),
+            });
         }
         self.ensure_connected()?;
         let reader = self
@@ -3228,6 +3250,66 @@ mod tests {
             core.prepare_offline(dir.path().to_string_lossy().into_owned(), "env".into()),
         )?;
         Ok(dir)
+    }
+
+    /// The reviewer's gap: a device database that will not open leaves threads in memory, and
+    /// a reply must not be "saved" there. Without a file there is no outbox: an offline reply is
+    /// refused and the caller keeps its draft. With the file, the same reply is saved offline.
+    #[test]
+    fn a_reply_is_only_saved_when_the_device_database_is_on_disk() {
+        let reply = || FfiComposerTarget::Reply {
+            thread_id: "thread-1".to_owned(),
+            mode: FfiSendMode::Auto,
+        };
+        let offline = || {
+            ConnCore::connect(
+                "http://127.0.0.1:9".to_owned(),
+                FfiCredential::Bearer {
+                    token: "test-bearer".to_owned(),
+                },
+                Arc::new(RecordingListener::default()),
+            )
+            .unwrap_or_else(|e| panic!("{e:?}"))
+        };
+
+        let core = offline();
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        // A folder where the database file should be: it cannot open.
+        std::fs::create_dir_all(dir.path().join(LOCAL_DATABASE).join("blocked"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        futures::executor::block_on(
+            core.prepare_offline(dir.path().to_string_lossy().into_owned(), "env".into()),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            core.durable().is_none(),
+            "no outbox on an in-memory database"
+        );
+        let refused = futures::executor::block_on(core.submit_composer(
+            reply(),
+            "key-1".to_owned(),
+            "Synthetic reply".to_owned(),
+            Vec::new(),
+        ));
+        assert!(
+            refused.is_err(),
+            "offline without a saved copy: the draft stays"
+        );
+
+        let core = offline();
+        let _cache = enable_engine(&core).unwrap_or_else(|e| panic!("{e}"));
+        assert!(core.durable().is_some());
+        let saved = futures::executor::block_on(core.submit_composer(
+            reply(),
+            "key-2".to_owned(),
+            "Synthetic reply".to_owned(),
+            Vec::new(),
+        ));
+        assert_eq!(
+            saved.ok().as_deref(),
+            Some("thread-1"),
+            "saved on disk, offline"
+        );
     }
 
     #[test]
