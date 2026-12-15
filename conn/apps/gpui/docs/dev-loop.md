@@ -71,6 +71,48 @@ unchanged: when the app exits the loop builds and starts it again, and touching
 match and can stay. To hot-patch for a while, stop the supervisor and run `scripts/dev-hot.sh`;
 start the supervisor again when you are done.
 
+## Unsigned release assembly (`macos.app_sign`)
+
+Default `scripts/bundle-app.sh [debug|release] [--install]` keeps its local dev-signing behavior
+(signs with `--timestamp=none` and no hardened runtime so Vault's `--conn-bridge` and on-demand CEF
+work locally). Because Orbit's `macos.app_sign` signing contract rejects any input containing
+`Contents/_CodeSignature`, use the explicit unsigned release mode to assemble a release input for
+remote signing:
+
+```sh
+scripts/bundle-app.sh --unsigned-release \
+  --version <semver> --commit <40-hex-sha> \
+  [--out <dir>] [--zip <archive.zip>]
+# equivalent:
+scripts/bundle-app.sh release --unsigned \
+  --version <semver> --commit <40-hex-sha> \
+  [--out <dir>] [--zip <archive.zip>]
+```
+
+- Requires the `release` profile (`conn-app` built first), an approved semantic version
+  (`--version`), and an exact 40-character lowercase hex Git SHA (`--commit`); refuses `--install`,
+  `CONN_INSTALL_APPLICATIONS=1`, and any non-release `CONN_BUNDLE_ID`.
+- Writes `CFBundleIdentifier=com.nckrtl.conn`, `CFBundleName=Conn GPUI`,
+  `CFBundleExecutable=conn-app`, `CFBundleShortVersionString=<version>`,
+  `OrbitSourceCommit=<commit>`, and URL scheme `conn` in canonical XML1 `Contents/Info.plist`.
+- Builds and requires both approved helpers (`conn-browser-panel`, `conn-database-helper`) with
+  `--locked --release` and stages bundled web panels through `scripts/stage-panels.sh`.
+- Stages in a fresh temporary directory, never invokes `codesign` or `security`, omits
+  `Contents/_CodeSignature`, rejects symlinks / AppleDouble files / disallowed nested bundles or
+  shared libraries, normalizes Unix modes (`0755` directories and the three approved executables,
+  `0644` all other files), and packages `--zip` via
+  `ditto -c -k --keepParent --norsrc --noextattr --noacl`.
+- Offline fixture verification on Linux and macOS: `scripts/test-bundle-app.sh`.
+
+> **Release blocker (CEF + hardened runtime):** `conn-app` currently downloads upstream CEF from
+> Spotify's CDN into `~/Library/Application Support/conn-gpui/cef/` and loads it via `dlopen`
+> (`crates/conn-web/src/mac/host.rs`, `loader_support.rs`), then creates ad-hoc-signed
+> `Conn Helper*.app` bundles at runtime (`archive.rs`). Under `macos.app_sign`'s hardened runtime
+> (`--options runtime`) with zero entitlements, macOS Library Validation blocks `conn-app` from
+> `dlopen`ing the unsigned/third-party CEF framework. Do not release Commander under hardened
+> runtime until an approved CEF signing/distribution or entitlement policy decision is in place and
+> verified on Apple Silicon hardware.
+
 ## Panic log
 
 Every panic appends an entry to `~/Library/Application Support/conn-gpui/crashes/panics.log`: UTC
