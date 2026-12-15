@@ -363,7 +363,8 @@ pub(super) async fn configure(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let selection = threads::normalize_selection(selection.clone());
     let (id, projection) = read_thread(cx, args).await?;
     if before_first_prompt(&projection) {
-        check_idle_codex_effort(cx, &selection)?;
+        check_idle_effort(threads::check_codex_effort(cx, &selection))?;
+        check_idle_effort(threads::check_claude_ranked_effort(cx, &selection))?;
     }
     let kind = if projection["thread"]["providerInstanceId"] == selection["instanceId"] {
         "thread.model-selection.set"
@@ -391,14 +392,15 @@ fn before_first_prompt(projection: &Value) -> bool {
         && empty("providerSessions")
 }
 
-/// The launch's Codex effort check for a caller's new selection on an idle thread. A refusal
-/// comes before dispatch, so the saved selection stays as it was.
-fn check_idle_codex_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
-    threads::check_codex_effort(cx, selection).map_err(|error| match error {
+/// A launch effort check's refusal for a caller's new selection on an idle thread, Codex or
+/// Claude (a ranked effort only). The selection's instance is checked, so a switch to another
+/// instance is too. A refusal comes before dispatch, so the saved selection stays as it was.
+fn check_idle_effort(checked: Result<(), ToolError>) -> Result<(), ToolError> {
+    checked.map_err(|error| match error {
         ToolError::Failure { code, message } => fail(
             code,
             format!(
-                "{message} The thread keeps its saved selection; call conn_thread_configure again with a listed effort."
+                "{message} The thread keeps its saved selection, unchanged; call conn_thread_configure again with a listed effort."
             ),
         ),
         other => other,

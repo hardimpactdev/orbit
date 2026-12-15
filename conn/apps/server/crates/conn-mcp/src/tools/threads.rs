@@ -1082,13 +1082,56 @@ fn check_claude_launch_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), Tool
     let Some(requested) = requested_claude_effort(&selection["options"]) else {
         return Ok(());
     };
-    let Some(descriptors) = provider["models"]
-        .as_array()
-        .and_then(|models| models.iter().find(|m| m["slug"] == model))
-        .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())
+    match claude_effort_refusal(instance, provider, model, requested) {
+        Some(refusal) => Err(fail("invalid_request", refusal)),
+        None => Ok(()),
+    }
+}
+
+/// Refuses an idle thread's new Claude effort that the Station's current listing rules out,
+/// for `conn_thread_configure`. Only an explicit ranked effort ([`CLAUDE_RANKED_EFFORTS`]) on
+/// an enabled `claudeAgent` instance is checked, as a launch checks it; every other effort,
+/// and a model the instance lists only as needing an update, is left as before.
+pub(super) fn check_claude_ranked_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
+    let (Some(instance), Some(model)) = (
+        selection["instanceId"].as_str(),
+        selection["model"].as_str(),
+    ) else {
+        return Ok(());
+    };
+    let Some(requested) = requested_claude_effort(&selection["options"])
+        .filter(|effort| CLAUDE_RANKED_EFFORTS.contains(effort))
     else {
         return Ok(());
     };
+    let providers = (cx.config().providers)();
+    let Some(provider) = providers
+        .iter()
+        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
+        .filter(|p| p["driver"] == "claudeAgent")
+    else {
+        return Ok(());
+    };
+    match claude_effort_refusal(instance, provider, model, requested) {
+        Some(refusal) => Err(fail("invalid_request", refusal)),
+        None => Ok(()),
+    }
+}
+
+/// The refusal for `requested` on a Claude instance's listing entry: only a model listed under
+/// its exact slug with an effort select of usable choice IDs is checked. The legacy
+/// `ultracode` effort passes where the model has the Ultracode toggle, which the provider
+/// turns it into; the toggle admits nothing else.
+fn claude_effort_refusal(
+    instance: &str,
+    provider: &Value,
+    model: &str,
+    requested: &str,
+) -> Option<String> {
+    let descriptors = provider["models"]
+        .as_array()
+        .and_then(|models| models.iter().find(|m| m["slug"] == model))
+        .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())?;
     let allowed: Vec<&str> = descriptors
         .iter()
         .find(|d| d["id"] == CLAUDE_EFFORT && d["type"] == "select")
@@ -1102,14 +1145,11 @@ fn check_claude_launch_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), Tool
         .iter()
         .any(|d| d["id"] == "ultracode" && d["type"] == "boolean");
     if allowed.is_empty() || allowed.contains(&requested) || (requested == "ultracode" && toggle) {
-        return Ok(());
+        return None;
     }
-    Err(fail(
-        "invalid_request",
-        format!(
-            "Model {model} on Claude instance {instance} does not support {CLAUDE_EFFORT} \"{requested}\". Choose one of: {}. orchestrator_capabilities lists each model's current options.",
-            allowed.join(", ")
-        ),
+    Some(format!(
+        "Model {model} on Claude instance {instance} does not support {CLAUDE_EFFORT} \"{requested}\". Choose one of: {}. orchestrator_capabilities lists each model's current options.",
+        allowed.join(", ")
     ))
 }
 
