@@ -1981,6 +1981,76 @@ class WorkflowTests(unittest.TestCase):
         release_lib = (ROOT / "conn/apps/server/tools/release/release-lib.mjs").read_text()
         self.assertIn("export const PUBLISH_APPROVED = false;", release_lib)
 
+    def test_polar_authorization_marker_in_required_checks(self):
+        """Polar (commander-ios-arm64) gets only a conditional positive marker step in Required
+        checks after Verify every stage, gated on green checks + canonical main push +
+        apple_deliver_polar == 'true', with no new iOS workflow and no iOS signing on CI."""
+        import apple_signing_plan as asp
+
+        # Plan output and non-main fallback emit apple_deliver_polar.
+        self.assertEqual(
+            self.jobs["plan"]["outputs"]["apple_deliver_polar"],
+            "${{ steps.apple_signing_plan.outputs.apple_deliver_polar }}",
+        )
+        plan_step = next(s for s in self.jobs["plan"]["steps"] if s.get("id") == "apple_signing_plan")
+        self.assertIn("apple_deliver_polar=false", plan_step["run"])
+
+        # Positive marker step in Required checks strictly after Verify every stage.
+        required = self.jobs["required"]
+        self.assertEqual(required["name"], asp.POLAR_AUTHORIZE_JOB_NAME)
+        step_names = [s.get("name") for s in required["steps"]]
+        self.assertIn("Verify every stage", step_names)
+        self.assertIn(asp.POLAR_AUTHORIZE_STEP_NAME, step_names)
+        self.assertGreater(
+            step_names.index(asp.POLAR_AUTHORIZE_STEP_NAME),
+            step_names.index("Verify every stage"),
+        )
+        marker = next(s for s in required["steps"] if s.get("name") == asp.POLAR_AUTHORIZE_STEP_NAME)
+        cond = marker["if"]
+        self.assertIn("success()", cond)
+        self.assertNotIn("always()", cond)
+        # No signing, upload, or network action in the marker step.
+        self.assertNotIn("uses", marker)
+        for forbidden in ("codesign", "xcrun", "xcodebuild", "gh ", "curl"):
+            self.assertNotIn(forbidden, marker["run"])
+
+        # Evaluate marker `if:` expression (including explicit success() state for Verify every stage).
+        def eval_marker(ctx, prior_steps_ok=True):
+            expr = cond.replace("success()", "('1' == '1')" if prior_steps_ok else "('1' == '0')")
+            return bool(eval_github_expression(expr, ctx))
+
+        good = {
+            "github.event_name": "push",
+            "github.ref": "refs/heads/main",
+            "github.repository": "hardimpactdev/orbit",
+            "needs.plan.result": "success",
+            "needs.verdict.result": "success",
+            "needs.plan.outputs.apple_deliver_polar": "true",
+        }
+        self.assertTrue(eval_marker(good, prior_steps_ok=True))
+        for label, prior_ok, override in (
+            ("Verify every stage failed", False, {}),
+            ("apple_deliver_polar false", True, {"needs.plan.outputs.apple_deliver_polar": "false"}),
+            ("apple_deliver_polar empty", True, {"needs.plan.outputs.apple_deliver_polar": ""}),
+            ("plan failed", True, {"needs.plan.result": "failure"}),
+            ("verdict failed", True, {"needs.verdict.result": "failure"}),
+            ("PR", True, {"github.event_name": "pull_request"}),
+            ("merge_group", True, {"github.event_name": "merge_group", "github.ref": "refs/heads/gh-readonly-queue/main/pr-1"}),
+            ("workflow_dispatch", True, {"github.event_name": "workflow_dispatch"}),
+            ("feature branch", True, {"github.ref": "refs/heads/feature"}),
+            ("tag push", True, {"github.ref": "refs/tags/conn-server-v0.7.7"}),
+            ("fork repo", True, {"github.repository": "fork/orbit"}),
+        ):
+            with self.subTest(label):
+                self.assertFalse(eval_marker(good | override, prior_steps_ok=prior_ok), label)
+
+        # No new iOS workflow added and apple_deliver_polar does not trigger apple-signing-inputs.
+        self.assertEqual(
+            sorted(p.name for p in WORKFLOWS.glob("*ios*.yml")),
+            ["conn-ios-checks.yml"],
+        )
+        self.assertNotIn("apple_deliver_polar", self.jobs["apple-signing-inputs"]["if"])
+
     def test_apple_signing_verify_scripts_offline_positive_and_negative(self):
         """Execute the real inline verification and artifact-confirmation scripts from
         apple-signing-inputs.yml offline with stubbed `gh` and synthetic artifacts, covering

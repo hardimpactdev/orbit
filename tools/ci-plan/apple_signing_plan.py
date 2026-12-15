@@ -14,6 +14,8 @@ Targets and signing posture:
   reusing the exact `.tar.gz` built by `ci.yml`'s `release-agent-darwin` job (no rebuild).
 - `commander-darwin-arm64`: packaged separately for signing-readiness only; automatic signing
   remains gated on Chromium/CEF (`ApprovedBundle::ConnGpui.is_release_signing_enabled() == false`).
+- `commander-ios-arm64` (`apple_deliver_polar`): positive authorization marker in `Required checks`
+  only (iOS is signed privately on physical `nick` after guest tests; never signed on CI).
 """
 
 from __future__ import annotations
@@ -33,6 +35,9 @@ PROTECTED_REF = "refs/heads/main"
 CALLER_WORKFLOW = ".github/workflows/ci.yml"
 SIGNER_WORKFLOW = ".github/workflows/apple-signing-inputs.yml"
 CALLER_JOB_NAME = "Apple signing inputs"
+POLAR_OUTPUT_KEY = "apple_deliver_polar"
+POLAR_AUTHORIZE_JOB_NAME = "Required checks"
+POLAR_AUTHORIZE_STEP_NAME = "Authorize verified Polar build"
 
 # Canonical Hub correlation contract for workflow-side Apple signing inputs.
 # Final verified artifacts are uploaded ONLY by their isolated, pinned, no-checkout verify jobs
@@ -91,7 +96,10 @@ ZERO_SHA = re.compile(r"^0+$")
 
 
 def empty_outputs() -> dict[str, bool]:
-    return {spec["output_key"]: False for spec in TARGETS.values()}
+    return {
+        **{spec["output_key"]: False for spec in TARGETS.values()},
+        POLAR_OUTPUT_KEY: False,
+    }
 
 
 def is_eligible_main_push(*, event: str, ref: str, repository: str, base: str | None) -> bool:
@@ -109,6 +117,8 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
       `current_releases` includes it (guaranteeing `release-agent-darwin` built the `.tar.gz`
       in this same CI run with no duplicate build).
     - `commander-darwin-arm64` runs when `release_selection` selects it (signing-readiness only).
+    - `commander-ios-arm64` (`apple_deliver_polar`) is true when `release_selection` selects it
+      (authorizes the positive marker step in `Required checks`; no CI iOS signing or workflow).
 
     Uncertainties for unrelated or unmapped paths (such as `apps/macos/` or exporter-only edits)
     are returned as diagnostics and never fabricate signing inputs or break `main` CI.
@@ -124,6 +134,7 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
             rs.TECHNICIAN_DARWIN in artifacts and rs.TECHNICIAN_DARWIN in current_releases
         ),
         "apple_sign_commander": rs.COMMANDER_MACOS in artifacts,
+        POLAR_OUTPUT_KEY: rs.COMMANDER_IOS in artifacts,
     }
     return selected, list(answer["uncertainties"])
 

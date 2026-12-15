@@ -68,49 +68,89 @@ class SelectionTests(unittest.TestCase):
                 "station only",
                 [rs.STATION_LINUX, rs.STATION_DARWIN],
                 [],
-                {"apple_sign_station": True, "apple_sign_technician": False, "apple_sign_commander": False},
+                {
+                    "apple_sign_station": True,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                },
             ),
             (
                 "technician with current_releases",
                 [rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN],
                 [rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN],
-                {"apple_sign_station": False, "apple_sign_technician": True, "apple_sign_commander": False},
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": True,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                },
             ),
             (
                 "technician without current_releases (workflow-only edit where release-agent-darwin skips)",
                 [rs.TECHNICIAN_DARWIN],
                 [],
-                {"apple_sign_station": False, "apple_sign_technician": False, "apple_sign_commander": False},
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                },
             ),
             (
                 "commander only",
                 [rs.COMMANDER_MACOS],
                 [],
-                {"apple_sign_station": False, "apple_sign_technician": False, "apple_sign_commander": True},
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": True,
+                    "apple_deliver_polar": False,
+                },
             ),
             (
                 "Conn.icns affects station and commander only",
                 [rs.STATION_DARWIN, rs.COMMANDER_MACOS],
                 [],
-                {"apple_sign_station": True, "apple_sign_technician": False, "apple_sign_commander": True},
+                {
+                    "apple_sign_station": True,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": True,
+                    "apple_deliver_polar": False,
+                },
             ),
             (
-                "hub only affects no Mac target",
+                "hub only affects no Mac or Polar target",
                 [rs.HUB],
                 [rs.HUB],
-                {"apple_sign_station": False, "apple_sign_technician": False, "apple_sign_commander": False},
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                },
             ),
             (
-                "iOS only affects no Mac signing target",
+                "iOS only sets apple_deliver_polar without macOS signing targets",
                 [rs.COMMANDER_IOS],
                 [],
-                {"apple_sign_station": False, "apple_sign_technician": False, "apple_sign_commander": False},
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": True,
+                },
             ),
             (
                 "docs or tests only",
                 [],
                 [],
-                {"apple_sign_station": False, "apple_sign_technician": False, "apple_sign_commander": False},
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                },
             ),
         ]
         for label, artifacts, current_releases, expected in cases:
@@ -148,6 +188,9 @@ class SelectionTests(unittest.TestCase):
             ["--event", "push", "--ref", "refs/heads/main", "--repository", "other/orbit", "a" * 40],
             ["--event", "push", "--ref", "refs/heads/main", "--repository", "hardimpactdev/orbit", "0" * 40],
             ["--event", "pull_request", "--paths", "conn/apps/server/crates/conn-server/src/main.rs"],
+            ["--event", "pull_request", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
+            ["--event", "push", "--ref", "refs/heads/feature", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
+            ["--event", "push", "--repository", "fork/orbit", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
         ):
             with self.subTest(args=extra_args):
                 proc = subprocess.run(
@@ -164,6 +207,7 @@ class SelectionTests(unittest.TestCase):
                         "apple_sign_station": "false",
                         "apple_sign_technician": "false",
                         "apple_sign_commander": "false",
+                        "apple_deliver_polar": "false",
                     },
                 )
 
@@ -183,6 +227,9 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(asp.TARGETS[rs.STATION_DARWIN]["signing_enabled"])
         self.assertTrue(asp.TARGETS[rs.TECHNICIAN_DARWIN]["signing_enabled"])
         self.assertFalse(asp.TARGETS[rs.COMMANDER_MACOS]["signing_enabled"])
+        self.assertEqual(asp.POLAR_OUTPUT_KEY, "apple_deliver_polar")
+        self.assertEqual(asp.POLAR_AUTHORIZE_JOB_NAME, "Required checks")
+        self.assertEqual(asp.POLAR_AUTHORIZE_STEP_NAME, "Authorize verified Polar build")
         for spec in asp.TARGETS.values():
             self.assertFalse(spec["verified_artifact_prefix"].startswith("release-"))
 
@@ -191,27 +238,93 @@ class SelectionTests(unittest.TestCase):
         for path, expected in (
             (
                 "conn/apps/server/crates/conn-server/src/main.rs",
-                {"apple_sign_station": True, "apple_sign_technician": False, "apple_sign_commander": False},
+                {
+                    "apple_sign_station": True,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                },
             ),
             (
                 "crates/agent/src/lib.rs",
-                {"apple_sign_station": False, "apple_sign_technician": True, "apple_sign_commander": False},
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": True,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                },
             ),
             (
                 "conn/apps/gpui/crates/conn-app/src/main.rs",
-                {"apple_sign_station": False, "apple_sign_technician": False, "apple_sign_commander": True},
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": True,
+                    "apple_deliver_polar": False,
+                },
             ),
             (
                 "conn/apps/gpui/icons/Conn.icns",
-                {"apple_sign_station": True, "apple_sign_technician": False, "apple_sign_commander": True},
+                {
+                    "apple_sign_station": True,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": True,
+                    "apple_deliver_polar": False,
+                },
+            ),
+            (
+                "conn/apps/ios/project.yml",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": True,
+                },
+            ),
+            (
+                "conn/crates/conn-ffi/src/lib.rs",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": True,
+                },
+            ),
+            (
+                "conn/apps/ios/README.md",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                },
+            ),
+            (
+                "conn/apps/ios/scripts/check_project.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                },
             ),
             (
                 "crates/gateway/src/main.rs",
-                {"apple_sign_station": False, "apple_sign_technician": False, "apple_sign_commander": False},
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                },
             ),
             (
                 "docs/start.mdx",
-                {"apple_sign_station": False, "apple_sign_technician": False, "apple_sign_commander": False},
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_deliver_polar": False,
+                },
             ),
         ):
             with self.subTest(path=path):

@@ -82,6 +82,7 @@ jobs:
       apple_sign_station: ${{ steps.apple_signing_plan.outputs.apple_sign_station }}
       apple_sign_technician: ${{ steps.apple_signing_plan.outputs.apple_sign_technician }}
       apple_sign_commander: ${{ steps.apple_signing_plan.outputs.apple_sign_commander }}
+      apple_deliver_polar: ${{ steps.apple_signing_plan.outputs.apple_deliver_polar }}
       publish: ${{ steps.plan.outputs.publish }}
       proved: ${{ steps.plan.outputs.proved }}
       tree: ${{ steps.plan.outputs.tree }}
@@ -145,7 +146,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == hardimpactdev/orbit && -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
             python3 tools/ci-plan/apple_signing_plan.py "$PUSH_BEFORE" | tee -a "$GITHUB_OUTPUT"
           else
-            printf 'apple_sign_station=false\napple_sign_technician=false\napple_sign_commander=false\n' >> "$GITHUB_OUTPUT"
+            printf 'apple_sign_station=false\napple_sign_technician=false\napple_sign_commander=false\napple_deliver_polar=false\n' >> "$GITHUB_OUTPUT"
           fi
 
   rust:
@@ -815,6 +816,15 @@ jobs:
           APPLE_SIGN_TECHNICIAN: ${{ needs.plan.outputs.apple_sign_technician }}
           APPLE_SIGN_COMMANDER: ${{ needs.plan.outputs.apple_sign_commander }}
         run: python3 tools/ci-plan/gate.py
+      - name: Authorize verified Polar build
+        if: >-
+          success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+          && github.repository == 'hardimpactdev/orbit'
+          && needs.plan.result == 'success' && needs.verdict.result == 'success'
+          && needs.plan.outputs.apple_deliver_polar == 'true'
+        run: |
+          set -euo pipefail
+          echo "Authorized verified Polar (commander-ios-arm64) build for $GITHUB_REPOSITORY@$GITHUB_SHA (run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT)"
       - name: Record the tested trees
         if: >-
           github.event_name == 'merge_group' ||
