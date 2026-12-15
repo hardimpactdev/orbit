@@ -2566,7 +2566,7 @@ fn descriptor_relative_nofollow_refuses_symlinks_in_ancestors_source_and_never_f
     let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
 
     {
-        let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        let host = OfflineUnixHost::trusted_macos_arm64(root.join("host-scaleset-anc.lock"));
         let runner = NativeRunner::with_host(
             &root.join("state-anc"),
             test_config(&root, link_bin.join("entry.sh"), source.clone()),
@@ -2584,7 +2584,7 @@ fn descriptor_relative_nofollow_refuses_symlinks_in_ancestors_source_and_never_f
         fs::create_dir_all(&poisoned_source).unwrap();
         write_script(&poisoned_source, "run.sh", "#!/bin/sh\nexit 0\n");
         std::os::unix::fs::symlink("/etc/hosts", poisoned_source.join("escape-link")).unwrap();
-        let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        let host = OfflineUnixHost::trusted_macos_arm64(root.join("host-scaleset-src.lock"));
         let runner = NativeRunner::with_host(
             &root.join("state-src"),
             test_config(&root, real_script.clone(), poisoned_source),
@@ -2602,7 +2602,7 @@ fn descriptor_relative_nofollow_refuses_symlinks_in_ancestors_source_and_never_f
         fs::create_dir_all(&real_jobs).unwrap();
         let link_jobs = root.join("link-jobs");
         std::os::unix::fs::symlink(&real_jobs, &link_jobs).unwrap();
-        let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        let host = OfflineUnixHost::trusted_macos_arm64(root.join("host-scaleset-jobs.lock"));
         let mut cfg = test_config(&root, real_script, source.clone());
         cfg.jobs_root = link_jobs;
         let runner = NativeRunner::with_host(&root.join("state-jobs"), cfg, host);
@@ -2632,7 +2632,7 @@ exit 0
         sentinel_file = sentinel_file.display(),
     );
     let plant_script = write_script(&root, "plant_symlink.sh", &plant_script_body);
-    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    let host = OfflineUnixHost::trusted_macos_arm64(root.join("host-scaleset-plant.lock"));
     let runner = NativeRunner::with_host(
         &root.join("state-plant"),
         test_config(&root, plant_script, source),
@@ -4864,8 +4864,10 @@ async fn shared_assignment_through_disabled_and_untrusted_mac_host_refuses_clean
     let seal = orbit_proto::seal::SealKey::generate();
     let canary = "DISABLED_MAC_JIT_CANARY_314159";
 
-    // 1. Default production disabled NativeRunner::new refuses sealed shared assignment.
-    let disabled = NativeRunner::new(&root.join("state-disabled"), NativeRunnerConfig::default());
+    // 1. Default production disabled NativeRunner::new refuses sealed shared assignment without
+    //    activating/creating privileged lock state or falsely attesting NotCreated.
+    let disabled_state = root.join("state-disabled");
+    let disabled = NativeRunner::new(&disabled_state, NativeRunnerConfig::default());
     let assignment = sample_macos_wire_assignment(
         "mac-disabled-1",
         "runner-mac-disabled-1",
@@ -4892,32 +4894,26 @@ async fn shared_assignment_through_disabled_and_untrusted_mac_host_refuses_clean
         answered.result.error_code.as_deref(),
         Some("ci.macos_native_disabled")
     );
-    assert_eq!(answered.result.output["target"], "macos_native");
-    assert!(answered.result.output.get("container_name").is_none());
-    let att: CleanupAttestation = serde_json::from_value(answered.result.output.clone()).unwrap();
-    assert_eq!(
-        att,
-        CleanupAttestation::MacosNative(MacosCleanupEvidence {
-            run_id: "mac-disabled-1".into(),
-            runner_name: "runner-mac-disabled-1".into(),
-            cleanup_verified: true,
-            disposition: CleanupDisposition::NotCreated,
-        })
+    assert!(
+        answered.result.output.is_null(),
+        "disabled refusal without canonical ownership must emit no cleanup evidence: {:?}",
+        answered.result.output
     );
-    assert!(att.matches_common(
-        RunTarget::MacosNative,
-        "mac-disabled-1",
-        "runner-mac-disabled-1"
-    ));
+    assert!(
+        !disabled_state.exists(),
+        "disabled refusal must not create state directories"
+    );
 
     let journal_text =
         fs::read_to_string(root.join("journal").join("ord.mac.disabled.1.json")).unwrap();
     assert!(!journal_text.contains(canary));
     assert!(!format!("{:?}", answered.result).contains(canary));
 
-    // 2. Enabled but untrusted host refuses with ci.macos_untrusted_host and NotCreated evidence.
+    // 2. Enabled but untrusted host refuses with ci.macos_untrusted_host and no evidence without
+    //    acquiring canonical host lock or creating state.
+    let untrusted_state = root.join("state-untrusted");
     let untrusted = NativeRunner::new(
-        &root.join("state-untrusted"),
+        &untrusted_state,
         NativeRunnerConfig {
             execution: NativeExecution::Enabled,
             trust: HostTrust::Untrusted,
@@ -4940,15 +4936,41 @@ async fn shared_assignment_through_disabled_and_untrusted_mac_host_refuses_clean
         answered2.result.error_code.as_deref(),
         Some("ci.macos_untrusted_host")
     );
-    let att2: CleanupAttestation = serde_json::from_value(answered2.result.output.clone()).unwrap();
-    assert_eq!(att2.common().disposition, CleanupDisposition::NotCreated);
-    assert!(att2.matches_common(
-        RunTarget::MacosNative,
-        "mac-disabled-1",
-        "runner-mac-disabled-1"
-    ));
+    assert!(
+        answered2.result.output.is_null(),
+        "untrusted refusal without canonical ownership must emit no cleanup evidence: {:?}",
+        answered2.result.output
+    );
+    assert!(
+        !untrusted_state.exists(),
+        "untrusted refusal must not create state directories"
+    );
 
-    // 3. Order sealed to a different key is refused by Journal::answer before runner executes.
+    // 3. Injected-host disabled/untrusted refusal must NOT create the host lock file either.
+    let untouched_lock = root.join("untouched-disabled.lock");
+    let disabled_injected = NativeRunner::with_host(
+        &root.join("state-disabled-injected"),
+        NativeRunnerConfig::default(),
+        OfflineUnixHost::trusted_macos_arm64(untouched_lock.clone()),
+    );
+    let mut injected_params = serde_json::to_value(&assignment).unwrap();
+    let injected_res = disabled_injected.execute_order_action(
+        "ord.mac.disabled.injected.1",
+        uuid::Uuid::new_v4(),
+        &mut injected_params,
+    );
+    assert!(!injected_res.ok);
+    assert_eq!(
+        injected_res.error_code.as_deref(),
+        Some("ci.macos_native_disabled")
+    );
+    assert!(injected_res.output.is_null());
+    assert!(
+        !untouched_lock.exists(),
+        "disabled refusal must not activate or create host lock file"
+    );
+
+    // 4. Order sealed to a different key is refused by Journal::answer before runner executes.
     let wrong_seal = orbit_proto::seal::SealKey::generate();
     let bad_order = sealed_scaleset_order("ord.mac.badkey.1", "mini", &params_json, &wrong_seal);
     let recall3 = journal.recall(&bad_order.id, &bad_order.kind).unwrap();
@@ -5367,4 +5389,562 @@ fn shared_cancellation_rpc_covers_fenced_signaled_unverified_recovering_and_inva
             .unwrap(),
         CancelOrderReply::Recovering
     );
+}
+
+#[test]
+fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_duplicates_and_uncertain_state()
+ {
+    // 0. Bare preflight/SlotsFull ScalesetError variants must never self-attest NotCreated.
+    for bare in [
+        ScalesetError::Disabled,
+        ScalesetError::UntrustedHost,
+        ScalesetError::UnsupportedProductionBootstrap("unverified".into()),
+        ScalesetError::UnsupportedOs("linux".into()),
+        ScalesetError::UnsupportedArch("x86_64".into()),
+        ScalesetError::NotHeadless("interactive".into()),
+        ScalesetError::InvalidRunnerAccount("missing".into()),
+        ScalesetError::UntrustedRunnerInstall("symlink".into()),
+        ScalesetError::SlotsFull {
+            active: 2,
+            quarantined: 0,
+        },
+        ScalesetError::HostLockContended("held".into()),
+        ScalesetError::StateError("io".into()),
+        ScalesetError::ReplayRefused {
+            code: "ci.scaleset_replay_refused",
+            detail: "dup".into(),
+        },
+    ] {
+        assert_eq!(bare.cleanup_disposition(), None, "{bare:?}");
+        assert!(!bare.cleanup_verified(), "{bare:?}");
+    }
+
+    let tmp = TestTempDir::new();
+    let root = tmp.path().to_path_buf();
+    let script = write_script(&root, "bootstrap.sh", MACOS_BOOTSTRAP_CONTRACT);
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+
+    // 1. Fresh post-lock preflight refusal on a clean host under canonical ownership proves NotCreated.
+    {
+        let lock = root.join("ev-fresh.lock");
+        let state_dir = root.join("state-fresh");
+        let host = OfflineUnixHost::trusted_macos_arm64(lock);
+        host.mutate(|s| {
+            s.profile.session = SessionMode::Interactive { console_uid: 501 };
+        });
+        let runner = NativeRunner::with_host(
+            &state_dir,
+            test_config(&root, script.clone(), source.clone()),
+            host.clone(),
+        );
+        let a = sample_macos_wire_assignment("mac-fresh-1", "runner-fresh-1", "jit-f1", 5, 5);
+        let mut p = serde_json::to_value(&a).unwrap();
+        let res = runner.execute_order_action("ord.ev.fresh.1", uuid::Uuid::new_v4(), &mut p);
+        assert!(!res.ok);
+        assert_eq!(res.error_code.as_deref(), Some("ci.macos_not_headless"));
+        let att: CleanupAttestation = serde_json::from_value(res.output).unwrap();
+        assert_eq!(
+            att,
+            CleanupAttestation::MacosNative(MacosCleanupEvidence {
+                run_id: "mac-fresh-1".into(),
+                runner_name: "runner-fresh-1".into(),
+                cleanup_verified: true,
+                disposition: CleanupDisposition::NotCreated,
+            })
+        );
+
+        // Symlinked jobs_root cannot verify job dir absence -> original error preserved, no evidence.
+        host.mutate(|s| s.profile.session = SessionMode::Headless);
+        let real_jobs = root.join("ev-real-jobs");
+        fs::create_dir_all(&real_jobs).unwrap();
+        let link_jobs = root.join("ev-link-jobs");
+        std::os::unix::fs::symlink(&real_jobs, &link_jobs).unwrap();
+        let mut bad_cfg = test_config(&root, script.clone(), source.clone());
+        bad_cfg.jobs_root = link_jobs;
+        let bad_runner = NativeRunner::with_host(
+            &root.join("state-bad-jobs"),
+            bad_cfg,
+            OfflineUnixHost::trusted_macos_arm64(root.join("ev-bad-jobs.lock")),
+        );
+        let mut p2 = serde_json::to_value(&a).unwrap();
+        let res2 =
+            bad_runner.execute_order_action("ord.ev.badjobs.1", uuid::Uuid::new_v4(), &mut p2);
+        assert!(!res2.ok);
+        assert_eq!(
+            res2.error_code.as_deref(),
+            Some("ci.macos_runner_install_untrusted")
+        );
+        assert!(res2.output.is_null());
+    }
+
+    // 2. Restarted / interrupted assignment redispatched under changed preflight MUST NOT attest NotCreated.
+    {
+        let state_dir = root.join("state-interrupted");
+        let store = DurableStore::new(&state_dir);
+        let job_dir = root.join("jobs").join("slot-0").join("mac-int-1");
+        store
+            .record_run_started("mac-int-1", "ord.ev.int.1", SlotId::Slot0, Utc::now())
+            .unwrap();
+        store
+            .save_order(
+                "ord.ev.int.1",
+                &LedgerRecord::Started {
+                    order_id: "ord.ev.int.1".into(),
+                    run_id: "mac-int-1".into(),
+                    slot: 0,
+                    started_at: Utc::now(),
+                },
+            )
+            .unwrap();
+        store
+            .save_slot(
+                SlotId::Slot0,
+                &SlotRecord::Starting {
+                    order_id: "ord.ev.int.1".into(),
+                    run_id: "mac-int-1".into(),
+                    runner_name: "runner-int-1".into(),
+                    boot_id: "boot-test-1".into(),
+                    job_dir,
+                    started_at: Utc::now(),
+                },
+            )
+            .unwrap();
+
+        let assignment =
+            sample_macos_wire_assignment("mac-int-1", "runner-int-1", "jit-int-1", 5, 5);
+
+        // 2a. Host switched to Disabled after restart: no lock created, original error, zero evidence.
+        let lock_dis = root.join("ev-int-dis.lock");
+        let mut cfg_dis = test_config(&root, script.clone(), source.clone());
+        cfg_dis.execution = NativeExecution::Disabled;
+        let runner_dis = NativeRunner::with_host(
+            &state_dir,
+            cfg_dis,
+            OfflineUnixHost::trusted_macos_arm64(lock_dis.clone()),
+        );
+        let mut p_dis = serde_json::to_value(&assignment).unwrap();
+        let res_dis =
+            runner_dis.execute_order_action("ord.ev.int.1", uuid::Uuid::new_v4(), &mut p_dis);
+        assert!(!res_dis.ok);
+        assert_eq!(
+            res_dis.error_code.as_deref(),
+            Some("ci.macos_native_disabled")
+        );
+        assert!(res_dis.output.is_null());
+        assert!(!lock_dis.exists());
+
+        // 2b. Host switched to NotHeadless after restart (unrecovered Starting slot + Started ledger):
+        //     original error preserved, zero cleanup evidence.
+        let host_nh = OfflineUnixHost::trusted_macos_arm64(root.join("ev-int-nh.lock"));
+        host_nh.mutate(|s| {
+            s.profile.session = SessionMode::Interactive { console_uid: 501 };
+        });
+        let runner_nh = NativeRunner::with_host(
+            &state_dir,
+            test_config(&root, script.clone(), source.clone()),
+            host_nh,
+        );
+        let mut p_nh = serde_json::to_value(&assignment).unwrap();
+        let res_nh =
+            runner_nh.execute_order_action("ord.ev.int.1", uuid::Uuid::new_v4(), &mut p_nh);
+        assert!(!res_nh.ok);
+        assert_eq!(res_nh.error_code.as_deref(), Some("ci.macos_not_headless"));
+        assert!(
+            res_nh.output.is_null(),
+            "interrupted assignment redispatched under NotHeadless must not attest NotCreated: {:?}",
+            res_nh.output
+        );
+
+        // 2c. Even if startup recovery cleared the slot (e.g. rebooted Active slot), orders/ + runs/
+        //     still record the prior start; redispatch under changed preflight MUST emit zero evidence!
+        let state_rec = root.join("state-int-recovered");
+        let store_rec = DurableStore::new(&state_rec);
+        store_rec
+            .record_run_started("mac-rec-1", "ord.ev.rec.1", SlotId::Slot0, Utc::now())
+            .unwrap();
+        store_rec
+            .save_order(
+                "ord.ev.rec.1",
+                &LedgerRecord::Started {
+                    order_id: "ord.ev.rec.1".into(),
+                    run_id: "mac-rec-1".into(),
+                    slot: 0,
+                    started_at: Utc::now(),
+                },
+            )
+            .unwrap();
+        let host_rec = OfflineUnixHost::trusted_macos_arm64(root.join("ev-int-rec.lock"));
+        host_rec.mutate(|s| {
+            s.profile.session = SessionMode::Interactive { console_uid: 501 };
+        });
+        let runner_rec = NativeRunner::with_host(
+            &state_rec,
+            test_config(&root, script.clone(), source.clone()),
+            host_rec,
+        );
+        runner_rec.recover_on_startup().unwrap();
+        assert_eq!(runner_rec.status().free_count(), 2);
+
+        // Same order_id + same run_id, same order_id + new run_id, and new order_id + same run_id:
+        for (oid, rid) in [
+            ("ord.ev.rec.1", "mac-rec-1"),
+            ("ord.ev.rec.1", "mac-rec-new-run"),
+            ("ord.ev.rec.new", "mac-rec-1"),
+        ] {
+            let dup = sample_macos_wire_assignment(rid, "runner-dup", "jit-dup", 5, 5);
+            let mut p = serde_json::to_value(&dup).unwrap();
+            let res = runner_rec.execute_order_action(oid, uuid::Uuid::new_v4(), &mut p);
+            assert!(!res.ok);
+            assert_eq!(res.error_code.as_deref(), Some("ci.macos_not_headless"));
+            assert!(
+                res.output.is_null(),
+                "historical duplicate ({oid}, {rid}) under changed preflight must emit no evidence"
+            );
+        }
+    }
+
+    // 3. Quarantined assignment redispatch with changed preflight & SlotsFull with quarantine.
+    {
+        let state_dir = root.join("state-quar");
+        let lock = root.join("ev-quar.lock");
+        let host = OfflineUnixHost::trusted_macos_arm64(lock);
+        host.mutate(|s| s.fail_remove_dir = Some("simulated EBUSY".into()));
+        let runner = NativeRunner::with_host(
+            &state_dir,
+            test_config(&root, script.clone(), source.clone()),
+            host.clone(),
+        );
+        let q1 = sample_macos_wire_assignment("mac-q-1", "runner-q-1", "jit-q1", 5, 5);
+        let mut pq1 = serde_json::to_value(&q1).unwrap();
+        let res_q1 = runner.execute_order_action("ord.ev.q.1", uuid::Uuid::new_v4(), &mut pq1);
+        assert_eq!(
+            res_q1.error_code.as_deref(),
+            Some("ci.runner_cleanup_unverified")
+        );
+        assert!(res_q1.output.is_null());
+        assert_eq!(runner.status().quarantined_count(), 1);
+
+        // Redispatch quarantined assignment under changed preflight -> original error, no evidence.
+        host.mutate(|s| {
+            s.profile.session = SessionMode::Interactive { console_uid: 501 };
+        });
+        let mut pq1_retry = serde_json::to_value(&q1).unwrap();
+        let res_q1_retry =
+            runner.execute_order_action("ord.ev.q.1", uuid::Uuid::new_v4(), &mut pq1_retry);
+        assert_eq!(
+            res_q1_retry.error_code.as_deref(),
+            Some("ci.macos_not_headless")
+        );
+        assert!(res_q1_retry.output.is_null());
+
+        // Quarantine second slot as well so SlotsFull { active: 0, quarantined: 2 } triggers.
+        host.mutate(|s| s.profile.session = SessionMode::Headless);
+        let q2 = sample_macos_wire_assignment("mac-q-2", "runner-q-2", "jit-q2", 5, 5);
+        let mut pq2 = serde_json::to_value(&q2).unwrap();
+        let res_q2 = runner.execute_order_action("ord.ev.q.2", uuid::Uuid::new_v4(), &mut pq2);
+        assert_eq!(
+            res_q2.error_code.as_deref(),
+            Some("ci.runner_cleanup_unverified")
+        );
+        assert_eq!(runner.status().quarantined_count(), 2);
+
+        // Fresh assignment hits SlotsFull with quarantined slots -> ci.slots_exhausted, NO evidence.
+        let fresh = sample_macos_wire_assignment("mac-q-fresh", "runner-q-fresh", "jit-qf", 5, 5);
+        let mut pf = serde_json::to_value(&fresh).unwrap();
+        let res_full_q =
+            runner.execute_order_action("ord.ev.q.fresh", uuid::Uuid::new_v4(), &mut pf);
+        assert!(!res_full_q.ok);
+        assert_eq!(res_full_q.error_code.as_deref(), Some("ci.slots_exhausted"));
+        assert!(
+            res_full_q.output.is_null(),
+            "SlotsFull with quarantined slots must not attest NotCreated: {:?}",
+            res_full_q.output
+        );
+    }
+
+    // 4. Clean SlotsFull (2 active, 0 quarantined) attests NotCreated for fresh 3rd, while
+    //    concurrent duplicate order_id or run_id (with or without changed preflight) emits no evidence.
+    {
+        let gate_dir = root.join("ev-conc-gates");
+        fs::create_dir_all(&gate_dir).unwrap();
+        let release = gate_dir.join("release");
+        let hold_source = create_pinned_runner_source(
+            &root.join("ev-hold-src"),
+            &format!(
+                "#!/bin/sh\nset -eu\ntouch \"{}/ready-$ORBIT_CI_RUN_ID\"\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\nexit 0\n",
+                gate_dir.display(),
+                release.display(),
+            ),
+        );
+        let host = OfflineUnixHost::trusted_macos_arm64(root.join("ev-conc.lock"));
+        let runner = Arc::new(NativeRunner::with_host(
+            &root.join("state-conc"),
+            test_config(&root, script.clone(), hold_source),
+            host.clone(),
+        ));
+
+        let r1 = Arc::clone(&runner);
+        let t1 = thread::spawn(move || {
+            let a = sample_macos_wire_assignment("mac-live-1", "runner-live-1", "jit-l1", 30, 5);
+            let mut p = serde_json::to_value(&a).unwrap();
+            r1.execute_order_action("ord.ev.live.1", uuid::Uuid::new_v4(), &mut p)
+        });
+        let r2 = Arc::clone(&runner);
+        let t2 = thread::spawn(move || {
+            let a = sample_macos_wire_assignment("mac-live-2", "runner-live-2", "jit-l2", 30, 5);
+            let mut p = serde_json::to_value(&a).unwrap();
+            r2.execute_order_action("ord.ev.live.2", uuid::Uuid::new_v4(), &mut p)
+        });
+        wait_for_file(&gate_dir.join("ready-mac-live-1"), Duration::from_secs(5));
+        wait_for_file(&gate_dir.join("ready-mac-live-2"), Duration::from_secs(5));
+
+        // 4a. Clean SlotsFull { active: 2, quarantined: 0 } for fresh 3rd -> NotCreated.
+        let third = sample_macos_wire_assignment("mac-live-3", "runner-live-3", "jit-l3", 5, 5);
+        let mut p3 = serde_json::to_value(&third).unwrap();
+        let res3 = runner.execute_order_action("ord.ev.live.3", uuid::Uuid::new_v4(), &mut p3);
+        assert!(!res3.ok);
+        assert_eq!(res3.error_code.as_deref(), Some("ci.slots_exhausted"));
+        let att3: CleanupAttestation = serde_json::from_value(res3.output).unwrap();
+        assert_eq!(att3.common().disposition, CleanupDisposition::NotCreated);
+        assert!(att3.matches_common(RunTarget::MacosNative, "mac-live-3", "runner-live-3"));
+
+        // 4b. Concurrent duplicate order_id and duplicate run_id -> ReplayRefused, no evidence.
+        let dup_oid =
+            sample_macos_wire_assignment("mac-other-run", "runner-dup-oid", "jit-do", 5, 5);
+        let mut pdo = serde_json::to_value(&dup_oid).unwrap();
+        let res_do = runner.execute_order_action("ord.ev.live.1", uuid::Uuid::new_v4(), &mut pdo);
+        assert_eq!(
+            res_do.error_code.as_deref(),
+            Some("ci.scaleset_duplicate_order")
+        );
+        assert!(res_do.output.is_null());
+
+        let dup_rid = sample_macos_wire_assignment("mac-live-1", "runner-dup-rid", "jit-dr", 5, 5);
+        let mut pdr = serde_json::to_value(&dup_rid).unwrap();
+        let res_dr =
+            runner.execute_order_action("ord.ev.other.ord", uuid::Uuid::new_v4(), &mut pdr);
+        assert_eq!(
+            res_dr.error_code.as_deref(),
+            Some("ci.scaleset_replay_refused")
+        );
+        assert!(res_dr.output.is_null());
+
+        // 4c. Concurrent duplicate order_id and run_id while host preflight is NotHeadless:
+        //     original preflight error preserved, NO cleanup evidence!
+        host.mutate(|s| {
+            s.profile.session = SessionMode::Interactive { console_uid: 501 };
+        });
+        let mut pdo_nh = serde_json::to_value(&dup_oid).unwrap();
+        let res_do_nh =
+            runner.execute_order_action("ord.ev.live.1", uuid::Uuid::new_v4(), &mut pdo_nh);
+        assert_eq!(
+            res_do_nh.error_code.as_deref(),
+            Some("ci.macos_not_headless")
+        );
+        assert!(res_do_nh.output.is_null());
+
+        let mut pdr_nh = serde_json::to_value(&dup_rid).unwrap();
+        let res_dr_nh =
+            runner.execute_order_action("ord.ev.other.ord", uuid::Uuid::new_v4(), &mut pdr_nh);
+        assert_eq!(
+            res_dr_nh.error_code.as_deref(),
+            Some("ci.macos_not_headless")
+        );
+        assert!(res_dr_nh.output.is_null());
+
+        fs::write(&release, b"go").unwrap();
+        assert!(t1.join().unwrap().ok);
+        assert!(t2.join().unwrap().ok);
+    }
+
+    // 5. Uncertain / corrupt durable state and cancellation fencing edge cases.
+    {
+        let state_dir = root.join("state-uncertain");
+        let host = OfflineUnixHost::trusted_macos_arm64(root.join("ev-uncertain.lock"));
+        let runner = NativeRunner::with_host(
+            &state_dir,
+            test_config(&root, script.clone(), source.clone()),
+            host.clone(),
+        );
+        runner.recover_on_startup().unwrap();
+
+        // 5a. Clean fenced cancellation proves NotCreated.
+        assert_eq!(
+            runner
+                .cancel_order_rpc(orbit_proto::rpc::CancelOrder {
+                    id: "ord.ev.fence.clean".into(),
+                    kind: orbit_proto::action::CI_SCALESET_RUN.into(),
+                })
+                .unwrap(),
+            CancelOrderReply::Fenced
+        );
+        let f_clean = sample_macos_wire_assignment("mac-fence-clean", "runner-fc", "jit-fc", 5, 5);
+        let mut pfc = serde_json::to_value(&f_clean).unwrap();
+        let res_fc =
+            runner.execute_order_action("ord.ev.fence.clean", uuid::Uuid::new_v4(), &mut pfc);
+        assert_eq!(
+            res_fc.error_code.as_deref(),
+            Some(orbit_proto::rpc::CANCELLED)
+        );
+        let att_fc: CleanupAttestation = serde_json::from_value(res_fc.output).unwrap();
+        assert_eq!(att_fc.common().disposition, CleanupDisposition::NotCreated);
+
+        // 5b. Fenced order paired with a previously recorded run_id -> preserves operation.cancelled,
+        //     emits NO cleanup evidence!
+        let store = DurableStore::new(&state_dir);
+        store
+            .record_run_started("mac-already-ran", "ord.ev.prior", SlotId::Slot0, Utc::now())
+            .unwrap();
+        assert_eq!(
+            runner
+                .cancel_order_rpc(orbit_proto::rpc::CancelOrder {
+                    id: "ord.ev.fence.duprun".into(),
+                    kind: orbit_proto::action::CI_SCALESET_RUN.into(),
+                })
+                .unwrap(),
+            CancelOrderReply::Fenced
+        );
+        let f_dup = sample_macos_wire_assignment("mac-already-ran", "runner-fdup", "jit-fd", 5, 5);
+        let mut pfd = serde_json::to_value(&f_dup).unwrap();
+        let res_fd =
+            runner.execute_order_action("ord.ev.fence.duprun", uuid::Uuid::new_v4(), &mut pfd);
+        assert_eq!(
+            res_fd.error_code.as_deref(),
+            Some(orbit_proto::rpc::CANCELLED)
+        );
+        assert!(
+            res_fd.output.is_null(),
+            "fenced order with duplicate run_id must not attest NotCreated: {:?}",
+            res_fd.output
+        );
+
+        // 5c. Corrupt slot file on disk -> both NotHeadless preflight and fenced cancel emit NO evidence.
+        fs::create_dir_all(state_dir.join("scaleset").join("slots")).unwrap();
+        fs::write(
+            state_dir.join("scaleset").join("slots").join("slot-0.json"),
+            b"{corrupt json",
+        )
+        .unwrap();
+        assert_eq!(
+            runner
+                .cancel_order_rpc(orbit_proto::rpc::CancelOrder {
+                    id: "ord.ev.fence.corrupt".into(),
+                    kind: orbit_proto::action::CI_SCALESET_RUN.into(),
+                })
+                .unwrap(),
+            CancelOrderReply::Fenced
+        );
+        let f_cor =
+            sample_macos_wire_assignment("mac-fence-corrupt", "runner-fcor", "jit-fcor", 5, 5);
+        let mut pfcor = serde_json::to_value(&f_cor).unwrap();
+        let res_fcor =
+            runner.execute_order_action("ord.ev.fence.corrupt", uuid::Uuid::new_v4(), &mut pfcor);
+        assert_eq!(
+            res_fcor.error_code.as_deref(),
+            Some(orbit_proto::rpc::CANCELLED)
+        );
+        assert!(
+            res_fcor.output.is_null(),
+            "fenced order with corrupt slot file must not attest NotCreated: {:?}",
+            res_fcor.output
+        );
+
+        host.mutate(|s| {
+            s.profile.session = SessionMode::Interactive { console_uid: 501 };
+        });
+        let nh_cor = sample_macos_wire_assignment("mac-nh-corrupt", "runner-nhc", "jit-nhc", 5, 5);
+        let mut pnhc = serde_json::to_value(&nh_cor).unwrap();
+        let res_nhc =
+            runner.execute_order_action("ord.ev.nh.corrupt", uuid::Uuid::new_v4(), &mut pnhc);
+        assert_eq!(res_nhc.error_code.as_deref(), Some("ci.macos_not_headless"));
+        assert!(
+            res_nhc.output.is_null(),
+            "preflight refusal with corrupt slot file must not attest NotCreated: {:?}",
+            res_nhc.output
+        );
+
+        // Remove corrupt slot file, then corrupt order ledger entry -> preflight refusal emits NO evidence.
+        fs::remove_file(state_dir.join("scaleset").join("slots").join("slot-0.json")).unwrap();
+        fs::create_dir_all(state_dir.join("scaleset").join("orders")).unwrap();
+        fs::write(
+            state_dir
+                .join("scaleset")
+                .join("orders")
+                .join("ord.ev.corrupt.ord.json"),
+            b"{bad order json",
+        )
+        .unwrap();
+        let mut pordc = serde_json::to_value(&nh_cor).unwrap();
+        let res_ordc =
+            runner.execute_order_action("ord.ev.corrupt.ord", uuid::Uuid::new_v4(), &mut pordc);
+        assert_eq!(
+            res_ordc.error_code.as_deref(),
+            Some("ci.macos_not_headless")
+        );
+        assert!(
+            res_ordc.output.is_null(),
+            "preflight refusal with corrupt order ledger must not attest NotCreated: {:?}",
+            res_ordc.output
+        );
+
+        // Failed state read (runs path is a regular file -> ENOTDIR) -> preflight refusal emits NO evidence.
+        let bad_runs_state = root.join("state-bad-runs");
+        fs::create_dir_all(bad_runs_state.join("scaleset")).unwrap();
+        fs::write(bad_runs_state.join("scaleset").join("runs"), b"not-a-dir").unwrap();
+        let bad_runs_runner = NativeRunner::with_host(
+            &bad_runs_state,
+            test_config(&root, script.clone(), source.clone()),
+            {
+                let h = OfflineUnixHost::trusted_macos_arm64(root.join("ev-bad-runs.lock"));
+                h.mutate(|s| {
+                    s.profile.session = SessionMode::Interactive { console_uid: 501 };
+                });
+                h
+            },
+        );
+        let mut prun_err = serde_json::to_value(&nh_cor).unwrap();
+        let res_run_err = bad_runs_runner.execute_order_action(
+            "ord.ev.unreadable.runs",
+            uuid::Uuid::new_v4(),
+            &mut prun_err,
+        );
+        assert_eq!(
+            res_run_err.error_code.as_deref(),
+            Some("ci.macos_not_headless")
+        );
+        assert!(
+            res_run_err.output.is_null(),
+            "preflight refusal with unreadable runs state must not attest NotCreated: {:?}",
+            res_run_err.output
+        );
+
+        // Empty boot_id (uncertain host state) -> ci.scaleset_state_failed, NO evidence.
+        host.mutate(|s| {
+            s.profile.session = SessionMode::Headless;
+            s.profile.boot_id.clear();
+        });
+        let mut pboot = serde_json::to_value(&nh_cor).unwrap();
+        let res_boot =
+            runner.execute_order_action("ord.ev.emptyboot", uuid::Uuid::new_v4(), &mut pboot);
+        assert_eq!(
+            res_boot.error_code.as_deref(),
+            Some("ci.scaleset_state_failed")
+        );
+        assert!(res_boot.output.is_null());
+
+        // HostLockContended (another controller owns canonical lock) -> ci.scaleset_lock_held, NO evidence.
+        let rival = NativeRunner::with_host(
+            &root.join("state-rival"),
+            test_config(&root, script, source),
+            OfflineUnixHost::trusted_macos_arm64(root.join("ev-uncertain.lock")),
+        );
+        let mut prival = serde_json::to_value(&nh_cor).unwrap();
+        let res_rival =
+            rival.execute_order_action("ord.ev.rival.1", uuid::Uuid::new_v4(), &mut prival);
+        assert_eq!(
+            res_rival.error_code.as_deref(),
+            Some("ci.scaleset_lock_held")
+        );
+        assert!(res_rival.output.is_null());
+    }
 }

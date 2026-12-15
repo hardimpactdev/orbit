@@ -403,11 +403,11 @@ impl ScalesetError {
             Self::SlotsFull { .. } => "ci.slots_exhausted",
             Self::ReplayRefused { code, .. } => code,
             Self::Cancelled {
-                cleanup_verified: true,
+                quarantined_slot: None,
                 ..
             } => rpc::CANCELLED,
             Self::Cancelled {
-                cleanup_verified: false,
+                quarantined_slot: Some(_),
                 ..
             } => "ci.runner_cleanup_unverified",
             Self::TimedOut {
@@ -439,63 +439,30 @@ impl ScalesetError {
         }
     }
 
-    /// Whether cleanup absence was verified for any slot resources touched by this failure.
+    /// Whether this error itself carries positive verified-cleanup evidence.
     ///
-    /// Pre-admission refusals that never claimed a slot or created files return `true`.
+    /// Returns `true` only when [`Self::cleanup_disposition`] is `Some(_)`. Pre-admission
+    /// refusals (`Disabled`, `UntrustedHost`, `NotHeadless`, `SlotsFull`, etc.) do not carry
+    /// durable absence proof inside the error variant alone and return `false` here; callers must
+    /// rely on runtime evidence-based attestation rather than error variants.
     #[must_use]
     pub const fn cleanup_verified(&self) -> bool {
-        match self {
-            Self::Cancelled {
-                cleanup_verified, ..
-            }
-            | Self::TimedOut {
-                cleanup_verified, ..
-            }
-            | Self::StartupFailed {
-                cleanup_verified, ..
-            }
-            | Self::ExecutionFailed {
-                cleanup_verified, ..
-            } => *cleanup_verified,
-            Self::CleanupUnverified { .. } => false,
-            Self::InvalidInput(_)
-            | Self::Disabled
-            | Self::UntrustedHost
-            | Self::UnsupportedProductionBootstrap(_)
-            | Self::HostLockContended(_)
-            | Self::RecoveryRefused(_)
-            | Self::UnsupportedOs(_)
-            | Self::UnsupportedArch(_)
-            | Self::NotHeadless(_)
-            | Self::InvalidRunnerAccount(_)
-            | Self::UntrustedRunnerInstall(_)
-            | Self::SlotsFull { .. }
-            | Self::ReplayRefused { .. }
-            | Self::StateError(_) => true,
-        }
+        self.cleanup_disposition().is_some()
     }
 
-    /// Shared [`CleanupDisposition`] when this failure positively established absence of all
-    /// resources for this assignment (`NotCreated` or `RemovedAndAbsent`).
+    /// Shared [`CleanupDisposition`] when this error variant itself positively established absence
+    /// of all resources for this assignment during verified teardown or verified pre-start
+    /// cancellation (`NotCreated` or `RemovedAndAbsent`).
     ///
-    /// Returns `None` whenever cleanup failed or is uncertain, a slot was quarantined, the order
-    /// was invalid, the host lock was contended, durable state failed, or an earlier/concurrent
-    /// run may still own resources (`ReplayRefused`). Callers must never emit
-    /// [`MacosCleanupEvidence`] when this returns `None`.
+    /// Never infers `NotCreated` from bare preflight, `SlotsFull`, lock, replay, or state error
+    /// variants. Pre-claim `NotCreated` attestation is produced exclusively by the runtime after
+    /// proving durable absence under canonical host ownership and the runtime state lock.
     #[must_use]
     pub const fn cleanup_disposition(&self) -> Option<CleanupDisposition> {
         match self {
-            Self::Disabled
-            | Self::UntrustedHost
-            | Self::UnsupportedProductionBootstrap(_)
-            | Self::UnsupportedOs(_)
-            | Self::UnsupportedArch(_)
-            | Self::NotHeadless(_)
-            | Self::InvalidRunnerAccount(_)
-            | Self::UntrustedRunnerInstall(_)
-            | Self::SlotsFull { .. } => Some(CleanupDisposition::NotCreated),
             Self::Cancelled {
                 cleanup_verified: true,
+                quarantined_slot: None,
                 disposition,
                 ..
             } => *disposition,
@@ -512,15 +479,21 @@ impl ScalesetError {
                 ..
             } => Some(CleanupDisposition::RemovedAndAbsent),
             Self::InvalidInput(_)
+            | Self::Disabled
+            | Self::UntrustedHost
+            | Self::UnsupportedProductionBootstrap(_)
             | Self::HostLockContended(_)
             | Self::RecoveryRefused(_)
+            | Self::UnsupportedOs(_)
+            | Self::UnsupportedArch(_)
+            | Self::NotHeadless(_)
+            | Self::InvalidRunnerAccount(_)
+            | Self::UntrustedRunnerInstall(_)
+            | Self::SlotsFull { .. }
             | Self::ReplayRefused { .. }
             | Self::StateError(_)
             | Self::CleanupUnverified { .. }
-            | Self::Cancelled {
-                cleanup_verified: false,
-                ..
-            }
+            | Self::Cancelled { .. }
             | Self::TimedOut {
                 cleanup_verified: false,
                 ..
@@ -563,7 +536,7 @@ impl ScalesetError {
         if matches!(
             self,
             Self::Cancelled {
-                cleanup_verified: true,
+                quarantined_slot: None,
                 ..
             }
         ) {
@@ -636,18 +609,17 @@ impl fmt::Display for ScalesetError {
             ),
             Self::ReplayRefused { detail, .. } => f.write_str(detail),
             Self::Cancelled {
-                cleanup_verified: true,
+                quarantined_slot: None,
                 detail,
                 ..
             } => write!(f, "CI runner order cancelled ({detail})"),
             Self::Cancelled {
-                cleanup_verified: false,
-                quarantined_slot,
+                quarantined_slot: Some(slot),
                 detail,
                 ..
             } => write!(
                 f,
-                "CI runner order cancelled but cleanup was not verified (slot={quarantined_slot:?}): {detail}"
+                "CI runner order cancelled but cleanup was not verified (slot={slot:?}): {detail}"
             ),
             Self::TimedOut {
                 timeout,
