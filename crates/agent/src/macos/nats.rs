@@ -20,6 +20,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::ai_forwarder;
+use super::app_sign;
 use super::vmpal;
 use super::wireguard::WireGuardManager;
 use super::{config, host, metrics, sync::MacSync};
@@ -503,19 +504,21 @@ pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
     json!({ "managers": managers })
 }
 
-/// Dispatches one opened JetStream order on macOS. `instance.task_export` needs the node's out-bucket and is refused
-/// here; the order consumer runs it through [`dispatch_order_with`].
+/// Dispatches one opened JetStream order on macOS. `instance.task_export` and `macos.app_sign` need
+/// the node's object channels and are refused here; the order consumer runs them through
+/// [`dispatch_order_with`].
 #[cfg(test)]
 pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionResult {
-    dispatch_order_with(ctx, kind, params, None)
+    dispatch_order_with(ctx, kind, params, None, None)
 }
 
-/// [`dispatch_order`] with the sink `instance.task_export` uploads its verified bundle to.
+/// [`dispatch_order`] with the object channels used by `instance.task_export` and `macos.app_sign`.
 fn dispatch_order_with(
     ctx: &MacContext,
     kind: &str,
     params: &Value,
     sink: Option<&dyn vmpal::BundleSink>,
+    signing_objects: Option<&dyn app_sign::ObjectChannel>,
 ) -> ActionResult {
     let run_id = Uuid::new_v4();
     match kind {
@@ -671,6 +674,23 @@ fn dispatch_order_with(
                 ),
             ),
         },
+        action::MACOS_APP_SIGN => match signing_objects {
+            Some(objects) => {
+                let host_state = macos_signing_host_state(ctx);
+                let runner = app_sign::SystemToolRunner;
+                match app_sign::run(&host_state, objects, &runner, params) {
+                    Ok(output) => ActionResult::success(run_id, output),
+                    Err(err) => ActionResult::failure(run_id, err),
+                }
+            }
+            None => ActionResult::failure(
+                run_id,
+                ActionError::coded(
+                    orbit_proto::macos_signing::error_code::INPUT_UNAVAILABLE,
+                    "object channel unavailable for macos.app_sign",
+                ),
+            ),
+        },
         other => ActionResult::failure(
             run_id,
             ActionError::coded(
@@ -688,6 +708,30 @@ fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Val
         agent_write(ctx, p)
     } else {
         apply_tool_write(ctx.primary_user.as_deref(), p, update)
+    }
+}
+
+/// Snapshots this macOS host's identity, effective uid, active console uid, and resolved
+/// unprivileged `primary_user` for `macos.app_sign`.
+fn macos_signing_host_state(ctx: &MacContext) -> app_sign::HostState {
+    let primary_user = ctx
+        .primary_user
+        .as_deref()
+        .and_then(|name| host::resolve_unprivileged_user(name).ok())
+        .map(|user| app_sign::SigningUser {
+            name: user.name,
+            uid: user.uid,
+            gid: user.gid,
+            home: PathBuf::from(user.home()),
+        });
+    let effective_uid = host::effective_uid();
+    app_sign::HostState {
+        node: ctx.node.clone(),
+        is_macos: cfg!(target_os = "macos"),
+        effective_uid,
+        console_uid: host::console_uid(),
+        primary_user,
+        chown_scratch: effective_uid == 0,
     }
 }
 
@@ -881,6 +925,12 @@ impl OrderHandler for MacOrderHandler {
             prefix: self.prefix.clone(),
             node: ctx.node.clone(),
         };
+        let signing_objects = app_sign::JetStreamObjectChannel {
+            client: self.client.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            prefix: self.prefix.clone(),
+            node: ctx.node.clone(),
+        };
         with_progress_ack(delivery, ack_wait, async move {
             let mutation_lock = ctx.sync.mutation_lock();
             let _guard = if is_tool_mutation(&request.kind) {
@@ -891,7 +941,8 @@ impl OrderHandler for MacOrderHandler {
             let kind = request.kind;
             let params = request.params;
             tokio::task::spawn_blocking(move || {
-                let result = dispatch_order_with(&ctx, &kind, &params, Some(&sink));
+                let result =
+                    dispatch_order_with(&ctx, &kind, &params, Some(&sink), Some(&signing_objects));
                 // The swap an agent Tool write prepared on this thread starts once the receipt is stored.
                 let pending = agent_install::take_pending().map(|plan| PendingSwap {
                     plan: Some(plan),
@@ -1382,5 +1433,15 @@ mod tests {
         assert!(in_flight.claim("op.1").is_some());
         drop(claim);
         assert!(in_flight.claim("op.0").is_some());
+    }
+
+    #[test]
+    fn macos_app_sign_refuses_without_object_channel() {
+        let result = dispatch_order(&ctx(), action::MACOS_APP_SIGN, &json!({}));
+        assert!(!result.ok);
+        assert_eq!(
+            result.error_code.as_deref(),
+            Some(orbit_proto::macos_signing::error_code::INPUT_UNAVAILABLE)
+        );
     }
 }

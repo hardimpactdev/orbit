@@ -235,6 +235,10 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::NODE_POOL_EXPAND => storage::expand_pool(ctx, &req.params),
         action::INCUS_PEER_CLIENT_IDENTITY => instance::peer_client_identity(ctx, &req.params),
         action::INCUS_PEER_TRUST_ENSURE => instance::peer_trust_ensure(ctx, &req.params),
+        action::MACOS_APP_SIGN => Err(ActionError::coded(
+            orbit_proto::macos_signing::error_code::HOST_REFUSED,
+            "macos.app_sign runs on macOS host mini only",
+        )),
         other => {
             Err(ActionError::from(format!("unknown action kind: {other}"))
                 .with_code("action.unknown"))
@@ -735,5 +739,17 @@ pub(crate) mod tests {
             Ok(json!({"transfer": "op-1", "sha256": digest, "bytes": 10})),
         );
         assert_eq!(export.output["sha256"], digest);
+    }
+
+    #[test]
+    fn linux_executor_refuses_macos_app_sign_with_host_refused() {
+        let ctx = ctx();
+        let r = req(action::MACOS_APP_SIGN);
+        let res = dispatch(&ctx, &r);
+        assert!(!res.ok);
+        assert_eq!(
+            res.error_code.as_deref(),
+            Some(orbit_proto::macos_signing::error_code::HOST_REFUSED)
+        );
     }
 }
