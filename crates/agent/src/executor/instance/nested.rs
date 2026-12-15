@@ -64,16 +64,78 @@ pub fn volume_config(
         .collect())
 }
 
-/// The keys a nested container gets before its first start: nesting, the interceptions an inner Incus needs, an
-/// isolated map wide enough for its guests, and the Project's memory and swap limits.
-pub fn container_config(fleet: &NestedFleet) -> std::collections::BTreeMap<String, String> {
+/// A writable copy's Incus limit and the same limit in bytes for admission.
+pub(super) struct FeatureMemory {
+    pub limit: String,
+    pub bytes: u64,
+}
+
+impl FeatureMemory {
+    /// Resolve from the destination's applied settings on each probe, copy and retry.
+    pub fn resolve(settings: &super::Settings, fleet: &NestedFleet) -> Result<Self, ActionError> {
+        let applied = settings
+            .effective()
+            .role_settings
+            .filter(|rs| rs.hosts_nested_fleet() && rs.validate().is_ok())
+            .ok_or_else(|| {
+                ActionError::coded(
+                    "instance.nested_fleet_unavailable",
+                    "The node needs valid applied nested fleet settings.",
+                )
+            })?;
+        let requested = fleet.memory();
+        let bytes = memory_bytes(requested)?;
+        if let Some(cap) = applied.nested_memory_cap_gib
+            && u64::from(cap) * super::GIB < bytes
+        {
+            return Ok(Self {
+                limit: format!("{cap}GiB"),
+                bytes: u64::from(cap) * super::GIB,
+            });
+        }
+        Ok(Self {
+            limit: requested.to_owned(),
+            bytes,
+        })
+    }
+
+    /// A retry must never raise an existing limit, even after the operator clears the cap.
+    pub fn for_start(self, current: Option<&str>, running: bool) -> Result<String, ActionError> {
+        if let Some(limit) = current
+            && memory_bytes(limit)? <= self.bytes
+        {
+            return Ok(limit.to_owned());
+        }
+        if running {
+            return Err(ActionError::coded(
+                "instance.replica_capacity",
+                "The running copy exceeds its memory limit. Stop it before retrying.",
+            ));
+        }
+        Ok(self.limit)
+    }
+}
+
+fn memory_bytes(limit: &str) -> Result<u64, ActionError> {
+    orbit_incus::parse_size_bytes(limit)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
+            ActionError::coded("instance.replica_capacity", "Invalid nested memory limit.")
+        })
+}
+
+/// The keys a stopped nested container gets before boot. Swap remains the Project's separate limit.
+fn container_config(
+    fleet: &NestedFleet,
+    memory: &str,
+) -> std::collections::BTreeMap<String, String> {
     [
         ("security.nesting", "true"),
         ("security.syscalls.intercept.mknod", "true"),
         ("security.syscalls.intercept.setxattr", "true"),
         ("security.idmap.isolated", "true"),
         ("security.idmap.size", nested_fleet::IDMAP_SIZE),
-        ("limits.memory", fleet.memory()),
+        ("limits.memory", memory),
         ("limits.memory.swap", fleet.swap()),
     ]
     .into_iter()
@@ -345,7 +407,12 @@ impl Inner {
     }
 
     /// Attaches the volume and sets the nesting keys on the stopped container `name`. A repeat changes nothing.
-    pub fn configure(&self, name: &str, fleet: &NestedFleet) -> Result<(), ActionError> {
+    pub fn configure(
+        &self,
+        name: &str,
+        fleet: &NestedFleet,
+        memory: &str,
+    ) -> Result<(), ActionError> {
         orbit_incus::device_ensure(&DeviceRequest {
             project: self.project.clone(),
             instance: name.to_owned(),
@@ -359,7 +426,7 @@ impl Inner {
         orbit_incus::config_ensure(&orbit_incus::ConfigRequest {
             project: self.project.clone(),
             instance: name.to_owned(),
-            config: container_config(fleet),
+            config: container_config(fleet, memory),
             timeout_ms: 60_000,
             socket: None,
         })
@@ -702,8 +769,44 @@ mod tests {
     }
 
     #[test]
+    fn reconfigure_never_raises_a_project_or_existing_limit_and_keeps_swap() {
+        let mut settings = crate::executor::roles::tests::settings("orbit");
+        settings.role_settings = Some(orbit_proto::RoleSettings {
+            nested_fleet: Some(true),
+            nested_memory_cap_gib: Some(10),
+            ..Default::default()
+        });
+        let mut f = fleet();
+        f.swap = Some("3GiB".into());
+        for (request, existing, wanted) in [
+            (None, None, "10GiB"),
+            (Some("32GiB"), Some("32GiB"), "10GiB"),
+            (Some("8192MiB"), Some("10GiB"), "8192MiB"),
+            (Some("1TiB"), Some("6GiB"), "6GiB"),
+        ] {
+            f.memory = request.map(str::to_owned);
+            let memory = FeatureMemory::resolve(&settings, &f)
+                .unwrap()
+                .for_start(existing, false)
+                .unwrap();
+            let config = container_config(&f, &memory);
+            assert_eq!(config["limits.memory"], wanted);
+            assert_eq!(config["limits.memory.swap"], "3GiB");
+            assert!(orbit_incus::config_admitted("limits.memory", wanted));
+        }
+        let memory = FeatureMemory::resolve(&settings, &f).unwrap();
+        assert!(memory.for_start(Some("32GiB"), true).is_err());
+        settings
+            .role_settings
+            .as_mut()
+            .unwrap()
+            .nested_memory_cap_gib = Some(0);
+        assert!(FeatureMemory::resolve(&settings, &f).is_err());
+    }
+
+    #[test]
     fn the_container_gets_nesting_and_the_projects_limits() {
-        let config = container_config(&fleet());
+        let config = container_config(&fleet(), fleet().memory());
         assert_eq!(config["security.nesting"], "true");
         assert_eq!(config["security.idmap.size"], nested_fleet::IDMAP_SIZE);
         assert_eq!(config["limits.memory"], nested_fleet::DEFAULT_MEMORY);
