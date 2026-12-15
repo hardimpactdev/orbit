@@ -5,9 +5,12 @@ name: CI
 # Checks verdict (tools/ci-plan/gate.py --checks) requires exactly those jobs to succeed and every
 # other check job to be skipped. The release jobs build only after that verdict passes; Required
 # checks then judges the checks and the release jobs together. Conn's checks are callable
-# workflows beside this file. Every job runs on a GitHub-hosted runner without secrets; only a
-# main push that changed an Orbit binary publishes, and only Orbit binaries, and only while the
-# reviewed switch tools/ci-plan/publishing.json turns `builds-main` on (on: Orbit's existing main builds).
+# workflows beside this file. Every job runs without secrets on a GitHub-hosted runner, except
+# the single reviewed opt-in for `macos-agent` on the dedicated `orbit-mini-vm` runner (enabled
+# only by repository variable on hardimpactdev/orbit for trusted human same-repo PRs or human
+# pushes to main; hosted `xcode-27` otherwise). Only a main push that changed an Orbit binary
+# publishes, and only Orbit binaries, and only while the reviewed switch
+# tools/ci-plan/publishing.json turns `builds-main` on (on: Orbit's existing main builds).
 
 on:
   pull_request:
@@ -222,21 +225,118 @@ jobs:
     name: macOS agent
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'macos-agent') && needs.plan.outputs.proved != 'true'
-    runs-on: xcode-27
+    # Reviewed self-hosted opt-in for this job only: fixed label `orbit-mini-vm` when enabled on
+    # hardimpactdev/orbit for trusted human same-repo PRs or human pushes to main; hosted xcode-27
+    # for forks, untrusted users, bots, merge_group, dispatch, other events, missing metadata, or flag off.
+    runs-on: >-
+      ${{
+      vars.ORBIT_MINI_VM_ENABLED == 'true'
+      && github.repository == 'hardimpactdev/orbit'
+      && github.actor != ''
+      && !endsWith(github.actor, '[bot]')
+      && github.triggering_actor != ''
+      && !endsWith(github.triggering_actor, '[bot]')
+      && github.event.sender.type == 'User'
+      && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+      || (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
+      && github.event.pull_request.user.type == 'User'
+      && github.event.pull_request.user.login != ''
+      && !endsWith(github.event.pull_request.user.login, '[bot]')
+      && (github.event.pull_request.author_association == 'OWNER'
+      || github.event.pull_request.author_association == 'MEMBER'
+      || github.event.pull_request.author_association == 'COLLABORATOR'
+      || (github.event.pull_request.user.id == 18613261
+      && github.actor_id == '18613261'
+      && github.triggering_actor == github.actor))))
+      && 'orbit-mini-vm' || 'xcode-27'
+      }}
     timeout-minutes: 30
     steps:
       - name: macOS 27 with its SDK
         # Before checkout: the repository root exists, a job's default folder does not yet.
+        # Standalone Command Line Tools are supported; xcodebuild is optional for this Rust job.
         working-directory: .
+        env:
+          ROUTE_FLAG_ENABLED: ${{ vars.ORBIT_MINI_VM_ENABLED == 'true' }}
+          ROUTE_REPO_MATCH: ${{ github.repository == 'hardimpactdev/orbit' }}
+          ROUTE_ACTOR_HUMAN: ${{ github.actor != '' && !endsWith(github.actor, '[bot]') }}
+          ROUTE_TRIGGERING_ACTOR_HUMAN: ${{ github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') }}
+          ROUTE_SENDER_USER: ${{ github.event.sender.type == 'User' }}
+          ROUTE_EVENT_PUSH_MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          ROUTE_EVENT_PR: ${{ github.event_name == 'pull_request' }}
+          ROUTE_PR_SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' }}
+          ROUTE_PR_HUMAN_USER: >-
+            ${{
+            github.event.pull_request.user.type == 'User'
+            && github.event.pull_request.user.login != ''
+            && !endsWith(github.event.pull_request.user.login, '[bot]')
+            }}
+          ROUTE_PR_TRUSTED_ASSOC: >-
+            ${{
+            github.event.pull_request.author_association == 'OWNER'
+            || github.event.pull_request.author_association == 'MEMBER'
+            || github.event.pull_request.author_association == 'COLLABORATOR'
+            }}
+          ROUTE_PR_ACCOUNT_MATCH: >-
+            ${{
+            github.event.pull_request.user.id == 18613261
+            && github.actor_id == '18613261'
+            && github.triggering_actor == github.actor
+            }}
         run: |
-          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
-          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
-          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
+          set -euo pipefail
+          os="$(sw_vers -productVersion)"
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          dev_dir="$(xcode-select -p 2>/dev/null || echo unknown)"
+          if tool_ver="$(xcodebuild -version 2>/dev/null | sed -n 1p)" && [[ -n "$tool_ver" ]]; then
+            tools="$tool_ver ($dev_dir)"
+          else
+            tools="Command Line Tools ($dev_dir)"
+          fi
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $tools"
+          echo "orbit-mini-vm routing: flag=${ROUTE_FLAG_ENABLED:-unset} repo=${ROUTE_REPO_MATCH:-unset} actor=${ROUTE_ACTOR_HUMAN:-unset} triggering_actor=${ROUTE_TRIGGERING_ACTOR_HUMAN:-unset} sender_user=${ROUTE_SENDER_USER:-unset}"
+          echo "orbit-mini-vm event: push_main=${ROUTE_EVENT_PUSH_MAIN:-unset} pull_request=${ROUTE_EVENT_PR:-unset}"
+          echo "orbit-mini-vm pr: same_head_repo=${ROUTE_PR_SAME_REPO:-unset} human_user=${ROUTE_PR_HUMAN_USER:-unset} trusted_assoc=${ROUTE_PR_TRUSTED_ASSOC:-unset} account_match=${ROUTE_PR_ACCOUNT_MATCH:-unset}"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::macos-agent requires macOS 27 with the macOS 27 SDK"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          clean: true
           persist-credentials: false
+      - name: Isolate Mini VM work and temp directories
+        if: runner.environment != 'github-hosted'
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          umask 077
+          work_re='^/tmp/om\.[A-Za-z0-9]{8}$'
+          work_root="$(mktemp -d /tmp/om.XXXXXXXX)"
+          trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
+          [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] || { echo "::error::Unexpected Mini VM work directory: $work_root" >&2; exit 1; }
+          chmod 700 "$work_root"
+          mkdir -m 700 "$work_root/target" "$work_root/tmp"
+          {
+            echo "CARGO_BUILD_JOBS=2"
+            echo "CARGO_TARGET_DIR=$work_root/target"
+            echo "TMPDIR=$work_root/tmp"
+            echo "ORBIT_MINI_VM_WORK_DIR=$work_root"
+          } >> "$GITHUB_ENV"
+          trap - EXIT
+      - name: Verify pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          if [[ -x "$HOME/.cargo/bin/rustup" ]]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          expected="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
+          [[ -n "$expected" ]] || { echo "::error::Could not read toolchain channel from rust-toolchain.toml"; exit 1; }
+          rustup show active-toolchain
+          actual="$(rustc --version)"
+          echo "$actual"
+          [[ "$actual" == "rustc ${expected} "* ]] || { echo "::error::Expected rustc ${expected} from rust-toolchain.toml, got: ${actual}"; exit 1; }
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        if: needs.plan.outputs.clean != 'true'
+        if: needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'
         with:
           # macOS 27 targets only: no cache from an older macOS or its SDK.
           prefix-key: v0-rust-macos27
@@ -244,7 +344,27 @@ jobs:
       - run: cargo check --locked --package orbit-agent
       # The macOS daemon lives in the binary, not the library, so `--lib` would filter every test out.
       - name: macOS security unit tests
-        run: "cargo test --locked --package orbit-agent --bin orbit-agent macos::"
+        run: |
+          set -euo pipefail
+          tmp_root="${TMPDIR:-${RUNNER_TEMP:?}}"
+          log="$(mktemp "${tmp_root%/}/macos-agent-tests.XXXXXX")"
+          trap 'rm -f "$log"' EXIT
+          cargo test --locked --package orbit-agent --bin orbit-agent macos:: | tee "$log"
+          passed="$(awk '{ gsub(/\033\[[0-9;]*m/, ""); if ($1 == "test" && $2 == "result:" && $3 == "ok.") sum += $4 } END { print sum + 0 }' "$log")"
+          echo "Passed macos:: tests: $passed"
+          (( passed > 0 )) || { echo "::error::Expected at least one passing macos:: unit test, got $passed"; exit 1; }
+      - name: Clean up Mini VM work and temp directories
+        if: always() && runner.environment != 'github-hosted' && env.ORBIT_MINI_VM_WORK_DIR != ''
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          work_root="${ORBIT_MINI_VM_WORK_DIR:-}"
+          [[ -n "$work_root" ]] || exit 0
+          work_re='^/tmp/om\.[A-Za-z0-9]{8}$'
+          [[ "$work_root" =~ $work_re && ! -L "$work_root" ]] || { echo "::error::Refusing unsafe Mini VM work directory: $work_root" >&2; exit 1; }
+          [[ -e "$work_root" ]] || exit 0
+          [[ -d "$work_root" && -O "$work_root" ]] || { echo "::error::Refusing unsafe Mini VM work directory: $work_root" >&2; exit 1; }
+          rm -rf -- "$work_root"
 
   macos-ipc:
     name: macOS IPC
