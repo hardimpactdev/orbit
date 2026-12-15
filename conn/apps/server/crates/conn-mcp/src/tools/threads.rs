@@ -1199,8 +1199,23 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
         ("queue", _) | (_, Some(_)) => json!({"type": "queue_after_active"}),
         _ => json!({"type": "start_immediately"}),
     };
-    if mode == "queue" && !fresh {
-        check_first_claude_effort(cx, &projection, &command_id, args).await?;
+    if mode == "queue"
+        && !fresh
+        && let Some(selection) = first_send_selection(&projection, args)
+    {
+        // The Codex check comes first: Claude's reads only a Claude `effort`.
+        match check_codex_effort(cx, selection) {
+            Err(refusal) if !sent_before(cx, &command_id).await? => {
+                return Err(match refusal {
+                    ToolError::Failure { code, message } => {
+                        fail(code, format!("{message} {RETRY_FIRST_SEND}"))
+                    }
+                    other => other,
+                });
+            }
+            Err(_) => {}
+            Ok(()) => check_first_claude_effort(cx, selection, &command_id).await?,
+        }
     }
     let sender = cx.caller_thread_id().map(str::to_owned);
     let mut command = json!({
@@ -1277,31 +1292,41 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
 /// not checked here.
 const CLAUDE_RANKED_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-/// Refuses the first queued send on an idle Claude thread whose saved ranked effort its model
-/// no longer offers in the Station's current listing, the one `orchestrator_capabilities`
-/// reads. An idle launch saves the selection before the first prompt, and the choices can
-/// change in between. A send this command identity already made replays as before; a
-/// delegated child, a maintenance command, a thread with messages or runs, another driver, an
-/// unlisted model, and an effort descriptor that is not a populated select are left alone. The
-/// refusal comes before dispatch, so it records nothing and the same request ID can retry.
-async fn check_first_claude_effort(
-    cx: &Cx<'_>,
-    projection: &Value,
-    command_id: &str,
-    args: &Args,
-) -> Result<(), ToolError> {
+/// How a refused first send goes on once the caller has corrected the thread's selection.
+const RETRY_FIRST_SEND: &str = "Change the thread's effort with conn_thread_configure, then retry this send with the same clientRequestId.";
+
+/// The saved selection of an idle thread whose first queued send is checked against the
+/// Station's current listing, the one `orchestrator_capabilities` reads. An idle launch saves
+/// the selection before the first prompt, and the choices can change in between. A delegated
+/// child, a maintenance command and a thread with messages or runs are left alone (`None`).
+fn first_send_selection<'p>(projection: &'p Value, args: &Args) -> Option<&'p Value> {
     let thread = &projection["thread"];
     let empty = |key: &str| projection[key].as_array().is_none_or(Vec::is_empty);
     let text = str_arg(args, "message").unwrap_or_default().trim();
-    if thread["delegatedFrom"].is_object()
+    let skipped = thread["delegatedFrom"].is_object()
         || !empty("messages")
         || !empty("runs")
         || text.eq_ignore_ascii_case("/compact")
-        || text.eq_ignore_ascii_case("/logout")
-    {
-        return Ok(());
-    }
-    let selection = &thread["modelSelection"];
+        || text.eq_ignore_ascii_case("/logout");
+    (!skipped).then_some(&thread["modelSelection"])
+}
+
+/// Whether this send's command identity was handled before: it replays its recorded outcome,
+/// so a first-send check no longer applies to it.
+async fn sent_before(cx: &Cx<'_>, command_id: &str) -> Result<bool, ToolError> {
+    cx.engine().has_receipt(command_id).await.map_err(internal)
+}
+
+/// Refuses the first queued send (see [`first_send_selection`]) of a Claude thread whose saved
+/// ranked effort its model no longer offers. A send this command identity already made replays
+/// as before; another driver, an unlisted model, and an effort descriptor that is not a
+/// populated select are left alone. The refusal comes before dispatch, so it records nothing
+/// and the same request ID can retry.
+async fn check_first_claude_effort(
+    cx: &Cx<'_>,
+    selection: &Value,
+    command_id: &str,
+) -> Result<(), ToolError> {
     let (Some(instance), Some(model)) = (
         selection["instanceId"].as_str(),
         selection["model"].as_str(),
@@ -1342,18 +1367,13 @@ async fn check_first_claude_effort(
         return Ok(());
     }
     // Only a fresh send is checked: one this identity made replays its recorded outcome.
-    if cx
-        .engine()
-        .has_receipt(command_id)
-        .await
-        .map_err(internal)?
-    {
+    if sent_before(cx, command_id).await? {
         return Ok(());
     }
     Err(fail(
         "invalid_request",
         format!(
-            "Model {model} on Claude instance {instance} no longer offers effort \"{effort}\". It offers: {}. Change the thread's effort with conn_thread_configure, then retry this send with the same clientRequestId. orchestrator_capabilities lists each model's current options.",
+            "Model {model} on Claude instance {instance} no longer offers effort \"{effort}\". It offers: {}. {RETRY_FIRST_SEND} orchestrator_capabilities lists each model's current options.",
             offered.join(", ")
         ),
     ))
