@@ -2,13 +2,17 @@
 //! reads the agent's unit through `systemctl` and its binary through `/proc`.
 
 use std::io;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use super::swap::{self, Host, Plan, output, quiet};
+use super::swap::{self, Host, ManagedProxy, Plan, output, quiet};
 use super::{Health, Node, SWAP_ARG, plan_path, runtime, start_with};
 use crate::ToolError;
+
+/// Timeout for one TCP connect readiness probe against the managed proxy listener.
+const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Whether systemd started this process, as indicated by its per-unit invocation ID.
 pub fn under_systemd() -> bool {
@@ -88,6 +92,83 @@ fn proxy_unit_for(agent_unit: &str) -> Option<String> {
         .map(|prefix| format!("{prefix}-proxy.service"))
 }
 
+/// Parses `systemctl show --property=ExecStart --value <unit>` for an Orbit-managed egress proxy
+/// bound to `root`'s `current/bin/orbit-agent` binary, returning its `--listen` [`SocketAddr`].
+///
+/// Rejects multi-command units, unrelated binaries, other agent folders, pinned non-`current`
+/// binary paths, non-`proxy` subcommands, and missing/invalid `--listen` addresses so unrelated
+/// services are never touched.
+pub(crate) fn parse_managed_proxy_exec_start(root: &Path, raw: &str) -> Option<SocketAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?.trim();
+    let mut path_field = None;
+    let mut argv_field = None;
+    for part in inner.split(" ; ") {
+        let Some((key, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "path" => path_field = Some(value.trim()),
+            "argv[]" => argv_field = Some(value.trim()),
+            _ => {}
+        }
+    }
+    let path = path_field?;
+    let expected = root.join("current").join(runtime::AGENT);
+    let expected_canon = std::fs::canonicalize(root)
+        .ok()
+        .map(|canon| canon.join("current").join(runtime::AGENT));
+    let path_matches = Path::new(path) == expected
+        || expected_canon
+            .as_deref()
+            .is_some_and(|canon| Path::new(path) == canon);
+    if !path_matches {
+        return None;
+    }
+    let argv: Vec<&str> = argv_field?.split_ascii_whitespace().collect();
+    if argv.first().copied() != Some(path) || argv.get(1).copied() != Some("proxy") {
+        return None;
+    }
+    let mut i = 2;
+    while i < argv.len() {
+        let arg = argv[i];
+        let raw_addr = if let Some(inline) = arg.strip_prefix("--listen=") {
+            Some(inline)
+        } else if arg == "--listen" {
+            i += 1;
+            argv.get(i).copied()
+        } else {
+            None
+        };
+        if let Some(raw_addr) = raw_addr {
+            return raw_addr.parse::<SocketAddr>().ok().filter(|a| a.port() > 0);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Verifies that a previously running proxy process's `/proc/<pid>/exe` belongs to `root`.
+///
+/// Returns `Some(Some(version))` when the binary is live under `<root>/<version>/bin/orbit-agent`,
+/// `Some(None)` when it was an Orbit binary under `root` that has since been unlinked (` (deleted)`),
+/// and `None` for any unrelated executable.
+pub(crate) fn managed_proxy_exe_version(root: &Path, exe: &Path) -> Option<Option<String>> {
+    if let Some(version) = runtime::version_for_root(root, exe) {
+        return Some(Some(version));
+    }
+    let stripped = exe.to_str()?.strip_suffix(" (deleted)")?;
+    let stripped_path = Path::new(stripped);
+    if runtime::version_of(root, stripped_path).is_some() {
+        return Some(None);
+    }
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    runtime::version_of(&canon_root, stripped_path).map(|_| None)
+}
+
 /// Reads `/proc/<pid>/exe` links under `proc_root`, skipping vanished/inaccessible entries.
 /// Returns `Err` if `proc_root` itself cannot be read so callers fail closed.
 fn proc_exes(proc_root: &Path) -> std::io::Result<Vec<PathBuf>> {
@@ -151,6 +232,30 @@ impl Host for System {
         Ok(exes)
     }
 
+    fn managed_proxy(&mut self, root: &Path) -> Option<ManagedProxy> {
+        let proxy_unit = self.proxy_unit.clone()?;
+        if !self.active(&proxy_unit) {
+            return None;
+        }
+        let pid = self.main_pid(&proxy_unit)?;
+        let exec_start = output(
+            "systemctl",
+            &["show", "--property=ExecStart", "--value", &proxy_unit],
+        )?;
+        let listen_addr = parse_managed_proxy_exec_start(root, &exec_start)?;
+        let exe = self.exe(pid)?;
+        let previous_version = managed_proxy_exe_version(root, &exe)?;
+        Some(ManagedProxy {
+            unit: proxy_unit,
+            listen_addr,
+            previous_version,
+        })
+    }
+
+    fn tcp_ready(&mut self, addr: SocketAddr) -> bool {
+        TcpStream::connect_timeout(&addr, PROXY_CONNECT_TIMEOUT).is_ok()
+    }
+
     fn now(&self) -> Instant {
         Instant::now()
     }
@@ -190,5 +295,66 @@ mod tests {
         );
         assert!(proc_exes(&dir.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_proxy_exec_start_and_exe_filters() {
+        let root = Path::new("/opt/orbit-agent");
+        let standard = "{ path=/opt/orbit-agent/current/bin/orbit-agent ; \
+            argv[]=/opt/orbit-agent/current/bin/orbit-agent proxy --listen 10.253.2.1:3128 --cidr 10.253.2.0/24 ; \
+            ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }";
+        assert_eq!(
+            parse_managed_proxy_exec_start(root, standard),
+            Some("10.253.2.1:3128".parse().unwrap())
+        );
+
+        let inline_with_upstream = "{ path=/opt/orbit-agent/current/bin/orbit-agent ; \
+            argv[]=/opt/orbit-agent/current/bin/orbit-agent proxy --listen=10.253.4.1:3128 --cidr=10.253.4.0/24 --upstream-proxy http://10.253.0.1:3128 ; \
+            ignore_errors=no }";
+        assert_eq!(
+            parse_managed_proxy_exec_start(root, inline_with_upstream),
+            Some("10.253.4.1:3128".parse().unwrap())
+        );
+
+        // Unrelated binary, other prefix, pinned non-current version, non-proxy subcommand,
+        // missing/invalid listen, or multi-line ExecStart must all be rejected.
+        for rejected in [
+            "",
+            "{ path=/usr/sbin/squid ; argv[]=/usr/sbin/squid -N ; ignore_errors=no }",
+            "{ path=/opt/orbit-alt-agent/current/bin/orbit-agent ; argv[]=/opt/orbit-alt-agent/current/bin/orbit-agent proxy --listen 10.253.2.1:3128 ; ignore_errors=no }",
+            "{ path=/opt/orbit-agent/v1/bin/orbit-agent ; argv[]=/opt/orbit-agent/v1/bin/orbit-agent proxy --listen 10.253.2.1:3128 ; ignore_errors=no }",
+            "{ path=/opt/orbit-agent/current/bin/orbit-agent ; argv[]=/opt/orbit-agent/current/bin/orbit-agent ai-forwarder ; ignore_errors=no }",
+            "{ path=/opt/orbit-agent/current/bin/orbit-agent ; argv[]=/opt/orbit-agent/current/bin/orbit-agent proxy --cidr 10.253.2.0/24 ; ignore_errors=no }",
+            "{ path=/opt/orbit-agent/current/bin/orbit-agent ; argv[]=/opt/orbit-agent/current/bin/orbit-agent proxy --listen 10.253.2.1:0 ; ignore_errors=no }",
+            "{ path=/opt/orbit-agent/current/bin/orbit-agent ; argv[]=/opt/orbit-agent/current/bin/orbit-agent proxy --listen 10.253.2.1:3128 }\n{ path=/bin/true ; argv[]=/bin/true }",
+        ] {
+            assert_eq!(
+                parse_managed_proxy_exec_start(root, rejected),
+                None,
+                "should reject {rejected:?}"
+            );
+        }
+
+        // Running executable ownership check: accepts live or unlinked binaries under `root`,
+        // rejects unrelated executables.
+        assert_eq!(
+            managed_proxy_exe_version(root, Path::new("/opt/orbit-agent/v1/bin/orbit-agent")),
+            Some(Some("v1".into()))
+        );
+        assert_eq!(
+            managed_proxy_exe_version(
+                root,
+                Path::new("/opt/orbit-agent/v0/bin/orbit-agent (deleted)")
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            managed_proxy_exe_version(root, Path::new("/usr/sbin/squid")),
+            None
+        );
+        assert_eq!(
+            managed_proxy_exe_version(root, Path::new("/opt/other-agent/v1/bin/orbit-agent")),
+            None
+        );
     }
 }

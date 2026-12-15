@@ -1454,6 +1454,7 @@ mod tests {
             running: true,
             need_reload,
             started_us: 1,
+            main_pid: None,
         };
         let mut asked = None;
         assert!(drop_in_reloads(false, path, |u| {

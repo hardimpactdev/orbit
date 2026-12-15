@@ -274,7 +274,9 @@ struct UnitActions<R, D, E, S> {
 
 fn converge_unit<R, D, E, S>(
     proxy_unit: &str,
-    restart_paths: &[String],
+    unit_file: &str,
+    current_link: &str,
+    binary: &str,
     unit_changed: bool,
     clock: &check::Clock,
     ops: &mut UnitActions<R, D, E, S>,
@@ -297,7 +299,7 @@ where
     if !started {
         let is_stale = before
             .as_ref()
-            .is_some_and(|u| check::stale(u, restart_paths, clock));
+            .is_some_and(|u| check::proxy_stale(u, unit_file, current_link, binary, clock));
         if unit_changed || is_stale {
             (ops.restart_unit)(proxy_unit)?;
             changed = true;
@@ -341,8 +343,15 @@ pub fn converge(cfg: &Config, gateway: &str, cidr: &str) -> Result<bool, String>
         },
         restart_unit: |unit: &str| runner::command(&["systemctl", "restart", unit]).map(drop),
     };
-    let restart_paths = cfg.restart_paths("/etc/systemd/system");
-    changed |= converge_unit(&cfg.unit, &restart_paths, unit_changed, &clock, &mut ops)?;
+    changed |= converge_unit(
+        &cfg.unit,
+        &proxy_unit_path,
+        &cfg.current,
+        &cfg.binary,
+        unit_changed,
+        &clock,
+        &mut ops,
+    )?;
 
     wait_listener(gateway, cfg.port, Duration::from_secs(30))?;
     require_active(&cfg.unit)?;
@@ -605,10 +614,9 @@ mod tests {
         std::fs::write(&unit_path, b"[Unit]\n").unwrap();
         let current = dir.join("current");
         std::os::unix::fs::symlink("v1", &current).unwrap();
-        let restart_paths = [
-            unit_path.to_str().unwrap().to_owned(),
-            current.to_str().unwrap().to_owned(),
-        ];
+        let unit_file = unit_path.to_str().unwrap().to_owned();
+        let current_link = current.to_str().unwrap().to_owned();
+        let binary = current.join("bin/orbit-agent").to_str().unwrap().to_owned();
 
         let clock = check::Clock::now();
         let fresh_start = u64::try_from(clock.monotonic_us + 60_000_000).unwrap();
@@ -618,6 +626,7 @@ mod tests {
             running: true,
             need_reload: false,
             started_us: stale_start,
+            main_pid: None,
         });
         let run = |unit_changed: bool| -> (bool, Vec<String>) {
             let log = std::cell::RefCell::new(Vec::new());
@@ -637,7 +646,9 @@ mod tests {
             };
             let changed = converge_unit(
                 "orbit-proxy.service",
-                &restart_paths,
+                &unit_file,
+                &current_link,
+                &binary,
                 unit_changed,
                 &clock,
                 &mut ops,
