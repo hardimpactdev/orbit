@@ -39,6 +39,8 @@ mod phases;
 mod phpactor;
 pub(super) mod publish;
 mod release;
+mod replica;
+pub(super) use replica::run as replicate;
 pub mod render;
 mod source;
 mod step_command;
@@ -278,6 +280,7 @@ struct Environment {
 struct Source {
     instance_id: u64,
     snapshot: String,
+    replica: Option<orbit_proto::replica::Verified>,
 }
 
 /// The `store` credential line of a GitHub App token for `url`'s host, as `orbit-git` takes it.

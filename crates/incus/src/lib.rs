@@ -121,7 +121,7 @@ pub use read::{Input as InstanceQuery, Readiness};
 pub use snapshot::snapshot_ensure;
 pub use snapshot::Input as SnapshotRequest;
 pub use trust::{certificate_fingerprint_pem, ServerInfo};
-pub use volume::volume_ensure;
+pub use volume::{parse_size_bytes, volume_ensure};
 pub use volume::{
     Input as VolumeRequest, PeerTls, VolumeCopyScope, VolumePushRefresh,
     TLS_PIN_MISMATCH as VOLUME_TLS_PIN_MISMATCH,

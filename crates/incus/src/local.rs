@@ -757,3 +757,54 @@ fn kill(control: &mut WebSocket<UnixStream>) {
     let _ = control.close(None);
     let _ = control.flush();
 }
+
+impl Local {
+    /// Offers an exact snapshot for pull migration on this node. The caller seals the single-use websocket secrets
+    /// before returning them through the agent journal.
+    ///
+    /// # Errors
+    /// Returns an error if Incus refuses the migration or omits a required capability.
+    pub fn migration_offer(
+        &self,
+        path: &str,
+        body: &Value,
+        deadline: Instant,
+    ) -> Result<(String, std::collections::BTreeMap<String, String>), Failure> {
+        if !path.starts_with("/1.0/")
+            || path.contains(char::is_whitespace)
+            || !path.contains("/snapshots/")
+            || body["migration"] != true
+            || body.get("target").is_some()
+        {
+            return Err(Failure::new(
+                "incus.input_invalid",
+                "expected a snapshot migration",
+            ));
+        }
+        let (code, response) = self
+            .server
+            .until(deadline)
+            .envelope("POST", path, Some(body))?;
+        crate::volume::parse_push_sink_operation(path, code, &response)
+    }
+
+    /// Waits on a locally opened migration. Never surface websocket URLs in a failure.
+    ///
+    /// # Errors
+    /// Returns an error on an invalid operation reference, failed migration or timeout.
+    pub fn finish_migration(&self, operation: &str, deadline: Instant) -> Result<(), Failure> {
+        let id = operation
+            .strip_prefix("/1.0/operations/")
+            .unwrap_or_default();
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(Failure::new(
+                "incus.input_invalid",
+                "invalid migration operation",
+            ));
+        }
+        self.server
+            .until(deadline)
+            .wait(operation)
+            .map_err(|e| Failure::new(e.code, "snapshot migration failed"))
+    }
+}

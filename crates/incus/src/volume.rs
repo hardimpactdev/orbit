@@ -300,8 +300,9 @@ fn config_matches(key: &str, actual: &Value, wanted: &str) -> bool {
     false
 }
 
-/// Parses an Incus byte-size string (whole positive integer with an optional binary or SI unit).
-fn parse_size_bytes(value: &str) -> Option<u64> {
+/// Converts a whole Incus size with an optional binary or SI unit to bytes.
+#[must_use]
+pub fn parse_size_bytes(value: &str) -> Option<u64> {
     const UNITS: [(&str, u64); 13] = [
         ("KiB", 1024),
         ("MiB", 1024_u64.pow(2)),
@@ -816,7 +817,7 @@ fn validate_copy_source(source: &str) -> Result<(), Failure> {
     }
 }
 
-fn parse_push_sink_operation(
+pub(super) fn parse_push_sink_operation(
     path: &str,
     code: u16,
     envelope: &Value,
