@@ -1553,4 +1553,226 @@ mod tests {
         timeline.deleted = true;
         assert!(ThreadRecord::resolve(&empty_shell, Some(&timeline), &tid).is_none());
     }
+
+    #[test]
+    fn provider_switch_old_roster_cleanup_keeps_open_listed_and_reopened_records_aligned() {
+        use conn_contract::{
+            OrchestrationV2ProviderGoalStatus as GoalStatus,
+            OrchestrationV2ThreadStreamItem as ThreadStreamItem,
+        };
+
+        let frames: Vec<Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/thread_turn_stream.json"))
+                .expect("fixture decodes");
+        let base_snap = frames[0].clone();
+        let tid = base_snap["projection"]["thread"]["id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let fixed_ts = "2027-01-15T08:00:00.000Z";
+        let restart_ts = "2027-01-15T08:05:00.000Z";
+        let claude_pt = "provider-thread:claudeAgent:t1";
+        let codex_pt = "provider-thread:codex:t1";
+        let nonempty_roster = json!([{
+            "taskId": "bg-1",
+            "kind": "command",
+            "command": "npm test -- --watch",
+            "description": "watch",
+            "runId": "run:t1:1",
+            "awaited": true,
+        }]);
+        let beta = json!({
+            "objective": "Beta",
+            "status": "paused",
+            "tokensUsed": 12,
+            "tokenBudget": null,
+            "timeUsedSeconds": 3,
+        });
+        let gamma = json!({
+            "objective": "Gamma",
+            "status": "active",
+            "tokensUsed": 20,
+            "tokenBudget": null,
+            "timeUsedSeconds": 5,
+        });
+        let make_pt = |id: &str,
+                       instance: &str,
+                       status: &str,
+                       goal: Option<Value>,
+                       roster: Value,
+                       updated_at: &str| {
+            let mut row = json!({
+                "id": id,
+                "driver": instance,
+                "providerInstanceId": instance,
+                "providerSessionId": format!("provider-session:{id}"),
+                "appThreadId": tid,
+                "ownerNodeId": null,
+                "nativeThreadRef": null,
+                "nativeConversationHeadRef": null,
+                "status": status,
+                "firstRunOrdinal": 1,
+                "lastRunOrdinal": 1,
+                "handoffIds": [],
+                "forkedFrom": null,
+                "pendingBackgroundTasks": roster,
+                "createdAt": fixed_ts,
+                "updatedAt": updated_at,
+            });
+            if let Some(goal) = goal {
+                row["goal"] = goal;
+            }
+            row
+        };
+        let make_ev = |seq: i64, ty: &str, payload: Value| {
+            serde_json::from_value::<ThreadStreamItem>(json!({
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": format!("event:{seq}"),
+                    "type": ty,
+                    "threadId": tid,
+                    "occurredAt": fixed_ts,
+                    "payload": payload,
+                }
+            }))
+            .expect("event decodes")
+        };
+
+        let empty_shell = ShellState::default();
+        // Station shell rule (`shell.rs:345-351`): `goal: null` when `activeProviderThreadId` is null.
+        let listed_null_shell = ShellState::from_parts(
+            Vec::new(),
+            vec![thread(&tid, "p", |row| {
+                row["providerInstanceId"] = json!("codex");
+                row["activeProviderThreadId"] = Value::Null;
+                row["goal"] = Value::Null;
+            })],
+            Vec::new(),
+            Some(22),
+        );
+
+        for (label, cleanup_ts) in [
+            ("release-same-ts", fixed_ts),
+            ("restart-new-ts", restart_ts),
+        ] {
+            let mut snap = base_snap.clone();
+            snap["snapshotSequence"] = json!(20);
+            snap["projection"]["thread"]["providerInstanceId"] = json!("claudeAgent");
+            snap["projection"]["thread"]["activeProviderThreadId"] = json!(claude_pt);
+            snap["projection"]["providerThreads"] = json!([make_pt(
+                claude_pt,
+                "claudeAgent",
+                "idle",
+                Some(beta.clone()),
+                nonempty_roster.clone(),
+                fixed_ts,
+            )]);
+            snap["projection"]["runs"] = json!([]);
+
+            let mut live = ThreadState::new(&tid);
+            assert!(live.apply(serde_json::from_value(snap.clone()).expect("snap decodes")));
+            let open_before =
+                ThreadRecord::resolve(&empty_shell, Some(&live), &tid).expect("open before");
+            assert_eq!(
+                open_before.goal().map(|g| g.objective.as_str()),
+                Some("Beta")
+            );
+
+            let mut switched = snap["projection"]["thread"].clone();
+            switched["providerInstanceId"] = json!("codex");
+            switched["activeProviderThreadId"] = Value::Null;
+            switched["updatedAt"] = json!(fixed_ts);
+            assert!(live.apply(make_ev(21, "thread.provider-switched", switched.clone())));
+
+            let cleaned_pt = make_pt(
+                claude_pt,
+                "claudeAgent",
+                "idle",
+                Some(beta.clone()),
+                json!([]),
+                cleanup_ts,
+            );
+            let changed = live.apply(make_ev(22, "provider-thread.updated", cleaned_pt.clone()));
+            assert_eq!(
+                changed,
+                cleanup_ts != fixed_ts,
+                "{label}: redraw signal should match whether tracked provider row changed"
+            );
+
+            // Fresh snapshot/reopen of seq 22.
+            let mut resnap = snap.clone();
+            resnap["snapshotSequence"] = json!(22);
+            resnap["projection"]["thread"] = switched.clone();
+            resnap["projection"]["providerThreads"] = json!([cleaned_pt]);
+            let mut reopened = ThreadState::new(&tid);
+            assert!(reopened.apply(serde_json::from_value(resnap).expect("resnap decodes")));
+
+            let open_live = ThreadRecord::resolve(&empty_shell, Some(&live), &tid).expect("open");
+            let open_reopened =
+                ThreadRecord::resolve(&empty_shell, Some(&reopened), &tid).expect("reopened");
+            let listed =
+                ThreadRecord::resolve(&listed_null_shell, Some(&live), &tid).expect("listed");
+            assert!(matches!(open_live, ThreadRecord::Open(_)));
+            assert!(matches!(open_reopened, ThreadRecord::Open(_)));
+            assert!(matches!(listed, ThreadRecord::Listed(_)));
+
+            assert_eq!(
+                open_live.goal(),
+                None,
+                "{label}: open-only must not revive Beta"
+            );
+            assert_eq!(
+                open_reopened.goal(),
+                None,
+                "{label}: reopened must have no goal"
+            );
+            assert_eq!(listed.goal(), None, "{label}: listed shell has no goal");
+            assert_eq!(open_live.goal_field(), open_reopened.goal_field());
+            assert_eq!(open_live.goal_field(), None);
+
+            // New Codex provider activation: provider-thread.updated alone does not promote Gamma;
+            // follow-up thread.metadata-updated activates Codex and aligns open, listed, reopened.
+            let codex_row = make_pt(
+                codex_pt,
+                "codex",
+                "active",
+                Some(gamma.clone()),
+                json!([]),
+                cleanup_ts,
+            );
+            assert!(live.apply(make_ev(23, "provider-thread.updated", codex_row.clone())));
+            assert_eq!(
+                ThreadRecord::resolve(&empty_shell, Some(&live), &tid)
+                    .expect("open pre-activate")
+                    .goal(),
+                None,
+                "{label}: provider-thread.updated alone must not promote Gamma"
+            );
+
+            let mut activated = switched;
+            activated["activeProviderThreadId"] = json!(codex_pt);
+            assert!(live.apply(make_ev(24, "thread.metadata-updated", activated.clone())));
+
+            let listed_gamma_shell = ShellState::from_parts(
+                Vec::new(),
+                vec![thread(&tid, "p", |row| {
+                    row["providerInstanceId"] = json!("codex");
+                    row["activeProviderThreadId"] = json!(codex_pt);
+                    row["goal"] = gamma.clone();
+                })],
+                Vec::new(),
+                Some(24),
+            );
+            let open_after =
+                ThreadRecord::resolve(&empty_shell, Some(&live), &tid).expect("open after");
+            let listed_after = ThreadRecord::resolve(&listed_gamma_shell, Some(&live), &tid)
+                .expect("listed after");
+            assert_eq!(open_after.goal(), listed_after.goal());
+            assert_eq!(open_after.goal_field(), listed_after.goal_field());
+            let g = open_after.goal().expect("Gamma active");
+            assert_eq!(g.objective, "Gamma");
+            assert_eq!(g.status, GoalStatus::Active);
+        }
+    }
 }

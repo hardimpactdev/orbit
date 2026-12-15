@@ -3548,4 +3548,254 @@ mod tests {
         assert_eq!(sg, None);
         assert_eq!(sf, Some(None));
     }
+
+    /// Switching providers between turns clears `activeProviderThreadId`, and subsequent old-row
+    /// background roster cleanup (both release-style same-timestamp and restart-style newer
+    /// timestamp) must never revive the old goal in live state, cached reopen, or open-only
+    /// `ThreadRecord` fallback; genuinely new provider activation promotes only after
+    /// `thread.metadata-updated`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn provider_switch_old_roster_cleanup_preserves_cache_and_reopen_parity() {
+        use conn_contract::OrchestrationV2ProviderGoalStatus as GoalStatus;
+        use conn_state::thread_details::ThreadRecord;
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let fixture = stream("thread_turn_stream.json");
+        let base_snap = fixture[0].clone();
+        let tid = base_snap["projection"]["thread"]["id"]
+            .as_str()
+            .unwrap_or("t1")
+            .to_owned();
+        let fixed_ts = "2027-01-15T08:00:00.000Z";
+        let restart_ts = "2027-01-15T08:05:00.000Z";
+        let claude_pt = "provider-thread:claudeAgent:t1";
+        let codex_pt = "provider-thread:codex:t1";
+        let nonempty_roster = json!([{
+            "taskId": "bg-1",
+            "kind": "command",
+            "command": "npm test -- --watch",
+            "description": "watch",
+            "runId": "run:t1:1",
+            "awaited": true,
+        }]);
+        let beta = json!({
+            "objective": "Beta",
+            "status": "paused",
+            "tokensUsed": 12,
+            "tokenBudget": null,
+            "timeUsedSeconds": 3,
+        });
+        let gamma = json!({
+            "objective": "Gamma",
+            "status": "active",
+            "tokensUsed": 20,
+            "tokenBudget": null,
+            "timeUsedSeconds": 5,
+        });
+        let make_pt = |id: &str,
+                       instance: &str,
+                       status: &str,
+                       goal: Option<Value>,
+                       roster: Value,
+                       updated_at: &str| {
+            let mut row = json!({
+                "id": id,
+                "driver": instance,
+                "providerInstanceId": instance,
+                "providerSessionId": format!("provider-session:{id}"),
+                "appThreadId": tid,
+                "ownerNodeId": null,
+                "nativeThreadRef": null,
+                "nativeConversationHeadRef": null,
+                "status": status,
+                "firstRunOrdinal": 1,
+                "lastRunOrdinal": 1,
+                "handoffIds": [],
+                "forkedFrom": null,
+                "pendingBackgroundTasks": roster,
+                "createdAt": fixed_ts,
+                "updatedAt": updated_at,
+            });
+            if let Some(goal) = goal {
+                row["goal"] = goal;
+            }
+            row
+        };
+        let make_ev = |seq: i64, ty: &str, payload: Value| -> Item {
+            from_json(json!({
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": format!("event:{seq}"),
+                    "type": ty,
+                    "threadId": tid,
+                    "occurredAt": fixed_ts,
+                    "payload": payload,
+                }
+            }))
+            .unwrap_or_else(|e| panic!("event: {e}"))
+        };
+        let sync_item = || -> Item {
+            from_json(json!({ "kind": "synchronized" })).unwrap_or_else(|e| panic!("sync: {e}"))
+        };
+        let empty_shell = ShellState::default();
+
+        for (label, db_name, cleanup_ts) in [
+            ("release-same-ts", "switch-release.sqlite3", fixed_ts),
+            ("restart-new-ts", "switch-restart.sqlite3", restart_ts),
+        ] {
+            let path = dir.path().join(db_name);
+            let mut snap = base_snap.clone();
+            snap["snapshotSequence"] = json!(20);
+            snap["projection"]["thread"]["providerInstanceId"] = json!("claudeAgent");
+            snap["projection"]["thread"]["activeProviderThreadId"] = json!(claude_pt);
+            snap["projection"]["providerThreads"] = json!([make_pt(
+                claude_pt,
+                "claudeAgent",
+                "idle",
+                Some(beta.clone()),
+                nonempty_roster.clone(),
+                fixed_ts,
+            )]);
+            snap["projection"]["runs"] = json!([]);
+
+            let mut e = engine(&path, Settings::default()).await;
+            open(&mut e, &tid).await;
+            let g = e.sub_generation[&tid];
+            assert!(e.handle_for(
+                &tid,
+                Some(g),
+                from_json(snap.clone()).unwrap_or_else(|err| panic!("snap: {err}")),
+            ));
+            assert!(!e.handle_for(&tid, Some(g), sync_item()));
+            assert_eq!(
+                e.thread(&tid)
+                    .unwrap_or_else(|| panic!("held"))
+                    .goal()
+                    .map(|x| x.objective.as_str()),
+                Some("Beta")
+            );
+
+            // Seq 21: between-turns provider switch clears activeProviderThreadId.
+            let mut switched = snap["projection"]["thread"].clone();
+            switched["providerInstanceId"] = json!("codex");
+            switched["activeProviderThreadId"] = Value::Null;
+            switched["updatedAt"] = json!(fixed_ts);
+            assert!(
+                e.handle_for(
+                    &tid,
+                    Some(g),
+                    make_ev(21, "thread.provider-switched", switched.clone()),
+                ),
+                "{label}: provider-switched away from Beta must signal redraw"
+            );
+
+            // Seq 22: old Claude roster cleanup with Beta still set on old row.
+            let cleaned = make_pt(
+                claude_pt,
+                "claudeAgent",
+                "idle",
+                Some(beta.clone()),
+                json!([]),
+                cleanup_ts,
+            );
+            let changed = e.handle_for(
+                &tid,
+                Some(g),
+                make_ev(22, "provider-thread.updated", cleaned),
+            );
+            assert_eq!(changed, cleanup_ts != fixed_ts, "{label}: redraw signal");
+
+            let live_state = e.thread(&tid).unwrap_or_else(|| panic!("held"));
+            let live_open = ThreadRecord::resolve(&empty_shell, Some(live_state), &tid)
+                .unwrap_or_else(|| panic!("open"));
+            assert_eq!(live_state.goal(), None, "{label}: live goal must stay None");
+            assert_eq!(
+                live_open.goal(),
+                None,
+                "{label}: open-only goal must stay None"
+            );
+            assert_eq!(live_open.goal_field(), None);
+            settle(&e, &tid).await;
+            drop(e);
+
+            // Cached peek + reopen + synchronized-only reconnect must agree with live (None).
+            let peeked = peek(&path, "env", Some(&tid))
+                .await
+                .thread
+                .unwrap_or_else(|| panic!("peeked"));
+            assert_eq!(peeked.sequence, Some(22));
+            assert_eq!(peeked.goal(), None, "{label}: peeked goal must stay None");
+            assert_eq!(peeked.goal_field(), None);
+
+            let mut e = engine(&path, Settings::default()).await;
+            open(&mut e, &tid).await;
+            assert_eq!(e.source(&tid), Some("device"));
+            let g = e.sub_generation[&tid];
+            assert!(!e.handle_for(&tid, Some(g), sync_item()));
+            let reopened_state = e.thread(&tid).unwrap_or_else(|| panic!("reopened"));
+            let reopened_open = ThreadRecord::resolve(&empty_shell, Some(reopened_state), &tid)
+                .unwrap_or_else(|| panic!("reopened open"));
+            assert_eq!(reopened_state.goal(), None, "{label}: reopened goal None");
+            assert_eq!(
+                reopened_open.goal(),
+                None,
+                "{label}: reopened open-only None"
+            );
+            assert_eq!(reopened_open.goal_field(), None);
+
+            // Seq 23-24: genuinely new Codex provider row + metadata-updated activation.
+            assert!(e.handle_for(
+                &tid,
+                Some(g),
+                make_ev(
+                    23,
+                    "provider-thread.updated",
+                    make_pt(
+                        codex_pt,
+                        "codex",
+                        "active",
+                        Some(gamma.clone()),
+                        json!([]),
+                        cleanup_ts,
+                    ),
+                ),
+            ));
+            assert_eq!(
+                e.thread(&tid).unwrap_or_else(|| panic!("held")).goal(),
+                None,
+                "{label}: provider-thread.updated alone must not promote Gamma"
+            );
+
+            let mut activated = switched;
+            activated["activeProviderThreadId"] = json!(codex_pt);
+            assert!(
+                e.handle_for(
+                    &tid,
+                    Some(g),
+                    make_ev(24, "thread.metadata-updated", activated)
+                ),
+                "{label}: metadata-updated activating codex_pt with Gamma must signal redraw"
+            );
+            let final_state = e.thread(&tid).unwrap_or_else(|| panic!("final"));
+            let final_open = ThreadRecord::resolve(&empty_shell, Some(final_state), &tid)
+                .unwrap_or_else(|| panic!("final open"));
+            let goal = final_open.goal().unwrap_or_else(|| panic!("Gamma goal"));
+            assert_eq!(goal.objective, "Gamma");
+            assert_eq!(goal.status, GoalStatus::Active);
+            settle(&e, &tid).await;
+            drop(e);
+
+            // Reopen after Codex activation persists Gamma and never old Beta.
+            let peeked_after = peek(&path, "env", Some(&tid))
+                .await
+                .thread
+                .unwrap_or_else(|| panic!("peeked after"));
+            assert_eq!(peeked_after.sequence, Some(24));
+            assert_eq!(
+                peeked_after.goal().map(|x| x.objective.as_str()),
+                Some("Gamma")
+            );
+        }
+    }
 }

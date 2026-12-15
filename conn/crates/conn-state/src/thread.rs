@@ -901,19 +901,32 @@ impl ThreadState {
             .and_then(|id| self.provider_threads.get(id))
     }
 
+    fn goal_field_for(&self, provider_thread_id: Option<&str>) -> Option<Option<&ProviderGoal>> {
+        provider_thread_id
+            .and_then(|id| self.provider_threads.get(id))
+            .and_then(|pt| pt.goal.as_ref().map(Option::as_ref))
+    }
+
     /// The active provider thread's current Station goal, when set.
     #[must_use]
     pub fn goal(&self) -> Option<&ProviderGoal> {
         self.goal_field().flatten()
     }
 
-    /// The active provider thread's wire-level goal field: `None` when omitted or when no active
-    /// provider thread is known, `Some(None)` when explicitly cleared to `null`, and
-    /// `Some(Some(goal))` when present.
+    /// The active provider thread's wire-level goal field: `None` when omitted or when the
+    /// thread record has no authoritative `activeProviderThreadId`, `Some(None)` when explicitly
+    /// cleared to `null`, and `Some(Some(goal))` when present.
+    ///
+    /// Matches Station's `activeProviderGoalForShell` (`shell.rs`): reads only
+    /// `thread.active_provider_thread_id`, never falling back to the inferred context-window
+    /// pointer.
     #[must_use]
     pub fn goal_field(&self) -> Option<Option<&ProviderGoal>> {
-        self.active_provider_thread()
-            .and_then(|pt| pt.goal.as_ref().map(Option::as_ref))
+        let active_id = self
+            .thread
+            .as_deref()
+            .and_then(|t| t.active_provider_thread_id.as_deref());
+        self.goal_field_for(active_id)
     }
 
     /// What the agent wrote just before it asked question `entry_id`: the markdown of the last
@@ -2061,19 +2074,15 @@ impl ThreadState {
             }
             DomainEvent::CheckpointCaptured(ev) => self.record_checkpoint(&ev.payload),
             DomainEvent::ProviderThreadUpdated(ev) => {
-                let active_changed = if self.active_provider_thread_id.is_none()
+                if self.active_provider_thread_id.is_none()
                     || matches!(
                         ev.payload.status,
                         conn_contract::OrchestrationV2ProviderThreadStatus::Active
-                    ) {
-                    let changed =
-                        self.active_provider_thread_id.as_deref() != Some(ev.payload.id.as_str());
+                    )
+                {
                     self.active_provider_thread_id = Some(ev.payload.id.clone());
-                    changed
-                } else {
-                    false
-                };
-                self.record_provider_thread(&ev.payload) || active_changed
+                }
+                self.record_provider_thread(&ev.payload)
             }
             DomainEvent::ProviderTurnUpdated(ev) => self.record_provider_turn(&ev.payload),
             DomainEvent::SubagentUpdated(ev) => {
@@ -2098,19 +2107,8 @@ impl ThreadState {
             // The thread's own record changed (model, provider, title, ...): keep it current. The
             // timeline is unchanged unless switching the active provider thread changed the goal.
             DomainEvent::ThreadArchived(ev) => {
-                let goal_changed =
-                    if self.active_provider_thread_id == ev.payload.active_provider_thread_id {
-                        false
-                    } else {
-                        let before = self.active_provider_thread().and_then(|pt| pt.goal.as_ref());
-                        let after = ev
-                            .payload
-                            .active_provider_thread_id
-                            .as_deref()
-                            .and_then(|id| self.provider_threads.get(id))
-                            .and_then(|pt| pt.goal.as_ref());
-                        before != after
-                    };
+                let goal_changed = self.goal_field()
+                    != self.goal_field_for(ev.payload.active_provider_thread_id.as_deref());
                 self.active_provider_thread_id
                     .clone_from(&ev.payload.active_provider_thread_id);
                 self.thread = Some(Box::new(ev.payload));
@@ -4517,13 +4515,40 @@ mod timing_tests {
         );
         assert_eq!(state.goal().map(|g| g.objective.as_str()), Some("Gamma"));
 
-        // Activating a new provider thread with explicit null clears active goal.
+        // Station emits `provider-thread.updated` before `thread.metadata-updated`
+        // (`runner.rs:1636-1667`): `provider-thread.updated` alone must not clear or promote the
+        // goal before the authoritative `thread.activeProviderThreadId` changes.
+        let next_pt = "provider-thread:codex:next";
         assert!(state.apply(pt_event(
             33,
-            "provider-thread:codex:next",
+            next_pt,
             "active",
             Some(serde_json::Value::Null),
         )));
+        assert_eq!(state.goal().map(|g| g.objective.as_str()), Some("Gamma"));
+        assert_eq!(
+            state.goal_field().flatten().map(|g| g.objective.as_str()),
+            Some("Gamma")
+        );
+
+        // Follow-up `thread.metadata-updated` activates `next_pt` and exposes its explicit null.
+        thread_record["activeProviderThreadId"] = json!(next_pt);
+        assert!(
+            state.apply(
+                serde_json::from_value(json!({
+                    "kind": "event",
+                    "sequence": 34,
+                    "event": {
+                        "id": "event:34",
+                        "type": "thread.metadata-updated",
+                        "threadId": tid,
+                        "occurredAt": fixed_ts,
+                        "payload": thread_record,
+                    }
+                }))
+                .expect("thread.metadata-updated activating next_pt decodes")
+            )
+        );
         assert_eq!(state.goal(), None);
         assert_eq!(state.goal_field(), Some(None));
 
@@ -4532,9 +4557,9 @@ mod timing_tests {
             state.apply(
                 serde_json::from_value(json!({
                     "kind": "event",
-                    "sequence": 34,
+                    "sequence": 35,
                     "event": {
-                        "id": "event:34",
+                        "id": "event:35",
                         "type": "thread.deleted",
                         "threadId": tid,
                         "occurredAt": fixed_ts,
@@ -4547,6 +4572,369 @@ mod timing_tests {
         assert!(state.deleted);
         assert_eq!(state.goal(), None);
         assert_eq!(state.goal_field(), None);
+    }
+
+    #[test]
+    fn provider_switch_old_roster_cleanup_never_revives_old_goal_before_new_provider_activation() {
+        use conn_contract::OrchestrationV2ProviderGoalStatus as GoalStatus;
+        use serde_json::{Value, json};
+
+        let frames: Vec<Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/thread_turn_stream.json"))
+                .expect("fixture decodes");
+        let base_snap = frames[0].clone();
+        let tid = base_snap["projection"]["thread"]["id"]
+            .as_str()
+            .expect("thread id")
+            .to_owned();
+        let fixed_ts = "2027-01-15T08:00:00.000Z";
+        let restart_ts = "2027-01-15T08:05:00.000Z";
+        let claude_pt = "provider-thread:claudeAgent:t1";
+        let codex_pt = "provider-thread:codex:t1";
+        let codex_pt_2 = "provider-thread:codex:t2";
+
+        // Valid nonempty background roster matching `OrchestrationV2PendingBackgroundTaskCommand`.
+        let nonempty_roster = json!([{
+            "taskId": "bg-1",
+            "kind": "command",
+            "command": "npm test -- --watch",
+            "description": "watch",
+            "runId": "run:t1:1",
+            "awaited": true,
+        }]);
+        let beta = json!({
+            "objective": "Beta",
+            "status": "paused",
+            "tokensUsed": 12,
+            "tokenBudget": null,
+            "timeUsedSeconds": 3,
+        });
+        let gamma = json!({
+            "objective": "Gamma",
+            "status": "active",
+            "tokensUsed": 20,
+            "tokenBudget": null,
+            "timeUsedSeconds": 5,
+        });
+        let delta = json!({
+            "objective": "Delta",
+            "status": "active",
+            "tokensUsed": 25,
+            "tokenBudget": null,
+            "timeUsedSeconds": 7,
+        });
+
+        let make_pt = |id: &str,
+                       instance: &str,
+                       status: &str,
+                       goal: Option<Value>,
+                       roster: Value,
+                       updated_at: &str| {
+            let mut row = json!({
+                "id": id,
+                "driver": instance,
+                "providerInstanceId": instance,
+                "providerSessionId": format!("provider-session:{id}"),
+                "appThreadId": tid,
+                "ownerNodeId": null,
+                "nativeThreadRef": null,
+                "nativeConversationHeadRef": null,
+                "status": status,
+                "firstRunOrdinal": 1,
+                "lastRunOrdinal": 1,
+                "handoffIds": [],
+                "forkedFrom": null,
+                "pendingBackgroundTasks": roster,
+                "createdAt": fixed_ts,
+                "updatedAt": updated_at,
+            });
+            if let Some(goal) = goal {
+                row["goal"] = goal;
+            }
+            row
+        };
+        let make_event = |seq: i64, ty: &str, instance: Option<&str>, payload: Value| {
+            let mut ev = json!({
+                "id": format!("event:{seq}"),
+                "type": ty,
+                "threadId": tid,
+                "occurredAt": fixed_ts,
+                "payload": payload,
+            });
+            if let Some(inst) = instance {
+                ev["providerInstanceId"] = json!(inst);
+            }
+            serde_json::from_value::<ThreadStreamItem>(json!({
+                "kind": "event",
+                "sequence": seq,
+                "event": ev,
+            }))
+            .expect("domain event decodes")
+        };
+
+        // --- Path 1: release-style `clear_released_rosters` (runner.rs:4067-4070, 4160-4175) ---
+        // Identical timestamp on old Claude provider thread with goal still set to Beta.
+        let mut snap = base_snap;
+        snap["snapshotSequence"] = json!(20);
+        snap["projection"]["thread"]["providerInstanceId"] = json!("claudeAgent");
+        snap["projection"]["thread"]["activeProviderThreadId"] = json!(claude_pt);
+        snap["projection"]["providerThreads"] = json!([make_pt(
+            claude_pt,
+            "claudeAgent",
+            "idle",
+            Some(beta.clone()),
+            nonempty_roster,
+            fixed_ts,
+        )]);
+        snap["projection"]["runs"] = json!([]);
+
+        let mut live = ThreadState::new(&tid);
+        let decoded_snap: ThreadStreamItem =
+            serde_json::from_value(snap.clone()).expect("nonempty roster snapshot decodes");
+        assert!(live.apply(decoded_snap));
+        assert_eq!(live.goal().map(|g| g.objective.as_str()), Some("Beta"));
+        assert_eq!(live.goal().map(|g| g.status), Some(GoalStatus::Paused));
+
+        // Seq 21: between-turns provider switch clears `activeProviderThreadId` (`commands/settings.rs:154-162`).
+        let mut switched_thread = snap["projection"]["thread"].clone();
+        switched_thread["providerInstanceId"] = json!("codex");
+        switched_thread["activeProviderThreadId"] = Value::Null;
+        switched_thread["updatedAt"] = json!(fixed_ts);
+        assert!(
+            live.apply(make_event(
+                21,
+                "thread.provider-switched",
+                Some("codex"),
+                switched_thread.clone(),
+            )),
+            "clearing activeProviderThreadId away from Beta must signal change"
+        );
+        assert_eq!(
+            live.thread().expect("thread").active_provider_thread_id,
+            None
+        );
+        assert_eq!(live.goal(), None);
+        assert_eq!(live.goal_field(), None);
+
+        // Seq 22: old Claude session release clears `pendingBackgroundTasks` at identical timestamp
+        // with `goal = Beta` still set. Must NOT revive Beta and must NOT spuriously signal redraw.
+        let cleared_old_pt = make_pt(
+            claude_pt,
+            "claudeAgent",
+            "idle",
+            Some(beta.clone()),
+            json!([]),
+            fixed_ts,
+        );
+        let cleared_changed = live.apply(make_event(
+            22,
+            "provider-thread.updated",
+            Some("claudeAgent"),
+            cleared_old_pt.clone(),
+        ));
+        assert_eq!(
+            live.thread().expect("thread").active_provider_thread_id,
+            None
+        );
+        assert_eq!(live.goal(), None, "old Beta must never revive");
+        assert_eq!(live.goal_field(), None);
+        assert!(
+            !cleared_changed,
+            "same-timestamp old roster clear with unchanged tracked fields must not signal redraw"
+        );
+
+        // Fresh snapshot/reopen of seq 22 agrees with live state.
+        let mut resnap = snap.clone();
+        resnap["snapshotSequence"] = json!(22);
+        resnap["projection"]["thread"] = switched_thread.clone();
+        resnap["projection"]["providerThreads"] = json!([cleared_old_pt]);
+        let mut reopened = ThreadState::new(&tid);
+        assert!(reopened.apply(serde_json::from_value(resnap).expect("resnap decodes")));
+        assert_eq!(reopened.goal(), live.goal());
+        assert_eq!(reopened.goal_field(), live.goal_field());
+
+        // Non-goal metadata edit while `activeProviderThreadId` is null does not signal redraw.
+        let mut renamed = switched_thread.clone();
+        renamed["title"] = json!("Switched to Codex");
+        assert!(
+            !live.apply(make_event(
+                23,
+                "thread.metadata-updated",
+                Some("codex"),
+                renamed.clone(),
+            )),
+            "title-only edit while no active provider thread must not signal redraw"
+        );
+        assert_eq!(live.goal(), None);
+
+        // Seq 24-26: genuinely new Codex provider starts a turn (`runner.rs:1626-1666`).
+        // First `provider-thread.updated` (new row, goal omitted) -> still no active goal.
+        assert!(live.apply(make_event(
+            24,
+            "provider-thread.updated",
+            Some("codex"),
+            make_pt(codex_pt, "codex", "active", None, json!([]), fixed_ts),
+        )));
+        assert_eq!(live.goal(), None);
+        assert_eq!(live.goal_field(), None);
+
+        // `thread.metadata-updated` activates `codex_pt` (whose goal is omitted -> stays None, no goal redraw).
+        let mut activated_codex = renamed.clone();
+        activated_codex["activeProviderThreadId"] = json!(codex_pt);
+        assert!(
+            !live.apply(make_event(
+                25,
+                "thread.metadata-updated",
+                Some("codex"),
+                activated_codex.clone(),
+            )),
+            "activating new provider thread with omitted goal keeps goal None (no goal change)"
+        );
+        assert_eq!(live.goal(), None);
+        assert_eq!(live.goal_field(), None);
+
+        // New Codex provider sets Gamma at identical timestamp -> signals redraw and exposes Gamma.
+        assert!(live.apply(make_event(
+            26,
+            "provider-thread.updated",
+            Some("codex"),
+            make_pt(
+                codex_pt,
+                "codex",
+                "active",
+                Some(gamma.clone()),
+                json!([]),
+                fixed_ts,
+            ),
+        )));
+        assert_eq!(live.goal().map(|g| g.objective.as_str()), Some("Gamma"));
+
+        // Pre-stored goal on another Codex row cannot promote before `thread.metadata-updated`,
+        // and the follow-up `thread.metadata-updated` MUST signal redraw when promoting it.
+        assert!(live.apply(make_event(
+            27,
+            "provider-thread.updated",
+            Some("codex"),
+            make_pt(
+                codex_pt_2,
+                "codex",
+                "active",
+                Some(delta),
+                json!([]),
+                fixed_ts
+            ),
+        )));
+        assert_eq!(
+            live.goal().map(|g| g.objective.as_str()),
+            Some("Gamma"),
+            "provider-thread.updated alone must not promote Delta before metadata-updated"
+        );
+        let mut activated_codex_2 = activated_codex.clone();
+        activated_codex_2["activeProviderThreadId"] = json!(codex_pt_2);
+        assert!(
+            live.apply(make_event(
+                28,
+                "thread.metadata-updated",
+                Some("codex"),
+                activated_codex_2,
+            )),
+            "metadata-updated activating codex_pt_2 with Delta must signal redraw"
+        );
+        assert_eq!(live.goal().map(|g| g.objective.as_str()), Some("Delta"));
+
+        // --- Path 2: restart-style `lost_background_work` (restart.rs:197-245) ---
+        // Advances `updatedAt` to `restart_ts` while clearing `pendingBackgroundTasks` and keeping `goal = Beta`.
+        let mut restart_live = ThreadState::new(&tid);
+        assert!(restart_live.apply(serde_json::from_value(snap.clone()).expect("snap decodes")));
+        assert_eq!(
+            restart_live.goal().map(|g| g.objective.as_str()),
+            Some("Beta")
+        );
+        assert!(restart_live.apply(make_event(
+            21,
+            "thread.provider-switched",
+            Some("codex"),
+            switched_thread.clone(),
+        )));
+        assert_eq!(restart_live.goal(), None);
+
+        let restart_cleared_pt = make_pt(
+            claude_pt,
+            "claudeAgent",
+            "idle",
+            Some(beta),
+            json!([]),
+            restart_ts,
+        );
+        // `updatedAt` changed, so `record_provider_thread` updates stored row; goal MUST stay None.
+        assert!(restart_live.apply(make_event(
+            22,
+            "provider-thread.updated",
+            Some("claudeAgent"),
+            restart_cleared_pt.clone(),
+        )));
+        assert_eq!(
+            restart_live
+                .thread()
+                .expect("thread")
+                .active_provider_thread_id,
+            None
+        );
+        assert_eq!(
+            restart_live.goal(),
+            None,
+            "restart-style old roster cleanup must never revive Beta"
+        );
+        assert_eq!(restart_live.goal_field(), None);
+
+        // Fresh snapshot/reopen of restart cleanup state agrees with live state.
+        let mut restart_resnap = snap;
+        restart_resnap["snapshotSequence"] = json!(22);
+        restart_resnap["projection"]["thread"] = switched_thread.clone();
+        restart_resnap["projection"]["providerThreads"] = json!([restart_cleared_pt]);
+        let mut restart_reopened = ThreadState::new(&tid);
+        assert!(
+            restart_reopened
+                .apply(serde_json::from_value(restart_resnap).expect("restart resnap decodes"))
+        );
+        assert_eq!(restart_reopened.goal(), None);
+        assert_eq!(restart_reopened.goal_field(), None);
+
+        // Next Codex turn carrying a stored goal must not promote before `thread.metadata-updated`,
+        // then promotes and signals redraw when `thread.metadata-updated` arrives.
+        assert!(restart_live.apply(make_event(
+            23,
+            "provider-thread.updated",
+            Some("codex"),
+            make_pt(
+                codex_pt,
+                "codex",
+                "active",
+                Some(gamma),
+                json!([]),
+                restart_ts,
+            ),
+        )));
+        assert_eq!(
+            restart_live.goal(),
+            None,
+            "provider-thread.updated alone cannot promote Gamma while activeProviderThreadId is null"
+        );
+        let mut restart_activated = switched_thread;
+        restart_activated["activeProviderThreadId"] = json!(codex_pt);
+        assert!(
+            restart_live.apply(make_event(
+                24,
+                "thread.metadata-updated",
+                Some("codex"),
+                restart_activated,
+            )),
+            "metadata-updated activating codex_pt with Gamma must signal redraw"
+        );
+        assert_eq!(
+            restart_live.goal().map(|g| g.objective.as_str()),
+            Some("Gamma")
+        );
     }
 }
 
