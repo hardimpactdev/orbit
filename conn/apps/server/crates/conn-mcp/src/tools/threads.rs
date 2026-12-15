@@ -856,8 +856,9 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
     // An instance the settings do not enable is refused by the engine's dispatch with T3's
     // text (`ThreadManagementProviderInstanceDisabledError`); T3 checks nothing else here.
     let model_selection = normalize_selection(model_selection);
-    // A caller's own Codex or Claude effort must be one the model lists now, before new work
-    // starts. A delegate launch keeps its own admission.
+    // A caller's own Codex or Claude effort must be one the model lists now, and a Claude model
+    // one the instance's CLI can run, before new work starts. A delegate launch keeps its own
+    // admission.
     if args.get("modelSelection").is_some()
         && !args.get("delegatedFrom").is_some_and(Value::is_object)
         && starts_new_work(cx, &command_id, str_arg(args, "message").is_some()).await?
@@ -1053,19 +1054,18 @@ fn requested_claude_effort(options: &Value) -> Option<&str> {
     Some(value.as_str()?.trim()).filter(|v| !v.is_empty())
 }
 
-/// Refuses a launch's Claude effort that the selected model does not offer in the Station's
-/// current provider listing, the one `orchestrator_capabilities` reads. Only an enabled
-/// `claudeAgent` instance and a model listed under its exact slug with a populated effort
-/// select are checked. The legacy `ultracode` effort passes where the model has the Ultracode
-/// toggle, which the provider turns it into.
+/// Refuses a launch's Claude model or effort that the Station's current provider listing, the
+/// one `orchestrator_capabilities` reads, rules out. Only an enabled `claudeAgent` instance is
+/// checked, from one read of its full entry. A model the instance says needs a newer Claude
+/// Code ([`update_required_refusal`]) is refused whatever the effort. Then a model listed
+/// under its exact slug with a populated effort select has its effort checked. The legacy
+/// `ultracode` effort passes where the model has the Ultracode toggle, which the provider
+/// turns it into.
 fn check_claude_launch_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
     let (Some(instance), Some(model)) = (
         selection["instanceId"].as_str(),
         selection["model"].as_str(),
     ) else {
-        return Ok(());
-    };
-    let Some(requested) = requested_claude_effort(&selection["options"]) else {
         return Ok(());
     };
     let providers = (cx.config().providers)();
@@ -1074,6 +1074,12 @@ fn check_claude_launch_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), Tool
         .find(|p| p["instanceId"] == instance && p["enabled"] != false)
         .filter(|p| p["driver"] == "claudeAgent")
     else {
+        return Ok(());
+    };
+    if let Some(refusal) = update_required_refusal(instance, provider, model) {
+        return Err(fail("invalid_request", refusal));
+    }
+    let Some(requested) = requested_claude_effort(&selection["options"]) else {
         return Ok(());
     };
     let Some(descriptors) = provider["models"]
@@ -1104,6 +1110,49 @@ fn check_claude_launch_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), Tool
             "Model {model} on Claude instance {instance} does not support {CLAUDE_EFFORT} \"{requested}\". Choose one of: {}. orchestrator_capabilities lists each model's current options.",
             allowed.join(", ")
         ),
+    ))
+}
+
+/// The refusal for launching `model` on a Claude instance whose entry gives explicit evidence
+/// that its Claude Code is too old for it: no exact `models` entry for the nonblank slug, and
+/// one or more exact `updateRequiredModels` entries that all name the same nonblank
+/// `minVersion`. Anything less (an alias, an unlisted model, missing, blank, non-text or
+/// conflicting minimums, an entry without the list) is left alone, as the Claude provider's
+/// own model switch leaves it. Versions are not compared: the status probe did that.
+fn update_required_refusal(instance: &str, entry: &Value, model: &str) -> Option<String> {
+    if model.trim().is_empty() {
+        return None;
+    }
+    let listed = |key: &str| {
+        entry[key]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter(move |m| m["slug"].as_str() == Some(model))
+    };
+    if listed("models").next().is_some() {
+        return None;
+    }
+    let mut minimum = None;
+    for required in listed("updateRequiredModels") {
+        let min = required["minVersion"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())?;
+        if minimum.is_some_and(|known| known != min) {
+            return None;
+        }
+        minimum = Some(min);
+    }
+    let minimum = minimum?;
+    let installed = entry["version"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| format!(" The instance reports Claude Code {v}."))
+        .unwrap_or_default();
+    Some(format!(
+        "Model {model} on Claude instance {instance} requires Claude Code {minimum} or newer.{installed} Update Claude Code for this instance and refresh its provider status, or choose a model the instance lists as available (orchestrator_capabilities lists them). Then retry this launch with the same clientRequestId."
     ))
 }
 
