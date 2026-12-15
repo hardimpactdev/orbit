@@ -35,7 +35,7 @@ sequenceDiagram
     A-->>GW: Publish receipt<br/>one result per Tool
     opt the agent Tool swaps
       N-->>GW: Heartbeat<br/>install.id · outcome
-      %%> The Gateway waits up to 80 s for the heartbeat that reports the swap.
+      %%> The Gateway waits up to 120 s for the heartbeat that reports the swap (including managed proxy refresh on Linux).
     end
     alt every Tool passes
       Note over GW: Record each Tool<br/>installed · succeeded

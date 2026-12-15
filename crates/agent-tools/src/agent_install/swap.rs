@@ -9,6 +9,7 @@
 //! unit's main process runs the new version's binary and has published a heartbeat.
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -24,9 +25,25 @@ use super::{Health, record_path, runtime, write_json};
 pub const HEALTH_WAIT: Duration = Duration::from_secs(30);
 /// The agent must stay active this long after its first heartbeat (Orbit's `HEALTH_WINDOW`).
 pub const HEALTH_WINDOW: Duration = Duration::from_secs(5);
+/// How long a restarted managed proxy has to run the target binary and accept TCP connections.
+pub const PROXY_HEALTH_WAIT: Duration = Duration::from_secs(15);
+/// The managed proxy must stay active and listening this long after its first ready check.
+pub const PROXY_HEALTH_WINDOW: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(500);
 /// How long one `systemctl` or `launchctl` command may take.
 pub const COMMAND_LIMIT: Duration = Duration::from_secs(90);
+
+/// A previously running Orbit-managed sibling egress proxy service (`<prefix>-proxy.service`)
+/// that executes `<root>/current/bin/orbit-agent proxy --listen <listen_addr> ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedProxy {
+    /// Systemd unit name (e.g. `orbit-proxy.service`).
+    pub unit: String,
+    /// Socket address from `--listen <addr:port>`, probed for TCP readiness after restart.
+    pub listen_addr: SocketAddr,
+    /// Version folder currently executed by the proxy before the swap, if still present under `<root>`.
+    pub previous_version: Option<String>,
+}
 
 /// What the swap needs; the agent Tool's write leaves it next to the agent's state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,6 +77,16 @@ pub trait Host {
     fn running_exes(&mut self) -> std::io::Result<Vec<PathBuf>> {
         Ok(Vec::new())
     }
+    /// Returns the previously running Orbit-managed sibling egress proxy for `root`, if one is
+    /// active now. Returns `None` when no sibling proxy applies (including macOS), when the unit
+    /// is missing/inactive/stopped, or when it is an unrelated service.
+    fn managed_proxy(&mut self, _root: &Path) -> Option<ManagedProxy> {
+        None
+    }
+    /// Whether `addr` accepts a TCP connection right now (proving the proxy listener is ready).
+    fn tcp_ready(&mut self, _addr: SocketAddr) -> bool {
+        false
+    }
     /// Points `current` at `version` ([`runtime::flip`]).
     fn flip(&mut self, root: &Path, version: &str) -> std::io::Result<()> {
         runtime::flip(root, version)
@@ -81,11 +108,13 @@ pub fn run(plan: &Plan, host: &mut impl Host) -> InstallRecord {
     };
     store(plan, &record(InstallOutcome::Swapping, None));
     let (outcome, error) = swap(plan, host);
-    let done = record(outcome, error);
-    store(plan, &done);
-    if done.outcome == InstallOutcome::Installed {
+    if outcome == InstallOutcome::Installed {
+        // Prune before storing `Installed` so the Gateway still holds the node lock and no
+        // follow-up upgrade can stage a newer version while superseded folders are swept.
         prune_old_versions(plan, host);
     }
+    let done = record(outcome, error);
+    store(plan, &done);
     done
 }
 
@@ -98,8 +127,19 @@ fn prune_old_versions(plan: &Plan, host: &mut impl Host) {
     if runtime::valid_version(&plan.previous) {
         keep.insert(plan.previous.clone());
     }
-    if let Ok(Some(current)) = runtime::current(&plan.root) {
-        keep.insert(current);
+    match runtime::current(&plan.root) {
+        Ok(Some(current)) => {
+            keep.insert(current);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                root = %plan.root.display(),
+                "skipping agent version prune: cannot read current link"
+            );
+            return;
+        }
     }
     let exes = match host.running_exes() {
         Ok(exes) => exes,
@@ -143,6 +183,10 @@ pub(super) fn store(plan: &Plan, record: &InstallRecord) {
 }
 
 fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_proto::ActionError>) {
+    // Snapshot the sibling proxy before flipping `current`: only a previously running managed
+    // proxy is refreshed, and inactive, missing, or unrelated services are never started.
+    let proxy = host.managed_proxy(&plan.root);
+
     if let Err(err) = host.flip(&plan.root, &plan.version) {
         // The agent was not restarted, so the previous version still runs. The flip may have failed after its rename
         // (syncing the folder), so `current` must point at `previous` again before the swap reports a rollback.
@@ -165,11 +209,49 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_prot
         };
     }
     tracing::info!(version = %plan.version, "current flipped; restarting the agent");
-    if healthy(plan, host, &plan.version) {
-        return (InstallOutcome::Installed, None);
+    if !healthy(plan, host, &plan.version) {
+        let error = "tool.agent_health_check_failed: the new agent did not come up and stay active";
+        tracing::warn!(previous = %plan.previous, error, "flipping current back");
+        return rollback(plan, host, error, None);
     }
-    let error = "tool.agent_health_check_failed: the new agent did not come up and stay active";
-    tracing::warn!(previous = %plan.previous, error, "flipping current back");
+
+    if let Some(proxy) = proxy {
+        if proxy_already_ready(plan, host, &proxy, &plan.version) {
+            tracing::info!(
+                unit = %proxy.unit,
+                version = %plan.version,
+                "managed proxy already runs the target binary and listens; skipping restart"
+            );
+        } else {
+            tracing::info!(
+                unit = %proxy.unit,
+                version = %plan.version,
+                listen = %proxy.listen_addr,
+                "restarting managed proxy onto the new binary"
+            );
+            if !proxy_healthy(plan, host, &proxy, &plan.version) {
+                let error = format!(
+                    "tool.agent_health_check_failed: managed proxy {} did not become ready on {}",
+                    proxy.unit, plan.version
+                );
+                tracing::warn!(previous = %plan.previous, %error, "flipping current back");
+                return rollback(plan, host, &error, Some(&proxy));
+            }
+        }
+    }
+
+    (InstallOutcome::Installed, None)
+}
+
+/// Flips `current` back to `plan.previous` and restores the previous agent (and any restarted
+/// managed proxy). Always tries to bring the previous agent back even when the proxy rollback
+/// fails so the node can report `RollbackFailed` to the Gateway.
+fn rollback(
+    plan: &Plan,
+    host: &mut impl Host,
+    error: &str,
+    proxy: Option<&ManagedProxy>,
+) -> (InstallOutcome, Option<orbit_proto::ActionError>) {
     if let Err(err) = host.flip(&plan.root, &plan.previous) {
         return (
             InstallOutcome::RollbackFailed,
@@ -181,13 +263,17 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_prot
             ),
         );
     }
-    if healthy(plan, host, &plan.previous) {
-        (
+    let proxy_ok = match proxy {
+        Some(proxy) => proxy_healthy(plan, host, proxy, &plan.previous),
+        None => true,
+    };
+    let agent_ok = healthy(plan, host, &plan.previous);
+    match (agent_ok, proxy_ok) {
+        (true, true) => (
             InstallOutcome::RolledBack,
             Some(orbit_proto::ActionError::from(error).with_code("tool.agent_health_check_failed")),
-        )
-    } else {
-        (
+        ),
+        (false, true) => (
             InstallOutcome::RollbackFailed,
             Some(
                 orbit_proto::ActionError::from(format!(
@@ -195,8 +281,98 @@ fn swap(plan: &Plan, host: &mut impl Host) -> (InstallOutcome, Option<orbit_prot
                 ))
                 .with_code("tool.agent_rollback_failed"),
             ),
-        )
+        ),
+        (true, false) => {
+            let unit = proxy.map_or("proxy", |p| p.unit.as_str());
+            (
+                InstallOutcome::RollbackFailed,
+                Some(
+                    orbit_proto::ActionError::from(format!(
+                        "{error}; tool.agent_rollback_failed: managed proxy {unit} did not come back on {}",
+                        plan.previous
+                    ))
+                    .with_code("tool.agent_rollback_failed"),
+                ),
+            )
+        }
+        (false, false) => {
+            let unit = proxy.map_or("proxy", |p| p.unit.as_str());
+            (
+                InstallOutcome::RollbackFailed,
+                Some(
+                    orbit_proto::ActionError::from(format!(
+                        "{error}; tool.agent_rollback_failed: the previous version and managed proxy {unit} did not come back"
+                    ))
+                    .with_code("tool.agent_rollback_failed"),
+                ),
+            )
+        }
     }
+}
+
+/// Whether `proxy` already executes `version`'s binary, is active, and accepts TCP connections.
+fn proxy_already_ready(
+    plan: &Plan,
+    host: &mut impl Host,
+    proxy: &ManagedProxy,
+    version: &str,
+) -> bool {
+    if proxy.previous_version.as_deref() != Some(version) {
+        return false;
+    }
+    let Some(pid) = host.main_pid(&proxy.unit) else {
+        return false;
+    };
+    host.active(&proxy.unit)
+        && host
+            .exe(pid)
+            .and_then(|exe| runtime::version_for_root(&plan.root, &exe))
+            .as_deref()
+            == Some(version)
+        && host.tcp_ready(proxy.listen_addr)
+}
+
+/// Restarts `proxy` and waits until its main process executes `version`'s binary, accepts TCP
+/// connections on its listen address, and stays the same active, listening process for
+/// [`PROXY_HEALTH_WINDOW`].
+fn proxy_healthy(plan: &Plan, host: &mut impl Host, proxy: &ManagedProxy, version: &str) -> bool {
+    if !host.restart(&proxy.unit) {
+        return false;
+    }
+    let deadline = host.now() + PROXY_HEALTH_WAIT;
+    let pid = loop {
+        if host.active(&proxy.unit)
+            && let Some(pid) = host.main_pid(&proxy.unit)
+            && host
+                .exe(pid)
+                .and_then(|exe| runtime::version_for_root(&plan.root, &exe))
+                .as_deref()
+                == Some(version)
+            && host.tcp_ready(proxy.listen_addr)
+        {
+            break pid;
+        }
+        if host.now() >= deadline {
+            return false;
+        }
+        host.sleep(POLL);
+    };
+    let until = host.now() + PROXY_HEALTH_WINDOW;
+    while host.now() < until {
+        host.sleep(POLL);
+        if !host.active(&proxy.unit)
+            || host.main_pid(&proxy.unit) != Some(pid)
+            || host
+                .exe(pid)
+                .and_then(|exe| runtime::version_for_root(&plan.root, &exe))
+                .as_deref()
+                != Some(version)
+            || !host.tcp_ready(proxy.listen_addr)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Makes `current` point at `plan.previous` when it does not already.
@@ -306,66 +482,140 @@ pub(super) fn read_health(state: &Path) -> Option<Health> {
 mod tests {
     use super::*;
 
-    /// A node whose agent unit runs whatever binary `current` points at, as systemd would.
+    /// A node whose agent (and optional sibling proxy) runs whatever binary `current` points at, as systemd would.
     struct Fake {
         plan: Plan,
         start: Instant,
         elapsed: Duration,
-        /// Versions whose binary starts and keeps publishing heartbeats.
+        /// Versions whose agent binary starts and keeps publishing heartbeats.
         good: Vec<String>,
         pid: u32,
         running: Option<String>,
         restarts: Vec<String>,
         running_exes: Vec<PathBuf>,
         fail_running_exes: bool,
+        /// Record outcome observed on disk when `running_exes()` is called during pruning.
+        record_outcome_during_prune: Option<InstallOutcome>,
         /// Flips to these versions rename `current` and then fail, as a failed folder sync would.
         flip_fails_after_rename: Vec<String>,
         /// Flips to these versions fail before the rename.
         flip_fails: Vec<String>,
+        /// Optional managed sibling proxy (`orbit-proxy.service`) tracked by the fake node.
+        proxy_unit: Option<String>,
+        proxy_listen: SocketAddr,
+        proxy_pid: u32,
+        proxy_running: Option<String>,
+        proxy_active: bool,
+        /// Versions whose proxy binary runs and binds its TCP listener.
+        proxy_good: Vec<String>,
+        /// Versions whose proxy unit becomes active on the new exe, but never opens its listener.
+        proxy_no_listener: Vec<String>,
+        /// If true, restarting the proxy leaves it executing its old binary (stale proxy).
+        proxy_stays_stale: bool,
+        /// If set, proxy crashes/drops readiness after this many `tcp_ready` checks on the target version.
+        proxy_drop_after_ready_checks: Option<usize>,
+        proxy_ready_checks: usize,
+        proxy_restarts: Vec<String>,
     }
 
     impl Fake {
         fn new(plan: &Plan, good: &[&str]) -> Self {
+            let good_vec: Vec<String> = good.iter().map(|g| (*g).to_owned()).collect();
             Self {
                 plan: plan.clone(),
                 start: Instant::now(),
                 elapsed: Duration::ZERO,
-                good: good.iter().map(|g| (*g).to_owned()).collect(),
+                good: good_vec.clone(),
                 pid: 100,
                 running: Some(plan.previous.clone()),
                 restarts: Vec::new(),
                 running_exes: Vec::new(),
                 fail_running_exes: false,
+                record_outcome_during_prune: None,
                 flip_fails_after_rename: Vec::new(),
                 flip_fails: Vec::new(),
+                proxy_unit: None,
+                proxy_listen: "10.253.2.1:3128".parse().unwrap(),
+                proxy_pid: 200,
+                proxy_running: None,
+                proxy_active: false,
+                proxy_good: good_vec,
+                proxy_no_listener: Vec::new(),
+                proxy_stays_stale: false,
+                proxy_drop_after_ready_checks: None,
+                proxy_ready_checks: 0,
+                proxy_restarts: Vec::new(),
             }
+        }
+
+        fn with_running_proxy(mut self, version: &str) -> Self {
+            self.proxy_unit = Some("orbit-proxy.service".into());
+            self.proxy_running = Some(version.into());
+            self.proxy_active = true;
+            self
         }
 
         fn current(&self) -> String {
             runtime::current(&self.plan.root).unwrap().unwrap()
         }
+
+        fn is_proxy(&self, unit: &str) -> bool {
+            self.proxy_unit.as_deref() == Some(unit)
+        }
     }
 
     impl Host for Fake {
         fn restart(&mut self, unit: &str) -> bool {
-            assert_eq!(unit, self.plan.unit);
             let current = self.current();
+            if self.is_proxy(unit) {
+                self.proxy_restarts.push(current.clone());
+                self.proxy_pid += 1;
+                self.proxy_ready_checks = 0;
+                if self.proxy_stays_stale {
+                    self.proxy_active = self.proxy_running.is_some();
+                    return true;
+                }
+                if self.proxy_good.contains(&current) || self.proxy_no_listener.contains(&current) {
+                    self.proxy_running = Some(current);
+                    self.proxy_active = true;
+                } else {
+                    self.proxy_running = None;
+                    self.proxy_active = false;
+                }
+                return true;
+            }
+            assert_eq!(unit, self.plan.unit);
             self.restarts.push(current.clone());
             self.pid += 1;
             self.running = self.good.contains(&current).then_some(current);
             true
         }
-        fn main_pid(&mut self, _unit: &str) -> Option<u32> {
+        fn main_pid(&mut self, unit: &str) -> Option<u32> {
+            if self.is_proxy(unit) {
+                if !self.proxy_active {
+                    return None;
+                }
+                return Some(self.proxy_pid);
+            }
             // A binary that exits at once is restarted by systemd again and again: a new pid each time.
             if self.running.is_none() {
                 self.pid += 1;
             }
             Some(self.pid)
         }
-        fn active(&mut self, _unit: &str) -> bool {
+        fn active(&mut self, unit: &str) -> bool {
+            if self.is_proxy(unit) {
+                return self.proxy_active;
+            }
             self.running.is_some()
         }
-        fn exe(&mut self, _pid: u32) -> Option<PathBuf> {
+        fn exe(&mut self, pid: u32) -> Option<PathBuf> {
+            if self.proxy_unit.is_some() && pid == self.proxy_pid {
+                return self
+                    .proxy_running
+                    .as_deref()
+                    .map(|ver| runtime::agent(&self.plan.root, ver));
+            }
             Some(runtime::agent(&self.plan.root, &self.current()))
         }
         fn health(&mut self) -> Option<Health> {
@@ -376,13 +626,53 @@ mod tests {
             })
         }
         fn running_exes(&mut self) -> std::io::Result<Vec<PathBuf>> {
+            self.record_outcome_during_prune = std::fs::read(record_path(&self.plan.state))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<InstallRecord>(&bytes).ok())
+                .map(|r| r.outcome);
             if self.fail_running_exes {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "unreadable /proc",
                 ));
             }
-            Ok(self.running_exes.clone())
+            let mut exes = self.running_exes.clone();
+            if self.proxy_active
+                && let Some(ver) = &self.proxy_running
+            {
+                exes.push(runtime::agent(&self.plan.root, ver));
+            }
+            Ok(exes)
+        }
+        fn managed_proxy(&mut self, _root: &Path) -> Option<ManagedProxy> {
+            let unit = self.proxy_unit.clone()?;
+            if !self.proxy_active {
+                return None;
+            }
+            Some(ManagedProxy {
+                unit,
+                listen_addr: self.proxy_listen,
+                previous_version: self.proxy_running.clone(),
+            })
+        }
+        fn tcp_ready(&mut self, addr: SocketAddr) -> bool {
+            assert_eq!(addr, self.proxy_listen);
+            let Some(running) = self.proxy_running.as_deref() else {
+                return false;
+            };
+            if !self.proxy_active || self.proxy_no_listener.iter().any(|v| v == running) {
+                return false;
+            }
+            if running == self.plan.version
+                && let Some(limit) = self.proxy_drop_after_ready_checks
+            {
+                self.proxy_ready_checks += 1;
+                if self.proxy_ready_checks > limit {
+                    self.proxy_active = false;
+                    return false;
+                }
+            }
+            true
         }
         fn flip(&mut self, root: &Path, version: &str) -> std::io::Result<()> {
             if self.flip_fails.iter().any(|v| v == version) {
@@ -668,6 +958,198 @@ mod tests {
             Some("tool.agent_rollback_failed")
         );
         assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v2"));
+        clean(&plan);
+    }
+
+    #[test]
+    fn running_managed_proxy_follows_the_upgraded_binary() {
+        let plan = plan();
+        let mut host = Fake::new(&plan, &["v1", "v2"]).with_running_proxy("v1");
+        let record = run(&plan, &mut host);
+        assert_eq!(record.outcome, InstallOutcome::Installed);
+        assert_eq!(record.error, None);
+        assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v2"));
+        assert_eq!(host.restarts, ["v2"]);
+        assert_eq!(
+            host.proxy_running.as_deref(),
+            Some("v2"),
+            "already-running orbit-proxy.service stayed drifted on {:?}",
+            host.proxy_running
+        );
+        assert_eq!(host.proxy_restarts, ["v2"]);
+        assert!(host.elapsed >= HEALTH_WINDOW + PROXY_HEALTH_WINDOW);
+        // Prune ran while the install record was still `Swapping`, avoiding any cleanup race.
+        assert_eq!(
+            host.record_outcome_during_prune,
+            Some(InstallOutcome::Swapping)
+        );
+        assert_eq!(stored(&plan).outcome, InstallOutcome::Installed);
+        clean(&plan);
+    }
+
+    #[test]
+    fn drifted_proxy_moves_to_new_version_and_old_version_prunes_once_unused() {
+        let plan = plan();
+        seed_version(&plan.root, "v0-proxy");
+        seed_version(&plan.root, "v0-other");
+        let mut host = Fake::new(&plan, &["v1", "v2"]).with_running_proxy("v0-proxy");
+        host.running_exes
+            .push(runtime::agent(&plan.root, "v0-other"));
+        let record = run(&plan, &mut host);
+        assert_eq!(record.outcome, InstallOutcome::Installed);
+        assert_eq!(host.proxy_running.as_deref(), Some("v2"));
+        assert_eq!(host.proxy_restarts, ["v2"]);
+        assert!(
+            !plan.root.join("v0-proxy").exists(),
+            "replaced proxy version pruned"
+        );
+        assert!(
+            plan.root.join("v0-other").is_dir(),
+            "other running executable kept"
+        );
+        assert!(
+            plan.root.join("v1").is_dir(),
+            "previous rollback target kept"
+        );
+        assert!(plan.root.join("v2").is_dir(), "current version kept");
+        clean(&plan);
+    }
+
+    #[test]
+    fn stopped_or_missing_proxy_is_never_started() {
+        let plan = plan();
+        let mut host = Fake::new(&plan, &["v1", "v2"]);
+        host.proxy_unit = Some("orbit-proxy.service".into());
+        host.proxy_active = false;
+        let record = run(&plan, &mut host);
+        assert_eq!(record.outcome, InstallOutcome::Installed);
+        assert!(host.proxy_restarts.is_empty());
+        assert!(!host.proxy_active);
+        clean(&plan);
+    }
+
+    #[test]
+    fn proxy_already_running_target_version_and_ready_skips_restart() {
+        let plan = plan();
+        let mut host = Fake::new(&plan, &["v1", "v2"]).with_running_proxy("v2");
+        let record = run(&plan, &mut host);
+        assert_eq!(record.outcome, InstallOutcome::Installed);
+        assert!(
+            host.proxy_restarts.is_empty(),
+            "already-current ready proxy should not restart"
+        );
+        assert_eq!(host.proxy_running.as_deref(), Some("v2"));
+        clean(&plan);
+    }
+
+    #[test]
+    fn agent_failure_rolls_back_without_restarting_live_proxy() {
+        let plan = plan();
+        seed_version(&plan.root, "v0-old");
+        let mut host = Fake::new(&plan, &["v1"]).with_running_proxy("v1");
+        let record = run(&plan, &mut host);
+        assert_eq!(record.outcome, InstallOutcome::RolledBack);
+        assert_eq!(
+            record.error_code.as_deref(),
+            Some("tool.agent_health_check_failed")
+        );
+        assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v1"));
+        assert_eq!(host.restarts, ["v2", "v1"]);
+        assert!(
+            host.proxy_restarts.is_empty(),
+            "agent failure must not disrupt the untouched live proxy"
+        );
+        assert_eq!(host.proxy_running.as_deref(), Some("v1"));
+        assert!(plan.root.join("v0-old").is_dir(), "no pruning on rollback");
+        clean(&plan);
+    }
+
+    #[test]
+    fn proxy_active_without_listener_readiness_rolls_back_agent_and_proxy() {
+        let plan = plan();
+        seed_version(&plan.root, "v0-old");
+        let mut host = Fake::new(&plan, &["v1", "v2"]).with_running_proxy("v1");
+        host.proxy_good = vec!["v1".into()];
+        host.proxy_no_listener = vec!["v2".into()];
+        let record = run(&plan, &mut host);
+        assert_eq!(record.outcome, InstallOutcome::RolledBack);
+        assert_eq!(
+            record.error_code.as_deref(),
+            Some("tool.agent_health_check_failed")
+        );
+        assert!(
+            record
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("managed proxy orbit-proxy.service did not become ready on v2")
+        );
+        assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v1"));
+        assert_eq!(host.restarts, ["v2", "v1"]);
+        assert_eq!(host.proxy_restarts, ["v2", "v1"]);
+        assert_eq!(host.running.as_deref(), Some("v1"));
+        assert_eq!(host.proxy_running.as_deref(), Some("v1"));
+        assert!(host.proxy_active);
+        assert!(plan.root.join("v0-old").is_dir(), "no pruning on rollback");
+        clean(&plan);
+    }
+
+    #[test]
+    fn proxy_remaining_on_stale_binary_or_dropping_during_window_rolls_back() {
+        // Case 1: unit stays active and listening, but exe is still the old binary.
+        let plan_stale = plan();
+        let mut stale_host = Fake::new(&plan_stale, &["v1", "v2"]).with_running_proxy("v1");
+        stale_host.proxy_stays_stale = true;
+        let record = run(&plan_stale, &mut stale_host);
+        // Because `proxy_stays_stale` keeps proxy on `v1`, rollback to `v1` succeeds cleanly!
+        assert_eq!(record.outcome, InstallOutcome::RolledBack);
+        assert_eq!(
+            record.error_code.as_deref(),
+            Some("tool.agent_health_check_failed")
+        );
+        assert_eq!(
+            runtime::current(&plan_stale.root).unwrap().as_deref(),
+            Some("v1")
+        );
+        clean(&plan_stale);
+
+        // Case 2: proxy passes first readiness check on v2, then crashes during stability window.
+        let plan_drop = plan();
+        let mut drop_host = Fake::new(&plan_drop, &["v1", "v2"]).with_running_proxy("v1");
+        drop_host.proxy_drop_after_ready_checks = Some(1);
+        let record = run(&plan_drop, &mut drop_host);
+        assert_eq!(record.outcome, InstallOutcome::RolledBack);
+        assert_eq!(
+            runtime::current(&plan_drop.root).unwrap().as_deref(),
+            Some("v1")
+        );
+        assert_eq!(drop_host.proxy_restarts, ["v2", "v1"]);
+        assert_eq!(drop_host.proxy_running.as_deref(), Some("v1"));
+        clean(&plan_drop);
+    }
+
+    #[test]
+    fn proxy_rollback_failure_still_restores_agent_and_reports_rollback_failed() {
+        let plan = plan();
+        let mut host = Fake::new(&plan, &["v1", "v2"]).with_running_proxy("v1");
+        host.proxy_good.clear();
+        let record = run(&plan, &mut host);
+        assert_eq!(record.outcome, InstallOutcome::RollbackFailed);
+        assert_eq!(
+            record.error_code.as_deref(),
+            Some("tool.agent_rollback_failed")
+        );
+        assert!(
+            record
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("managed proxy orbit-proxy.service did not come back on v1")
+        );
+        assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v1"));
+        // Even though proxy failed to recover, the agent WAS brought back on v1 to report it.
+        assert_eq!(host.restarts, ["v2", "v1"]);
+        assert_eq!(host.running.as_deref(), Some("v1"));
         clean(&plan);
     }
 }
