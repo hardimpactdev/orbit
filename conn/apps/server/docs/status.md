@@ -1691,6 +1691,7 @@ builder with a test that fails without the fix.
 - **Release `conn-server-v0.7.4`**: Orbit Gateway sessions and discovery after the Gateway cutover. Held sessions with `"expires_at": null` are kept until refused, environments come from `GET /api/v1/nodes` and `GET /api/v1/instances`, and Operations with UUID ids are followed.
 - **Release `conn-server-v0.7.5`**: claim-based annotations with annotation auto-queueing removed (#742); forbid native schedules for PR waits, forward watch `until`, and require `instanceId` in MCP `modelSelection` (#741); keep running subagents on `thread.stop` (#735); Codex client, status, goal and policy fixes from T3 (#738); Antigravity manifest ranges and `executedModel` thinking-level suffixes (#737); Grok external auth router and transport exit details (#736); external editor integrations removed (#725). The version bump is its own PR.
 - **Release `conn-server-v0.7.6`**: Desktop and iOS can resume reading around a saved item and page forward through thread history (Orbit #166). The server shares held-session handling with the clients (#142), stops sending titles to the retired Hub index (#162) and uses unique temporary files for atomic writes (#164). The version bump is its own PR.
+- **Preparing `conn-server-v0.7.7`** with thread history paging (Orbit #166, #170), Claude session recovery and Codex CLI discovery (#176). Private delivery is still pending.
 
 ## Partly followed to Conn `444f032be7` (the 2026-11-18 sync)
 
