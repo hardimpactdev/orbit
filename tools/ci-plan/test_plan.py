@@ -142,6 +142,19 @@ class PlannerTests(unittest.TestCase):
                 if path.endswith("ci.yml"):
                     self.assertTrue(result.docs)
 
+    def test_shared_renderer_and_its_corpus_select_docs(self):
+        for path in ("tools/sequence-diagram/src/parser.ts", "tools/sequence-diagram/src/flow.css",
+                     "tools/sequence-diagram/build.mjs", "tools/sequence-diagram/test/renderer.test.mjs",
+                     "docs/sequence-diagram.js", "conn/docs/flows/remote-subagent.mmd", "conn/docs/index.mdx"):
+            with self.subTest(path=path):
+                selection = surfaces.select({path}, self.root)
+                result = plan(self.workspace, None, selection.orbit_paths, bool(selection.full))
+                expected = {"conn-checks"} if path.startswith("conn/") else set()
+                if not path.endswith(".mdx"):
+                    expected.add("docs")
+                self.assertEqual(orbit_jobs(result) | selection.jobs(), expected)
+                self.assertEqual(result.releases, [])
+
     def test_docs_migrations_config_and_proofs_map_to_their_surfaces(self):
         result = plan(self.workspace, None, {"docs/start.mdx"})
         self.assertTrue(result.docs)
