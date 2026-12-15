@@ -1,6 +1,11 @@
 mod assets;
+pub mod signing;
 
 pub use assets::{Binary, Download, Platform};
+pub use signing::{
+    ArtifactDownloadError, DownloadedArtifactZip, ProductContract, ProductDiscovery,
+    SigningInspection, SigningProduct, SigningVerificationError, VerifiedCiSigningInput,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;

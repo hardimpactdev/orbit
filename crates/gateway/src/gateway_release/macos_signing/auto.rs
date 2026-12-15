@@ -1,0 +1,2439 @@
+//! Production automatic Hub macOS release signing reconciliation for Agent Station and Darwin
+//! Technician.
+//!
+//! Invoked strictly from existing enabled, adopted, unpaused Gateway release automation when no
+//! Gateway self-update or fleet rollout is active. Uses existing `operations`,
+//! `operation_idempotency_keys`, and `activities` tables with zero redundant state files and zero
+//! new public endpoints:
+//!
+//! - Replay key is strictly `(target, source_commit)` (`auto:<target>:<commit>`): rebuilding the
+//!   same commit with identical unsigned bytes replays verified retained output without
+//!   re-dispatching to `mini`; changed unsigned bytes for the same `(target, source_commit)` are
+//!   refused with `operation.idempotency_conflict` and never overwrite prior retained outputs.
+//! - Precise CI provenance (`run_id`, `run_attempt`, job IDs, immutable artifact ID + digest, and
+//!   bound inner input digest) is recorded outside the replay key in `activities`.
+//! - Private retention storage lives adjacent to `ORBIT_DB` (`<db_dir>/macos-signing-retained`),
+//!   with every ancestor directory verified against symlinks, foreign ownership, and unsafe write
+//!   bits before staging or retention.
+//! - Existing `mini` fleet readiness (online, idle, and running the target Technician version) is
+//!   verified before dispatching so a one-use signing key is never spent against an older
+//!   Technician binary on first wake.
+
+use std::collections::HashSet;
+use std::fs::{self, DirBuilder, File, Permissions};
+use std::io::Read as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use data_encoding::HEXLOWER;
+use orbit_gateway_core::api::constant_time_eq;
+use orbit_gateway_core::db::{
+    self, Operation, Status,
+    activities::{self, NewActivity},
+    idempotency as idb, tools,
+};
+use orbit_gateway_core::locks::{Key, ResourceKind};
+use orbit_gateway_core::macos_signing::{
+    APPROVED_REPOSITORY, ApprovedArtifact, ApprovedBinaryRelease, ApprovedRelease, BinaryTarget,
+    ReleaseTarget, RetainedOutcome, RetainedSignedArtifact, SignArtifactRequest, SignError,
+    SigningTimeouts, error_code, hub_caller, sign_artifact_retained_with_timeouts,
+};
+use orbit_proto::action;
+use orbit_proto::macos_signing::{
+    MAX_BINARY_EXTRACTED_BYTES, ORBIT_AGENT_BINARY_NAME, SIGNING_HOST, Sha256Hex,
+    is_valid_release_version, is_valid_source_commit,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+use super::APPROVED_STATION_PROOF;
+use crate::AppState;
+use crate::github::release::{
+    ArtifactDownloadError, DownloadedArtifactZip, ProductDiscovery, SigningInspection,
+    SigningProduct, SigningVerificationError, VerifiedCiSigningInput,
+};
+
+/// Audit command recorded in `activities` for every automatic macOS signing reconciliation outcome.
+pub(crate) const AUDIT_COMMAND: &str = "gateway:auto-signing:reconcile";
+
+/// Audit path recorded alongside [`AUDIT_COMMAND`].
+const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
+
+/// Leaf directory name for retained signed outputs adjacent to `ORBIT_DB`.
+const RETAINED_DIR_NAME: &str = "macos-signing-retained";
+
+/// Leaf directory name for temporary private outer ZIP downloads adjacent to `ORBIT_DB`.
+const STAGING_DIR_NAME: &str = "macos-signing-staging";
+
+/// Maximum Station unsigned manifest JSON size inside the verified artifact ZIP (2 MiB).
+const MAX_STATION_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Local ZIP file header magic (`PK\x03\x04`).
+const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
+
+/// Gzip stream header magic (`\x1f\x8b`, RFC 1952).
+const GZIP_HEADER_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// Expected Station manifest schema version matching `conn/apps/server/tools/release/release-lib.mjs`.
+const STATION_MANIFEST_SCHEMA: u32 = 1;
+
+/// Expected Station manifest kind matching `conn/apps/server/tools/release/release-lib.mjs`.
+const STATION_MANIFEST_KIND: &str = "conn-server-macos-arm64-unsigned";
+
+/// Default maximum number of automatic recovery retries after deterministic pre-signing host
+/// refusals (`macos_signing.session_unavailable` or `macos_signing.identity_unavailable`).
+///
+/// With the default capped backoff (`5m`, `15m`, `30m`, then `60m` steady state), 48 recovery
+/// retries cover ~46 hours of an unattended logged-out console or locked keychain without spinning
+/// or silently abandoning signing.
+pub(crate) const DEFAULT_MAX_RECOVERY_ATTEMPTS: u32 = 48;
+
+/// Bounded environmental recovery policy for deterministic pre-signing host refusals on `mini`.
+///
+/// Strictly limited to `macos_signing.session_unavailable` (no active GUI login for
+/// `primary_user`) and `macos_signing.identity_unavailable` (locked keychain / missing Developer
+/// ID Application identity), both of which are emitted by `orbit-agent` strictly BEFORE `codesign`
+/// runs. Any other failure (including `operation.timed_out`, `sign_failed`, `verify_failed`,
+/// `cancelled`, or `interrupted`) remains strictly terminal and never allocates a recovery slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecoveryPolicy {
+    pub max_recovery_attempts: u32,
+    pub schedule: &'static [Duration],
+    pub cap: Duration,
+}
+
+const DEFAULT_RECOVERY_SCHEDULE: &[Duration] = &[
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(15 * 60),
+    Duration::from_secs(30 * 60),
+    Duration::from_secs(60 * 60),
+];
+
+impl Default for RecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            max_recovery_attempts: DEFAULT_MAX_RECOVERY_ATTEMPTS,
+            schedule: DEFAULT_RECOVERY_SCHEDULE,
+            cap: Duration::from_secs(60 * 60),
+        }
+    }
+}
+
+impl RecoveryPolicy {
+    /// Returns the cooldown duration before recovery attempt `retry_number` (`1`-indexed).
+    #[must_use]
+    pub(crate) fn delay_for_retry(self, retry_number: u32) -> Duration {
+        let index = retry_number.saturating_sub(1) as usize;
+        self.schedule.get(index).copied().unwrap_or(self.cap)
+    }
+}
+
+/// Durable one-use primary replay key strictly bound to `(product, source_commit)`.
+///
+/// Rebuilt identical bytes for the same `(product, source_commit)` replay the verified retained
+/// artifact; changed bytes for the same `(product, source_commit)` fail closed with
+/// `operation.idempotency_conflict` and never dispatch a second signing order to `mini`.
+#[must_use]
+pub(crate) fn idempotency_key(product: SigningProduct, source_commit: &str) -> String {
+    format!("auto:{}:{source_commit}", product.id())
+}
+
+/// Returns the durable idempotency key for slot `attempt`:
+/// - `attempt == 0`: primary key `auto:<product>:<commit>`
+/// - `attempt >= 1`: bounded environmental recovery slot `auto:<product>:<commit>:r<attempt>`
+#[must_use]
+pub(crate) fn slot_idempotency_key(
+    product: SigningProduct,
+    source_commit: &str,
+    attempt: u32,
+) -> String {
+    if attempt == 0 {
+        idempotency_key(product, source_commit)
+    } else {
+        format!("auto:{}:{source_commit}:r{attempt}", product.id())
+    }
+}
+
+/// True ONLY for deterministic pre-signing host refusals proving `codesign` never ran.
+#[must_use]
+pub(crate) fn is_recoverable_environment_error(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some(error_code::SESSION_UNAVAILABLE | error_code::IDENTITY_UNAVAILABLE)
+    )
+}
+
+/// Derives the Hub-private retained signing storage root adjacent to `ORBIT_DB`.
+pub(crate) fn retention_storage_root(database: &Path) -> Result<PathBuf, SignError> {
+    let parent = database.parent().ok_or_else(|| {
+        SignError::ValidationFailed("ORBIT_DB path has no parent directory".into())
+    })?;
+    Ok(parent.join(RETAINED_DIR_NAME))
+}
+
+/// Derives the Hub-private temporary download staging directory adjacent to `ORBIT_DB`.
+pub(crate) fn staging_storage_root(database: &Path) -> Result<PathBuf, SignError> {
+    let parent = database.parent().ok_or_else(|| {
+        SignError::ValidationFailed("ORBIT_DB path has no parent directory".into())
+    })?;
+    Ok(parent.join(STAGING_DIR_NAME))
+}
+
+/// Verifies every ancestor directory of `dir` against symlinks, foreign ownership, and unsafe
+/// write permissions, then ensures `dir` itself exists as an owner-only `0700` non-symlink
+/// directory owned by the current Hub user.
+pub(crate) fn ensure_protected_private_dir(dir: &Path) -> Result<(), SignError> {
+    validate_normalized_absolute(dir)?;
+    let self_uid = current_process_uid()?;
+
+    let parent = dir.parent().ok_or_else(|| {
+        SignError::ValidationFailed("private signing directory must have a parent directory".into())
+    })?;
+
+    // Walk every ancestor from `/` through `parent` so no symlink or writable foreign directory can
+    // sit anywhere above the private retention or staging root.
+    let mut current = PathBuf::new();
+    for component in parent.components() {
+        match component {
+            Component::RootDir => current.push(Path::new("/")),
+            Component::Normal(segment) => current.push(segment),
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(SignError::ValidationFailed(
+                    "private signing path must be normalized without '.' or '..'".into(),
+                ));
+            }
+        }
+        let meta = fs::symlink_metadata(&current).map_err(|err| SignError::TransferFailed {
+            code: error_code::OUTPUT_FAILED,
+            message: format!("inspect signing ancestor {}: {err}", current.display()),
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(SignError::TransferFailed {
+                code: error_code::OUTPUT_MISMATCH,
+                message: format!(
+                    "refusing symlinked ancestor {} for private signing storage",
+                    current.display()
+                ),
+            });
+        }
+        if !meta.is_dir() {
+            return Err(SignError::TransferFailed {
+                code: error_code::OUTPUT_MISMATCH,
+                message: format!(
+                    "signing storage ancestor {} is not a directory",
+                    current.display()
+                ),
+            });
+        }
+        validate_ancestor_ownership_and_mode(&current, meta.uid(), meta.mode(), self_uid)?;
+    }
+
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(SignError::TransferFailed {
+                    code: error_code::OUTPUT_MISMATCH,
+                    message: format!(
+                        "private signing directory {} must be a real non-symlink directory",
+                        dir.display()
+                    ),
+                });
+            }
+            validate_leaf_owner_only(dir, meta.uid(), meta.mode(), self_uid)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(dir) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(create_err) => {
+                    return Err(SignError::TransferFailed {
+                        code: error_code::OUTPUT_FAILED,
+                        message: format!(
+                            "create private signing directory {}: {create_err}",
+                            dir.display()
+                        ),
+                    });
+                }
+            }
+            // Strip any setgid bit inherited from parent directories before re-checking.
+            fs::set_permissions(dir, Permissions::from_mode(0o700)).map_err(|perm_err| {
+                SignError::TransferFailed {
+                    code: error_code::OUTPUT_FAILED,
+                    message: format!(
+                        "set 0700 on private signing directory {}: {perm_err}",
+                        dir.display()
+                    ),
+                }
+            })?;
+            let meta = fs::symlink_metadata(dir).map_err(|stat_err| SignError::TransferFailed {
+                code: error_code::OUTPUT_FAILED,
+                message: format!(
+                    "verify private signing directory {}: {stat_err}",
+                    dir.display()
+                ),
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(SignError::TransferFailed {
+                    code: error_code::OUTPUT_MISMATCH,
+                    message: format!(
+                        "private signing directory {} changed to non-directory",
+                        dir.display()
+                    ),
+                });
+            }
+            validate_leaf_owner_only(dir, meta.uid(), meta.mode(), self_uid)?;
+        }
+        Err(err) => {
+            return Err(SignError::TransferFailed {
+                code: error_code::OUTPUT_FAILED,
+                message: format!("stat private signing directory {}: {err}", dir.display()),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_normalized_absolute(path: &Path) -> Result<(), SignError> {
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err(SignError::ValidationFailed(
+            "private signing storage path must be an absolute non-root directory".into(),
+        ));
+    }
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(SignError::ValidationFailed(
+            "private signing storage path must not contain NUL bytes".into(),
+        ));
+    }
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Normal(_) => {}
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(SignError::ValidationFailed(
+                    "private signing storage path must be normalized without '.' or '..'".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_ancestor_ownership_and_mode(
+    path: &Path,
+    uid: u32,
+    raw_mode: u32,
+    self_uid: u32,
+) -> Result<(), SignError> {
+    let perm = raw_mode & 0o7777;
+    if uid == 0 {
+        // Root-owned system parents (e.g. `/`, `/var`, `/var/lib`, `/opt`, sticky `/tmp` 1777)
+        // must never be non-sticky group- or world-writable.
+        let writable_by_others = (perm & 0o022) != 0;
+        let sticky = (perm & 0o1000) != 0;
+        if writable_by_others && !sticky {
+            return Err(SignError::TransferFailed {
+                code: error_code::OUTPUT_MISMATCH,
+                message: format!(
+                    "refusing non-sticky writable root ancestor {} (mode {:04o})",
+                    path.display(),
+                    perm
+                ),
+            });
+        }
+        return Ok(());
+    }
+    if uid == self_uid {
+        // Hub-owned parent directories must not grant group or world write access.
+        if (perm & 0o022) != 0 {
+            return Err(SignError::TransferFailed {
+                code: error_code::OUTPUT_MISMATCH,
+                message: format!(
+                    "refusing group- or world-writable ancestor {} (mode {:04o})",
+                    path.display(),
+                    perm
+                ),
+            });
+        }
+        return Ok(());
+    }
+    Err(SignError::TransferFailed {
+        code: error_code::OUTPUT_MISMATCH,
+        message: format!(
+            "refusing foreign-owned ancestor {} (uid {uid}, expected 0 or {self_uid})",
+            path.display()
+        ),
+    })
+}
+
+fn validate_leaf_owner_only(
+    path: &Path,
+    uid: u32,
+    raw_mode: u32,
+    self_uid: u32,
+) -> Result<(), SignError> {
+    let perm = raw_mode & 0o7777;
+    if uid != self_uid {
+        return Err(SignError::TransferFailed {
+            code: error_code::OUTPUT_MISMATCH,
+            message: format!(
+                "private signing directory {} is not owned by the current Hub user",
+                path.display()
+            ),
+        });
+    }
+    if perm != 0o700 {
+        return Err(SignError::TransferFailed {
+            code: error_code::OUTPUT_MISMATCH,
+            message: format!(
+                "private signing directory {} must have strict 0700 permissions (got {:04o})",
+                path.display(),
+                perm
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn current_process_uid() -> Result<u32, SignError> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::metadata("/proc/self")
+            .map(|meta| meta.uid())
+            .map_err(|err| SignError::Internal(format!("read /proc/self uid: {err}")))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let probe = tempfile::NamedTempFile::new()
+            .map_err(|err| SignError::Internal(format!("create uid probe: {err}")))?;
+        probe
+            .as_file()
+            .metadata()
+            .map(|meta| meta.uid())
+            .map_err(|err| SignError::Internal(format!("stat uid probe: {err}")))
+    }
+}
+
+/// Verified inner payload and Hub signing binding extracted from a GitHub verified artifact ZIP.
+#[derive(Debug)]
+pub(crate) struct BoundSigningInput {
+    pub artifact: ApprovedArtifact,
+    pub input_sha256: Sha256Hex,
+    pub input_bytes: u64,
+    pub payload_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StationUnsignedManifest {
+    schema: u32,
+    kind: String,
+    version: String,
+    tag: Option<String>,
+    commit: String,
+    repository: String,
+    run: StationManifestRun,
+    zip: StationManifestZip,
+    bundle: StationManifestBundle,
+    entries: Vec<StationManifestEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StationManifestRun {
+    id: String,
+    attempt: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StationManifestZip {
+    name: String,
+    sha256: Sha256Hex,
+    bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StationManifestBundle {
+    identifier: String,
+    #[serde(rename = "shortVersion")]
+    short_version: String,
+    build: String,
+    commit: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StationManifestEntry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[expect(dead_code, reason = "validated as present in Station manifest schema")]
+    mode: u32,
+    #[expect(dead_code, reason = "validated as present in Station manifest schema")]
+    size: u64,
+    #[expect(dead_code, reason = "validated as present in Station manifest schema")]
+    sha256: Option<String>,
+}
+
+/// Extracts and strictly binds the verified inner unsigned archive from GitHub's outer artifact
+/// ZIP using the `zip` crate (same version/features as `orbit-agent`).
+///
+/// Enforces:
+/// - No symlinks, subdirectories, traversal (`..`), absolute paths, duplicate names, or extra
+///   entries.
+/// - Strict bounded decompression protecting against spoofed headers and ZIP bombs.
+/// - Complete Station JSON manifest consistency (`schema`, `kind`, `version`, `tag == null`,
+///   `commit`, `repository`, `run.id`, `run.attempt`, `zip.{name,sha256,bytes}`, `bundle.*`) and
+///   refusal of the prior `0.7.7` one-time proof commit/digest.
+/// - Strict Darwin Technician `tar.gz` validation: conventional `ustar`, mode `0755`, single
+///   non-empty regular `orbit-agent` entry within `MAX_BINARY_EXTRACTED_BYTES`.
+pub(crate) fn extract_and_bind_artifact_zip(
+    candidate: &VerifiedCiSigningInput,
+    outer_zip_path: &Path,
+) -> Result<BoundSigningInput, SignError> {
+    if !candidate
+        .repository
+        .eq_ignore_ascii_case(APPROVED_REPOSITORY)
+    {
+        return Err(SignError::PolicyViolation(format!(
+            "repository {:?} is not approved for automatic signing",
+            candidate.repository
+        )));
+    }
+    if !is_valid_source_commit(&candidate.source_commit) {
+        return Err(SignError::ValidationFailed(
+            "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
+        ));
+    }
+    if candidate.source_commit == APPROVED_STATION_PROOF.source_commit {
+        return Err(SignError::PolicyViolation(
+            "refusing automatic signing on the prior one-time Station 0.7.7 proof commit".into(),
+        ));
+    }
+
+    let file = File::open(outer_zip_path).map_err(|err| SignError::TransferFailed {
+        code: error_code::INPUT_UNAVAILABLE,
+        message: format!("open downloaded outer artifact ZIP: {err}"),
+    })?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|err| {
+        SignError::ArchiveInvalid(format!("outer GitHub artifact is not a valid ZIP: {err}"))
+    })?;
+
+    match candidate.product {
+        SigningProduct::AgentStation => extract_station_outer_zip(candidate, &mut archive),
+        SigningProduct::DarwinTechnician => extract_technician_outer_zip(candidate, &mut archive),
+    }
+}
+
+fn read_checked_flat_zip_entries(
+    archive: &mut zip::ZipArchive<File>,
+    expected_count: usize,
+    per_entry_limit: impl Fn(&str) -> Result<u64, SignError>,
+) -> Result<Vec<(String, Vec<u8>)>, SignError> {
+    if archive.len() != expected_count {
+        return Err(SignError::ArchiveInvalid(format!(
+            "verified outer artifact ZIP must contain exactly {expected_count} entries, got {}",
+            archive.len()
+        )));
+    }
+
+    let mut seen = HashSet::with_capacity(expected_count);
+    let mut out = Vec::with_capacity(expected_count);
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|err| {
+            SignError::ArchiveInvalid(format!("read outer ZIP entry {index}: {err}"))
+        })?;
+        let name = entry
+            .name()
+            .map_err(|err| {
+                SignError::ArchiveInvalid(format!("invalid outer ZIP entry name at {index}: {err}"))
+            })?
+            .into_owned();
+        validate_flat_entry_name(&name)?;
+        if !seen.insert(name.clone()) {
+            return Err(SignError::ArchiveInvalid(format!(
+                "duplicate entry {name:?} in outer artifact ZIP"
+            )));
+        }
+        if entry.is_dir() || entry.is_symlink() {
+            return Err(SignError::ArchiveInvalid(format!(
+                "outer artifact ZIP entry {name:?} must be a regular file"
+            )));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let kind = mode & 0o170_000;
+            if kind != 0 && kind != 0o100_000 {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "outer artifact ZIP entry {name:?} has non-regular unix mode {mode:#o}"
+                )));
+            }
+        }
+
+        let limit = per_entry_limit(&name)?;
+        let declared = entry.size();
+        if declared == 0 || declared > limit {
+            return Err(SignError::ArchiveInvalid(format!(
+                "outer artifact ZIP entry {name:?} size {declared} must be within 1..={limit}"
+            )));
+        }
+
+        let initial_cap = usize::try_from(declared).unwrap_or(0).min(64 * 1024);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        (&mut entry)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|err| {
+                SignError::ArchiveInvalid(format!("extract outer ZIP entry {name:?}: {err}"))
+            })?;
+        if bytes.is_empty() || bytes.len() as u64 > limit || bytes.len() as u64 != declared {
+            return Err(SignError::ArchiveInvalid(format!(
+                "outer artifact ZIP entry {name:?} extracted length {} disagreed with bound/header {declared}",
+                bytes.len()
+            )));
+        }
+        out.push((name, bytes));
+    }
+
+    Ok(out)
+}
+
+fn validate_flat_entry_name(name: &str) -> Result<(), SignError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.as_bytes().contains(&0)
+        || name.len() > 255
+    {
+        return Err(SignError::ArchiveInvalid(format!(
+            "unsafe outer artifact ZIP entry name {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn extract_station_outer_zip(
+    candidate: &VerifiedCiSigningInput,
+    archive: &mut zip::ZipArchive<File>,
+) -> Result<BoundSigningInput, SignError> {
+    let max_zip = candidate.product.contract().max_inner_payload_bytes;
+    let entries = read_checked_flat_zip_entries(archive, 2, |name| {
+        if name.starts_with("conn-server-") && name.ends_with("-macos-arm64-unsigned.json") {
+            Ok(MAX_STATION_MANIFEST_BYTES)
+        } else if name.starts_with("conn-server-") && name.ends_with("-macos-arm64-unsigned.zip") {
+            Ok(max_zip)
+        } else {
+            Err(SignError::ArchiveInvalid(format!(
+                "unexpected file {name:?} in verified Station signing artifact"
+            )))
+        }
+    })?;
+
+    let mut manifest_entry = None;
+    let mut zip_entry = None;
+    for (name, bytes) in entries {
+        if name.ends_with(".json") {
+            manifest_entry = Some((name, bytes));
+        } else if name.ends_with(".zip") {
+            zip_entry = Some((name, bytes));
+        }
+    }
+    let (Some((manifest_name, manifest_bytes)), Some((zip_name, zip_bytes))) =
+        (manifest_entry, zip_entry)
+    else {
+        return Err(SignError::ArchiveInvalid(
+            "verified Station signing artifact must contain exactly one unsigned ZIP and one JSON manifest".into(),
+        ));
+    };
+
+    let manifest: StationUnsignedManifest =
+        serde_json::from_slice(&manifest_bytes).map_err(|err| {
+            SignError::ValidationFailed(format!(
+                "invalid Station unsigned manifest {manifest_name:?}: {err}"
+            ))
+        })?;
+
+    if manifest.schema != STATION_MANIFEST_SCHEMA || manifest.kind != STATION_MANIFEST_KIND {
+        return Err(SignError::PolicyViolation(format!(
+            "unexpected Station manifest schema/kind ({}/{:?})",
+            manifest.schema, manifest.kind
+        )));
+    }
+    if !is_valid_release_version(&manifest.version) {
+        return Err(SignError::ValidationFailed(format!(
+            "invalid Station manifest version {:?}",
+            manifest.version
+        )));
+    }
+    if manifest.tag.is_some() {
+        return Err(SignError::PolicyViolation(
+            "Station main-push signing manifest must have tag = null".into(),
+        ));
+    }
+    if manifest.commit != candidate.source_commit {
+        return Err(SignError::PolicyViolation(format!(
+            "Station manifest commit {:?} does not match verified CI commit {:?}",
+            manifest.commit, candidate.source_commit
+        )));
+    }
+    if manifest.repository != APPROVED_REPOSITORY {
+        return Err(SignError::PolicyViolation(format!(
+            "Station manifest repository {:?} does not match approved {:?}",
+            manifest.repository, APPROVED_REPOSITORY
+        )));
+    }
+    if manifest.run.id != candidate.run_id.to_string()
+        || manifest.run.attempt != candidate.run_attempt.to_string()
+    {
+        return Err(SignError::PolicyViolation(format!(
+            "Station manifest run {}/{} does not match verified CI run {}/{}",
+            manifest.run.id, manifest.run.attempt, candidate.run_id, candidate.run_attempt
+        )));
+    }
+
+    let expected_zip_name = format!("conn-server-{}-macos-arm64-unsigned.zip", manifest.version);
+    let expected_manifest_name =
+        format!("conn-server-{}-macos-arm64-unsigned.json", manifest.version);
+    if zip_name != expected_zip_name
+        || manifest_name != expected_manifest_name
+        || manifest.zip.name != expected_zip_name
+    {
+        return Err(SignError::PolicyViolation(
+            "Station artifact filenames disagree with manifest version".into(),
+        ));
+    }
+
+    let station_policy = ReleaseTarget::AgentStation.policy();
+    if manifest.bundle.identifier != station_policy.bundle_id()
+        || manifest.bundle.short_version != manifest.version
+        || manifest.bundle.commit != candidate.source_commit
+        || manifest.bundle.build.trim().is_empty()
+    {
+        return Err(SignError::PolicyViolation(
+            "Station manifest bundle metadata disagrees with policy or verified commit".into(),
+        ));
+    }
+    if manifest.entries.is_empty()
+        || manifest
+            .entries
+            .iter()
+            .any(|entry| entry.path.contains("_CodeSignature") || entry.kind == "symlink")
+    {
+        return Err(SignError::PolicyViolation(
+            "Station manifest entries failed unsigned bundle invariants".into(),
+        ));
+    }
+
+    if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
+        return Err(SignError::ArchiveInvalid(
+            "extracted Station unsigned archive is missing PK local ZIP header".into(),
+        ));
+    }
+    let actual_bytes = zip_bytes.len() as u64;
+    if manifest.zip.bytes != actual_bytes {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Station unsigned ZIP length {actual_bytes} does not match manifest bytes {}",
+            manifest.zip.bytes
+        )));
+    }
+    let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&zip_bytes));
+    let actual_sha = Sha256Hex::parse(&actual_sha_hex)
+        .ok_or_else(|| SignError::Internal("computed Station SHA-256 invalid".into()))?;
+    if !constant_time_eq(
+        actual_sha.as_str().as_bytes(),
+        manifest.zip.sha256.as_str().as_bytes(),
+    ) {
+        return Err(SignError::InputDigestMismatch {
+            expected: manifest.zip.sha256,
+            actual: actual_sha,
+        });
+    }
+    if constant_time_eq(
+        actual_sha.as_str().as_bytes(),
+        APPROVED_STATION_PROOF.unsigned_sha256.as_bytes(),
+    ) {
+        return Err(SignError::PolicyViolation(
+            "refusing automatic signing on the prior one-time Station 0.7.7 proof digest".into(),
+        ));
+    }
+
+    let release = ApprovedRelease::new(
+        ReleaseTarget::AgentStation,
+        APPROVED_REPOSITORY,
+        manifest.version,
+        candidate.source_commit.clone(),
+        actual_sha.clone(),
+    )?;
+
+    Ok(BoundSigningInput {
+        artifact: ApprovedArtifact::App(release),
+        input_sha256: actual_sha,
+        input_bytes: actual_bytes,
+        payload_bytes: zip_bytes,
+    })
+}
+
+fn extract_technician_outer_zip(
+    candidate: &VerifiedCiSigningInput,
+    archive: &mut zip::ZipArchive<File>,
+) -> Result<BoundSigningInput, SignError> {
+    let expected_name = format!(
+        "orbit-agent-{}-darwin-arm64.tar.gz",
+        candidate.source_commit
+    );
+    let max_tarball = candidate.product.contract().max_inner_payload_bytes;
+
+    let mut entries = read_checked_flat_zip_entries(archive, 1, |name| {
+        if name == expected_name {
+            Ok(max_tarball)
+        } else {
+            Err(SignError::ArchiveInvalid(format!(
+                "expected single Darwin Technician tarball {expected_name:?}, got {name:?}"
+            )))
+        }
+    })?;
+    let (_, tarball_bytes) = entries
+        .pop()
+        .ok_or_else(|| SignError::ArchiveInvalid("missing Darwin Technician tarball".into()))?;
+
+    if !tarball_bytes.starts_with(&GZIP_HEADER_MAGIC) {
+        return Err(SignError::ArchiveInvalid(
+            "Darwin Technician archive is missing gzip header".into(),
+        ));
+    }
+
+    // Verify inner tar.gz before handing off: conventional ustar, mode 0755, single non-empty
+    // regular `orbit-agent` entry within `MAX_BINARY_EXTRACTED_BYTES`.
+    verify_darwin_technician_tarball(&tarball_bytes)?;
+
+    let actual_bytes = tarball_bytes.len() as u64;
+    let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&tarball_bytes));
+    let actual_sha = Sha256Hex::parse(&actual_sha_hex)
+        .ok_or_else(|| SignError::Internal("computed Darwin Technician SHA-256 invalid".into()))?;
+
+    let release = ApprovedBinaryRelease::new(
+        BinaryTarget::DarwinTechnician,
+        APPROVED_REPOSITORY,
+        candidate.source_commit.clone(),
+        actual_sha.clone(),
+    )?;
+
+    Ok(BoundSigningInput {
+        artifact: ApprovedArtifact::Binary(release),
+        input_sha256: actual_sha,
+        input_bytes: actual_bytes,
+        payload_bytes: tarball_bytes,
+    })
+}
+
+fn verify_darwin_technician_tarball(tarball_bytes: &[u8]) -> Result<(), SignError> {
+    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(tarball_bytes));
+    let mut tar = tar::Archive::new(decoder);
+    let mut entries = tar
+        .entries()
+        .map_err(|err| SignError::ArchiveInvalid(format!("read Darwin Technician tar.gz: {err}")))?
+        .raw(true);
+
+    let mut first = entries
+        .next()
+        .ok_or_else(|| SignError::ArchiveInvalid("Darwin Technician tar.gz is empty".into()))?
+        .map_err(|err| {
+            SignError::ArchiveInvalid(format!("read Darwin Technician tar entry: {err}"))
+        })?;
+
+    if first.path_bytes().as_ref() != ORBIT_AGENT_BINARY_NAME.as_bytes() {
+        return Err(SignError::ArchiveInvalid(
+            "Darwin Technician tar.gz must contain only root-level 'orbit-agent'".into(),
+        ));
+    }
+    if !first.header().entry_type().is_file() {
+        return Err(SignError::ArchiveInvalid(
+            "Darwin Technician tar entry must be a regular file".into(),
+        ));
+    }
+    if first.header().as_ustar().is_none() {
+        return Err(SignError::ArchiveInvalid(
+            "Darwin Technician tar entry must use conventional ustar header".into(),
+        ));
+    }
+    let mode = first.header().mode().map_err(|err| {
+        SignError::ArchiveInvalid(format!("read Darwin Technician tar mode: {err}"))
+    })?;
+    if (mode & 0o7777) != 0o755 {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Darwin Technician tar entry must have mode 0755 (got {:04o})",
+            mode & 0o7777
+        )));
+    }
+    let declared_size = first.size();
+    if declared_size == 0 || declared_size > MAX_BINARY_EXTRACTED_BYTES {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Darwin Technician binary size {declared_size} must be within 1..={MAX_BINARY_EXTRACTED_BYTES}"
+        )));
+    }
+    let mut drained = std::io::sink();
+    let copied = std::io::copy(
+        &mut (&mut first).take(MAX_BINARY_EXTRACTED_BYTES.saturating_add(1)),
+        &mut drained,
+    )
+    .map_err(|err| {
+        SignError::ArchiveInvalid(format!("decompress Darwin Technician binary: {err}"))
+    })?;
+    if copied != declared_size || copied > MAX_BINARY_EXTRACTED_BYTES {
+        return Err(SignError::ArchiveInvalid(
+            "Darwin Technician binary extracted size disagreed with tar header".into(),
+        ));
+    }
+    if entries.next().is_some() {
+        return Err(SignError::ArchiveInvalid(
+            "Darwin Technician tar.gz must contain strictly one entry".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Snapshot of `mini`'s presence state used to wake `automation::run` via
+/// `gateway.presence.changes()` only when `mini` itself changes (coming online, swapping, or
+/// restarting into a new Technician revision/digest) without polling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MiniPresenceSnapshot {
+    pub online: bool,
+    pub runtime_version: Option<String>,
+    pub sha256: Option<String>,
+    pub swapping: bool,
+}
+
+/// Captures `mini`'s current live presence posture from `gateway.presence`.
+#[must_use]
+pub(crate) fn snapshot_mini_presence(gateway: &AppState) -> MiniPresenceSnapshot {
+    match gateway.presence.online_heartbeat(SIGNING_HOST) {
+        Some(hb) => MiniPresenceSnapshot {
+            online: true,
+            runtime_version: hb.runtime_version,
+            sha256: hb.sha256,
+            swapping: hb
+                .install
+                .as_ref()
+                .is_some_and(|install| install.outcome == orbit_proto::InstallOutcome::Swapping),
+        },
+        None => MiniPresenceSnapshot {
+            online: false,
+            runtime_version: None,
+            sha256: None,
+            swapping: false,
+        },
+    }
+}
+
+/// Fleet readiness posture of `mini` before automatic signing spends a one-use idempotency key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SigningFleetReadiness {
+    /// `mini` is registered, online, idle, and ready for this signing target.
+    Ready,
+    /// `mini` currently holds a node lock or has a running node operation (e.g. `tool.update`).
+    BusyNode,
+    /// `mini` currently holds the exclusive `MacosSigning` lock.
+    BusySigning,
+    /// `mini` is offline, swapping, or running an older/unverified Technician binary; wait for a
+    /// `mini` presence change without spending a one-use signing key.
+    WaitForPresence { code: &'static str, message: String },
+    /// `mini` is unregistered or not a managed macOS agent node; defer without spending a key.
+    NotConfigured { code: &'static str, message: String },
+}
+
+/// Checks existing fleet readiness on `mini` before automatic signing spends a one-use signing
+/// key.
+///
+/// - **Agent Station:** preserves existing behavior (requires `mini` registered as a keyed macOS
+///   agent with a fresh online heartbeat, not swapping, and no active `Node`/`MacosSigning` lock).
+/// - **Darwin Technician:** NEVER relies on `node.version` / `hb.version` (which both report
+///   `"0.1.0"` on live `mini` and `nick`) or stale `tool.installed_version`. Requires a fresh
+///   online heartbeat reporting a 40-char `runtime_version` proven on `main` to be
+///   `candidate.source_commit` (and any newer green published `target_agent_sha` on `main`) or a
+///   safe descendant on `main`, not swapping/updating, and matching `tool.confirmed_agent_binary()`
+///   when present.
+pub(crate) async fn check_signing_fleet_ready(
+    gateway: &AppState,
+    target_agent_sha: Option<&str>,
+    inspection: &SigningInspection,
+    candidate: &VerifiedCiSigningInput,
+) -> db::Result<SigningFleetReadiness> {
+    let Some(node) = db::get_node(SIGNING_HOST).await? else {
+        return Ok(SigningFleetReadiness::NotConfigured {
+            code: "node.not_found",
+            message: format!("approved signing node {SIGNING_HOST} is not registered"),
+        });
+    };
+    if node.platform != "macos" || !node.agent {
+        return Ok(SigningFleetReadiness::NotConfigured {
+            code: error_code::HOST_REFUSED,
+            message: format!("signing node {SIGNING_HOST} is not a managed macOS agent node"),
+        });
+    }
+    if node.seal_key.is_none() {
+        return Ok(SigningFleetReadiness::WaitForPresence {
+            code: "node.offline",
+            message: format!("signing node {SIGNING_HOST} has no recorded seal key yet"),
+        });
+    }
+    let Some(hb) = gateway.presence.online_heartbeat(SIGNING_HOST) else {
+        return Ok(SigningFleetReadiness::WaitForPresence {
+            code: "node.offline",
+            message: format!("signing node {SIGNING_HOST} is offline or has no fresh heartbeat"),
+        });
+    };
+    if gateway
+        .locks
+        .held(&Key::new(ResourceKind::Node, SIGNING_HOST))
+        || db::has_running_node_operation(SIGNING_HOST).await?
+    {
+        return Ok(SigningFleetReadiness::BusyNode);
+    }
+    if gateway
+        .locks
+        .held(&Key::new(ResourceKind::MacosSigning, SIGNING_HOST))
+    {
+        return Ok(SigningFleetReadiness::BusySigning);
+    }
+    if hb
+        .install
+        .as_ref()
+        .is_some_and(|install| install.outcome == orbit_proto::InstallOutcome::Swapping)
+    {
+        return Ok(SigningFleetReadiness::WaitForPresence {
+            code: "macos_signing.signer_updating",
+            message: format!(
+                "waiting for signing node {SIGNING_HOST} to finish active Technician swap"
+            ),
+        });
+    }
+
+    // Preserve existing Agent Station behavior: Station signing does not depend on the newer
+    // Darwin Technician standalone-binary signing capability.
+    if candidate.product == SigningProduct::AgentStation {
+        return Ok(SigningFleetReadiness::Ready);
+    }
+
+    // Darwin Technician admission: require a fresh heartbeat reporting a real 40-char commit SHA
+    // (never `node.version` / `hb.version` such as "0.1.0", and never stale `tool.installed_version`).
+    let Some(running_sha) = hb.runtime_version.as_deref() else {
+        return Ok(SigningFleetReadiness::WaitForPresence {
+            code: "macos_signing.signer_outdated",
+            message: format!(
+                "waiting for signing node {SIGNING_HOST} to report a fresh Technician source revision (reported version={:?}, runtime_version=None)",
+                hb.version
+            ),
+        });
+    };
+    if !is_valid_source_commit(running_sha) {
+        return Ok(SigningFleetReadiness::WaitForPresence {
+            code: "macos_signing.signer_outdated",
+            message: format!(
+                "waiting for signing node {SIGNING_HOST} to report a 40-char commit runtime_version (got {running_sha:?})"
+            ),
+        });
+    }
+
+    // Running Technician revision must be `candidate.source_commit` or a safe descendant proven on
+    // `refs/heads/main`.
+    if !inspection.is_same_or_descendant_on_main(running_sha, &candidate.source_commit) {
+        return Ok(SigningFleetReadiness::WaitForPresence {
+            code: "macos_signing.signer_outdated",
+            message: format!(
+                "waiting for signing node {SIGNING_HOST} to run Technician {} or a safe descendant on main (running={running_sha})",
+                candidate.source_commit
+            ),
+        });
+    }
+
+    // If fleet rollout knows a newer green published Darwin Technician commit on `main`, wait for
+    // `mini` to converge to that commit (or a safe descendant) as well.
+    if let Some(target_sha) = target_agent_sha
+        && is_valid_source_commit(target_sha)
+        && inspection.is_same_or_descendant_on_main(target_sha, &candidate.source_commit)
+        && !inspection.is_same_or_descendant_on_main(running_sha, target_sha)
+    {
+        return Ok(SigningFleetReadiness::WaitForPresence {
+            code: "macos_signing.signer_outdated",
+            message: format!(
+                "waiting for signing node {SIGNING_HOST} to finish updating Technician to green release {target_sha} (running={running_sha})"
+            ),
+        });
+    }
+
+    // Check managed agent Tool state and confirmed binary digest when present.
+    if let Some(tool) =
+        tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
+    {
+        if matches!(tool.status.as_str(), "updating" | "installing") {
+            return Ok(SigningFleetReadiness::WaitForPresence {
+                code: "macos_signing.signer_updating",
+                message: format!(
+                    "waiting for signing node {SIGNING_HOST} agent Tool status {:?} to finish",
+                    tool.status
+                ),
+            });
+        }
+        if let Some(expected_digest) = tool.confirmed_agent_binary() {
+            let matches_digest = hb.sha256.as_deref().is_some_and(|actual| {
+                constant_time_eq(
+                    actual.to_ascii_lowercase().as_bytes(),
+                    expected_digest.to_ascii_lowercase().as_bytes(),
+                )
+            });
+            if !matches_digest {
+                return Ok(SigningFleetReadiness::WaitForPresence {
+                    code: "macos_signing.signer_outdated",
+                    message: format!(
+                        "waiting for signing node {SIGNING_HOST} running binary digest to match confirmed Technician pin"
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(SigningFleetReadiness::Ready)
+}
+
+/// Outcome of one automatic macOS signing reconciliation pass inside `automation::tick`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReconcileOutcome {
+    /// Nothing needed signing, or every eligible product settled (signed/replayed/recorded error).
+    Idle,
+    /// `mini` has a running node operation (e.g. Technician `tool.update`); wait for `mini` lock.
+    WaitForMiniNode,
+    /// `mini` is currently running a signing operation; wait for `MacosSigning` lock release.
+    WaitForMiniSigning,
+    /// `mini` is offline, swapping, or running an older Technician revision; wake on
+    /// `gateway.presence.changes()` when `mini`'s posture changes.
+    WaitForMiniPresence(MiniPresenceSnapshot),
+    /// One or more candidates hit a deterministic pre-signing environmental refusal
+    /// (`macos_signing.session_unavailable` or `macos_signing.identity_unavailable`) and scheduled
+    /// a bounded retry at `deadline` (even when webhooks disable the periodic fallback timer).
+    RetryAfter {
+        deadline: Instant,
+        presence: MiniPresenceSnapshot,
+    },
+}
+
+/// Reconciles automated Hub signing for Agent Station and Darwin Technician inside the enabled,
+/// adopted, unpaused release automation loop using the production [`RecoveryPolicy`].
+///
+/// Errors are recorded truthfully in `activities` and logged, and NEVER pause or block main
+/// Gateway / fleet release automation.
+pub(crate) async fn reconcile<D, F, G, GF>(
+    gateway: &AppState,
+    database_path: &Path,
+    target_agent_sha: Option<&str>,
+    inspection: &SigningInspection,
+    timeouts: SigningTimeouts,
+    gate_open: G,
+    download_zip: D,
+) -> db::Result<ReconcileOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+    D: FnMut(&VerifiedCiSigningInput, &Path) -> F + Send,
+    F: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
+{
+    reconcile_with_policy(
+        gateway,
+        database_path,
+        target_agent_sha,
+        inspection,
+        timeouts,
+        RecoveryPolicy::default(),
+        gate_open,
+        download_zip,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "injectable RecoveryPolicy entry point for deterministic recovery tests"
+)]
+pub(crate) async fn reconcile_with_policy<D, F, G, GF>(
+    gateway: &AppState,
+    database_path: &Path,
+    target_agent_sha: Option<&str>,
+    inspection: &SigningInspection,
+    timeouts: SigningTimeouts,
+    recovery: RecoveryPolicy,
+    mut gate_open: G,
+    mut download_zip: D,
+) -> db::Result<ReconcileOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+    D: FnMut(&VerifiedCiSigningInput, &Path) -> F + Send,
+    F: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
+{
+    let mut wait_mini_node = false;
+    let mut wait_mini_signing = false;
+    let mut wait_presence: Option<MiniPresenceSnapshot> = None;
+    let mut earliest_retry: Option<Instant> = None;
+
+    for product in SigningProduct::ALL {
+        if !gate_open().await? {
+            return Ok(ReconcileOutcome::Idle);
+        }
+
+        match inspection.get(product) {
+            ProductDiscovery::None => {}
+            ProductDiscovery::Rejected(err) => {
+                record_rejection_if_new(product, err).await?;
+            }
+            ProductDiscovery::Candidate(candidate) => {
+                let outcome = reconcile_candidate(
+                    gateway,
+                    database_path,
+                    target_agent_sha,
+                    inspection,
+                    candidate,
+                    timeouts,
+                    recovery,
+                    &mut gate_open,
+                    &mut download_zip,
+                )
+                .await?;
+                match outcome {
+                    CandidateOutcome::Done => {}
+                    CandidateOutcome::WaitForMiniNode => wait_mini_node = true,
+                    CandidateOutcome::WaitForMiniSigning => wait_mini_signing = true,
+                    CandidateOutcome::WaitForMiniPresence(snapshot) => {
+                        wait_presence = Some(snapshot);
+                    }
+                    CandidateOutcome::RetryAfter(deadline) => {
+                        earliest_retry = Some(match earliest_retry {
+                            Some(existing) => existing.min(deadline),
+                            None => deadline,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if wait_mini_signing {
+        Ok(ReconcileOutcome::WaitForMiniSigning)
+    } else if wait_mini_node {
+        Ok(ReconcileOutcome::WaitForMiniNode)
+    } else if let Some(deadline) = earliest_retry {
+        Ok(ReconcileOutcome::RetryAfter {
+            deadline,
+            presence: wait_presence.unwrap_or_else(|| snapshot_mini_presence(gateway)),
+        })
+    } else if let Some(presence) = wait_presence {
+        Ok(ReconcileOutcome::WaitForMiniPresence(presence))
+    } else {
+        Ok(ReconcileOutcome::Idle)
+    }
+}
+
+enum CandidateOutcome {
+    Done,
+    WaitForMiniNode,
+    WaitForMiniSigning,
+    WaitForMiniPresence(MiniPresenceSnapshot),
+    RetryAfter(Instant),
+}
+
+/// Pre-download inspection of existing primary + recovery idempotency slots in SQLite.
+enum PreDownloadSlotState {
+    /// No slots exist yet; ready to spend primary slot 0 (requires fleet readiness first).
+    Fresh,
+    /// A slot is already `Succeeded` or terminally failed; proceed to download so exact input
+    /// bytes can be verified for replay or `operation.idempotency_conflict`.
+    VerifyExisting,
+    /// A slot is currently `Queued` or `Running`.
+    InProgress,
+    /// Prior slot(s) failed with a recoverable environmental refusal and cooldown has elapsed;
+    /// ready to spend the next recovery slot after verifying fleet readiness and byte match.
+    ReadyForRecovery,
+    /// Prior slot failed with a recoverable environmental refusal and cooldown has not elapsed yet.
+    CoolingDown {
+        last_attempt: u32,
+        last_key: String,
+        last_operation_id: Uuid,
+        error_code: String,
+        next_retry_at: DateTime<Utc>,
+        deadline: Instant,
+    },
+    /// All bounded recovery attempts were consumed by environmental refusals.
+    BudgetExhausted {
+        last_key: String,
+        last_operation_id: Uuid,
+        error_code: String,
+    },
+}
+
+/// Post-download slot decision after verifying bound input bytes against every prior slot.
+enum ResolvedSlot {
+    /// Dispatch or replay via `sign_artifact_retained_with_timeouts` using `(attempt, key)`.
+    UseKey { attempt: u32, key: String },
+    /// A prior slot is still `Queued` or `Running`.
+    InProgress,
+    /// Changed bytes for the same `(product, source_commit)` disagreed with an earlier slot.
+    Conflict {
+        conflicting_key: String,
+        message: String,
+    },
+    /// Cooldown for the next recovery slot has not elapsed yet.
+    CoolingDown {
+        last_attempt: u32,
+        last_key: String,
+        last_operation_id: Uuid,
+        error_code: String,
+        next_retry_at: DateTime<Utc>,
+        deadline: Instant,
+    },
+    /// Bounded environmental recovery budget is exhausted.
+    BudgetExhausted {
+        last_key: String,
+        last_operation_id: Uuid,
+        error_code: String,
+    },
+}
+
+async fn peek_slot_state(
+    caller_scope: &str,
+    candidate: &VerifiedCiSigningInput,
+    recovery: RecoveryPolicy,
+) -> db::Result<PreDownloadSlotState> {
+    let mut last_recoverable: Option<(u32, String, Operation)> = None;
+
+    for attempt in 0..=recovery.max_recovery_attempts {
+        let key = slot_idempotency_key(candidate.product, &candidate.source_commit, attempt);
+        let Some(rec) = idb::find(caller_scope, action::MACOS_APP_SIGN, &key).await? else {
+            break;
+        };
+        let Some(op) = db::get_operation(rec.operation_id).await? else {
+            return Ok(PreDownloadSlotState::VerifyExisting);
+        };
+        match op.status {
+            Status::Queued | Status::Running => return Ok(PreDownloadSlotState::InProgress),
+            Status::Succeeded | Status::Cancelled => {
+                return Ok(PreDownloadSlotState::VerifyExisting);
+            }
+            Status::Failed => {
+                if is_recoverable_environment_error(op.error_code.as_deref()) {
+                    last_recoverable = Some((attempt, key, op));
+                } else {
+                    return Ok(PreDownloadSlotState::VerifyExisting);
+                }
+            }
+        }
+    }
+
+    let Some((last_attempt, last_key, last_op)) = last_recoverable else {
+        return Ok(PreDownloadSlotState::Fresh);
+    };
+    let next_attempt = last_attempt.saturating_add(1);
+    let err_code = last_op
+        .error_code
+        .clone()
+        .unwrap_or_else(|| error_code::SESSION_UNAVAILABLE.to_owned());
+    if next_attempt > recovery.max_recovery_attempts {
+        return Ok(PreDownloadSlotState::BudgetExhausted {
+            last_key,
+            last_operation_id: last_op.id,
+            error_code: err_code,
+        });
+    }
+
+    let delay = recovery.delay_for_retry(next_attempt);
+    let base_time = last_op.finished_at.unwrap_or(last_op.created_at);
+    let next_retry_at = base_time + chrono_duration(delay);
+    let now = Utc::now();
+    if now < next_retry_at {
+        let remaining = (next_retry_at - now)
+            .to_std()
+            .unwrap_or(Duration::from_millis(1));
+        return Ok(PreDownloadSlotState::CoolingDown {
+            last_attempt,
+            last_key,
+            last_operation_id: last_op.id,
+            error_code: err_code,
+            next_retry_at,
+            deadline: Instant::now() + remaining,
+        });
+    }
+
+    Ok(PreDownloadSlotState::ReadyForRecovery)
+}
+
+async fn resolve_signing_slot(
+    caller_scope: &str,
+    candidate: &VerifiedCiSigningInput,
+    bound: &BoundSigningInput,
+    recovery: RecoveryPolicy,
+) -> db::Result<ResolvedSlot> {
+    let mut last_recoverable: Option<(u32, String, Operation)> = None;
+
+    for attempt in 0..=recovery.max_recovery_attempts {
+        let key = slot_idempotency_key(candidate.product, &candidate.source_commit, attempt);
+        let Some(rec) = idb::find(caller_scope, action::MACOS_APP_SIGN, &key).await? else {
+            break;
+        };
+        let Some(op) = db::get_operation(rec.operation_id).await? else {
+            return Ok(ResolvedSlot::UseKey { attempt, key });
+        };
+
+        // Enforce strict input consistency across EVERY prior slot so changed unsigned bytes for
+        // the same `(product, source_commit)` ALWAYS fail with `operation.idempotency_conflict`
+        // and can never bypass conflict detection through a recovery slot `:r{k}`.
+        if !operation_matches_bound_input(&op, bound) {
+            return Ok(ResolvedSlot::Conflict {
+                conflicting_key: key,
+                message: format!(
+                    "unsigned input bytes or release metadata for {}:{} disagreed with prior signing operation {}",
+                    candidate.product.id(),
+                    candidate.source_commit,
+                    op.id
+                ),
+            });
+        }
+
+        match op.status {
+            Status::Queued | Status::Running => return Ok(ResolvedSlot::InProgress),
+            Status::Succeeded | Status::Cancelled => {
+                return Ok(ResolvedSlot::UseKey { attempt, key });
+            }
+            Status::Failed => {
+                if is_recoverable_environment_error(op.error_code.as_deref()) {
+                    last_recoverable = Some((attempt, key, op));
+                } else {
+                    // Non-environmental failure (e.g. operation.timed_out, sign_failed,
+                    // verify_failed, output_mismatch): strictly terminal, never allocate `:r{k}`.
+                    return Ok(ResolvedSlot::UseKey { attempt, key });
+                }
+            }
+        }
+    }
+
+    let Some((last_attempt, last_key, last_op)) = last_recoverable else {
+        return Ok(ResolvedSlot::UseKey {
+            attempt: 0,
+            key: slot_idempotency_key(candidate.product, &candidate.source_commit, 0),
+        });
+    };
+
+    let next_attempt = last_attempt.saturating_add(1);
+    let err_code = last_op
+        .error_code
+        .clone()
+        .unwrap_or_else(|| error_code::SESSION_UNAVAILABLE.to_owned());
+    if next_attempt > recovery.max_recovery_attempts {
+        return Ok(ResolvedSlot::BudgetExhausted {
+            last_key,
+            last_operation_id: last_op.id,
+            error_code: err_code,
+        });
+    }
+
+    let delay = recovery.delay_for_retry(next_attempt);
+    let base_time = last_op.finished_at.unwrap_or(last_op.created_at);
+    let next_retry_at = base_time + chrono_duration(delay);
+    let now = Utc::now();
+    if now < next_retry_at {
+        let remaining = (next_retry_at - now)
+            .to_std()
+            .unwrap_or(Duration::from_millis(1));
+        return Ok(ResolvedSlot::CoolingDown {
+            last_attempt,
+            last_key,
+            last_operation_id: last_op.id,
+            error_code: err_code,
+            next_retry_at,
+            deadline: Instant::now() + remaining,
+        });
+    }
+
+    Ok(ResolvedSlot::UseKey {
+        attempt: next_attempt,
+        key: slot_idempotency_key(candidate.product, &candidate.source_commit, next_attempt),
+    })
+}
+
+fn operation_matches_bound_input(op: &Operation, bound: &BoundSigningInput) -> bool {
+    let policy_matches = op
+        .input
+        .get("policy")
+        .and_then(Value::as_str)
+        .is_some_and(|p| p == bound.artifact.policy_id());
+    let commit_matches = op
+        .input
+        .get("source_commit")
+        .and_then(Value::as_str)
+        .is_some_and(|c| c == bound.artifact.source_commit());
+    let sha_matches = op
+        .input
+        .get("input")
+        .and_then(|v| v.get("sha256"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| constant_time_eq(s.as_bytes(), bound.input_sha256.as_str().as_bytes()));
+    let bytes_matches = op
+        .input
+        .get("input")
+        .and_then(|v| v.get("bytes"))
+        .and_then(Value::as_u64)
+        .is_some_and(|b| b == bound.input_bytes);
+    let version_matches = match bound.artifact.release_version() {
+        Some(expected) => op
+            .input
+            .get("release_version")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v == expected),
+        None => op.input.get("release_version").is_none(),
+    };
+    policy_matches && commit_matches && sha_matches && bytes_matches && version_matches
+}
+
+fn chrono_duration(duration: Duration) -> TimeDelta {
+    TimeDelta::from_std(duration).unwrap_or_else(|_| TimeDelta::seconds(3600))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-candidate reconciliation with injectable test hooks"
+)]
+async fn reconcile_candidate<D, F, G, GF>(
+    gateway: &AppState,
+    database_path: &Path,
+    target_agent_sha: Option<&str>,
+    inspection: &SigningInspection,
+    candidate: &VerifiedCiSigningInput,
+    timeouts: SigningTimeouts,
+    recovery: RecoveryPolicy,
+    gate_open: &mut G,
+    download_zip: &mut D,
+) -> db::Result<CandidateOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+    D: FnMut(&VerifiedCiSigningInput, &Path) -> F + Send,
+    F: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
+{
+    let primary_key = idempotency_key(candidate.product, &candidate.source_commit);
+    let hub = match hub_caller(gateway).await {
+        Ok(caller) => caller,
+        Err(err) => {
+            record_sign_error(candidate, &primary_key, None, None, &err).await?;
+            return Ok(CandidateOutcome::Done);
+        }
+    };
+
+    // Steady-state shortcut: if this exact immutable CI artifact `(run_id, run_attempt,
+    // artifact_id, artifact_digest_sha256)` already has a terminal outcome recorded in SQLite
+    // (backed by a settled `Succeeded` Operation when signed/replayed), skip re-downloading.
+    // Never shortcuts on `recoverable` or `transient` outcomes.
+    if already_handled_exact_artifact(&hub.idempotency_scope, candidate).await? {
+        return Ok(CandidateOutcome::Done);
+    }
+
+    // Inspect existing slots BEFORE downloading or spending a fresh one-use signing key.
+    match peek_slot_state(&hub.idempotency_scope, candidate, recovery).await? {
+        PreDownloadSlotState::InProgress => return Ok(CandidateOutcome::WaitForMiniSigning),
+        PreDownloadSlotState::CoolingDown {
+            last_attempt,
+            last_key,
+            last_operation_id,
+            error_code: code,
+            next_retry_at,
+            deadline,
+        } => {
+            record_recoverable_if_new(
+                candidate,
+                &last_key,
+                last_attempt,
+                recovery.max_recovery_attempts,
+                last_operation_id,
+                &code,
+                &format!(
+                    "waiting until {} to retry after {code} on {SIGNING_HOST}",
+                    next_retry_at.to_rfc3339()
+                ),
+                next_retry_at,
+                None,
+                None,
+            )
+            .await?;
+            return Ok(CandidateOutcome::RetryAfter(deadline));
+        }
+        PreDownloadSlotState::BudgetExhausted {
+            last_key,
+            last_operation_id,
+            error_code: code,
+        } => {
+            record_recovery_exhausted(
+                candidate,
+                &last_key,
+                recovery.max_recovery_attempts,
+                last_operation_id,
+                &code,
+                None,
+                None,
+            )
+            .await?;
+            return Ok(CandidateOutcome::Done);
+        }
+        PreDownloadSlotState::Fresh | PreDownloadSlotState::ReadyForRecovery => {
+            // Capture `mini`'s presence snapshot before readiness checks so `WaitForMiniPresence`
+            // has zero race window if `mini` changes state concurrently.
+            let presence = snapshot_mini_presence(gateway);
+            match check_signing_fleet_ready(gateway, target_agent_sha, inspection, candidate)
+                .await?
+            {
+                SigningFleetReadiness::Ready => {}
+                SigningFleetReadiness::BusyNode => return Ok(CandidateOutcome::WaitForMiniNode),
+                SigningFleetReadiness::BusySigning => {
+                    return Ok(CandidateOutcome::WaitForMiniSigning);
+                }
+                SigningFleetReadiness::WaitForPresence { code, message } => {
+                    tracing::info!(
+                        product = candidate.product.id(),
+                        commit = %candidate.source_commit,
+                        run_id = candidate.run_id,
+                        artifact_id = candidate.artifact_id,
+                        error_code = code,
+                        %message,
+                        "deferring automatic macOS signing until signing node presence is ready"
+                    );
+                    record_audit_if_new(
+                        candidate,
+                        &primary_key,
+                        "transient",
+                        "failed",
+                        Some(code),
+                        Some(&message),
+                        None,
+                        None,
+                    )
+                    .await?;
+                    return Ok(CandidateOutcome::WaitForMiniPresence(presence));
+                }
+                SigningFleetReadiness::NotConfigured { code, message } => {
+                    tracing::info!(
+                        product = candidate.product.id(),
+                        commit = %candidate.source_commit,
+                        run_id = candidate.run_id,
+                        artifact_id = candidate.artifact_id,
+                        error_code = code,
+                        %message,
+                        "deferring automatic macOS signing: approved signing node not configured"
+                    );
+                    record_audit_if_new(
+                        candidate,
+                        &primary_key,
+                        "transient",
+                        "failed",
+                        Some(code),
+                        Some(&message),
+                        None,
+                        None,
+                    )
+                    .await?;
+                    return Ok(CandidateOutcome::Done);
+                }
+            }
+        }
+        PreDownloadSlotState::VerifyExisting => {
+            // Existing succeeded or terminally failed slot: download and verify locally so
+            // replays and changed-bytes conflict checks work even if `mini` is offline.
+        }
+    }
+
+    let storage_root = match retention_storage_root(database_path) {
+        Ok(root) => root,
+        Err(err) => {
+            record_sign_error(candidate, &primary_key, None, None, &err).await?;
+            return Ok(CandidateOutcome::Done);
+        }
+    };
+    let staging_root = match staging_storage_root(database_path) {
+        Ok(root) => root,
+        Err(err) => {
+            record_sign_error(candidate, &primary_key, None, None, &err).await?;
+            return Ok(CandidateOutcome::Done);
+        }
+    };
+
+    let prep_result = tokio::task::spawn_blocking({
+        let storage_root = storage_root.clone();
+        let staging_root = staging_root.clone();
+        move || {
+            ensure_protected_private_dir(&storage_root)?;
+            ensure_protected_private_dir(&staging_root)?;
+            Ok::<_, SignError>(())
+        }
+    })
+    .await
+    .map_err(|err| laravel::Error::msg(format!("prepare private signing dirs: {err}")))?;
+    if let Err(err) = prep_result {
+        record_sign_error(candidate, &primary_key, None, None, &err).await?;
+        return Ok(CandidateOutcome::Done);
+    }
+
+    let downloaded = match download_zip(candidate, &staging_root).await {
+        Ok(zip) => zip,
+        Err(ArtifactDownloadError::Unavailable(msg)) => {
+            tracing::warn!(
+                product = candidate.product.id(),
+                commit = %candidate.source_commit,
+                artifact_id = candidate.artifact_id,
+                %msg,
+                "transient failure downloading verified CI signing artifact"
+            );
+            record_audit_if_new(
+                candidate,
+                &primary_key,
+                "transient",
+                "failed",
+                Some("macos_signing.input_unavailable"),
+                Some(&msg),
+                None,
+                None,
+            )
+            .await?;
+            return Ok(CandidateOutcome::RetryAfter(
+                Instant::now() + recovery.delay_for_retry(1),
+            ));
+        }
+        Err(ArtifactDownloadError::Integrity { code, message }) => {
+            tracing::warn!(
+                product = candidate.product.id(),
+                commit = %candidate.source_commit,
+                artifact_id = candidate.artifact_id,
+                error_code = code,
+                %message,
+                "refused verified CI signing artifact on download integrity check"
+            );
+            record_audit_if_new(
+                candidate,
+                &primary_key,
+                "failed",
+                "failed",
+                Some(code),
+                Some(&message),
+                None,
+                None,
+            )
+            .await?;
+            return Ok(CandidateOutcome::Done);
+        }
+    };
+
+    let outer_path = downloaded.file.path().to_path_buf();
+    let candidate_owned = candidate.clone();
+    let bound = tokio::task::spawn_blocking(move || {
+        extract_and_bind_artifact_zip(&candidate_owned, &outer_path)
+    })
+    .await
+    .map_err(|err| laravel::Error::msg(format!("extract outer signing artifact: {err}")))?;
+    // Drop the outer ZIP temp file promptly once extraction finishes.
+    drop(downloaded);
+
+    let bound = match bound {
+        Ok(bound) => bound,
+        Err(err) => {
+            record_sign_error(candidate, &primary_key, None, None, &err).await?;
+            return Ok(CandidateOutcome::Done);
+        }
+    };
+
+    let release_version = bound.artifact.release_version().map(str::to_owned);
+    let input_sha256 = bound.input_sha256.clone();
+    let input_bytes = bound.input_bytes;
+
+    let (attempt, key) =
+        match resolve_signing_slot(&hub.idempotency_scope, candidate, &bound, recovery).await? {
+            ResolvedSlot::UseKey { attempt, key } => (attempt, key),
+            ResolvedSlot::InProgress => return Ok(CandidateOutcome::WaitForMiniSigning),
+            ResolvedSlot::Conflict {
+                conflicting_key,
+                message,
+            } => {
+                let err = SignError::IdempotencyConflict(message);
+                record_sign_error(
+                    candidate,
+                    &conflicting_key,
+                    Some((&input_sha256, input_bytes)),
+                    release_version.as_deref(),
+                    &err,
+                )
+                .await?;
+                return Ok(CandidateOutcome::Done);
+            }
+            ResolvedSlot::CoolingDown {
+                last_attempt,
+                last_key,
+                last_operation_id,
+                error_code: code,
+                next_retry_at,
+                deadline,
+            } => {
+                record_recoverable_if_new(
+                    candidate,
+                    &last_key,
+                    last_attempt,
+                    recovery.max_recovery_attempts,
+                    last_operation_id,
+                    &code,
+                    &format!(
+                        "waiting until {} to retry after {code} on {SIGNING_HOST}",
+                        next_retry_at.to_rfc3339()
+                    ),
+                    next_retry_at,
+                    Some((&input_sha256, input_bytes)),
+                    release_version.as_deref(),
+                )
+                .await?;
+                return Ok(CandidateOutcome::RetryAfter(deadline));
+            }
+            ResolvedSlot::BudgetExhausted {
+                last_key,
+                last_operation_id,
+                error_code: code,
+            } => {
+                record_recovery_exhausted(
+                    candidate,
+                    &last_key,
+                    recovery.max_recovery_attempts,
+                    last_operation_id,
+                    &code,
+                    Some((&input_sha256, input_bytes)),
+                    release_version.as_deref(),
+                )
+                .await?;
+                return Ok(CandidateOutcome::Done);
+            }
+        };
+
+    // Fence against concurrent disable, pause, or Gateway self-update right before Hub dispatch.
+    if !gate_open().await? {
+        return Ok(CandidateOutcome::Done);
+    }
+
+    let sign_request = match SignArtifactRequest::new(bound.artifact, key.clone()) {
+        Ok(req) => req,
+        Err(err) => {
+            record_sign_error(
+                candidate,
+                &key,
+                Some((&input_sha256, input_bytes)),
+                release_version.as_deref(),
+                &err,
+            )
+            .await?;
+            return Ok(CandidateOutcome::Done);
+        }
+    };
+
+    match sign_artifact_retained_with_timeouts(
+        gateway,
+        &hub,
+        sign_request,
+        std::io::Cursor::new(bound.payload_bytes),
+        &storage_root,
+        timeouts,
+    )
+    .await
+    {
+        Ok(retained) => {
+            record_retained_success(
+                candidate,
+                &key,
+                &input_sha256,
+                input_bytes,
+                release_version.as_deref(),
+                &retained,
+            )
+            .await?;
+            Ok(CandidateOutcome::Done)
+        }
+        Err(SignError::Busy(_)) => Ok(CandidateOutcome::WaitForMiniSigning),
+        Err(SignError::InProgress { .. }) => Ok(CandidateOutcome::WaitForMiniSigning),
+        Err(err @ SignError::NodeUnavailable { .. }) => {
+            let presence = snapshot_mini_presence(gateway);
+            record_audit_if_new(
+                candidate,
+                &key,
+                "transient",
+                "failed",
+                Some(err.code()),
+                Some(&err.to_string()),
+                Some((&input_sha256, input_bytes)),
+                release_version.as_deref(),
+            )
+            .await?;
+            Ok(CandidateOutcome::WaitForMiniPresence(presence))
+        }
+        Err(SignError::OperationFailed {
+            operation,
+            code,
+            message,
+        }) if is_recoverable_environment_error(Some(code.as_str())) => {
+            let next_attempt = attempt.saturating_add(1);
+            if next_attempt <= recovery.max_recovery_attempts {
+                let delay = recovery.delay_for_retry(next_attempt);
+                let base_time = operation.finished_at.unwrap_or_else(Utc::now);
+                let next_retry_at = base_time + chrono_duration(delay);
+                let remaining = (next_retry_at - Utc::now())
+                    .to_std()
+                    .unwrap_or(Duration::from_millis(1));
+                tracing::warn!(
+                    product = candidate.product.id(),
+                    commit = %candidate.source_commit,
+                    run_id = candidate.run_id,
+                    artifact_id = candidate.artifact_id,
+                    operation_id = %operation.id,
+                    error_code = %code,
+                    attempt,
+                    next_attempt,
+                    max_recovery_attempts = recovery.max_recovery_attempts,
+                    next_retry_at = %next_retry_at.to_rfc3339(),
+                    %message,
+                    "pre-signing host refusal on mini; scheduling bounded automatic recovery retry"
+                );
+                record_recoverable_if_new(
+                    candidate,
+                    &key,
+                    attempt,
+                    recovery.max_recovery_attempts,
+                    operation.id,
+                    &code,
+                    &message,
+                    next_retry_at,
+                    Some((&input_sha256, input_bytes)),
+                    release_version.as_deref(),
+                )
+                .await?;
+                Ok(CandidateOutcome::RetryAfter(Instant::now() + remaining))
+            } else {
+                record_recovery_exhausted(
+                    candidate,
+                    &key,
+                    recovery.max_recovery_attempts,
+                    operation.id,
+                    &code,
+                    Some((&input_sha256, input_bytes)),
+                    release_version.as_deref(),
+                )
+                .await?;
+                Ok(CandidateOutcome::Done)
+            }
+        }
+        Err(err) => {
+            record_sign_error(
+                candidate,
+                &key,
+                Some((&input_sha256, input_bytes)),
+                release_version.as_deref(),
+                &err,
+            )
+            .await?;
+            Ok(CandidateOutcome::Done)
+        }
+    }
+}
+
+async fn already_handled_exact_artifact(
+    caller_scope: &str,
+    candidate: &VerifiedCiSigningInput,
+) -> db::Result<bool> {
+    let target_id = format!("{}:{}", candidate.product.id(), candidate.source_commit);
+    let row = db::sql(
+        "SELECT json_extract(properties, '$.outcome'),
+                json_extract(properties, '$.idempotency_key')
+         FROM activities
+         WHERE command = ?1
+           AND target_type = 'macos_signing'
+           AND target_id = ?2
+           AND json_extract(properties, '$.run_id') = ?3
+           AND json_extract(properties, '$.run_attempt') = ?4
+           AND json_extract(properties, '$.artifact_id') = ?5
+           AND json_extract(properties, '$.artifact_digest_sha256') = ?6
+           AND json_extract(properties, '$.outcome') IN ('signed', 'replayed', 'conflict', 'failed')
+         ORDER BY id DESC
+         LIMIT 1",
+    )?
+    .bind(AUDIT_COMMAND)
+    .bind(&target_id)
+    .bind(candidate.run_id)
+    .bind(i64::from(candidate.run_attempt))
+    .bind(candidate.artifact_id)
+    .bind(candidate.artifact_digest_sha256.as_str())
+    .select_one()
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let outcome: Option<String> = row.try_get(0)?;
+    let recorded_key: Option<String> = row.try_get(1)?;
+    let Some(outcome) = outcome else {
+        return Ok(false);
+    };
+
+    if matches!(outcome.as_str(), "signed" | "replayed") {
+        let Some(key) = recorded_key else {
+            return Ok(false);
+        };
+        let Some(rec) = idb::find(caller_scope, action::MACOS_APP_SIGN, &key).await? else {
+            return Ok(false);
+        };
+        let Some(op) = db::get_operation(rec.operation_id).await? else {
+            return Ok(false);
+        };
+        return Ok(op.status == Status::Succeeded);
+    }
+    Ok(true)
+}
+
+async fn record_rejection_if_new(
+    product: SigningProduct,
+    error: &SigningVerificationError,
+) -> db::Result<()> {
+    let target_id = format!(
+        "{}:{}",
+        product.id(),
+        error.source_commit.as_deref().unwrap_or("unknown")
+    );
+    let existing: Option<i64> = db::sql(
+        "SELECT 1 FROM activities
+         WHERE command = ?1
+           AND target_type = 'macos_signing'
+           AND target_id = ?2
+           AND error_code = ?3
+           AND coalesce(json_extract(properties, '$.run_id'), -1) = ?4
+           AND coalesce(json_extract(properties, '$.run_attempt'), -1) = ?5
+           AND coalesce(json_extract(properties, '$.artifact_id'), -1) = ?6
+           AND json_extract(properties, '$.outcome') = 'rejected'
+         LIMIT 1",
+    )?
+    .bind(AUDIT_COMMAND)
+    .bind(&target_id)
+    .bind(error.code)
+    .bind(error.run_id.unwrap_or(-1))
+    .bind(error.run_attempt.map(i64::from).unwrap_or(-1))
+    .bind(error.artifact_id.unwrap_or(-1))
+    .scalar()
+    .await?;
+    if existing.is_some() {
+        return Ok(());
+    }
+
+    tracing::warn!(
+        product = product.id(),
+        commit = error.source_commit.as_deref().unwrap_or("unknown"),
+        run_id = error.run_id,
+        run_attempt = error.run_attempt,
+        artifact_id = error.artifact_id,
+        error_code = error.code,
+        message = %error.message,
+        "rejected CI signing candidate during provenance verification"
+    );
+
+    activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status: "failed",
+        http_status: Some(422),
+        error_code: Some(error.code.to_owned()),
+        message: Some(orbit_redact::redact_credentials(&error.message)),
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(SIGNING_HOST.into()),
+        target_type: Some("macos_signing".into()),
+        target_id: Some(target_id),
+        operation_id: None,
+        duration_ms: 0,
+        properties: json!({
+            "product": product.id(),
+            "source_commit": error.source_commit,
+            "run_id": error.run_id,
+            "run_attempt": error.run_attempt,
+            "artifact_id": error.artifact_id,
+            "outcome": "rejected",
+        }),
+        created_at: Utc::now(),
+    })
+    .await?;
+    Ok(())
+}
+
+async fn record_retained_success(
+    candidate: &VerifiedCiSigningInput,
+    key: &str,
+    input_sha256: &Sha256Hex,
+    input_bytes: u64,
+    release_version: Option<&str>,
+    retained: &RetainedSignedArtifact,
+) -> db::Result<()> {
+    let outcome = match retained.outcome {
+        RetainedOutcome::Signed => "signed",
+        RetainedOutcome::Replayed => "replayed",
+    };
+    let target_id = format!("{}:{}", candidate.product.id(), candidate.source_commit);
+    tracing::info!(
+        product = candidate.product.id(),
+        commit = %candidate.source_commit,
+        run_id = candidate.run_id,
+        run_attempt = candidate.run_attempt,
+        artifact_id = candidate.artifact_id,
+        operation_id = %retained.signed.operation.id,
+        outcome,
+        signed_sha256 = %retained.signed.sha256(),
+        signed_bytes = retained.signed.bytes(),
+        "completed automatic Hub macOS signing"
+    );
+
+    let mut props = ci_evidence_properties(
+        candidate,
+        key,
+        outcome,
+        Some((input_sha256, input_bytes)),
+        release_version,
+    );
+    if let Some(map) = props.as_object_mut() {
+        map.insert(
+            "signed_sha256".into(),
+            Value::String(retained.signed.sha256().as_str().to_owned()),
+        );
+        map.insert(
+            "signed_bytes".into(),
+            Value::Number(retained.signed.bytes().into()),
+        );
+        map.insert(
+            "retained_dir".into(),
+            Value::String(retained.retained.directory.to_string_lossy().into_owned()),
+        );
+        map.insert(
+            "retained_artifact".into(),
+            Value::String(retained.retained.artifact.to_string_lossy().into_owned()),
+        );
+    }
+
+    activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status: "succeeded",
+        http_status: Some(200),
+        error_code: None,
+        message: None,
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(SIGNING_HOST.into()),
+        target_type: Some("macos_signing".into()),
+        target_id: Some(target_id),
+        operation_id: Some(retained.signed.operation.id.to_string()),
+        duration_ms: 0,
+        properties: props,
+        created_at: Utc::now(),
+    })
+    .await?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "records truthful recoverable environmental refusal with exact retry schedule"
+)]
+async fn record_recoverable_if_new(
+    candidate: &VerifiedCiSigningInput,
+    key: &str,
+    attempt: u32,
+    max_recovery_attempts: u32,
+    operation_id: Uuid,
+    code: &str,
+    message: &str,
+    next_retry_at: DateTime<Utc>,
+    input: Option<(&Sha256Hex, u64)>,
+    release_version: Option<&str>,
+) -> db::Result<()> {
+    let target_id = format!("{}:{}", candidate.product.id(), candidate.source_commit);
+    let op_str = operation_id.to_string();
+    let existing: Option<i64> = db::sql(
+        "SELECT 1 FROM activities
+         WHERE command = ?1
+           AND target_type = 'macos_signing'
+           AND target_id = ?2
+           AND operation_id = ?3
+           AND json_extract(properties, '$.outcome') = 'recoverable'
+         LIMIT 1",
+    )?
+    .bind(AUDIT_COMMAND)
+    .bind(&target_id)
+    .bind(&op_str)
+    .scalar()
+    .await?;
+    if existing.is_some() {
+        return Ok(());
+    }
+
+    let mut props = ci_evidence_properties(candidate, key, "recoverable", input, release_version);
+    if let Some(map) = props.as_object_mut() {
+        map.insert("attempt".into(), Value::Number(attempt.into()));
+        map.insert(
+            "max_recovery_attempts".into(),
+            Value::Number(max_recovery_attempts.into()),
+        );
+        map.insert(
+            "next_retry_at".into(),
+            Value::String(next_retry_at.to_rfc3339()),
+        );
+    }
+
+    activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status: "failed",
+        http_status: Some(503),
+        error_code: Some(code.to_owned()),
+        message: Some(orbit_redact::redact_credentials(message)),
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(SIGNING_HOST.into()),
+        target_type: Some("macos_signing".into()),
+        target_id: Some(target_id),
+        operation_id: Some(op_str),
+        duration_ms: 0,
+        properties: props,
+        created_at: Utc::now(),
+    })
+    .await?;
+    Ok(())
+}
+
+async fn record_recovery_exhausted(
+    candidate: &VerifiedCiSigningInput,
+    key: &str,
+    max_recovery_attempts: u32,
+    operation_id: Uuid,
+    code: &str,
+    input: Option<(&Sha256Hex, u64)>,
+    release_version: Option<&str>,
+) -> db::Result<()> {
+    let target_id = format!("{}:{}", candidate.product.id(), candidate.source_commit);
+    let msg = format!(
+        "exhausted {max_recovery_attempts} automatic signing recovery retries on {SIGNING_HOST} after {code}; log into {SIGNING_HOST} and unlock the Developer ID keychain before the next release"
+    );
+    tracing::error!(
+        product = candidate.product.id(),
+        commit = %candidate.source_commit,
+        run_id = candidate.run_id,
+        artifact_id = candidate.artifact_id,
+        operation_id = %operation_id,
+        error_code = code,
+        max_recovery_attempts,
+        %msg,
+        "automatic Hub macOS signing recovery budget exhausted"
+    );
+
+    let mut props = ci_evidence_properties(candidate, key, "failed", input, release_version);
+    if let Some(map) = props.as_object_mut() {
+        map.insert("recovery_exhausted".into(), Value::Bool(true));
+        map.insert(
+            "max_recovery_attempts".into(),
+            Value::Number(max_recovery_attempts.into()),
+        );
+    }
+
+    activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status: "failed",
+        http_status: Some(503),
+        error_code: Some(code.to_owned()),
+        message: Some(orbit_redact::redact_credentials(&msg)),
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(SIGNING_HOST.into()),
+        target_type: Some("macos_signing".into()),
+        target_id: Some(target_id),
+        operation_id: Some(operation_id.to_string()),
+        duration_ms: 0,
+        properties: props,
+        created_at: Utc::now(),
+    })
+    .await?;
+    Ok(())
+}
+
+async fn record_sign_error(
+    candidate: &VerifiedCiSigningInput,
+    key: &str,
+    input: Option<(&Sha256Hex, u64)>,
+    release_version: Option<&str>,
+    err: &SignError,
+) -> db::Result<()> {
+    let outcome = if matches!(err, SignError::IdempotencyConflict(_)) {
+        "conflict"
+    } else {
+        "failed"
+    };
+    let op_id = match err {
+        SignError::OperationFailed { operation, .. }
+        | SignError::ArtifactNotRetained { operation, .. }
+        | SignError::BinaryArtifactNotRetained { operation, .. } => Some(operation.id),
+        SignError::InProgress { operation_id, .. } => *operation_id,
+        _ => None,
+    };
+    let msg = orbit_redact::redact_credentials(&err.to_string());
+    tracing::warn!(
+        product = candidate.product.id(),
+        commit = %candidate.source_commit,
+        run_id = candidate.run_id,
+        run_attempt = candidate.run_attempt,
+        artifact_id = candidate.artifact_id,
+        error_code = err.code(),
+        outcome,
+        %msg,
+        "automatic Hub macOS signing failed or refused"
+    );
+
+    let target_id = format!("{}:{}", candidate.product.id(), candidate.source_commit);
+    activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status: "failed",
+        http_status: Some(err.http_status().as_u16()),
+        error_code: Some(err.code().to_owned()),
+        message: Some(msg),
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(SIGNING_HOST.into()),
+        target_type: Some("macos_signing".into()),
+        target_id: Some(target_id),
+        operation_id: op_id.map(|id| id.to_string()),
+        duration_ms: 0,
+        properties: ci_evidence_properties(candidate, key, outcome, input, release_version),
+        created_at: Utc::now(),
+    })
+    .await?;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal audit deduplication helper for CI signing evidence"
+)]
+async fn record_audit_if_new(
+    candidate: &VerifiedCiSigningInput,
+    key: &str,
+    outcome: &'static str,
+    status: &'static str,
+    error_code: Option<&str>,
+    message: Option<&str>,
+    input: Option<(&Sha256Hex, u64)>,
+    release_version: Option<&str>,
+) -> db::Result<()> {
+    let target_id = format!("{}:{}", candidate.product.id(), candidate.source_commit);
+    let existing: Option<i64> = db::sql(
+        "SELECT 1 FROM activities
+         WHERE command = ?1
+           AND target_type = 'macos_signing'
+           AND target_id = ?2
+           AND coalesce(error_code, '') = ?3
+           AND json_extract(properties, '$.run_id') = ?4
+           AND json_extract(properties, '$.run_attempt') = ?5
+           AND json_extract(properties, '$.artifact_id') = ?6
+           AND json_extract(properties, '$.outcome') = ?7
+         LIMIT 1",
+    )?
+    .bind(AUDIT_COMMAND)
+    .bind(&target_id)
+    .bind(error_code.unwrap_or(""))
+    .bind(candidate.run_id)
+    .bind(i64::from(candidate.run_attempt))
+    .bind(candidate.artifact_id)
+    .bind(outcome)
+    .scalar()
+    .await?;
+    if existing.is_some() {
+        return Ok(());
+    }
+
+    activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status,
+        http_status: None,
+        error_code: error_code.map(str::to_owned),
+        message: message.map(orbit_redact::redact_credentials),
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(SIGNING_HOST.into()),
+        target_type: Some("macos_signing".into()),
+        target_id: Some(target_id),
+        operation_id: None,
+        duration_ms: 0,
+        properties: ci_evidence_properties(candidate, key, outcome, input, release_version),
+        created_at: Utc::now(),
+    })
+    .await?;
+    Ok(())
+}
+
+fn ci_evidence_properties(
+    candidate: &VerifiedCiSigningInput,
+    key: &str,
+    outcome: &str,
+    input: Option<(&Sha256Hex, u64)>,
+    release_version: Option<&str>,
+) -> Value {
+    json!({
+        "product": candidate.product.id(),
+        "repository": candidate.repository,
+        "repository_id": candidate.repository_id,
+        "source_commit": candidate.source_commit,
+        "release_version": release_version,
+        "idempotency_key": key,
+        "workflow_path": candidate.workflow_path,
+        "run_id": candidate.run_id,
+        "run_number": candidate.run_number,
+        "run_attempt": candidate.run_attempt,
+        "producer_job_id": candidate.producer_job_id,
+        "producer_job_name": candidate.producer_job_name,
+        "attest_job_id": candidate.attest_job_id,
+        "attest_job_name": candidate.attest_job_name,
+        "verify_job_id": candidate.verify_job_id,
+        "verify_job_name": candidate.verify_job_name,
+        "checks_verdict_job_id": candidate.checks_verdict_job_id,
+        "required_checks_job_id": candidate.required_checks_job_id,
+        "artifact_id": candidate.artifact_id,
+        "artifact_name": candidate.artifact_name,
+        "artifact_size_bytes": candidate.artifact_size_bytes,
+        "artifact_digest_sha256": candidate.artifact_digest_sha256.as_str(),
+        "input_sha256": input.map(|(sha, _)| sha.as_str()),
+        "input_bytes": input.map(|(_, bytes)| bytes),
+        "outcome": outcome,
+    })
+}
+
+#[cfg(test)]
+#[path = "auto_tests.rs"]
+mod tests;

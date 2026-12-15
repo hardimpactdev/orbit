@@ -12,6 +12,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use super::macos_signing::auto as macos_auto;
 use super::records::{self, Admission, Record, Trigger};
 use super::{Outcome, agent_assets, release_id};
 use crate::db::{self, Operation, Result, activities::NewActivity};
@@ -20,7 +21,10 @@ use crate::{
     AppState, access,
     api::{ApiResult, converge},
     github,
+    locks::{Key, ResourceKind},
 };
+use orbit_gateway_core::macos_signing::SigningTimeouts;
+use orbit_proto::macos_signing::SIGNING_HOST;
 
 mod fleet;
 
@@ -368,12 +372,39 @@ enum Work {
     Fleet(converge::Admitted),
     WaitForFleet(Uuid),
     Busy(Vec<String>),
+    WaitForMacosSigning,
+    WaitForMiniPresence(macos_auto::MiniPresenceSnapshot),
+    RetryMacosSigning {
+        deadline: Instant,
+        presence: macos_auto::MiniPresenceSnapshot,
+    },
     Recheck,
 }
 
 enum WaitFor {
     Fleet(Uuid),
     Nodes(Vec<String>),
+    MacosSigning,
+    MiniPresence(macos_auto::MiniPresenceSnapshot),
+    MacosSigningRetry {
+        deadline: Instant,
+        presence: macos_auto::MiniPresenceSnapshot,
+    },
+}
+
+async fn wait_for_mini_presence_change(
+    gateway: &AppState,
+    initial: macos_auto::MiniPresenceSnapshot,
+) {
+    let mut changes = gateway.presence.changes();
+    loop {
+        if macos_auto::snapshot_mini_presence(gateway) != initial {
+            return;
+        }
+        if changes.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 impl WaitFor {
@@ -392,6 +423,29 @@ impl WaitFor {
                 Ok(())
             }
             Self::Nodes(names) => fleet::wait_until_available(gateway, &names).await,
+            Self::MacosSigning => {
+                let mut releases = gateway.locks.releases(None);
+                while gateway
+                    .locks
+                    .held(&Key::new(ResourceKind::MacosSigning, SIGNING_HOST))
+                {
+                    if !releases.next().await {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            Self::MiniPresence(initial) => {
+                wait_for_mini_presence_change(gateway, initial).await;
+                Ok(())
+            }
+            Self::MacosSigningRetry { deadline, presence } => {
+                tokio::select! {
+                    () = time::sleep_until(deadline) => {}
+                    () = wait_for_mini_presence_change(gateway, presence) => {}
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -410,7 +464,7 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
         let retry = |error: &github::GitHubError| {
             webhook_configured && *error == github::GitHubError::Unavailable
         };
-        let result = tick(
+        let result = tick_with_signing(
             &gateway,
             || {
                 release
@@ -455,6 +509,54 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 agent_assets::rollout_pin(&release.source, &gateway.github_api, &commit, platform)
                     .await
             },
+            async |target_agent_sha, gate| {
+                let inspection = github::retry_webhook_read(
+                    || async {
+                        time::timeout(
+                            CHECK_TIMEOUT,
+                            release.source.inspect_signing_inputs(&gateway.github_api),
+                        )
+                        .await
+                        .unwrap_or(Err(github::GitHubError::Unavailable))
+                    },
+                    retry,
+                )
+                .await;
+                let inspection = match inspection {
+                    Ok(inspection) => inspection,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not check CI signing inputs on main");
+                        return Ok(macos_auto::ReconcileOutcome::Idle);
+                    }
+                };
+                macos_auto::reconcile(
+                    &gateway,
+                    release.settings.database_path(),
+                    target_agent_sha.as_deref(),
+                    &inspection,
+                    SigningTimeouts::default(),
+                    || async {
+                        let current = release
+                            .settings
+                            .current()
+                            .ok()
+                            .map(|version| version.commit);
+                        gate.open(current.as_deref()).await
+                    },
+                    |candidate, staging_dir| {
+                        let source = release.source.clone();
+                        let api = gateway.github_api.clone();
+                        let candidate = candidate.clone();
+                        let staging_dir = staging_dir.to_path_buf();
+                        async move {
+                            source
+                                .download_signing_artifact_zip(&api, &candidate, &staging_dir)
+                                .await
+                        }
+                    },
+                )
+                .await
+            },
         )
         .await;
         let pending = match result {
@@ -469,6 +571,11 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
             }
             Ok(Work::WaitForFleet(id)) => Some(WaitFor::Fleet(id)),
             Ok(Work::Busy(nodes)) => Some(WaitFor::Nodes(nodes)),
+            Ok(Work::WaitForMacosSigning) => Some(WaitFor::MacosSigning),
+            Ok(Work::WaitForMiniPresence(presence)) => Some(WaitFor::MiniPresence(presence)),
+            Ok(Work::RetryMacosSigning { deadline, presence }) => {
+                Some(WaitFor::MacosSigningRetry { deadline, presence })
+            }
             Ok(Work::Recheck) => continue,
             Ok(Work::Idle) => None,
             Err(err) => {
@@ -505,9 +612,33 @@ impl Gate<'_> {
             && !records::active().await?
             && (self.current)().as_deref() == self.sha)
     }
+
+    fn signing(&self) -> SigningGate {
+        SigningGate {
+            revision: self.revision,
+            expected_sha: self.sha.map(str::to_owned),
+        }
+    }
+}
+
+/// Owned admission fence handed to automatic macOS signing reconciliation so it can recheck
+/// automation revision, active release records, and deployed Gateway SHA right before dispatch.
+#[derive(Clone, Debug)]
+pub(super) struct SigningGate {
+    revision: i64,
+    expected_sha: Option<String>,
+}
+
+impl SigningGate {
+    pub(super) async fn open(&self, current_sha: Option<&str>) -> Result<bool> {
+        Ok(state().await?.revision == self.revision
+            && !records::active().await?
+            && current_sha == self.expected_sha.as_deref())
+    }
 }
 
 /// Read GitHub outside each transaction and fence admissions against concurrent control and release changes.
+#[cfg(test)]
 async fn tick<I, A, P>(
     gateway: &AppState,
     current: impl Fn() -> Option<String> + Send + Sync,
@@ -519,6 +650,33 @@ where
     I: Future<Output = github::Result<Inspection>> + Send,
     A: Future<Output = github::Result<Option<String>>> + Send,
     P: Future<Output = ApiResult<db::tools::Release>> + Send,
+{
+    tick_with_signing(
+        gateway,
+        current,
+        inspect,
+        newer_agent,
+        resolve_pin,
+        async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+    )
+    .await
+}
+
+/// Read GitHub outside each transaction and fence admissions against concurrent control and release changes,
+/// then reconcile automatic macOS release signing when enabled, adopted, unpaused, and idle.
+async fn tick_with_signing<I, A, P, S>(
+    gateway: &AppState,
+    current: impl Fn() -> Option<String> + Send + Sync,
+    inspect: impl FnOnce(String, HashSet<String>) -> I + Send,
+    newer_agent: impl FnOnce(Option<String>) -> A + Send,
+    resolve_pin: impl FnMut(String, github::release::Platform) -> P + Send,
+    reconcile_signing: impl FnOnce(Option<String>, SigningGate) -> S + Send,
+) -> Result<Work>
+where
+    I: Future<Output = github::Result<Inspection>> + Send,
+    A: Future<Output = github::Result<Option<String>>> + Send,
+    P: Future<Output = ApiResult<db::tools::Release>> + Send,
+    S: Future<Output = Result<macos_auto::ReconcileOutcome>> + Send,
 {
     let before = state().await?;
     if let Some(work) = fleet::settle(&before.fleet).await? {
@@ -621,7 +779,7 @@ where
             return Ok(Work::Idle);
         }
     };
-    fleet::roll_out(
+    let work = fleet::roll_out(
         gateway,
         &before.fleet,
         sha,
@@ -629,7 +787,24 @@ where
         &gate,
         resolve_pin,
     )
-    .await
+    .await?;
+    if !matches!(work, Work::Idle) {
+        return Ok(work);
+    }
+    if !gate.open().await? {
+        return Ok(Work::Idle);
+    }
+    match reconcile_signing(agent_sha, gate.signing()).await? {
+        macos_auto::ReconcileOutcome::Idle => Ok(Work::Idle),
+        macos_auto::ReconcileOutcome::WaitForMiniNode => Ok(Work::Busy(vec![SIGNING_HOST.into()])),
+        macos_auto::ReconcileOutcome::WaitForMiniSigning => Ok(Work::WaitForMacosSigning),
+        macos_auto::ReconcileOutcome::WaitForMiniPresence(presence) => {
+            Ok(Work::WaitForMiniPresence(presence))
+        }
+        macos_auto::ReconcileOutcome::RetryAfter { deadline, presence } => {
+            Ok(Work::RetryMacosSigning { deadline, presence })
+        }
+    }
 }
 
 async fn record_source_error(error: &github::GitHubError) -> Result<()> {
@@ -638,6 +813,40 @@ async fn record_source_error(error: &github::GitHubError) -> Result<()> {
     check.error_code = Some("gateway.release_source_unavailable".into());
     check.message = Some(error.to_string());
     save_tick(&check, None).await
+}
+
+#[cfg(test)]
+pub(super) async fn is_paused() -> Result<bool> {
+    Ok(state().await?.pause.is_some())
+}
+
+#[cfg(test)]
+pub(super) async fn tick_for_signing_test<I, A, P, S>(
+    gateway: &AppState,
+    current: impl Fn() -> Option<String> + Send + Sync,
+    inspect: impl FnOnce(String, HashSet<String>) -> I + Send,
+    newer_agent: impl FnOnce(Option<String>) -> A + Send,
+    resolve_pin: impl FnMut(String, github::release::Platform) -> P + Send,
+    reconcile_signing: impl FnOnce(Option<String>, SigningGate) -> S + Send,
+) -> Result<bool>
+where
+    I: Future<Output = github::Result<Inspection>> + Send,
+    A: Future<Output = github::Result<Option<String>>> + Send,
+    P: Future<Output = ApiResult<db::tools::Release>> + Send,
+    S: Future<Output = Result<macos_auto::ReconcileOutcome>> + Send,
+{
+    Ok(matches!(
+        tick_with_signing(
+            gateway,
+            current,
+            inspect,
+            newer_agent,
+            resolve_pin,
+            reconcile_signing,
+        )
+        .await?,
+        Work::Gateway(_)
+    ))
 }
 
 #[cfg(test)]

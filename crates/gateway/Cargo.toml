@@ -48,6 +48,7 @@ serde_json.workspace = true
 sha2.workspace = true
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 tempfile.workspace = true
 data-encoding = "2"
 ed25519-dalek = { version = "2", default-features = false }

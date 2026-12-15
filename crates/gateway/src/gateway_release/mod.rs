@@ -88,6 +88,10 @@ impl Settings {
     pub fn version(&self, id: &str) -> Result<Version> {
         install::read_version(&self.root, id)
     }
+
+    pub(crate) fn database_path(&self) -> &std::path::Path {
+        &self.database
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

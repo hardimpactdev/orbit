@@ -1065,5 +1065,7 @@ fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
     }
 }
 
+pub(crate) mod auto;
+
 #[cfg(test)]
 mod tests;
