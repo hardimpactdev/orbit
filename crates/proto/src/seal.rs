@@ -367,6 +367,7 @@ mod tests {
             ("environment", "env-val-canary-1706f5"),
             ("command", "cmd-secret-canary-06f5e4"),
             ("sql", "sql-secret-canary-f5e4d3"),
+            ("jit_config", "jit-config-canary-e4d3c2"),
         ];
         let mut params = serde_json::Map::new();
         for (field, value) in secret_fields {

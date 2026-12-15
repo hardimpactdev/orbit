@@ -130,10 +130,18 @@ fn validate(input: &Input) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The keys a create may set: an isolated ID map, which only narrows what the container shares, and resource limits.
+/// The keys a create may set: an isolated ID map, explicit non-privileged/non-nesting flags,
+/// bounded Orbit CI Scale Set identity markers, and resource limits.
 fn admitted(key: &str, value: &str) -> bool {
     match key {
         "security.idmap.isolated" => value == "true",
+        "security.privileged" | "security.nesting" => value == "false",
+        "user.orbit.ci-scaleset-owner" | "user.orbit.ci-scaleset-run" => {
+            (1..=128).contains(&value.len())
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }
         "limits.cpu" | "limits.processes" => count(value),
         "limits.memory" => size(value),
         _ => false,

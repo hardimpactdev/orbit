@@ -74,6 +74,8 @@ struct State {
     guest_files: BTreeMap<String, GuestFile>,
     /// When set, a publish makes its image and alias, then its operation fails, as a lost answer looks.
     publish_fails: bool,
+    /// Stdin payloads captured on exec stdin websockets, keyed by `(instance, argv, stdin_bytes)`.
+    exec_stdins: Vec<(String, Vec<String>, Vec<u8>)>,
 }
 
 /// How [`Fake::on_exec`] answers one command: its exit code and outputs.
@@ -108,6 +110,8 @@ enum Channel {
 
 #[derive(Debug)]
 struct Run {
+    instance: String,
+    argv: Vec<String>,
     reply: ExecReply,
     stdout: Option<WebSocket<UnixStream>>,
     stderr: Option<WebSocket<UnixStream>>,
@@ -160,6 +164,7 @@ impl Fake {
             runs: BTreeMap::new(),
             guest_files: BTreeMap::new(),
             publish_fails: false,
+            exec_stdins: Vec::new(),
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -364,6 +369,16 @@ impl Fake {
             .guest_files
             .get(url)
             .map(|file| ((file.uid, file.gid, file.mode), file.content.clone()))
+    }
+
+    /// Every recorded exec stdin payload as `(instance, argv, stdin_bytes)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn exec_stdins(&self) -> Vec<(String, Vec<String>, Vec<u8>)> {
+        self.state.lock().expect("state").exec_stdins.clone()
     }
 }
 
@@ -1186,6 +1201,8 @@ fn exec(state: &mut State, target: &str, body: &Value) -> FakeReply {
     state.runs.insert(
         id,
         Run {
+            instance: name,
+            argv,
             reply,
             stdout: None,
             stderr: None,
@@ -1242,9 +1259,12 @@ fn websocket(mut stream: UnixStream, target: &str, key: Option<String>, state: &
             }
         }
         Channel::Stdin => {
+            let mut stdin_bytes = Vec::new();
             while let Ok(message) = socket.read() {
-                if matches!(message, Message::Text(_) | Message::Close(_)) {
-                    break;
+                match message {
+                    Message::Binary(bytes) => stdin_bytes.extend_from_slice(&bytes),
+                    Message::Text(_) | Message::Close(_) => break,
+                    _ => {}
                 }
             }
             // The command runs once both outputs are connected.
@@ -1256,6 +1276,7 @@ fn websocket(mut stream: UnixStream, target: &str, key: Option<String>, state: &
                     .is_some_and(|run| run.stdout.is_some() && run.stderr.is_some());
                 if ready {
                     let run = held.runs.remove(&id).expect("a run");
+                    held.exec_stdins.push((run.instance, run.argv, stdin_bytes));
                     drop(held);
                     for (socket, bytes) in [
                         (run.stdout, run.reply.stdout),

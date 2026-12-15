@@ -1,0 +1,98 @@
+# Bounded opt-in GitHub Actions Organization Scale Set single-job proof
+# (`POST /api/v1/ci/scaleset/proof`, Operation `ci.scaleset_proof`).
+command: ci:scaleset:proof
+chart: ci/scaleset-proof
+target: gateway
+sources: [gateway, app-dev]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: refuses-unapproved-targets-and-invalid-fields
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/ci/scaleset/proof refuses unapproved organization, installation ID, repository, or repository ID with 422 validation.failed"
+      - "POST /api/v1/ci/scaleset/proof rejects unknown/secret input fields with 422 validation.failed"
+      - "POST /api/v1/ci/scaleset/proof returns 404 not_found for an unknown node"
+      - "POST /api/v1/ci/scaleset/proof returns 409 github.app_missing when no GitHub App is configured"
+    summary: Validate Scale Set proof target pinning, secret-free input rejection, unknown node 404, and missing GitHub App 409 without external GitHub calls.
+    act:
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: app-dev
+            scale_set_name: orbit-ci-proof-badorg
+            organization: other-org
+            installation_id: 164772419
+            repository: hardimpactdev/orbit
+            repository_id: 1486801149
+            workflow_path: .github/workflows/ci-scaleset-proof.yml
+            git_ref: refs/heads/ci-scaleset-sabre
+            head_sha: "9f633bb01234567890abcdef1234567890abcdef"
+            run_id: 1001
+            run_attempt: 1
+            job_name: synthetic-proof-job
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: app-dev
+            scale_set_name: orbit-ci-proof-secret
+            workflow_path: .github/workflows/ci-scaleset-proof.yml
+            git_ref: refs/heads/ci-scaleset-sabre
+            head_sha: "9f633bb01234567890abcdef1234567890abcdef"
+            run_id: 1001
+            run_attempt: 1
+            job_name: synthetic-proof-job
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            jit_config: should-be-rejected
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: no-such-node
+            scale_set_name: orbit-ci-proof-missing
+            workflow_path: .github/workflows/ci-scaleset-proof.yml
+            git_ref: refs/heads/ci-scaleset-sabre
+            head_sha: "9f633bb01234567890abcdef1234567890abcdef"
+            run_id: 1001
+            run_attempt: 1
+            job_name: synthetic-proof-job
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 404
+            code: not_found
+            request: none
+      - api:
+          method: POST
+          path: ci/scaleset/proof
+          body:
+            node: app-dev
+            scale_set_name: orbit-ci-proof-noapp
+            workflow_path: .github/workflows/ci-scaleset-proof.yml
+            git_ref: refs/heads/ci-scaleset-sabre
+            head_sha: "9f633bb01234567890abcdef1234567890abcdef"
+            run_id: 1001
+            run_attempt: 1
+            job_name: synthetic-proof-job
+            image_alias: orbit-ci-runner-2.339.0
+            image_fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          expect:
+            status: 409
+            code: github.app_missing
+            request: none
+    expect: []

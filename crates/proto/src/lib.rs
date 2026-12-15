@@ -45,6 +45,7 @@ pub mod replica;
 pub mod role_settings;
 pub mod rpc;
 pub mod runtimes;
+pub mod scaleset;
 pub mod seal;
 pub mod state;
 pub mod storage;
@@ -599,6 +600,9 @@ pub mod action {
     /// [`INSTANCE_SPLIT_WEB_DEPLOY`]: `quiesce_previous`, `rollback_prepare`,
     /// `activate_candidate`, and `abort_candidate`.
     pub const INSTANCE_SPLIT_WORKER_CUTOVER: &str = "instance.split_worker_cutover";
+    /// Runs one disposable unprivileged Incus CI Scale Set runner with a sealed one-use JIT config
+    /// ([`super::scaleset::RunRequest`]), then verifies identity-checked container cleanup.
+    pub const CI_SCALESET_RUN: &str = "ci.scaleset_run";
 
     /// Every action kind the Gateway sends to an agent.
     pub const ALL: &[&str] = &[
@@ -691,6 +695,7 @@ pub mod action {
         INSTANCE_SPLIT_WORKER_PREPARE,
         INSTANCE_SPLIT_WEB_DEPLOY,
         INSTANCE_SPLIT_WORKER_CUTOVER,
+        CI_SCALESET_RUN,
     ];
 }
 

@@ -25,6 +25,7 @@ pub mod progress;
 pub(crate) mod role;
 pub mod roles;
 mod route;
+pub mod scaleset;
 pub mod schedules;
 pub mod storage;
 pub mod tools;
@@ -235,6 +236,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::NODE_POOL_EXPAND => storage::expand_pool(ctx, &req.params),
         action::INCUS_PEER_CLIENT_IDENTITY => instance::peer_client_identity(ctx, &req.params),
         action::INCUS_PEER_TRUST_ENSURE => instance::peer_trust_ensure(ctx, &req.params),
+        action::CI_SCALESET_RUN => scaleset::run(ctx, &req.params),
         other => {
             Err(ActionError::from(format!("unknown action kind: {other}"))
                 .with_code("action.unknown"))

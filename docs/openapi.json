@@ -19688,6 +19688,209 @@
         }
       }
     },
+    "/api/v1/ci/scaleset/proof": {
+      "post": {
+        "operationId": "ci-scaleset-proof",
+        "summary": "Run a bounded single-job GitHub Actions Scale Set proof",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "Starts a bounded, opt-in single-job GitHub Actions Organization Scale Set proof on one selected online Linux app-dev node. The Gateway owns existing GitHub App authentication, restricted organization runner token minting, unique Scale Set and session management, fail-closed synthetic job correlation, sealed one-use JIT config dispatch, and unconditional Scale Set teardown. The node creates, executes, and cleans up one disposable unprivileged Incus runner container under its restricted orbit-ci profile.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "node",
+                  "scale_set_name",
+                  "workflow_path",
+                  "git_ref",
+                  "head_sha",
+                  "run_id",
+                  "run_attempt",
+                  "job_name",
+                  "image_alias",
+                  "image_fingerprint"
+                ],
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "description": "Online Linux app-dev node with an active seal key."
+                  },
+                  "scale_set_name": {
+                    "type": "string",
+                    "description": "Unique Scale Set name starting with orbit-ci- (refused if already present)."
+                  },
+                  "organization": {
+                    "type": "string",
+                    "description": "Approved GitHub organization (hardimpactdev)."
+                  },
+                  "installation_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Approved GitHub App installation ID (164772419)."
+                  },
+                  "repository": {
+                    "type": "string",
+                    "description": "Approved GitHub repository slug (hardimpactdev/orbit)."
+                  },
+                  "repository_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Approved GitHub repository ID (1486801149)."
+                  },
+                  "workflow_path": {
+                    "type": "string",
+                    "description": "Approved workflow file under .github/workflows/."
+                  },
+                  "git_ref": {
+                    "type": "string",
+                    "description": "Approved full git ref (refs/heads/... or refs/tags/...)."
+                  },
+                  "head_sha": {
+                    "type": "string",
+                    "description": "Approved 40-character lowercase hex commit SHA."
+                  },
+                  "run_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Approved GitHub Actions workflow run ID."
+                  },
+                  "run_attempt": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Approved workflow run attempt number."
+                  },
+                  "job_name": {
+                    "type": "string",
+                    "description": "Approved workflow job display name."
+                  },
+                  "job_id": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "description": "Optional exact GitHub Actions workflow job ID."
+                  },
+                  "image_alias": {
+                    "type": "string",
+                    "description": "Local Incus runner image alias on the target node."
+                  },
+                  "image_fingerprint": {
+                    "type": "string",
+                    "description": "Required 64-character lowercase hex SHA-256 fingerprint of the runner image."
+                  },
+                  "limits": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "cpu": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4
+                      },
+                      "memory_mib": {
+                        "type": "integer",
+                        "minimum": 512,
+                        "maximum": 4096
+                      },
+                      "processes": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 1024
+                      },
+                      "root_disk_gib": {
+                        "type": "integer",
+                        "minimum": 4,
+                        "maximum": 20
+                      }
+                    }
+                  },
+                  "wait_timeout_seconds": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "maximum": 300
+                  },
+                  "job_timeout_seconds": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 5,
+                    "maximum": 900
+                  },
+                  "teardown_timeout_seconds": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 10,
+                    "maximum": 120
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "The bounded Scale Set proof Operation was started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "The selected node was not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The node is unavailable, no GitHub App is configured, or another Scale Set proof holds the Max-1 lock.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The proof request failed target approval or field validation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/task-insights": {
       "get": {
         "operationId": "task-insights",

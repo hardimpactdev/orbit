@@ -1,0 +1,1645 @@
+//! Integrated end-to-end and negative-control tests for the bounded opt-in GitHub Actions
+//! Organization Scale Set proof (`POST /api/v1/ci/scaleset/proof`).
+//!
+//! Exercises the real Hub HTTP route, validation, Max-1 locks, GitHub App JWT + restricted org
+//! token minting, official `actions/scaleset` v0.5.0 session/long-poll/acquire/JIT protocol,
+//! GitHub REST correlation, libsodium-sealed `ci.scaleset_run` order dispatch, and the real
+//! Technician runner (`orbit_agent::scaleset_runner::execute`) against an in-process synthetic
+//! GitHub + Actions Scale Set server and synthetic Incus daemon (`orbit_incus::fake::Fake`).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::{HeaderMap, Method, StatusCode, header::AUTHORIZATION},
+    routing::{delete, get, post},
+};
+use chrono::{TimeDelta, Utc};
+use orbit_agent::scaleset_runner::{self, IncusTarget};
+use orbit_incus::OutputCancel;
+use orbit_incus::fake::{ExecReply, Fake};
+use orbit_proto::action;
+use orbit_proto::scaleset::{
+    APPROVED_INSTALLATION_ID, APPROVED_ORGANIZATION, APPROVED_REPOSITORY, APPROVED_REPOSITORY_ID,
+    BOOTSTRAP_PATH, OWNER_KEY, OWNER_VALUE, RUN_ID_KEY, RUNNER_GID, RUNNER_UID, RUNNER_WORKDIR,
+    RunRequest,
+};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use crate::api::resource_tests::instance_environment::logs;
+use crate::api::tests::{
+    GatewayRequests, TestState, assert_operations_hold_none_of, call, finished, operation_count,
+    record_serving, state,
+};
+use crate::bus;
+use crate::db;
+use orbit_gateway_test_support::github::TEST_KEY;
+
+const TEST_NODE: &str = "worker-ci-1";
+const IMAGE_ALIAS: &str = "orbit-ci-runner-2.339.0";
+const IMAGE_FP: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const WORKFLOW_PATH: &str = ".github/workflows/ci-scaleset-proof.yml";
+const GIT_REF: &str = "refs/heads/ci-scaleset-sabre";
+const HEAD_SHA: &str = "9f633bb0112233445566778899aabbccddeeff00";
+const WORKFLOW_RUN_ID: i64 = 900_123_456;
+const RUN_ATTEMPT: u32 = 1;
+const JOB_NAME: &str = "scaleset-synthetic-proof";
+const JOB_ID: i64 = 777_001;
+const RUNNER_REQUEST_ID: i64 = 55_101;
+const SCALE_SET_NAME: &str = "orbit-ci-proof-set-1";
+
+// Distinct canary secrets that must NEVER appear in HTTP responses, SQLite operations, wire
+// orders, Incus calls, or captured tracing logs.
+const CANARY_ORG_TOKEN: &str = "ghs_scaleset_org_runner_secret_canary_7711";
+const CANARY_ACTIONS_READ_TOKEN: &str = "ghs_scaleset_repo_read_secret_canary_8822";
+const CANARY_ADMIN_TOKEN: &str = "actions_admin_jwt_secret_canary_9933";
+const CANARY_QUEUE_TOKEN: &str = "actions_queue_session_secret_canary_4455";
+const CANARY_JIT_CONFIG: &str = "eyJ1cmwiOiJodHRwczovL3BpcGVsaW5lcy5hY3Rpb25zLmdpdGh1YnVzZXJjb250ZW50LmNvbSIsInRva2VuIjoiaml0X3NlY3JldF9jYW5hcnlfNjY3NyJ9";
+
+fn all_canaries() -> Vec<&'static str> {
+    vec![
+        "BEGIN RSA PRIVATE KEY",
+        CANARY_ORG_TOKEN,
+        CANARY_ACTIONS_READ_TOKEN,
+        CANARY_ADMIN_TOKEN,
+        CANARY_QUEUE_TOKEN,
+        CANARY_JIT_CONFIG,
+    ]
+}
+
+#[derive(Debug, Clone)]
+struct MockScaleSet {
+    id: i64,
+    name: String,
+    deleted: bool,
+}
+
+#[derive(Debug, Clone)]
+struct MockSession {
+    scale_set_id: i64,
+    deleted: bool,
+}
+
+#[derive(Debug)]
+struct MockGitHubState {
+    base_url: String,
+    installation_id: i64,
+    installation_app_id: i64,
+    installation_org: String,
+    installation_suspended: bool,
+    installation_permissions: Value,
+    org_token_override_permissions: Option<Value>,
+    override_actions_url: Option<String>,
+    override_queue_url: Option<String>,
+    run_response: Value,
+    jobs_response: Value,
+    next_scale_set_id: i64,
+    next_runner_id: i64,
+    scale_sets: BTreeMap<i64, MockScaleSet>,
+    sessions: BTreeMap<String, MockSession>,
+    messages: VecDeque<Value>,
+    deleted_messages: Vec<i64>,
+    acquired_jobs: Vec<(i64, i64)>,
+    jit_configs_minted: usize,
+    removed_org_runners: Vec<i64>,
+    org_token_requests: Vec<Value>,
+    runner_registration_calls: usize,
+    long_poll_max_capacities: Vec<String>,
+    session_created: Arc<Notify>,
+    message_ready: Arc<Notify>,
+}
+
+impl MockGitHubState {
+    fn new(base_url: String) -> Self {
+        Self {
+            base_url,
+            installation_id: APPROVED_INSTALLATION_ID,
+            installation_app_id: 77,
+            installation_org: APPROVED_ORGANIZATION.to_owned(),
+            installation_suspended: false,
+            installation_permissions: json!({
+                "organization_self_hosted_runners": "write",
+                "actions": "read"
+            }),
+            org_token_override_permissions: None,
+            override_actions_url: None,
+            override_queue_url: None,
+            run_response: default_run_response(),
+            jobs_response: default_jobs_response(),
+            next_scale_set_id: 100,
+            next_runner_id: 500,
+            scale_sets: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            messages: VecDeque::new(),
+            deleted_messages: Vec::new(),
+            acquired_jobs: Vec::new(),
+            jit_configs_minted: 0,
+            removed_org_runners: Vec::new(),
+            org_token_requests: Vec::new(),
+            runner_registration_calls: 0,
+            long_poll_max_capacities: Vec::new(),
+            session_created: Arc::new(Notify::new()),
+            message_ready: Arc::new(Notify::new()),
+        }
+    }
+
+    fn enqueue_message(&mut self, msg: Value) {
+        self.messages.push_back(msg);
+        self.message_ready.notify_waiters();
+    }
+
+    fn all_owned_sessions_deleted(&self) -> bool {
+        !self.sessions.is_empty() && self.sessions.values().all(|s| s.deleted)
+    }
+
+    fn all_created_scale_sets_deleted(&self) -> bool {
+        self.scale_sets
+            .values()
+            .filter(|s| s.id >= 100)
+            .all(|s| s.deleted)
+    }
+}
+
+fn default_run_response() -> Value {
+    json!({
+        "id": WORKFLOW_RUN_ID,
+        "run_attempt": RUN_ATTEMPT,
+        "path": WORKFLOW_PATH,
+        "head_branch": "ci-scaleset-sabre",
+        "head_sha": HEAD_SHA,
+        "status": "queued",
+        "repository": {
+            "id": APPROVED_REPOSITORY_ID,
+            "full_name": APPROVED_REPOSITORY
+        },
+        "head_repository": {
+            "id": APPROVED_REPOSITORY_ID,
+            "full_name": APPROVED_REPOSITORY
+        }
+    })
+}
+
+fn default_jobs_response() -> Value {
+    json!({
+        "total_count": 1,
+        "jobs": [{
+            "id": JOB_ID,
+            "run_id": WORKFLOW_RUN_ID,
+            "run_attempt": RUN_ATTEMPT,
+            "head_sha": HEAD_SHA,
+            "name": JOB_NAME,
+            "status": "queued",
+            "labels": [SCALE_SET_NAME]
+        }]
+    })
+}
+
+fn job_available_message(message_id: i64, scale_set_name: &str) -> Value {
+    let body = json!([{
+        "messageType": "JobAvailable",
+        "runnerRequestId": RUNNER_REQUEST_ID,
+        "ownerName": APPROVED_ORGANIZATION,
+        "repositoryName": "orbit",
+        "workflowRunId": WORKFLOW_RUN_ID,
+        "jobWorkflowRef": format!("{APPROVED_REPOSITORY}/{WORKFLOW_PATH}@{GIT_REF}"),
+        "jobDisplayName": JOB_NAME,
+        "requestLabels": [scale_set_name]
+    }])
+    .to_string();
+    json!({
+        "messageId": message_id,
+        "messageType": "RunnerScaleSetJobMessages",
+        "body": body
+    })
+}
+
+fn job_completed_message(message_id: i64, runner_request_id: i64, result: &str) -> Value {
+    let body = json!([{
+        "messageType": "JobCompleted",
+        "runnerRequestId": runner_request_id,
+        "result": result
+    }])
+    .to_string();
+    json!({
+        "messageId": message_id,
+        "messageType": "RunnerScaleSetJobMessages",
+        "body": body
+    })
+}
+
+type SharedMock = Arc<Mutex<MockGitHubState>>;
+
+struct SyntheticGitHub {
+    base_url: String,
+    state: SharedMock,
+}
+
+impl SyntheticGitHub {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind synthetic github");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(MockGitHubState::new(base_url.clone())));
+        let router = Router::new()
+            .route("/orgs/{org}/installation", get(gh_org_installation))
+            .route(
+                "/app/installations/{id}/access_tokens",
+                post(gh_access_tokens),
+            )
+            .route(
+                "/orgs/{org}/actions/runner-registration",
+                post(gh_runner_registration),
+            )
+            .route(
+                "/orgs/{org}/actions/runners/{runner_id}",
+                delete(gh_delete_org_runner),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt}",
+                get(gh_workflow_run),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs",
+                get(gh_workflow_jobs),
+            )
+            .route(
+                "/_apis/runtime/runnerscalesets",
+                get(ss_list).post(ss_create),
+            )
+            .route("/_apis/runtime/runnerscalesets/{id}", delete(ss_delete))
+            .route(
+                "/_apis/runtime/runnerscalesets/{id}/sessions",
+                post(ss_create_session),
+            )
+            .route(
+                "/_apis/runtime/runnerscalesets/{id}/sessions/{session_id}",
+                delete(ss_delete_session),
+            )
+            .route(
+                "/_apis/runtime/runnerscalesets/{id}/acquirejobs",
+                post(ss_acquire_jobs),
+            )
+            .route(
+                "/_apis/runtime/runnerscalesets/{id}/generatejitconfig",
+                post(ss_generate_jit),
+            )
+            .route("/_apis/runtime/messages", get(ss_get_message))
+            .route("/_apis/runtime/messages/{id}", delete(ss_delete_message))
+            .with_state(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Self { base_url, state }
+    }
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+}
+
+async fn gh_org_installation(
+    State(mock): State<SharedMock>,
+    Path(_org): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    let jwt = bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if jwt.split('.').count() != 3 {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let st = mock.lock().unwrap();
+    Ok(Json(json!({
+        "id": st.installation_id,
+        "app_id": st.installation_app_id,
+        "account": {
+            "login": st.installation_org,
+            "type": "Organization"
+        },
+        "suspended_at": if st.installation_suspended {
+            json!("2026-01-01T00:00:00Z")
+        } else {
+            Value::Null
+        },
+        "permissions": st.installation_permissions
+    })))
+}
+
+async fn gh_access_tokens(
+    State(mock): State<SharedMock>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
+    let jwt = bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if jwt.split('.').count() != 3 {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let mut st = mock.lock().unwrap();
+    if id != st.installation_id {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    st.org_token_requests.push(body.clone());
+    let expires = (Utc::now() + TimeDelta::minutes(55)).to_rfc3339();
+    let is_org_runner = body["permissions"]["organization_self_hosted_runners"] == "write";
+    let token = if is_org_runner {
+        CANARY_ORG_TOKEN
+    } else {
+        CANARY_ACTIONS_READ_TOKEN
+    };
+    let permissions = if is_org_runner {
+        st.org_token_override_permissions
+            .clone()
+            .unwrap_or_else(|| body["permissions"].clone())
+    } else {
+        body["permissions"].clone()
+    };
+    Ok(Json(json!({
+        "token": token,
+        "expires_at": expires,
+        "permissions": permissions
+    })))
+}
+
+async fn gh_runner_registration(
+    State(mock): State<SharedMock>,
+    Path(org): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if bearer_token(&headers) != Some(CANARY_ORG_TOKEN) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let mut st = mock.lock().unwrap();
+    if !org.eq_ignore_ascii_case(&st.installation_org) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    st.runner_registration_calls += 1;
+    let url = st
+        .override_actions_url
+        .clone()
+        .unwrap_or_else(|| st.base_url.clone());
+    Ok(Json(json!({
+        "url": url,
+        "token": CANARY_ADMIN_TOKEN,
+        "token_schema": "OAuthAccessToken"
+    })))
+}
+
+async fn gh_delete_org_runner(
+    State(mock): State<SharedMock>,
+    Path((_org, runner_id)): Path<(String, i64)>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if bearer_token(&headers) != Some(CANARY_ORG_TOKEN) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    mock.lock().unwrap().removed_org_runners.push(runner_id);
+    StatusCode::NO_CONTENT
+}
+
+async fn gh_workflow_run(
+    State(mock): State<SharedMock>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if bearer_token(&headers) != Some(CANARY_ACTIONS_READ_TOKEN) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(mock.lock().unwrap().run_response.clone()))
+}
+
+async fn gh_workflow_jobs(
+    State(mock): State<SharedMock>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if bearer_token(&headers) != Some(CANARY_ACTIONS_READ_TOKEN) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(mock.lock().unwrap().jobs_response.clone()))
+}
+
+async fn ss_list(
+    State(mock): State<SharedMock>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if bearer_token(&headers) != Some(CANARY_ADMIN_TOKEN) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if q.get("api-version").map(String::as_str) != Some("6.0-preview") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let name_filter = q.get("name").map(String::as_str);
+    let st = mock.lock().unwrap();
+    let list: Vec<Value> = st
+        .scale_sets
+        .values()
+        .filter(|s| !s.deleted && name_filter.is_none_or(|n| s.name == n))
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "name": s.name,
+                "runnerGroupId": 1,
+                "labels": [{ "name": s.name, "type": "System" }]
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "value": list })))
+}
+
+async fn ss_create(
+    State(mock): State<SharedMock>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
+    if bearer_token(&headers) != Some(CANARY_ADMIN_TOKEN) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if q.get("api-version").map(String::as_str) != Some("6.0-preview") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        body["runnerSetting"]["disableUpdate"], true,
+        "Scale Set must pin disableUpdate=true"
+    );
+    let name = body["name"]
+        .as_str()
+        .ok_or(StatusCode::BAD_REQUEST)?
+        .to_owned();
+    let mut st = mock.lock().unwrap();
+    if st.scale_sets.values().any(|s| !s.deleted && s.name == name) {
+        return Err(StatusCode::CONFLICT);
+    }
+    let id = st.next_scale_set_id;
+    st.next_scale_set_id += 1;
+    st.scale_sets.insert(
+        id,
+        MockScaleSet {
+            id,
+            name: name.clone(),
+            deleted: false,
+        },
+    );
+    Ok(Json(json!({
+        "id": id,
+        "name": name,
+        "runnerGroupId": 1,
+        "labels": [{ "name": name, "type": "System" }]
+    })))
+}
+
+async fn ss_delete(
+    State(mock): State<SharedMock>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if bearer_token(&headers) != Some(CANARY_ADMIN_TOKEN) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let mut st = mock.lock().unwrap();
+    if let Some(set) = st.scale_sets.get_mut(&id) {
+        set.deleted = true;
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn ss_create_session(
+    State(mock): State<SharedMock>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
+    if bearer_token(&headers) != Some(CANARY_ADMIN_TOKEN) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let mut st = mock.lock().unwrap();
+    let session_id = format!("sess-{id}-{}", st.sessions.len() + 1);
+    st.sessions.insert(
+        session_id.clone(),
+        MockSession {
+            scale_set_id: id,
+            deleted: false,
+        },
+    );
+    let queue_url = st.override_queue_url.clone().unwrap_or_else(|| {
+        format!(
+            "{}/_apis/runtime/messages?sessionId={session_id}",
+            st.base_url
+        )
+    });
+    st.session_created.notify_waiters();
+    Ok(Json(json!({
+        "sessionId": session_id,
+        "ownerName": body["ownerName"],
+        "messageQueueUrl": queue_url,
+        "messageQueueAccessToken": CANARY_QUEUE_TOKEN
+    })))
+}
+
+async fn ss_delete_session(
+    State(mock): State<SharedMock>,
+    Path((scale_set_id, session_id)): Path<(i64, String)>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if bearer_token(&headers) != Some(CANARY_ADMIN_TOKEN) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let mut st = mock.lock().unwrap();
+    if let Some(sess) = st.sessions.get_mut(&session_id)
+        && sess.scale_set_id == scale_set_id
+    {
+        sess.deleted = true;
+        return StatusCode::NO_CONTENT;
+    }
+    StatusCode::NOT_FOUND
+}
+
+async fn ss_get_message(
+    State(mock): State<SharedMock>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<Value>), StatusCode> {
+    if bearer_token(&headers) != Some(CANARY_QUEUE_TOKEN) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let notify = {
+        let mut st = mock.lock().unwrap();
+        if let Some(cap) = q.get("maxCapacity") {
+            st.long_poll_max_capacities.push(cap.clone());
+        }
+        if let Some(msg) = st.messages.pop_front() {
+            return Ok((StatusCode::OK, Json(msg)));
+        }
+        Arc::clone(&st.message_ready)
+    };
+    // Event-driven long poll (matches official actions/scaleset v0.5.0 without spinning).
+    let _ = tokio::time::timeout(Duration::from_secs(15), notify.notified()).await;
+    let mut st = mock.lock().unwrap();
+    if let Some(msg) = st.messages.pop_front() {
+        Ok((StatusCode::OK, Json(msg)))
+    } else {
+        Err(StatusCode::ACCEPTED)
+    }
+}
+
+async fn ss_delete_message(
+    State(mock): State<SharedMock>,
+    Path(message_id): Path<i64>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if bearer_token(&headers) != Some(CANARY_QUEUE_TOKEN) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    mock.lock().unwrap().deleted_messages.push(message_id);
+    StatusCode::NO_CONTENT
+}
+
+async fn ss_acquire_jobs(
+    State(mock): State<SharedMock>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(ids): Json<Vec<i64>>,
+) -> Result<Json<Value>, StatusCode> {
+    if bearer_token(&headers) != Some(CANARY_ADMIN_TOKEN) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let mut st = mock.lock().unwrap();
+    for req_id in &ids {
+        st.acquired_jobs.push((id, *req_id));
+    }
+    Ok(Json(json!({ "value": ids })))
+}
+
+async fn ss_generate_jit(
+    State(mock): State<SharedMock>,
+    Path(_id): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
+    if bearer_token(&headers) != Some(CANARY_ADMIN_TOKEN) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let name = body["name"]
+        .as_str()
+        .ok_or(StatusCode::BAD_REQUEST)?
+        .to_owned();
+    let mut st = mock.lock().unwrap();
+    st.jit_configs_minted += 1;
+    let runner_id = st.next_runner_id;
+    st.next_runner_id += 1;
+    Ok(Json(json!({
+        "runner": {
+            "id": runner_id,
+            "name": name,
+            "ephemeral": true
+        },
+        "encodedJITConfig": CANARY_JIT_CONFIG
+    })))
+}
+
+fn setup_fake_incus(runner_exit_code: i64) -> (Arc<Fake>, IncusTarget) {
+    let fake = Arc::new(Fake::new());
+    fake.insert(
+        "/1.0/projects/orbit-instances",
+        json!({
+            "name": "orbit-instances",
+            "config": {
+                "features.profiles": "true",
+                "features.images": "true",
+                "restricted": "true",
+                "restricted.containers.privilege": "isolated"
+            }
+        }),
+    );
+    fake.insert(
+        "/1.0/storage-pools/orbit-instances",
+        json!({"name": "orbit-instances", "driver": "btrfs", "config": {}}),
+    );
+    fake.insert(
+        &format!("/1.0/images/aliases/{IMAGE_ALIAS}?project=orbit-instances"),
+        json!({"name": IMAGE_ALIAS, "target": IMAGE_FP}),
+    );
+    fake.insert(
+        &format!("/1.0/images/{IMAGE_FP}?project=orbit-instances"),
+        json!({"fingerprint": IMAGE_FP}),
+    );
+    fake.on_exec(move |_instance, argv| {
+        if argv.first().map(String::as_str) == Some("mv") {
+            return ExecReply {
+                code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+        }
+        ExecReply {
+            code: runner_exit_code,
+            stdout: format!(
+                "Runner 2.339.0 started\nACTIONS_RUNNER_INPUT_JITCONFIG={CANARY_JIT_CONFIG}\n"
+            )
+            .into_bytes(),
+            stderr: format!("token={CANARY_ORG_TOKEN}\n").into_bytes(),
+        }
+    });
+    let target = IncusTarget {
+        socket: Some(fake.socket()),
+        prefix: "orbit".into(),
+        project: "orbit-instances".into(),
+        pool: "orbit-instances".into(),
+        bridge: "orbitinst0".into(),
+        bridge_gateway: Ipv4Addr::new(10, 253, 0, 1),
+        isolated: true,
+    };
+    (fake, target)
+}
+
+fn build_app(
+    gh: &SyntheticGitHub,
+    target: IncusTarget,
+    emit_job_completed_on_success: bool,
+) -> laravel::Application {
+    let api = gh.base_url.clone();
+    let gh_state = Arc::clone(&gh.state);
+    crate::app::testing_builder(move |s| {
+        s.github_api = api.clone().into();
+        let target = target.clone();
+        let gh_state = Arc::clone(&gh_state);
+        let agent = bus::fake::Agent::new_with_node(move |_node, kind, params| {
+            assert_eq!(kind, action::CI_SCALESET_RUN);
+            let req: RunRequest = serde_json::from_value(params.clone()).map_err(|err| {
+                orbit_proto::ActionError::coded("ci.scaleset_input_invalid", err.to_string())
+            })?;
+            let result = scaleset_runner::execute(&target, &req, &OutputCancel::default())?;
+            if emit_job_completed_on_success && result.exit_code == 0 {
+                gh_state
+                    .lock()
+                    .unwrap()
+                    .enqueue_message(job_completed_message(99, RUNNER_REQUEST_ID, "succeeded"));
+            }
+            serde_json::to_value(result)
+                .map_err(|err| orbit_proto::ActionError::from(err.to_string()))
+        });
+        s.bus = Arc::new(bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+    .create()
+}
+
+async fn seed_fleet_and_app(s: &TestState, store_github_app: bool) {
+    record_serving().await;
+    let now = Utc::now();
+    db::insert_node(TEST_NODE, "10.44.0.55", &[], now)
+        .await
+        .unwrap();
+    db::set_role(TEST_NODE, "app-dev", "active", now)
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    db::record_seal_key(TEST_NODE, &agent.seal_key(TEST_NODE))
+        .await
+        .unwrap();
+    crate::presence::test_seen(TEST_NODE, "0.1.0", now)
+        .await
+        .unwrap();
+    if store_github_app {
+        let identity = db::github::Identity {
+            app_id: 77,
+            slug: "orbit-nckrtl".into(),
+            name: "Orbit Nckrtl".into(),
+            owner: APPROVED_ORGANIZATION.into(),
+            owner_type: db::github::OwnerType::Organization,
+            url: "https://github.com/apps/orbit-nckrtl".into(),
+        };
+        assert!(
+            db::github::insert_app(&identity, TEST_KEY, None, None, now)
+                .await
+                .unwrap()
+        );
+    }
+}
+
+fn valid_proof_body() -> Value {
+    json!({
+        "node": TEST_NODE,
+        "scale_set_name": SCALE_SET_NAME,
+        "organization": APPROVED_ORGANIZATION,
+        "installation_id": APPROVED_INSTALLATION_ID,
+        "repository": APPROVED_REPOSITORY,
+        "repository_id": APPROVED_REPOSITORY_ID,
+        "workflow_path": WORKFLOW_PATH,
+        "git_ref": GIT_REF,
+        "head_sha": HEAD_SHA,
+        "run_id": WORKFLOW_RUN_ID,
+        "run_attempt": RUN_ATTEMPT,
+        "job_name": JOB_NAME,
+        "job_id": JOB_ID,
+        "image_alias": IMAGE_ALIAS,
+        "image_fingerprint": IMAGE_FP,
+        "wait_timeout_seconds": 10,
+        "job_timeout_seconds": 30,
+        "teardown_timeout_seconds": 15
+    })
+}
+
+fn assert_no_canaries(where_: &str, text: &str) {
+    for secret in all_canaries() {
+        assert!(
+            !text.contains(secret),
+            "secret canary leaked into {where_}: {secret}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn integrated_single_job_proof_succeeds_end_to_end_with_sealed_order_private_handoff_redaction_and_verified_teardown()
+ {
+    let log_buf = logs();
+    let log_start = log_buf.lock().unwrap().len();
+
+    let gh = SyntheticGitHub::start();
+    gh.state
+        .lock()
+        .unwrap()
+        .enqueue_message(job_available_message(1, SCALE_SET_NAME));
+    let (fake_incus, target) = setup_fake_incus(0);
+    let app = build_app(&gh, target, true);
+
+    app.scope(async || {
+        let s = state(&app).await;
+        seed_fleet_and_app(&s, true).await;
+
+        let (status, accepted_body) = call(
+            &s,
+            Method::POST,
+            "/api/v1/ci/scaleset/proof",
+            Some(valid_proof_body()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted_body}");
+        assert_no_canaries("POST accepted response", &accepted_body.to_string());
+        let op_id = accepted_body["data"]["id"].as_str().unwrap().to_owned();
+
+        let op = finished(&s, &op_id).await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+        assert_no_canaries("GET operation response", &op.to_string());
+
+        let result = &op["result"];
+        assert_eq!(result["node"], TEST_NODE);
+        assert_eq!(result["scale_set_name"], SCALE_SET_NAME);
+        assert_eq!(result["runner_request_id"], RUNNER_REQUEST_ID);
+        assert_eq!(result["job_id"], JOB_ID);
+        assert_eq!(result["job_name"], JOB_NAME);
+        assert_eq!(result["job_result"], "succeeded");
+        assert_eq!(result["teardown_verified"], true);
+        assert_eq!(result["runner"]["exit_code"], 0);
+        assert_eq!(result["runner"]["cleanup_verified"], true);
+        assert!(
+            result["runner"]["output_tail"]
+                .as_str()
+                .unwrap()
+                .contains("Runner 2.339.0 started")
+        );
+
+        // Verify Hub auth scope restriction & Scale Set protocol invariants.
+        {
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.org_token_requests.len(), 2);
+            assert_eq!(
+                st.org_token_requests[0],
+                json!({"permissions": {"organization_self_hosted_runners": "write"}})
+            );
+            assert_eq!(
+                st.org_token_requests[1],
+                json!({"repositories": ["orbit"], "permissions": {"actions": "read"}})
+            );
+            assert_eq!(st.runner_registration_calls, 1);
+            assert!(st.long_poll_max_capacities.iter().all(|c| c == "1"));
+            assert_eq!(st.acquired_jobs, vec![(100, RUNNER_REQUEST_ID)]);
+            assert_eq!(st.jit_configs_minted, 1);
+            assert!(st.deleted_messages.contains(&1));
+            assert!(st.all_owned_sessions_deleted());
+            assert!(st.all_created_scale_sets_deleted());
+        }
+
+        // Verify sealed wire order: plaintext JIT config never travelled unsealed on NATS.
+        let agent = s.bus.agent().unwrap();
+        let wire_orders = agent.wire_orders();
+        assert_eq!(wire_orders.len(), 1);
+        assert_eq!(wire_orders[0].node, TEST_NODE);
+        assert_eq!(wire_orders[0].order.kind, action::CI_SCALESET_RUN);
+        assert!(
+            !wire_orders[0].order.sealed.is_empty(),
+            "order must be sealed"
+        );
+        assert_no_canaries(
+            "wire order JSON",
+            &serde_json::to_string(&wire_orders[0].order).unwrap(),
+        );
+
+        // Verify Incus ACL, profile, unprivileged container bounds, private stdin handoff, and
+        // verified post-run deletion.
+        let acl = fake_incus
+            .doc("/1.0/network-acls/orbit-ci?project=default")
+            .expect("orbit-ci ACL present");
+        assert_eq!(acl["egress"].as_array().unwrap().len(), 1);
+        assert_eq!(acl["egress"][0]["destination"], "10.253.0.1/32");
+        assert_eq!(acl["egress"][0]["destination_port"], "3128");
+        assert_eq!(acl["ingress"].as_array().unwrap().len(), 0);
+
+        let profile = fake_incus
+            .doc("/1.0/profiles/orbit-ci?project=orbit-instances")
+            .expect("orbit-ci profile present");
+        assert_eq!(profile["config"]["security.privileged"], "false");
+        assert_eq!(profile["config"]["security.nesting"], "false");
+        assert_eq!(profile["devices"].as_object().unwrap().len(), 2);
+
+        let container_name = result["runner"]["container_name"].as_str().unwrap();
+        let incus_calls = fake_incus.calls();
+        for c in &incus_calls {
+            assert_no_canaries(
+                &format!("Incus {} {}", c.method, c.target),
+                &serde_json::to_string(&c.body).unwrap(),
+            );
+        }
+        let create = incus_calls
+            .iter()
+            .find(|c| c.method == "POST" && c.target == "/1.0/instances?project=orbit-instances")
+            .expect("container created");
+        assert_eq!(create.body["profiles"], json!(["orbit-ci"]));
+        assert_eq!(create.body["config"]["security.privileged"], "false");
+        assert_eq!(create.body["config"]["security.nesting"], "false");
+        assert_eq!(create.body["config"]["security.idmap.isolated"], "true");
+        assert_eq!(create.body["config"][OWNER_KEY], OWNER_VALUE);
+        assert!(create.body["config"][RUN_ID_KEY].is_string());
+
+        let exec_call = incus_calls
+            .iter()
+            .find(|c| {
+                c.method == "POST"
+                    && c.target
+                        == format!("/1.0/instances/{container_name}/exec?project=orbit-instances")
+                    && c.body["command"] == json!([BOOTSTRAP_PATH])
+            })
+            .expect("bootstrap exec recorded");
+        assert_eq!(exec_call.body["user"], RUNNER_UID);
+        assert_eq!(exec_call.body["group"], RUNNER_GID);
+        assert_eq!(exec_call.body["cwd"], RUNNER_WORKDIR);
+
+        let stdins = fake_incus.exec_stdins();
+        let (_, _, stdin_bytes) = stdins
+            .iter()
+            .find(|(inst, argv, _)| inst == container_name && argv == &[BOOTSTRAP_PATH.to_owned()])
+            .expect("private stdin handoff recorded");
+        assert_eq!(
+            String::from_utf8_lossy(stdin_bytes),
+            format!("{CANARY_JIT_CONFIG}\n")
+        );
+        assert!(
+            fake_incus
+                .doc(&format!(
+                    "/1.0/instances/{container_name}?project=orbit-instances"
+                ))
+                .is_none(),
+            "disposable container must be absent after run"
+        );
+
+        // Zero secrets in SQLite operations or captured tracing logs.
+        assert_operations_hold_none_of(&all_canaries()).await;
+        let captured = {
+            let guard = log_buf.lock().unwrap();
+            String::from_utf8_lossy(&guard[log_start..]).into_owned()
+        };
+        assert_no_canaries("captured tracing logs", &captured);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn auth_negative_controls_fail_closed_and_expose_no_token_or_jwt_endpoints() {
+    // 1. Missing GitHub App -> 409 github.app_missing and no raw JWT/admin/token endpoints exist.
+    {
+        let gh = SyntheticGitHub::start();
+        let (_fake, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, false).await;
+
+            let (status, body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "github.app_missing");
+            assert_eq!(operation_count().await, 0);
+
+            for forbidden in [
+                "/api/v1/github/jwt",
+                "/api/v1/ci/scaleset/token",
+                "/api/v1/ci/scaleset/admin-token",
+            ] {
+                let (st, _) = call(&s, Method::GET, forbidden, None).await;
+                assert_eq!(st, StatusCode::NOT_FOUND, "{forbidden}");
+            }
+        })
+        .await;
+    }
+
+    // 2. Wrong installation ID, suspended installation, missing runner-write permission, and
+    // over-broad minted org token permissions all fail closed with `scaleset.not_authorized`.
+    type Mutator = Box<dyn Fn(&mut MockGitHubState)>;
+    let cases: Vec<(&str, Mutator, &str)> = vec![
+        (
+            "wrong_installation_id",
+            Box::new(|st| st.installation_id = 999_999),
+            "scaleset.not_authorized",
+        ),
+        (
+            "suspended_installation",
+            Box::new(|st| st.installation_suspended = true),
+            "scaleset.not_authorized",
+        ),
+        (
+            "missing_org_runner_write",
+            Box::new(|st| st.installation_permissions = json!({"actions": "read"})),
+            "scaleset.not_authorized",
+        ),
+        (
+            "overbroad_minted_org_token",
+            Box::new(|st| {
+                st.org_token_override_permissions = Some(json!({
+                    "organization_self_hosted_runners": "write",
+                    "contents": "write"
+                }));
+            }),
+            "scaleset.not_authorized",
+        ),
+        (
+            "ssrf_untrusted_actions_url",
+            Box::new(|st| {
+                st.override_actions_url = Some("http://169.254.169.254/latest/meta-data".into());
+            }),
+            "scaleset.upstream_unavailable",
+        ),
+        (
+            "ssrf_untrusted_queue_url",
+            Box::new(|st| {
+                st.override_queue_url = Some("http://169.254.169.254/queue".into());
+            }),
+            "scaleset.upstream_unavailable",
+        ),
+    ];
+
+    for (label, mutate, expected_code) in cases {
+        let gh = SyntheticGitHub::start();
+        mutate(&mut gh.state.lock().unwrap());
+        let (_fake, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let (status, body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{label}: {body}");
+            let op_id = body["data"]["id"].as_str().unwrap();
+            let op = finished(&s, op_id).await;
+            assert_eq!(op["status"], "failed", "{label}: {op}");
+            assert_eq!(op["error_code"], expected_code, "{label}: {op}");
+            assert_no_canaries(label, &op.to_string());
+            assert_operations_hold_none_of(&all_canaries()).await;
+
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.jit_configs_minted, 0, "{label}: zero JIT mints");
+            assert!(
+                s.bus.agent().unwrap().runs().is_empty(),
+                "{label}: zero technician orders"
+            );
+            assert!(
+                st.all_created_scale_sets_deleted(),
+                "{label}: any created Scale Set must be torn down"
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn validation_and_approval_pinning_rejects_unapproved_targets_and_bounds() {
+    let gh = SyntheticGitHub::start();
+    let (_fake, target) = setup_fake_incus(0);
+    let app = build_app(&gh, target, false);
+
+    app.scope(async || {
+        let s = state(&app).await;
+        seed_fleet_and_app(&s, true).await;
+
+        type BodyMutator = Box<dyn Fn(&mut Value)>;
+        let mutations: Vec<(&str, BodyMutator)> = vec![
+            (
+                "wrong_org",
+                Box::new(|b| b["organization"] = json!("other-org")),
+            ),
+            (
+                "wrong_installation",
+                Box::new(|b| b["installation_id"] = json!(12345)),
+            ),
+            (
+                "wrong_repo",
+                Box::new(|b| b["repository"] = json!("hardimpactdev/other")),
+            ),
+            (
+                "wrong_repo_id",
+                Box::new(|b| b["repository_id"] = json!(42)),
+            ),
+            (
+                "bad_scale_set_prefix",
+                Box::new(|b| b["scale_set_name"] = json!("prod-runner-set")),
+            ),
+            (
+                "bad_workflow_traversal",
+                Box::new(|b| b["workflow_path"] = json!(".github/workflows/../evil.yml")),
+            ),
+            (
+                "bad_head_sha",
+                Box::new(|b| b["head_sha"] = json!("not-a-sha")),
+            ),
+            (
+                "bad_image_fp",
+                Box::new(|b| b["image_fingerprint"] = json!("deadbeef")),
+            ),
+            (
+                "excessive_cpu",
+                Box::new(|b| b["limits"] = json!({"cpu": 64})),
+            ),
+        ];
+
+        for (label, mutate) in mutations {
+            let mut body = valid_proof_body();
+            mutate(&mut body);
+            let (status, reply) =
+                call(&s, Method::POST, "/api/v1/ci/scaleset/proof", Some(body)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{label}: {reply}");
+            assert_eq!(reply["error"]["code"], "validation.failed", "{label}");
+        }
+        assert_eq!(operation_count().await, 0);
+        assert_eq!(gh.state.lock().unwrap().org_token_requests.len(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn correlation_negative_controls_fail_closed_with_zero_jit_and_verified_teardown() {
+    type Setup = Box<dyn Fn(&mut MockGitHubState)>;
+    let cases: Vec<(&str, Setup)> = vec![
+        (
+            "wrong_repo_id_in_rest_run",
+            Box::new(|st| {
+                st.run_response["repository"]["id"] = json!(999_999);
+                st.enqueue_message(job_available_message(1, SCALE_SET_NAME));
+            }),
+        ),
+        (
+            "fork_head_repository",
+            Box::new(|st| {
+                st.run_response["head_repository"]["id"] = json!(888_888);
+                st.enqueue_message(job_available_message(1, SCALE_SET_NAME));
+            }),
+        ),
+        (
+            "wrong_workflow_path",
+            Box::new(|st| {
+                st.run_response["path"] = json!(".github/workflows/other.yml");
+                st.enqueue_message(job_available_message(1, SCALE_SET_NAME));
+            }),
+        ),
+        (
+            "wrong_head_sha",
+            Box::new(|st| {
+                st.run_response["head_sha"] = json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                st.enqueue_message(job_available_message(1, SCALE_SET_NAME));
+            }),
+        ),
+        (
+            "wrong_job_name",
+            Box::new(|st| {
+                st.jobs_response["jobs"][0]["name"] = json!("different-job");
+                st.enqueue_message(job_available_message(1, SCALE_SET_NAME));
+            }),
+        ),
+        (
+            "ambiguous_duplicate_jobs",
+            Box::new(|st| {
+                st.jobs_response = json!({
+                    "total_count": 2,
+                    "jobs": [
+                        {
+                            "id": JOB_ID,
+                            "run_id": WORKFLOW_RUN_ID,
+                            "run_attempt": RUN_ATTEMPT,
+                            "head_sha": HEAD_SHA,
+                            "name": JOB_NAME,
+                            "status": "queued",
+                            "labels": [SCALE_SET_NAME]
+                        },
+                        {
+                            "id": JOB_ID + 1,
+                            "run_id": WORKFLOW_RUN_ID,
+                            "run_attempt": RUN_ATTEMPT,
+                            "head_sha": HEAD_SHA,
+                            "name": JOB_NAME,
+                            "status": "queued",
+                            "labels": [SCALE_SET_NAME]
+                        }
+                    ]
+                });
+                st.enqueue_message(job_available_message(1, SCALE_SET_NAME));
+            }),
+        ),
+        (
+            "foreign_job_in_scaleset_message",
+            Box::new(|st| {
+                let foreign = json!([{
+                    "messageType": "JobAvailable",
+                    "runnerRequestId": 99999,
+                    "ownerName": APPROVED_ORGANIZATION,
+                    "repositoryName": "some-other-repo",
+                    "workflowRunId": 12345,
+                    "jobWorkflowRef": "hardimpactdev/some-other-repo/.github/workflows/ci.yml@refs/heads/main",
+                    "jobDisplayName": "build",
+                    "requestLabels": [SCALE_SET_NAME]
+                }])
+                .to_string();
+                st.enqueue_message(json!({
+                    "messageId": 1,
+                    "messageType": "RunnerScaleSetJobMessages",
+                    "body": foreign
+                }));
+            }),
+        ),
+    ];
+
+    for (label, setup) in cases {
+        let gh = SyntheticGitHub::start();
+        setup(&mut gh.state.lock().unwrap());
+        let (_fake, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let mut body = valid_proof_body();
+            if label == "ambiguous_duplicate_jobs" {
+                // Omit job_id so the ambiguity check on two matching queued jobs triggers.
+                body.as_object_mut().unwrap().remove("job_id");
+            }
+            let (status, reply) =
+                call(&s, Method::POST, "/api/v1/ci/scaleset/proof", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{label}: {reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap();
+            let op = finished(&s, op_id).await;
+            assert_eq!(op["status"], "failed", "{label}: {op}");
+            let expected_code = if label == "ambiguous_duplicate_jobs" {
+                "scaleset.ambiguous_job"
+            } else {
+                "scaleset.correlation_mismatch"
+            };
+            assert_eq!(op["error_code"], expected_code, "{label}: {op}");
+
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.jit_configs_minted, 0, "{label}: zero JIT mints");
+            assert!(
+                s.bus.agent().unwrap().runs().is_empty(),
+                "{label}: zero technician orders"
+            );
+            assert!(
+                st.all_owned_sessions_deleted(),
+                "{label}: session must be torn down"
+            );
+            assert!(
+                st.all_created_scale_sets_deleted(),
+                "{label}: Scale Set must be torn down"
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn deduplication_max_one_idempotency_and_existing_resource_protection() {
+    // 1. Duplicate JobAvailable + JobAssigned for the same runnerRequestId -> deduplicated to 1 JIT
+    //    mint and 1 Technician run.
+    {
+        let gh = SyntheticGitHub::start();
+        let dup_body = json!([
+            {
+                "messageType": "JobAvailable",
+                "runnerRequestId": RUNNER_REQUEST_ID,
+                "ownerName": APPROVED_ORGANIZATION,
+                "repositoryName": "orbit",
+                "workflowRunId": WORKFLOW_RUN_ID,
+                "jobWorkflowRef": format!("{APPROVED_REPOSITORY}/{WORKFLOW_PATH}@{GIT_REF}"),
+                "jobDisplayName": JOB_NAME,
+                "requestLabels": [SCALE_SET_NAME]
+            },
+            {
+                "messageType": "JobAssigned",
+                "runnerRequestId": RUNNER_REQUEST_ID,
+                "ownerName": APPROVED_ORGANIZATION,
+                "repositoryName": "orbit",
+                "workflowRunId": WORKFLOW_RUN_ID,
+                "jobWorkflowRef": format!("{APPROVED_REPOSITORY}/{WORKFLOW_PATH}@{GIT_REF}"),
+                "jobDisplayName": JOB_NAME,
+                "requestLabels": [SCALE_SET_NAME]
+            }
+        ])
+        .to_string();
+        gh.state.lock().unwrap().enqueue_message(json!({
+            "messageId": 1,
+            "messageType": "RunnerScaleSetJobMessages",
+            "body": dup_body
+        }));
+        let (_fake, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, true);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(op["status"], "succeeded", "{op}");
+            let st = gh.state.lock().unwrap();
+            assert_eq!(
+                st.jit_configs_minted, 1,
+                "deduplicated to a single JIT mint"
+            );
+            assert_eq!(s.bus.agent().unwrap().runs().len(), 1);
+            assert!(st.all_owned_sessions_deleted());
+            assert!(st.all_created_scale_sets_deleted());
+        })
+        .await;
+    }
+
+    // 2. Two distinct jobs in one message -> fails closed (`scaleset.unexpected_job`), 0 JIT mints.
+    {
+        let gh = SyntheticGitHub::start();
+        let multi_body = json!([
+            {
+                "messageType": "JobAvailable",
+                "runnerRequestId": RUNNER_REQUEST_ID,
+                "ownerName": APPROVED_ORGANIZATION,
+                "repositoryName": "orbit",
+                "workflowRunId": WORKFLOW_RUN_ID,
+                "jobWorkflowRef": format!("{APPROVED_REPOSITORY}/{WORKFLOW_PATH}@{GIT_REF}"),
+                "jobDisplayName": JOB_NAME,
+                "requestLabels": [SCALE_SET_NAME]
+            },
+            {
+                "messageType": "JobAvailable",
+                "runnerRequestId": RUNNER_REQUEST_ID + 1,
+                "ownerName": APPROVED_ORGANIZATION,
+                "repositoryName": "orbit",
+                "workflowRunId": WORKFLOW_RUN_ID,
+                "jobWorkflowRef": format!("{APPROVED_REPOSITORY}/{WORKFLOW_PATH}@{GIT_REF}"),
+                "jobDisplayName": JOB_NAME,
+                "requestLabels": [SCALE_SET_NAME]
+            }
+        ])
+        .to_string();
+        gh.state.lock().unwrap().enqueue_message(json!({
+            "messageId": 1,
+            "messageType": "RunnerScaleSetJobMessages",
+            "body": multi_body
+        }));
+        let (_fake, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.unexpected_job");
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.jit_configs_minted, 0);
+            assert!(st.all_owned_sessions_deleted());
+            assert!(st.all_created_scale_sets_deleted());
+        })
+        .await;
+    }
+
+    // 3. Pre-existing Scale Set with the same name -> refused (`scaleset.already_exists`),
+    //    existing Scale Set untouched and never deleted.
+    {
+        let gh = SyntheticGitHub::start();
+        gh.state.lock().unwrap().scale_sets.insert(
+            7,
+            MockScaleSet {
+                id: 7,
+                name: SCALE_SET_NAME.to_owned(),
+                deleted: false,
+            },
+        );
+        let (_fake, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.already_exists");
+            let st = gh.state.lock().unwrap();
+            assert!(
+                !st.scale_sets[&7].deleted,
+                "pre-existing Scale Set must never be deleted"
+            );
+            assert_eq!(st.jit_configs_minted, 0);
+        })
+        .await;
+    }
+
+    // 4. Max-1 concurrent lock (`409 ci.scaleset_busy`) AND `Idempotency-Key` replay / conflict.
+    {
+        let gh = SyntheticGitHub::start();
+        let session_created = Arc::clone(&gh.state.lock().unwrap().session_created);
+        let (_fake, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, true);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let body = valid_proof_body();
+            let res1 = s
+                .app
+                .post("/api/v1/ci/scaleset/proof")
+                .header("Idempotency-Key", "proof-idem-key-1")
+                .json(body.clone())
+                .await;
+            assert_eq!(res1.status(), StatusCode::ACCEPTED, "{}", res1.text());
+            let body1: Value = serde_json::from_str(&res1.text()).unwrap();
+            let op_id = body1["data"]["id"].as_str().unwrap().to_owned();
+
+            // Wait until the first proof is actively holding the Max-1 lock and waiting on GitHub.
+            tokio::time::timeout(Duration::from_secs(5), session_created.notified())
+                .await
+                .expect("session created");
+
+            // Replay with the SAME Idempotency-Key and SAME body returns the original 202 op ID.
+            let replay = s
+                .app
+                .post("/api/v1/ci/scaleset/proof")
+                .header("Idempotency-Key", "proof-idem-key-1")
+                .json(body.clone())
+                .await;
+            assert_eq!(replay.status(), StatusCode::ACCEPTED, "{}", replay.text());
+            let replay_body: Value = serde_json::from_str(&replay.text()).unwrap();
+            assert_eq!(replay_body["data"]["id"], op_id);
+
+            // Same Idempotency-Key with DIFFERENT body -> 409 operation.idempotency_conflict.
+            let mut altered = body.clone();
+            altered["scale_set_name"] = json!("orbit-ci-proof-set-other");
+            let conflict = s
+                .app
+                .post("/api/v1/ci/scaleset/proof")
+                .header("Idempotency-Key", "proof-idem-key-1")
+                .json(altered)
+                .await;
+            assert_eq!(
+                conflict.status(),
+                StatusCode::CONFLICT,
+                "{}",
+                conflict.text()
+            );
+            let conflict_body: Value = serde_json::from_str(&conflict.text()).unwrap();
+            assert_eq!(
+                conflict_body["error"]["code"],
+                "operation.idempotency_conflict"
+            );
+
+            // Concurrent second request without that key -> 409 ci.scaleset_busy (Max 1!).
+            let (busy_status, busy_body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(busy_status, StatusCode::CONFLICT, "{busy_body}");
+            assert_eq!(busy_body["error"]["code"], "ci.scaleset_busy");
+
+            // Deliver the approved job so the first proof completes and tears down cleanly.
+            gh.state
+                .lock()
+                .unwrap()
+                .enqueue_message(job_available_message(1, SCALE_SET_NAME));
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "succeeded", "{op}");
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn wait_timeout_cancellation_and_runner_failure_clean_up_all_resources() {
+    // 1. Bounded wait timeout -> fails `scaleset.wait_timeout`, 0 JIT mints, verified teardown.
+    {
+        let gh = SyntheticGitHub::start();
+        let (_fake, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+            let mut body = valid_proof_body();
+            body["wait_timeout_seconds"] = json!(1);
+
+            let (status, reply) =
+                call(&s, Method::POST, "/api/v1/ci/scaleset/proof", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.wait_timeout");
+
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.jit_configs_minted, 0);
+            assert!(st.all_owned_sessions_deleted());
+            assert!(st.all_created_scale_sets_deleted());
+        })
+        .await;
+    }
+
+    // 2. Operation cancellation during wait -> cancelled, session + Scale Set torn down cleanly.
+    {
+        let gh = SyntheticGitHub::start();
+        let session_created = Arc::clone(&gh.state.lock().unwrap().session_created);
+        let (_fake, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+
+            tokio::time::timeout(Duration::from_secs(5), session_created.notified())
+                .await
+                .expect("session created");
+
+            let (cancel_status, cancel_body) = call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/operations/{op_id}/cancel"),
+                None,
+            )
+            .await;
+            assert_eq!(cancel_status, StatusCode::ACCEPTED, "{cancel_body}");
+
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "cancelled", "{op}");
+
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.jit_configs_minted, 0);
+            assert!(st.all_owned_sessions_deleted());
+            assert!(st.all_created_scale_sets_deleted());
+        })
+        .await;
+    }
+
+    // 3. Runner nonzero exit -> fails `ci.runner_nonzero_exit`, Incus container verified deleted,
+    //    ephemeral org runner removed, session + Scale Set torn down.
+    {
+        let gh = SyntheticGitHub::start();
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(job_available_message(1, SCALE_SET_NAME));
+        let (fake_incus, target) = setup_fake_incus(1);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let op = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "ci.runner_nonzero_exit");
+            assert_no_canaries("nonzero exit operation", &op.to_string());
+            assert_operations_hold_none_of(&all_canaries()).await;
+
+            // Ephemeral org runner removed because JobCompleted did not arrive.
+            let st = gh.state.lock().unwrap();
+            assert_eq!(st.jit_configs_minted, 1);
+            assert_eq!(st.removed_org_runners, vec![500]);
+            assert!(st.all_owned_sessions_deleted());
+            assert!(st.all_created_scale_sets_deleted());
+
+            // Container created by Technician was deleted and is absent.
+            let create = fake_incus
+                .calls()
+                .into_iter()
+                .find(|c| {
+                    c.method == "POST" && c.target == "/1.0/instances?project=orbit-instances"
+                })
+                .expect("container was created");
+            let name = create.body["name"].as_str().unwrap();
+            assert!(
+                fake_incus
+                    .doc(&format!("/1.0/instances/{name}?project=orbit-instances"))
+                    .is_none(),
+                "failed run container must be deleted"
+            );
+        })
+        .await;
+    }
+}

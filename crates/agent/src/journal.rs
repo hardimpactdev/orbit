@@ -37,9 +37,9 @@ pub enum Recall {
 
 /// Whether an order of `kind` must never run a second time. A `database.write` runs its SQL in autocommit: when the
 /// agent stopped after the database committed and before the journal stored the result, running it again would apply
-/// the write twice.
+/// the write twice. A `ci.scaleset_run` consumes a one-use GitHub Actions JIT configuration and runs an ephemeral job.
 pub fn at_most_once(kind: &str) -> bool {
-    kind == action::DATABASE_WRITE
+    matches!(kind, action::DATABASE_WRITE | action::CI_SCALESET_RUN)
 }
 
 /// The failure of an at-most-once order that started and has no stored result.
@@ -47,6 +47,10 @@ fn interrupted(kind: &str) -> ActionError {
     let detail = format!("the agent stopped while the {kind} ran; it may have committed");
     match kind {
         action::DATABASE_WRITE => ActionError::coded("database.write_outcome_unknown", detail),
+        action::CI_SCALESET_RUN => ActionError::coded(
+            "ci.scaleset_interrupted",
+            "the agent stopped while the ci.scaleset_run ran; the one-use JIT configuration cannot be replayed",
+        ),
         _ => ActionError::coded("operation.interrupted", detail),
     }
 }
@@ -321,6 +325,32 @@ mod tests {
         );
         assert_eq!(
             journal.recall(id, action::DATABASE_WRITE).unwrap(),
+            Recall::Answer(answer)
+        );
+    }
+
+    #[test]
+    fn a_started_ci_scaleset_run_is_answered_as_interrupted_and_never_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let id = "op.ci.scaleset-run.0";
+        assert!(at_most_once(action::CI_SCALESET_RUN));
+        assert_eq!(
+            journal.recall(id, action::CI_SCALESET_RUN).unwrap(),
+            Recall::New
+        );
+        journal.start(id, action::CI_SCALESET_RUN).unwrap();
+
+        let Recall::Answer(answer) = journal.recall(id, action::CI_SCALESET_RUN).unwrap() else {
+            panic!("a started ci.scaleset_run resumed");
+        };
+        assert!(!answer.ok);
+        assert_eq!(
+            answer.error_code.as_deref(),
+            Some("ci.scaleset_interrupted")
+        );
+        assert_eq!(
+            journal.recall(id, action::CI_SCALESET_RUN).unwrap(),
             Recall::Answer(answer)
         );
     }

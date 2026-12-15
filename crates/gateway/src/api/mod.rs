@@ -12,6 +12,7 @@ mod gateway;
 mod gateway_releases;
 pub use orbit_gateway_projects::api::github;
 pub use orbit_gateway_projects::api::github_token;
+pub use orbit_gateway_projects::api::scaleset;
 pub(crate) mod idempotency;
 pub use orbit_gateway_instances::api::instances;
 pub use orbit_gateway_nodes::api::node_access;
@@ -39,6 +40,8 @@ mod conn_tests;
 mod idempotency_tests;
 #[cfg(test)]
 mod resume_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod scaleset_tests;
 #[cfg(test)]
 mod secret_json_tests;
 #[cfg(test)]
@@ -117,6 +120,7 @@ pub fn routes(route: &mut Router) {
             gateway_releases::routes(route);
             github::routes(route);
             github_token::routes(route);
+            scaleset::routes(route);
             nodes::routes(route);
             crate::node_maintenance::routes(route);
             node_access::routes(route);

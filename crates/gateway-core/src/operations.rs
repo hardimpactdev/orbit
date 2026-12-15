@@ -241,6 +241,7 @@ fn plain_order_timeout(kind: &str, params: &Value) -> Duration {
         | action::DATABASE_DESTROY => database_pool_timeout(database_names(params)),
         action::INSTANCE_RELEASE_ENVIRONMENT => release_environment_timeout(params),
         action::ROUTE_INGRESS_WATCH => orbit_proto::INGRESS_CUTOVER_TIMEOUT + ACTION_TIMEOUT,
+        action::CI_SCALESET_RUN => ci_scaleset_run_timeout(params),
         _ => action_timeout(kind),
     }
 }
@@ -253,6 +254,28 @@ fn release_environment_timeout(params: &Value) -> Duration {
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
     orbit_proto::release_limits::environment_worst_case(units) + RELEASE_ENVIRONMENT_MARGIN
+}
+
+/// The budget of a bounded `ci.scaleset_run` order: execution budget + cleanup budget + margin.
+fn ci_scaleset_run_timeout(params: &Value) -> Duration {
+    use orbit_proto::scaleset as ss;
+    let exec = params
+        .get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(ss::DEFAULT_JOB_TIMEOUT_SECONDS)
+        .clamp(ss::MIN_JOB_TIMEOUT_SECONDS, ss::MAX_JOB_TIMEOUT_SECONDS);
+    let cleanup = params
+        .get("cleanup_timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(ss::DEFAULT_CLEANUP_TIMEOUT_SECONDS)
+        .clamp(
+            ss::MIN_CLEANUP_TIMEOUT_SECONDS,
+            ss::MAX_CLEANUP_TIMEOUT_SECONDS,
+        );
+    Duration::from_secs(
+        exec.saturating_add(cleanup)
+            .saturating_add(ss::ORDER_TIMEOUT_MARGIN_SECONDS),
+    )
 }
 
 /// Operation kinds.
@@ -1536,5 +1559,29 @@ mod order_id_tests {
         assert_eq!(run(true).await, resumed);
         // Outside an Operation every order is new.
         assert_ne!(order_id("ping", None), order_id("ping", None));
+    }
+
+    #[test]
+    fn ci_scaleset_run_timeout_bounds_execution_and_cleanup_budgets() {
+        let margin = orbit_proto::scaleset::ORDER_TIMEOUT_MARGIN_SECONDS;
+        let normal = plain_order_timeout(
+            action::CI_SCALESET_RUN,
+            &json!({"timeout_seconds": 300, "cleanup_timeout_seconds": 60}),
+        );
+        assert_eq!(normal, Duration::from_secs(300 + 60 + margin));
+
+        // Excessively large caller values are capped by protocol maxima.
+        let capped = plain_order_timeout(
+            action::CI_SCALESET_RUN,
+            &json!({"timeout_seconds": 99_999, "cleanup_timeout_seconds": 99_999}),
+        );
+        assert_eq!(
+            capped,
+            Duration::from_secs(
+                orbit_proto::scaleset::MAX_JOB_TIMEOUT_SECONDS
+                    + orbit_proto::scaleset::MAX_CLEANUP_TIMEOUT_SECONDS
+                    + margin
+            )
+        );
     }
 }

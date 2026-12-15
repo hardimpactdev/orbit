@@ -73,6 +73,8 @@ pub enum ResourceKind {
     GitHubWebhook,
     /// One in-flight handler for a signed GitHub delivery GUID.
     GitHubDelivery,
+    /// Exclusive Max-1 guard for bounded CI Scale Set proofs (global and per-node).
+    CiScaleSet,
     /// A claim scoped to an extension-owned resource.
     Extension(&'static str),
 }

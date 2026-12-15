@@ -170,6 +170,7 @@ fn config_ok(config: &BTreeMap<String, String>) -> bool {
         | "environment.http_proxy"
         | "environment.https_proxy" => proxy(value),
         "environment.NO_PROXY" | "environment.no_proxy" => no_proxy(value),
+        "security.privileged" | "security.nesting" => value == "false",
         _ => false,
     })
 }
@@ -193,6 +194,8 @@ fn remove_config_ok(remove: &[String], set: &BTreeMap<String, String>) -> bool {
                     | "environment.https_proxy"
                     | "environment.NO_PROXY"
                     | "environment.no_proxy"
+                    | "security.privileged"
+                    | "security.nesting"
             )
     })
 }

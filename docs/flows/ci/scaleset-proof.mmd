@@ -1,0 +1,76 @@
+sequenceDiagram
+  %% command: ci:scaleset:proof
+  %% kind: ci.scaleset_proof
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=state tone=purple
+  %% lane GH icon=cloud pill=external tone=green
+  %% lane A icon=server pill=executes tone=amber
+  %% lane I icon=workflow pill=runner tone=teal
+  participant C as HTTP<br/>API client
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant GH as GitHub Actions<br/>Scale Set API
+  participant A as Technician<br/>orbit-agent
+  participant I as Incus<br/>orbit-ci profile
+  C->>G: Start bounded single-job Scale Set proof<br/>POST /api/v1/ci/scaleset/proof
+  %%> Request:
+  %%> - `POST /api/v1/ci/scaleset/proof` with optional `Idempotency-Key`
+  %%> - selects target Linux node, unique scale set name, approved synthetic job tuple, verified runner image alias + SHA-256 fingerprint, resource limits, and bounded waits
+  %%> - accepts no secrets, tokens, keys, or JIT config
+  Note over G: Admit WireGuard peer, validate target & claim Max-1 lock<br/>403 · 404 · 409 · 422
+  %%> Checks:
+  %%> - requires WireGuard peer identity with Gateway authority (`403`)
+  %%> - enforces approved organization, installation ID, repository, and repository ID (`422`)
+  %%> - validates unique scale set name, workflow path, ref, head SHA, run ID, attempt, job, image fingerprint, limits, and timeout bounds (`422`)
+  %%> - verifies target node is online Linux with `app-dev` role and seal key (`404` / `409`)
+  %%> - acquires exclusive Max-1 Scale Set lock (`409 ci.scaleset_busy` if active)
+  alt admission refused
+    G--xC: Refusal reply<br/>403 · 404 · 409 · 422
+  else admitted
+    G->>D: Record ci.scaleset_proof Operation & commit
+    G-->>C: 202 Accepted<br/>Operation view (secret-free)
+    G->>D: Load encrypted GitHub App credentials
+    G->>GH: Verify org installation & mint restricted org token<br/>organization_self_hosted_runners: write only
+    %%> Auth:
+    %%> - reuses stored GitHub App key to sign App JWT in Hub memory only
+    %%> - confirms installation ID, organization login, active status, and runner write grant
+    %%> - mints org token restricted solely to `organization_self_hosted_runners: write` and exchanges it for the Actions Service registration token
+    G->>GH: Check scale set name unused, create unique Scale Set & session<br/>maxCapacity=1 · disableUpdate=true
+    %%> Lifecycle guard:
+    %%> - refuses if a Scale Set with the requested name already exists to protect existing runner resources
+    %%> - creates one unique Scale Set and opens its v0.5.0 message session
+    loop bounded wait for exact synthetic job
+      G->>GH: Long-poll message queue (maxCapacity=1) & delete processed message
+      Note over G: Correlate repo ID, workflow, ref, head SHA, run, attempt & job
+      %%> Fail-closed correlation:
+      %%> - verifies Scale Set message and GitHub Actions REST run/attempt/jobs match the exact approved tuple with zero ambiguity
+      %%> - deduplicates repeated messages for the dispatched request; fails closed on foreign or extra jobs
+    end
+    alt correlated job acquired
+      G->>GH: Acquire single job & generate one-use JIT config
+      %%> Sealed dispatch:
+      %%> - wraps one-use `encodedJITConfig` in a libsodium sealed `ci.scaleset_run` order bound to the selected Technician's X25519 key
+      %%> - never writes secrets to SQLite, NATS plaintext, logs, diagnostics, or receipts
+      G->>A: Send sealed ci.scaleset_run order (at-most-once journal)
+      A->>I: Converge restricted orbit-ci ACL & profile, verify image fingerprint & refuse existing name
+      %%> Isolation:
+      %%> - egress-only ACL to bridge proxy port 3128, port/IPv4/MAC filtering, default reject both ways
+      %%> - `security.privileged=false`, `security.nesting=false`, isolated ID map, zero host mounts, CPU/memory/process/disk bounds
+      A->>I: Create & start container stamped with run identity, install root-owned bootstrap
+      A->>I: Exec bootstrap as unprivileged runner user with private transient stdin JIT handoff
+      %%> Runner 2.339.0:
+      %%> - reads JIT config from private Incus exec stdin stream into `ACTIONS_RUNNER_INPUT_JITCONFIG`
+      %%> - never passes JIT config in argv, Incus config, or persistent files
+      I-->>A: Runner exits (or killed on timeout/cancellation)
+      A->>I: Verify run identity markers, force-stop, delete container & confirm absent
+      A-->>G: Secret-free redacted receipt (exit code & verified cleanup)
+      G->>GH: Wait bounded for JobCompleted on Scale Set session
+    else timeout, mismatch, ambiguity, or cancellation
+      Note over G: Fail closed without issuing JIT config
+    end
+    Note over G: Bounded settling teardown on all paths
+    G->>GH: Delete session, remove failed ephemeral runner if owned & delete created Scale Set
+    G->>D: Store secret-free Operation outcome & release Max-1 lock
+  end
