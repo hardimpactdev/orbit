@@ -147,6 +147,116 @@ async fn node_reads_share_fresh_kernel_facts_over_http_and_mcp(app: Application)
     }
 }
 
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_evidence(
+    app: Application,
+) {
+    use chrono::{TimeDelta, Utc};
+    use orbit_proto::state::{NodeState, STATE_FRESH_SECS};
+
+    record_serving().await;
+    let state = api::tests::state(&app).await;
+    let now = Utc::now();
+    crate::db::insert_node("beast", "host", &[], now)
+        .await
+        .unwrap();
+    crate::presence::test_seen("beast", "0.1.0", now)
+        .await
+        .unwrap();
+
+    // Old agent without time/dns keeps node healthy and returns null fields.
+    let legacy: NodeState = serde_json::from_value(json!({
+        "node": "beast", "observed_at": now, "roles": {}, "tools": {}, "settings": "",
+        "role_settings": orbit_proto::RoleSettings::default().digest(),
+        "reboot_required": false
+    }))
+    .unwrap();
+    state.node_states.record(legacy, now);
+    let (status, doctor_legacy) =
+        api::tests::call(&state, Method::GET, "/api/v1/nodes/beast/doctor", None).await;
+    assert_eq!(status, StatusCode::OK, "{doctor_legacy}");
+    assert_eq!(doctor_legacy["data"]["health"], "healthy");
+    assert_eq!(doctor_legacy["data"]["time"], Value::Null);
+    assert_eq!(doctor_legacy["data"]["dns"], Value::Null);
+
+    // Fresh time + dns observations appear identically over HTTP and MCP, and sub-threshold
+    // offset jitter does not trigger node.updated change signals.
+    let time = json!({
+        "service": "chrony",
+        "synchronized": true,
+        "offset_micros": -120,
+        "stratum": 3,
+        "reference": "162.159.200.1",
+        "reachable_sources": 4,
+        "total_sources": 4,
+        "source_kind": "fixed",
+        "public_sources": [
+            {"address": "162.159.200.1", "port": 123},
+            {"address": "2606:4700:f1::1", "port": 123}
+        ],
+        "local_port_start": 32768,
+        "local_port_end": 60999,
+        "problems": [],
+        "observed_at": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    });
+    let dns = json!({
+        "resolver": "systemd-resolved",
+        "public_upstreams": [
+            {"address": "94.237.127.9", "port": 53},
+            {"address": "2a04:3540:53::1", "port": 53}
+        ],
+        "local_port_start": 32768,
+        "local_port_end": 60999,
+        "problems": [],
+        "observed_at": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    });
+    let report: NodeState = serde_json::from_value(json!({
+        "node": "beast", "observed_at": now, "roles": {}, "tools": {}, "settings": "",
+        "role_settings": orbit_proto::RoleSettings::default().digest(),
+        "time": time, "dns": dns, "reboot_required": false
+    }))
+    .unwrap();
+    assert!(state.node_states.record(report.clone(), now));
+
+    let mut jittered = report.clone();
+    jittered.observed_at = now + TimeDelta::seconds(30);
+    jittered.time.as_mut().unwrap().offset_micros = Some(4_200);
+    jittered.time.as_mut().unwrap().observed_at =
+        Some((now + TimeDelta::seconds(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    jittered.dns.as_mut().unwrap().observed_at =
+        Some((now + TimeDelta::seconds(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    assert!(
+        !state
+            .node_states
+            .record(jittered, now + TimeDelta::seconds(30)),
+        "sub-threshold offset jitter and timestamps must not churn node.updated events"
+    );
+
+    let (status, http) =
+        api::tests::call(&state, Method::GET, "/api/v1/nodes/beast/doctor", None).await;
+    assert_eq!(status, StatusCode::OK, "{http}");
+    let (_, reply) = rpc(
+        &app,
+        "tools/call",
+        json!({"name": "doctor", "arguments": {"node": "beast"}}),
+    )
+    .await;
+    assert_eq!(http, tool_body(&reply));
+    assert_eq!(http["data"]["health"], "healthy");
+    assert_eq!(http["data"]["time"]["service"], "chrony");
+    assert_eq!(http["data"]["time"]["source_kind"], "fixed");
+    assert_eq!(http["data"]["dns"]["resolver"], "systemd-resolved");
+
+    // Stale report returns null for time and dns.
+    state
+        .node_states
+        .record(report, now - TimeDelta::seconds(STATE_FRESH_SECS));
+    let (_, stale) =
+        api::tests::call(&state, Method::GET, "/api/v1/nodes/beast/doctor", None).await;
+    assert_eq!(stale["data"]["time"], Value::Null);
+    assert_eq!(stale["data"]["dns"], Value::Null);
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn initialize_negotiates_versions_and_describes_the_gateway(app: Application) {
     let (status, reply) = rpc(&app, "initialize", json!({"protocolVersion": "2025-06-18"})).await;

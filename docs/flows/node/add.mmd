@@ -64,6 +64,7 @@ sequenceDiagram
       GW->>N: Bootstrap over SSH<br/>pinned host key · nats.nkey · agent unit
       %%> What it does:
       %%> - resolves and caches a checked agent release, or uses the Gateway's local binary when a release is unavailable
+      %%> - checks `/etc/os-release` and runs a read-only host clock skew check (max 15 seconds, no clock step or time-service mutation; refuses with `node.bootstrap_clock_skew`) before creating users or writing files
       %%> - checks the SSH host key, creates or reuses the login user, and copies the binary if it differs or is missing
       %%> - sends the NATS seed over stdin and configures WireGuard and split DNS if the VPN hub is converged
       %%> - starts the agent and saves the public NATS key, WireGuard public key, and completed bootstrap phase in one transaction

@@ -265,6 +265,8 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "health",
             "reboot_required",
             "kernel",
+            "time",
+            "dns",
             "agent",
             "wireguard_ip",
             "lan_ip",

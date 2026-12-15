@@ -22,7 +22,10 @@ use std::time::{Duration, Instant};
 use hmac::{Hmac, Mac};
 use orbit_proto::{
     HEARTBEAT_INTERVAL_SECS,
-    state::{KernelObservation, NodeState, RoleState, STATE_INTERVAL_SECS},
+    state::{
+        DnsObservation, KernelObservation, NodeState, RoleState, STATE_INTERVAL_SECS,
+        TimeObservation,
+    },
 };
 use sha2::{Digest, Sha256};
 
@@ -98,6 +101,8 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             Path::new(REBOOT_MARKER),
         ),
         kernel: super::kernel::observe(),
+        time: Some(super::time::observe()),
+        dns: Some(super::dns::observe(Some(s.wireguard_interface()))),
         node: node.into(),
         observed_at,
         roles,
@@ -208,6 +213,8 @@ fn content(state: &NodeState) -> String {
     let body = serde_json::to_vec(&(
         state.reboot_required,
         state.kernel.as_ref().map(KernelObservation::facts),
+        state.time.as_ref().map(TimeObservation::facts),
+        state.dns.as_ref().map(DnsObservation::facts),
         &state.roles,
         &state.tools,
         &state.settings,
@@ -239,6 +246,10 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
         REBOOT_MARKER.to_owned(),
         s.role_settings_path(),
         s.runtimes_path(),
+        "/etc/chrony/chrony.conf".to_owned(),
+        "/etc/chrony/conf.d".to_owned(),
+        "/etc/chrony/sources.d".to_owned(),
+        "/etc/resolv.conf".to_owned(),
         "/etc/apt/sources.list.d".to_owned(),
         "/etc/apt/keyrings".to_owned(),
     ];

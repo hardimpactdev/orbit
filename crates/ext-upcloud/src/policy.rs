@@ -22,6 +22,7 @@ use orbit_gateway_core::{
 use orbit_proto::{
     firewall::{PolicyMode, Report},
     rpc::FirewallList,
+    state::{DnsObservation, TimeObservation, TimeSourceKind, is_public_ip},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -125,19 +126,370 @@ struct Reply {
 }
 
 pub(super) fn public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v) => {
-            !v.is_private()
-                && !v.is_link_local()
-                && !v.is_loopback()
-                && !v.is_multicast()
-                && !v.is_broadcast()
-                && v.octets()[0] != 0
-                && v.octets()[0] < 240
-                && !(v.octets()[0] == 100 && (64..128).contains(&v.octets()[1]))
-        }
-        IpAddr::V6(v) => v.segments()[0] & 0xe000 == 0x2000,
+    is_public_ip(ip)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CoverageStatus {
+    Covered,
+    Incomplete,
+    Uncovered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct CoverageGap {
+    pub kind: &'static str,
+    pub service: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_start: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_end: Option<u16>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct UdpReturnCoverage {
+    pub status: CoverageStatus,
+    pub gaps: Vec<CoverageGap>,
+}
+
+impl UdpReturnCoverage {
+    pub(super) fn refusal(&self) -> Refusal {
+        let message = match self.status {
+            CoverageStatus::Incomplete => {
+                "Fresh Linux DNS and time upstream observations are required to validate udp_returns before selecting UpCloud firewall management."
+            }
+            CoverageStatus::Uncovered | CoverageStatus::Covered => {
+                "Explicit udp_returns do not safely cover the Node's observed public DNS and time upstreams and local UDP ports."
+            }
+        };
+        Refusal::conflict("upcloud.unsafe", message)
+            .with_details(json!({"udp_return_coverage": self}))
     }
+}
+
+fn udp_returns_cover(
+    returns: &[Reply],
+    ip: IpAddr,
+    source_port: u16,
+    local_start: u16,
+    local_end: u16,
+) -> bool {
+    let mut intervals: Vec<(u16, u16)> = returns
+        .iter()
+        .filter(|r| r.source == ip && r.source_port.get() == source_port)
+        .map(|r| (r.local_start.get(), r.local_end.get()))
+        .collect();
+    intervals.sort_unstable();
+    let mut next_needed = u32::from(local_start);
+    let target = u32::from(local_end);
+    for (start, end) in intervals {
+        if u32::from(start) > next_needed {
+            break;
+        }
+        next_needed = next_needed.max(u32::from(end) + 1);
+        if next_needed > target {
+            return true;
+        }
+    }
+    next_needed > target
+}
+
+fn missing_gap(service: &'static str, detail: impl Into<String>) -> CoverageGap {
+    CoverageGap {
+        kind: "missing_evidence",
+        service,
+        address: None,
+        source_port: None,
+        local_start: None,
+        local_end: None,
+        detail: detail.into(),
+    }
+}
+
+fn check_endpoint_coverage(
+    returns: &[Reply],
+    service: &'static str,
+    ip: IpAddr,
+    source_port: u16,
+    local_start: u16,
+    local_end: u16,
+    gaps: &mut Vec<CoverageGap>,
+) {
+    if udp_returns_cover(returns, ip, source_port, local_start, local_end) {
+        return;
+    }
+    let has_ip_and_port = returns
+        .iter()
+        .any(|r| r.source == ip && r.source_port.get() == source_port);
+    let has_ip = returns.iter().any(|r| r.source == ip);
+    let (kind, detail) = if has_ip_and_port {
+        (
+            "uncovered_local_port_range",
+            format!(
+                "udp_returns for {ip} UDP source port {source_port} do not cover local UDP ports {local_start}-{local_end}."
+            ),
+        )
+    } else if has_ip {
+        (
+            "uncovered_source_port",
+            format!(
+                "udp_returns include {ip} but do not cover remote UDP source port {source_port} for local ports {local_start}-{local_end}."
+            ),
+        )
+    } else {
+        (
+            "uncovered_upstream",
+            format!(
+                "Observed public {service} upstream {ip} (UDP {source_port} -> local {local_start}-{local_end}) is missing from udp_returns."
+            ),
+        )
+    };
+    gaps.push(CoverageGap {
+        kind,
+        service,
+        address: Some(ip.to_string()),
+        source_port: Some(source_port),
+        local_start: Some(local_start),
+        local_end: Some(local_end),
+        detail,
+    });
+}
+
+fn valid_port_range(start: Option<u16>, end: Option<u16>) -> Option<(u16, u16)> {
+    let (s, e) = (start?, end?);
+    (s > 0 && s <= e).then_some((s, e))
+}
+
+/// Evaluates whether explicit `profile.udp_returns` safely cover the Node's observed public DNS
+/// and time upstreams and local UDP source port ranges. Never mutates or broadens `profile`.
+pub(super) fn evaluate_udp_return_coverage(
+    profile: &Profile,
+    time: Option<&TimeObservation>,
+    dns: Option<&DnsObservation>,
+    families: Option<&BTreeSet<&str>>,
+) -> UdpReturnCoverage {
+    let mut gaps = Vec::new();
+    let mut has_incomplete = false;
+    let mut has_uncovered = false;
+
+    let family_matches = |ip: IpAddr| families.is_none_or(|set| set.contains(family(ip)));
+
+    // 1. Validate DNS upstreams.
+    match dns {
+        None => {
+            has_incomplete = true;
+            gaps.push(missing_gap(
+                "dns",
+                "Node state has no DNS upstream observation; upgrade orbit-agent or wait for a fresh Linux state report.",
+            ));
+        }
+        Some(dns) => match dns.public_upstreams.as_deref() {
+            None => {
+                has_incomplete = true;
+                gaps.push(missing_gap(
+                    "dns",
+                    "Node DNS upstream evidence is unavailable or inconclusive.",
+                ));
+            }
+            Some(upstreams) => {
+                let mut required = Vec::new();
+                for ep in upstreams {
+                    let Ok(ip) = ep.address.parse::<IpAddr>() else {
+                        has_incomplete = true;
+                        gaps.push(missing_gap(
+                            "dns",
+                            format!(
+                                "Observed DNS upstream address {:?} is not a valid IP literal.",
+                                ep.address
+                            ),
+                        ));
+                        continue;
+                    };
+                    if ep.port == 0 {
+                        has_incomplete = true;
+                        gaps.push(missing_gap(
+                            "dns",
+                            format!("Observed DNS upstream {ip} reported invalid port 0."),
+                        ));
+                        continue;
+                    }
+                    if is_public_ip(ip) && family_matches(ip) {
+                        required.push((ip, ep.port));
+                    }
+                }
+                if !required.is_empty() {
+                    if let Some((local_start, local_end)) =
+                        valid_port_range(dns.local_port_start, dns.local_port_end)
+                    {
+                        let before = gaps.len();
+                        for (ip, port) in required {
+                            check_endpoint_coverage(
+                                &profile.udp_returns,
+                                "dns",
+                                ip,
+                                port,
+                                local_start,
+                                local_end,
+                                &mut gaps,
+                            );
+                        }
+                        if gaps.len() > before {
+                            has_uncovered = true;
+                        }
+                    } else {
+                        has_incomplete = true;
+                        gaps.push(missing_gap(
+                            "dns",
+                            "Node local UDP ephemeral port range for DNS is unavailable.",
+                        ));
+                    }
+                }
+            }
+        },
+    }
+
+    // 2. Validate time synchronization sources.
+    match time {
+        None => {
+            has_incomplete = true;
+            gaps.push(missing_gap(
+                "time",
+                "Node state has no time synchronization observation; upgrade orbit-agent or wait for a fresh Linux state report.",
+            ));
+        }
+        Some(time) => match time.service.as_deref() {
+            Some("host") => {}
+            None => {
+                has_incomplete = true;
+                gaps.push(missing_gap(
+                    "time",
+                    "Node time synchronization service could not be determined.",
+                ));
+            }
+            Some("none") => {
+                has_uncovered = true;
+                gaps.push(CoverageGap {
+                    kind: "time_service_inactive",
+                    service: "time",
+                    address: None,
+                    source_port: None,
+                    local_start: None,
+                    local_end: None,
+                    detail: "No active time synchronization service is running on this Node."
+                        .into(),
+                });
+            }
+            Some(_) => {
+                match time.source_kind {
+                    None => {
+                        has_incomplete = true;
+                        gaps.push(missing_gap(
+                            "time",
+                            "Node time source configuration could not be verified as fixed or rotating.",
+                        ));
+                    }
+                    Some(TimeSourceKind::Rotating | TimeSourceKind::Mixed) => {
+                        has_uncovered = true;
+                        gaps.push(CoverageGap {
+                            kind: "rotating_time_sources",
+                            service: "time",
+                            address: None,
+                            source_port: None,
+                            local_start: None,
+                            local_end: None,
+                            detail: "Node time service uses rotating pool or hostname NTP sources that cannot be reliably pinned in a stateless firewall; configure fixed numeric NTP server IPs on the host first.".into(),
+                        });
+                    }
+                    Some(TimeSourceKind::Fixed | TimeSourceKind::Local) => {}
+                }
+
+                let expect_public = matches!(time.source_kind, Some(TimeSourceKind::Fixed));
+                match time.public_sources.as_deref() {
+                    None => {
+                        if !matches!(time.source_kind, Some(TimeSourceKind::Local)) {
+                            has_incomplete = true;
+                            gaps.push(missing_gap(
+                                "time",
+                                "Active NTP source addresses could not be read from the host time service.",
+                            ));
+                        }
+                    }
+                    Some(sources) => {
+                        let mut required = Vec::new();
+                        for ep in sources {
+                            let Ok(ip) = ep.address.parse::<IpAddr>() else {
+                                has_incomplete = true;
+                                gaps.push(missing_gap(
+                                    "time",
+                                    format!("Observed NTP source address {:?} is not a valid IP literal.", ep.address),
+                                ));
+                                continue;
+                            };
+                            if ep.port == 0 {
+                                has_incomplete = true;
+                                gaps.push(missing_gap(
+                                    "time",
+                                    format!("Observed NTP source {ip} reported invalid port 0."),
+                                ));
+                                continue;
+                            }
+                            if is_public_ip(ip) && family_matches(ip) {
+                                required.push((ip, ep.port));
+                            }
+                        }
+                        if required.is_empty() && expect_public && sources.is_empty() {
+                            has_incomplete = true;
+                            gaps.push(missing_gap(
+                                "time",
+                                "No active public NTP sources are currently reported by the host time service.",
+                            ));
+                        } else if !required.is_empty() {
+                            if let Some((local_start, local_end)) =
+                                valid_port_range(time.local_port_start, time.local_port_end)
+                            {
+                                let before = gaps.len();
+                                for (ip, port) in required {
+                                    check_endpoint_coverage(
+                                        &profile.udp_returns,
+                                        "time",
+                                        ip,
+                                        port,
+                                        local_start,
+                                        local_end,
+                                        &mut gaps,
+                                    );
+                                }
+                                if gaps.len() > before {
+                                    has_uncovered = true;
+                                }
+                            } else {
+                                has_incomplete = true;
+                                gaps.push(missing_gap(
+                                    "time",
+                                    "Node local UDP source port range or acquisitionport for NTP is unavailable.",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    }
+
+    let status = if has_uncovered {
+        CoverageStatus::Uncovered
+    } else if has_incomplete {
+        CoverageStatus::Incomplete
+    } else {
+        CoverageStatus::Covered
+    };
+    UdpReturnCoverage { status, gaps }
 }
 
 fn unsafe_plan() -> Refusal {
@@ -201,6 +553,8 @@ pub(super) struct HostPolicy {
     pub hub: SocketAddr,
     pub exposure: PublicExposure,
     pub web_approval: StoredWebApproval,
+    pub time: Option<TimeObservation>,
+    pub dns: Option<DnsObservation>,
     operators: Vec<(Rule, Option<IpNet>)>,
     web: Option<Web>,
     ssh: u16,
@@ -520,6 +874,8 @@ pub(super) async fn observe(
         hub,
         exposure,
         web_approval: resolved.approval,
+        time: observed.time,
+        dns: observed.dns,
         operators: public_operators(operators, tunnel)?,
         web: resolved.web,
         ssh: ports.ssh,
@@ -627,6 +983,20 @@ fn from_udp(ip: IpAddr, remote: u16) -> Value {
 }
 
 impl HostPolicy {
+    pub(super) fn udp_return_coverage(
+        &self,
+        profile: &Profile,
+        inventory: &Inventory,
+    ) -> UdpReturnCoverage {
+        let families: BTreeSet<&str> = inventory.public.iter().copied().map(family).collect();
+        evaluate_udp_return_coverage(
+            profile,
+            self.time.as_ref(),
+            self.dns.as_ref(),
+            Some(&families),
+        )
+    }
+
     pub(super) fn scope(
         &self,
         profile: &Profile,
@@ -1136,5 +1506,241 @@ mod tests {
             .code,
             "upcloud.unsafe"
         );
+    }
+
+    fn reply(source: &str, source_port: u16, local_start: u16, local_end: u16) -> Reply {
+        Reply {
+            source: source.parse().unwrap(),
+            source_port: NonZeroU16::new(source_port).unwrap(),
+            local_start: NonZeroU16::new(local_start).unwrap(),
+            local_end: NonZeroU16::new(local_end).unwrap(),
+        }
+    }
+
+    fn profile_with_returns(udp_returns: Vec<Reply>) -> Profile {
+        Profile {
+            uuid: "0414e0d7-4436-4037-9dd8-6eaf47dce599".into(),
+            public_ip: "192.0.2.3".parse().unwrap(),
+            mode: PolicyMode::Enforce,
+            ssh_via_tunnel: true,
+            udp_returns,
+            web: None,
+            public_allow_ids: BTreeSet::new(),
+        }
+    }
+
+    fn ep(address: &str, port: u16) -> orbit_proto::state::ObservedUdpEndpoint {
+        orbit_proto::state::ObservedUdpEndpoint {
+            address: address.into(),
+            port,
+        }
+    }
+
+    #[test]
+    fn udp_return_coverage_validates_dns_time_ports_families_ranges_and_rotation_supersets() {
+        let dns = DnsObservation {
+            resolver: Some("systemd-resolved".into()),
+            public_upstreams: Some(vec![
+                ep("94.237.127.9", 53),
+                ep("94.237.40.9", 53),
+                ep("2a04:3540:53::1", 53),
+                ep("2a04:3544:53::1", 53),
+            ]),
+            local_port_start: Some(32_768),
+            local_port_end: Some(60_999),
+            problems: vec![],
+            observed_at: None,
+        };
+        let time = TimeObservation {
+            service: Some("chrony".into()),
+            synchronized: Some(true),
+            source_kind: Some(TimeSourceKind::Fixed),
+            public_sources: Some(vec![
+                ep("162.159.200.1", 123),
+                ep("162.159.200.123", 123),
+                ep("2606:4700:f1::1", 123),
+                ep("2606:4700:f1::123", 123),
+            ]),
+            local_port_start: Some(32_768),
+            local_port_end: Some(60_999),
+            ..TimeObservation::default()
+        };
+        let families = BTreeSet::from(["IPv4", "IPv6"]);
+
+        let full = vec![
+            reply("94.237.127.9", 53, 32_768, 60_999),
+            reply("94.237.40.9", 53, 32_768, 60_999),
+            reply("2a04:3540:53::1", 53, 32_768, 60_999),
+            reply("2a04:3544:53::1", 53, 32_768, 60_999),
+            reply("162.159.200.1", 123, 32_768, 60_999),
+            reply("162.159.200.123", 123, 32_768, 60_999),
+            reply("2606:4700:f1::1", 123, 32_768, 60_999),
+            reply("2606:4700:f1::123", 123, 32_768, 60_999),
+        ];
+
+        // Exact coverage passes.
+        let ok = evaluate_udp_return_coverage(
+            &profile_with_returns(full.clone()),
+            Some(&time),
+            Some(&dns),
+            Some(&families),
+        );
+        assert_eq!(ok.status, CoverageStatus::Covered);
+        assert_eq!(ok.gaps, []);
+
+        // Manual old+new rotation superset passes.
+        let mut superset = full.clone();
+        superset.push(reply("198.51.100.123", 123, 32_768, 60_999));
+        superset.push(reply("203.0.113.53", 53, 32_768, 60_999));
+        let ok_superset = evaluate_udp_return_coverage(
+            &profile_with_returns(superset),
+            Some(&time),
+            Some(&dns),
+            Some(&families),
+        );
+        assert_eq!(ok_superset.status, CoverageStatus::Covered);
+
+        // Missing IPv6 upstream fails with uncovered_upstream.
+        let mut missing_v6 = full.clone();
+        missing_v6.retain(|r| r.source != "2606:4700:f1::123".parse::<IpAddr>().unwrap());
+        let gap_v6 = evaluate_udp_return_coverage(
+            &profile_with_returns(missing_v6),
+            Some(&time),
+            Some(&dns),
+            Some(&families),
+        );
+        assert_eq!(gap_v6.status, CoverageStatus::Uncovered);
+        assert_eq!(gap_v6.gaps.len(), 1);
+        assert_eq!(gap_v6.gaps[0].kind, "uncovered_upstream");
+        assert_eq!(gap_v6.gaps[0].address.as_deref(), Some("2606:4700:f1::123"));
+
+        // Wrong source port fails with uncovered_source_port.
+        let mut wrong_port = full.clone();
+        wrong_port[0].source_port = NonZeroU16::new(5353).unwrap();
+        let gap_port = evaluate_udp_return_coverage(
+            &profile_with_returns(wrong_port),
+            Some(&time),
+            Some(&dns),
+            Some(&families),
+        );
+        assert_eq!(gap_port.status, CoverageStatus::Uncovered);
+        assert_eq!(gap_port.gaps[0].kind, "uncovered_source_port");
+
+        // Narrower local port range fails with uncovered_local_port_range.
+        let mut narrow = full.clone();
+        narrow[4].local_start = NonZeroU16::new(40_000).unwrap();
+        let gap_range = evaluate_udp_return_coverage(
+            &profile_with_returns(narrow),
+            Some(&time),
+            Some(&dns),
+            Some(&families),
+        );
+        assert_eq!(gap_range.status, CoverageStatus::Uncovered);
+        assert_eq!(gap_range.gaps[0].kind, "uncovered_local_port_range");
+
+        // Rotating pool NTP fails even when all 4 current snapshot IPs are in udp_returns.
+        let mut rotating_time = time.clone();
+        rotating_time.source_kind = Some(TimeSourceKind::Rotating);
+        let gap_rot = evaluate_udp_return_coverage(
+            &profile_with_returns(full.clone()),
+            Some(&rotating_time),
+            Some(&dns),
+            Some(&families),
+        );
+        assert_eq!(gap_rot.status, CoverageStatus::Uncovered);
+        assert!(
+            gap_rot
+                .gaps
+                .iter()
+                .any(|g| g.kind == "rotating_time_sources")
+        );
+
+        // Missing observations (old agent) report Incomplete, never Covered.
+        let missing = evaluate_udp_return_coverage(
+            &profile_with_returns(full.clone()),
+            None,
+            None,
+            Some(&families),
+        );
+        assert_eq!(missing.status, CoverageStatus::Incomplete);
+        assert_eq!(missing.gaps.len(), 2);
+
+        // Fixed Chrony acquisitionport is accepted with matching single port or wider range.
+        let mut fixed_port_time = time;
+        fixed_port_time.local_port_start = Some(41_234);
+        fixed_port_time.local_port_end = Some(41_234);
+        let mut single_port_returns = full;
+        for r in single_port_returns
+            .iter_mut()
+            .filter(|r| r.source_port.get() == 123)
+        {
+            r.local_start = NonZeroU16::new(41_234).unwrap();
+            r.local_end = NonZeroU16::new(41_234).unwrap();
+        }
+        let ok_acq = evaluate_udp_return_coverage(
+            &profile_with_returns(single_port_returns),
+            Some(&fixed_port_time),
+            Some(&dns),
+            Some(&families),
+        );
+        assert_eq!(ok_acq.status, CoverageStatus::Covered);
+
+        // Chrony acquisitionport below kernel ephemeral range (e.g. 31234 vs 32768..60999)
+        // must fail coverage rather than falsely passing.
+        let mut low_acq_time = fixed_port_time;
+        low_acq_time.local_port_start = Some(31_234);
+        low_acq_time.local_port_end = Some(31_234);
+        let default_ephemeral_returns = vec![
+            reply("94.237.127.9", 53, 32_768, 60_999),
+            reply("94.237.40.9", 53, 32_768, 60_999),
+            reply("2a04:3540:53::1", 53, 32_768, 60_999),
+            reply("2a04:3544:53::1", 53, 32_768, 60_999),
+            reply("162.159.200.1", 123, 32_768, 60_999),
+            reply("162.159.200.123", 123, 32_768, 60_999),
+            reply("2606:4700:f1::1", 123, 32_768, 60_999),
+            reply("2606:4700:f1::123", 123, 32_768, 60_999),
+        ];
+        let gap_low_acq = evaluate_udp_return_coverage(
+            &profile_with_returns(default_ephemeral_returns),
+            Some(&low_acq_time),
+            Some(&dns),
+            Some(&families),
+        );
+        assert_eq!(gap_low_acq.status, CoverageStatus::Uncovered);
+        assert!(
+            gap_low_acq
+                .gaps
+                .iter()
+                .all(|g| g.kind == "uncovered_local_port_range")
+        );
+
+        // IPv4-only server with dual-stack DNS/time observations passes when IPv4 is covered
+        // and still rejects missing IPv4 upstreams.
+        let v4_only = BTreeSet::from(["IPv4"]);
+        let v4_returns = vec![
+            reply("94.237.127.9", 53, 32_768, 60_999),
+            reply("94.237.40.9", 53, 32_768, 60_999),
+            reply("162.159.200.1", 123, 31_234, 31_234),
+            reply("162.159.200.123", 123, 31_234, 31_234),
+        ];
+        let ok_v4 = evaluate_udp_return_coverage(
+            &profile_with_returns(v4_returns.clone()),
+            Some(&low_acq_time),
+            Some(&dns),
+            Some(&v4_only),
+        );
+        assert_eq!(ok_v4.status, CoverageStatus::Covered);
+
+        let mut missing_dns_v4 = v4_returns;
+        missing_dns_v4.remove(1);
+        let gap_dns_v4 = evaluate_udp_return_coverage(
+            &profile_with_returns(missing_dns_v4),
+            Some(&low_acq_time),
+            Some(&dns),
+            Some(&v4_only),
+        );
+        assert_eq!(gap_dns_v4.status, CoverageStatus::Uncovered);
+        assert_eq!(gap_dns_v4.gaps[0].kind, "uncovered_upstream");
+        assert_eq!(gap_dns_v4.gaps[0].address.as_deref(), Some("94.237.40.9"));
     }
 }

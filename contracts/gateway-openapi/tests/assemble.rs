@@ -328,7 +328,11 @@ fn derived_schemas_agree_with_the_wire_types() {
             "OperationStatus",
             "ErrorResponse",
             "ConnMe",
-            "KernelObservation"
+            "KernelObservation",
+            "TimeObservation",
+            "TimeSourceKind",
+            "ObservedUdpEndpoint",
+            "DnsObservation"
         ]
     );
     // A required field the Gateway writes as null keeps null in its type.
@@ -363,6 +367,21 @@ fn node_and_receipt_share_an_optional_nullable_kernel() {
             parent["properties"]["kernel"]["oneOf"],
             json!([{"$ref": "#/components/schemas/KernelObservation"}, {"type": "null"}]),
             "{name}"
+        );
+    }
+    let node = &schemas["Node"];
+    for (field, schema_name) in [("time", "TimeObservation"), ("dns", "DnsObservation")] {
+        assert!(
+            !node["required"]
+                .as_array()
+                .expect("required")
+                .contains(&json!(field)),
+            "Node.{field} must stay optional"
+        );
+        assert_eq!(
+            node["properties"][field]["oneOf"],
+            json!([{"$ref": format!("#/components/schemas/{schema_name}")}, {"type": "null"}]),
+            "Node.{field}"
         );
     }
 }

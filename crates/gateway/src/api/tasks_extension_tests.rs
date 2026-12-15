@@ -2320,6 +2320,8 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             fleet_root_ca_sha256: None,
             reboot_required: false,
             kernel: None,
+            time: None,
+            dns: None,
             wireguard_peer: None,
             instance_power: Default::default(),
             node: "dev".into(),

@@ -55,7 +55,7 @@ pub(super) async fn configure(body: Bytes) -> Reply {
 }
 
 pub(super) async fn show(Path(node): Path<String>) -> Reply {
-    Ok(data(store::history(&node).await.map_err(storage)?))
+    Ok(data(sync::show(&node).await?))
 }
 
 pub(super) async fn preview(
