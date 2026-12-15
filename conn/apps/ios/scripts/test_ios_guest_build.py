@@ -8,11 +8,13 @@ No live Mac commands, no network, no heavy builds.
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -98,6 +100,8 @@ class GuestHarness:
         self.set_fake("archive_extra_forbidden", "")
         self.set_fake("archive_exe.bin", self.ios_macho)
         self.set_fake("sim_delete_rc", "0")
+        self.set_fake("rescan_rc", "0")
+        self.set_fake("runtimes_before_rescan.json", "")
         self.set_fake("runtimes.json", json.dumps({
             "runtimes": [{
                 "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-0",
@@ -267,8 +271,17 @@ with open(os.environ["FAKE_LOG"], "a") as lg:
     lg.write("xcrun " + " ".join(sys.argv[1:]) + "\\n")
 args = sys.argv[1:]
 if args == ["simctl", "list", "runtimes", "--json"]:
-    sys.stdout.write((f / "runtimes.json").read_text())
+    pre = (f / "runtimes_before_rescan.json").read_text()
+    if pre and not (f / "rescan_done").exists():
+        sys.stdout.write(pre)
+    else:
+        sys.stdout.write((f / "runtimes.json").read_text())
     sys.exit(0)
+if args == ["simctl", "runtime", "rescan"]:
+    rc = int((f / "rescan_rc").read_text().strip())
+    if rc == 0:
+        (f / "rescan_done").write_text("1")
+    sys.exit(rc)
 if args == ["simctl", "list", "devicetypes", "--json"]:
     sys.stdout.write((f / "devicetypes.json").read_text())
     sys.exit(0)
@@ -557,6 +570,132 @@ class TestIosGuestBuild(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertEqual(res["error_code"], "release_build_invalid")
+
+    def test_guest_script_is_python_3_9_compatible(self) -> None:
+        src = (Path(__file__).resolve().parent / "ios_guest_build.py").read_text(encoding="utf-8")
+        tree = ast.parse(src, feature_version=(3, 9))
+        # Ensure zero PEP 604 `X | Y` union expressions remain anywhere in guest script annotations
+        for node in ast.walk(tree):
+            self.assertFalse(isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr))
+
+    def test_accepts_validated_homebrew_cellar_xcodegen_symlink_and_rejects_arbitrary_links(self) -> None:
+        h = self.make_harness()
+        brew = h.root / "homebrew"
+        cellar_bin = brew / "Cellar" / "xcodegen" / "2.49.1" / "bin"
+        brew_bin = brew / "bin"
+        cellar_bin.mkdir(mode=0o755, parents=True)
+        brew_bin.mkdir(mode=0o755, parents=True)
+        real_xg = cellar_bin / "xcodegen"
+        shutil.copyfile(h.bin_dir / "xcodegen", real_xg)
+        os.chmod(real_xg, 0o755)
+        link_xg = brew_bin / "xcodegen"
+        link_xg.symlink_to("../Cellar/xcodegen/2.49.1/bin/xcodegen")
+
+        rt_brew = G.GuestRuntime(
+            platform="darwin",
+            home=h.home,
+            xcodebuild_bin=h.bin_dir / "xcodebuild",
+            xcrun_bin=h.bin_dir / "xcrun",
+            ditto_bin=h.bin_dir / "ditto",
+            sysctl_bin=h.bin_dir / "sysctl",
+            hostname_bin=h.bin_dir / "hostname",
+            bash_bin=Path("/bin/bash"),
+            xcodegen_candidates=(link_xg,),
+            extra_env={"FAKE_DIR": str(h.fake_dir), "FAKE_LOG": str(h.log_path)},
+        )
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=rt_brew,
+        )
+        self.assertEqual(code, 0, res)
+
+        # Arbitrary symlink escaping Homebrew prefix -> refused (`tool_unsafe`)
+        evil_bin = h.root / "evil-xcodegen"
+        shutil.copyfile(real_xg, evil_bin)
+        os.chmod(evil_bin, 0o755)
+        link_xg.unlink()
+        link_xg.symlink_to(evil_bin)
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=rt_brew,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error_code"], "tool_unsafe")
+
+        # Symlink to wrong formula under Cellar -> refused (`tool_unsafe`)
+        other_bin = brew / "Cellar" / "other" / "1.0" / "bin"
+        other_bin.mkdir(mode=0o755, parents=True)
+        shutil.copyfile(real_xg, other_bin / "xcodegen")
+        os.chmod(other_bin / "xcodegen", 0o755)
+        link_xg.unlink()
+        link_xg.symlink_to("../Cellar/other/1.0/bin/xcodegen")
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=rt_brew,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error_code"], "tool_unsafe")
+
+        # Group/world-writable Cellar binary -> refused (`tool_unsafe`)
+        link_xg.unlink()
+        link_xg.symlink_to("../Cellar/xcodegen/2.49.1/bin/xcodegen")
+        os.chmod(real_xg, 0o777)
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=rt_brew,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error_code"], "tool_unsafe")
+
+    def test_guest_simctl_runtime_rescan_recovers_once_and_fails_closed_when_still_absent(self) -> None:
+        h = self.make_harness()
+        # First list runtimes returns empty (fresh VM clone); single rescan makes runtime visible
+        h.set_fake("runtimes_before_rescan.json", json.dumps({"runtimes": []}))
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=h.runtime(),
+        )
+        self.assertEqual(code, 0, res)
+        self.assertTrue(res["simulator_runtime_rescanned"])
+        self.assertEqual(h.read_log().count("xcrun simctl runtime rescan"), 1)
+
+        # Still empty after rescan -> fail closed (`simulator_unavailable`), never loops
+        h.reset_fakes()
+        h.log_path.write_text("", encoding="utf-8")
+        (h.fake_dir / "rescan_done").unlink(missing_ok=True)
+        h.set_fake("runtimes_before_rescan.json", json.dumps({"runtimes": []}))
+        h.set_fake("runtimes.json", json.dumps({"runtimes": []}))
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=h.runtime(),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error_code"], "simulator_unavailable")
+        self.assertEqual(h.read_log().count("xcrun simctl runtime rescan"), 1)
 
 
 if __name__ == "__main__":

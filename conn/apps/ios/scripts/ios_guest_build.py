@@ -3,12 +3,14 @@
 
 Executes ONLY inside a disposable VMPal clone of stopped `nick-vm` (refuses to run on
 physical signing host `nick`). Designed to be embedded directly into the Technician
-(`crates/agent/src/macos/polar_release.rs`) and run under `/usr/local/bin/python3 -I`
-with stdlib only (no PyYAML or third-party dependencies).
+(`crates/agent/src/macos/polar_release.rs`) and run under `/usr/bin/python3 -I`
+(macOS system Python 3.9.6+ in the guest) with stdlib only (no PyYAML or third-party
+dependencies). Physical `nick` host invocations of `ios_release.py` continue to use
+`/usr/local/bin/python3 -I`.
 
 Callable interface (invoked inside the guest via `vmpal exec`):
 
-    /usr/local/bin/python3 -I polar-build.py \\
+    /usr/bin/python3 -I polar-build.py \\
         --orbit-archive polar-orbit.tar.gz \\
         --designkit-archive polar-design-kit.tar.gz \\
         --build-number <positive-decimal-int> \\
@@ -45,7 +47,7 @@ import struct
 import subprocess
 import sys
 import tarfile
-from typing import Any
+from typing import Any, Dict, List, Optional, Tuple
 
 SCHEMA_GUEST_REPORT = "conn-ios-guest-build-report/1"
 BUNDLE_NAME = "Conn.app"
@@ -58,6 +60,7 @@ FORBIDDEN_SIGNING_HOST = "nick"
 SAFE_HOME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 BUILD_INT_RE = re.compile(r"^[1-9][0-9]*$")
 VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$")
+BREW_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9A-Za-z._-]+)*$")
 
 # Thin arm64 iOS Mach-O constants
 MH_MAGIC_64 = 0xFEEDFACF
@@ -101,8 +104,8 @@ class GuestRuntime:
     sysctl_bin: Path
     hostname_bin: Path
     bash_bin: Path
-    xcodegen_candidates: tuple[Path, ...] = XCODEGEN_CANDIDATES
-    extra_env: dict[str, str] = field(default_factory=dict)
+    xcodegen_candidates: Tuple[Path, ...] = XCODEGEN_CANDIDATES
+    extra_env: Dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def live(cls) -> GuestRuntime:
@@ -120,11 +123,11 @@ class GuestRuntime:
             bash_bin=Path("/bin/bash"),
         )
 
-    def tool_env(self, *, tmpdir: Path, cargo_target_dir: Path | None = None) -> dict[str, str]:
+    def tool_env(self, *, tmpdir: Path, cargo_target_dir: Optional[Path] = None) -> Dict[str, str]:
         cargo_bin = self.home / ".cargo" / "bin"
         path_parts = [str(cargo_bin)] if cargo_bin.is_dir() else []
         path_parts.append(SYSTEM_PATH)
-        env: dict[str, str] = {
+        env: Dict[str, str] = {
             "PATH": ":".join(path_parts),
             "HOME": str(self.home),
             "USER": os.environ.get("USER", ""),
@@ -143,14 +146,14 @@ class GuestRuntime:
 
 
 def run_cmd(
-    cmd: list[str],
+    cmd: List[str],
     rt: GuestRuntime,
     *,
-    cwd: Path | None = None,
+    cwd: Optional[Path] = None,
     tmpdir: Path,
-    cargo_target_dir: Path | None = None,
+    cargo_target_dir: Optional[Path] = None,
     timeout: int = TOOL_TIMEOUT_QUICK,
-) -> subprocess.CompletedProcess[bytes]:
+) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
             cmd,
@@ -174,10 +177,74 @@ def _validate_home_rel_name(name: str, label: str) -> Path:
     return Path(name)
 
 
+def _validate_xcodegen_candidate(cand: Path) -> Optional[Path]:
+    """Validate a fixed xcodegen install path.
+
+    Accepts either a non-writable regular executable directly at `cand` OR a Homebrew
+    symlink `<prefix>/bin/xcodegen` resolving strictly to
+    `<prefix>/Cellar/xcodegen/<version>/bin/xcodegen` (regular executable, no group/other
+    write bits on the binary or its Cellar path). Arbitrary symlinks are refused.
+    """
+    try:
+        lstat = os.lstat(cand)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+
+    if not stat.S_ISLNK(lstat.st_mode):
+        if not stat.S_ISREG(lstat.st_mode) or not os.access(cand, os.X_OK):
+            return None
+        if (lstat.st_mode & 0o022) != 0:
+            raise GuestBuildError("tool_unsafe", "xcodegen binary is writable by group or others")
+        return cand
+
+    # Symlink: permit ONLY validated Homebrew Cellar version bin under the same prefix.
+    if cand.parent.name != "bin" or cand.name != "xcodegen":
+        raise GuestBuildError("tool_unsafe", "refusing unexpected xcodegen symlink path")
+    prefix = cand.parent.parent.resolve()
+    try:
+        resolved = cand.resolve(strict=True)
+    except OSError:
+        raise GuestBuildError("tool_unsafe", "xcodegen symlink target does not exist")
+    try:
+        rel = resolved.relative_to(prefix)
+    except ValueError:
+        raise GuestBuildError("tool_unsafe", "refusing xcodegen symlink escaping Homebrew prefix")
+
+    # Exact layout: Cellar/xcodegen/<version>/bin/xcodegen
+    if (
+        len(rel.parts) != 5
+        or rel.parts[0] != "Cellar"
+        or rel.parts[1] != "xcodegen"
+        or not BREW_VERSION_RE.match(rel.parts[2])
+        or rel.parts[3] != "bin"
+        or rel.parts[4] != "xcodegen"
+    ):
+        raise GuestBuildError("tool_unsafe", "refusing xcodegen symlink outside validated Cellar/xcodegen/<ver>/bin/xcodegen")
+
+    cur = prefix
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        dst = os.lstat(cur)
+        if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+            raise GuestBuildError("tool_unsafe", "xcodegen Cellar path contains unexpected symlink")
+        if (dst.st_mode & 0o022) != 0:
+            raise GuestBuildError("tool_unsafe", "xcodegen Cellar directory is writable by group or others")
+
+    tst = os.lstat(resolved)
+    if stat.S_ISLNK(tst.st_mode) or not stat.S_ISREG(tst.st_mode) or not os.access(resolved, os.X_OK):
+        raise GuestBuildError("tool_unsafe", "xcodegen Cellar target is not a regular executable")
+    if (tst.st_mode & 0o022) != 0:
+        raise GuestBuildError("tool_unsafe", "xcodegen Cellar binary is writable by group or others")
+    return resolved
+
+
 def _find_xcodegen(rt: GuestRuntime) -> Path:
     for cand in rt.xcodegen_candidates:
-        if cand.is_file() and not cand.is_symlink() and os.access(cand, os.X_OK):
-            return cand
+        validated = _validate_xcodegen_candidate(cand)
+        if validated is not None:
+            return validated
     raise GuestBuildError("tool_unavailable", "xcodegen binary not found at fixed guest paths")
 
 
@@ -246,7 +313,7 @@ class ProjectSpecInfo:
     designkit_rel: str
 
 
-def parse_and_verify_project_yml(ios_dir: Path, repo_root: Path, expected_version: str | None) -> ProjectSpecInfo:
+def parse_and_verify_project_yml(ios_dir: Path, repo_root: Path, expected_version: Optional[str]) -> ProjectSpecInfo:
     """Stdlib-only validation of project.yml (no PyYAML required in guest)."""
     spec_path = ios_dir / "project.yml"
     if spec_path.is_symlink() or not spec_path.is_file():
@@ -313,28 +380,22 @@ def verify_generated_pbxproj(ios_dir: Path, expected_designkit_rel: str) -> None
         raise GuestBuildError("project_invalid", "generated Conn.xcodeproj DesignKit reference disagrees with project.yml")
 
 
-def _parse_version_tuple(raw: str) -> tuple[int, ...]:
+def _parse_version_tuple(raw: str) -> Tuple[int, ...]:
     parts = [int(p) for p in raw.split(".") if p.isdigit()]
     return tuple(parts) if parts else (0,)
 
 
-def select_simulator_target(deployment_target: str, rt: GuestRuntime, tmpdir: Path) -> tuple[str, str]:
-    """Select an available iOS simulator runtime >= deployment_target and an iPhone device type."""
+def _find_matching_ios_runtime(deployment_target: str, rt: GuestRuntime, tmpdir: Path) -> Optional[str]:
     rt_res = run_cmd([str(rt.xcrun_bin), "simctl", "list", "runtimes", "--json"], rt, tmpdir=tmpdir)
     if rt_res.returncode != 0:
         raise GuestBuildError("simctl_failed", "xcrun simctl list runtimes failed")
-    dt_res = run_cmd([str(rt.xcrun_bin), "simctl", "list", "devicetypes", "--json"], rt, tmpdir=tmpdir)
-    if dt_res.returncode != 0:
-        raise GuestBuildError("simctl_failed", "xcrun simctl list devicetypes failed")
-
     try:
         runtimes = json.loads(rt_res.stdout.decode("utf-8")).get("runtimes", [])
-        devicetypes = json.loads(dt_res.stdout.decode("utf-8")).get("devicetypes", [])
     except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
-        raise GuestBuildError("simctl_failed", "simctl returned malformed JSON")
+        raise GuestBuildError("simctl_failed", "simctl list runtimes returned malformed JSON")
 
     min_ver = _parse_version_tuple(deployment_target)
-    ios_runtimes: list[tuple[tuple[int, ...], str]] = []
+    ios_runtimes: List[Tuple[Tuple[int, ...], str]] = []
     for item in runtimes:
         if not isinstance(item, dict):
             continue
@@ -349,11 +410,41 @@ def select_simulator_target(deployment_target: str, rt: GuestRuntime, tmpdir: Pa
         if vt >= min_ver:
             ios_runtimes.append((vt, ident))
     if not ios_runtimes:
-        raise GuestBuildError("simulator_unavailable", f"no available iOS simulator runtime >= {deployment_target}")
+        return None
     ios_runtimes.sort(key=lambda pair: pair[0], reverse=True)
-    runtime_id = ios_runtimes[0][1]
+    return ios_runtimes[0][1]
 
-    iphone_types: list[tuple[int, str]] = []
+
+def select_simulator_target(deployment_target: str, rt: GuestRuntime, tmpdir: Path) -> Tuple[str, str, bool]:
+    """Select an available iOS simulator runtime >= deployment_target and an iPhone device type.
+
+    On a freshly cloned disposable `nick-vm` guest, CoreSimulator may not have registered
+    pre-installed local runtime disk images yet. Perform at most one guest-only local
+    `xcrun simctl runtime rescan` (never downloads) before failing closed.
+    """
+    rescanned = False
+    runtime_id = _find_matching_ios_runtime(deployment_target, rt, tmpdir)
+    if runtime_id is None:
+        rescan = run_cmd([str(rt.xcrun_bin), "simctl", "runtime", "rescan"], rt, tmpdir=tmpdir)
+        if rescan.returncode != 0:
+            raise GuestBuildError(
+                "simulator_unavailable",
+                f"no available iOS simulator runtime >= {deployment_target} and simctl runtime rescan failed",
+            )
+        rescanned = True
+        runtime_id = _find_matching_ios_runtime(deployment_target, rt, tmpdir)
+    if runtime_id is None:
+        raise GuestBuildError("simulator_unavailable", f"no available iOS simulator runtime >= {deployment_target}")
+
+    dt_res = run_cmd([str(rt.xcrun_bin), "simctl", "list", "devicetypes", "--json"], rt, tmpdir=tmpdir)
+    if dt_res.returncode != 0:
+        raise GuestBuildError("simctl_failed", "xcrun simctl list devicetypes failed")
+    try:
+        devicetypes = json.loads(dt_res.stdout.decode("utf-8")).get("devicetypes", [])
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+        raise GuestBuildError("simctl_failed", "simctl list devicetypes returned malformed JSON")
+
+    iphone_types: List[Tuple[int, str]] = []
     for item in devicetypes:
         if not isinstance(item, dict):
             continue
@@ -367,13 +458,13 @@ def select_simulator_target(deployment_target: str, rt: GuestRuntime, tmpdir: Pa
     if not iphone_types:
         raise GuestBuildError("simulator_unavailable", "no available iPhone simulator device type found")
     iphone_types.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
-    return iphone_types[0][1], runtime_id
+    return iphone_types[0][1], runtime_id, rescanned
 
 
 def verify_xcresult_tests(
     summary_raw: bytes,
     nodes_raw: bytes,
-) -> dict[str, Any]:
+) -> Dict[str, Any]:
     """Strictly verify full Conn scheme simulator test results (ConnTests + ConnUITests)."""
     try:
         summary = json.loads(summary_raw.decode("utf-8"))
@@ -410,9 +501,9 @@ def verify_xcresult_tests(
     # Walk testNodes tree to verify per-bundle pass/fail/skip invariants:
     # - ConnTests: must run with passed > 0, failed == 0, skipped == 0
     # - ConnUITests: must run with passed > 0, failed == 0 (fixture-gated XCTSkip allowed)
-    bundle_counts: dict[str, dict[str, int]] = {}
+    bundle_counts: Dict[str, Dict[str, int]] = {}
 
-    def count_cases(node: Any, counts: dict[str, int]) -> None:
+    def count_cases(node: Any, counts: Dict[str, int]) -> None:
         if not isinstance(node, dict):
             return
         ntype = node.get("nodeType")
@@ -528,10 +619,10 @@ def execute_guest_build(
     build_number: str,
     output_zip_name: str,
     work_dir_name: str,
-    expected_marketing_version: str | None = None,
-    output_report_name: str | None = None,
-    rt: GuestRuntime | None = None,
-) -> tuple[int, dict[str, Any]]:
+    expected_marketing_version: Optional[str] = None,
+    output_report_name: Optional[str] = None,
+    rt: Optional[GuestRuntime] = None,
+) -> Tuple[int, Dict[str, Any]]:
     old_umask = os.umask(0o077)
     try:
         runtime = rt if rt is not None else GuestRuntime.live()
@@ -563,10 +654,10 @@ def _execute_guest_build_inner(
     build_number: str,
     output_zip_name: str,
     work_dir_name: str,
-    expected_marketing_version: str | None,
-    output_report_name: str | None,
+    expected_marketing_version: Optional[str],
+    output_report_name: Optional[str],
     rt: GuestRuntime,
-) -> tuple[int, dict[str, Any]]:
+) -> Tuple[int, Dict[str, Any]]:
     if not BUILD_INT_RE.match(build_number):
         raise GuestBuildError("invalid_arguments", "--build-number must be a positive base-10 integer")
     if expected_marketing_version is not None and not VERSION_RE.match(expected_marketing_version):
@@ -645,7 +736,7 @@ def _execute_guest_build_inner(
         raise GuestBuildError("build_core_failed", "build-core.sh failed to produce ConnCore.xcframework")
 
     # 4. Create disposable iOS simulator, run full Conn scheme tests offscreen, always delete simulator
-    dev_type, runtime_id = select_simulator_target(spec.deployment_target, rt, tmpdir)
+    dev_type, runtime_id, simulator_runtime_rescanned = select_simulator_target(spec.deployment_target, rt, tmpdir)
     sim_name = f"ConnPolarBuild-{build_number}-{os.getpid()}"
     create_res = run_cmd([str(rt.xcrun_bin), "simctl", "create", sim_name, dev_type, runtime_id], rt, tmpdir=tmpdir)
     sim_udid = create_res.stdout.decode("utf-8", "replace").strip().splitlines()[0] if create_res.returncode == 0 and create_res.stdout.strip() else ""
@@ -781,6 +872,7 @@ def _execute_guest_build_inner(
         "deployment_target": spec.deployment_target,
         "output_zip": out_zip_rel.name,
         "simulator_deleted": True,
+        "simulator_runtime_rescanned": simulator_runtime_rescanned,
         "tests": test_report,
     }
     if report_rel is not None:
@@ -809,7 +901,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     try:
         args = parser.parse_args(argv)

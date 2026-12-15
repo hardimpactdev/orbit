@@ -492,12 +492,23 @@ class OfflineHarness:
         name: str = "Polar",
         boot_state: str = "booted",
         dev_mode: int = 1,
-        device_type: str = "iPhone",
-        reality: str = "physical",
+        product_family: str | None = "iPhone",
+        fidelity: str | None = "physical",
+        os_platform: str | None = "iOS",
+        extra_hardware: dict[str, object] | None = None,
         pairing_state: str = "paired",
         transport_type: str = "localNetwork",
         conn_state: str = "disconnected",
     ) -> dict[str, object]:
+        hw: dict[str, object] = {"udid": udid}
+        if product_family is not None:
+            hw["productFamily"] = product_family
+        if fidelity is not None:
+            hw["fidelity"] = fidelity
+        if os_platform is not None:
+            hw["osPlatform"] = os_platform
+        if extra_hardware:
+            hw.update(extra_hardware)
         return {
             "identifier": identifier,
             "properties": {
@@ -506,11 +517,7 @@ class OfflineHarness:
                     "bootState": boot_state,
                     "developerModeStatus": {"enabled": {"mode": dev_mode}},
                 },
-                "hardware": {
-                    "udid": udid,
-                    "deviceType": device_type,
-                    "reality": reality,
-                },
+                "hardware": hw,
                 "connection": {
                     "pairingState": pairing_state,
                     "transportType": transport_type,
@@ -1356,6 +1363,32 @@ class TestIosPolarRelease(unittest.TestCase):
         h.set_devices([h.make_device(dev_mode=0)])
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(res["error_code"], "polar_unavailable")
+
+        # Wrong device family, non-physical fidelity, wrong osPlatform, missing required fields,
+        # and mixed conflicting legacy/new hardware fields -> all refused (`polar_mismatch`)
+        bad_hardware_cases = [
+            h.make_device(product_family="iPad"),
+            h.make_device(product_family="Apple Watch"),
+            h.make_device(fidelity="virtual"),
+            h.make_device(os_platform="watchOS"),
+            h.make_device(os_platform="macOS"),
+            # Legacy-only shape missing exact non-deprecated fields
+            h.make_device(
+                product_family=None,
+                fidelity=None,
+                os_platform=None,
+                extra_hardware={"deviceType": "iPhone", "reality": "physical", "platform": "iOS"},
+            ),
+            # Mixed conflicting legacy + new values
+            h.make_device(extra_hardware={"deviceType": "iPad"}),
+            h.make_device(extra_hardware={"reality": "virtual"}),
+            h.make_device(extra_hardware={"platform": "macOS"}),
+        ]
+        for bad_dev in bad_hardware_cases:
+            h.set_devices([bad_dev])
+            _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
+            self.assertEqual(res["error_code"], "polar_mismatch", bad_dev)
+            self.assertNotIn("devicectl device install", h.read_log())
 
         # Idle disconnected Polar whose on-demand tunnel fails during info apps -> never installs!
         h.set_devices([h.make_device(conn_state="disconnected")])

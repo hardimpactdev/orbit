@@ -1952,11 +1952,23 @@ def discover_polar_device(
         if not isinstance(enabled, dict) or enabled.get("mode") != 1:
             raise ReleaseError("polar_unavailable", "Polar Developer Mode is not enabled")
 
-    if hw.get("deviceType") != "iPhone" or hw.get("reality") != "physical":
-        raise ReleaseError("polar_mismatch", "pinned device is not a physical iPhone")
-    platform = hw.get("platform")
-    if platform is not None and platform != "iOS":
-        raise ReleaseError("polar_mismatch", "pinned device platform is not iOS")
+    # Real `devicectl list devices --omit-deprecated-fields-in-json` hardware schema:
+    # productFamily="iPhone", fidelity="physical", osPlatform="iOS". Require exact fields
+    # and refuse any conflicting legacy/mixed values if present.
+    if hw.get("udid") != polar_pin.udid:
+        raise ReleaseError("polar_mismatch", "pinned device UDID does not match Polar")
+    if hw.get("productFamily") != "iPhone":
+        raise ReleaseError("polar_mismatch", "pinned device productFamily is not iPhone")
+    if hw.get("fidelity") != "physical":
+        raise ReleaseError("polar_mismatch", "pinned device fidelity is not physical")
+    if hw.get("osPlatform") != "iOS":
+        raise ReleaseError("polar_mismatch", "pinned device osPlatform is not iOS")
+    if "deviceType" in hw and hw.get("deviceType") != "iPhone":
+        raise ReleaseError("polar_mismatch", "pinned device has conflicting deviceType")
+    if "reality" in hw and hw.get("reality") != "physical":
+        raise ReleaseError("polar_mismatch", "pinned device has conflicting reality")
+    if "platform" in hw and hw.get("platform") != "iOS":
+        raise ReleaseError("polar_mismatch", "pinned device has conflicting platform")
 
     if conn.get("pairingState") != "paired":
         raise ReleaseError("polar_unpaired", "Polar is not paired; refusing to pair or prompt")

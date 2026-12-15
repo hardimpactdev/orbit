@@ -4,10 +4,10 @@ This folder owns the two standalone Python 3 stdlib scripts embedded and invoked
 
 | Script | Runs where | Embedded & invoked as |
 | --- | --- | --- |
-| `conn/apps/ios/scripts/ios_release.py` | Physical signing Mac (`nick`) only (`kern.hv_vmm_present == 0`) | `/usr/local/bin/python3 -I <staged>/ios_release.py status` and `release ...` |
-| `conn/apps/ios/scripts/ios_guest_build.py` | Disposable VMPal clone of stopped `nick-vm` only (`kern.hv_vmm_present == 1`, `hostname -s != nick`) | `/usr/local/bin/python3 -I polar-build.py --orbit-archive ...` |
+| `conn/apps/ios/scripts/ios_release.py` | Physical signing Mac (`nick`) only (`kern.hv_vmm_present == 0`) | `/usr/local/bin/python3 -I <staged>/ios_release.py status` and `release ...` (Python 3.14.6) |
+| `conn/apps/ios/scripts/ios_guest_build.py` | Disposable VMPal clone of stopped `nick-vm` only (`kern.hv_vmm_present == 1`, `hostname -s != nick`) | `/usr/bin/python3 -I polar-build.py --orbit-archive ...` (macOS guest Python 3.9.6+) |
 
-No untrusted script from a checkout or guest output is ever executed on physical `nick`. Both scripts use only Python 3's standard library (Python 3.14.6 at `/usr/local/bin/python3 -I` on `nick`, zero PyYAML or third-party dependencies) and fixed standard Apple tool paths.
+No untrusted script from a checkout or guest output is ever executed on physical `nick`. Both scripts use only Python 3's standard library (zero PyYAML or third-party dependencies) and fixed standard Apple tool paths (`ios_guest_build.py` stays Python 3.9.6-compatible for the `nick-vm` guest while physical `nick` invokes `ios_release.py` via `/usr/local/bin/python3 -I`).
 
 ## Exact Technician Worker Contract
 
@@ -60,7 +60,7 @@ Redacted JSON stdout (`schema: "conn-ios-polar-release-result/1"`, exit `0`, zer
 Copied into the disposable VMPal clone of stopped `nick-vm` alongside clean `git archive` tarballs of the pinned `hardimpactdev/orbit` commit and approved private `DesignKit` commit (`74bd1a005da9718a6f100479e91149bcc96822c1`, never published or included in Git/CI):
 
 ```sh
-/usr/local/bin/python3 -I polar-build.py \
+/usr/bin/python3 -I polar-build.py \
   --orbit-archive polar-orbit.tar.gz \
   --designkit-archive polar-design-kit.tar.gz \
   --build-number <strictly-increasing-decimal-int> \
@@ -74,9 +74,9 @@ What `ios_guest_build.py` executes inside the guest (all fail closed, no signing
 
 1. Verifies macOS VM guest (`kern.hv_vmm_present == 1`, `hostname -s != nick`) and validates all archive/work filenames are single safe `$HOME`-relative names (rejects path swaps and tar-slip/escaping symlinks).
 2. Extracts `orbit` into `$HOME/<work-dir>/workspace` and `design-kit` into `$HOME/<work-dir>/design-kit`, verifying `project.yml` and sibling `../../../../design-kit/DesignKit/Package.swift`.
-3. Runs `xcodegen generate --spec project.yml` from fixed guest paths (`/opt/homebrew/bin/xcodegen`, `/usr/local/bin/xcodegen`, `/usr/bin/xcodegen`) and checks that generated `Conn.xcodeproj/project.pbxproj` agrees with `project.yml`.
+3. Runs `xcodegen generate --spec project.yml` from fixed guest paths (`/opt/homebrew/bin/xcodegen`, `/usr/local/bin/xcodegen`, `/usr/bin/xcodegen`; permits a Homebrew symlink only when it resolves strictly to `<prefix>/Cellar/xcodegen/<version>/bin/xcodegen` with no group/other write bits, refusing arbitrary links) and checks that generated `Conn.xcodeproj/project.pbxproj` agrees with `project.yml`.
 4. Runs `apps/ios/scripts/ios-bindings.sh --check` and `apps/ios/scripts/build-core.sh` (release `conn-ffi` for `aarch64-apple-ios` and `aarch64-apple-ios-sim` -> `ConnCore.xcframework`) with isolated `CARGO_TARGET_DIR`, `CARGO_INCREMENTAL=0`, `CARGO_BUILD_JOBS=2`.
-5. Creates a dedicated disposable iOS simulator (`xcrun simctl create`), runs full `Conn` scheme simulator tests (`xcodebuild test -scheme Conn -configuration Debug -destination platform=iOS Simulator,id=<udid> CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CURRENT_PROJECT_VERSION=<build>`) offscreen (never opens Simulator.app), verifies `xcrun xcresulttool get test-results summary` and `tests` (`result == "Passed"`, `failedTests == 0`, `ConnTests` `passed > 0` with `0` skips/failures, `ConnUITests` `passed > 0` with `0` failures), and unconditionally shuts down and deletes the simulator in `finally:`.
+5. Selects an available iOS simulator runtime `>= deploymentTarget.iOS` (if a freshly cloned VM reports none on first query, performs at most one local guest-only `xcrun simctl runtime rescan` without downloading anything before failing closed), creates a dedicated disposable iOS simulator (`xcrun simctl create`), runs full `Conn` scheme simulator tests (`xcodebuild test -scheme Conn -configuration Debug -destination platform=iOS Simulator,id=<udid> CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CURRENT_PROJECT_VERSION=<build>`) offscreen (never opens Simulator.app), verifies `xcrun xcresulttool get test-results summary` and `tests` (`result == "Passed"`, `failedTests == 0`, `ConnTests` `passed > 0` with `0` skips/failures, `ConnUITests` `passed > 0` with `0` failures), and unconditionally shuts down and deletes the simulator in `finally:`.
 6. Archives generic iOS Release `Conn.app` (`xcodebuild -scheme Conn -configuration Release -sdk iphoneos -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= CODE_SIGNING_ENTITLEMENTS= PROVISIONING_PROFILE_SPECIFIER= CURRENT_PROJECT_VERSION=<build> archive`), verifies unsigned bundle/Info.plist/thin arm64 iOS Mach-O, and packages `$HOME/<output-zip>` with `/usr/bin/ditto -c -k --keepParent --norsrc --noextattr --noacl`.
 
 Back on physical `nick`, `polar_release.rs` copies `polar-unsigned.zip` out via VMPal, deletes the disposable clone, inspects the ZIP/Info.plist/arm64 Mach-O in Rust without executing guest code, derives hashes outside the guest, constructs `evidence.json` (`conn-ios-unsigned-release-evidence/1`), and privately retains both.
@@ -135,7 +135,7 @@ All local signing material lives under `~/.config/conn-ios-signing/` (`0700`, ow
 
 All `devicectl` calls pass `--omit-deprecated-fields-in-json` alongside `--json-output <tmp>` and `--quiet`:
 
-- `list devices`: validates `identifier == coreDeviceIdentifier`, `properties.hardware.udid == udid`, `properties.hardware.deviceType == "iPhone"`, `properties.hardware.reality == "physical"`, `properties.state.name == "Polar"`, `properties.state.bootState == "booted"`, `properties.state.developerModeStatus.enabled.mode == 1`, and `properties.connection.pairingState == "paired"`. An idle paired Polar over `localNetwork` may report `properties.connection.state` as `"disconnected"` or `"connecting"`; the tool proceeds to the exact pinned `device info apps` read (which wakes CoreDevice's on-demand tunnel) and never installs if that query fails or mismatches.
+- `list devices`: validates `identifier == coreDeviceIdentifier`, `properties.hardware.udid == udid`, `properties.hardware.productFamily == "iPhone"`, `properties.hardware.fidelity == "physical"`, `properties.hardware.osPlatform == "iOS"` (and refuses any conflicting legacy fields if present), `properties.state.name == "Polar"`, `properties.state.bootState == "booted"`, `properties.state.developerModeStatus.enabled.mode == 1`, and `properties.connection.pairingState == "paired"`. An idle paired Polar over `localNetwork` may report `properties.connection.state` as `"disconnected"` or `"connecting"`; the tool proceeds to the exact pinned `device info apps` read (which wakes CoreDevice's on-demand tunnel) and never installs if that query fails or mismatches.
 - `device info apps --device <coreDeviceIdentifier> --bundle-id com.nckrtl.conn.ios`: enforces `result.deviceIdentifier == coreDeviceIdentifier`, `result.matchingBundleIdentifier == "com.nckrtl.conn.ios"`, exactly one matching app entry with `builtByDeveloper == true`, and valid `version` + `bundleVersion` both before and independently after `device install app`.
 - `device install app`: in-place update only. Never uninstalls, never launches the app, never alters phone settings or prompts, never uploads to App Store Connect or TestFlight.
 
