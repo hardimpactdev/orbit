@@ -345,6 +345,11 @@ impl ConnApp {
         }))
     }
 
+    /// Automation-only: the chat items painted from the top of the viewport.
+    pub(crate) fn automation_painted(&self, cx: &App) -> serde_json::Value {
+        self.chat.read(cx).painted_items()
+    }
+
     /// Automation-only: jumps the chat timeline back to the live tail.
     pub(crate) fn automation_scroll_latest(
         &mut self,
