@@ -4807,3 +4807,47 @@ fn test_temp_dir_restores_readonly_fixtures_nofollow_without_touching_external_s
     );
     assert_eq!(fs::read(&precious).unwrap(), b"intact");
 }
+
+#[test]
+fn host_lock_drop_unlocks_immediately_even_when_duplicated_descriptor_survives_drop() {
+    let tmp = TestTempDir::new();
+    let lock_path = host_lock_path(tmp.path());
+
+    // Acquire lock A and retain a duplicated fd pointing to the same open file description,
+    // deterministically modeling a concurrent `fork()` child holding an `O_CLOEXEC` fd before
+    // `execve()` completes.
+    let lock_a = acquire_local_host_lock(&lock_path, false).unwrap();
+    let inherited_dup = lock_a.duplicate_fd_for_test().unwrap();
+
+    // While lock A is alive, a second acquisition must fail closed (`EWOULDBLOCK`).
+    let contended = acquire_local_host_lock(&lock_path, false).unwrap_err();
+    assert!(
+        contended.contains("already held"),
+        "expected contention while lock A is held, got: {contended}"
+    );
+
+    // Dropping lock A must explicitly release the advisory lock on its open file description
+    // immediately even though `inherited_dup` is still open.
+    drop(lock_a);
+    let lock_b = acquire_local_host_lock(&lock_path, false)
+        .expect("lock B must acquire immediately after lock A drops despite surviving dup fd");
+
+    // Lock B now owns its own distinct open file description: a third acquisition is excluded,
+    // and closing the stale duplicate from lock A cannot release lock B.
+    assert!(acquire_local_host_lock(&lock_path, false).is_err());
+    drop(inherited_dup);
+    assert!(acquire_local_host_lock(&lock_path, false).is_err());
+
+    // Repeated immediate handoff under a retained duplicate also succeeds every time.
+    drop(lock_b);
+    for _ in 0..32 {
+        let held = acquire_local_host_lock(&lock_path, false).unwrap();
+        let dup = held.duplicate_fd_for_test().unwrap();
+        assert!(acquire_local_host_lock(&lock_path, false).is_err());
+        drop(held);
+        let next = acquire_local_host_lock(&lock_path, false).unwrap();
+        drop(dup);
+        assert!(acquire_local_host_lock(&lock_path, false).is_err());
+        drop(next);
+    }
+}
