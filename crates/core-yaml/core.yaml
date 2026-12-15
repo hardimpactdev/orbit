@@ -17,6 +17,14 @@ packages:
         version: "8.5.13"
         url: https://github.com/hardimpactdev/orbit-omega/releases/download/static-php-8.5.13-92bbfbb4cb2b/static-php-8.5.13-92bbfbb4cb2b-linux-x86_64.tar.gz
         sha256: 2fce2fdae7021d3a441b544e9c9bfec33183ab3db023b2564e4d7d34006faa57
+  # Development web service only. GitHub release asset 733124248.
+  php-data-bridge:
+    proofs: [app-roles, php-runtime]
+    version: "0.3.1"
+    artifacts:
+      PHP_DATA_BRIDGE:
+        url: https://github.com/nckrtl/php-data-bridge/releases/download/v0.3.1/php-data-bridge.tar.gz
+        sha256: f13fa9716a769e6098dc717613cc8c8a2d12187f7792c5d2b7d2afa084fa99c4
   # Official Bun releases, one per pinned minor. A node installs only the minors its Instances select, under bun/<patch>.
   # The baseline build runs on x86-64 CPUs without AVX2, such as older KVM CPU models; its digest is upstream's SHASUMS256.
   bun:

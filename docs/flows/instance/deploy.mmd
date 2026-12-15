@@ -57,6 +57,7 @@ sequenceDiagram
     Note over A: Start, fetch, probe<br/>Incus running · mirror · workspace
     %%> What it does:
     %%> - `start`: starts the Incus container if stopped
+    %%> - Apply the same development PHP settings as create before setup and reconcile the verified bridge when starting the classic web unit, including an unchanged revision.
     %%> - `fetch`: fetches the branch into the node's mirror; verifies `commit` is on the branch's first-parent chain (`deployment.commit_not_on_branch`)
     %%> - `probe`: refuses tracked changes (`deployment.checkout_dirty`), a wrong or diverged branch (`deployment.branch_diverged`), or a commit older than `HEAD` (`deployment.commit_behind_checkout`)
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress

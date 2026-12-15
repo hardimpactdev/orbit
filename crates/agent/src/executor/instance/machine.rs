@@ -1081,19 +1081,16 @@ impl Machine for Container<'_> {
             if self.seed_archive.is_some() {
                 own_seed_workspace(|argv| incus::exec(&self.project, &self.name, 120, argv))?;
             }
-            instances::converge_vp_home(&self.ctx.roles.prefix, &self.project, &self.name)?;
-            if !instances::in_container() {
-                instances::prepare_pkg_cache(&self.project, &self.name);
-            }
-            Ok(())
         } else {
             super::power::ensure_awake(self.ctx, self.id, None)?;
-            instances::converge_vp_home(&self.ctx.roles.prefix, &self.project, &self.name)?;
-            if !instances::in_container() {
-                instances::prepare_pkg_cache(&self.project, &self.name);
-            }
-            Ok(())
         }
+        instances::converge_vp_home(&self.ctx.roles.prefix, &self.project, &self.name)?;
+        if !instances::in_container() {
+            instances::prepare_pkg_cache(&self.project, &self.name);
+        }
+        // Seed copies may still require a vanished bridge even for CLI setup steps.
+        super::php_bridge::clean_shared(&self.project, &self.name)?;
+        Ok(())
     }
 
     fn address(&mut self) -> Result<String, ActionError> {
@@ -1614,19 +1611,30 @@ if [ "$web_port" -gt 0 ]; then
     fi
 fi
 "#;
-            let changed_flag = if web_unit_changed { "1" } else { "0" };
-            let port_str = web_port.to_string();
-            let mut argv = vec![
-                "bash",
-                "-c",
-                script,
-                "bash",
-                web_unit.as_str(),
-                changed_flag,
-                port_str.as_str(),
-            ];
-            argv.extend(process_units.iter().map(String::as_str));
-            exec(project, name, 120, &argv)?;
+            let start = |bridge_changed: bool| {
+                let changed_flag = if web_unit_changed || bridge_changed {
+                    "1"
+                } else {
+                    "0"
+                };
+                let port_str = web_port.to_string();
+                let mut argv = vec![
+                    "bash",
+                    "-c",
+                    script,
+                    "bash",
+                    web_unit.as_str(),
+                    changed_flag,
+                    port_str.as_str(),
+                ];
+                argv.extend(process_units.iter().map(String::as_str));
+                exec(project, name, 120, &argv).map(drop)
+            };
+            if let Some(web) = &self.web {
+                super::php_bridge::start(&s.prefix, project, name, web, start)?;
+            } else {
+                start(false)?;
+            }
         }
 
         self.units.clone_from(&units);

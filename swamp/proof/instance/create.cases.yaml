@@ -640,3 +640,39 @@ cases:
             json:
               - {path: data.previous_default, equals: true}
               - {path: data.default, equals: false}
+
+  - id: php-data-bridge-development-web-only
+    batch: service-fleet
+    covers: [main, php-runtime]
+    timeout: 1200
+    summary: A new development web service loads the bridge, CLI stays clean and a same-revision deploy restores a missing archive.
+    setup:
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+    act:
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            mkdir -p /srv/workspace/public
+            cd /srv/workspace/public
+            echo '<?php echo PHP_SAPI, " ", defined("PHP_DATA_BRIDGE_VERSION") ? PHP_DATA_BRIDGE_VERSION : "off";' > bridge-test.php
+            test "$(php bridge-test.php)" = "cli off"
+            test "$(curl --noproxy '*' -fsS http://127.0.0.1:8080/bridge-test.php)" = "frankenphp 0.3.1"
+            rm /etc/orbit/php-data-bridge/*.tar.gz
+            test "$(curl --noproxy '*' -fsS http://127.0.0.1:8080/bridge-test.php)" = "frankenphp off"
+            rm bridge-test.php
+      - api:
+          method: POST
+          path: "instances/${inst.id}/deploy"
+          body: {}
+          operation_seconds: 300
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            cd /srv/workspace/public
+            echo '<?php echo PHP_DATA_BRIDGE_VERSION;' > bridge-test.php
+            test "$(curl --noproxy '*' -fsS http://127.0.0.1:8080/bridge-test.php)" = 0.3.1
