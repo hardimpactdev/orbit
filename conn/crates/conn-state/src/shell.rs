@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+use crate::sidebar_rows::has_unseen_completion;
 use crate::thread::parse_iso8601_epoch_ms;
 use crate::timeline::format_subagent_display_title;
 
@@ -12,6 +13,7 @@ use conn_contract::{
     OrchestrationV2OlderSettledThreads as OlderSettledSnapshot,
     OrchestrationV2OlderSettledThreadsPage as OlderSettledPage,
     OrchestrationV2PendingRuntimeRequestSummaryKind as PendingRequestKind,
+    OrchestrationV2ProviderGoalStatus as GoalStatus,
     OrchestrationV2ShellStreamItem as ShellStreamItem,
     OrchestrationV2ShellStreamItemThreadRemovedLocation as ThreadLocation,
     OrchestrationV2ShellThreadStatus as ShellThreadStatus,
@@ -36,6 +38,57 @@ pub enum ThreadActivity {
     Working,
     NeedsAttention,
     Failed,
+}
+
+/// What a thread asks of the user, each source kept apart (`AuthRefresh` never counts).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadAttention {
+    /// The thread's own pending approval: any runtime request but a question or an auth refresh.
+    pub approval: bool,
+    /// The thread's own pending question (`user_input`), blocking or asked by message.
+    pub question: bool,
+    /// Guest messages waiting for the user (`pendingGuestMessageCount`).
+    pub guest_messages: i64,
+    /// What a subagent, side chat or delegated task of the thread asks, rolled up.
+    pub subagent_request: Option<PendingSubagentRequest>,
+}
+
+impl ThreadAttention {
+    /// Whether anything waits on the user.
+    #[must_use]
+    pub fn is_needed(&self) -> bool {
+        self.approval || self.question || self.guest_messages > 0 || self.subagent_request.is_some()
+    }
+}
+
+/// A thread's indicators read independently, so no higher-priority one hides another: a running
+/// thread that asks for an approval still reports running work and its goal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadStatusSummary {
+    /// Whether the thread runs work ([`thread_running_work`]), whatever it asks of the user.
+    pub running: bool,
+    /// What the thread waits on the user for.
+    pub attention: ThreadAttention,
+    /// The status of the thread's goal (`thread.goal`), when one is set.
+    pub goal: Option<GoalStatus>,
+    /// A completion the user has not seen yet (`hasUnseenCompletion`).
+    pub unread: bool,
+}
+
+/// Whether `thread` runs work: the `Working` branch of [`ShellState::activity`] without its
+/// attention checks. Pending requests, guest messages and subagent requests do not hide a run,
+/// and background work that parks the thread at idle (`parks_at_idle`) is not running work.
+#[must_use]
+pub fn thread_running_work(thread: &ThreadShell) -> bool {
+    matches!(thread.activity_run_status, Some(Some(_)))
+        || matches!(
+            thread.status,
+            ShellThreadStatus::Preparing
+                | ShellThreadStatus::Queued
+                | ShellThreadStatus::Starting
+                | ShellThreadStatus::Running
+                | ShellThreadStatus::Waiting
+        )
 }
 
 /// Rows per page of older settled threads (`OLDER_SETTLED_PAGE_SIZE`).
@@ -1581,6 +1634,29 @@ impl ShellState {
             return ThreadActivity::NeedsAttention;
         }
         thread_activity(thread)
+    }
+
+    /// Running work, user attention, goal and unread completion for `thread_id`, each read on
+    /// its own. `None` when the shell does not know the thread.
+    #[must_use]
+    pub fn thread_status(&self, thread_id: &str) -> Option<ThreadStatusSummary> {
+        let thread = self.find_thread(thread_id)?;
+        let request = request_kind(thread);
+        Some(ThreadStatusSummary {
+            running: thread_running_work(thread),
+            attention: ThreadAttention {
+                approval: request.is_some_and(|kind| kind != PendingRequestKind::UserInput),
+                question: request == Some(PendingRequestKind::UserInput),
+                guest_messages: thread.pending_guest_message_count.unwrap_or(0).max(0),
+                subagent_request: self.subagent_request(thread_id),
+            },
+            goal: thread
+                .goal
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(|goal| goal.status),
+            unread: has_unseen_completion(thread),
+        })
     }
 
     fn advance_sequence(&mut self, seq: i64) {

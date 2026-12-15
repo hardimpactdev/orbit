@@ -451,6 +451,8 @@
               "api/task/update",
               "api/task/destroy",
               "api/task/start",
+              "api/task/turn",
+              "api/task/finish",
               "api/task/cancel",
               "api/task/complete",
               "api/task/agent-list",

@@ -13,7 +13,7 @@ use conn_contract::{
     OrchestrationV2ThreadStreamItem,
 };
 use conn_state::providers::ServerConfigState;
-use conn_state::{ShellState, ThreadActivity, ThreadState};
+use conn_state::{ShellState, ThreadState, thread_running_work};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::warn;
@@ -1879,7 +1879,9 @@ impl PumpState {
                 guard.insert(
                     thread.id.clone(),
                     ThreadRunMeta {
-                        working: self.shell.activity(&thread.id) == ThreadActivity::Working,
+                        // Running work stays visible while the thread asks for something, so a
+                        // send queues or steers instead of starting a new run.
+                        working: thread_running_work(thread),
                         active_run_id: thread.active_run_id.clone(),
                     },
                 );

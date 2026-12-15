@@ -43,7 +43,7 @@ use laravel::{
 use orbit_extension::{Api, Caller, Extension, Host, HostResult, Refusal, Registry};
 use serde_json::{Map, Value, json};
 
-pub use model::{AgentScope, AttentionReason, TaskOrchestration};
+pub use model::{AgentScope, AttentionReason, TaskMode, TaskOrchestration};
 
 const SLUG: &str = "tasks";
 
@@ -80,6 +80,8 @@ impl Extension for Tasks {
         route.patch("task:update", "/tasks/{task}", update_route);
         route.delete("task:destroy", "/tasks/{task}", destroy_route);
         route.post("task:start", "/tasks/{task}/start", start_route);
+        route.post("task:turn", "/tasks/{task}/turns", turn_route);
+        route.post("task:finish", "/tasks/{task}/finish", finish_route);
         route.post("task:cancel", "/tasks/{task}/cancel", cancel_route);
         route.post("task:complete", "/tasks/{task}/complete", complete_route);
         route.get("model-price:list", "/model-prices", pricing::list);
@@ -109,7 +111,7 @@ impl Extension for Tasks {
                 .map_err(database_error)?
                 .into();
             if host.extension_enabled(SLUG).await? {
-                workflow::reconcile(&*host).await?;
+                workflow::reconcile(&host).await?;
                 // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
                 // whether they wait on.
                 lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;
@@ -404,6 +406,23 @@ async fn start_route(
     .await
 }
 
+async fn turn_route(
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    body: Bytes,
+) -> HostResult<Response> {
+    lifecycle::turn(
+        host.into(),
+        tasks::task_id(&json!(task))?,
+        workflow::InteractiveTurnInput::parse(&body)?,
+    )
+    .await
+}
+
+async fn finish_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostResult<Response> {
+    lifecycle::finish_interactive(host.into(), tasks::task_id(&json!(task))?).await
+}
+
 async fn cancel_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostResult<Response> {
     lifecycle::end(
         host.into(),
@@ -461,6 +480,7 @@ mod tests {
                 issue: None,
                 pr_mode: None,
                 runner: None,
+                mode: None,
                 ready_at: None,
             },
             Utc::now(),
@@ -529,6 +549,7 @@ mod tests {
                 issue: None,
                 pr_mode: None,
                 runner: None,
+                mode: None,
                 ready_at: None,
             },
             Utc::now(),

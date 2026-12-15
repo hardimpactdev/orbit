@@ -88,6 +88,8 @@ pub struct Unit {
     /// When the main process started, in microseconds of `CLOCK_MONOTONIC`
     /// (`ExecMainStartTimestampMonotonic`); 0 when systemd knows none.
     pub started_us: u64,
+    /// Main process ID (`MainPID`), when systemd reports a live main process.
+    pub main_pid: Option<u32>,
 }
 
 /// The monotonic and wall clocks read at one moment, in microseconds. A file's change time is
@@ -291,6 +293,44 @@ pub fn stale(unit: &Unit, paths: &[String], clock: &Clock) -> bool {
         .any(|path| modified_us(path).is_some_and(|changed| clock.monotonic(changed) > started))
 }
 
+/// Whether a running egress proxy unit is stale: its unit file changed or needs reload, or its
+/// running executable does not match the binary `<agent_folder>/current/bin/orbit-agent` resolves
+/// to now. Comparing the actual running binary avoids false drift after a rolled-back agent swap
+/// that flipped `current` away and back while the proxy kept serving the previous binary, and
+/// catches any real binary drift even across clock skew. Falls back to `current` link mtime when
+/// the proxy's `MainPID` or `/proc/<pid>/exe` is unavailable.
+pub fn proxy_stale(
+    unit: &Unit,
+    unit_file: &str,
+    current_link: &str,
+    binary: &str,
+    clock: &Clock,
+) -> bool {
+    proxy_stale_with(unit, unit_file, current_link, binary, clock, |pid| {
+        fs::read_link(format!("/proc/{pid}/exe")).ok()
+    })
+}
+
+pub(crate) fn proxy_stale_with(
+    unit: &Unit,
+    unit_file: &str,
+    current_link: &str,
+    binary: &str,
+    clock: &Clock,
+    read_exe: impl FnOnce(u32) -> Option<std::path::PathBuf>,
+) -> bool {
+    if stale(unit, &[unit_file.to_owned()], clock) {
+        return true;
+    }
+    if let Some(pid) = unit.main_pid
+        && let Some(actual_exe) = read_exe(pid)
+        && let Ok(expected_exe) = fs::canonicalize(binary)
+    {
+        return actual_exe != expected_exe;
+    }
+    stale(unit, &[current_link.to_owned()], clock)
+}
+
 /// A path's modification time in wall-clock microseconds, without following a link.
 fn modified_us(path: &str) -> Option<i128> {
     let meta = fs::symlink_metadata(path).ok()?;
@@ -302,8 +342,7 @@ pub fn read_unit(unit: &str) -> Option<Unit> {
     read_units(&[unit]).remove(unit)
 }
 
-const SHOW: &str =
-    "--property=Id,UnitFileState,ActiveState,NeedDaemonReload,ExecMainStartTimestampMonotonic";
+const SHOW: &str = "--property=Id,UnitFileState,ActiveState,NeedDaemonReload,ExecMainStartTimestampMonotonic,MainPID";
 
 /// What `systemctl show` reports for `units`.
 fn read_units(units: &[&str]) -> BTreeMap<String, Unit> {
@@ -342,6 +381,10 @@ fn parse_show(text: &str) -> BTreeMap<String, Unit> {
                     .get("ExecMainStartTimestampMonotonic")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0),
+                main_pid: fields
+                    .get("MainPID")
+                    .and_then(|v| v.parse().ok())
+                    .filter(|pid| *pid > 0),
             };
             Some((id.to_string(), unit))
         })
@@ -428,12 +471,16 @@ fn instance_host_drift(
     }
 
     let proxy_unit_path = format!("{unit_dir}/{}", host.egress.unit);
-    let proxy_restart = host.egress.restart_paths(unit_dir);
-    if !facts
-        .units
-        .get(&host.egress.unit)
-        .is_some_and(|u| u.running && !stale(u, &proxy_restart, &facts.clock))
-    {
+    if !facts.units.get(&host.egress.unit).is_some_and(|u| {
+        u.running
+            && !proxy_stale(
+                u,
+                &proxy_unit_path,
+                &host.egress.current,
+                &host.egress.binary,
+                &facts.clock,
+            )
+    }) {
         drifted.push(format!("service {}", host.egress.unit));
     }
 
@@ -858,14 +905,15 @@ mod tests {
             running: true,
             need_reload: false,
             started_us,
+            main_pid: None,
         }
     }
 
     #[test]
     fn show_output_reads_running_reload_and_start() {
         let text = "Id=a.service\nUnitFileState=enabled\nActiveState=active\nNeedDaemonReload=no\n\
-                    ExecMainStartTimestampMonotonic=5000000\n\n\
-                    Id=b.service\nUnitFileState=disabled\nActiveState=active\nNeedDaemonReload=no\n\n\
+                    ExecMainStartTimestampMonotonic=5000000\nMainPID=4242\n\n\
+                    Id=b.service\nUnitFileState=disabled\nActiveState=active\nNeedDaemonReload=no\nMainPID=0\n\n\
                     Id=c.service\nUnitFileState=enabled\nActiveState=failed\n\n\
                     Id=docker.service\nUnitFileState=static\nActiveState=active\nNeedDaemonReload=yes\n\n\
                     Id=gone.service\nUnitFileState=\nActiveState=inactive\n";
@@ -877,9 +925,87 @@ mod tests {
             .collect();
         assert_eq!(running, ["a.service", "docker.service"]);
         assert_eq!(units["a.service"].started_us, 5_000_000);
+        assert_eq!(units["a.service"].main_pid, Some(4242));
+        assert_eq!(units["b.service"].main_pid, None);
         assert!(!units["a.service"].need_reload);
         assert!(units["docker.service"].need_reload);
         assert_eq!(units["c.service"].started_us, 0);
+    }
+
+    #[test]
+    fn proxy_stale_compares_running_binary_against_current_target() {
+        let dir = temp("proxy-stale");
+        let unit_file = dir.join("orbit-proxy.service");
+        fs::write(&unit_file, "[Unit]\n").unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        fs::File::options()
+            .write(true)
+            .open(&unit_file)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        for ver in ["v1", "v2"] {
+            fs::create_dir_all(dir.join(ver).join("bin")).unwrap();
+            fs::write(dir.join(ver).join("bin/orbit-agent"), ver).unwrap();
+        }
+        let current = dir.join("current");
+        std::os::unix::fs::symlink("v1", &current).unwrap();
+        let binary = current.join("bin/orbit-agent");
+
+        let clock = Clock::now();
+        let earlier = u64::try_from((clock.monotonic_us - 60_000_000).max(1)).unwrap();
+        let later = u64::try_from(clock.monotonic_us + 60_000_000).unwrap();
+        let v1_exe = fs::canonicalize(dir.join("v1/bin/orbit-agent")).unwrap();
+
+        // Rollback flipped `current` back to `v1` after proxy started (`earlier`), while the proxy
+        // stayed on `v1`: actual exe matches `current`, so it is NOT falsely drifted.
+        let unit_before_flip = Unit {
+            running: true,
+            need_reload: false,
+            started_us: earlier,
+            main_pid: Some(500),
+        };
+        assert!(!proxy_stale_with(
+            &unit_before_flip,
+            unit_file.to_str().unwrap(),
+            current.to_str().unwrap(),
+            binary.to_str().unwrap(),
+            &clock,
+            |pid| (pid == 500).then(|| v1_exe.clone()),
+        ));
+
+        // Even if started_us appears newer than `current`, an exe mismatch (`v1` vs `current -> v2`)
+        // is detected as drifted.
+        fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink("v2", &current).unwrap();
+        let unit_after_flip = Unit {
+            running: true,
+            need_reload: false,
+            started_us: later,
+            main_pid: Some(500),
+        };
+        assert!(proxy_stale_with(
+            &unit_after_flip,
+            unit_file.to_str().unwrap(),
+            current.to_str().unwrap(),
+            binary.to_str().unwrap(),
+            &clock,
+            |pid| (pid == 500).then(|| v1_exe.clone()),
+        ));
+
+        // Unit file change still marks stale even when the binary matches.
+        let v2_exe = fs::canonicalize(dir.join("v2/bin/orbit-agent")).unwrap();
+        fs::write(&unit_file, "[Unit]\nDescription=edited\n").unwrap();
+        assert!(proxy_stale_with(
+            &unit_before_flip,
+            unit_file.to_str().unwrap(),
+            current.to_str().unwrap(),
+            binary.to_str().unwrap(),
+            &clock,
+            |pid| (pid == 500).then(|| v2_exe.clone()),
+        ));
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -305,6 +305,7 @@ mod tests {
                 issue: None,
                 pr_mode: None,
                 runner: None,
+                mode: None,
                 ready_at: None,
             },
             first,

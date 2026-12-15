@@ -86,6 +86,12 @@ The Gateway orchestrates each active task through `task_orchestration`, reacting
 
 If a gate cannot proceed automatically, the task is flagged `needs_attention` so an operator can inspect it and intervene.
 
+## Interactive macOS tasks
+
+Opt a task into interactive mode by setting `mode: interactive` on [`task:create`](/api/task/create) (or [`task:update`](/api/task/update) while in `backlog`) with a macOS runner configured on the task or its Project. Interactive tasks always start on a macOS runner and never fall back to a Linux Instance (`422 tasks.macos_runner_required` when no macOS runner is set).
+
+After [`task:start`](/api/task/start) provisions one disposable macOS VM clone and runs the initial implementer turn in `/srv/workspace`, the task pauses in `interactive.phase: idle` instead of running checks, review, publication, or cleanup automatically. Call [`task:turn`](/api/task/turn) to send repeated user-directed follow-up edits to the same guest Instance and Conn agent thread, inspect progress and readiness via [`task:show`](/api/task/show), and call [`task:finish`](/api/task/finish) once edits are done to hand the verified delivery receipt commit to the normal guarded check, independent reviewer, and pull request flow.
+
 ## Pull-only usage and model pricing
 
 Usage and line-diff metrics are **pull-only**: the Gateway pulls usage from Conn Server through `orbit-agent` when queried or at turn boundaries rather than running a blind periodic polling loop. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
@@ -100,6 +106,8 @@ Usage and line-diff metrics are **pull-only**: the Gateway pulls usage from Conn
 | [`task:update`](/api/task/update) | `task-update` | Update a task or subtask. |
 | [`task:destroy`](/api/task/destroy) | `task-destroy` | Delete a subtask. |
 | [`task:start`](/api/task/start) | `task-start` | Start a task (`tasks.provision`). |
+| [`task:turn`](/api/task/turn) | `task-turn` | Send a follow-up edit turn to an interactive task (`tasks.turn`). |
+| [`task:finish`](/api/task/finish) | `task-finish` | Hand an idle interactive task to check, review, and publication (`tasks.finish`). |
 | [`task:cancel`](/api/task/cancel) | `task-cancel` | Cancel a task (`tasks.cancel`). |
 | [`task:complete`](/api/task/complete) | `task-complete` | Finish the cleanup of a task whose pull request merged (`tasks.complete`). |
 | [`task:agent:list`](/api/task/agent-list) | `task-agent-list` | List task agents with pull-only usage and diff stats. |

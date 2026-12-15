@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::brief::{self, SubtaskBrief};
 use crate::deliverable::{Deliverable, Errors};
 use crate::lifecycle::{self, End};
-use crate::model::{SubtaskStatus, TaskStatus};
+use crate::model::{SubtaskStatus, TaskMode, TaskStatus};
 use crate::publish::{self, Mode};
 use crate::runner::{self, Runner};
 use crate::store::{self, Filter, New, Row};
@@ -156,6 +156,7 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         None
     };
     let runner = runner::effective(r).await?;
+    let interactive = crate::workflow::interactive_view(r).await?;
     let mut view = json!({
         "id": r.id,
         "parent_id": null,
@@ -165,6 +166,8 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         "title": r.title,
         "brief": r.brief,
         "status": status,
+        "mode": r.mode,
+        "interactive": interactive,
         "issue": r.issue,
         "pr_mode": publish::mode(r).await?,
         "runner": runner::view(runner.as_ref()),
@@ -272,7 +275,7 @@ async fn hub_state(
         && (instance.is_some()
             || match runner {
                 Some(runner) => runner::admit(host, runner, task.project_id).await.is_ok(),
-                None => true,
+                None => !task.mode.is_interactive(),
             })
     {
         hub.available_actions.push(TaskAction::Start);
@@ -359,6 +362,11 @@ impl ListArgs {
                     Some(Ok(status)) => parsed.filter.status = Some(status.as_str().to_owned()),
                     Some(Err(m)) => e.add("status", m),
                     None => e.add("status", "must be a string"),
+                },
+                "mode" => match value.as_str().map(str::parse::<TaskMode>) {
+                    Some(Ok(mode)) => parsed.filter.mode = Some(mode),
+                    Some(Err(m)) => e.add("mode", m),
+                    None => e.add("mode", "must be a string"),
                 },
                 "needs_attention" => match value {
                     Value::Bool(b) => parsed.filter.needs_attention = Some(*b),
@@ -562,6 +570,7 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
             "title",
             "brief",
             "status",
+            "mode",
             "issue",
             "pr_mode",
             "runner",
@@ -592,6 +601,28 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
             None
         }
     };
+    let mode = match map.get("mode") {
+        None | Some(Value::Null) => Some(TaskMode::Automated),
+        Some(Value::String(s)) => match s.parse::<TaskMode>() {
+            Ok(mode) => Some(mode),
+            Err(m) => {
+                e.add("mode", m);
+                None
+            }
+        },
+        Some(_) => {
+            e.add("mode", "must be automated or interactive");
+            None
+        }
+    };
+    if mode.is_some_and(TaskMode::is_interactive)
+        && map.get("subtasks").is_some_and(|v| !v.is_null())
+    {
+        e.add(
+            "subtasks",
+            "an interactive task takes its own deliverables, not subtasks",
+        );
+    }
     let issue = match map.get("issue") {
         None | Some(Value::Null) => Some(None),
         Some(v) => {
@@ -612,8 +643,8 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
     if let Some(runner) = &runner {
         runner::check_set("runner", runner).await?;
     }
-    let (Some(project_id), Some(title), Some(brief), Some(status), Some(issue)) =
-        (project_id, title, brief, status, issue)
+    let (Some(project_id), Some(title), Some(brief), Some(status), Some(mode), Some(issue)) =
+        (project_id, title, brief, status, mode, issue)
     else {
         unreachable!("every missing field added an error");
     };
@@ -623,6 +654,7 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
             title,
             brief,
             status,
+            mode,
             issue,
             pr_mode,
             runner,
@@ -640,6 +672,7 @@ struct NewTaskGroup {
     title: String,
     brief: String,
     status: TaskStatus,
+    mode: TaskMode,
     issue: Option<i64>,
     pr_mode: Option<Mode>,
     runner: Option<Runner>,
@@ -666,6 +699,7 @@ pub(crate) async fn create_ready(
         title: draft.title,
         brief: draft.brief,
         status: TaskStatus::Todo,
+        mode: TaskMode::Automated,
         issue: None,
         pr_mode: None,
         runner: None,
@@ -685,6 +719,7 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
         title,
         brief,
         status,
+        mode,
         issue,
         pr_mode,
         runner,
@@ -727,6 +762,7 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
             issue,
             pr_mode,
             runner: runner.as_ref(),
+            mode: Some(mode),
             ready_at: (status == TaskStatus::Todo).then_some(now),
         },
         now,
@@ -744,6 +780,7 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
                 issue: None,
                 pr_mode: None,
                 runner: None,
+                mode: None,
                 ready_at: None,
             },
             now,
@@ -849,6 +886,12 @@ async fn create_subtask(map: &Map<String, Value>) -> Result<Value, Refusal> {
                 "A task cannot take new subtasks after its work has ended.",
             ));
         }
+        if parent.mode.is_interactive() {
+            return Err(Refusal::conflict(
+                "tasks.own_work",
+                "An interactive task takes its own deliverables, not subtasks.",
+            ));
+        }
         // A task with deliverables of its own does its work itself; an outcome found later is a new task. In backlog,
         // an empty list of its own gives way to the first subtask.
         let now = Utc::now();
@@ -885,8 +928,9 @@ async fn create_subtask(map: &Map<String, Value>) -> Result<Value, Refusal> {
                 status: SubtaskStatus::Todo.as_str(),
                 deliverables: Some(&deliverables),
                 issue: None,
-                    pr_mode: None,
-                    runner: None,
+                pr_mode: None,
+                runner: None,
+                mode: None,
                 ready_at: None,
             },
             now,
@@ -919,6 +963,7 @@ struct Changes {
     title: Option<String>,
     brief: Option<String>,
     status: Option<String>,
+    mode: Option<TaskMode>,
     position: Option<i64>,
     pr_mode: Option<ModeChange>,
     runner: Option<runner::Change>,
@@ -943,6 +988,7 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
             "title",
             "brief",
             "status",
+            "mode",
             "deliverables",
             "pr_mode",
             "runner",
@@ -980,6 +1026,20 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
             None
         }
     };
+    let mode = match map.get("mode").filter(|_| !subtask) {
+        None => None,
+        Some(Value::String(s)) => match s.parse::<TaskMode>() {
+            Ok(mode) => Some(mode),
+            Err(m) => {
+                e.add("mode", m);
+                None
+            }
+        },
+        Some(_) => {
+            e.add("mode", "must be automated or interactive");
+            None
+        }
+    };
     let position = match map.get("position").filter(|_| subtask) {
         None => None,
         Some(v) => match v.as_i64() {
@@ -998,6 +1058,7 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
         title,
         brief,
         status,
+        mode,
         position,
         pr_mode,
         runner,
@@ -1032,8 +1093,18 @@ async fn update_task(mut task: Row, c: Changes) -> Result<Value, Refusal> {
         ));
     }
     let subtasks = store::subtasks(task.id).await?;
-    if (c.title.is_some() || c.brief.is_some()) && current != TaskStatus::Backlog {
+    if (c.title.is_some() || c.brief.is_some() || c.mode.is_some_and(|m| m != task.mode))
+        && current != TaskStatus::Backlog
+    {
         return Err(not_in_backlog());
+    }
+    if let Some(mode) = c.mode {
+        if mode.is_interactive() && !subtasks.is_empty() {
+            return Err(crate::validation(
+                "mode: clear subtasks before switching a task to interactive",
+            ));
+        }
+        task.mode = mode;
     }
     if let Some(deliverables) = c.deliverables {
         if !subtasks.is_empty() {
