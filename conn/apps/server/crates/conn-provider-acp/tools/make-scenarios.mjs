@@ -14,11 +14,11 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
-import { t3Root } from "../../../tools/t3.mjs";
+import { t3Root, t3ServerTestkitFixturesDir } from "../../../tools/t3.mjs";
 
 const MONOREPO = t3Root();
 const CRATE = NodePath.dirname(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)));
-const FIXTURES = NodePath.join(MONOREPO, "apps/server/src/orchestration-v2/testkit/fixtures");
+const FIXTURES = t3ServerTestkitFixturesDir(MONOREPO);
 
 const readTranscript = (fixture, file) =>
   NodeFS.readFileSync(NodePath.join(FIXTURES, fixture, file), "utf8")

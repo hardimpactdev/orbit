@@ -41,6 +41,8 @@ pub const CHILD_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_
 pub struct CodexConfig {
     /// `binaryPath`. Default `codex`, resolved on PATH.
     pub binary: PathBuf,
+    /// A managed runtime uses its own search path (`setupMode: "managed"`).
+    pub managed: bool,
     /// `homePath`: a custom `CODEX_HOME`. `None` keeps the inherited one.
     pub home_path: Option<PathBuf>,
     /// `launchArgs`, split like a shell.
@@ -77,6 +79,7 @@ impl Default for CodexConfig {
     fn default() -> Self {
         Self {
             binary: PathBuf::from("codex"),
+            managed: false,
             home_path: None,
             launch_args: String::new(),
             instance_env: InstanceEnv::default(),
@@ -101,6 +104,7 @@ impl CodexConfig {
     #[must_use]
     pub fn with_instance(mut self, entry: Option<&Value>) -> Self {
         let envelope = InstanceEnvelope::parse(entry, true);
+        self.managed = envelope.config["setupMode"] == "managed";
         self.binary = envelope.config_str("binaryPath").map_or_else(
             || PathBuf::from("codex"),
             |b| PathBuf::from(instance::expand_home(&b)),
@@ -131,11 +135,50 @@ impl CodexConfig {
             .or_else(|| std::env::var(LAUNCH_ARGS_ENV).ok())
     }
 
+    /// As in T3's unmanaged driver, look in the vendor install folder last. An empty PATH
+    /// entry means the current directory, while an absent PATH leaves lookup to the OS.
+    pub(crate) fn search_path(
+        &self,
+        host_path: Option<&str>,
+        host_home: Option<&str>,
+    ) -> Option<String> {
+        let path = self.instance_env.get("PATH").or(host_path)?;
+        if self.managed {
+            return Some(path.to_owned());
+        }
+        let home = self
+            .instance_env
+            .get("HOME")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(home) = home.or_else(|| host_home.map(str::trim).filter(|s| !s.is_empty())) else {
+            return Some(path.to_owned());
+        };
+        let bin = format!("{home}/.local/bin");
+        if path
+            .split(':')
+            .any(|dir| dir.trim_end_matches(['/', '\\']) == bin)
+        {
+            Some(path.to_owned())
+        } else {
+            Some(format!("{path}:{bin}"))
+        }
+    }
+
+    fn cli_path(&self) -> Option<String> {
+        let path = conn_support::login_env::var_os("PATH");
+        let home = std::env::var("HOME").ok();
+        self.search_path(
+            path.as_ref().map(|p| p.to_string_lossy()).as_deref(),
+            home.as_deref(),
+        )
+    }
+
     /// The configured binary when it exists: a path is checked as is, a bare name on `PATH`.
     pub fn find_binary(&self) -> Option<PathBuf> {
         find_executable(
             &self.binary,
-            conn_support::login_env::var_os("PATH").as_deref(),
+            self.cli_path().as_deref().map(std::ffi::OsStr::new),
         )
     }
 
@@ -204,21 +247,11 @@ pub(crate) fn expand_home(path: &Path) -> PathBuf {
     }
 }
 
-/// argv and environment for one app-server, given the launch-args variable as read from the
-/// host environment.
-pub fn launch_spec(
+/// Static environment overrides. The network gate also uses these before first launch.
+pub(crate) fn instance_env(
     config: &CodexConfig,
-    launch_args_env: Option<&str>,
     host_has_originator: bool,
-) -> LaunchSpec {
-    let launch_args = launch_args_env
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(config.launch_args.trim());
-    let mut args: Vec<String> = ["app-server", "-c", "thread_unload_delay_secs=0"]
-        .map(String::from)
-        .into();
-    args.extend(tokenize_cli_args(launch_args));
+) -> Vec<(String, String)> {
     // `codexAppServerEnvironment`: the originator comes first, so the host or instance
     // environment can override it.
     let mut env_set = Vec::new();
@@ -232,14 +265,88 @@ pub fn launch_spec(
             expand_home(home).to_string_lossy().into_owned(),
         ));
     }
+    env_set
+}
+
+/// Resolve the login variables as a group. A refresh may replace PATH and __MISE_DIFF
+/// together while a provider is idle or while a previous command is running.
+pub(crate) fn cli_env(config: &CodexConfig, host_has_originator: bool) -> Vec<(String, String)> {
+    let overlay = conn_support::login_env::vars();
+    let host = |name: &str| {
+        overlay
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+            .or_else(|| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
+    };
+    env_with_login(config, host_has_originator, host)
+}
+
+pub(crate) fn env_with_login(
+    config: &CodexConfig,
+    host_has_originator: bool,
+    host: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let mut env = instance_env(config, host_has_originator);
+    for name in conn_support::login_env::NAMES {
+        let value = if name == "PATH" {
+            config.search_path(host("PATH").as_deref(), host("HOME").as_deref())
+        } else if config.instance_env.get(name).is_some() {
+            continue;
+        } else {
+            host(name)
+        };
+        if let Some(value) = value {
+            env.retain(|(key, _)| key != name);
+            env.push((name.to_owned(), value));
+        }
+    }
+    env
+}
+
+/// argv and environment for one app-server, given the launch-args variable as read from the
+/// host environment.
+pub fn launch_spec(
+    config: &CodexConfig,
+    launch_args_env: Option<&str>,
+    host_has_originator: bool,
+) -> LaunchSpec {
+    app_server_spec(
+        config,
+        launch_args_env,
+        cli_env(config, host_has_originator),
+    )
+}
+
+pub(crate) fn app_server_spec(
+    config: &CodexConfig,
+    launch_args_env: Option<&str>,
+    env_set: Vec<(String, String)>,
+) -> LaunchSpec {
+    let launch_args = launch_args_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(config.launch_args.trim());
+    let mut args: Vec<String> = ["app-server", "-c", "thread_unload_delay_secs=0"]
+        .map(String::from)
+        .into();
+    args.extend(tokenize_cli_args(launch_args));
+    // Process applies its own login overlay. Pin absent variables too, so a refresh
+    // during scope resolution cannot mix a new mise diff with the selected PATH.
+    let mut env_remove = conn_support::login_env::SCRUBBED_SERVER_ENV
+        .map(String::from)
+        .to_vec();
+    env_remove.extend(
+        conn_support::login_env::NAMES
+            .into_iter()
+            .filter(|name| !env_set.iter().any(|(key, _)| key == name))
+            .map(String::from),
+    );
     LaunchSpec {
         program: expand_home(&config.binary),
         args,
         cwd: None,
-        env_remove: vec![
-            "CONN_LARAVEL_APP_KEY".to_owned(),
-            "CONN_LARAVEL_APP_PREVIOUS_KEYS".to_owned(),
-        ],
+        env_remove,
         env_set,
     }
 }
@@ -305,18 +412,17 @@ fn mcp_server_config(server: &McpServer) -> Vec<(String, Value)> {
     if name != "conn" {
         return vec![(format!("mcp_servers.{name}"), entry(json!({})))];
     }
+    let mut direct = entry(json!({
+        "enabled_tools": DIRECT_ONLY_TOOLS,
+        "omit_tools_from": ["code_mode", "deferred"],
+    }));
+    direct["http_headers"]["t3-direct-tools"] = json!("1");
     vec![
         (
             format!("mcp_servers.{name}"),
             entry(json!({ "disabled_tools": DIRECT_ONLY_TOOLS })),
         ),
-        (
-            format!("mcp_servers.{name}-direct"),
-            entry(json!({
-                "enabled_tools": DIRECT_ONLY_TOOLS,
-                "omit_tools_from": ["code_mode", "deferred"],
-            })),
-        ),
+        (format!("mcp_servers.{name}-direct"), direct),
     ]
 }
 
@@ -706,6 +812,81 @@ fn skill_mention_text(text: &str) -> String {
 mod tests {
     use super::*;
 
+    // The login overlay is process-wide. Refresh it in an isolated copy of this test.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn app_server_uses_the_login_path_at_each_spawn() {
+        use conn_support::login_env;
+
+        const CHILD: &str = "CONN_TEST_CODEX_LOGIN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "launch::tests::app_server_uses_the_login_path_at_each_spawn",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PATH", "/usr/bin:/bin")
+                .env_remove("CODEX_HOME")
+                .env_remove("__MISE_DIFF")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("codex-login-{}", conn_support::uuid_v4()));
+        let bin = dir.join(".local/bin");
+        let login = dir.join("login");
+        for folder in [&bin, &login] {
+            std::fs::create_dir_all(folder).unwrap();
+            conn_support::test_util::executable(
+                &folder.join("codex"),
+                r#"#!/bin/sh
+echo "$0 $PATH $__MISE_DIFF" >> "$HOME/launches"
+read -r line
+exit 1
+"#,
+            )
+            .unwrap();
+        }
+        let config = CodexConfig::default().with_instance(Some(&json!({
+            "environment":[
+                {"name":"HOME","value":dir},
+                {"name":"CODEX_HOME","value":dir.join(".codex")},
+            ]
+        })));
+        let provider = crate::CodexProvider::new("codex".into(), config);
+        let (inbox, _events) = tokio::sync::mpsc::channel(8);
+        provider.server.add_session("test", inbox);
+        login_env::apply(&[
+            ("PATH", login.display().to_string()),
+            ("__MISE_DIFF", "fresh".into()),
+        ]);
+        assert_eq!(provider.config().find_binary(), Some(login.join("codex")));
+        // The stub exits during initialize, so the next start needs a fresh process.
+        assert!(provider.server.ensure_started().await.is_err());
+        login_env::clear();
+        assert!(provider.server.ensure_started().await.is_err());
+        let launches = std::fs::read_to_string(dir.join("launches")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let login = login.display();
+        let bin = bin.display();
+        assert_eq!(
+            launches,
+            format!(
+                "{login}/codex {login}:/usr/bin:/bin:{bin} fresh\n{bin}/codex /usr/bin:/bin:{bin} \n"
+            )
+        );
+    }
+
     #[test]
     fn the_effort_override_matches_the_astra_family_only() {
         assert_eq!(default_effort_override("gpt-6-astra"), Some("medium"));
@@ -724,6 +905,116 @@ mod tests {
         ] {
             assert_eq!(default_effort_override(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn absent_path_stays_absent_and_instance_login_values_win() {
+        let config = CodexConfig::default().with_instance(Some(&json!({
+            "environment":[
+                {"name":"HOME","value":"/work"},
+                {"name":"__MISE_DIFF","value":"instance"}
+            ]
+        })));
+        let env = env_with_login(&config, false, |name| match name {
+            "__MISE_DIFF" | "JAVA_HOME" => Some("login".into()),
+            _ => None,
+        });
+        let spec = app_server_spec(&config, None, env);
+        assert!(spec.env_remove.iter().any(|key| key == "PATH"));
+        assert!(!spec.env_set.iter().any(|(key, _)| key == "PATH"));
+        assert!(
+            spec.env_set
+                .contains(&("__MISE_DIFF".into(), "instance".into()))
+        );
+        assert!(spec.env_set.contains(&("JAVA_HOME".into(), "login".into())));
+    }
+
+    #[test]
+    fn unmanaged_path_follows_instance_home_and_keeps_user_entries_first() {
+        let default = CodexConfig::default();
+        assert_eq!(default.search_path(None, Some("/home")), None);
+        assert_eq!(
+            default.search_path(Some("/bin"), None).as_deref(),
+            Some("/bin")
+        );
+        assert_eq!(
+            default
+                .search_path(Some("/login:/bin"), Some("/home/ada"))
+                .as_deref(),
+            Some("/login:/bin:/home/ada/.local/bin")
+        );
+        for (setup, path, expected) in [
+            ("existing", "/bin", "/bin:/work/.local/bin"),
+            ("existing", "", ":/work/.local/bin"),
+            (
+                "existing",
+                "/work/.local/bin//:/bin",
+                "/work/.local/bin//:/bin",
+            ),
+            ("managed", "/bin", "/bin"),
+        ] {
+            let config = CodexConfig::default().with_instance(Some(&json!({
+                "config":{"setupMode":setup,"binaryPath":"/custom/codex","homePath":"/codex-home"},
+                "environment":[
+                    {"name":"HOME","value":" /work "},
+                    {"name":"PATH","value":"/ignored"},
+                    {"name":"PATH","value":path},
+                ]
+            })));
+            let spec = launch_spec(&config, None, false);
+            assert_eq!(spec.program, Path::new("/custom/codex"));
+            assert_eq!(
+                spec.env_set
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "PATH")
+                    .unwrap()
+                    .1,
+                expected,
+                "{setup} {path:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lookup_and_probe_find_a_bare_cli_in_the_instance_home() {
+        use conn_provider::Provider;
+
+        let dir = std::env::temp_dir().join(format!("codex-path-{}", conn_support::uuid_v4()));
+        let bin = dir.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("codex");
+        // Fail initialize so the probe also has to find the CLI for --version.
+        conn_support::test_util::executable(
+            &stub,
+            r#"#!/bin/sh
+echo "$1 $PATH" >> "$HOME/launches"
+if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 1; fi
+"#,
+        )
+        .unwrap();
+        let entry = json!({"environment":[
+            {"name":"HOME","value":dir},
+            {"name":"CODEX_HOME","value":dir.join(".codex")},
+            {"name":"PATH","value":"/missing"},
+        ]});
+        let config = CodexConfig::default().with_instance(Some(&entry));
+        assert_eq!(config.find_binary(), Some(stub));
+        let provider = crate::CodexProvider::new("codex".into(), config);
+        provider.refresh_status(None).await;
+        let launches = std::fs::read_to_string(dir.join("launches")).unwrap();
+        let path = format!("/missing:{}", bin.display());
+        assert_eq!(launches, format!("app-server {path}\n--version {path}\n"));
+        let mut managed = entry;
+        managed["config"] = json!({"setupMode":"managed"});
+        assert_eq!(
+            CodexConfig::default()
+                .with_instance(Some(&managed))
+                .find_binary(),
+            None
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -791,12 +1082,18 @@ mod tests {
     #[test]
     fn t3_code_splits_its_wait_tool_onto_a_direct_server() {
         let server = McpServer {
+            desktop: Default::default(),
             device_tools: false,
             name: "conn".into(),
             url: "http://127.0.0.1:3773/mcp".into(),
             headers: vec![("Authorization".into(), "Bearer abc".into())],
         };
-        let config = &thread_params(Some("t1"), None, &ThreadModel::default(), &[server])["config"];
+        let other = McpServer {
+            name: "other".into(),
+            ..server.clone()
+        };
+        let config =
+            &thread_params(Some("t1"), None, &ThreadModel::default(), &[server, other])["config"];
         let main = &config["mcp_servers.conn"];
         let direct = &config["mcp_servers.conn-direct"];
         assert_eq!(
@@ -807,7 +1104,19 @@ mod tests {
             direct["enabled_tools"],
             json!(["conn_thread_wait", "delegate_task"])
         );
-        assert_eq!(direct["http_headers"]["Authorization"], "Bearer abc");
+        assert_eq!(main["http_headers"], json!({"Authorization":"Bearer abc"}));
+        assert_eq!(
+            config["mcp_servers.other"]["http_headers"],
+            main["http_headers"]
+        );
+        assert!(config.get("mcp_servers.other-direct").is_none());
+        assert_eq!(
+            direct["http_headers"],
+            json!({"Authorization":"Bearer abc", "t3-direct-tools":"1"})
+        );
+        assert_eq!(direct["omit_tools_from"], json!(["code_mode", "deferred"]));
+        assert_eq!(direct["url"], main["url"]);
+        assert_eq!(direct["tool_timeout_sec"], 3900);
         assert_eq!(main["tool_timeout_sec"], MCP_TOOL_TIMEOUT_SECS);
     }
 
@@ -910,7 +1219,17 @@ mod tests {
             instance_env: vec![("OPENAI_BASE_URL".into(), "http://router".into())].into(),
             ..CodexConfig::default()
         };
-        let spec = launch_spec(&config, None, false);
+        let expected_path = "/usr/bin:/bin:/home/ada/.local/bin".to_owned();
+        let host_without_java = |name: &str| match name {
+            "PATH" => Some("/usr/bin:/bin".into()),
+            "HOME" => Some("/home/ada".into()),
+            _ => None,
+        };
+        let spec = app_server_spec(
+            &config,
+            None,
+            env_with_login(&config, false, host_without_java),
+        );
         assert_eq!(spec.program, PathBuf::from("codex"));
         assert_eq!(
             spec.args,
@@ -932,20 +1251,67 @@ mod tests {
                     "T3 Code".into()
                 ),
                 ("OPENAI_BASE_URL".into(), "http://router".into()),
+                ("PATH".into(), expected_path.clone()),
             ]
         );
         assert_eq!(
             spec.env_remove,
-            ["CONN_LARAVEL_APP_KEY", "CONN_LARAVEL_APP_PREVIOUS_KEYS"],
-            "only Conn's embedded Laravel encryption keys are stripped from the host environment"
+            [
+                "CONN_LARAVEL_APP_KEY",
+                "CONN_LARAVEL_APP_PREVIOUS_KEYS",
+                "__MISE_DIFF",
+                "JAVA_HOME"
+            ]
         );
-        let from_env = launch_spec(&config, Some("--disable bar"), true);
+        let from_env = app_server_spec(
+            &config,
+            Some("--disable bar"),
+            env_with_login(&config, true, host_without_java),
+        );
         assert_eq!(
             from_env.env_set,
-            [("OPENAI_BASE_URL".into(), "http://router".into())],
+            [
+                ("OPENAI_BASE_URL".into(), "http://router".into()),
+                ("PATH".into(), expected_path.clone())
+            ],
             "a host originator wins, as the TS spread lets it"
         );
         assert_eq!(&from_env.args[3..], ["--disable", "bar"]);
+
+        let host_with_java = |name: &str| match name {
+            "PATH" => Some("/usr/bin:/bin".into()),
+            "HOME" => Some("/home/ada".into()),
+            "JAVA_HOME" => Some("/usr/lib/jvm/temurin-17-jdk-amd64".into()),
+            _ => None,
+        };
+        let with_java = app_server_spec(
+            &config,
+            None,
+            env_with_login(&config, false, host_with_java),
+        );
+        assert_eq!(
+            with_java.env_set,
+            [
+                (
+                    "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".into(),
+                    "T3 Code".into()
+                ),
+                ("OPENAI_BASE_URL".into(), "http://router".into()),
+                ("PATH".into(), expected_path),
+                (
+                    "JAVA_HOME".into(),
+                    "/usr/lib/jvm/temurin-17-jdk-amd64".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            with_java.env_remove,
+            [
+                "CONN_LARAVEL_APP_KEY",
+                "CONN_LARAVEL_APP_PREVIOUS_KEYS",
+                "__MISE_DIFF"
+            ]
+        );
     }
 
     /// `buildCodexTurnStartParams`: MCP app context goes in `additionalContext` as quoted user

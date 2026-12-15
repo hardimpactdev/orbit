@@ -8,14 +8,14 @@
 
 import "../../../../tools/no-outside-fetch.mjs";
 import * as NodeURL from "node:url";
-import * as NodePath from "node:path";
+import { t3ServerFixtureFile } from "../../../../tools/t3.mjs";
 
 const root = process.argv[2];
 if (!root) {
   console.error("usage: policies.mjs <upstream checkout>");
   process.exit(2);
 }
-const index = NodePath.join(root, "apps/server/src/orchestration-v2/testkit/fixtures/index.ts");
+const index = t3ServerFixtureFile("index.ts", root);
 const mod = await import(NodeURL.pathToFileURL(index).href);
 const table = Object.values(mod).find((v) => Array.isArray(v) && v.some((s) => s?.providers));
 if (!table) {

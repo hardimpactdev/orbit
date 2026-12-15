@@ -6,8 +6,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../../../.." && pwd)"
 repo="$(node "$here/../../../../tools/t3.mjs")"
-fixtures="$repo/apps/server/src/orchestration-v2/testkit/fixtures"
-[ -d "$fixtures" ] || { echo "no testkit fixtures under $repo" >&2; exit 1; }
+fixtures="$(node "$here/../../../../tools/t3.mjs" --testkit-fixtures)"
 out="$(mktemp -d "${TMPDIR:-/tmp}/conn-t3-replay.XXXXXX")"
 # Sealed: T3's code runs with a throwaway HOME and only what node needs from the shell, so it
 # finds no real ~/.claude and no ANTHROPIC_*, CLAUDE_* or token variable.

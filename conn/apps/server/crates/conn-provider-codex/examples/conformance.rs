@@ -288,6 +288,7 @@ async fn run_scenario(
                         // TS side gets the same endpoint and token from its McpProviderSessions.
                         mcp_servers: if scenario["mcp"] == true {
                             vec![McpServer {
+                                desktop: Default::default(),
                                 device_tools: scenario["device"] == true,
                                 name: "conn".into(),
                                 url: "http://127.0.0.1:3773/mcp".into(),
@@ -533,6 +534,12 @@ async fn run_scenario(
             | "hasPendingBackgroundWorkForThread"
             | "getModelContextWindow"
             | "canReuseContextUsage" => {}
+            // The target reads a cached version flag. It sends no app-server
+            // request. These fresh turns cannot prove restart behavior.
+            "supportsRestartSteerReceipts" if input.is_null() => {
+                eprintln!("conformance: supportsRestartSteerReceipts is not replayed");
+            }
+            _ if scenario["mcp"] == true => return Err("unreviewed MCP adapter call".into()),
             other => eprintln!("conformance: {other} is not replayed"),
         }
     }

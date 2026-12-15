@@ -69,22 +69,22 @@ packages:
   # digest is the tarball's, which matches the registry's published sha512 integrity.
   claude-code:
     proofs: [agent-execution]
-    version: "2.1.337"
+    version: "2.1.346"
     artifacts:
       CLAUDE_CODE:
-        url: https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.337.tgz
-        sha256: 707ad7e061a871d06bb8bc6ef2d0b8ea9b75402b106bfc31fae0b3e0806740e9
+        url: https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.346.tgz
+        sha256: 99130257232466f5f88f078959bf61c7e337e3200c3cc1b7552f70802a17bd9a
   # Codex CLI for each development Instance's Conn Server, once per node in the runtime folder (bin/codex). Conn finds
   # it on PATH. The static musl package is the release's whole install: `bin/codex` with the helpers it runs beside it
   # (`bin/codex-code-mode-host` runs Code Mode's tool calls), `codex-path/rg` and `codex-resources/bwrap`. Its digest
   # is the release asset's.
   codex:
     proofs: [agent-execution]
-    version: "0.177.1"
+    version: "0.177.4"
     artifacts:
       CODEX:
-        url: https://github.com/openai/codex/releases/download/rust-v0.177.1/codex-package-x86_64-unknown-linux-musl.tar.gz
-        sha256: adddda54e486a41e38b700771d4bb0da1a1d51cc77a2b57dbd0ebfb08f06abf3
+        url: https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-package-x86_64-unknown-linux-musl.tar.gz
+        sha256: 5723c51c71532ed4b14f842a1378b1662ec893164613f639aa61a6bdb13248e9
   # Antigravity CLI (agy) for each development Instance's Conn Server, once per node in the runtime folder (bin/agy).
   # Conn finds it on PATH. The archive is Google's official linux-x64 release tarball from the Antigravity CLI manifest,
   # containing the single `antigravity` executable; its SHA-256 was verified after checking the manifest's SHA-512.

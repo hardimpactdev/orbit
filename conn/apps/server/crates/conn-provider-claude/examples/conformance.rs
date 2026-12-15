@@ -163,6 +163,7 @@ async fn open(
     // The MCP servers go in at open, as the engine passes them.
     let mcp_servers = if mcp {
         vec![McpServer {
+            desktop: Default::default(),
             device_tools: device,
             name: "conn".into(),
             url: MCP_URL.into(),
