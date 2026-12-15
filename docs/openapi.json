@@ -14935,6 +14935,7 @@
                   },
                   "web": {
                     "type": "object",
+                    "description": "Public HTTP/HTTPS ports and QUIC choice matching the Node's effective Caddy ports. Omit on Nodes without public exposure (including private app-prod, app-dev and websocket backends). Required on ingress in coexist mode and on non-ingress Nodes directly serving active public Routes in both modes; optional on ingress in enforce mode.",
                     "additionalProperties": false,
                     "properties": {
                       "http": {

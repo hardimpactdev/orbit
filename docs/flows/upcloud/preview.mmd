@@ -9,15 +9,16 @@ sequenceDiagram
   alt Access refused, disabled, invalid input or missing token
     G--xC: 403, 409 extension.disabled, 422 validation.failed or 409 upcloud.not_configured
   else Configured
-    G->>N: Check roles, fresh firewall state, active VPN hub, applied peer digest and numeric public endpoint
+    G->>N: Check roles, public exposure, fresh firewall state, active VPN hub, applied peer digest and numeric public endpoint
+    %%> Public web exposure comes from an active ingress role or settled active public Routes directly on the Node; private-only app-prod, app-dev and websocket Nodes expose no public web ports.
     G->>U: Read server identity, network inventory, switch, defaults and chain
     alt Missing Node or unreadable provider
       G--xC: 404 not_found or 502 upcloud.provider
-    else Ambiguous identity, stale host, incomplete policy or over 1000 rules
+    else Ambiguous identity, stale host, in-flight public route or ingress move, incomplete policy or over 1000 rules
       G--xC: 409 upcloud.vpn, upcloud.unsupported, upcloud.identity, upcloud.host or upcloud.unsafe
     else Verified
-      G->>G: Keep enforced public scopes and flag unrestricted or externally controlled allows by rule ID
-      G->>G: Bind expiring preview to Node, inputs and both policies
+      G->>G: Keep enforced public scopes, refuse explicit web on private Nodes, require explicit web outside enforce ingress and flag unrestricted or externally controlled allows by rule ID
+      G->>G: Bind expiring preview to Node, inputs, public exposure and both policies
       G-->>C: 200 current and proposed policy, ordered changes and adoption requirement
     end
   end

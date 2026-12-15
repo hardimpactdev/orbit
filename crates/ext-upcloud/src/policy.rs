@@ -33,7 +33,68 @@ use crate::{
     storage,
 };
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PublicExposure {
+    None,
+    Ingress,
+    DirectRoutes,
+}
+
+/// Recorded public-web approval for an owned selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoredWebApproval {
+    /// Pre-existing selection with no recorded web approval (`public_web IS NULL`).
+    Legacy,
+    /// Approved with no public web ports (`public_web = 0`); refuses silent broadening.
+    Private,
+    /// Approved for `PublicExposure::Ingress` (`public_web = 1`).
+    Ingress,
+    /// Approved for `PublicExposure::DirectRoutes` with explicit `web` (`public_web = 2`).
+    DirectRoutes,
+    /// Migrated pre-existing `enforce` selection without `web` serving settled `DirectRoutes` (`public_web = 3`).
+    LegacyEnforceDirect,
+}
+
+impl StoredWebApproval {
+    pub(super) fn from_db(raw: Option<i64>) -> laravel::Result<Self> {
+        match raw {
+            None => Ok(Self::Legacy),
+            Some(0) => Ok(Self::Private),
+            Some(1) => Ok(Self::Ingress),
+            Some(2) => Ok(Self::DirectRoutes),
+            Some(3) => Ok(Self::LegacyEnforceDirect),
+            Some(_) => Err(laravel::Error::msg("invalid UpCloud public_web flag")),
+        }
+    }
+
+    pub(super) fn to_db(self) -> Option<i64> {
+        match self {
+            Self::Legacy => None,
+            Self::Private => Some(0),
+            Self::Ingress => Some(1),
+            Self::DirectRoutes => Some(2),
+            Self::LegacyEnforceDirect => Some(3),
+        }
+    }
+}
+
+/// Caller context for web policy resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WebContext {
+    /// Fresh preview or unconsumed selection confirmation (no prior ownership).
+    New,
+    /// Owned stored selection during reconciliation, apply verification, or VPN staging.
+    Stored(StoredWebApproval),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ResolvedWeb {
+    pub web: Option<Web>,
+    pub approval: StoredWebApproval,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Profile {
     pub uuid: String,
@@ -46,15 +107,15 @@ pub(super) struct Profile {
     public_allow_ids: BTreeSet<i64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Web {
+pub(super) struct Web {
     http: NonZeroU16,
     https: NonZeroU16,
     quic: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
     source: IpAddr,
@@ -94,6 +155,16 @@ fn host_error() -> Refusal {
 }
 
 impl Profile {
+    pub(super) fn has_web(&self) -> bool {
+        self.web.is_some()
+    }
+
+    pub(super) fn without_web(&self) -> Self {
+        let mut copy = self.clone();
+        copy.web = None;
+        copy
+    }
+
     pub(super) fn validate(&self) -> HostResult<()> {
         let id = Uuid::try_parse(&self.uuid).map_err(|_| invalid())?;
         if id.to_string() != self.uuid
@@ -128,6 +199,8 @@ pub(super) struct Scope {
 pub(super) struct HostPolicy {
     pub node: Node,
     pub hub: SocketAddr,
+    pub exposure: PublicExposure,
+    pub web_approval: StoredWebApproval,
     operators: Vec<(Rule, Option<IpNet>)>,
     web: Option<Web>,
     ssh: u16,
@@ -222,7 +295,164 @@ async fn peer_endpoint(
     Ok(socket)
 }
 
-pub(super) async fn observe(name: &str, profile: &Profile) -> HostResult<HostPolicy> {
+pub(super) fn resolve_web(
+    mode: PolicyMode,
+    exposure: PublicExposure,
+    ports: NodePorts,
+    profile_web: Option<&Web>,
+    context: WebContext,
+) -> HostResult<ResolvedWeb> {
+    let matches_ports = |w: &Web| w.http.get() == ports.http && w.https.get() == ports.https;
+    let enforce_default = || -> HostResult<Web> {
+        Ok(Web {
+            http: NonZeroU16::new(ports.http).ok_or_else(unsafe_plan)?,
+            https: NonZeroU16::new(ports.https).ok_or_else(unsafe_plan)?,
+            quic: true,
+        })
+    };
+
+    let resolved = match (context, exposure, mode, profile_web) {
+        // Private exposure: new previews/selects require web = None; owned stored selections
+        // suppress any obsolete web config so checks and VPN staging tighten and lock private.
+        (WebContext::New, PublicExposure::None, _, None)
+        | (WebContext::Stored(_), PublicExposure::None, _, _) => ResolvedWeb {
+            web: None,
+            approval: StoredWebApproval::Private,
+        },
+
+        // Enforce ingress without explicit web follows the Node's HTTP/HTTPS ports + QUIC.
+        (
+            WebContext::New
+            | WebContext::Stored(StoredWebApproval::Ingress | StoredWebApproval::Legacy),
+            PublicExposure::Ingress,
+            PolicyMode::Enforce,
+            None,
+        ) => ResolvedWeb {
+            web: Some(enforce_default()?),
+            approval: StoredWebApproval::Ingress,
+        },
+
+        // Explicit web on ingress (new, owned Ingress, or pre-migration coexist Ingress).
+        (
+            WebContext::New | WebContext::Stored(StoredWebApproval::Ingress),
+            PublicExposure::Ingress,
+            PolicyMode::Coexist | PolicyMode::Enforce,
+            Some(w),
+        )
+        | (
+            WebContext::Stored(StoredWebApproval::Legacy),
+            PublicExposure::Ingress,
+            PolicyMode::Coexist,
+            Some(w),
+        ) if matches_ports(w) => ResolvedWeb {
+            web: Some(*w),
+            approval: StoredWebApproval::Ingress,
+        },
+
+        // Explicit web on direct public routes (new, owned DirectRoutes, or pre-migration coexist).
+        (
+            WebContext::New | WebContext::Stored(StoredWebApproval::DirectRoutes),
+            PublicExposure::DirectRoutes,
+            PolicyMode::Coexist | PolicyMode::Enforce,
+            Some(w),
+        )
+        | (
+            WebContext::Stored(StoredWebApproval::Legacy),
+            PublicExposure::DirectRoutes,
+            PolicyMode::Coexist,
+            Some(w),
+        ) if matches_ports(w) => ResolvedWeb {
+            web: Some(*w),
+            approval: StoredWebApproval::DirectRoutes,
+        },
+
+        // Pre-migration enforce selection without web serving settled direct public routes.
+        (
+            WebContext::Stored(StoredWebApproval::Legacy | StoredWebApproval::LegacyEnforceDirect),
+            PublicExposure::DirectRoutes,
+            PolicyMode::Enforce,
+            None,
+        ) => ResolvedWeb {
+            web: Some(enforce_default()?),
+            approval: StoredWebApproval::LegacyEnforceDirect,
+        },
+
+        _ => return Err(unsafe_plan()),
+    };
+
+    if resolved.web.as_ref().is_some_and(|w| {
+        w.http == w.https
+            || [w.http.get(), w.https.get()]
+                .iter()
+                .any(|p| [22, ports.ssh].contains(p))
+    }) {
+        return Err(unsafe_plan());
+    }
+    Ok(resolved)
+}
+
+async fn observe_exposure(
+    name: &str,
+    node: &Node,
+    observed: &orbit_proto::state::NodeState,
+) -> HostResult<PublicExposure> {
+    let caddy_role = |s: &str| matches!(s, "app-dev" | "app-prod" | "ingress" | "websocket");
+    let has_caddy = node.roles.iter().any(|r| caddy_role(&r.role));
+    let has_ingress = node.roles.iter().any(|r| r.role == "ingress");
+    if node
+        .roles
+        .iter()
+        .filter(|r| caddy_role(&r.role))
+        .any(|r| !observed.roles.contains_key(&r.role))
+        || observed
+            .roles
+            .keys()
+            .any(|role| caddy_role(role) && !node.roles.iter().any(|r| r.role == *role))
+        || observed
+            .roles
+            .iter()
+            .any(|(role, state)| caddy_role(role) && !state.in_sync())
+    {
+        return Err(host_error());
+    }
+    let ingress_relocating = db::routes::ingress_leaving(name).await.map_err(storage)?
+        || !db::routes::staged_ingress_routes(name)
+            .await
+            .map_err(storage)?
+            .is_empty();
+    if ingress_relocating {
+        return Err(host_error());
+    }
+    if has_ingress {
+        return Ok(PublicExposure::Ingress);
+    }
+    let node_routes = db::routes::on_node(name).await.map_err(storage)?;
+    let public_route_in_flight = node_routes
+        .iter()
+        .any(|r| r.publication == "public" && matches!(r.status.as_str(), "pending" | "removing"))
+        || db::routes::public_operation_running(name)
+            .await
+            .map_err(storage)?;
+    if public_route_in_flight {
+        return Err(host_error());
+    }
+    if node_routes
+        .iter()
+        .any(|r| r.publication == "public" && r.status == "active")
+    {
+        if !has_caddy {
+            return Err(host_error());
+        }
+        return Ok(PublicExposure::DirectRoutes);
+    }
+    Ok(PublicExposure::None)
+}
+
+pub(super) async fn observe(
+    name: &str,
+    profile: &Profile,
+    context: WebContext,
+) -> HostResult<HostPolicy> {
     let node = db::get_node(name)
         .await
         .map_err(storage)?
@@ -272,50 +502,8 @@ pub(super) async fn observe(name: &str, profile: &Profile) -> HostResult<HostPol
         &rules::node_add_input(name).await.map_err(storage)?,
         &node.settings,
     );
-    let web_role = |s: &str| matches!(s, "app-dev" | "app-prod" | "ingress" | "websocket");
-    let serves = node.roles.iter().any(|r| web_role(&r.role));
-    if node
-        .roles
-        .iter()
-        .filter(|r| web_role(&r.role))
-        .any(|r| !observed.roles.contains_key(&r.role))
-        || observed
-            .roles
-            .keys()
-            .any(|name| web_role(name) && !node.roles.iter().any(|r| r.role == *name))
-        || observed
-            .roles
-            .iter()
-            .any(|(name, role)| web_role(name) && !role.in_sync())
-    {
-        return Err(host_error());
-    }
-    let web = match (fw.mode, serves, &profile.web) {
-        (PolicyMode::Enforce, true, None) => Some(Web {
-            http: NonZeroU16::new(ports.http).ok_or_else(unsafe_plan)?,
-            https: NonZeroU16::new(ports.https).ok_or_else(unsafe_plan)?,
-            quic: true,
-        }),
-        (PolicyMode::Coexist, true, Some(w))
-            if w.http.get() == ports.http && w.https.get() == ports.https =>
-        {
-            Some(Web {
-                http: w.http,
-                https: w.https,
-                quic: w.quic,
-            })
-        }
-        (_, false, None) => None,
-        _ => return Err(unsafe_plan()),
-    };
-    if web.as_ref().is_some_and(|w| {
-        w.http == w.https
-            || [w.http.get(), w.https.get()]
-                .iter()
-                .any(|p| [22, ports.ssh].contains(p))
-    }) {
-        return Err(unsafe_plan());
-    }
+    let exposure = observe_exposure(name, &node, &observed).await?;
+    let resolved = resolve_web(fw.mode, exposure, ports, profile.web.as_ref(), context)?;
     let report = operations::call(&state, name, &FirewallList {})
         .await
         .map_err(|_| host_error())?;
@@ -330,8 +518,10 @@ pub(super) async fn observe(name: &str, profile: &Profile) -> HostResult<HostPol
     Ok(HostPolicy {
         node,
         hub,
+        exposure,
+        web_approval: resolved.approval,
         operators: public_operators(operators, tunnel)?,
-        web,
+        web: resolved.web,
         ssh: ports.ssh,
         tunnel,
     })
@@ -593,5 +783,358 @@ impl HostPolicy {
             return Err(unsafe_plan());
         }
         Ok(Policy::desired(chain))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ports(http: u16, https: u16) -> NodePorts {
+        NodePorts {
+            http,
+            https,
+            ..NodePorts::default()
+        }
+    }
+
+    fn web_tcp(http: u16, https: u16) -> Web {
+        Web {
+            http: NonZeroU16::new(http).expect("non-zero HTTP port"),
+            https: NonZeroU16::new(https).expect("non-zero HTTPS port"),
+            quic: false,
+        }
+    }
+
+    fn web_quic(http: u16, https: u16) -> Web {
+        Web {
+            http: NonZeroU16::new(http).expect("non-zero HTTP port"),
+            https: NonZeroU16::new(https).expect("non-zero HTTPS port"),
+            quic: true,
+        }
+    }
+
+    #[test]
+    fn private_exposure_omits_web_ports_and_suppresses_obsolete_stored_web() {
+        for (mode, p) in [
+            (PolicyMode::Enforce, ports(8480, 8443)),
+            (PolicyMode::Enforce, ports(8480, 9443)),
+            (PolicyMode::Coexist, ports(8480, 8443)),
+        ] {
+            // New private preview/select without web succeeds and locks Private.
+            assert_eq!(
+                resolve_web(mode, PublicExposure::None, p, None, WebContext::New).unwrap(),
+                ResolvedWeb {
+                    web: None,
+                    approval: StoredWebApproval::Private,
+                },
+                "mode={mode:?} ports={p:?}"
+            );
+            // New private preview/select with explicit web MUST still be refused.
+            let override_web = web_tcp(p.http, p.https);
+            let err = resolve_web(
+                mode,
+                PublicExposure::None,
+                p,
+                Some(&override_web),
+                WebContext::New,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "upcloud.unsafe");
+
+            // Stored selections with no exposure suppress any obsolete web (even mismatched ports)
+            // and transition to Private lock.
+            let stale_other_ports = web_tcp(80, 443);
+            for approval in [
+                StoredWebApproval::Legacy,
+                StoredWebApproval::Private,
+                StoredWebApproval::Ingress,
+                StoredWebApproval::DirectRoutes,
+                StoredWebApproval::LegacyEnforceDirect,
+            ] {
+                for web in [None, Some(&override_web), Some(&stale_other_ports)] {
+                    assert_eq!(
+                        resolve_web(
+                            mode,
+                            PublicExposure::None,
+                            p,
+                            web,
+                            WebContext::Stored(approval),
+                        )
+                        .unwrap(),
+                        ResolvedWeb {
+                            web: None,
+                            approval: StoredWebApproval::Private,
+                        },
+                        "mode={mode:?} ports={p:?} approval={approval:?} web={web:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ingress_preserves_coexist_and_enforce_and_blocks_broadening_or_exposure_switch() {
+        let p = ports(80, 443);
+        let coexist_web = web_tcp(80, 443);
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Coexist,
+                PublicExposure::Ingress,
+                p,
+                Some(&coexist_web),
+                WebContext::New,
+            )
+            .unwrap(),
+            ResolvedWeb {
+                web: Some(coexist_web),
+                approval: StoredWebApproval::Ingress,
+            }
+        );
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Coexist,
+                PublicExposure::Ingress,
+                p,
+                Some(&coexist_web),
+                WebContext::Stored(StoredWebApproval::Legacy),
+            )
+            .unwrap(),
+            ResolvedWeb {
+                web: Some(coexist_web),
+                approval: StoredWebApproval::Ingress,
+            }
+        );
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Coexist,
+                PublicExposure::Ingress,
+                p,
+                None,
+                WebContext::New,
+            )
+            .unwrap_err()
+            .code,
+            "upcloud.unsafe"
+        );
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Enforce,
+                PublicExposure::Ingress,
+                p,
+                None,
+                WebContext::New,
+            )
+            .unwrap(),
+            ResolvedWeb {
+                web: Some(web_quic(80, 443)),
+                approval: StoredWebApproval::Ingress,
+            }
+        );
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Enforce,
+                PublicExposure::Ingress,
+                p,
+                Some(&coexist_web),
+                WebContext::Stored(StoredWebApproval::Ingress),
+            )
+            .unwrap(),
+            ResolvedWeb {
+                web: Some(coexist_web),
+                approval: StoredWebApproval::Ingress,
+            }
+        );
+        // Previously private, DirectRoutes, or LegacyEnforceDirect selections must refuse Ingress.
+        for blocked in [
+            StoredWebApproval::Private,
+            StoredWebApproval::DirectRoutes,
+            StoredWebApproval::LegacyEnforceDirect,
+        ] {
+            for web in [None, Some(&coexist_web)] {
+                assert_eq!(
+                    resolve_web(
+                        PolicyMode::Enforce,
+                        PublicExposure::Ingress,
+                        p,
+                        web,
+                        WebContext::Stored(blocked),
+                    )
+                    .unwrap_err()
+                    .code,
+                    "upcloud.unsafe",
+                    "blocked={blocked:?} web={web:?}"
+                );
+            }
+        }
+        // Mismatched ports and SSH collisions fail closed.
+        let wrong_ports = web_tcp(8480, 8443);
+        for ctx in [
+            WebContext::New,
+            WebContext::Stored(StoredWebApproval::Ingress),
+            WebContext::Stored(StoredWebApproval::Legacy),
+        ] {
+            assert_eq!(
+                resolve_web(
+                    PolicyMode::Coexist,
+                    PublicExposure::Ingress,
+                    p,
+                    Some(&wrong_ports),
+                    ctx,
+                )
+                .unwrap_err()
+                .code,
+                "upcloud.unsafe"
+            );
+        }
+        let ssh_collision = NodePorts {
+            ssh: 2222,
+            http: 2222,
+            https: 443,
+            ..NodePorts::default()
+        };
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Enforce,
+                PublicExposure::Ingress,
+                ssh_collision,
+                None,
+                WebContext::New,
+            )
+            .unwrap_err()
+            .code,
+            "upcloud.unsafe"
+        );
+    }
+
+    #[test]
+    fn direct_public_routes_preserve_legacy_enforce_only_and_refuse_new_auto_open() {
+        let p = ports(80, 443);
+        let explicit = web_tcp(80, 443);
+        let wrong_ports = web_tcp(8480, 8443);
+        for mode in [PolicyMode::Enforce, PolicyMode::Coexist] {
+            // New previews/selects without explicit web never auto-open DirectRoutes.
+            assert_eq!(
+                resolve_web(mode, PublicExposure::DirectRoutes, p, None, WebContext::New)
+                    .unwrap_err()
+                    .code,
+                "upcloud.unsafe"
+            );
+            // New previews/selects with matching explicit web succeed and record DirectRoutes.
+            assert_eq!(
+                resolve_web(
+                    mode,
+                    PublicExposure::DirectRoutes,
+                    p,
+                    Some(&explicit),
+                    WebContext::New,
+                )
+                .unwrap(),
+                ResolvedWeb {
+                    web: Some(explicit),
+                    approval: StoredWebApproval::DirectRoutes,
+                }
+            );
+            // Stored DirectRoutes stays valid only with matching ports.
+            assert_eq!(
+                resolve_web(
+                    mode,
+                    PublicExposure::DirectRoutes,
+                    p,
+                    Some(&explicit),
+                    WebContext::Stored(StoredWebApproval::DirectRoutes),
+                )
+                .unwrap(),
+                ResolvedWeb {
+                    web: Some(explicit),
+                    approval: StoredWebApproval::DirectRoutes,
+                }
+            );
+            assert_eq!(
+                resolve_web(
+                    mode,
+                    PublicExposure::DirectRoutes,
+                    p,
+                    Some(&wrong_ports),
+                    WebContext::Stored(StoredWebApproval::DirectRoutes),
+                )
+                .unwrap_err()
+                .code,
+                "upcloud.unsafe"
+            );
+            // Stored Private or Ingress selections must refuse DirectRoutes (no broadening or exposure switch).
+            for blocked in [StoredWebApproval::Private, StoredWebApproval::Ingress] {
+                for web in [None, Some(&explicit)] {
+                    assert_eq!(
+                        resolve_web(
+                            mode,
+                            PublicExposure::DirectRoutes,
+                            p,
+                            web,
+                            WebContext::Stored(blocked),
+                        )
+                        .unwrap_err()
+                        .code,
+                        "upcloud.unsafe",
+                        "mode={mode:?} blocked={blocked:?} web={web:?}"
+                    );
+                }
+            }
+        }
+        // Pre-migration enforce selection (public_web IS NULL) without web on DirectRoutes preserves
+        // old enforce behavior and migrates to LegacyEnforceDirect for subsequent reconciliations.
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Enforce,
+                PublicExposure::DirectRoutes,
+                p,
+                None,
+                WebContext::Stored(StoredWebApproval::Legacy),
+            )
+            .unwrap(),
+            ResolvedWeb {
+                web: Some(web_quic(80, 443)),
+                approval: StoredWebApproval::LegacyEnforceDirect,
+            }
+        );
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Enforce,
+                PublicExposure::DirectRoutes,
+                p,
+                None,
+                WebContext::Stored(StoredWebApproval::LegacyEnforceDirect),
+            )
+            .unwrap(),
+            ResolvedWeb {
+                web: Some(web_quic(80, 443)),
+                approval: StoredWebApproval::LegacyEnforceDirect,
+            }
+        );
+        // Pre-migration coexist never allowed web: None, and legacy enforce never allowed explicit web.
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Coexist,
+                PublicExposure::DirectRoutes,
+                p,
+                None,
+                WebContext::Stored(StoredWebApproval::Legacy),
+            )
+            .unwrap_err()
+            .code,
+            "upcloud.unsafe"
+        );
+        assert_eq!(
+            resolve_web(
+                PolicyMode::Enforce,
+                PublicExposure::DirectRoutes,
+                p,
+                Some(&explicit),
+                WebContext::Stored(StoredWebApproval::Legacy),
+            )
+            .unwrap_err()
+            .code,
+            "upcloud.unsafe"
+        );
     }
 }

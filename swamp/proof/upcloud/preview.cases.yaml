@@ -1,0 +1,139 @@
+command: upcloud:firewall:preview
+chart: upcloud/preview
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: preview-refuses-invalid-unsafe-and-missing-node-without-provider
+    batch: fresh-fleet
+    exclusive: true
+    summary: Check UpCloud preview admission, web/transport validation and missing-node refusal without contacting UpCloud.
+    covers:
+      - "Disabled extension refuses preview with 409 extension.disabled"
+      - "Configured preview requires a saved token before reading host or provider state"
+      - "Incomplete profiles, unknown wireguard overrides and non-public IPs fail with 422 validation.failed"
+      - "Unsafe profiles (matching HTTP/HTTPS web ports or ssh_via_tunnel false) fail with 409 upcloud.unsafe"
+      - "Valid private-backend preview against an unknown Node fails with 404 not_found over HTTP and MCP without provider access"
+    setup:
+      - api: {method: POST, path: extensions/upcloud/disable, expect: {status: 200}}
+    act:
+      - api:
+          method: POST
+          path: upcloud/firewalls/app-prod/preview
+          body: {mode: enforce}
+          expect: {status: 409, code: extension.disabled, request: none}
+      - api: {method: POST, path: extensions/upcloud/enable, expect: {status: 200}}
+      - api:
+          method: POST
+          path: upcloud/firewalls/app-prod/preview
+          body:
+            uuid: "0414e0d7-4436-4037-9dd8-6eaf47dce599"
+            mode: enforce
+            public_ip: "192.0.2.3"
+            ssh_via_tunnel: true
+            udp_returns:
+              - {source: "203.0.113.53", source_port: 53, local_start: 40000, local_end: 60999}
+          expect: {status: 409, code: upcloud.not_configured, request: none}
+      - api:
+          method: PUT
+          path: upcloud
+          body: {token: "synthetic-proof-only"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.manage_firewalls, equals: false}
+              - {path: data.connection, equals: unverified}
+      - api:
+          method: POST
+          path: upcloud/firewalls/app-prod/preview
+          body: {mode: coexist}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: upcloud/firewalls/app-prod/preview
+          body:
+            uuid: "0414e0d7-4436-4037-9dd8-6eaf47dce599"
+            mode: coexist
+            public_ip: "192.0.2.3"
+            ssh_via_tunnel: true
+            wireguard: {local_port: 31988}
+            udp_returns:
+              - {source: "203.0.113.53", source_port: 53, local_start: 40000, local_end: 60999}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: upcloud/firewalls/app-prod/preview
+          body:
+            uuid: "0414e0d7-4436-4037-9dd8-6eaf47dce599"
+            mode: enforce
+            public_ip: "10.0.0.1"
+            ssh_via_tunnel: true
+            udp_returns:
+              - {source: "203.0.113.53", source_port: 53, local_start: 40000, local_end: 60999}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: upcloud/firewalls/app-prod/preview
+          body:
+            uuid: "0414e0d7-4436-4037-9dd8-6eaf47dce599"
+            mode: enforce
+            public_ip: "192.0.2.3"
+            ssh_via_tunnel: true
+            udp_returns:
+              - {source: "203.0.113.53", source_port: 53, local_start: 40000, local_end: 60999}
+            web: {http: 8480, https: 8480, quic: false}
+          expect: {status: 409, code: upcloud.unsafe, request: none}
+      - api:
+          method: POST
+          path: upcloud/firewalls/app-prod/preview
+          body:
+            uuid: "0414e0d7-4436-4037-9dd8-6eaf47dce599"
+            mode: enforce
+            public_ip: "192.0.2.3"
+            ssh_via_tunnel: false
+            udp_returns:
+              - {source: "203.0.113.53", source_port: 53, local_start: 40000, local_end: 60999}
+          expect: {status: 409, code: upcloud.unsafe, request: none}
+      - api:
+          method: POST
+          path: upcloud/firewalls/missing-node/preview
+          body:
+            uuid: "0414e0d7-4436-4037-9dd8-6eaf47dce599"
+            mode: enforce
+            public_ip: "192.0.2.3"
+            ssh_via_tunnel: true
+            udp_returns:
+              - {source: "203.0.113.53", source_port: 53, local_start: 40000, local_end: 60999}
+          expect: {status: 404, code: not_found, request: none}
+      - mcp:
+          tool: upcloud-firewall-preview
+          arguments:
+            node: missing-node
+            uuid: "0414e0d7-4436-4037-9dd8-6eaf47dce599"
+            mode: enforce
+            public_ip: "192.0.2.3"
+            ssh_via_tunnel: true
+            udp_returns:
+              - {source: "203.0.113.53", source_port: 53, local_start: 40000, local_end: 60999}
+          is_error: true
+          expect:
+            status: 200
+            code: not_found
+            request: none
+            json:
+              - {path: status, equals: 404}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: upcloud
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.connection, equals: unverified}
+              - {path: data.manage_firewalls, equals: false}
+              - {path: data.nodes, equals: []}
