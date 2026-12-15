@@ -111,6 +111,101 @@ pub fn verify_job_message(
     Ok(())
 }
 
+/// Verifies an authoritative `JobCompleted` Scale Set message for our dispatched
+/// `runner_request_id` and runner identity.
+///
+/// Runner exit `0` alone never certifies GitHub job success: the completion event MUST match the
+/// dispatched `runner_request_id`, every populated runner/job/repository identity field, and carry
+/// an explicit `"succeeded"` conclusion. Missing conclusion, non-successful conclusion, or identity
+/// mismatch all fail closed.
+pub fn verify_job_completed(
+    approved: &ApprovedJob,
+    dispatched_request_id: i64,
+    expected_runner_id: i64,
+    expected_runner_name: &str,
+    message: &JobMessageBase,
+) -> Result<String, ScaleSetError> {
+    if message.runner_request_id != dispatched_request_id {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "JobCompleted runnerRequestId {} does not match dispatched {}",
+            message.runner_request_id, dispatched_request_id
+        )));
+    }
+    if let Some(runner_id) = message.runner_id
+        && runner_id != expected_runner_id
+    {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "JobCompleted runnerId {runner_id} does not match dispatched runner {expected_runner_id}"
+        )));
+    }
+    if let Some(runner_name) = message.runner_name.as_deref()
+        && !runner_name.is_empty()
+        && runner_name != expected_runner_name
+    {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "JobCompleted runnerName {runner_name:?} does not match dispatched runner {expected_runner_name:?}"
+        )));
+    }
+    if message.workflow_run_id != 0 && message.workflow_run_id != approved.run_id {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "JobCompleted workflowRunId {} does not match approved {}",
+            message.workflow_run_id, approved.run_id
+        )));
+    }
+    if !message.owner_name.is_empty()
+        && !message
+            .owner_name
+            .eq_ignore_ascii_case(&approved.repository_owner)
+    {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "JobCompleted ownerName {:?} does not match approved {:?}",
+            message.owner_name, approved.repository_owner
+        )));
+    }
+    if !message.repository_name.is_empty()
+        && !message
+            .repository_name
+            .eq_ignore_ascii_case(&approved.repository_name)
+    {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "JobCompleted repositoryName {:?} does not match approved {:?}",
+            message.repository_name, approved.repository_name
+        )));
+    }
+    if !message.job_display_name.is_empty() && message.job_display_name != approved.job_name {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "JobCompleted jobDisplayName {:?} does not match approved {:?}",
+            message.job_display_name, approved.job_name
+        )));
+    }
+    if !message.job_workflow_ref.is_empty()
+        && !workflow_ref_matches(&message.job_workflow_ref, approved)
+    {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "JobCompleted jobWorkflowRef {:?} does not match approved {:?}",
+            message.job_workflow_ref,
+            approved.expected_workflow_ref()
+        )));
+    }
+
+    let raw_result = message
+        .result
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ScaleSetError::CompletionUnverified(
+                "GitHub JobCompleted omitted an authoritative job conclusion".into(),
+            )
+        })?;
+    if !raw_result.eq_ignore_ascii_case("succeeded") {
+        return Err(ScaleSetError::JobNotSucceeded(format!(
+            "GitHub Actions reported non-successful job conclusion {raw_result:?} despite runner exit 0"
+        )));
+    }
+    Ok(raw_result.to_owned())
+}
+
 fn workflow_ref_matches(actual: &str, approved: &ApprovedJob) -> bool {
     let Some((repo_and_path, git_ref)) = actual.split_once('@') else {
         return false;

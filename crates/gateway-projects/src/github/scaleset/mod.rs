@@ -65,6 +65,12 @@ pub enum ScaleSetError {
     UnexpectedJob(String),
     /// Wait for the approved synthetic job timed out before arrival.
     WaitTimeout,
+    /// Runner exited 0, but GitHub Actions did not deliver a matching authoritative `JobCompleted`
+    /// with a conclusion within the bounded observation window.
+    CompletionUnverified(String),
+    /// GitHub Actions reported a matching `JobCompleted` with a non-successful conclusion (e.g.
+    /// `failed`, `canceled`, `abandoned`, `skipped`) despite runner exit 0.
+    JobNotSucceeded(String),
     /// GitHub or Actions Service returned an untrusted URL, malformed JSON, or upstream error.
     UpstreamUnavailable(String),
     /// The proof entered quarantine because an outcome or cleanup verification was ambiguous or
@@ -86,6 +92,8 @@ impl ScaleSetError {
             Self::AmbiguousJob(_) => "scaleset.ambiguous_job",
             Self::UnexpectedJob(_) => "scaleset.unexpected_job",
             Self::WaitTimeout => "scaleset.wait_timeout",
+            Self::CompletionUnverified(_) => "scaleset.completion_unverified",
+            Self::JobNotSucceeded(_) => "scaleset.job_not_succeeded",
             Self::UpstreamUnavailable(_) => "scaleset.upstream_unavailable",
             Self::Quarantined(_) => "scaleset.quarantined",
             Self::Cancelled => orbit_proto::rpc::CANCELLED,
@@ -108,6 +116,8 @@ impl fmt::Display for ScaleSetError {
             | Self::CorrelationMismatch(msg)
             | Self::AmbiguousJob(msg)
             | Self::UnexpectedJob(msg)
+            | Self::CompletionUnverified(msg)
+            | Self::JobNotSucceeded(msg)
             | Self::UpstreamUnavailable(msg)
             | Self::Quarantined(msg) => f.write_str(msg),
             Self::WaitTimeout => {

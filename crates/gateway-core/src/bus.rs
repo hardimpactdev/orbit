@@ -530,8 +530,7 @@ pub mod fake {
     /// Each action's output, or its error.
     pub type Answer = fn(&str, &Value) -> Result<Value, orbit_proto::ActionError>;
 
-    type Handler =
-        dyn Fn(&str, &str, &Value) -> Result<Value, orbit_proto::ActionError> + Send + Sync;
+    type Handler = dyn Fn(&str, &str, &Value) -> ActionResult + Send + Sync;
 
     pub struct Agent {
         answer: Box<Handler>,
@@ -581,6 +580,17 @@ pub mod fake {
             + Send
             + Sync
             + 'static,
+        ) -> Arc<Self> {
+            Self::new_with_receipt(move |node, kind, params| match answer(node, kind, params) {
+                Ok(output) => ActionResult::success(uuid::Uuid::nil(), output),
+                Err(error) => ActionResult::failure(uuid::Uuid::nil(), error),
+            })
+        }
+
+        /// Builds a fake agent returning full [`ActionResult`] receipts (including structured
+        /// failure `output` payloads such as `ci.scaleset_run` verified-cleanup evidence).
+        pub fn new_with_receipt(
+            answer: impl Fn(&str, &str, &Value) -> ActionResult + Send + Sync + 'static,
         ) -> Arc<Self> {
             Arc::new(Self {
                 answer: Box::new(answer),
@@ -722,7 +732,7 @@ pub mod fake {
                     node: node.to_owned(),
                     order: request.clone(),
                 });
-            let outcome = (self.answer)(node, &request.kind, &params);
+            let outcome = (self.answer)(node, &request.kind, &params).into_result();
             self.runs
                 .lock()
                 .expect("fake agent lock poisoned")
@@ -774,7 +784,7 @@ pub mod fake {
                         .open(node, key)
                         .expect("the order opens with the node's key")
                 };
-                let outcome = (self.answer)(node, &order.kind, &params);
+                let done = (self.answer)(node, &order.kind, &params);
                 self.runs
                     .lock()
                     .expect("fake agent lock poisoned")
@@ -784,10 +794,6 @@ pub mod fake {
                         kind: order.kind.clone(),
                         params,
                     });
-                let done = match outcome {
-                    Ok(output) => ActionResult::success(uuid::Uuid::nil(), output),
-                    Err(error) => ActionResult::failure(uuid::Uuid::nil(), error),
-                };
                 journal.insert(order.id.clone(), (order.kind.clone(), done.clone()));
                 done
             };

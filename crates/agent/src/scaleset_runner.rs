@@ -16,6 +16,15 @@
 //! - Startup reconciliation (`reconcile_interrupted`) inspects ONLY durable intent records and
 //!   reconciles each exact owned container by all four identity markers (`OWNER_KEY`,
 //!   `RUN_ID_KEY`, `user.source_image`, `FINGERPRINT_KEY`) — never a broad Incus sweep.
+//! - Safe reconciliation boundaries (no blanket override):
+//!   - Failed or cancelled executions return [`RunFailure`], carrying explicit assignment-bound
+//!     [`CleanupEvidence`] ONLY when the Technician either refused before `instance_create` on a
+//!     clear durable store (`CleanupDisposition::NotCreated`) or completed identity-checked removal,
+//!     confirmed read-back absence from Incus, and deleted the durable intent record
+//!     (`CleanupDisposition::RemovedAndAbsent`).
+//!   - Any incomplete teardown, Incus error during cleanup, identity mismatch, corrupted state,
+//!     or already-quarantined Technician emits `cleanup: None` and keeps quarantine active across
+//!     restarts; there is no blanket override or force-clear switch.
 //! - Hands the one-use JIT config to a root-owned in-guest bootstrap script solely over the private
 //!   Incus exec stdin WebSocket stream, which exports `ACTIONS_RUNNER_INPUT_JITCONFIG` (Runner
 //!   2.339.0 `CommandSettings.cs`) and `exec`s `./run.sh </dev/null` as the unprivileged `runner`
@@ -36,11 +45,12 @@ use orbit_incus::{
     RootDisk,
 };
 use orbit_proto::scaleset::{
-    BOOTSTRAP_PATH, OWNER_KEY, OWNER_VALUE, RUN_ID_KEY, RUNNER_GID, RUNNER_UID, RUNNER_WORKDIR,
-    RunRequest, RunResult, valid_run_id,
+    BOOTSTRAP_PATH, CleanupDisposition, CleanupEvidence, OWNER_KEY, OWNER_VALUE, RUN_ID_KEY,
+    RUNNER_GID, RUNNER_UID, RUNNER_WORKDIR, RunRequest, RunResult, valid_run_id,
 };
-use orbit_proto::{ActionError, rpc};
+use orbit_proto::{ActionError, ActionResult, action, rpc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use zeroize::{Zeroize as _, Zeroizing};
 
 /// Incus configuration key stamping the exact verified SHA-256 runner image fingerprint onto
@@ -164,6 +174,74 @@ pub struct ReconcileReport {
     pub cleaned: usize,
     /// Number of quarantined or corrupted records remaining (blocking new CI proofs).
     pub quarantined: usize,
+}
+
+/// Failed or cancelled `ci.scaleset_run` outcome preserving the primary error alongside optional
+/// explicit assignment-bound [`CleanupEvidence`].
+///
+/// `cleanup` is `Some(...)` ONLY when container absence for this exact assignment was verified
+/// (never created on a clear Technician, or identity-checked removal read back absent with durable
+/// intent cleared). Uncertain cleanup, identity mismatch, or pre-existing quarantine ALWAYS sets
+/// `cleanup: None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFailure {
+    pub error: ActionError,
+    pub cleanup: Option<Box<CleanupEvidence>>,
+}
+
+impl RunFailure {
+    /// Constructs a failure carrying explicit verified-cleanup evidence bound to this assignment.
+    #[must_use]
+    pub fn verified(error: ActionError, evidence: CleanupEvidence) -> Self {
+        Self {
+            error,
+            cleanup: Some(Box::new(evidence)),
+        }
+    }
+
+    /// Constructs a failure with NO verified-cleanup evidence (forces Hub quarantine).
+    #[must_use]
+    pub fn unverified(error: ActionError) -> Self {
+        Self {
+            error,
+            cleanup: None,
+        }
+    }
+}
+
+fn cleanup_evidence(request: &RunRequest, disposition: CleanupDisposition) -> CleanupEvidence {
+    CleanupEvidence {
+        run_id: request.run_id.clone(),
+        container_name: request.container_name.clone(),
+        runner_name: request.runner_name.clone(),
+        image_alias: request.image_alias.clone(),
+        image_fingerprint: request.image_fingerprint.clone(),
+        cleanup_verified: true,
+        disposition,
+    }
+}
+
+/// Converts a [`execute`] outcome into the wire [`ActionResult`] receipt, applying the standard
+/// credential/command-output redaction and attaching assignment-bound [`CleanupEvidence`] in
+/// `output` on verified-clean failures.
+#[must_use]
+pub fn to_action_result(id: Uuid, outcome: Result<RunResult, RunFailure>) -> ActionResult {
+    match outcome {
+        Ok(result) => match serde_json::to_value(result) {
+            Ok(mut output) => {
+                orbit_redact::redact_command_output(action::CI_SCALESET_RUN, &mut output);
+                ActionResult::success(id, output)
+            }
+            Err(err) => ActionResult::failure(id, ActionError::from(err.to_string())),
+        },
+        Err(RunFailure { error, cleanup }) => {
+            let redacted = error.map_message(|text| orbit_redact::redact_credentials(&text));
+            match cleanup.and_then(|evidence| serde_json::to_value(evidence).ok()) {
+                Some(output) => ActionResult::failure_with_output(id, redacted, output),
+                None => ActionResult::failure(id, redacted),
+            }
+        }
+    }
 }
 
 struct StateStore<'a> {
@@ -391,28 +469,39 @@ pub fn reconcile_interrupted(target: &IncusTarget) -> ReconcileReport {
 
 /// Executes one validated [`RunRequest`] against `target`.
 ///
-/// Both the Technician daemon (`executor::scaleset::run`) and isolated integration tests call this
-/// exact function so production code is exercised end-to-end without duplication.
+/// Both the Technician daemon (`executor::scaleset::run_action`) and isolated integration tests
+/// call this exact function so production code is exercised end-to-end without duplication.
 pub fn execute(
     target: &IncusTarget,
     request: &RunRequest,
     cancel: &OutputCancel,
-) -> Result<RunResult, ActionError> {
-    request
-        .validate()
-        .map_err(|msg| ActionError::coded("ci.scaleset_input_invalid", msg))?;
+) -> Result<RunResult, RunFailure> {
+    request.validate().map_err(|msg| {
+        RunFailure::unverified(ActionError::coded("ci.scaleset_input_invalid", msg))
+    })?;
+
+    let store = StateStore::open(&target.state_dir).map_err(RunFailure::unverified)?;
+    store
+        .require_clear_for_admission()
+        .map_err(RunFailure::unverified)?;
+
+    let not_created = |err: ActionError| {
+        RunFailure::verified(
+            err,
+            cleanup_evidence(request, CleanupDisposition::NotCreated),
+        )
+    };
+
     if cancel.is_cancelled() {
-        return Err(rpc::cancelled());
+        return Err(not_created(rpc::cancelled()));
     }
 
-    let store = StateStore::open(&target.state_dir)?;
-    store.require_clear_for_admission()?;
+    ensure_and_verify_ci_profile(target).map_err(&not_created)?;
+    verify_runner_image(target, &request.image_alias, &request.image_fingerprint)
+        .map_err(&not_created)?;
+    refuse_if_container_exists(target, &request.container_name).map_err(&not_created)?;
 
-    ensure_and_verify_ci_profile(target)?;
-    verify_runner_image(target, &request.image_alias, &request.image_fingerprint)?;
-    refuse_if_container_exists(target, &request.container_name)?;
-
-    let pool_driver = read_pool_driver(target)?;
+    let pool_driver = read_pool_driver(target).map_err(&not_created)?;
     let root_disk = matches!(pool_driver.as_deref(), Some("zfs" | "btrfs")).then(|| RootDisk {
         pool: target.pool.clone(),
         size: format!("{}GiB", request.limits.root_disk_gib),
@@ -457,7 +546,7 @@ pub fn execute(
         updated_at: now,
         quarantine_reason: None,
     };
-    store.write(&record)?;
+    store.write(&record).map_err(RunFailure::unverified)?;
 
     // Arm cleanup guard ONLY after confirming the container did not already exist and persisting
     // intent. The guard verifies all four identity markers before stopping or deleting anything.
@@ -485,33 +574,41 @@ pub fn execute(
             format!("create CI runner container: {}", err.code),
         );
         // Verify whether Incus partially created the container and clean up or quarantine.
-        if let Err(cleanup_err) =
-            settle_durable_cleanup(&store, &mut record, cleanup.verify_and_remove())
-        {
-            tracing::error!(
-                container = %request.container_name,
-                run_id = %request.run_id,
-                cleanup_code = %cleanup_err.code(),
-                "CI runner cleanup failed after container create error; record quarantined"
-            );
-        }
-        return Err(create_err);
+        return match settle_durable_cleanup(&store, &mut record, cleanup.verify_and_remove()) {
+            Ok(()) => Err(RunFailure::verified(
+                create_err,
+                cleanup_evidence(request, CleanupDisposition::RemovedAndAbsent),
+            )),
+            Err(cleanup_err) => {
+                tracing::error!(
+                    container = %request.container_name,
+                    run_id = %request.run_id,
+                    cleanup_code = %cleanup_err.code(),
+                    "CI runner cleanup failed after container create error; record quarantined"
+                );
+                Err(RunFailure::unverified(create_err))
+            }
+        };
     }
 
     record.phase = TechnicianPhase::ContainerCreated;
     record.updated_at = Utc::now();
     if let Err(state_err) = store.write(&record) {
-        if let Err(cleanup_err) =
-            settle_durable_cleanup(&store, &mut record, cleanup.verify_and_remove())
-        {
-            tracing::error!(
-                container = %request.container_name,
-                run_id = %request.run_id,
-                cleanup_code = %cleanup_err.code(),
-                "CI runner cleanup failed after state write error; record quarantined"
-            );
-        }
-        return Err(state_err);
+        return match settle_durable_cleanup(&store, &mut record, cleanup.verify_and_remove()) {
+            Ok(()) => Err(RunFailure::verified(
+                state_err,
+                cleanup_evidence(request, CleanupDisposition::RemovedAndAbsent),
+            )),
+            Err(cleanup_err) => {
+                tracing::error!(
+                    container = %request.container_name,
+                    run_id = %request.run_id,
+                    cleanup_code = %cleanup_err.code(),
+                    "CI runner cleanup failed after state write error; record quarantined"
+                );
+                Err(RunFailure::unverified(state_err))
+            }
+        };
     }
 
     let run_outcome = start_bootstrap_and_run(target, request, cancel);
@@ -534,8 +631,11 @@ pub fn execute(
             cleanup_verified: true,
             output_tail,
         }),
-        (Ok(_), Err(cleanup_err)) => Err(cleanup_err),
-        (Err(run_err), Ok(())) => Err(run_err),
+        (Ok(_), Err(cleanup_err)) => Err(RunFailure::unverified(cleanup_err)),
+        (Err(run_err), Ok(())) => Err(RunFailure::verified(
+            run_err,
+            cleanup_evidence(request, CleanupDisposition::RemovedAndAbsent),
+        )),
         (Err(run_err), Err(cleanup_err)) => {
             tracing::error!(
                 container = %request.container_name,
@@ -543,7 +643,7 @@ pub fn execute(
                 cleanup_code = %cleanup_err.code(),
                 "CI runner cleanup failed after execution error; record quarantined"
             );
-            Err(run_err)
+            Err(RunFailure::unverified(run_err))
         }
     }
 }
@@ -1439,7 +1539,11 @@ mod tests {
             fake.insert(acl_key, foreign_acl.clone());
 
             let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
-            assert_eq!(err.code(), "ci.runner_acl_unowned");
+            assert_eq!(err.error.code(), "ci.runner_acl_unowned");
+            assert_eq!(
+                err.cleanup.as_ref().map(|c| c.disposition),
+                Some(CleanupDisposition::NotCreated)
+            );
             assert_eq!(fake.doc(acl_key).unwrap(), foreign_acl);
             assert!(
                 !fake.calls().iter().any(|c| c.method != "GET"),
@@ -1465,7 +1569,11 @@ mod tests {
             fake.insert(acl_key, shared_acl.clone());
 
             let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
-            assert_eq!(err.code(), "ci.runner_acl_shared");
+            assert_eq!(err.error.code(), "ci.runner_acl_shared");
+            assert_eq!(
+                err.cleanup.as_ref().map(|c| c.disposition),
+                Some(CleanupDisposition::NotCreated)
+            );
             assert_eq!(fake.doc(acl_key).unwrap(), shared_acl);
             assert!(!fake.calls().iter().any(|c| c.method != "GET"));
         }
@@ -1485,7 +1593,11 @@ mod tests {
             fake.insert(acl_key, drifted_acl.clone());
 
             let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
-            assert_eq!(err.code(), "ci.runner_acl_drifted");
+            assert_eq!(err.error.code(), "ci.runner_acl_drifted");
+            assert_eq!(
+                err.cleanup.as_ref().map(|c| c.disposition),
+                Some(CleanupDisposition::NotCreated)
+            );
             assert_eq!(fake.doc(acl_key).unwrap(), drifted_acl);
             assert!(!fake.calls().iter().any(|c| c.method != "GET"));
         }
@@ -1517,7 +1629,11 @@ mod tests {
             fake.insert(prof_key, unowned_prof.clone());
 
             let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
-            assert_eq!(err.code(), "ci.runner_profile_unowned");
+            assert_eq!(err.error.code(), "ci.runner_profile_unowned");
+            assert_eq!(
+                err.cleanup.as_ref().map(|c| c.disposition),
+                Some(CleanupDisposition::NotCreated)
+            );
             assert_eq!(fake.doc(prof_key).unwrap(), unowned_prof);
             assert!(!fake.calls().iter().any(|c| c.method != "GET"));
         }
@@ -1548,7 +1664,11 @@ mod tests {
             fake.insert(prof_key, shared_prof.clone());
 
             let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
-            assert_eq!(err.code(), "ci.runner_profile_shared");
+            assert_eq!(err.error.code(), "ci.runner_profile_shared");
+            assert_eq!(
+                err.cleanup.as_ref().map(|c| c.disposition),
+                Some(CleanupDisposition::NotCreated)
+            );
             assert_eq!(fake.doc(prof_key).unwrap(), shared_prof);
             assert!(!fake.calls().iter().any(|c| c.method != "GET"));
         }
@@ -1581,7 +1701,11 @@ mod tests {
             fake.insert(prof_key, drifted_prof.clone());
 
             let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
-            assert_eq!(err.code(), "ci.runner_profile_drifted");
+            assert_eq!(err.error.code(), "ci.runner_profile_drifted");
+            assert_eq!(
+                err.cleanup.as_ref().map(|c| c.disposition),
+                Some(CleanupDisposition::NotCreated)
+            );
             assert_eq!(fake.doc(prof_key).unwrap(), drifted_prof);
             assert!(!fake.calls().iter().any(|c| c.method != "GET"));
         }
@@ -1601,7 +1725,11 @@ mod tests {
         );
 
         let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
-        assert_eq!(err.code(), "ci.runner_name_exists");
+        assert_eq!(err.error.code(), "ci.runner_name_exists");
+        assert_eq!(
+            err.cleanup.as_ref().map(|c| c.disposition),
+            Some(CleanupDisposition::NotCreated)
+        );
         assert!(
             fake.doc(existing_key).is_some(),
             "pre-existing container must never be deleted"
@@ -1618,7 +1746,11 @@ mod tests {
         let mut bad = sample_request();
         bad.image_fingerprint = "f".repeat(64);
         let err = execute(&target, &bad, &OutputCancel::default()).unwrap_err();
-        assert_eq!(err.code(), "ci.runner_image_unverified");
+        assert_eq!(err.error.code(), "ci.runner_image_unverified");
+        assert_eq!(
+            err.cleanup.as_ref().map(|c| c.disposition),
+            Some(CleanupDisposition::NotCreated)
+        );
         assert!(
             !fake
                 .calls()
@@ -1798,9 +1930,10 @@ mod tests {
         );
         assert!(!fake.calls().iter().any(|c| c.method == "DELETE"));
 
-        // Any new execute() is refused while quarantined.
+        // Any new execute() is refused while quarantined with NO verified-cleanup evidence.
         let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
-        assert_eq!(err.code(), "ci.scaleset_quarantined");
+        assert_eq!(err.error.code(), "ci.scaleset_quarantined");
+        assert!(err.cleanup.is_none());
     }
 
     #[test]
@@ -1813,7 +1946,8 @@ mod tests {
         assert_eq!(report.quarantined, 1);
 
         let err = execute(&target, &sample_request(), &OutputCancel::default()).unwrap_err();
-        assert_eq!(err.code(), "ci.scaleset_quarantined");
+        assert_eq!(err.error.code(), "ci.scaleset_quarantined");
+        assert!(err.cleanup.is_none());
     }
 
     #[test]
@@ -1833,13 +1967,102 @@ mod tests {
             }
         });
 
-        let err = execute(&target, &sample_request(), &signal).unwrap_err();
-        assert_eq!(err.code(), rpc::CANCELLED);
+        let req = sample_request();
+        let err = execute(&target, &req, &signal).unwrap_err();
+        assert_eq!(err.error.code(), rpc::CANCELLED);
+        let ev = err
+            .cleanup
+            .expect("verified cleanup evidence must accompany cancelled run after removal");
+        assert_eq!(ev.disposition, CleanupDisposition::RemovedAndAbsent);
+        assert!(ev.matches_assignment(
+            &req.run_id,
+            &req.container_name,
+            &req.runner_name,
+            &req.image_alias,
+            &req.image_fingerprint,
+        ));
         assert!(
             fake.doc("/1.0/instances/orbit-ci-proof42?project=orbit-instances")
                 .is_none(),
             "cancelled run must still delete its disposable container"
         );
         assert_eq!(fs::read_dir(&target.state_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failure_receipt_carries_verified_cleanup_on_start_failure_and_timeout_but_omits_on_failed_delete()
+     {
+        // 1. Start failure + verified cleanup -> preserves ci.runner_start_failed with RemovedAndAbsent evidence.
+        {
+            let (fake, _tmp, target) = setup_fake_incus();
+            fake.fail_next_start("simulated start error");
+            let req = sample_request();
+            let err = execute(&target, &req, &OutputCancel::default()).unwrap_err();
+            assert_eq!(err.error.code(), "ci.runner_start_failed");
+            let ev = err.cleanup.as_ref().expect("verified cleanup evidence");
+            assert_eq!(ev.disposition, CleanupDisposition::RemovedAndAbsent);
+            assert!(ev.matches_assignment(
+                &req.run_id,
+                &req.container_name,
+                &req.runner_name,
+                &req.image_alias,
+                &req.image_fingerprint,
+            ));
+            let receipt = to_action_result(Uuid::nil(), Err(err));
+            assert!(!receipt.ok);
+            assert_eq!(
+                receipt.error_code.as_deref(),
+                Some("ci.runner_start_failed")
+            );
+            let parsed: CleanupEvidence = serde_json::from_value(receipt.output).unwrap();
+            assert_eq!(parsed.disposition, CleanupDisposition::RemovedAndAbsent);
+            assert_eq!(fs::read_dir(&target.state_dir).unwrap().count(), 0);
+        }
+
+        // 2. Runner timeout + verified cleanup -> preserves ci.runner_timeout with RemovedAndAbsent evidence.
+        {
+            let (fake, _tmp, target) = setup_fake_incus();
+            fake.on_exec(|_inst, _argv| ExecReply {
+                code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            });
+            fake.timeout_next_exec(BOOTSTRAP_PATH);
+            let mut req = sample_request();
+            req.timeout_seconds = 5;
+            let err = execute(&target, &req, &OutputCancel::default()).unwrap_err();
+            assert_eq!(err.error.code(), "ci.runner_timeout");
+            let ev = err.cleanup.as_ref().expect("verified cleanup evidence");
+            assert_eq!(ev.disposition, CleanupDisposition::RemovedAndAbsent);
+            assert!(ev.matches_assignment(
+                &req.run_id,
+                &req.container_name,
+                &req.runner_name,
+                &req.image_alias,
+                &req.image_fingerprint,
+            ));
+            assert_eq!(fs::read_dir(&target.state_dir).unwrap().count(), 0);
+        }
+
+        // 3. Start failure + failed delete -> omits CleanupEvidence and quarantines Technician.
+        {
+            let (fake, _tmp, target) = setup_fake_incus();
+            fake.fail_next_start("simulated start error");
+            fake.fail_instance_deletes();
+            let req = sample_request();
+            let err = execute(&target, &req, &OutputCancel::default()).unwrap_err();
+            assert_eq!(err.error.code(), "ci.runner_start_failed");
+            assert!(
+                err.cleanup.is_none(),
+                "incomplete teardown must emit no cleanup evidence"
+            );
+            let receipt = to_action_result(Uuid::nil(), Err(err));
+            assert!(!receipt.ok);
+            assert!(receipt.output.is_null());
+            // Technician itself is now quarantined against future runs.
+            let next = execute(&target, &req, &OutputCancel::default()).unwrap_err();
+            assert_eq!(next.error.code(), "ci.scaleset_quarantined");
+            assert!(next.cleanup.is_none());
+        }
     }
 }

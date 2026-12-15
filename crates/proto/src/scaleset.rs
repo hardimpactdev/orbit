@@ -328,9 +328,116 @@ pub struct RunResult {
     pub output_tail: String,
 }
 
+/// How the Technician established verified absence of a disposable CI container on a failed or
+/// cancelled [`crate::action::CI_SCALESET_RUN`] order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupDisposition {
+    /// Refused or cancelled on a clear Technician before `instance_create` was ever called.
+    NotCreated,
+    /// Identity-checked teardown confirmed the container absent from Incus and cleared durable
+    /// Technician intent state.
+    RemovedAndAbsent,
+}
+
+/// Explicit, strictly non-secret Technician attestation that no disposable CI container for a
+/// specific assignment remains on the node, carried in `ActionResult.output` on a failed or
+/// cancelled `ci.scaleset_run` receipt.
+///
+/// The Hub NEVER infers container absence from an error code or error class alone; it clears
+/// Technician quarantine only when a received receipt carries a valid [`CleanupEvidence`] whose
+/// assignment fields match the dispatched order verbatim and `cleanup_verified == true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanupEvidence {
+    /// Proof run ID bound to this assignment.
+    pub run_id: String,
+    /// Disposable container name bound to this assignment (`orbit-ci-<id>`).
+    pub container_name: String,
+    /// Ephemeral GitHub runner name bound to this assignment.
+    pub runner_name: String,
+    /// Local image alias bound to this assignment.
+    pub image_alias: String,
+    /// SHA-256 image fingerprint bound to this assignment.
+    pub image_fingerprint: String,
+    /// Explicit attestation that the container is verified absent and durable intent is clear.
+    pub cleanup_verified: bool,
+    /// How absence was verified (`not_created` or `removed_and_absent`).
+    pub disposition: CleanupDisposition,
+}
+
+impl CleanupEvidence {
+    /// Returns `true` only when this evidence explicitly attests `cleanup_verified == true` and
+    /// every identity field matches the dispatched assignment verbatim.
+    #[must_use]
+    pub fn matches_assignment(
+        &self,
+        run_id: &str,
+        container_name: &str,
+        runner_name: &str,
+        image_alias: &str,
+        image_fingerprint: &str,
+    ) -> bool {
+        self.cleanup_verified
+            && self.run_id == run_id
+            && self.container_name == container_name
+            && self.runner_name == runner_name
+            && self.image_alias == image_alias
+            && self.image_fingerprint == image_fingerprint
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_evidence_binds_assignment_and_rejects_unknown_fields() {
+        let fp = "a".repeat(64);
+        let ev = CleanupEvidence {
+            run_id: "proof-run-1".into(),
+            container_name: "orbit-ci-proof1".into(),
+            runner_name: "orbit-ci-runner-1".into(),
+            image_alias: "orbit-ci-runner-2.339.0".into(),
+            image_fingerprint: fp.clone(),
+            cleanup_verified: true,
+            disposition: CleanupDisposition::RemovedAndAbsent,
+        };
+        assert!(ev.matches_assignment(
+            "proof-run-1",
+            "orbit-ci-proof1",
+            "orbit-ci-runner-1",
+            "orbit-ci-runner-2.339.0",
+            &fp,
+        ));
+        assert!(!ev.matches_assignment(
+            "proof-run-other",
+            "orbit-ci-proof1",
+            "orbit-ci-runner-1",
+            "orbit-ci-runner-2.339.0",
+            &fp,
+        ));
+        assert!(!ev.matches_assignment(
+            "proof-run-1",
+            "orbit-ci-other",
+            "orbit-ci-runner-1",
+            "orbit-ci-runner-2.339.0",
+            &fp,
+        ));
+        let mut unverified = ev.clone();
+        unverified.cleanup_verified = false;
+        assert!(!unverified.matches_assignment(
+            "proof-run-1",
+            "orbit-ci-proof1",
+            "orbit-ci-runner-1",
+            "orbit-ci-runner-2.339.0",
+            &fp,
+        ));
+
+        let mut raw = serde_json::to_value(&ev).unwrap();
+        raw["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<CleanupEvidence>(raw).is_err());
+    }
 
     fn sample_request() -> RunRequest {
         RunRequest {

@@ -69,12 +69,17 @@ sequenceDiagram
       %%> - never passes JIT config in argv, Incus config, or persistent files
       I-->>A: Runner exits (or killed on timeout/cancellation)
       A->>I: Verify run identity markers & fingerprint, force-stop, delete container & confirm absent
-      A-->>G: Secret-free redacted receipt (exit code & verified cleanup)
-      G->>GH: Wait bounded for JobCompleted on Scale Set session
+      A-->>G: Secret-free receipt (RunResult on success, or primary failure + explicit assignment-bound CleanupEvidence only when non-creation or read-back absence is verified)
+      %%> Safe reconciliation boundaries (no blanket override):
+      %%> - Technician emits `CleanupEvidence` bound to `(run_id, container_name, runner_name, image_alias, image_fingerprint)` ONLY when it refused before `instance_create` on a clear store OR completed identity-checked deletion with read-back absence and removed durable intent
+      %%> - Hub NEVER infers container absence from error codes or classes alone; lost/uncertain replies, missing/mismatched evidence, identity mismatch, or incomplete teardown keep the proof quarantined with no blanket unlock override
+      G->>GH: Wait bounded for authoritative JobCompleted ("succeeded") matching dispatched job & runner
+      %%> Authoritative completion:
+      %%> - runner exit 0 alone never certifies proof success; missing `JobCompleted`, missing conclusion, non-`"succeeded"` conclusion, or runner/job mismatch fails closed
     else timeout, mismatch, ambiguity, or cancellation
       Note over G: Fail closed without issuing JIT config
     end
     Note over G: Bounded settling teardown on all paths
     G->>GH: Delete owned session, remove owned ephemeral runner (/distributedtask/pools/0/agents) & delete verified owned Scale Set
-    G->>D: Mark cleaned only when Hub & Technician cleanup both verified (else quarantine); store secret-free Operation outcome
+    G->>D: Mark cleaned ONLY when Hub teardown & explicit assignment-bound Technician cleanup are both verified (else quarantine, no blanket override); preserve original failure/cancellation outcome
   end

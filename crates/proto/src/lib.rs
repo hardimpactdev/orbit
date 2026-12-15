@@ -1190,11 +1190,21 @@ impl ActionResult {
     }
 
     pub fn failure(id: Uuid, error: impl Into<ActionError>) -> Self {
+        Self::failure_with_output(id, error, serde_json::Value::Null)
+    }
+
+    /// Builds a failed receipt carrying structured non-secret evidence in `output` alongside the
+    /// primary error (for example, explicit assignment-bound `ci.scaleset_run` cleanup proof).
+    pub fn failure_with_output(
+        id: Uuid,
+        error: impl Into<ActionError>,
+        output: serde_json::Value,
+    ) -> Self {
         let error = error.into();
         Self {
             id,
             ok: false,
-            output: serde_json::Value::Null,
+            output,
             error: Some(error.message().into()),
             error_code: Some(error.code().into()),
             failed_step: error.phase().map(str::to_owned),

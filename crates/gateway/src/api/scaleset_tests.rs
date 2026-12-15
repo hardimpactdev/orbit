@@ -30,9 +30,10 @@ use orbit_incus::fake::{ExecReply, Fake};
 use orbit_proto::action;
 use orbit_proto::scaleset::{
     APPROVED_INSTALLATION_ID, APPROVED_ORGANIZATION, APPROVED_REPOSITORY, APPROVED_REPOSITORY_ID,
-    BOOTSTRAP_PATH, OWNER_KEY, OWNER_VALUE, RUN_ID_KEY, RUNNER_GID, RUNNER_UID, RUNNER_WORKDIR,
-    RunRequest,
+    BOOTSTRAP_PATH, CleanupDisposition, CleanupEvidence, OWNER_KEY, OWNER_VALUE, RUN_ID_KEY,
+    RUNNER_GID, RUNNER_UID, RUNNER_WORKDIR, RunRequest,
 };
+use orbit_proto::{ActionError, ActionResult};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -167,6 +168,7 @@ struct MockGitHubState {
     runner_registration_bodies: Vec<Value>,
     session_refreshes: usize,
     long_poll_max_capacities: Vec<String>,
+    poll_wait: Duration,
     session_created: Arc<Notify>,
     message_ready: Arc<Notify>,
 }
@@ -209,6 +211,7 @@ impl MockGitHubState {
             runner_registration_bodies: Vec::new(),
             session_refreshes: 0,
             long_poll_max_capacities: Vec::new(),
+            poll_wait: Duration::from_secs(15),
             session_created: Arc::new(Notify::new()),
             message_ready: Arc::new(Notify::new()),
         }
@@ -292,13 +295,29 @@ fn job_available_message(message_id: i64, scale_set_name: &str) -> Value {
 }
 
 fn job_completed_message(message_id: i64, runner_request_id: i64, result: &str) -> Value {
-    let body = json!([{
+    job_completed_message_custom(message_id, runner_request_id, Some(result), None, None)
+}
+
+fn job_completed_message_custom(
+    message_id: i64,
+    runner_request_id: i64,
+    result: Option<&str>,
+    runner_id: Option<i64>,
+    runner_name: Option<&str>,
+) -> Value {
+    let mut entry = json!({
         "messageType": "JobCompleted",
         "runnerRequestId": runner_request_id,
         "requestLabels": null,
         "result": result
-    }])
-    .to_string();
+    });
+    if let Some(id) = runner_id {
+        entry["runnerId"] = json!(id);
+    }
+    if let Some(name) = runner_name {
+        entry["runnerName"] = json!(name);
+    }
+    let body = json!([entry]).to_string();
     json!({
         "messageId": message_id,
         "messageType": "RunnerScaleSetJobMessages",
@@ -818,7 +837,7 @@ async fn ss_get_message(
         .to_owned();
 
     let token = bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let (notify, bom) = {
+    let (notify, bom, poll_wait) = {
         let mut st = mock.lock().unwrap();
         if !st.is_valid_queue_token(token) {
             return Err(StatusCode::UNAUTHORIZED);
@@ -831,9 +850,13 @@ async fn ss_get_message(
                 st.emit_utf8_bom,
             ));
         }
-        (Arc::clone(&st.message_ready), st.emit_utf8_bom)
+        (
+            Arc::clone(&st.message_ready),
+            st.emit_utf8_bom,
+            st.poll_wait,
+        )
     };
-    let _ = tokio::time::timeout(Duration::from_secs(15), notify.notified()).await;
+    let _ = tokio::time::timeout(poll_wait, notify.notified()).await;
     let mut st = mock.lock().unwrap();
     if let Some(msg) = st.messages.pop_front() {
         Ok(json_with_optional_bom(StatusCode::OK, msg, bom))
@@ -1063,35 +1086,51 @@ fn setup_fake_incus(runner_exit_code: i64) -> (Arc<Fake>, tempfile::TempDir, Inc
     (fake, state_tmp, target)
 }
 
+fn build_app_with_receipt(
+    gh: &SyntheticGitHub,
+    handler: impl Fn(&str, &str, &Value) -> ActionResult + Send + Sync + 'static,
+) -> laravel::Application {
+    let api = gh.base_url.clone();
+    let handler = Arc::new(handler);
+    crate::app::testing_builder(move |s| {
+        s.github_api = api.clone().into();
+        let h = Arc::clone(&handler);
+        let agent =
+            bus::fake::Agent::new_with_receipt(move |node, kind, params| h(node, kind, params));
+        s.bus = Arc::new(bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+    .create()
+}
+
 fn build_app(
     gh: &SyntheticGitHub,
     target: IncusTarget,
     emit_job_completed_on_success: bool,
 ) -> laravel::Application {
-    let api = gh.base_url.clone();
     let gh_state = Arc::clone(&gh.state);
-    crate::app::testing_builder(move |s| {
-        s.github_api = api.clone().into();
-        let target = target.clone();
-        let gh_state = Arc::clone(&gh_state);
-        let agent = bus::fake::Agent::new_with_node(move |_node, kind, params| {
-            assert_eq!(kind, action::CI_SCALESET_RUN);
-            let req: RunRequest = serde_json::from_value(params.clone()).map_err(|err| {
-                orbit_proto::ActionError::coded("ci.scaleset_input_invalid", err.to_string())
-            })?;
-            let result = scaleset_runner::execute(&target, &req, &OutputCancel::default())?;
-            if emit_job_completed_on_success && result.exit_code == 0 {
-                gh_state
-                    .lock()
-                    .unwrap()
-                    .enqueue_message(job_completed_message(99, RUNNER_REQUEST_ID, "succeeded"));
+    build_app_with_receipt(gh, move |_node, kind, params| {
+        assert_eq!(kind, action::CI_SCALESET_RUN);
+        let req: RunRequest = match serde_json::from_value(params.clone()) {
+            Ok(req) => req,
+            Err(err) => {
+                return ActionResult::failure(
+                    Uuid::nil(),
+                    ActionError::coded("ci.scaleset_input_invalid", err.to_string()),
+                );
             }
-            serde_json::to_value(result)
-                .map_err(|err| orbit_proto::ActionError::from(err.to_string()))
-        });
-        s.bus = Arc::new(bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+        };
+        let outcome = scaleset_runner::execute(&target, &req, &OutputCancel::default());
+        if emit_job_completed_on_success
+            && let Ok(res) = &outcome
+            && res.exit_code == 0
+        {
+            gh_state
+                .lock()
+                .unwrap()
+                .enqueue_message(job_completed_message(99, RUNNER_REQUEST_ID, "succeeded"));
+        }
+        scaleset_runner::to_action_result(Uuid::nil(), outcome)
     })
-    .create()
 }
 
 async fn seed_fleet_and_app(s: &TestState, store_github_app: bool) {
@@ -1156,6 +1195,27 @@ fn assert_no_canaries(where_: &str, text: &str) {
             !text.contains(secret),
             "secret canary leaked into {where_}: {secret}"
         );
+    }
+}
+
+async fn finished_within(state: &TestState, id: &str, max_wait: Duration) -> Value {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let (_, body) = call(
+            state,
+            Method::GET,
+            &format!("/api/v1/operations/{id}"),
+            None,
+        )
+        .await;
+        if body["data"]["status"] != "running" && body["data"]["status"] != "queued" {
+            return body["data"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "operation {id} did not settle within {max_wait:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -2433,6 +2493,514 @@ async fn wait_timeout_cancellation_and_runner_failure_clean_up_all_resources() {
                     .is_none(),
                 "failed run container must be deleted"
             );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn verified_cleanup_on_start_failure_and_timeout_preserves_failure_and_admits_next_proof() {
+    // 1. Container start failure after creation + verified cleanup -> preserves
+    //    `ci.runner_start_failed`, marks proof `Cleaned`, and admits + succeeds on the next proof.
+    {
+        let gh = SyntheticGitHub::start();
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(job_available_message(1, SCALE_SET_NAME));
+        let (fake_incus, _tmp, target) = setup_fake_incus(0);
+        fake_incus.fail_next_start("simulated start failure");
+        let app = build_app(&gh, target.clone(), true);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let first_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let first_op = finished(&s, &first_id).await;
+            assert_eq!(first_op["status"], "failed", "{first_op}");
+            assert_eq!(first_op["error_code"], "ci.runner_start_failed");
+
+            let rec = sdb::get(first_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned);
+            assert!(rec.hub_cleanup_verified);
+            assert!(rec.technician_cleanup_verified);
+            assert_eq!(std::fs::read_dir(&target.state_dir).unwrap().count(), 0);
+            let container = rec.container_name.as_deref().unwrap();
+            assert!(
+                fake_incus
+                    .doc(&format!(
+                        "/1.0/instances/{container}?project=orbit-instances"
+                    ))
+                    .is_none(),
+                "start-failed container must be verified absent"
+            );
+            {
+                let st = gh.state.lock().unwrap();
+                assert!(st.all_owned_sessions_deleted());
+                assert!(st.all_created_scale_sets_deleted());
+                assert_eq!(st.removed_runners, vec![500]);
+            }
+
+            // Next proof MUST be admitted and succeed cleanly.
+            let next_set = "orbit-ci-proof-after-start-fail";
+            {
+                let mut st = gh.state.lock().unwrap();
+                st.jobs_response["jobs"][0]["labels"] = json!([next_set]);
+                st.enqueue_message(job_available_message(2, next_set));
+            }
+            let mut next_body = valid_proof_body();
+            next_body["scale_set_name"] = json!(next_set);
+            let (status2, reply2) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(next_body),
+            )
+            .await;
+            assert_eq!(status2, StatusCode::ACCEPTED, "{reply2}");
+            let second_op = finished(&s, reply2["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(second_op["status"], "succeeded", "{second_op}");
+            assert_eq!(second_op["result"]["job_result"], "succeeded");
+            assert_eq!(second_op["result"]["teardown_verified"], true);
+            assert_operations_hold_none_of(&all_canaries()).await;
+            assert_scaleset_table_holds_no_canaries().await;
+        })
+        .await;
+    }
+
+    // 2. Runner execution timeout + verified cleanup -> preserves `ci.runner_timeout`, marks proof
+    //    `Cleaned`, and admits + succeeds on the next proof.
+    {
+        let gh = SyntheticGitHub::start();
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(job_available_message(1, SCALE_SET_NAME));
+        let (fake_incus, _tmp, target) = setup_fake_incus(0);
+        fake_incus.timeout_next_exec(BOOTSTRAP_PATH);
+        let app = build_app(&gh, target.clone(), true);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let mut timeout_body = valid_proof_body();
+            timeout_body["job_timeout_seconds"] = json!(5);
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(timeout_body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let first_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let first_op = finished_within(&s, &first_id, Duration::from_secs(12)).await;
+            assert_eq!(first_op["status"], "failed", "{first_op}");
+            assert_eq!(first_op["error_code"], "ci.runner_timeout");
+
+            let rec = sdb::get(first_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned);
+            assert!(rec.hub_cleanup_verified);
+            assert!(rec.technician_cleanup_verified);
+            assert_eq!(std::fs::read_dir(&target.state_dir).unwrap().count(), 0);
+            let container = rec.container_name.as_deref().unwrap();
+            assert!(
+                fake_incus
+                    .doc(&format!(
+                        "/1.0/instances/{container}?project=orbit-instances"
+                    ))
+                    .is_none(),
+                "timed-out container must be verified absent"
+            );
+
+            // Next proof MUST be admitted and succeed cleanly.
+            let next_set = "orbit-ci-proof-after-timeout";
+            {
+                let mut st = gh.state.lock().unwrap();
+                st.jobs_response["jobs"][0]["labels"] = json!([next_set]);
+                st.enqueue_message(job_available_message(2, next_set));
+            }
+            let mut next_body = valid_proof_body();
+            next_body["scale_set_name"] = json!(next_set);
+            let (status2, reply2) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(next_body),
+            )
+            .await;
+            assert_eq!(status2, StatusCode::ACCEPTED, "{reply2}");
+            let second_op = finished(&s, reply2["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(second_op["status"], "succeeded", "{second_op}");
+            assert_eq!(second_op["result"]["job_result"], "succeeded");
+            assert_eq!(second_op["result"]["teardown_verified"], true);
+            assert_operations_hold_none_of(&all_canaries()).await;
+            assert_scaleset_table_holds_no_canaries().await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn uncertain_cleanup_mismatched_evidence_or_bare_error_code_quarantines_and_blocks_next_proof()
+ {
+    // 1. Incomplete teardown on Technician (delete fails after start error) -> preserves primary
+    //    failure, omits CleanupEvidence, quarantines both sides, and blocks next proof.
+    {
+        let gh = SyntheticGitHub::start();
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(job_available_message(1, SCALE_SET_NAME));
+        let (fake_incus, _tmp, target) = setup_fake_incus(0);
+        fake_incus.fail_next_start("simulated start failure");
+        fake_incus.fail_instance_deletes();
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "ci.runner_start_failed");
+
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Quarantined);
+            assert!(rec.hub_cleanup_verified);
+            assert!(!rec.technician_cleanup_verified);
+
+            let (blocked_status, blocked_body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(blocked_status, StatusCode::CONFLICT, "{blocked_body}");
+            assert_eq!(blocked_body["error"]["code"], "ci.scaleset_quarantined");
+        })
+        .await;
+    }
+
+    // 2. Bare pre-create error code WITHOUT CleanupEvidence -> Hub NEVER infers absence from
+    //    error class alone; quarantines and blocks next proof.
+    {
+        let gh = SyntheticGitHub::start();
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(job_available_message(1, SCALE_SET_NAME));
+        let app = build_app_with_receipt(&gh, |_node, kind, _params| {
+            assert_eq!(kind, action::CI_SCALESET_RUN);
+            ActionResult::failure(
+                Uuid::nil(),
+                ActionError::coded("ci.runner_image_unverified", "no evidence attached"),
+            )
+        });
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "ci.runner_image_unverified");
+
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Quarantined);
+            assert!(!rec.technician_cleanup_verified);
+
+            let (blocked_status, blocked_body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(blocked_status, StatusCode::CONFLICT, "{blocked_body}");
+            assert_eq!(blocked_body["error"]["code"], "ci.scaleset_quarantined");
+        })
+        .await;
+    }
+
+    // 3. Mismatched CleanupEvidence assignment binding (wrong container_name) -> rejected;
+    //    quarantines and blocks next proof.
+    {
+        let gh = SyntheticGitHub::start();
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(job_available_message(1, SCALE_SET_NAME));
+        let app = build_app_with_receipt(&gh, |_node, kind, params| {
+            assert_eq!(kind, action::CI_SCALESET_RUN);
+            let req: RunRequest = serde_json::from_value(params.clone()).unwrap();
+            let wrong_evidence = CleanupEvidence {
+                run_id: req.run_id,
+                container_name: "orbit-ci-wrongcontainer".into(),
+                runner_name: req.runner_name,
+                image_alias: req.image_alias,
+                image_fingerprint: req.image_fingerprint,
+                cleanup_verified: true,
+                disposition: CleanupDisposition::RemovedAndAbsent,
+            };
+            ActionResult::failure_with_output(
+                Uuid::nil(),
+                ActionError::coded("ci.runner_timeout", "timed out"),
+                serde_json::to_value(wrong_evidence).unwrap(),
+            )
+        });
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "ci.runner_timeout");
+
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Quarantined);
+            assert!(!rec.technician_cleanup_verified);
+
+            let (blocked_status, blocked_body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(blocked_status, StatusCode::CONFLICT, "{blocked_body}");
+            assert_eq!(blocked_body["error"]["code"], "ci.scaleset_quarantined");
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn runner_exit_zero_without_authoritative_successful_completion_fails_closed() {
+    // 1. JobCompleted arrives with missing/null conclusion -> fails `scaleset.completion_unverified`.
+    {
+        let gh = SyntheticGitHub::start();
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(job_available_message(1, SCALE_SET_NAME));
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let gh_state = Arc::clone(&gh.state);
+        let app = build_app_with_receipt(&gh, move |_node, kind, params| {
+            assert_eq!(kind, action::CI_SCALESET_RUN);
+            let req: RunRequest = serde_json::from_value(params.clone()).unwrap();
+            let outcome = scaleset_runner::execute(&target, &req, &OutputCancel::default());
+            if outcome.is_ok() {
+                gh_state
+                    .lock()
+                    .unwrap()
+                    .enqueue_message(job_completed_message_custom(
+                        99,
+                        RUNNER_REQUEST_ID,
+                        None,
+                        Some(500),
+                        Some(&req.runner_name),
+                    ));
+            }
+            scaleset_runner::to_action_result(Uuid::nil(), outcome)
+        });
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.completion_unverified");
+
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned);
+            assert!(rec.hub_cleanup_verified);
+            assert!(rec.technician_cleanup_verified);
+        })
+        .await;
+    }
+
+    // 2. JobCompleted arrives with `"failed"` conclusion despite runner exit 0 -> fails
+    //    `scaleset.job_not_succeeded`.
+    {
+        let gh = SyntheticGitHub::start();
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(job_available_message(1, SCALE_SET_NAME));
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let gh_state = Arc::clone(&gh.state);
+        let app = build_app_with_receipt(&gh, move |_node, kind, params| {
+            assert_eq!(kind, action::CI_SCALESET_RUN);
+            let req: RunRequest = serde_json::from_value(params.clone()).unwrap();
+            let outcome = scaleset_runner::execute(&target, &req, &OutputCancel::default());
+            if outcome.is_ok() {
+                gh_state
+                    .lock()
+                    .unwrap()
+                    .enqueue_message(job_completed_message_custom(
+                        99,
+                        RUNNER_REQUEST_ID,
+                        Some("failed"),
+                        Some(500),
+                        Some(&req.runner_name),
+                    ));
+            }
+            scaleset_runner::to_action_result(Uuid::nil(), outcome)
+        });
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.job_not_succeeded");
+
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned);
+            let st = gh.state.lock().unwrap();
+            assert!(st.all_owned_sessions_deleted());
+            assert!(st.all_created_scale_sets_deleted());
+            assert_eq!(st.removed_runners, vec![500]);
+        })
+        .await;
+    }
+
+    // 3. JobCompleted carries mismatched runnerId -> fails `scaleset.correlation_mismatch`.
+    {
+        let gh = SyntheticGitHub::start();
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(job_available_message(1, SCALE_SET_NAME));
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let gh_state = Arc::clone(&gh.state);
+        let app = build_app_with_receipt(&gh, move |_node, kind, params| {
+            assert_eq!(kind, action::CI_SCALESET_RUN);
+            let req: RunRequest = serde_json::from_value(params.clone()).unwrap();
+            let outcome = scaleset_runner::execute(&target, &req, &OutputCancel::default());
+            if outcome.is_ok() {
+                gh_state
+                    .lock()
+                    .unwrap()
+                    .enqueue_message(job_completed_message_custom(
+                        99,
+                        RUNNER_REQUEST_ID,
+                        Some("succeeded"),
+                        Some(999_999),
+                        Some(&req.runner_name),
+                    ));
+            }
+            scaleset_runner::to_action_result(Uuid::nil(), outcome)
+        });
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.correlation_mismatch");
+
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned);
+        })
+        .await;
+    }
+
+    // 4. Runner exits 0, but no JobCompleted ever arrives before deadline -> fails
+    //    `scaleset.completion_unverified` (never certifies success).
+    {
+        let gh = SyntheticGitHub::start();
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.poll_wait = Duration::from_millis(50);
+            st.enqueue_message(job_available_message(1, SCALE_SET_NAME));
+        }
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let mut body = valid_proof_body();
+            body["teardown_timeout_seconds"] = json!(10);
+            let (status, reply) =
+                call(&s, Method::POST, "/api/v1/ci/scaleset/proof", Some(body)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished_within(&s, &op_id, Duration::from_secs(15)).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.completion_unverified");
+
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned);
+            assert!(rec.hub_cleanup_verified);
+            assert!(rec.technician_cleanup_verified);
+            let st = gh.state.lock().unwrap();
+            assert!(st.all_owned_sessions_deleted());
+            assert!(st.all_created_scale_sets_deleted());
+            assert_eq!(st.removed_runners, vec![500]);
         })
         .await;
     }

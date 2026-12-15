@@ -11,11 +11,22 @@
 //! - Fail-closed correlation against both Scale Set messages and GitHub REST API (`correlate.rs`)
 //! - Deduplication of duplicate job messages, acknowledgement ONLY after validation/acquisition,
 //!   and refusal of any second/foreign job
-//! - Sealed one-use `ci.scaleset_run` order dispatch via `orbit_gateway_core::operations::send_order`
-//!   (zeroizing transient JSON params before awaiting)
-//! - Unconditional settling teardown (`cancel::settling`) verifying deletion of ONLY owned
-//!   resources; any ambiguous outcome or unverified cleanup on either Hub or Technician
-//!   quarantines the proof and keeps single-proof admission blocked across restarts
+//! - Sealed one-use `ci.scaleset_run` order dispatch via
+//!   `orbit_gateway_core::operations::send_order_receipt` (zeroizing transient JSON params before
+//!   awaiting)
+//! - Safe reconciliation boundaries (no blanket override):
+//!   - Hub NEVER infers Technician container absence from an error code or error class alone.
+//!   - Technician cleanup is marked verified ONLY when a received `ci.scaleset_run` receipt carries
+//!     either a matching [`RunResult`] with `cleanup_verified == true` or an explicit,
+//!     assignment-bound [`CleanupEvidence`] (`run_id`, `container_name`, `runner_name`,
+//!     `image_alias`, `image_fingerprint`, `cleanup_verified == true`) in `ActionResult.output`.
+//!   - Lost/timed-out order replies, missing/mismatched cleanup evidence, identity mismatch, or
+//!     incomplete Hub/Technician teardown ALWAYS quarantine single-proof admission across restarts
+//!     with no blanket override or unverified unlock switch.
+//!   - Verified cleanup on a failed/cancelled Technician run preserves the original failure or
+//!     cancellation outcome while marking the proof `Cleaned` once Hub teardown also verifies clean.
+//! - Authoritative completion: runner exit `0` alone NEVER certifies proof success; a matching
+//!   `JobCompleted` event with `"succeeded"` conclusion is mandatory.
 //! - Durable Hub restart recovery (`resume_interrupted_proof`): never replays a proof, reconciles
 //!   owned resources by exact persisted identity only, and quarantines on any ambiguity.
 
@@ -27,7 +38,7 @@ use orbit_gateway_core::AppState;
 use orbit_gateway_core::db::scaleset::{self as sdb, Phase};
 use orbit_gateway_core::operations::{self, JobError, cancel};
 use orbit_proto::action;
-use orbit_proto::scaleset::{ResourceLimits, RunRequest, RunResult};
+use orbit_proto::scaleset::{CleanupEvidence, ResourceLimits, RunRequest, RunResult};
 use serde::Serialize;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -39,7 +50,9 @@ use super::auth::{
 use super::client::{
     DEFAULT_RUNNER_GROUP_ID, JobMessage, JobMessageBase, ScaleSetClient, ScaleSetSession,
 };
-use super::correlate::{ApprovedJob, verify_github_run_and_job, verify_job_message};
+use super::correlate::{
+    ApprovedJob, verify_github_run_and_job, verify_job_completed, verify_job_message,
+};
 use super::{RedactedSecret, ScaleSetError};
 use crate::github::Credentials;
 
@@ -73,7 +86,7 @@ pub struct ProofOutcome {
     pub job_name: String,
     pub runner_id: i64,
     pub runner_name: String,
-    pub job_result: Option<String>,
+    pub job_result: String,
     pub runner: RunResult,
     pub teardown_verified: bool,
 }
@@ -90,26 +103,6 @@ struct OwnedResources {
     order_dispatched: bool,
     technician_cleanup_verified: bool,
     job_completed: bool,
-}
-
-/// Technician error codes guaranteed to be returned BEFORE any Incus container is created.
-fn is_pre_create_technician_refusal(code: &str) -> bool {
-    matches!(
-        code,
-        "ci.scaleset_input_invalid"
-            | "ci.scaleset_quarantined"
-            | "ci.scaleset_busy"
-            | "ci.runner_profile_invalid"
-            | "ci.runner_profile_failed"
-            | "ci.runner_acl_unowned"
-            | "ci.runner_acl_drifted"
-            | "ci.runner_acl_shared"
-            | "ci.runner_profile_unowned"
-            | "ci.runner_profile_drifted"
-            | "ci.runner_profile_shared"
-            | "ci.runner_image_unverified"
-            | "ci.runner_name_exists"
-    )
 }
 
 fn db_job_err(err: impl std::fmt::Display) -> JobError {
@@ -523,7 +516,7 @@ async fn execute_with_owned(
 
     let run_request = RunRequest {
         run_id: cfg.run_id.clone(),
-        container_name,
+        container_name: container_name.clone(),
         runner_name: generated.runner.name.clone(),
         image_alias: cfg.image_alias.clone(),
         image_fingerprint: cfg.image_fingerprint.clone(),
@@ -553,34 +546,67 @@ async fn execute_with_owned(
     let raw_params = std::mem::take(&mut order_params.0);
     drop(order_params);
 
-    let receipt_value = match operations::send_order(
+    // Receive the complete ActionResult receipt so verified-cleanup evidence bound to this exact
+    // assignment survives execution failures/cancellations without ever inferring absence from
+    // error codes alone. Transport errors, timeouts, or lost replies return `Err` and leave
+    // `owned.technician_cleanup_verified == false` (quarantined).
+    let receipt = operations::send_order_receipt(
         state,
         &cfg.node,
         action::CI_SCALESET_RUN,
         raw_params,
         order_id,
     )
-    .await
-    {
-        Ok(val) => val,
-        Err(err) => {
-            if is_pre_create_technician_refusal(err.code()) {
-                owned.technician_cleanup_verified = true;
-                let _ = sdb::mark_technician_cleanup_verified(operation_id, None, Utc::now()).await;
-            }
-            return Err(err);
-        }
-    };
+    .await?;
 
-    let runner_result: RunResult = serde_json::from_value(receipt_value).map_err(|_| {
+    if !receipt.ok {
+        let verified_cleanup = serde_json::from_value::<CleanupEvidence>(receipt.output.clone())
+            .ok()
+            .is_some_and(|evidence| {
+                evidence.matches_assignment(
+                    &cfg.run_id,
+                    &container_name,
+                    &generated.runner.name,
+                    &cfg.image_alias,
+                    &cfg.image_fingerprint,
+                )
+            });
+        if verified_cleanup
+            && sdb::mark_technician_cleanup_verified(operation_id, None, Utc::now())
+                .await
+                .is_ok()
+        {
+            owned.technician_cleanup_verified = true;
+        }
+        return Err(match receipt.into_result() {
+            Err(err) => err,
+            Ok(_) => JobError::coded(
+                "ci.scaleset_receipt_invalid",
+                "Technician returned a malformed ci.scaleset_run failure receipt",
+            ),
+        });
+    }
+
+    let runner_result: RunResult = serde_json::from_value(receipt.output).map_err(|_| {
         JobError::coded(
             "ci.scaleset_receipt_invalid",
             "Technician returned an invalid ci.scaleset_run receipt",
         )
     })?;
 
+    let assignment_matches = runner_result.run_id == cfg.run_id
+        && runner_result.container_name == container_name
+        && runner_result.runner_name == generated.runner.name
+        && runner_result.image_alias == cfg.image_alias
+        && runner_result.image_fingerprint == cfg.image_fingerprint;
+    if !assignment_matches {
+        return Err(JobError::coded(
+            "ci.scaleset_receipt_invalid",
+            "Technician ci.scaleset_run receipt did not match the dispatched assignment",
+        ));
+    }
+
     if runner_result.cleanup_verified {
-        owned.technician_cleanup_verified = true;
         sdb::mark_technician_cleanup_verified(
             operation_id,
             Some(Phase::WaitingCompletion),
@@ -588,6 +614,7 @@ async fn execute_with_owned(
         )
         .await
         .map_err(db_job_err)?;
+        owned.technician_cleanup_verified = true;
     } else {
         return Err(JobError::coded(
             "ci.runner_cleanup_failed",
@@ -605,22 +632,23 @@ async fn execute_with_owned(
         ));
     }
 
-    // 8. Wait bounded for JobCompleted on the Scale Set session, deduplicating repeated messages
-    //    for our dispatched request and failing closed if any foreign job appears.
+    // 8. Require a matching authoritative `JobCompleted` with `"succeeded"` conclusion on the
+    //    Scale Set session. Runner exit 0 alone NEVER certifies GitHub job success.
     let completion_deadline = Instant::now() + cfg.teardown_timeout.min(Duration::from_secs(30));
     let job_result = observe_job_completion(
         client,
         scale_set.id,
         &mut session,
+        &cfg.approved_job,
         runner_request_id,
+        generated.runner.id,
+        &generated.runner.name,
         &mut last_message_id,
         &mut seen_message_ids,
         completion_deadline,
     )
     .await?;
-    if job_result.is_some() {
-        owned.job_completed = true;
-    }
+    owned.job_completed = true;
 
     Ok(ProofOutcome {
         run_id: cfg.run_id.clone(),
@@ -733,25 +761,41 @@ fn select_or_reject(
     }
 }
 
-/// Observes `JobCompleted` for our single dispatched `runner_request_id`, deduplicating repeated
-/// deliveries for that request ID and refusing any foreign job.
+/// Observes an authoritative `JobCompleted` for our single dispatched `runner_request_id`,
+/// deduplicating repeated deliveries for that request ID and failing closed on missing completion,
+/// missing or non-`"succeeded"` conclusion, identity mismatch, upstream error, or any foreign job.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "completion verification binds session cursor, approved job tuple, and dispatched runner identity"
+)]
 async fn observe_job_completion(
     client: &ScaleSetClient,
     scale_set_id: i64,
     session: &mut ScaleSetSession,
+    approved: &ApprovedJob,
     dispatched_request_id: i64,
+    expected_runner_id: i64,
+    expected_runner_name: &str,
     last_message_id: &mut i64,
     seen_message_ids: &mut HashSet<i64>,
     deadline: Instant,
-) -> Result<Option<String>, JobError> {
+) -> Result<String, JobError> {
     loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Ok(None);
+            return Err(ScaleSetError::CompletionUnverified(
+                "timed out waiting for authoritative GitHub JobCompleted after runner exit 0"
+                    .into(),
+            )
+            .into_job_error());
         };
         if remaining.is_zero() {
-            return Ok(None);
+            return Err(ScaleSetError::CompletionUnverified(
+                "timed out waiting for authoritative GitHub JobCompleted after runner exit 0"
+                    .into(),
+            )
+            .into_job_error());
         }
-        let message = match cancel::wait(async {
+        let message = cancel::wait(async {
             match tokio::time::timeout(
                 remaining,
                 client.get_message(scale_set_id, session, *last_message_id, 1, remaining),
@@ -759,17 +803,17 @@ async fn observe_job_completion(
             .await
             {
                 Ok(res) => res.map_err(ScaleSetError::into_job_error),
-                Err(_) => Ok(None),
+                Err(_) => Err(ScaleSetError::CompletionUnverified(
+                    "timed out waiting for authoritative GitHub JobCompleted after runner exit 0"
+                        .into(),
+                )
+                .into_job_error()),
             }
         })
-        .await
-        {
-            Ok(msg) => msg,
-            Err(err) if err.code() == orbit_proto::rpc::CANCELLED => return Err(err),
-            Err(_) => return Ok(None),
-        };
+        .await?;
+
         let Some(message) = message else {
-            return Ok(None);
+            continue;
         };
         *last_message_id = (*last_message_id).max(message.message_id);
         let _ = client
@@ -781,11 +825,21 @@ async fn observe_job_completion(
         for job_msg in &message.jobs {
             match job_msg {
                 JobMessage::Completed(base) if base.runner_request_id == dispatched_request_id => {
-                    return Ok(Some(
-                        base.result
-                            .clone()
-                            .unwrap_or_else(|| "completed".to_owned()),
-                    ));
+                    return verify_job_completed(
+                        approved,
+                        dispatched_request_id,
+                        expected_runner_id,
+                        expected_runner_name,
+                        base,
+                    )
+                    .map_err(ScaleSetError::into_job_error);
+                }
+                JobMessage::Completed(base) => {
+                    return Err(ScaleSetError::UnexpectedJob(format!(
+                        "unexpected foreign JobCompleted {} arrived while observing completion of {}",
+                        base.runner_request_id, dispatched_request_id
+                    ))
+                    .into_job_error());
                 }
                 JobMessage::Available(base) | JobMessage::Assigned(base)
                     if base.runner_request_id == dispatched_request_id =>
@@ -799,7 +853,7 @@ async fn observe_job_completion(
                     ))
                     .into_job_error());
                 }
-                JobMessage::Started(_) | JobMessage::Completed(_) | JobMessage::Unknown(_) => {}
+                JobMessage::Started(_) | JobMessage::Unknown(_) => {}
             }
         }
     }

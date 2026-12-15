@@ -81,9 +81,9 @@ pub struct Context {
 /// `ci.scaleset_run`'s one-use `jit_config`) are zeroized before long-running execution begins.
 pub(crate) fn dispatch_owned(ctx: &Context, mut req: ActionRequest) -> ActionResult {
     if req.kind == action::CI_SCALESET_RUN {
-        let result = scaleset::run_owned(ctx, &mut req.params);
+        let result = scaleset::run_owned_action(ctx, req.id, &mut req.params);
         orbit_proto::seal::zeroize_value(&mut req.params);
-        return finalize(req.id, &req.kind, result);
+        return result;
     }
     let result = dispatch(ctx, &req);
     orbit_proto::seal::zeroize_value(&mut req.params);
@@ -92,6 +92,9 @@ pub(crate) fn dispatch_owned(ctx: &Context, mut req: ActionRequest) -> ActionRes
 
 /// Runs one action by its kind.
 pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
+    if req.kind == action::CI_SCALESET_RUN {
+        return scaleset::run_action(ctx, req.id, &req.params);
+    }
     let _instance = instance_lock::instance_of(&req.kind, &req.params).map(instance_lock::hold);
     let result = match req.kind.as_str() {
         action::INSTANCE_CHECK => instance::check::run(ctx, &req.params),
@@ -249,7 +252,6 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::NODE_POOL_EXPAND => storage::expand_pool(ctx, &req.params),
         action::INCUS_PEER_CLIENT_IDENTITY => instance::peer_client_identity(ctx, &req.params),
         action::INCUS_PEER_TRUST_ENSURE => instance::peer_trust_ensure(ctx, &req.params),
-        action::CI_SCALESET_RUN => scaleset::run(ctx, &req.params),
         other => {
             Err(ActionError::from(format!("unknown action kind: {other}"))
                 .with_code("action.unknown"))

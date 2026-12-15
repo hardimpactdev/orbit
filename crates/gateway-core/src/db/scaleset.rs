@@ -10,7 +10,9 @@ use super::{Result, sql, time, ts};
 /// Durable lifecycle phase of one bounded Scale Set proof.
 ///
 /// Only `Cleaned` releases single-proof admission; `Quarantined` and every in-progress phase keep
-/// admission blocked across Hub restarts.
+/// admission blocked across Hub restarts. `Cleaned` is written ONLY when both Hub teardown and
+/// explicit assignment-bound Technician cleanup have been verified — there is no blanket override
+/// or force-clear operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Admitted,

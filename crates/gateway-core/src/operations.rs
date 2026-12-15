@@ -937,6 +937,20 @@ pub async fn send_order(
     params: Value,
     id: String,
 ) -> JobResult {
+    send_order_receipt(state, node, kind, params, id)
+        .await?
+        .into_result()
+}
+
+/// Sends one action as order `id` ([`step_order_id`]) and returns the full [`orbit_proto::ActionResult`]
+/// receipt, preserving structured failure evidence in `output` when `ok` is `false`.
+pub async fn send_order_receipt(
+    state: &AppState,
+    node: &str,
+    kind: &str,
+    params: Value,
+    id: String,
+) -> Result<orbit_proto::ActionResult, JobError> {
     let mut params = ZeroizingParams(params);
     // The agent drops an order whose id it cannot journal without a receipt; refuse it here instead of waiting it out.
     if !orbit_proto::is_order_id(&id) {
@@ -970,9 +984,7 @@ pub async fn send_order(
     // Zeroize and release plaintext JSON params before awaiting the potentially long order run.
     drop(params);
     // Keep the order and cancellation RPC futures off the stack of multi-step jobs.
-    Box::pin(cancel::send(&state.bus, node, &recipient, &order, timeout))
-        .await?
-        .into_result()
+    Box::pin(cancel::send(&state.bus, node, &recipient, &order, timeout)).await
 }
 
 #[cfg(test)]

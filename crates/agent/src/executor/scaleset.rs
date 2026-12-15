@@ -6,11 +6,12 @@
 
 use std::path::PathBuf;
 
-use orbit_agent::scaleset_runner::{self, IncusTarget};
-use orbit_proto::ActionError;
+use orbit_agent::scaleset_runner::{self, IncusTarget, RunFailure};
 use orbit_proto::scaleset::RunRequest;
+use orbit_proto::{ActionError, ActionResult};
 use serde::Deserialize as _;
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::roles::{self, access, instances, runtime::Flavor};
 use super::{Context, cancellation};
@@ -78,39 +79,61 @@ pub(crate) fn reconcile_on_startup(roles: &roles::Settings) {
 }
 
 /// Entrypoint for `executor::dispatch` (`action::CI_SCALESET_RUN`). Deserializes directly from
-/// `&Value` without cloning the JSON tree.
-pub(super) fn run(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    let request = RunRequest::deserialize(params).map_err(|err| {
-        ActionError::coded(
-            "ci.scaleset_input_invalid",
-            format!("invalid ci.scaleset_run parameters: {err}"),
-        )
-    })?;
-    run_request(ctx, request)
+/// `&Value` without cloning the JSON tree and returns a complete [`ActionResult`] preserving
+/// explicit assignment-bound [`orbit_proto::scaleset::CleanupEvidence`] on verified-clean failures.
+pub(super) fn run_action(ctx: &Context, id: Uuid, params: &Value) -> ActionResult {
+    let request = match RunRequest::deserialize(params) {
+        Ok(request) => request,
+        Err(err) => {
+            return scaleset_runner::to_action_result(
+                id,
+                Err(RunFailure::unverified(ActionError::coded(
+                    "ci.scaleset_input_invalid",
+                    format!("invalid ci.scaleset_run parameters: {err}"),
+                ))),
+            );
+        }
+    };
+    run_request(ctx, id, request)
 }
 
 /// Entrypoint for owned order execution: deserializes [`RunRequest`] and immediately zeroizes
 /// `params` before executing the disposable CI container so no unzeroized JSON copy of
 /// `jit_config` lingers in heap memory during the job run.
-pub(super) fn run_owned(ctx: &Context, params: &mut Value) -> Result<Value, ActionError> {
+pub(super) fn run_owned_action(ctx: &Context, id: Uuid, params: &mut Value) -> ActionResult {
     let parsed = RunRequest::deserialize(&*params);
     orbit_proto::seal::zeroize_value(params);
     *params = Value::Null;
-    let request = parsed.map_err(|err| {
-        ActionError::coded(
-            "ci.scaleset_input_invalid",
-            format!("invalid ci.scaleset_run parameters: {err}"),
-        )
-    })?;
-    run_request(ctx, request)
+    let request = match parsed {
+        Ok(request) => request,
+        Err(err) => {
+            return scaleset_runner::to_action_result(
+                id,
+                Err(RunFailure::unverified(ActionError::coded(
+                    "ci.scaleset_input_invalid",
+                    format!("invalid ci.scaleset_run parameters: {err}"),
+                ))),
+            );
+        }
+    };
+    run_request(ctx, id, request)
 }
 
-fn run_request(ctx: &Context, request: RunRequest) -> Result<Value, ActionError> {
-    request
-        .validate()
-        .map_err(|msg| ActionError::coded("ci.scaleset_input_invalid", msg))?;
-    let target = resolve_target(ctx)?;
+fn run_request(ctx: &Context, id: Uuid, request: RunRequest) -> ActionResult {
+    if let Err(msg) = request.validate() {
+        return scaleset_runner::to_action_result(
+            id,
+            Err(RunFailure::unverified(ActionError::coded(
+                "ci.scaleset_input_invalid",
+                msg,
+            ))),
+        );
+    }
+    let target = match resolve_target(ctx) {
+        Ok(target) => target,
+        Err(err) => return scaleset_runner::to_action_result(id, Err(RunFailure::unverified(err))),
+    };
     let cancel = cancellation::signal().unwrap_or_default();
-    let result = scaleset_runner::execute(&target, &request, &cancel)?;
-    serde_json::to_value(result).map_err(|err| ActionError::from(err.to_string()))
+    let outcome = scaleset_runner::execute(&target, &request, &cancel);
+    scaleset_runner::to_action_result(id, outcome)
 }
