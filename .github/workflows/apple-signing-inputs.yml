@@ -798,6 +798,11 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       run_attempt: ${{ steps.version.outputs.run_attempt }}
+      cef_pin_status: ${{ steps.cef_release.outputs.cef_pin_status }}
+      cef_release_tag: ${{ steps.cef_release.outputs.cef_release_tag }}
+      cef_version: ${{ steps.cef_release.outputs.cef_version }}
+      cef_archive_sha256: ${{ steps.cef_release.outputs.cef_archive_sha256 }}
+      cef_archive_bytes: ${{ steps.cef_release.outputs.cef_archive_bytes }}
     steps:
       - name: macOS 27 with its SDK
         # Before checkout: the repository root exists, a job's default folder does not yet.
@@ -838,15 +843,130 @@ jobs:
       - name: Build release conn-app
         run: cargo build --locked --release -p conn-app --bin conn-app
 
+      - name: Resolve pinned Chromium release metadata
+        id: cef_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+
+          repo = "hardimpactdev/orbit"
+          asset_name = "conn-cef-macos-arm64.zip"
+          pin_path = Path("scripts/chromium-pin.json")
+          pin = json.loads(pin_path.read_text(encoding="utf-8"))
+          if not isinstance(pin, dict) or set(pin) != {"cef_version", "platform", "upstream_sha256", "upstream_bytes"}:
+              raise SystemExit(f"{pin_path}: invalid chromium-pin.json keys: {sorted(pin) if isinstance(pin, dict) else type(pin).__name__}")
+          if pin["platform"] != "macosarm64":
+              raise SystemExit(f"{pin_path}: unexpected platform {pin['platform']!r}")
+          cef_version = pin["cef_version"]
+          m = re.fullmatch(
+              r"([0-9]+\.[0-9]+\.[0-9]+)\+(g[0-9a-f]{7,})\+chromium-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+",
+              cef_version if isinstance(cef_version, str) else "",
+          )
+          if not m:
+              raise SystemExit(f"{pin_path}: invalid cef_version {cef_version!r}")
+          if not isinstance(pin["upstream_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", pin["upstream_sha256"]):
+              raise SystemExit(f"{pin_path}: invalid upstream_sha256")
+          if isinstance(pin["upstream_bytes"], bool) or not isinstance(pin["upstream_bytes"], int) or pin["upstream_bytes"] <= 0:
+              raise SystemExit(f"{pin_path}: invalid upstream_bytes")
+
+          tag = f"cef-{m.group(1)}-{m.group(2)}"
+          proc = subprocess.run(
+              ["gh", "api", "-i", f"repos/{repo}/releases/tags/{tag}"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          first_line = (proc.stdout.splitlines() or [""])[0]
+          status_match = re.match(r"^HTTP/[0-9.]+ ([0-9]{3})\b", first_line)
+          status = int(status_match.group(1)) if status_match else None
+
+          def emit(status_name: str, version: str = "", sha256: str = "", size: str = "") -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"cef_pin_status={status_name}\n")
+                  out.write(f"cef_release_tag={tag}\n")
+                  out.write(f"cef_version={version}\n")
+                  out.write(f"cef_archive_sha256={sha256}\n")
+                  out.write(f"cef_archive_bytes={size}\n")
+
+          if status == 404:
+              print(
+                  f"::notice::Fixed Chromium release {tag} is not published yet (HTTP 404); "
+                  f"assembling bootstrap readiness-only Commander bundle without OrbitCef* Info.plist pins "
+                  f"(never signable until {tag} is published)."
+              )
+              emit("unpinned-bootstrap")
+              raise SystemExit(0)
+
+          if proc.returncode != 0 or status != 200:
+              raise SystemExit(
+                  f"Failed to read fixed Chromium release {tag} (exit={proc.returncode}, http={status}): "
+                  f"{proc.stderr.strip() or first_line}"
+              )
+
+          sep = "\r\n\r\n" if "\r\n\r\n" in proc.stdout else "\n\n"
+          if sep not in proc.stdout:
+              raise SystemExit(f"Malformed gh api response for {tag}: missing header/body separator")
+          body = proc.stdout.split(sep, 1)[1]
+          release = json.loads(body)
+          if (
+              not isinstance(release, dict)
+              or release.get("draft") is not False
+              or release.get("prerelease") is not True
+              or release.get("tag_name") != tag
+          ):
+              raise SystemExit(f"Fixed Chromium release {tag} failed release metadata invariants")
+
+          assets = [
+              a for a in (release.get("assets") or [])
+              if isinstance(a, dict) and a.get("name") == asset_name
+          ]
+          if len(assets) != 1:
+              raise SystemExit(f"Fixed Chromium release {tag}: expected unique asset {asset_name}, found {len(assets)}")
+          asset = assets[0]
+          if asset.get("state") != "uploaded":
+              raise SystemExit(f"Fixed Chromium release {tag}: asset {asset_name} state is {asset.get('state')!r}")
+          digest = asset.get("digest")
+          digest_match = re.fullmatch(r"sha256:([0-9a-f]{64})", digest if isinstance(digest, str) else "")
+          if not digest_match:
+              raise SystemExit(f"Fixed Chromium release {tag}: asset {asset_name} missing valid sha256 digest ({digest!r})")
+          if digest_match.group(1) == pin["upstream_sha256"]:
+              raise SystemExit(f"Fixed Chromium release {tag}: asset {asset_name} digest must not match unsigned upstream tarball sha256")
+          size = asset.get("size")
+          if isinstance(size, bool) or not isinstance(size, int) or size <= 0 or size > 256 * 1024 * 1024:
+              raise SystemExit(f"Fixed Chromium release {tag}: asset {asset_name} invalid byte size ({size!r})")
+
+          emit("pinned", cef_version, digest_match.group(1), str(size))
+          PY
+
       - name: Package unsigned Conn GPUI.app ZIP
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          CEF_PIN_STATUS: ${{ steps.cef_release.outputs.cef_pin_status }}
+          CEF_VERSION: ${{ steps.cef_release.outputs.cef_version }}
+          CEF_ARCHIVE_SHA256: ${{ steps.cef_release.outputs.cef_archive_sha256 }}
+          CEF_ARCHIVE_BYTES: ${{ steps.cef_release.outputs.cef_archive_bytes }}
         run: |
           set -euo pipefail
           zip_name="conn-gpui-$VERSION-macos-arm64-unsigned.zip"
           mkdir -p dist/unsigned
+          cef_args=()
+          if [[ "$CEF_PIN_STATUS" == "pinned" ]]; then
+            cef_args=(
+              --cef-version "$CEF_VERSION"
+              --cef-archive-sha256 "$CEF_ARCHIVE_SHA256"
+              --cef-archive-bytes "$CEF_ARCHIVE_BYTES"
+            )
+          elif [[ "$CEF_PIN_STATUS" != "unpinned-bootstrap" ]]; then
+            echo "::error::unexpected cef_pin_status: $CEF_PIN_STATUS"
+            exit 1
+          fi
           CONN_BUN="$(command -v bun)" scripts/bundle-app.sh --unsigned-release \
-            --version "$VERSION" --commit "$GITHUB_SHA" --zip "dist/unsigned/$zip_name"
+            --version "$VERSION" --commit "$GITHUB_SHA" ${cef_args[@]+"${cef_args[@]}"} \
+            --zip "dist/unsigned/$zip_name"
           actual="$(find dist/unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
           [ "$actual" = "$zip_name" ] || { echo "::error::unexpected staged Commander files: $actual"; exit 1; }
           if find dist/unsigned -mindepth 1 \! -type f | grep -q .; then
@@ -936,6 +1056,7 @@ jobs:
       artifact_id: ${{ steps.confirm_artifact.outputs.artifact_id }}
       artifact_digest: ${{ steps.confirm_artifact.outputs.artifact_digest }}
       zip_sha256: ${{ steps.verify.outputs.zip_sha256 }}
+      cef_pin_status: ${{ steps.verify.outputs.cef_pin_status }}
     steps:
       - name: Require same run attempt
         id: same_attempt
@@ -966,6 +1087,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build-commander.outputs.version }}
+          CEF_PIN_STATUS: ${{ needs.build-commander.outputs.cef_pin_status }}
+          CEF_VERSION: ${{ needs.build-commander.outputs.cef_version }}
+          CEF_ARCHIVE_SHA256: ${{ needs.build-commander.outputs.cef_archive_sha256 }}
+          CEF_ARCHIVE_BYTES: ${{ needs.build-commander.outputs.cef_archive_bytes }}
           TARGET: commander-darwin-arm64
         run: |
           set -euo pipefail
@@ -987,7 +1112,7 @@ jobs:
             --deny-self-hosted-runners \
             --format json > "$RUNNER_TEMP/attestations/$zip_name.json"
           python3 -I - "$zip_name" <<'PY'
-          import hashlib, json, os, plistlib, sys, zipfile
+          import hashlib, json, os, plistlib, re, sys, zipfile
           from pathlib import Path
 
           zip_name = sys.argv[1]
@@ -996,6 +1121,10 @@ jobs:
           run_id = os.environ["GITHUB_RUN_ID"]
           run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
           version = os.environ["VERSION"]
+          cef_pin_status = os.environ.get("CEF_PIN_STATUS", "")
+          cef_version = os.environ.get("CEF_VERSION", "")
+          cef_archive_sha256 = os.environ.get("CEF_ARCHIVE_SHA256", "")
+          cef_archive_bytes = os.environ.get("CEF_ARCHIVE_BYTES", "")
           expected_invocation = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{run_attempt}"
           expected_signer = f"https://github.com/{repo}/.github/workflows/apple-signing-inputs.yml@refs/heads/main"
           expected_config = f"https://github.com/{repo}/.github/workflows/ci.yml@refs/heads/main"
@@ -1055,14 +1184,32 @@ jobs:
               names = zf.namelist()
               if any("_CodeSignature" in name for name in names):
                   raise SystemExit(f"{zip_name}: unsigned Commander archive contains _CodeSignature")
-              for required in (
-                  "Conn GPUI.app/Contents/Info.plist",
-                  "Conn GPUI.app/Contents/MacOS/conn-app",
-                  "Conn GPUI.app/Contents/MacOS/conn-browser-panel",
-                  "Conn GPUI.app/Contents/MacOS/conn-database-helper",
-              ):
-                  if required not in names:
-                      raise SystemExit(f"{zip_name}: missing {required}")
+              if "Conn GPUI.app/Contents/Info.plist" not in names:
+                  raise SystemExit(f"{zip_name}: missing Conn GPUI.app/Contents/Info.plist")
+              macos_prefix = "Conn GPUI.app/Contents/MacOS/"
+              macos_entries = {
+                  name[len(macos_prefix):]
+                  for name in names
+                  if name.startswith(macos_prefix) and not name.endswith("/")
+              }
+              expected_macos = {
+                  "conn-app",
+                  "conn-browser-panel",
+                  "conn-cef-helper",
+                  "conn-cef-renderer",
+                  "conn-database-helper",
+              }
+              if macos_entries != expected_macos:
+                  raise SystemExit(
+                      f"{zip_name}: expected exact Contents/MacOS entries {sorted(expected_macos)}, "
+                      f"got {sorted(macos_entries)}"
+                  )
+              cef_helper_bytes = zf.read("Conn GPUI.app/Contents/MacOS/conn-cef-helper")
+              cef_renderer_bytes = zf.read("Conn GPUI.app/Contents/MacOS/conn-cef-renderer")
+              if not cef_helper_bytes or cef_helper_bytes != cef_renderer_bytes:
+                  raise SystemExit(
+                      f"{zip_name}: conn-cef-helper and conn-cef-renderer must be non-empty and byte-identical pre-sign"
+                  )
               info = plistlib.loads(zf.read("Conn GPUI.app/Contents/Info.plist"))
               if (
                   info.get("CFBundleIdentifier") != "com.nckrtl.conn"
@@ -1070,11 +1217,36 @@ jobs:
                   or info.get("OrbitSourceCommit") != sha
               ):
                   raise SystemExit(f"{zip_name}: Info.plist metadata mismatch")
+              cef_keys = ("OrbitCefVersion", "OrbitCefArchiveSha256", "OrbitCefArchiveBytes")
+              if cef_pin_status == "pinned":
+                  if not re.fullmatch(
+                      r"[0-9]+\.[0-9]+\.[0-9]+\+g[0-9a-f]{7,}\+chromium-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+",
+                      cef_version,
+                  ) or not re.fullmatch(r"[0-9a-f]{64}", cef_archive_sha256) or not re.fullmatch(r"[1-9][0-9]*", cef_archive_bytes):
+                      raise SystemExit(f"{zip_name}: invalid pinned CEF metadata inputs")
+                  val_bytes = info.get("OrbitCefArchiveBytes")
+                  if (
+                      not isinstance(info.get("OrbitCefVersion"), str)
+                      or info.get("OrbitCefVersion") != cef_version
+                      or not isinstance(info.get("OrbitCefArchiveSha256"), str)
+                      or info.get("OrbitCefArchiveSha256") != cef_archive_sha256
+                      or isinstance(val_bytes, bool)
+                      or not isinstance(val_bytes, int)
+                      or val_bytes != int(cef_archive_bytes)
+                  ):
+                      raise SystemExit(f"{zip_name}: Info.plist OrbitCef* metadata mismatch")
+              elif cef_pin_status == "unpinned-bootstrap":
+                  present = [k for k in cef_keys if k in info]
+                  if present:
+                      raise SystemExit(f"{zip_name}: unpinned bootstrap bundle unexpectedly contains {present}")
+              else:
+                  raise SystemExit(f"{zip_name}: unexpected CEF_PIN_STATUS {cef_pin_status!r}")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"zip_name={zip_name}\n")
               out.write(f"zip_sha256={zip_digest}\n")
               out.write(f"zip_bytes={zip_path.stat().st_size}\n")
+              out.write(f"cef_pin_status={cef_pin_status}\n")
           PY
 
       - name: Upload verified Commander signing input
@@ -1096,6 +1268,8 @@ jobs:
           ZIP_NAME: ${{ steps.verify.outputs.zip_name }}
           ZIP_SHA256: ${{ steps.verify.outputs.zip_sha256 }}
           ZIP_BYTES: ${{ steps.verify.outputs.zip_bytes }}
+          CEF_PIN_STATUS: ${{ steps.verify.outputs.cef_pin_status }}
+          CEF_RELEASE_TAG: ${{ needs.build-commander.outputs.cef_release_tag }}
         run: |
           set -euo pipefail
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::missing numeric artifact-id"; exit 1; }
@@ -1142,6 +1316,7 @@ jobs:
           {
             echo "### Verified Commander Signing-Readiness Input (Signing Disabled / Gated on Chromium)"
             echo "- Target: \`commander-darwin-arm64\` (packaging readiness only; automatic signing refused pending CEF)"
+            echo "- Chromium pin: \`$CEF_PIN_STATUS\` (fixed release tag \`$CEF_RELEASE_TAG\`; unpinned-bootstrap artifacts are never signable)"
             echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
             echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
             echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"

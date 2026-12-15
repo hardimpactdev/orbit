@@ -106,7 +106,15 @@ class RealSourceTests(unittest.TestCase):
 
     def test_bundle_scripts_build_the_mapped_packages(self):
         bundle = (ROOT / rs.GPUI / "scripts/bundle-app.sh").read_text()
-        for name in ("conn-app", "conn-database-helper", "conn-browser-panel", "Conn.icns", "stage-panels.sh"):
+        for name in (
+            "conn-app",
+            "conn-database-helper",
+            "conn-browser-panel",
+            "conn-cef-helper",
+            "conn-cef-renderer",
+            "Conn.icns",
+            "stage-panels.sh",
+        ):
             self.assertIn(name, bundle)
         self.assertIn("-p conn-ffi", (ROOT / rs.IOS / "scripts/build-core.sh").read_text().replace("--package", "-p"))
         tarball = (ROOT / rs.TARBALL).read_text()

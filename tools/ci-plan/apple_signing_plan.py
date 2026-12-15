@@ -16,6 +16,10 @@ Targets and signing posture:
   remains gated on Chromium/CEF (`ApprovedBundle::ConnGpui.is_release_signing_enabled() == false`).
 - `commander-ios-arm64` (`apple_deliver_polar`): positive authorization marker in `Required checks`
   only (iOS is signed privately on physical `nick` after guest tests; never signed on CI).
+- Pinned Chromium runtime (`apple_deliver_chromium`): positive authorization marker in
+  `Required checks` only when `conn/apps/gpui/scripts/chromium-pin.json` is added or its pinned
+  CEF values change (independent GitHub release asset `cef-<ver>-g<rev>` / `conn-cef-macos-arm64.zip`,
+  no per-app repacking or CI signing).
 """
 
 from __future__ import annotations
@@ -38,6 +42,18 @@ CALLER_JOB_NAME = "Apple signing inputs"
 POLAR_OUTPUT_KEY = "apple_deliver_polar"
 POLAR_AUTHORIZE_JOB_NAME = "Required checks"
 POLAR_AUTHORIZE_STEP_NAME = "Authorize verified Polar build"
+
+CHROMIUM_PIN_PATH = "conn/apps/gpui/scripts/chromium-pin.json"
+CHROMIUM_PIN_KEYS = ("cef_version", "platform", "upstream_sha256", "upstream_bytes")
+CHROMIUM_PLATFORM = "macosarm64"
+CHROMIUM_OUTPUT_KEY = "apple_deliver_chromium"
+CHROMIUM_AUTHORIZE_JOB_NAME = "Required checks"
+CHROMIUM_AUTHORIZE_STEP_NAME = "Authorize pinned Chromium runtime"
+CHROMIUM_RELEASE_ASSET_NAME = "conn-cef-macos-arm64.zip"
+CEF_VERSION_RE = re.compile(
+    r"^(?P<ver>\d+\.\d+\.\d+)\+g(?P<rev>[0-9a-f]{7,})\+chromium-\d+\.\d+\.\d+\.\d+$"
+)
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # Canonical Hub correlation contract for workflow-side Apple signing inputs.
 # Final verified artifacts are uploaded ONLY by their isolated, pinned, no-checkout verify jobs
@@ -92,6 +108,65 @@ def verified_artifact_name(target: str, run_id: int | str, run_attempt: int | st
     prefix = TARGETS[target]["verified_artifact_prefix"]
     return f"{prefix}-{run_id}-{run_attempt}"
 
+
+def chromium_release_tag(cef_version: str) -> str:
+    match = CEF_VERSION_RE.fullmatch(cef_version)
+    if not match:
+        raise ValueError(f"invalid CEF version {cef_version!r}")
+    return f"cef-{match.group('ver')}-g{match.group('rev')}"
+
+
+def parse_chromium_pin(text: str) -> dict[str, str | int]:
+    """Validate `conn/apps/gpui/scripts/chromium-pin.json` strictly: exact 4 keys, exact types."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{CHROMIUM_PIN_PATH}: invalid JSON: {error}") from error
+    if not isinstance(data, dict) or set(data) != set(CHROMIUM_PIN_KEYS):
+        raise ValueError(
+            f"{CHROMIUM_PIN_PATH}: expected exact keys {list(CHROMIUM_PIN_KEYS)}, "
+            f"got {sorted(data) if isinstance(data, dict) else type(data).__name__}"
+        )
+    cef_version = data["cef_version"]
+    platform = data["platform"]
+    upstream_sha256 = data["upstream_sha256"]
+    upstream_bytes = data["upstream_bytes"]
+    if not isinstance(cef_version, str) or not CEF_VERSION_RE.fullmatch(cef_version):
+        raise ValueError(f"{CHROMIUM_PIN_PATH}: invalid cef_version {cef_version!r}")
+    if platform != CHROMIUM_PLATFORM:
+        raise ValueError(f"{CHROMIUM_PIN_PATH}: platform must be {CHROMIUM_PLATFORM!r}, got {platform!r}")
+    if not isinstance(upstream_sha256, str) or not SHA256_RE.fullmatch(upstream_sha256):
+        raise ValueError(f"{CHROMIUM_PIN_PATH}: upstream_sha256 must be 64 lowercase hex chars")
+    if type(upstream_bytes) is not int or upstream_bytes <= 0:
+        raise ValueError(f"{CHROMIUM_PIN_PATH}: upstream_bytes must be a positive integer")
+    return {
+        "cef_version": cef_version,
+        "platform": platform,
+        "upstream_sha256": upstream_sha256,
+        "upstream_bytes": upstream_bytes,
+    }
+
+
+def chromium_pin_changed(root: Path, paths: list[str], *, base: str | None = None) -> bool:
+    """True ONLY when `conn/apps/gpui/scripts/chromium-pin.json` is added or its pinned values change."""
+    if CHROMIUM_PIN_PATH not in paths:
+        return False
+    pin_file = root / CHROMIUM_PIN_PATH
+    if not pin_file.exists() or pin_file.is_symlink() or not pin_file.is_file():
+        return False
+    current = parse_chromium_pin(pin_file.read_text(encoding="utf-8"))
+    if base is None:
+        return True
+    old_text = rs.git_show(root, base, CHROMIUM_PIN_PATH)
+    if old_text is None:
+        return True
+    try:
+        previous = parse_chromium_pin(old_text)
+    except ValueError:
+        return True
+    return current != previous
+
+
 ZERO_SHA = re.compile(r"^0+$")
 
 
@@ -99,6 +174,7 @@ def empty_outputs() -> dict[str, bool]:
     return {
         **{spec["output_key"]: False for spec in TARGETS.values()},
         POLAR_OUTPUT_KEY: False,
+        CHROMIUM_OUTPUT_KEY: False,
     }
 
 
@@ -119,12 +195,16 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
     - `commander-darwin-arm64` runs when `release_selection` selects it (signing-readiness only).
     - `commander-ios-arm64` (`apple_deliver_polar`) is true when `release_selection` selects it
       (authorizes the positive marker step in `Required checks`; no CI iOS signing or workflow).
+    - `apple_deliver_chromium` is true ONLY when `conn/apps/gpui/scripts/chromium-pin.json` is
+      added or its pinned CEF values change (authorizes the positive marker step in
+      `Required checks`; independent GitHub release asset, never packed per-app).
 
     Uncertainties for unrelated or unmapped paths (such as `apps/macos/` or exporter-only edits)
     are returned as diagnostics and never fabricate signing inputs or break `main` CI.
     """
     if not paths:
         return empty_outputs(), []
+    chromium_changed = chromium_pin_changed(root, paths, base=base)
     answer = rs.select(root, paths, base=base)
     artifacts = set(answer["artifacts"])
     current_releases = set(answer["current_releases"])
@@ -135,6 +215,7 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
         ),
         "apple_sign_commander": rs.COMMANDER_MACOS in artifacts,
         POLAR_OUTPUT_KEY: rs.COMMANDER_IOS in artifacts,
+        CHROMIUM_OUTPUT_KEY: chromium_changed,
     }
     return selected, list(answer["uncertainties"])
 

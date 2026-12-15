@@ -129,6 +129,8 @@ CONN_NONE = (
     (("conn/docs/**",), "Conn's docs site"),
     (("conn/tools/panel-starter/**",), "panel template tool, not shipped"),
     ((f"{SERVER}/tools/**",), "Conn Server development, check or release-verification tool"),
+    ((f"{GPUI}/scripts/chromium-pin.json",),
+     "independent Chromium runtime pin (separate GitHub release asset; not packed into Conn GPUI.app)"),
     ((f"{GPUI}/scripts/**",), "Conn Desktop development script, not run by bundle-app.sh"),
     ((f"{GPUI}/lints/**", f"{SERVER}/lints/**"), "lint configuration"),
     ((f"{GPUI}/references.pin",), "reference checkout pin, read by sync-refs.sh only"),

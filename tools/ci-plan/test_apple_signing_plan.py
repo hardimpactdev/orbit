@@ -73,6 +73,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -84,6 +85,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": True,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -95,6 +97,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -106,6 +109,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": True,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -117,6 +121,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": True,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -128,6 +133,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -139,6 +145,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": True,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -150,6 +157,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
         ]
@@ -191,6 +199,9 @@ class SelectionTests(unittest.TestCase):
             ["--event", "pull_request", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
             ["--event", "push", "--ref", "refs/heads/feature", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
             ["--event", "push", "--repository", "fork/orbit", "--paths", "conn/apps/ios/Conn/ConnApp.swift"],
+            ["--event", "pull_request", "--paths", "conn/apps/gpui/scripts/chromium-pin.json"],
+            ["--event", "push", "--ref", "refs/tags/cef-156.0.26-g8ea0c73", "--paths", "conn/apps/gpui/scripts/chromium-pin.json"],
+            ["--event", "push", "--repository", "fork/orbit", "--paths", "conn/apps/gpui/scripts/chromium-pin.json"],
         ):
             with self.subTest(args=extra_args):
                 proc = subprocess.run(
@@ -208,6 +219,7 @@ class SelectionTests(unittest.TestCase):
                         "apple_sign_technician": "false",
                         "apple_sign_commander": "false",
                         "apple_deliver_polar": "false",
+                        "apple_deliver_chromium": "false",
                     },
                 )
 
@@ -230,11 +242,123 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(asp.POLAR_OUTPUT_KEY, "apple_deliver_polar")
         self.assertEqual(asp.POLAR_AUTHORIZE_JOB_NAME, "Required checks")
         self.assertEqual(asp.POLAR_AUTHORIZE_STEP_NAME, "Authorize verified Polar build")
+        self.assertEqual(asp.CHROMIUM_OUTPUT_KEY, "apple_deliver_chromium")
+        self.assertEqual(asp.CHROMIUM_AUTHORIZE_JOB_NAME, "Required checks")
+        self.assertEqual(asp.CHROMIUM_AUTHORIZE_STEP_NAME, "Authorize pinned Chromium runtime")
+        self.assertEqual(asp.CHROMIUM_RELEASE_ASSET_NAME, "conn-cef-macos-arm64.zip")
+        self.assertEqual(
+            asp.chromium_release_tag("156.0.26+g8ea0c73+chromium-156.0.8078.88"),
+            "cef-156.0.26-g8ea0c73",
+        )
         for spec in asp.TARGETS.values():
             self.assertFalse(spec["verified_artifact_prefix"].startswith("release-"))
 
+    def test_tracked_chromium_pin_file_schema_and_archive_rs_alignment(self):
+        pin_path = ROOT / asp.CHROMIUM_PIN_PATH
+        self.assertTrue(pin_path.is_file() and not pin_path.is_symlink())
+        raw = json.loads(pin_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(raw), {"cef_version", "platform", "upstream_sha256", "upstream_bytes"})
+        parsed = asp.parse_chromium_pin(pin_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            parsed,
+            {
+                "cef_version": "156.0.26+g8ea0c73+chromium-156.0.8078.88",
+                "platform": "macosarm64",
+                "upstream_sha256": "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6",
+                "upstream_bytes": 134979837,
+            },
+        )
+        self.assertIs(type(parsed["upstream_bytes"]), int)
+        # Keep tracked pin aligned with conn-web/src/archive.rs.
+        archive_rs = (ROOT / "conn/apps/gpui/crates/conn-web/src/archive.rs").read_text(encoding="utf-8")
+        self.assertIn(f'"{parsed["cef_version"]}"', archive_rs)
+        self.assertIn(f'"{parsed["upstream_sha256"]}"', archive_rs)
+
+        # Reject extra/missing keys, wrong platform, bool/string bytes, or bad sha256/version.
+        for bad in (
+            dict(parsed, extra="nope"),
+            {k: v for k, v in parsed.items() if k != "upstream_bytes"},
+            dict(parsed, platform="macosx64"),
+            dict(parsed, upstream_bytes=str(parsed["upstream_bytes"])),
+            dict(parsed, upstream_bytes=True),
+            dict(parsed, upstream_bytes=0),
+            dict(parsed, upstream_sha256="not-hex"),
+            dict(parsed, cef_version="156.0.26"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                asp.parse_chromium_pin(json.dumps(bad))
+
+    def test_chromium_pin_change_detection_handles_initial_add_edit_noop_and_non_pin(self):
+        import tempfile
+
+        base_pin = {
+            "cef_version": "156.0.26+g8ea0c73+chromium-156.0.8078.88",
+            "platform": "macosarm64",
+            "upstream_sha256": "6d7936cdd55ef30cf351a6358b2d922becefe87b25a8a8870a2b9ff5af2d39f6",
+            "upstream_bytes": 134979837,
+        }
+        bumped_pin = dict(
+            base_pin,
+            cef_version="156.0.27+gdeadbeef+chromium-156.0.8078.99",
+            upstream_sha256="a" * 64,
+            upstream_bytes=135000000,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            pin_file = fake_root / asp.CHROMIUM_PIN_PATH
+            pin_file.parent.mkdir(parents=True)
+            pin_file.write_text(json.dumps(base_pin, indent=2) + "\n", encoding="utf-8")
+
+            # Initial addition (absent at base) -> True.
+            with mock.patch.object(rs, "git_show", return_value=None):
+                self.assertTrue(asp.chromium_pin_changed(fake_root, [asp.CHROMIUM_PIN_PATH], base="a" * 40))
+
+            # Unrelated Conn path or app version file only -> False.
+            for unrelated in (
+                "conn/apps/gpui/Cargo.toml",
+                "conn/apps/gpui/crates/conn-app/src/main.rs",
+                "conn/apps/server/crates/conn-server/src/main.rs",
+            ):
+                with mock.patch.object(rs, "git_show", return_value=json.dumps(base_pin)):
+                    self.assertFalse(asp.chromium_pin_changed(fake_root, [unrelated], base="a" * 40), unrelated)
+
+            # Whitespace-only edit with identical pin values -> False.
+            with mock.patch.object(rs, "git_show", return_value=json.dumps(base_pin, separators=(",", ":"))):
+                self.assertFalse(asp.chromium_pin_changed(fake_root, [asp.CHROMIUM_PIN_PATH], base="a" * 40))
+
+            # Changing pinned CEF version/sha/bytes -> True.
+            pin_file.write_text(json.dumps(bumped_pin, indent=2) + "\n", encoding="utf-8")
+            with mock.patch.object(rs, "git_show", return_value=json.dumps(base_pin)):
+                self.assertTrue(asp.chromium_pin_changed(fake_root, [asp.CHROMIUM_PIN_PATH], base="a" * 40))
+
+            # Deleted pin file -> False.
+            pin_file.unlink()
+            with mock.patch.object(rs, "git_show", return_value=json.dumps(base_pin)):
+                self.assertFalse(asp.chromium_pin_changed(fake_root, [asp.CHROMIUM_PIN_PATH], base="a" * 40))
+
     @real_graph
     def test_real_graph_selects_affected_mac_products(self):
+        import surfaces
+
+        # Changing only chromium-pin.json selects conn-gpui + tooling with zero unknown paths,
+        # triggers ONLY apple_deliver_chromium (no per-app Commander/Station/Technician/Polar rebuild).
+        sel = surfaces.select({asp.CHROMIUM_PIN_PATH}, ROOT)
+        self.assertEqual(sel.unknown, [])
+        self.assertEqual(sel.jobs(), {"conn-gpui", "tooling"})
+        with mock.patch.object(rs, "git_show", return_value=None):
+            selected, uncertainties = asp.select_targets(ROOT, [asp.CHROMIUM_PIN_PATH], base="HEAD")
+        self.assertEqual(uncertainties, [])
+        self.assertEqual(
+            selected,
+            {
+                "apple_sign_station": False,
+                "apple_sign_technician": False,
+                "apple_sign_commander": False,
+                "apple_deliver_polar": False,
+                "apple_deliver_chromium": True,
+            },
+        )
+
         for path, expected in (
             (
                 "conn/apps/server/crates/conn-server/src/main.rs",
@@ -243,6 +367,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -252,6 +377,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": True,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -261,6 +387,17 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": True,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "conn/apps/gpui/Cargo.toml",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": True,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -270,6 +407,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": True,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -279,6 +417,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": True,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -288,6 +427,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": True,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -297,6 +437,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -306,6 +447,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -315,6 +457,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
             (
@@ -324,6 +467,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
                 },
             ),
         ):

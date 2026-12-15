@@ -5,11 +5,16 @@
 #    stages fixture panels via stage-panels.sh, signs with codesign, leaves an existing bundle
 #    untouched on a failed rebuild, and enforces the pinned Bun version.
 # 2. Unsigned release assembly (`--unsigned-release` / `release --unsigned`): builds and requires
-#    both approved Commander helpers (`conn-browser-panel`, `conn-database-helper`), never runs
-#    `codesign` or `security`, omits `Contents/_CodeSignature`, normalizes Unix modes, packages a
-#    clean resource-fork-free ZIP via `ditto -c -k --keepParent --norsrc --noextattr --noacl`,
-#    verifies every `macos.app_sign` archive/plist/executable/mode invariant, and fails closed on
-#    bad profiles, `--install`, non-release bundle IDs, missing helpers, symlinks, or `.dylib`s.
+#    all four approved Commander helpers (`conn-browser-panel`, `conn-database-helper`, and both
+#    flat CEF helper executables `conn-cef-helper` + `conn-cef-renderer` staged byte-identically
+#    from `-p conn-web --bin conn-cef-helper`), optionally records verified Chromium release pins
+#    (`OrbitCefVersion`, `OrbitCefArchiveSha256`, `OrbitCefArchiveBytes`) when all three `--cef-*`
+#    flags are passed, never runs `codesign` or `security`, omits `Contents/_CodeSignature`,
+#    normalizes Unix modes, packages a clean resource-fork-free ZIP via
+#    `ditto -c -k --keepParent --norsrc --noextattr --noacl`, verifies every `macos.app_sign`
+#    archive/plist/executable/mode invariant, and fails closed on bad profiles, `--install`,
+#    non-release bundle IDs, partial/invalid `--cef-*` flags, missing helpers, symlinks, or
+#    `.dylib`s.
 set -euo pipefail
 SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="$(mktemp -d)"
@@ -66,10 +71,9 @@ setup() {
   done
 
   # Stub cargo: records its args and cwd.
-  # STUB_CARGO_CREATES=1 creates conn-browser-panel (default mode behavior).
-  # STUB_CARGO_CREATES_DB=1 (default: same as STUB_CARGO_CREATES when conn-database-helper is requested)
-  # creates conn-database-helper. Set STUB_CARGO_SKIP_DB=1 or STUB_CARGO_SKIP_BROWSER=1 to test
-  # missing-helper failures.
+  # STUB_CARGO_CREATES=1 creates requested helper binaries (`conn-browser-panel`,
+  # `conn-database-helper`, `conn-cef-helper`). Set STUB_CARGO_SKIP_BROWSER=1,
+  # STUB_CARGO_SKIP_DB=1, or STUB_CARGO_SKIP_CEF=1 to test missing-helper failures.
   cat > "$repo/stubs/cargo" <<'STUB'
 #!/usr/bin/env bash
 echo "$PWD|$*" >> "$STUB_CARGO_LOG"
@@ -78,20 +82,24 @@ profile=debug
 target_base="${CARGO_TARGET_DIR:-$PWD/target}"
 [[ "$target_base" == /* ]] || target_base="$PWD/$target_base"
 write_macho() {
-  python3 - "$1" <<'PY'
+  python3 - "$1" "${2:-stub}" <<'PY'
 import pathlib, struct, sys
 p = pathlib.Path(sys.argv[1])
+tag = sys.argv[2].encode("utf-8")
 p.parent.mkdir(parents=True, exist_ok=True)
-p.write_bytes(struct.pack("<IIIIIIII", 0xfeedfacf, 0x0100000c, 0, 2, 0, 0, 0, 0))
+p.write_bytes(struct.pack("<IIIIIIII", 0xfeedfacf, 0x0100000c, 0, 2, 0, 0, 0, 0) + tag)
 p.chmod(0o755)
 PY
 }
 if [[ "${STUB_CARGO_CREATES:-0}" == "1" ]]; then
   if [[ " $* " == *" conn-browser-panel "* && "${STUB_CARGO_SKIP_BROWSER:-0}" != "1" ]]; then
-    write_macho "$target_base/$profile/conn-browser-panel"
+    write_macho "$target_base/$profile/conn-browser-panel" "browser-panel"
   fi
   if [[ " $* " == *" conn-database-helper "* && "${STUB_CARGO_SKIP_DB:-0}" != "1" ]]; then
-    write_macho "$target_base/$profile/conn-database-helper"
+    write_macho "$target_base/$profile/conn-database-helper" "database-helper"
+  fi
+  if [[ " $* " == *" conn-cef-helper "* && "${STUB_CARGO_SKIP_CEF:-0}" != "1" ]]; then
+    write_macho "$target_base/$profile/conn-cef-helper" "cef-helper"
   fi
 fi
 STUB
@@ -200,14 +208,18 @@ STUB
 
 # Audits a produced unsigned ZIP against every macos.app_sign contract invariant from
 # crates/proto/src/macos_signing.rs and crates/agent/src/macos/app_sign.rs, including
-# CFBundleShortVersionString and OrbitSourceCommit.
+# CFBundleShortVersionString, OrbitSourceCommit, exact 5 executables (with byte-identical
+# conn-cef-helper / conn-cef-renderer), and optional OrbitCef* release pins.
 verify_unsigned_commander_zip() {
-  python3 - "$1" "$2" "$3" <<'PY'
+  python3 - "$1" "$2" "$3" "${4:-}" "${5:-}" "${6:-}" <<'PY'
 import pathlib, plistlib, struct, sys, zipfile
 
 zip_path = pathlib.Path(sys.argv[1])
 want_version = sys.argv[2]
 want_commit = sys.argv[3]
+want_cef_version = sys.argv[4]
+want_cef_sha = sys.argv[5]
+want_cef_bytes = sys.argv[6]
 raw = zip_path.read_bytes()
 assert raw[:4] == b"PK\x03\x04", "missing ZIP local header magic"
 assert 22 <= len(raw) <= 512 * 1024 * 1024, f"zip size out of bounds: {len(raw)}"
@@ -216,6 +228,8 @@ bundle_name = "Conn GPUI.app"
 allowed_execs = {
     f"{bundle_name}/Contents/MacOS/conn-app",
     f"{bundle_name}/Contents/MacOS/conn-browser-panel",
+    f"{bundle_name}/Contents/MacOS/conn-cef-helper",
+    f"{bundle_name}/Contents/MacOS/conn-cef-renderer",
     f"{bundle_name}/Contents/MacOS/conn-database-helper",
 }
 
@@ -287,6 +301,11 @@ with zipfile.ZipFile(zip_path, "r") as zf:
 
 for req in allowed_execs:
     assert req in files, f"{req}: required approved executable missing"
+cef_helper_bytes = files[f"{bundle_name}/Contents/MacOS/conn-cef-helper"][1]
+cef_renderer_bytes = files[f"{bundle_name}/Contents/MacOS/conn-cef-renderer"][1]
+browser_panel_bytes = files[f"{bundle_name}/Contents/MacOS/conn-browser-panel"][1]
+assert cef_helper_bytes == cef_renderer_bytes, "conn-cef-helper and conn-cef-renderer must be byte-identical pre-sign"
+assert cef_helper_bytes != browser_panel_bytes, "conn-cef-helper must come from conn-web, not conn-browser-panel"
 assert f"{bundle_name}/Contents/Resources/Conn.icns" in files, "missing Conn.icns"
 assert f"{bundle_name}/Contents/Resources/panels/panel-one/dist/index.html" in files, "missing panel-one"
 assert f"{bundle_name}/Contents/Resources/panels/panel-two/dist/index.html" in files, "missing panel-two"
@@ -300,6 +319,21 @@ assert plist.get("CFBundlePackageType") == "APPL", f"bad CFBundlePackageType: {p
 assert plist.get("CFBundleName") == "Conn GPUI", f"bad CFBundleName: {plist.get('CFBundleName')!r}"
 assert plist.get("CFBundleShortVersionString") == want_version, f"bad CFBundleShortVersionString: {plist.get('CFBundleShortVersionString')!r} != {want_version!r}"
 assert plist.get("OrbitSourceCommit") == want_commit, f"bad OrbitSourceCommit: {plist.get('OrbitSourceCommit')!r} != {want_commit!r}"
+cef_keys = ("OrbitCefVersion", "OrbitCefArchiveSha256", "OrbitCefArchiveBytes")
+if want_cef_version:
+    assert isinstance(plist.get("OrbitCefVersion"), str) and plist["OrbitCefVersion"] == want_cef_version, (
+        f"bad OrbitCefVersion: {plist.get('OrbitCefVersion')!r} != {want_cef_version!r}"
+    )
+    assert isinstance(plist.get("OrbitCefArchiveSha256"), str) and plist["OrbitCefArchiveSha256"] == want_cef_sha, (
+        f"bad OrbitCefArchiveSha256: {plist.get('OrbitCefArchiveSha256')!r} != {want_cef_sha!r}"
+    )
+    val_bytes = plist.get("OrbitCefArchiveBytes")
+    assert isinstance(val_bytes, int) and not isinstance(val_bytes, bool) and val_bytes == int(want_cef_bytes), (
+        f"bad OrbitCefArchiveBytes: {val_bytes!r} ({type(val_bytes).__name__}) != {int(want_cef_bytes)!r}"
+    )
+else:
+    for key in cef_keys:
+        assert key not in plist, f"unexpected {key} in unpinned Info.plist: {plist.get(key)!r}"
 assert plist.get("LSMinimumSystemVersion") == "27.0", f"bad LSMinimumSystemVersion: {plist.get('LSMinimumSystemVersion')!r}"
 url_types = plist.get("CFBundleURLTypes") or []
 assert len(url_types) == 1 and url_types[0].get("CFBundleURLSchemes") == ["conn"], f"bad URL schemes: {url_types!r}"
@@ -307,11 +341,14 @@ PY
 }
 
 verify_plist_keys() {
-  python3 - "$1" "$2" "$3" <<'PY'
+  python3 - "$1" "$2" "$3" "${4:-}" "${5:-}" "${6:-}" <<'PY'
 import pathlib, plistlib, sys
 plist = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())
 want_version = sys.argv[2]
 want_commit = sys.argv[3]
+want_cef_version = sys.argv[4]
+want_cef_sha = sys.argv[5]
+want_cef_bytes = sys.argv[6]
 assert plist.get("CFBundleShortVersionString") == want_version, (
     f"CFBundleShortVersionString={plist.get('CFBundleShortVersionString')!r}, expected {want_version!r}"
 )
@@ -321,11 +358,29 @@ else:
     assert plist.get("OrbitSourceCommit") == want_commit, (
         f"OrbitSourceCommit={plist.get('OrbitSourceCommit')!r}, expected {want_commit!r}"
     )
+cef_keys = ("OrbitCefVersion", "OrbitCefArchiveSha256", "OrbitCefArchiveBytes")
+if want_cef_version == "":
+    for key in cef_keys:
+        assert key not in plist, f"unexpected {key} in plist: {plist.get(key)!r}"
+else:
+    assert isinstance(plist.get("OrbitCefVersion"), str) and plist["OrbitCefVersion"] == want_cef_version, (
+        f"OrbitCefVersion={plist.get('OrbitCefVersion')!r}, expected {want_cef_version!r}"
+    )
+    assert isinstance(plist.get("OrbitCefArchiveSha256"), str) and plist["OrbitCefArchiveSha256"] == want_cef_sha, (
+        f"OrbitCefArchiveSha256={plist.get('OrbitCefArchiveSha256')!r}, expected {want_cef_sha!r}"
+    )
+    val_bytes = plist.get("OrbitCefArchiveBytes")
+    assert isinstance(val_bytes, int) and not isinstance(val_bytes, bool) and val_bytes == int(want_cef_bytes), (
+        f"OrbitCefArchiveBytes={val_bytes!r} ({type(val_bytes).__name__}), expected {int(want_cef_bytes)!r}"
+    )
 PY
 }
 
 SAMPLE_VERSION="0.4.2-rc.1"
 SAMPLE_COMMIT="2a942188827d36092d3b2fb06679aab2a46d44fc"
+SAMPLE_CEF_VERSION="156.0.26+g8ea0c73+chromium-156.0.8078.88"
+SAMPLE_CEF_SHA256="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+SAMPLE_CEF_BYTES="142345678"
 
 run_bundle() {
   local repo="$1" profile="$2" creates="$3" bun_version="${4:-$PINNED_BUN}"
@@ -438,7 +493,8 @@ if ! STUB_PANEL_BUILD_HOOK='chmod 755 dist/assets/index.js' \
 else
   [[ "$(tail -n 1 "$repo/out.log")" == "$repo/out/conn-gpui-unsigned.zip" ]] \
     || fail "unsigned-happy: expected zip path on stdout, got: $(cat "$repo/out.log")"
-  want_cargo="$repo|build --locked --release -p conn-browser-panel -p conn-database --bin conn-browser-panel --bin conn-database-helper"
+  want_cargo="$repo|build --locked --release -p conn-browser-panel -p conn-database --bin conn-browser-panel --bin conn-database-helper
+$repo/apps/gpui|build --locked --release -p conn-web --bin conn-cef-helper"
   [[ "$(cat "$repo/cargo.log" 2>/dev/null)" == "$want_cargo" ]] \
     || fail "unsigned-happy: unexpected cargo invocation: $(cat "$repo/cargo.log" 2>/dev/null)"
   [[ ! -s "$repo/codesign.log" ]] \
@@ -452,11 +508,28 @@ else
   [[ ! -e "$repo/out/Conn GPUI.app/Contents/_CodeSignature" ]] \
     || fail "unsigned-happy: --out bundle retained stale _CodeSignature"
   verify_plist_keys "$repo/out/Conn GPUI.app/Contents/Info.plist" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
-    || fail "unsigned-happy: --out Info.plist missing approved version or OrbitSourceCommit"
+    || fail "unsigned-happy: --out Info.plist missing approved version or OrbitSourceCommit or has unexpected OrbitCef*"
   [[ "$(cat "$repo/apps/gpui/target/release/Conn GPUI.app/Contents/_CodeSignature/CodeResources")" == "signed-local" ]] \
     || fail "unsigned-happy: modified unrelated signed target/release/Conn GPUI.app"
   verify_unsigned_commander_zip "$repo/out/conn-gpui-unsigned.zip" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
     || fail "unsigned-happy: ZIP failed macos.app_sign contract verification"
+fi
+
+# Pinned official unsigned release: records verified Chromium release pins in Info.plist.
+repo="$(setup "unsigned-pinned")"
+if ! run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" \
+  --cef-version "$SAMPLE_CEF_VERSION" \
+  --cef-archive-sha256 "$SAMPLE_CEF_SHA256" \
+  --cef-archive-bytes "$SAMPLE_CEF_BYTES" \
+  --out "$repo/out" --zip "$repo/out/conn-gpui-pinned.zip"; then
+  fail "unsigned-pinned: bundle-app.sh --unsigned-release with --cef-* failed: $(cat "$repo/out.log")"
+else
+  verify_plist_keys "$repo/out/Conn GPUI.app/Contents/Info.plist" \
+    "$SAMPLE_VERSION" "$SAMPLE_COMMIT" "$SAMPLE_CEF_VERSION" "$SAMPLE_CEF_SHA256" "$SAMPLE_CEF_BYTES" \
+    || fail "unsigned-pinned: --out Info.plist missing expected OrbitCef* keys"
+  verify_unsigned_commander_zip "$repo/out/conn-gpui-pinned.zip" \
+    "$SAMPLE_VERSION" "$SAMPLE_COMMIT" "$SAMPLE_CEF_VERSION" "$SAMPLE_CEF_SHA256" "$SAMPLE_CEF_BYTES" \
+    || fail "unsigned-pinned: ZIP failed macos.app_sign + OrbitCef* verification"
 fi
 
 # `release --unsigned` with default output dir (no --out, no --zip): lands in target/release/unsigned.
@@ -469,8 +542,12 @@ else
     || fail "unsigned-default-out: expected $expected_app on stdout, got: $(cat "$repo/out.log")"
   [[ -x "$expected_app/Contents/MacOS/conn-app" \
     && -x "$expected_app/Contents/MacOS/conn-browser-panel" \
+    && -x "$expected_app/Contents/MacOS/conn-cef-helper" \
+    && -x "$expected_app/Contents/MacOS/conn-cef-renderer" \
     && -x "$expected_app/Contents/MacOS/conn-database-helper" ]] \
     || fail "unsigned-default-out: missing approved executables in $expected_app"
+  cmp -s "$expected_app/Contents/MacOS/conn-cef-helper" "$expected_app/Contents/MacOS/conn-cef-renderer" \
+    || fail "unsigned-default-out: conn-cef-helper and conn-cef-renderer differ"
   [[ ! -e "$expected_app/Contents/_CodeSignature" ]] \
     || fail "unsigned-default-out: unexpected _CodeSignature"
   verify_plist_keys "$expected_app/Contents/Info.plist" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
@@ -533,6 +610,18 @@ expect_fail "refuse-out-without-unsigned" "only supported with --unsigned-releas
 expect_fail "refuse-zip-without-unsigned" "only supported with --unsigned-release" release --zip "$WORK/nope.zip"
 expect_fail "refuse-version-without-unsigned" "only supported with --unsigned-release" release --version "$SAMPLE_VERSION"
 expect_fail "refuse-commit-without-unsigned" "only supported with --unsigned-release" debug --commit "$SAMPLE_COMMIT"
+expect_fail "refuse-cef-version-without-unsigned" "only supported with --unsigned-release" release --cef-version "$SAMPLE_CEF_VERSION"
+expect_fail "refuse-cef-sha-without-unsigned" "only supported with --unsigned-release" debug --cef-archive-sha256 "$SAMPLE_CEF_SHA256"
+expect_fail "refuse-cef-bytes-without-unsigned" "only supported with --unsigned-release" release --cef-archive-bytes "$SAMPLE_CEF_BYTES"
+expect_fail "refuse-partial-cef-version-only" "must all be provided together" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-version "$SAMPLE_CEF_VERSION"
+expect_fail "refuse-partial-cef-missing-bytes" "must all be provided together" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-version "$SAMPLE_CEF_VERSION" --cef-archive-sha256 "$SAMPLE_CEF_SHA256"
+expect_fail "refuse-partial-cef-missing-version" "must all be provided together" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-archive-sha256 "$SAMPLE_CEF_SHA256" --cef-archive-bytes "$SAMPLE_CEF_BYTES"
+expect_fail "refuse-bad-cef-version" "must be a full pinned CEF version" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-version "156.0.26" --cef-archive-sha256 "$SAMPLE_CEF_SHA256" --cef-archive-bytes "$SAMPLE_CEF_BYTES"
+expect_fail "refuse-bad-cef-sha-prefix" "64-character lowercase hex SHA-256" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-version "$SAMPLE_CEF_VERSION" --cef-archive-sha256 "sha256:$SAMPLE_CEF_SHA256" --cef-archive-bytes "$SAMPLE_CEF_BYTES"
+expect_fail "refuse-bad-cef-sha-upper" "64-character lowercase hex SHA-256" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-version "$SAMPLE_CEF_VERSION" --cef-archive-sha256 "${SAMPLE_CEF_SHA256^^}" --cef-archive-bytes "$SAMPLE_CEF_BYTES"
+expect_fail "refuse-bad-cef-bytes-zero" "positive integer byte size" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-version "$SAMPLE_CEF_VERSION" --cef-archive-sha256 "$SAMPLE_CEF_SHA256" --cef-archive-bytes "0"
+expect_fail "refuse-bad-cef-bytes-leading-zero" "positive integer byte size" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-version "$SAMPLE_CEF_VERSION" --cef-archive-sha256 "$SAMPLE_CEF_SHA256" --cef-archive-bytes "0123"
+expect_fail "refuse-bad-cef-bytes-alpha" "positive integer byte size" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --cef-version "$SAMPLE_CEF_VERSION" --cef-archive-sha256 "$SAMPLE_CEF_SHA256" --cef-archive-bytes "12mb"
 expect_fail "refuse-missing-version" "requires --version" --unsigned-release --commit "$SAMPLE_COMMIT"
 expect_fail "refuse-missing-commit" "requires --commit" --unsigned-release --version "$SAMPLE_VERSION"
 expect_fail "refuse-bad-version-prefix" "must be a valid semantic version" --unsigned-release --version "v0.4.2" --commit "$SAMPLE_COMMIT"
@@ -578,6 +667,15 @@ elif ! grep -qF "missing conn-browser-panel (release)" "$repo/out.log"; then
   fail "refuse-missing-browser-helper: unclear error: $(cat "$repo/out.log")"
 elif [[ -e "$repo/out.zip" ]]; then
   fail "refuse-missing-browser-helper: wrote output zip despite missing helper"
+fi
+
+repo="$(setup "refuse-missing-cef-helper")"
+if STUB_CARGO_SKIP_CEF=1 run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --zip "$repo/out.zip"; then
+  fail "refuse-missing-cef-helper: succeeded without conn-cef-helper"
+elif ! grep -qF "missing conn-cef-helper (release)" "$repo/out.log"; then
+  fail "refuse-missing-cef-helper: unclear error: $(cat "$repo/out.log")"
+elif [[ -e "$repo/out.zip" ]]; then
+  fail "refuse-missing-cef-helper: wrote output zip despite missing CEF helper"
 fi
 
 repo="$(setup "refuse-symlink-in-panel")"

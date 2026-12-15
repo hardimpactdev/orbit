@@ -306,6 +306,21 @@ class GateTests(unittest.TestCase):
         self.assertEqual(len(polar_problems), 2, polar_problems)
         self.assertTrue(all("Re-run all jobs" in p for p in polar_problems))
 
+        # Pinned Chromium runtime partial rerun fails closed; full rerun passes.
+        self.assertEqual(
+            verdict(
+                ok_polar, selected, proved=False, event="push", publish=True,
+                apple_deliver_chromium=True, run_attempt="2", plan_attempt="2", verdict_attempt="2",
+            ),
+            [],
+        )
+        chromium_problems = verdict(
+            ok_polar, selected, proved=False, event="push", publish=True,
+            apple_deliver_chromium=True, run_attempt="2", plan_attempt="1", verdict_attempt="2",
+        )
+        self.assertEqual(len(chromium_problems), 1, chromium_problems)
+        self.assertIn("Re-run all jobs", chromium_problems[0])
+
         # CLI writes ::error:: and GITHUB_STEP_SUMMARY on partial rerun.
         with tempfile.TemporaryDirectory() as tmp:
             summary = Path(tmp) / "summary.md"

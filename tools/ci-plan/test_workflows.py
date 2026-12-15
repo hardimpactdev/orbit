@@ -2056,6 +2056,79 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertNotIn("apple_deliver_polar", self.jobs["apple-signing-inputs"]["if"])
 
+    def test_chromium_runtime_authorization_marker_in_required_checks(self):
+        """Pinned Chromium runtime gets only a conditional positive marker step named
+        'Authorize pinned Chromium runtime' in Required checks strictly after Verify every stage,
+        parallel to Polar, driven solely by exact CEF pin changes in chromium-pin.json on green
+        canonical protected main pushes, with no per-build Chromium signing/upload."""
+        import apple_signing_plan as asp
+
+        self.assertEqual(
+            self.jobs["plan"]["outputs"]["apple_deliver_chromium"],
+            "${{ steps.apple_signing_plan.outputs.apple_deliver_chromium }}",
+        )
+        plan_step = next(s for s in self.jobs["plan"]["steps"] if s.get("id") == "apple_signing_plan")
+        self.assertIn("apple_deliver_chromium=false", plan_step["run"])
+
+        required = self.jobs["required"]
+        self.assertEqual(required["name"], asp.CHROMIUM_AUTHORIZE_JOB_NAME)
+        step_names = [s.get("name") for s in required["steps"]]
+        self.assertIn("Verify every stage", step_names)
+        self.assertIn(asp.CHROMIUM_AUTHORIZE_STEP_NAME, step_names)
+        self.assertGreater(
+            step_names.index(asp.CHROMIUM_AUTHORIZE_STEP_NAME),
+            step_names.index("Verify every stage"),
+        )
+        verify_env = next(s for s in required["steps"] if s.get("name") == "Verify every stage")["env"]
+        self.assertEqual(
+            verify_env["APPLE_DELIVER_CHROMIUM"],
+            "${{ needs.plan.outputs.apple_deliver_chromium }}",
+        )
+        marker = next(s for s in required["steps"] if s.get("name") == asp.CHROMIUM_AUTHORIZE_STEP_NAME)
+        cond = marker["if"]
+        self.assertIn("success()", cond)
+        self.assertNotIn("always()", cond)
+        self.assertNotIn("uses", marker)
+        for forbidden in ("codesign", "xcrun", "xcodebuild", "gh ", "curl", "builds-main"):
+            self.assertNotIn(forbidden, marker["run"])
+
+        def eval_marker(ctx, prior_steps_ok=True):
+            expr = cond.replace("success()", "('1' == '1')" if prior_steps_ok else "('1' == '0')")
+            return bool(eval_github_expression(expr, ctx))
+
+        good = {
+            "github.event_name": "push",
+            "github.ref": "refs/heads/main",
+            "github.repository": "hardimpactdev/orbit",
+            "github.run_attempt": "2",
+            "needs.plan.result": "success",
+            "needs.verdict.result": "success",
+            "needs.plan.outputs.run_attempt": "2",
+            "needs.verdict.outputs.run_attempt": "2",
+            "needs.plan.outputs.apple_deliver_chromium": "true",
+        }
+        self.assertTrue(eval_marker(good, prior_steps_ok=True))
+        for label, prior_ok, override in (
+            ("Verify every stage failed", False, {}),
+            ("partial rerun plan from attempt 1", True, {"needs.plan.outputs.run_attempt": "1"}),
+            ("partial rerun verdict from attempt 1", True, {"needs.verdict.outputs.run_attempt": "1"}),
+            ("apple_deliver_chromium false", True, {"needs.plan.outputs.apple_deliver_chromium": "false"}),
+            ("apple_deliver_chromium empty", True, {"needs.plan.outputs.apple_deliver_chromium": ""}),
+            ("plan failed", True, {"needs.plan.result": "failure"}),
+            ("verdict failed", True, {"needs.verdict.result": "failure"}),
+            ("PR", True, {"github.event_name": "pull_request"}),
+            ("merge_group", True, {"github.event_name": "merge_group", "github.ref": "refs/heads/gh-readonly-queue/main/pr-1"}),
+            ("workflow_dispatch", True, {"github.event_name": "workflow_dispatch"}),
+            ("feature branch", True, {"github.ref": "refs/heads/feature"}),
+            ("tag push", True, {"github.ref": "refs/tags/cef-156.0.26-g8ea0c73"}),
+            ("fork repo", True, {"github.repository": "fork/orbit"}),
+        ):
+            with self.subTest(label):
+                self.assertFalse(eval_marker(good | override, prior_steps_ok=prior_ok), label)
+
+        self.assertNotIn("apple_deliver_chromium", self.jobs["apple-signing-inputs"]["if"])
+        self.assertNotIn("apple_deliver_chromium", self.jobs["publish"]["if"])
+
     def test_rerun_same_attempt_guards_and_full_rerun_artifact_immutability(self):
         """Partial reruns fail closed with explicit actionable output ('Re-run all jobs') across
         publish, attest-*, and verify-*, while full reruns succeed cleanly using immutable
@@ -2484,7 +2557,11 @@ class WorkflowTests(unittest.TestCase):
             if s.get("name") == "Verify Commander provenance and bundle"
         )
 
-        def run_commander(mutate=None):
+        sample_cef_version = "156.0.26+g8ea0c73+chromium-156.0.8078.88"
+        sample_cef_sha = "f" * 64
+        sample_cef_bytes = 142345678
+
+        def run_commander(mutate=None, *, pin_status="pinned"):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 work = tmp_path / "work"
@@ -2500,18 +2577,34 @@ class WorkflowTests(unittest.TestCase):
 
                 version = "0.1.0"
                 zip_name = f"conn-gpui-{version}-macos-arm64-unsigned.zip"
-                plist_bytes = plistlib.dumps({
+                plist_obj = {
                     "CFBundleIdentifier": "com.nckrtl.conn",
                     "CFBundleShortVersionString": version,
                     "OrbitSourceCommit": sha,
-                })
+                }
+                if pin_status == "pinned" and mutate != "pinned_missing_cef_keys":
+                    plist_obj["OrbitCefVersion"] = sample_cef_version
+                    plist_obj["OrbitCefArchiveSha256"] = "0" * 64 if mutate == "pinned_wrong_cef_sha" else sample_cef_sha
+                    plist_obj["OrbitCefArchiveBytes"] = str(sample_cef_bytes) if mutate == "pinned_bytes_as_string" else sample_cef_bytes
+                elif pin_status == "unpinned-bootstrap" and mutate == "unpinned_stray_cef_key":
+                    plist_obj["OrbitCefVersion"] = sample_cef_version
+                plist_bytes = plistlib.dumps(plist_obj)
                 buf = io.BytesIO()
                 with zipfile.ZipFile(buf, "w") as zf:
                     zf.writestr("Conn GPUI.app/Contents/Info.plist", plist_bytes)
                     zf.writestr("Conn GPUI.app/Contents/MacOS/conn-app", b"app")
                     zf.writestr("Conn GPUI.app/Contents/MacOS/conn-browser-panel", b"browser")
+                    if mutate != "missing_cef_helper":
+                        zf.writestr("Conn GPUI.app/Contents/MacOS/conn-cef-helper", b"cef-bin")
+                    if mutate != "missing_cef_renderer":
+                        zf.writestr(
+                            "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                            b"cef-different" if mutate == "mismatched_cef_bytes" else b"cef-bin",
+                        )
                     if mutate != "missing_helper":
                         zf.writestr("Conn GPUI.app/Contents/MacOS/conn-database-helper", b"db")
+                    if mutate == "extra_macos_bin":
+                        zf.writestr("Conn GPUI.app/Contents/MacOS/rogue", b"rogue")
                     if mutate == "codesig":
                         zf.writestr("Conn GPUI.app/Contents/_CodeSignature/CodeResources", b"sig")
                 zip_bytes = buf.getvalue()
@@ -2528,15 +2621,126 @@ class WorkflowTests(unittest.TestCase):
                     "GITHUB_OUTPUT": str(gh_out),
                     "RUNNER_TEMP": str(runner_temp),
                     "VERSION": version,
+                    "CEF_PIN_STATUS": "bogus" if mutate == "unknown_pin_status" else pin_status,
+                    "CEF_VERSION": sample_cef_version if pin_status == "pinned" else "",
+                    "CEF_ARCHIVE_SHA256": sample_cef_sha if pin_status == "pinned" else "",
+                    "CEF_ARCHIVE_BYTES": str(sample_cef_bytes) if pin_status == "pinned" else "",
                     "GH_TOKEN": "stub",
                 }
-                return subprocess.run(["bash", "-c", cmd_verify], cwd=work, env=env, capture_output=True, text=True)
+                proc = subprocess.run(["bash", "-c", cmd_verify], cwd=work, env=env, capture_output=True, text=True)
+                return proc, gh_out.read_text()
 
-        proc = run_commander()
+        proc, out = run_commander(pin_status="pinned")
         self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
-        for bad in ("missing_helper", "codesig"):
+        self.assertIn("cef_pin_status=pinned", out)
+        proc, out = run_commander(pin_status="unpinned-bootstrap")
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("cef_pin_status=unpinned-bootstrap", out)
+        for bad, status in (
+            ("missing_helper", "pinned"),
+            ("missing_cef_helper", "pinned"),
+            ("missing_cef_renderer", "pinned"),
+            ("extra_macos_bin", "pinned"),
+            ("mismatched_cef_bytes", "pinned"),
+            ("codesig", "pinned"),
+            ("pinned_missing_cef_keys", "pinned"),
+            ("pinned_wrong_cef_sha", "pinned"),
+            ("pinned_bytes_as_string", "pinned"),
+            ("unpinned_stray_cef_key", "unpinned-bootstrap"),
+            ("unknown_pin_status", "pinned"),
+        ):
             with self.subTest(commander_negative=bad):
-                self.assertNotEqual(run_commander(bad).returncode, 0, bad)
+                proc, _ = run_commander(bad, pin_status=status)
+                self.assertNotEqual(proc.returncode, 0, bad)
+
+        # ---- 3b. Commander pinned Chromium GitHub release metadata lookup (two-stage bootstrap) ----
+        cef_lookup = next(
+            s["run"] for s in wf["jobs"]["build-commander"]["steps"]
+            if s.get("name") == "Resolve pinned Chromium release metadata"
+        )
+        pin_file = ROOT / "conn/apps/gpui/scripts/chromium-pin.json"
+
+        def run_cef_lookup(http_status, body_obj, exit_code=0):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                work = tmp_path / "gpui"
+                (work / "scripts").mkdir(parents=True)
+                shutil.copy(pin_file, work / "scripts/chromium-pin.json")
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                resp_file = tmp_path / "resp.txt"
+                resp_text = f"HTTP/2.0 {http_status} Status\r\nContent-Type: application/json\r\n\r\n{json.dumps(body_obj)}"
+                resp_file.write_text(resp_text)
+                stub = bin_dir / "gh"
+                stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f'cat "{resp_file}"\n'
+                    f"exit {exit_code}\n"
+                )
+                stub.chmod(0o755)
+                gh_out = tmp_path / "github_output"
+                gh_out.write_text("")
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "GH_TOKEN": "stub",
+                }
+                proc = subprocess.run(["bash", "-c", cef_lookup], cwd=work, env=env, capture_output=True, text=True)
+                parsed = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
+                return proc, parsed
+
+        good_release = {
+            "tag_name": "cef-156.0.26-g8ea0c73",
+            "draft": False,
+            "prerelease": True,
+            "assets": [{
+                "name": "conn-cef-macos-arm64.zip",
+                "state": "uploaded",
+                "digest": f"sha256:{sample_cef_sha}",
+                "size": sample_cef_bytes,
+            }],
+        }
+        proc, parsed = run_cef_lookup(200, good_release, exit_code=0)
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertEqual(parsed, {
+            "cef_pin_status": "pinned",
+            "cef_release_tag": "cef-156.0.26-g8ea0c73",
+            "cef_version": sample_cef_version,
+            "cef_archive_sha256": sample_cef_sha,
+            "cef_archive_bytes": str(sample_cef_bytes),
+        })
+
+        # Bootstrap HTTP 404: succeeds cleanly as unpinned-bootstrap with empty pins.
+        proc, parsed = run_cef_lookup(404, {"message": "Not Found"}, exit_code=1)
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("::notice::", proc.stdout)
+        self.assertIn("never signable", proc.stdout)
+        self.assertEqual(parsed, {
+            "cef_pin_status": "unpinned-bootstrap",
+            "cef_release_tag": "cef-156.0.26-g8ea0c73",
+            "cef_version": "",
+            "cef_archive_sha256": "",
+            "cef_archive_bytes": "",
+        })
+
+        # Corrupt / non-404 API failures fail closed.
+        for label, status, body, rc in (
+            ("http 500", 500, {"message": "Internal Server Error"}, 1),
+            ("http 403", 403, {"message": "Forbidden"}, 1),
+            ("draft release", 200, good_release | {"draft": True}, 0),
+            ("non-prerelease", 200, good_release | {"prerelease": False}, 0),
+            ("wrong tag", 200, good_release | {"tag_name": "cef-other"}, 0),
+            ("missing asset", 200, good_release | {"assets": []}, 0),
+            ("un-uploaded asset", 200, good_release | {"assets": [good_release["assets"][0] | {"state": "starter"}]}, 0),
+            ("missing digest", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": None}]}, 0),
+            ("bad digest prefix", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": sample_cef_sha}]}, 0),
+            ("digest equals upstream tarball", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": f"sha256:{json.loads(pin_file.read_text())['upstream_sha256']}"}]}, 0),
+            ("zero size", 200, good_release | {"assets": [good_release["assets"][0] | {"size": 0}]}, 0),
+            ("oversized asset", 200, good_release | {"assets": [good_release["assets"][0] | {"size": 256 * 1024 * 1024 + 1}]}, 0),
+        ):
+            with self.subTest(cef_lookup_negative=label):
+                proc, _ = run_cef_lookup(status, body, exit_code=rc)
+                self.assertNotEqual(proc.returncode, 0, label)
 
         # ---- 4. Artifact confirmation step (normalizes bare hex vs sha256: prefix, rejects mismatch/duplicates) ----
         def run_confirm(upload_digest, *, duplicate=False, expired=False, wrong_branch=False):

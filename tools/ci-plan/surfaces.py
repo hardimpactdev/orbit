@@ -223,6 +223,9 @@ def gateway_inventory_input(path: str, root: Path) -> bool:
 
 
 BUNDLED_PANELS = "conn/apps/gpui/panels/bundled-panels.txt"
+# Independent pinned Chromium (CEF) runtime descriptor; drives the Required checks authorization
+# marker when the pin changes (separate GitHub release asset, never packed per-app).
+CHROMIUM_PIN = "conn/apps/gpui/scripts/chromium-pin.json"
 # Conn Desktop's project actions, read at the opened root: Conn's own and the combined repository's.
 PROJECT_ACTION_FILES = ("t3.json", "conn/t3.json")
 # The agent's launcher for main's release planner: tools/ci-plan/test_planner_reuse.py reads its module list.
@@ -787,6 +790,10 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if path == "conn/apps/gpui/scripts/stage-panels.sh":
             result.panels.update(bundled if bundled is not None else panel_folders(root))
             result.bundle = True
+            hit = True
+        if path == CHROMIUM_PIN:
+            result.gpui = True
+            result.tooling = True
             hit = True
         if path.startswith("conn/tools/panel-starter/"):
             result.panel_starter = True

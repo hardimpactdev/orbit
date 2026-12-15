@@ -34,7 +34,7 @@ ATTEMPT_RE = re.compile(r"^[1-9][0-9]*$")
 def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_changed=False, publish=None,
             ref=MAIN_REF, repo=CANONICAL_REPOSITORY,
             apple_sign_station=False, apple_sign_technician=False, apple_sign_commander=False,
-            apple_deliver_polar=False,
+            apple_deliver_polar=False, apple_deliver_chromium=False,
             run_attempt=None, plan_attempt=None, verdict_attempt=None,
             station_attempt=None, technician_attempt=None, commander_attempt=None,
             checks_only=False):
@@ -91,6 +91,7 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
     technician_wanted = canonical_main_push and apple_sign_technician and agent_changed and publish is True
     commander_wanted = canonical_main_push and apple_sign_commander
     polar_wanted = canonical_main_push and apple_deliver_polar
+    chromium_wanted = canonical_main_push and apple_deliver_chromium
     apple_signing_wanted = station_wanted or technician_wanted or commander_wanted
     for job in APPLE_SIGNING_JOBS:
         state = result(job)
@@ -104,11 +105,12 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
             problems.append(f"{job}: runs only for a main push on {CANONICAL_REPOSITORY} affecting a Mac target, "
                             f"but it is {state}")
 
-    # Same-attempt provenance binding: on canonical main pushes affecting Apple signing or Polar
-    # delivery, every gate and target verification must have executed in the current run attempt.
-    # Unrelated partial reruns ("Re-run failed jobs") fail closed so no prior attempt can be
-    # promoted or redispatched; only a full workflow rerun ("Re-run all jobs") restores provenance.
-    if (apple_signing_wanted or polar_wanted) and run_attempt is not None:
+    # Same-attempt provenance binding: on canonical main pushes affecting Apple signing, Polar,
+    # or pinned Chromium runtime delivery, every gate and target verification must have executed
+    # in the current run attempt. Unrelated partial reruns ("Re-run failed jobs") fail closed so
+    # no prior attempt can be promoted or redispatched; only a full workflow rerun
+    # ("Re-run all jobs") restores provenance.
+    if (apple_signing_wanted or polar_wanted or chromium_wanted) and run_attempt is not None:
         current = str(run_attempt)
         if not ATTEMPT_RE.fullmatch(current):
             problems.append(f"partial workflow rerun check failed: invalid current run attempt {current!r}")
@@ -159,6 +161,7 @@ def main(argv=None):
         apple_sign_technician=os.environ.get("APPLE_SIGN_TECHNICIAN") == "true",
         apple_sign_commander=os.environ.get("APPLE_SIGN_COMMANDER") == "true",
         apple_deliver_polar=os.environ.get("APPLE_DELIVER_POLAR") == "true",
+        apple_deliver_chromium=os.environ.get("APPLE_DELIVER_CHROMIUM") == "true",
         run_attempt=os.environ.get("RUN_ATTEMPT", ""),
         plan_attempt=os.environ.get("PLAN_ATTEMPT", ""),
         verdict_attempt=os.environ.get("VERDICT_ATTEMPT", ""),
