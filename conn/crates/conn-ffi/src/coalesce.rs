@@ -127,6 +127,7 @@ pub(crate) mod tests {
             loading_newer: false,
             history_request_id: None,
             history_failed: false,
+            outbox: Vec::new(),
             thread_id: thread_id.to_owned(),
             project_id: None,
             title: None,

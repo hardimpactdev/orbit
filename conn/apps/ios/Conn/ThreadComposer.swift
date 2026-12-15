@@ -71,7 +71,13 @@ struct ThreadComposerArea: View {
     }
 
     private var composerCanSend: Bool {
-        guard store.status == .connected, !readingHistory else { return false }
+        guard !readingHistory else { return false }
+        // Offline, a reply (or an edit of one still on this device) is saved and goes later;
+        // anything else needs the server.
+        if store.status != .connected {
+            if let edit = composer.queuedEdit, QueuedMessage.localMessageId(edit.runId) == nil { return false }
+            guard pendingQuestion == nil else { return false }
+        }
         // `conn-server` refuses a queued message without text.
         if composer.queuedEdit != nil {
             return !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !composer.locked

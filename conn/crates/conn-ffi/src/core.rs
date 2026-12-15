@@ -162,16 +162,11 @@ enum PumpControl {
     },
     /// Saves the thread list for the next launch now (the app goes to the background).
     SaveShell,
-    /// A reply leaves: its pending row shows until the server's row for it arrives.
-    QueueSend {
-        thread_id: String,
-        send: crate::outbox::PendingSend,
-    },
-    /// The server accepted (`true`) or refused the reply with this key.
-    SendSettled {
-        thread_id: String,
-        key: String,
-        accepted: bool,
+    /// Every reply on its way, by thread, from the outbox's delivery task, and where to report
+    /// the message ids the threads' own rows show.
+    Outbox {
+        rows: HashMap<String, Vec<crate::outbox::FfiOutboxRow>>,
+        echoed: mpsc::UnboundedSender<(String, Vec<String>)>,
     },
     /// A queued run's files as the thread knows them; `None` once it left the queue.
     QueuedAttachments {
@@ -247,6 +242,8 @@ pub struct ConnCore {
     image_reader: RwLock<std::sync::Weak<crate::OfflineReader>>,
     disconnected: AtomicBool,
     started_with_bearer: bool,
+    /// The pairing's device outbox, once [`Self::prepare_offline`] opened its database.
+    durable: RwLock<Option<crate::outbox::Durable>>,
 }
 
 impl fmt::Debug for ConnCore {
@@ -273,6 +270,154 @@ impl Drop for ConnCore {
 }
 
 impl ConnCore {
+    fn durable(&self) -> Option<crate::outbox::Durable> {
+        self.durable
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Saves a reply in the outbox, with private copies of its files, and wakes the delivery
+    /// task. The ids come from the draft's idempotency key, so a resubmit of the same draft is
+    /// the same message.
+    async fn enqueue_reply(
+        &self,
+        durable: &crate::outbox::Durable,
+        thread_id: &str,
+        mode: FfiSendMode,
+        key: &str,
+        text: &str,
+        files: &[FfiComposerFile],
+    ) -> Result<(), FfiError> {
+        let message_id = format!("message-{key}");
+        let saved = |err: String| FfiError::InvalidInput {
+            message: format!("Could not save the message on this device: {err}"),
+        };
+        // Held from before its folder exists until its row is saved or the folder removed, so
+        // the delivery task's sweep cannot delete the copies in between.
+        let _saving = durable.saving.hold(&message_id);
+        // A copy that fails leaves its folder to the sweep: the same draft saved before may own it.
+        let kept = crate::outbox::keep_files(&durable.files_dir, &message_id, files)
+            .map_err(|err| saved(err.to_string()))?;
+        let message = conn_cache::NewMessage {
+            thread_id: thread_id.to_owned(),
+            text: text.to_owned(),
+            files: kept,
+            intent: match mode {
+                FfiSendMode::Auto => conn_cache::SendIntent::Auto,
+                FfiSendMode::Queue => conn_cache::SendIntent::Queue,
+                FfiSendMode::Steer => conn_cache::SendIntent::Steer,
+            },
+            ids: Some((key.to_owned(), message_id.clone())),
+        };
+        let outbox = durable.outbox.clone();
+        let id = message_id.clone();
+        let result = self
+            .runtime_handle
+            .spawn(async move {
+                match outbox.enqueue(message).await {
+                    Ok(_) => Ok(()),
+                    // The same draft submitted again is already saved.
+                    Err(err) => match outbox.list().await {
+                        Ok(entries) if entries.iter().any(|e| e.message_id == id) => Ok(()),
+                        _ => Err(err.to_string()),
+                    },
+                }
+            })
+            .await
+            .map_err(|_| FfiError::Closed)?;
+        if let Err(err) = result {
+            let _ = std::fs::remove_dir_all(durable.files_dir.join(&message_id));
+            return Err(saved(err));
+        }
+        // The picker's uploads are not used: the outbox uploads its own copies when it sends.
+        let ids: Vec<String> = files.iter().map(|file| file.id.clone()).collect();
+        self.uploads.forget(&ids);
+        durable.nudge.notify_one();
+        Ok(())
+    }
+
+    /// Starts the pairing's outbox on the device database `engine` uses, once.
+    fn start_outbox(
+        &self,
+        engine: &conn_cache::Engine,
+        identity: &str,
+        directory: &std::path::Path,
+    ) {
+        let mut slot = self
+            .durable
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            return;
+        }
+        let durable = crate::outbox::Durable {
+            outbox: engine.outbox(identity),
+            files_dir: directory.join("outbox-files"),
+            nudge: Arc::new(tokio::sync::Notify::new()),
+            saving: crate::outbox::Saving::default(),
+        };
+        let (rows_tx, mut rows_rx) = mpsc::unbounded_channel();
+        let (echoed_tx, echoed_rx) = mpsc::unbounded_channel();
+        let runs = self.thread_runs.clone();
+        let live = crate::outbox::Live {
+            connection: self.connection.clone(),
+            uploads: self.uploads.clone(),
+            status: self.status_watch.clone(),
+            turn: Arc::new(move |thread: &str| {
+                let meta = runs
+                    .read()
+                    .ok()
+                    .and_then(|map| map.get(thread).cloned())
+                    .unwrap_or_default();
+                conn_cache::TurnState {
+                    working: meta.working,
+                    active_run_id: meta.active_run_id,
+                }
+            }),
+            rows: rows_tx,
+            echoed: echoed_rx,
+        };
+        let ctrl = self.ctrl_tx.clone();
+        self.runtime_handle.spawn(async move {
+            while let Some(rows) = rows_rx.recv().await {
+                if ctrl
+                    .send(PumpControl::Outbox {
+                        rows,
+                        echoed: echoed_tx.clone(),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        self.runtime_handle
+            .spawn(crate::outbox::run(durable.clone(), live));
+        *slot = Some(durable);
+    }
+
+    async fn change_outbox(
+        &self,
+        change: impl FnOnce(
+            conn_cache::Outbox,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), conn_cache::OutboxError>> + Send>,
+        >,
+    ) -> Result<(), FfiError> {
+        let durable = self.durable().ok_or(FfiError::Closed)?;
+        let outbox = durable.outbox.clone();
+        let result = self
+            .runtime_handle
+            .spawn(change(outbox))
+            .await
+            .map_err(|_| FfiError::Closed)?;
+        durable.nudge.notify_one();
+        result.map_err(|err| FfiError::InvalidInput {
+            message: err.to_string(),
+        })
+    }
+
     async fn launch_with_files(
         &self,
         project_id: String,
@@ -479,6 +624,7 @@ impl ConnCore {
             image_reader: Default::default(),
             disconnected: AtomicBool::new(false),
             started_with_bearer,
+            durable: RwLock::new(None),
         }))
     }
 
@@ -735,6 +881,8 @@ impl ConnCore {
         identity: String,
     ) -> Result<Arc<crate::OfflineReader>, FfiError> {
         let connection = self.connection.clone();
+        let identity_for_outbox = identity.clone();
+        let outbox_dir = std::path::PathBuf::from(&directory);
         let engine = self
             .runtime_handle
             .spawn(async move {
@@ -758,12 +906,16 @@ impl ConnCore {
                 )
                 .await
                 {
-                    Ok(engine) => Ok(engine),
+                    Ok(engine) => Ok((engine, true)),
                     // A device that cannot open the file (full, damaged) still shows threads,
-                    // from memory: nothing survives a relaunch, everything else works.
+                    // from memory: nothing survives a relaunch. Replies then get no outbox, as
+                    // one in memory would lose a saved reply with the process; they go straight
+                    // to the server and keep their draft when they cannot.
                     Err(e) => {
                         eprintln!("conn-ffi: device database failed ({e}); threads stay in memory");
-                        conn_cache::Engine::open_in_memory(&identity, connection, settings).await
+                        conn_cache::Engine::open_in_memory(&identity, connection, settings)
+                            .await
+                            .map(|engine| (engine, false))
                     }
                 }
             })
@@ -772,6 +924,10 @@ impl ConnCore {
             .map_err(|e| FfiError::Connection {
                 message: e.to_string(),
             })?;
+        let (engine, on_disk) = engine;
+        if on_disk {
+            self.start_outbox(&engine, &identity_for_outbox, &outbox_dir);
+        }
         let reader = crate::OfflineReader::new(engine.images(), self.connection.clone());
         self.ctrl_tx
             .send(PumpControl::EnableEngine(Box::new(engine), reader.clone()))
@@ -944,6 +1100,62 @@ impl ConnCore {
         *self.limits.borrow()
     }
 
+    /// Changes the text of a reply still on this device, and keeps only the files whose
+    /// `pending:` ids are in `kept_attachment_ids` (all when `None`). It keeps its place; a
+    /// refused one becomes a new message.
+    ///
+    /// # Errors
+    /// Returns an error when the server may already have it, it is gone, or the device could
+    /// not save the change.
+    pub async fn edit_outbox(
+        &self,
+        message_id: String,
+        text: String,
+        kept_attachment_ids: Option<Vec<String>>,
+    ) -> Result<(), FfiError> {
+        self.change_outbox(move |outbox| {
+            Box::pin(async move {
+                let files = match kept_attachment_ids {
+                    None => None,
+                    Some(kept) => {
+                        let entry = outbox
+                            .list()
+                            .await?
+                            .into_iter()
+                            .find(|e| e.message_id == message_id)
+                            .ok_or(conn_cache::OutboxError::Missing)?;
+                        let rows = crate::outbox::row_of(&entry, true, false);
+                        Some(
+                            entry
+                                .files
+                                .into_iter()
+                                .zip(rows.attachments)
+                                .filter(|(_, shown)| kept.contains(&shown.id))
+                                .map(|(file, _)| file)
+                                .collect::<Vec<_>>(),
+                        )
+                    }
+                };
+                outbox
+                    .edit(&message_id, &text, files.as_deref())
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .await
+    }
+
+    /// Withdraws a reply still on this device: it will never be sent.
+    ///
+    /// # Errors
+    /// Returns an error when the server may already have it or it is gone.
+    pub async fn cancel_outbox(&self, message_id: String) -> Result<(), FfiError> {
+        self.change_outbox(move |outbox| {
+            Box::pin(async move { outbox.cancel(&message_id).await.map(|_| ()) })
+        })
+        .await
+    }
+
     /// Uploads to this connection, then commits one idempotent launch or reply.
     /// # Errors
     /// Returns a file, upload, or dispatch error and leaves the caller's draft intact.
@@ -954,6 +1166,26 @@ impl ConnCore {
         text: String,
         files: Vec<FfiComposerFile>,
     ) -> Result<String, FfiError> {
+        // A reply goes through the device outbox when the pairing has one: saved first, sent
+        // when it can go, offline too.
+        if let FfiComposerTarget::Reply { thread_id, mode } = &target
+            && let Some(durable) = self.durable()
+        {
+            return self
+                .enqueue_reply(&durable, thread_id, *mode, &key, &text, &files)
+                .await
+                .map(|()| thread_id.clone());
+        }
+        // Without a device outbox nothing keeps a reply while the server is away: it is refused
+        // at once and the caller keeps the draft, instead of waiting on a reconnect.
+        if matches!(target, FfiComposerTarget::Reply { .. })
+            && !matches!(*self.status_watch.borrow(), FfiConnectionStatus::Connected)
+        {
+            return Err(FfiError::InvalidInput {
+                message: "Not connected, and this device cannot save the message to send later."
+                    .to_owned(),
+            });
+        }
         self.ensure_connected()?;
         let reader = self
             .image_reader
@@ -965,24 +1197,6 @@ impl ConnCore {
             FfiComposerTarget::Reply { thread_id, .. } => thread_id.clone(),
         };
         let item = format!("turn-item:message-{key}");
-        // A reply shows in its thread at once, with its files, while they upload.
-        let pending_reply = match &target {
-            FfiComposerTarget::Reply { thread_id, .. } => {
-                let _ = self.ctrl_tx.send(PumpControl::QueueSend {
-                    thread_id: thread_id.clone(),
-                    send: crate::outbox::PendingSend {
-                        key: key.clone(),
-                        text: text.clone(),
-                        attachments: crate::outbox::pending_attachments(&key, &files),
-                        created_at: crate::outbox::iso_from_epoch_ms(now_epoch_ms()),
-                        acked: false,
-                        superseded: false,
-                    },
-                });
-                Some(thread_id.clone())
-            }
-            FfiComposerTarget::New { .. } => None,
-        };
         let result = async {
             let ready = self.ready_uploads(&files).await?;
             if let Some(reader) = &reader {
@@ -1025,13 +1239,6 @@ impl ConnCore {
             }
         }
         .await;
-        if let Some(thread_id) = pending_reply {
-            let _ = self.ctrl_tx.send(PumpControl::SendSettled {
-                thread_id,
-                key,
-                accepted: result.is_ok(),
-            });
-        }
         // A refused send gives its files back to the draft, uploads and all.
         if result.is_ok() {
             self.uploads_sent(&files);
@@ -1641,8 +1848,12 @@ struct PumpState {
     history: HashMap<String, (u64, History)>,
     completed_seek: HashMap<String, String>,
     history_failed: HashSet<String>,
-    /// Replies on their way, per thread.
-    outbox: HashMap<String, Vec<crate::outbox::PendingSend>>,
+    /// Replies on their way, per thread, as the outbox last listed them.
+    outbox: HashMap<String, Vec<crate::outbox::FfiOutboxRow>>,
+    /// Where the message ids the threads' own rows show go, to end their outbox entries.
+    outbox_echoed: Option<mpsc::UnboundedSender<(String, Vec<String>)>>,
+    /// Threads whose full snapshot arrived since their outbox rows were listed.
+    outbox_superseded: HashSet<String>,
     /// The server's clock minus ours (ms), from the config's `serverTime`.
     server_clock_offset_ms: i64,
     /// When this connection last changed status: the config request goes out after it.
@@ -1698,6 +1909,8 @@ impl PumpState {
             completed_seek: HashMap::new(),
             history_failed: HashSet::new(),
             outbox: HashMap::new(),
+            outbox_echoed: None,
+            outbox_superseded: HashSet::new(),
             server_clock_offset_ms: 0,
             status_changed_at_ms: now_epoch_ms(),
             thread_runs,
@@ -2035,25 +2248,17 @@ impl PumpState {
                 }
                 true
             }
-            PumpControl::QueueSend { thread_id, send } => {
-                self.outbox.entry(thread_id.clone()).or_default().push(send);
-                self.coalescer.force_thread(&thread_id);
-                true
-            }
-            PumpControl::SendSettled {
-                thread_id,
-                key,
-                accepted,
-            } => {
-                if let Some(sends) = self.outbox.get_mut(&thread_id) {
-                    if accepted {
-                        if let Some(send) = sends.iter_mut().find(|send| send.key == key) {
-                            send.acked = true;
-                        }
-                    } else {
-                        sends.retain(|send| send.key != key);
-                        self.coalescer.force_thread(&thread_id);
-                    }
+            PumpControl::Outbox { rows, echoed } => {
+                let changed: Vec<String> = rows
+                    .keys()
+                    .chain(self.outbox.keys())
+                    .filter(|thread| rows.get(*thread) != self.outbox.get(*thread))
+                    .cloned()
+                    .collect();
+                self.outbox = rows;
+                self.outbox_echoed = Some(echoed);
+                for thread in changed {
+                    self.coalescer.force_thread(&thread);
                 }
                 true
             }
@@ -2329,10 +2534,10 @@ impl PumpState {
                 if is_snapshot {
                     self.history_failed.remove(&thread_id);
                 }
-                if is_snapshot && let Some(sends) = self.outbox.get_mut(&thread_id) {
-                    for send in sends.iter_mut().filter(|send| send.acked) {
-                        send.superseded = true;
-                    }
+                if is_snapshot && self.outbox.contains_key(&thread_id) {
+                    // A full snapshot after the server took a reply must hold its row: an
+                    // accepted reply missing from it is no longer on its way.
+                    self.outbox_superseded.insert(thread_id.clone());
                 }
                 let deleted = is_thread_deleted(&item);
                 // Only an open thread's header is drawn.
@@ -2791,10 +2996,13 @@ impl PumpState {
         snapshot.server_clock_offset_ms = self.server_clock_offset_ms;
         snapshot.history_failed = self.history_failed.contains(thread_id);
         snapshot.history_request_id = self.completed_seek.get(thread_id).cloned();
-        if let Some(sends) = self.outbox.get_mut(thread_id) {
-            crate::outbox::apply(&mut snapshot, sends);
-            if sends.is_empty() {
-                self.outbox.remove(thread_id);
+        if let Some(rows) = self.outbox.get(thread_id) {
+            let superseded = self.outbox_superseded.remove(thread_id);
+            let echoed = crate::outbox::apply(&mut snapshot, rows, superseded);
+            if !echoed.is_empty()
+                && let Some(tx) = &self.outbox_echoed
+            {
+                let _ = tx.send((thread_id.to_owned(), echoed));
             }
         }
         if self.published.get(thread_id) == Some(&snapshot) {
@@ -3042,6 +3250,66 @@ mod tests {
             core.prepare_offline(dir.path().to_string_lossy().into_owned(), "env".into()),
         )?;
         Ok(dir)
+    }
+
+    /// The reviewer's gap: a device database that will not open leaves threads in memory, and
+    /// a reply must not be "saved" there. Without a file there is no outbox: an offline reply is
+    /// refused and the caller keeps its draft. With the file, the same reply is saved offline.
+    #[test]
+    fn a_reply_is_only_saved_when_the_device_database_is_on_disk() {
+        let reply = || FfiComposerTarget::Reply {
+            thread_id: "thread-1".to_owned(),
+            mode: FfiSendMode::Auto,
+        };
+        let offline = || {
+            ConnCore::connect(
+                "http://127.0.0.1:9".to_owned(),
+                FfiCredential::Bearer {
+                    token: "test-bearer".to_owned(),
+                },
+                Arc::new(RecordingListener::default()),
+            )
+            .unwrap_or_else(|e| panic!("{e:?}"))
+        };
+
+        let core = offline();
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        // A folder where the database file should be: it cannot open.
+        std::fs::create_dir_all(dir.path().join(LOCAL_DATABASE).join("blocked"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        futures::executor::block_on(
+            core.prepare_offline(dir.path().to_string_lossy().into_owned(), "env".into()),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            core.durable().is_none(),
+            "no outbox on an in-memory database"
+        );
+        let refused = futures::executor::block_on(core.submit_composer(
+            reply(),
+            "key-1".to_owned(),
+            "Synthetic reply".to_owned(),
+            Vec::new(),
+        ));
+        assert!(
+            refused.is_err(),
+            "offline without a saved copy: the draft stays"
+        );
+
+        let core = offline();
+        let _cache = enable_engine(&core).unwrap_or_else(|e| panic!("{e}"));
+        assert!(core.durable().is_some());
+        let saved = futures::executor::block_on(core.submit_composer(
+            reply(),
+            "key-2".to_owned(),
+            "Synthetic reply".to_owned(),
+            Vec::new(),
+        ));
+        assert_eq!(
+            saved.ok().as_deref(),
+            Some("thread-1"),
+            "saved on disk, offline"
+        );
     }
 
     #[test]
@@ -3626,27 +3894,39 @@ mod tests {
         let file = tempfile::NamedTempFile::new()?;
         std::fs::write(file.path(), b"test file")?;
         assert!(core.published_shell().is_some());
-        let mut submitted = Box::pin(core.submit_composer(
-            FfiComposerTarget::Reply {
-                thread_id: launched_id.clone(),
-                mode: FfiSendMode::Queue,
-            },
-            "disconnect-after-dispatch".into(),
-            String::new(),
-            vec![FfiComposerFile {
-                id: "test-file".into(),
-                path: file.path().to_string_lossy().into_owned(),
-                name: "test.txt".into(),
-                mime_type: "text/plain".into(),
-            }],
-        ));
+        // The reply is saved in the device outbox before submit returns; its delivery task
+        // dispatches it afterwards, with the draft's key as its commandId.
+        let sent = core.runtime_handle.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                core.submit_composer(
+                    FfiComposerTarget::Reply {
+                        thread_id: launched_id.clone(),
+                        mode: FfiSendMode::Queue,
+                    },
+                    "disconnect-after-dispatch".into(),
+                    String::new(),
+                    vec![FfiComposerFile {
+                        id: "test-file".into(),
+                        path: file.path().to_string_lossy().into_owned(),
+                        name: "test.txt".into(),
+                        mime_type: "text/plain".into(),
+                    }],
+                ),
+            )
+            .await
+        })??;
+        assert_eq!(sent, launched_id);
         core.runtime_handle.block_on(async {
-            tokio::select! {
-                call = calls_rx.recv() => assert_eq!(call.unwrap().payload["commandId"], "disconnect-after-dispatch"),
-                result = &mut submitted => panic!("returned before dispatch: {result:?}"),
-            }
+            let call = tokio::time::timeout(Duration::from_secs(5), calls_rx.recv())
+                .await
+                .expect("the outbox dispatches the saved reply");
+            assert_eq!(
+                call.unwrap().payload["commandId"],
+                "disconnect-after-dispatch"
+            );
         });
-        // Resume Swift's future only after the acknowledgement arrived and the socket closed.
+        // The server acknowledges, then drops the socket.
         ack_dispatch.send(()).unwrap();
         assert!(
             listener.wait_for(Duration::from_secs(5), |s| matches!(
@@ -3655,10 +3935,6 @@ mod tests {
             )),
             "server must disconnect after acknowledging the message"
         );
-        let sent = core
-            .runtime_handle
-            .block_on(async { tokio::time::timeout(Duration::from_secs(5), submitted).await })??;
-        assert_eq!(sent, launched_id);
 
         core.close_thread("thread-1".to_owned());
         core.close_thread(launched_id);

@@ -426,3 +426,53 @@ fn render_pending_send_screenshots() {
         },
     );
 }
+
+/// Renders each state of a message from the device outbox in the tray: saved offline (with Edit
+/// and Remove), retrying after a lost answer, accepted by the server, and refused.
+///
+/// `CONN_THREAD_SHOTS_DIR=<dir> cargo test -p conn-app render_outbox_state_screenshots -- --ignored`
+#[test]
+#[ignore = "writes PNGs; set CONN_THREAD_SHOTS_DIR"]
+fn render_outbox_state_screenshots() {
+    use crate::chat::{PendingSendRow, PendingSendState};
+    let Some(dir) = std::env::var_os("CONN_THREAD_SHOTS_DIR") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let row =
+        |key: &str, text: &str, state: PendingSendState, detail: Option<&str>| PendingSendRow {
+            key: key.to_owned(),
+            preview: crate::chat::queue_preview(text, 0),
+            state,
+            detail: detail.map(str::to_owned),
+            editable: matches!(state, PendingSendState::Waiting | PendingSendState::Failed),
+            text: text.to_owned(),
+            attachments: Vec::new(),
+        };
+    for (name, state, detail) in [
+        ("outbox-waiting", PendingSendState::Waiting, None),
+        (
+            "outbox-retrying",
+            PendingSendState::Retrying,
+            Some("No answer from the server: connection closed"),
+        ),
+        ("outbox-queued", PendingSendState::Accepted, None),
+        (
+            "outbox-failed",
+            PendingSendState::Failed,
+            Some("The server refused this message: Thread is archived."),
+        ),
+    ] {
+        render_pngs(dir, name, &|| queued_thread(0, 0), &|chat, cx| {
+            chat.set_pending_sends(
+                vec![row(
+                    "msg-synthetic-1",
+                    "Synthetic: rerun the reconnect tests after the fix",
+                    state,
+                    detail,
+                )],
+                cx,
+            );
+        });
+    }
+}

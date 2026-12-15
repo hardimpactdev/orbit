@@ -432,11 +432,13 @@ struct ThreadView: View {
             }
         }
         // Desktop: queued messages sit at the very bottom, after the live row.
+        // Then this device's replies still on their way (the outbox), in send order.
         let queued = snapshot.entries.compactMap(QueuedMessage.init)
+            + snapshot.outbox.map(QueuedMessage.init(outbox:))
         if !readingHistory && !queued.isEmpty {
             let editBlocked = pendingQuestion != nil || !pendingApprovals.isEmpty
             let queuedEntries = snapshot.entries.filter { QueuedMessage($0) != nil }
-            add("queued-messages", key: feedSignature(queuedEntries, editBlocked, shellStamp)) { [store, threadId] in
+            add("queued-messages", key: feedSignature(queuedEntries, snapshot.outbox, editBlocked, shellStamp)) { [store, threadId] in
                 QueuedMessagesSection(threadId: threadId, messages: queued, store: store, editBlocked: editBlocked)
             }
         }

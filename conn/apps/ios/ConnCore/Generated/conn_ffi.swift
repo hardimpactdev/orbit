@@ -704,6 +704,14 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func attachmentUrl(id: String, name: String, mime: String, mcpApp: Bool) async throws  -> String
     
     /**
+     * Withdraws a reply still on this device: it will never be sent.
+     *
+     * # Errors
+     * Returns an error when the server may already have it or it is gone.
+     */
+    func cancelOutbox(messageId: String) async throws 
+    
+    /**
      * Removes a queued message from the queue (`queued-run.cancel`).
      *
      * # Errors
@@ -742,6 +750,17 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
      * Returns [`FfiError::Closed`] if disconnected, or the mapped transport/RPC [`FfiError`].
      */
     func dismissUserInput(threadId: String, requestId: String) async throws 
+    
+    /**
+     * Changes the text of a reply still on this device, and keeps only the files whose
+     * `pending:` ids are in `kept_attachment_ids` (all when `None`). It keeps its place; a
+     * refused one becomes a new message.
+     *
+     * # Errors
+     * Returns an error when the server may already have it, it is gone, or the device could
+     * not save the change.
+     */
+    func editOutbox(messageId: String, text: String, keptAttachmentIds: [String]?) async throws 
     
     /**
      * Saves an edited queued message (`queued-run.edit`). `kept_attachment_ids` lists the
@@ -1208,6 +1227,28 @@ open func attachmentUrl(id: String, name: String, mime: String, mcpApp: Bool)asy
 }
     
     /**
+     * Withdraws a reply still on this device: it will never be sent.
+     *
+     * # Errors
+     * Returns an error when the server may already have it or it is gone.
+     */
+open func cancelOutbox(messageId: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_conncore_cancel_outbox(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(messageId)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_void,
+            completeFunc: ffi_conn_ffi_rust_future_complete_void,
+            freeFunc: ffi_conn_ffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
      * Removes a queued message from the queue (`queued-run.cancel`).
      *
      * # Errors
@@ -1299,6 +1340,31 @@ open func dismissUserInput(threadId: String, requestId: String)async throws   {
             rustFutureFunc: {
                 uniffi_conn_ffi_fn_method_conncore_dismiss_user_input(
                         self.uniffiCloneHandle(),FfiConverterString.lower(threadId),FfiConverterString.lower(requestId)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_void,
+            completeFunc: ffi_conn_ffi_rust_future_complete_void,
+            freeFunc: ffi_conn_ffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Changes the text of a reply still on this device, and keeps only the files whose
+     * `pending:` ids are in `kept_attachment_ids` (all when `None`). It keeps its place; a
+     * refused one becomes a new message.
+     *
+     * # Errors
+     * Returns an error when the server may already have it, it is gone, or the device could
+     * not save the change.
+     */
+open func editOutbox(messageId: String, text: String, keptAttachmentIds: [String]?)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_conncore_edit_outbox(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(messageId),FfiConverterString.lower(text),FfiConverterOptionSequenceString.lower(keptAttachmentIds)
                 )
             },
             pollFunc: ffi_conn_ffi_rust_future_poll_void,
@@ -8743,6 +8809,101 @@ public func FfiConverterTypeFfiOrbitWorkspace_lower(_ value: FfiOrbitWorkspace) 
 }
 
 
+/**
+ * One reply on its way, under the thread's queue.
+ */
+public struct FfiOutboxRow: Equatable, Hashable {
+    public var messageId: String
+    public var text: String
+    /**
+     * Its files: `pending:<message id>:<index>` until uploaded.
+     */
+    public var attachments: [FfiAttachment]
+    public var createdAt: String
+    public var state: FfiOutboxState
+    /**
+     * Why it failed or retries; never the message text.
+     */
+    public var detail: String?
+    /**
+     * Edit and Remove apply: the server has not got it.
+     */
+    public var editable: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(messageId: String, text: String, 
+        /**
+         * Its files: `pending:<message id>:<index>` until uploaded.
+         */attachments: [FfiAttachment], createdAt: String, state: FfiOutboxState, 
+        /**
+         * Why it failed or retries; never the message text.
+         */detail: String?, 
+        /**
+         * Edit and Remove apply: the server has not got it.
+         */editable: Bool) {
+        self.messageId = messageId
+        self.text = text
+        self.attachments = attachments
+        self.createdAt = createdAt
+        self.state = state
+        self.detail = detail
+        self.editable = editable
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOutboxRow: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOutboxRow: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOutboxRow {
+        return
+            try FfiOutboxRow(
+                messageId: FfiConverterString.read(from: &buf), 
+                text: FfiConverterString.read(from: &buf), 
+                attachments: FfiConverterSequenceTypeFfiAttachment.read(from: &buf), 
+                createdAt: FfiConverterString.read(from: &buf), 
+                state: FfiConverterTypeFfiOutboxState.read(from: &buf), 
+                detail: FfiConverterOptionString.read(from: &buf), 
+                editable: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOutboxRow, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.messageId, into: &buf)
+        FfiConverterString.write(value.text, into: &buf)
+        FfiConverterSequenceTypeFfiAttachment.write(value.attachments, into: &buf)
+        FfiConverterString.write(value.createdAt, into: &buf)
+        FfiConverterTypeFfiOutboxState.write(value.state, into: &buf)
+        FfiConverterOptionString.write(value.detail, into: &buf)
+        FfiConverterBool.write(value.editable, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOutboxRow_lift(_ buf: RustBuffer) throws -> FfiOutboxRow {
+    return try FfiConverterTypeFfiOutboxRow.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOutboxRow_lower(_ value: FfiOutboxRow) -> RustBuffer {
+    return FfiConverterTypeFfiOutboxRow.lower(value)
+}
+
+
 public struct FfiPatchLine: Equatable, Hashable {
     public var oldLine: UInt32?
     public var newLine: UInt32?
@@ -12776,6 +12937,11 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
     public var branch: String?
     public var modelLabel: String?
     public var entries: [FfiTimelineEntry]
+    /**
+     * Replies on their way from this device, in send order, under the queue (the device
+     * outbox). The thread's own row for one replaces it.
+     */
+    public var outbox: [FfiOutboxRow]
     public var feedDetails: [String: FfiFeedDetail]
     public var delegatedTaskIds: [String: String]
     public var workGroups: [FfiWorkGroupTiming]
@@ -12822,7 +12988,11 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
          */hasEarlier: Bool, loadingEarlier: Bool, hasNewer: Bool, loadingNewer: Bool, 
         /**
          * Last completed direct navigation. Delivered atomically with the destination rows.
-         */historyRequestId: String?, historyFailed: Bool, threadId: String, projectId: String?, title: String?, branch: String?, modelLabel: String?, entries: [FfiTimelineEntry], feedDetails: [String: FfiFeedDetail], delegatedTaskIds: [String: String], workGroups: [FfiWorkGroupTiming], working: Bool, activeRunId: String?, queuedCount: UInt32, synchronized: Bool, 
+         */historyRequestId: String?, historyFailed: Bool, threadId: String, projectId: String?, title: String?, branch: String?, modelLabel: String?, entries: [FfiTimelineEntry], 
+        /**
+         * Replies on their way from this device, in send order, under the queue (the device
+         * outbox). The thread's own row for one replaces it.
+         */outbox: [FfiOutboxRow], feedDetails: [String: FfiFeedDetail], delegatedTaskIds: [String: String], workGroups: [FfiWorkGroupTiming], working: Bool, activeRunId: String?, queuedCount: UInt32, synchronized: Bool, 
         /**
          * Approvals still waiting for an answer, in timeline order; the card above the composer
          * shows the first (Conn mobile's `activePendingApproval`).
@@ -12859,6 +13029,7 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
         self.branch = branch
         self.modelLabel = modelLabel
         self.entries = entries
+        self.outbox = outbox
         self.feedDetails = feedDetails
         self.delegatedTaskIds = delegatedTaskIds
         self.workGroups = workGroups
@@ -12902,6 +13073,7 @@ public struct FfiConverterTypeFfiThreadSnapshot: FfiConverterRustBuffer {
                 branch: FfiConverterOptionString.read(from: &buf), 
                 modelLabel: FfiConverterOptionString.read(from: &buf), 
                 entries: FfiConverterSequenceTypeFfiTimelineEntry.read(from: &buf), 
+                outbox: FfiConverterSequenceTypeFfiOutboxRow.read(from: &buf), 
                 feedDetails: FfiConverterDictionaryStringTypeFfiFeedDetail.read(from: &buf), 
                 delegatedTaskIds: FfiConverterDictionaryStringString.read(from: &buf), 
                 workGroups: FfiConverterSequenceTypeFfiWorkGroupTiming.read(from: &buf), 
@@ -12931,6 +13103,7 @@ public struct FfiConverterTypeFfiThreadSnapshot: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.branch, into: &buf)
         FfiConverterOptionString.write(value.modelLabel, into: &buf)
         FfiConverterSequenceTypeFfiTimelineEntry.write(value.entries, into: &buf)
+        FfiConverterSequenceTypeFfiOutboxRow.write(value.outbox, into: &buf)
         FfiConverterDictionaryStringTypeFfiFeedDetail.write(value.feedDetails, into: &buf)
         FfiConverterDictionaryStringString.write(value.delegatedTaskIds, into: &buf)
         FfiConverterSequenceTypeFfiWorkGroupTiming.write(value.workGroups, into: &buf)
@@ -16637,6 +16810,111 @@ public func FfiConverterTypeFfiOrbitThemeSlotSource_lift(_ buf: RustBuffer) thro
 #endif
 public func FfiConverterTypeFfiOrbitThemeSlotSource_lower(_ value: FfiOrbitThemeSlotSource) -> RustBuffer {
     return FfiConverterTypeFfiOrbitThemeSlotSource.lower(value)
+}
+
+
+
+/**
+ * Where a reply on its way is, as its row says it.
+ */
+
+public enum FfiOutboxState: Equatable, Hashable {
+    
+    /**
+     * Saved on this device; the server is away.
+     */
+    case waiting
+    /**
+     * Going to the server now.
+     */
+    case sending
+    /**
+     * No answer yet: it goes again on its own, with the same ids.
+     */
+    case retrying
+    /**
+     * The server took it; the thread's row for it is on its way.
+     */
+    case queued
+    /**
+     * It cannot go as written: the server refused it or a file is gone.
+     */
+    case failed
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiOutboxState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOutboxState: FfiConverterRustBuffer {
+    typealias SwiftType = FfiOutboxState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOutboxState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .waiting
+        
+        case 2: return .sending
+        
+        case 3: return .retrying
+        
+        case 4: return .queued
+        
+        case 5: return .failed
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiOutboxState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .waiting:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .sending:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .retrying:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .queued:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .failed:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOutboxState_lift(_ buf: RustBuffer) throws -> FfiOutboxState {
+    return try FfiConverterTypeFfiOutboxState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOutboxState_lower(_ value: FfiOutboxState) -> RustBuffer {
+    return FfiConverterTypeFfiOutboxState.lower(value)
 }
 
 
@@ -20987,6 +21265,31 @@ fileprivate struct FfiConverterSequenceTypeFfiOrbitWorkspace: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiOutboxRow: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiOutboxRow]
+
+    public static func write(_ value: [FfiOutboxRow], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiOutboxRow.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiOutboxRow] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiOutboxRow]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiOutboxRow.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiPatchLine: FfiConverterRustBuffer {
     typealias SwiftType = [FfiPatchLine]
 
@@ -22340,6 +22643,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_attachment_url() != 3853) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_conncore_cancel_outbox() != 17451) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_conncore_cancel_queued_message() != 20281) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -22356,6 +22662,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_dismiss_user_input() != 10644) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_conncore_edit_outbox() != 1235) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_edit_queued_message() != 22144) {

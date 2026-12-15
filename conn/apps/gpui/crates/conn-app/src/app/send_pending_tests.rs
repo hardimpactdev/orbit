@@ -1,6 +1,7 @@
-//! A send the server has not taken yet: the tray shows it while it waits, it fails after
-//! [`SEND_TIMEOUT`] and its draft comes back, and sending that draft again unchanged reuses its
-//! `commandId`, so a message that did land is not posted twice.
+//! Typed messages go through the device outbox: they show in the tray at once, offline too, wait
+//! out disconnects and restarts, go in order once the server is back, keep their ids across a
+//! lost answer (the server dedupes by `commandId`), and can be edited or removed until the server
+//! may have them. A refusal is terminal and holds the thread until the user acts.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -18,7 +19,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::ConnApp;
 use super::reconnect_tests::{OPEN, shell_snapshot, thread_snapshot};
-use super::send_pending::{SEND_TIMEOUT, SLOW_SEND_AFTER};
+use super::send_pending::SLOW_SEND_AFTER;
 use crate::chat::SendDispatch;
 use crate::live::RT;
 use crate::ui_tests::mount_app_with_server;
@@ -30,12 +31,15 @@ const ANSWER: u8 = 0;
 const DROP_AFTER_LANDING: u8 = 1;
 /// Take the message and never answer.
 const NEVER_ANSWER: u8 = 2;
+/// Refuse the command (a terminal answer).
+const REFUSE: u8 = 3;
 
 /// One `dispatchCommand` the server got.
 #[derive(Clone, Debug)]
 struct Dispatch {
     command_id: String,
-    text: String,
+    message_id: String,
+    mode: String,
 }
 
 /// What the server did with the commands it got. Like conn-server, it keeps a receipt per
@@ -107,8 +111,23 @@ fn dispatch(request: &Request, ledger: &Mutex<Ledger>, mode: u8) -> Option<Optio
         let mut ledger = ledger.lock().expect("ledger");
         ledger.dispatches.push(Dispatch {
             command_id: command_id.clone(),
-            text: text.clone(),
+            message_id: request.payload["messageId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            mode: request.payload["dispatchMode"]["type"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
         });
+        if mode == REFUSE {
+            return Some(Some(FromServer::Exit {
+                request_id: request.id.clone(),
+                exit: Exit::fail(
+                    json!({ "_tag": "OrchestrationDispatchCommandError", "message": "Thread is archived." }),
+                ),
+            }));
+        }
         if ledger.receipts.insert(command_id) {
             ledger.posted.push(text);
         }
@@ -297,166 +316,462 @@ fn draft_text(app: &ConnApp, cx: &gpui_kit::App) -> String {
         .draft_text_for_test(cx)
 }
 
-fn draft_attachments(app: &ConnApp, cx: &gpui_kit::App) -> Vec<(String, String)> {
-    app.chat
-        .read(cx)
-        .composer_for_test()
-        .read(cx)
-        .attachment_states_for_test()
+/// Keeps the app's outbox in `dir`, as the app keeps it in its support folder.
+fn use_outbox(cx: &mut TestAppContext, app: &Entity<ConnApp>, dir: &tempfile::TempDir) {
+    let path = dir.path().join("threads.sqlite3");
+    cx.update(|cx| app.update(cx, |app, _| app.sends.set_path(Some(path))));
 }
 
-fn notes_attachment() -> ChatAttachment {
-    conn_contract::from_json(json!({
-        "type": "file",
-        "id": "att-notes",
-        "name": "notes.txt",
-        "mimeType": "text/plain",
-        "sizeBytes": 12,
-    }))
-    .expect("a file attachment")
+/// The app process ends and starts again on the same device: the outbox is read afresh from the
+/// file, and what the old process was sending goes again with its ids.
+fn restart_outbox(cx: &mut TestAppContext, app: &Entity<ConnApp>, dir: &tempfile::TempDir) {
+    let path = dir.path().join("threads.sqlite3");
+    let old = cx.update(|cx| {
+        app.update(cx, |app, _| {
+            let old = app.sends.store_for_test();
+            app.sends = super::send_pending::PendingSends::with_path(Some(path));
+            old
+        })
+    });
+    if let Some(old) = old {
+        RT.block_on(old.close());
+    }
+    cx.update(|cx| app.update(cx, |app, cx| app.open_outbox_for_test(cx)));
 }
 
-/// Sends `text` while the server takes every message but drops the session before it answers.
-/// conn-client tries three sessions, then the send fails and its draft comes back. The message
-/// landed once.
-fn send_that_lands_without_an_answer(
+fn send_with(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     app: &Entity<ConnApp>,
-    server: &FakeServer,
     text: &str,
-    attachments: Vec<ChatAttachment>,
+    dispatch: SendDispatch,
 ) {
-    server.mode.store(DROP_AFTER_LANDING, Ordering::Release);
-    send(cx, window, app, text, attachments);
-    let expected = text.to_owned();
-    pump_until(
-        cx,
-        app,
-        "the send gives up and its draft comes back",
-        |app, _, cx| app.sends.in_flight_for_test() == 0 && draft_text(app, cx) == expected,
-        server,
-    );
-    server.mode.store(ANSWER, Ordering::Release);
-    pump_until(
-        cx,
-        app,
-        "the app reconnects",
-        |app, _, _| matches!(app.status, Some(ConnectionStatus::Connected)),
-        server,
-    );
-    let ledger = server.ledger();
-    assert_eq!(
-        ledger.posted,
-        vec![text.to_owned()],
-        "the message landed once"
-    );
-    assert!(
-        ledger.dispatches.len() > 1,
-        "conn-client sent it again after each drop: {:#?}",
-        ledger.dispatches
-    );
-    let first = &ledger.dispatches[0].command_id;
-    assert!(
-        ledger.dispatches.iter().all(|d| &d.command_id == first),
-        "every try had the same commandId: {:#?}",
-        ledger.dispatches
-    );
+    let text = text.to_owned();
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.send_prompt_with_attachments(text, Vec::new(), dispatch, Some(window), cx);
+        });
+    })
+    .expect("the window");
 }
 
-#[gpui_kit::test]
-fn a_send_while_the_server_is_away_shows_as_waiting_then_goes_through(cx: &mut TestAppContext) {
-    let server = spawn_fake_server();
-    let (window, app) = open_app(cx, &server);
+fn entries(app: &ConnApp) -> Vec<conn_cache::OutboxEntry> {
+    app.sends.entries_for_test()
+}
 
+fn entry_texts(app: &ConnApp) -> Vec<String> {
+    entries(app).into_iter().map(|e| e.text).collect()
+}
+
+/// The thread's own row for `message_id` arrives, as the subscription would deliver it.
+fn show_in_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>, message_id: &str) {
+    let id = format!("turn-item:{message_id}");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            if let Some(thread) = app.thread_mut(OPEN) {
+                thread.entries.push(conn_state::TimelineEntry::User {
+                    id,
+                    text: String::new(),
+                    created_by_agent: false,
+                    sender: None,
+                    created_at: None,
+                    attachments: Vec::new(),
+                    is_steer: false,
+                    review_comments: Vec::new(),
+                    run_id: None,
+                });
+            }
+            app.sync_pending_sends(cx);
+        });
+    });
+}
+
+fn go_offline(cx: &mut TestAppContext, app: &Entity<ConnApp>, server: &FakeServer) {
     server.go_down();
     pump_until(
         cx,
-        &app,
+        app,
         "the app notices the server is gone",
         |app, _, _| matches!(app.status, Some(ConnectionStatus::Reconnecting { .. })),
-        &server,
+        server,
     );
-    send(
-        cx,
-        window,
-        &app,
-        "sent while the server is away",
-        Vec::new(),
-    );
+}
+
+/// Lets a retry come due: real time for its timestamp, the test clock for its wake.
+fn let_retry_come_due(cx: &mut TestAppContext) {
+    std::thread::sleep(Duration::from_millis(
+        u64::try_from(conn_cache::outbox::RETRY_MAX_MS).unwrap_or(0) / 20,
+    ));
+    cx.executor().advance_clock(Duration::from_millis(
+        u64::try_from(conn_cache::outbox::RETRY_MAX_MS).unwrap_or(0),
+    ));
+}
+
+#[gpui_kit::test]
+fn offline_sends_edit_cancel_and_a_restart_arrive_once_in_order(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dir");
+    let server = spawn_fake_server();
+    let (window, app) = open_app(cx, &server);
+    use_outbox(cx, &app, &dir);
+
+    go_offline(cx, &app, &server);
+    for text in ["first", "second", "third"] {
+        send(cx, window, &app, text, Vec::new());
+    }
     settle(cx);
-    let rows = cx.read(|cx| pending_rows(app.read(cx), cx));
-    assert_eq!(rows.len(), 1, "the tray shows the waiting send: {rows:#?}");
-    assert_eq!(rows[0].preview, "sent while the server is away");
-    assert!(rows[0].waiting);
-    assert_eq!(rows[0].status(), "Waiting for connection");
-    assert_eq!(cx.read(|cx| draft_text(app.read(cx), cx)), "");
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            draft_text(app, cx),
+            "",
+            "the composer let go of each saved message"
+        );
+        let rows = pending_rows(app, cx);
+        assert_eq!(
+            rows.iter().map(|r| r.preview.as_str()).collect::<Vec<_>>(),
+            ["first", "second", "third"],
+            "all three show at once, offline"
+        );
+        assert!(
+            rows.iter()
+                .all(|r| r.status() == "Waiting for connection" && r.editable)
+        );
+    });
+
+    let ids: Vec<String> = cx.read(|cx| {
+        entries(app.read(cx))
+            .into_iter()
+            .map(|e| e.message_id)
+            .collect()
+    });
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.edit_queued_message(&format!("local:{}", ids[1]), "second, edited", None, cx);
+            app.cancel_queued_message(&format!("local:{}", ids[2]), cx);
+        });
+    });
+    assert_eq!(
+        cx.read(|cx| entry_texts(app.read(cx))),
+        ["first", "second, edited"],
+        "the edit and the removal are saved"
+    );
+
+    // The app quits and starts again while the server is still away.
+    restart_outbox(cx, &app, &dir);
+    settle(cx);
+    assert_eq!(
+        cx.read(|cx| entry_texts(app.read(cx))),
+        ["first", "second, edited"],
+        "a cold start restores the unsent messages"
+    );
+    assert!(
+        server.ledger().dispatches.is_empty(),
+        "nothing went while offline"
+    );
 
     server.up();
     pump_until(
         cx,
         &app,
-        "the send goes through after the reconnect",
-        |app, server, cx| {
-            !server.ledger().posted.is_empty()
-                && app.sends.in_flight_for_test() == 0
-                && pending_rows(app, cx).is_empty()
-        },
+        "both go after the reconnect",
+        |_, server, _| server.ledger().posted.len() == 2,
         &server,
     );
-    assert_eq!(
-        server.ledger().posted,
-        vec!["sent while the server is away".to_owned()]
-    );
+    settle(cx);
+    {
+        let ledger = server.ledger();
+        assert_eq!(ledger.posted, ["first", "second, edited"], "in order");
+        assert_eq!(
+            ledger.dispatches.len(),
+            2,
+            "each once: {:#?}",
+            ledger.dispatches
+        );
+        assert_eq!(ledger.dispatches[0].message_id, ids[0]);
+        assert_eq!(
+            ledger.dispatches[1].message_id, ids[1],
+            "the edit kept its unsent ids"
+        );
+    }
+    // The thread's rows arrive: the tray's rows go, without a second bubble.
+    for id in &ids[..2] {
+        show_in_thread(cx, &app, id);
+    }
     cx.read(|cx| {
         let app = app.read(cx);
-        assert_eq!(error(app, cx), None, "the send shows no error");
-        assert_eq!(draft_text(app, cx), "", "the draft stays sent");
+        assert!(entries(app).is_empty());
+        assert!(pending_rows(app, cx).is_empty());
     });
 }
 
 #[gpui_kit::test]
-fn a_send_that_waits_too_long_fails_and_its_draft_comes_back(cx: &mut TestAppContext) {
+fn a_lost_answer_after_landing_retries_with_the_same_ids_and_posts_once(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dir");
     let server = spawn_fake_server();
     let (window, app) = open_app(cx, &server);
+    use_outbox(cx, &app, &dir);
 
-    server.go_down();
+    server.mode.store(DROP_AFTER_LANDING, Ordering::Release);
+    send(cx, window, &app, "landed, unconfirmed", Vec::new());
     pump_until(
         cx,
         &app,
-        "the app notices the server is gone",
-        |app, _, _| matches!(app.status, Some(ConnectionStatus::Reconnecting { .. })),
+        "the dispatch ends without an answer",
+        |app, _, _| {
+            entries(app)
+                .first()
+                .is_some_and(|e| e.state == conn_cache::OutboxState::Retrying)
+        },
         &server,
     );
-    send(
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            draft_text(app, cx),
+            "",
+            "the message stays in the queue, not the composer"
+        );
+        assert!(!entries(app)[0].editable(), "it may have landed: no edit");
+    });
+    server.mode.store(ANSWER, Ordering::Release);
+    pump_until(
         cx,
-        window,
         &app,
-        "never reaches the server",
-        vec![notes_attachment()],
+        "the app reconnects",
+        |app, _, _| matches!(app.status, Some(ConnectionStatus::Connected)),
+        &server,
     );
-    settle(cx);
-    assert_eq!(cx.read(|cx| pending_rows(app.read(cx), cx)).len(), 1);
+    let_retry_come_due(cx);
+    pump_until(
+        cx,
+        &app,
+        "the retry is answered",
+        |app, _, _| {
+            entries(app)
+                .first()
+                .is_some_and(|e| e.state == conn_cache::OutboxState::Accepted)
+        },
+        &server,
+    );
+    let ledger = server.ledger();
+    assert_eq!(ledger.posted, ["landed, unconfirmed"], "posted once");
+    assert!(ledger.dispatches.len() > 1);
+    assert!(
+        ledger
+            .dispatches
+            .iter()
+            .all(|d| d.command_id == ledger.dispatches[0].command_id),
+        "every try reused the commandId: {:#?}",
+        ledger.dispatches
+    );
+}
 
-    cx.executor().advance_clock(SEND_TIMEOUT);
+#[gpui_kit::test]
+fn a_restart_mid_send_resends_the_same_ids(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dir");
+    let server = spawn_fake_server();
+    let (window, app) = open_app(cx, &server);
+    use_outbox(cx, &app, &dir);
+
+    // The server takes it and never answers; the app dies while waiting.
+    server.mode.store(NEVER_ANSWER, Ordering::Release);
+    send(cx, window, &app, "in flight at the crash", Vec::new());
+    pump_until(
+        cx,
+        &app,
+        "the server has it",
+        |_, server, _| !server.ledger().posted.is_empty(),
+        &server,
+    );
+    server.mode.store(ANSWER, Ordering::Release);
+    restart_outbox(cx, &app, &dir);
+    pump_until(
+        cx,
+        &app,
+        "the restarted app's resend is answered",
+        |app, _, _| {
+            entries(app)
+                .first()
+                .is_some_and(|e| e.state == conn_cache::OutboxState::Accepted)
+        },
+        &server,
+    );
+    let ledger = server.ledger();
+    assert_eq!(ledger.posted, ["in flight at the crash"]);
+    assert_eq!(ledger.dispatches.len(), 2);
+    assert_eq!(
+        ledger.dispatches[0].command_id,
+        ledger.dispatches[1].command_id
+    );
+}
+
+#[gpui_kit::test]
+fn the_threads_row_before_the_answer_ends_the_row_without_a_second_send(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dir");
+    let server = spawn_fake_server();
+    let (window, app) = open_app(cx, &server);
+    use_outbox(cx, &app, &dir);
+
+    server.mode.store(NEVER_ANSWER, Ordering::Release);
+    send(cx, window, &app, "echoed first", Vec::new());
+    pump_until(
+        cx,
+        &app,
+        "the server has it",
+        |_, server, _| !server.ledger().posted.is_empty(),
+        &server,
+    );
+    let id = server.ledger().dispatches[0].message_id.clone();
+    show_in_thread(cx, &app, &id);
     settle(cx);
     cx.read(|cx| {
         let app = app.read(cx);
-        assert!(pending_rows(app, cx).is_empty(), "the row goes");
-        let shown = error(app, cx).unwrap_or_default();
+        assert!(entries(app).is_empty(), "the row ends the entry");
+        assert!(pending_rows(app, cx).is_empty());
+    });
+    server.mode.store(ANSWER, Ordering::Release);
+    settle(cx);
+    assert_eq!(server.ledger().dispatches.len(), 1, "no second send");
+}
+
+#[gpui_kit::test]
+fn a_deliberate_second_identical_message_is_its_own_message(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dir");
+    let server = spawn_fake_server();
+    let (window, app) = open_app(cx, &server);
+    use_outbox(cx, &app, &dir);
+
+    send(cx, window, &app, "again", Vec::new());
+    send(cx, window, &app, "again", Vec::new());
+    pump_until(
+        cx,
+        &app,
+        "both are answered",
+        |_, server, _| server.ledger().posted.len() == 2,
+        &server,
+    );
+    let ledger = server.ledger();
+    assert_eq!(ledger.posted, ["again", "again"]);
+    assert_ne!(
+        ledger.dispatches[0].command_id,
+        ledger.dispatches[1].command_id
+    );
+    assert_ne!(
+        ledger.dispatches[0].message_id,
+        ledger.dispatches[1].message_id
+    );
+}
+
+#[gpui_kit::test]
+fn a_refusal_shows_not_sent_holds_the_thread_and_a_discard_releases_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dir");
+    let server = spawn_fake_server();
+    let (window, app) = open_app(cx, &server);
+    use_outbox(cx, &app, &dir);
+
+    server.mode.store(REFUSE, Ordering::Release);
+    send(cx, window, &app, "refused", Vec::new());
+    pump_until(
+        cx,
+        &app,
+        "the refusal settles",
+        |app, _, _| {
+            entries(app)
+                .first()
+                .is_some_and(|e| e.state == conn_cache::OutboxState::Rejected)
+        },
+        &server,
+    );
+    assert!(
+        cx.read(|cx| error(app.read(cx), cx))
+            .is_some_and(|e| e.contains("not sent")),
+        "the refusal shows"
+    );
+    server.mode.store(ANSWER, Ordering::Release);
+    send(cx, window, &app, "behind it", Vec::new());
+    settle(cx);
+    cx.executor().advance_clock(SLOW_SEND_AFTER);
+    settle(cx);
+    cx.read(|cx| {
+        let app = app.read(cx);
+        let rows = pending_rows(app, cx);
+        assert_eq!(rows[0].status(), "Not sent");
         assert!(
-            shown.contains("No answer"),
-            "the send fails visibly: {shown:?}"
+            rows[0].editable,
+            "a refused message can be edited or discarded"
         );
-        assert_eq!(draft_text(app, cx), "never reaches the server");
+        assert!(rows[0].detail.is_some());
+    });
+    assert_eq!(
+        server.ledger().dispatches.len(),
+        1,
+        "the thread waits behind the refusal"
+    );
+    let refused = cx.read(|cx| entries(app.read(cx))[0].message_id.clone());
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.cancel_queued_message(&format!("local:{refused}"), cx)
+        });
+    });
+    pump_until(
+        cx,
+        &app,
+        "the next message goes",
+        |_, server, _| server.ledger().posted == ["behind it"],
+        &server,
+    );
+}
+
+#[gpui_kit::test]
+fn a_failed_local_write_keeps_the_draft_and_sends_nothing(cx: &mut TestAppContext) {
+    let server = spawn_fake_server();
+    let (window, app) = open_app(cx, &server);
+    // A database path inside a file: the outbox cannot open.
+    let dir = tempfile::tempdir().expect("dir");
+    let blocker = dir.path().join("not-a-folder");
+    std::fs::write(&blocker, b"x").expect("file");
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.sends.set_path(Some(blocker.join("threads.sqlite3")));
+        });
+    });
+    send(cx, window, &app, "keep me", Vec::new());
+    settle(cx);
+    cx.read(|cx| {
+        let app = app.read(cx);
         assert_eq!(
-            draft_attachments(app, cx),
-            vec![("notes.txt".to_owned(), "ready:att-notes".to_owned())],
-            "the attachment comes back too"
+            draft_text(app, cx),
+            "keep me",
+            "the draft stays; error {:?} entries {:?}",
+            error(app, cx),
+            entries(app).len()
+        );
+        assert!(
+            error(app, cx).is_some_and(|e| e.contains("Could not save")),
+            "{:?}",
+            error(app, cx)
         );
     });
+    assert!(server.ledger().dispatches.is_empty());
+}
 
-    // The app gave up on it, so the reconnect does not send it after all.
+#[gpui_kit::test]
+fn another_pairing_never_sends_this_pairings_messages(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dir");
+    let server = spawn_fake_server();
+    let (window, app) = open_app(cx, &server);
+    use_outbox(cx, &app, &dir);
+
+    go_offline(cx, &app, &server);
+    send(cx, window, &app, "for this pairing only", Vec::new());
+    settle(cx);
+    // The app is now paired through another Orbit server at the same address.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.orbit.active_server_id = Some("another-account".to_owned());
+            app.sync_pending_sends(cx);
+        });
+    });
     server.up();
     pump_until(
         cx,
@@ -468,266 +783,72 @@ fn a_send_that_waits_too_long_fails_and_its_draft_comes_back(cx: &mut TestAppCon
     settle(cx);
     assert!(
         server.ledger().dispatches.is_empty(),
-        "the dropped send never went: {:#?}",
-        server.ledger()
+        "not sent on the other pairing"
     );
-}
+    cx.read(|cx| assert!(pending_rows(app.read(cx), cx).is_empty(), "nor shown"));
 
-#[gpui_kit::test]
-fn an_unchanged_resend_reuses_the_command_id_and_posts_once(cx: &mut TestAppContext) {
-    let server = spawn_fake_server();
-    let (window, app) = open_app(cx, &server);
-
-    send_that_lands_without_an_answer(
-        cx,
-        window,
-        &app,
-        &server,
-        "landed but unconfirmed",
-        vec![notes_attachment()],
-    );
-    cx.read(|cx| {
-        let app = app.read(cx);
-        assert!(error(app, cx).is_some(), "the send failed visibly");
-        assert_eq!(
-            draft_attachments(app, cx),
-            vec![("notes.txt".to_owned(), "ready:att-notes".to_owned())]
-        );
-    });
-    let first_id = server.ledger().dispatches[0].command_id.clone();
-    let tries = server.ledger().dispatches.len();
-
-    // The user sends the returned draft again as it is.
-    send(
-        cx,
-        window,
-        &app,
-        "landed but unconfirmed",
-        vec![notes_attachment()],
-    );
-    pump_until(
-        cx,
-        &app,
-        "the resend is answered",
-        |app, server, _| {
-            app.sends.in_flight_for_test() == 0 && server.ledger().dispatches.len() > tries
-        },
-        &server,
-    );
-    let ledger = server.ledger();
-    assert_eq!(
-        ledger.dispatches.last().map(|d| d.command_id.as_str()),
-        Some(first_id.as_str()),
-        "the resend reuses the first commandId"
-    );
-    assert_eq!(
-        ledger.posted,
-        vec!["landed but unconfirmed".to_owned()],
-        "the server posted the message once"
-    );
-    drop(ledger);
-    assert_eq!(
-        cx.read(|cx| error(app.read(cx), cx)),
-        None,
-        "the resend succeeds"
-    );
-}
-
-/// `Compact context` that lands without an answer while its thread stays open shows the error
-/// and leaves the composer alone: the typed draft that came back earlier keeps its text and its
-/// retry ids, so sending it again unchanged still posts it once.
-#[gpui_kit::test]
-fn a_compact_without_an_answer_leaves_the_draft_and_its_retry_ids(cx: &mut TestAppContext) {
-    const TYPED: &str = "landed but unconfirmed";
-    let server = spawn_fake_server();
-    let (window, app) = open_app(cx, &server);
-    send_that_lands_without_an_answer(cx, window, &app, &server, TYPED, Vec::new());
-    let typed_id = server.ledger().dispatches[0].command_id.clone();
-
-    // The context meter's button, on the same thread, also gets no answer.
-    server.mode.store(DROP_AFTER_LANDING, Ordering::Release);
-    cx.update(|cx| app.update(cx, |app, cx| app.compact_selected_thread(cx)));
-    pump_until(
-        cx,
-        &app,
-        "the compact send gives up",
-        |app, server, _| {
-            app.sends.in_flight_for_test() == 0
-                && server
-                    .ledger()
-                    .dispatches
-                    .iter()
-                    .any(|d| d.text == "/compact")
-        },
-        &server,
-    );
-    server.mode.store(ANSWER, Ordering::Release);
-    pump_until(
-        cx,
-        &app,
-        "the app reconnects",
-        |app, _, _| matches!(app.status, Some(ConnectionStatus::Connected)),
-        &server,
-    );
-    cx.read(|cx| {
-        let app = app.read(cx);
-        assert_eq!(
-            draft_text(app, cx),
-            TYPED,
-            "the draft is exactly what was typed"
-        );
-        assert!(
-            error(app, cx).is_some(),
-            "the failed compact shows its error"
-        );
-    });
-
-    // The returned draft, sent again as it is, still reuses its own commandId.
-    let tries = server.ledger().dispatches.len();
-    send(cx, window, &app, TYPED, Vec::new());
-    pump_until(
-        cx,
-        &app,
-        "the resend is answered",
-        |app, server, _| {
-            app.sends.in_flight_for_test() == 0 && server.ledger().dispatches.len() > tries
-        },
-        &server,
-    );
-    let ledger = server.ledger();
-    assert_eq!(
-        ledger.dispatches.last().map(|d| d.command_id.as_str()),
-        Some(typed_id.as_str()),
-        "the resend reuses the typed message's commandId"
-    );
-    assert_eq!(
-        ledger.posted.iter().filter(|text| *text == TYPED).count(),
-        1,
-        "the server posted the typed message once: {:#?}",
-        ledger.posted
-    );
-}
-
-#[gpui_kit::test]
-fn an_edited_resend_is_a_new_message(cx: &mut TestAppContext) {
-    let server = spawn_fake_server();
-    let (window, app) = open_app(cx, &server);
-
-    send_that_lands_without_an_answer(cx, window, &app, &server, "first wording", Vec::new());
-    let first_id = server.ledger().dispatches[0].command_id.clone();
-
-    send(cx, window, &app, "second wording", Vec::new());
-    pump_until(
-        cx,
-        &app,
-        "the edited message is answered",
-        |app, server, _| {
-            app.sends.in_flight_for_test() == 0
-                && server
-                    .ledger()
-                    .dispatches
-                    .last()
-                    .is_some_and(|d| d.text == "second wording")
-        },
-        &server,
-    );
-    let ledger = server.ledger();
-    assert_ne!(
-        ledger.dispatches.last().map(|d| d.command_id.as_str()),
-        Some(first_id.as_str()),
-        "an edited draft gets a new commandId"
-    );
-    assert_eq!(
-        ledger.posted,
-        vec!["first wording".to_owned(), "second wording".to_owned()]
-    );
-}
-
-#[gpui_kit::test]
-fn a_slow_send_shows_sending_and_a_timed_out_one_resends_with_its_id(cx: &mut TestAppContext) {
-    let server = spawn_fake_server();
-    let (window, app) = open_app(cx, &server);
-
-    server.mode.store(NEVER_ANSWER, Ordering::Release);
-    send(cx, window, &app, "the server is slow", Vec::new());
-    pump_until(
-        cx,
-        &app,
-        "the server gets the message",
-        |_, server, _| !server.ledger().dispatches.is_empty(),
-        &server,
-    );
-    assert!(
-        cx.read(|cx| pending_rows(app.read(cx), cx)).is_empty(),
-        "a send on a live connection shows no row at first"
-    );
-    cx.executor().advance_clock(SLOW_SEND_AFTER);
-    settle(cx);
-    let rows = cx.read(|cx| pending_rows(app.read(cx), cx));
-    assert_eq!(rows.len(), 1, "a slow send shows: {rows:#?}");
-    assert!(!rows[0].waiting);
-    assert_eq!(rows[0].status(), "Sending…");
-
-    cx.executor().advance_clock(SEND_TIMEOUT);
-    settle(cx);
-    cx.read(|cx| {
-        let app = app.read(cx);
-        assert!(pending_rows(app, cx).is_empty());
-        assert_eq!(draft_text(app, cx), "the server is slow");
-    });
-
-    server.mode.store(ANSWER, Ordering::Release);
-    send(cx, window, &app, "the server is slow", Vec::new());
-    pump_until(
-        cx,
-        &app,
-        "the resend is answered",
-        |app, server, _| {
-            app.sends.in_flight_for_test() == 0 && server.ledger().dispatches.len() == 2
-        },
-        &server,
-    );
-    let ledger = server.ledger();
-    assert_eq!(
-        ledger.dispatches[0].command_id, ledger.dispatches[1].command_id,
-        "the resend after a timeout reuses the commandId"
-    );
-    assert_eq!(ledger.posted, vec!["the server is slow".to_owned()]);
-}
-
-#[gpui_kit::test]
-fn a_send_that_comes_back_keeps_what_the_user_typed_meanwhile(cx: &mut TestAppContext) {
-    let server = spawn_fake_server();
-    let (window, app) = open_app(cx, &server);
-
-    server.go_down();
-    pump_until(
-        cx,
-        &app,
-        "the app notices the server is gone",
-        |app, _, _| matches!(app.status, Some(ConnectionStatus::Reconnecting { .. })),
-        &server,
-    );
-    send(cx, window, &app, "first message", Vec::new());
-    send(cx, window, &app, "second message", Vec::new());
-    settle(cx);
-    // The user keeps typing while both wait.
-    cx.update_window(window, |_, window, cx| {
-        let chat = app.read(cx).chat.clone();
-        chat.update(cx, |chat, cx| {
-            chat.set_draft_text("typed while waiting".to_owned(), window, cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.orbit.active_server_id = None;
+            app.open_outbox_for_test(cx);
         });
-    })
-    .expect("the window");
-
-    cx.executor().advance_clock(SEND_TIMEOUT);
-    settle(cx);
-    let draft = cx.read(|cx| draft_text(app.read(cx), cx));
-    for text in ["first message", "second message", "typed while waiting"] {
-        assert!(draft.contains(text), "{text:?} is kept: {draft:?}");
-    }
-    assert!(
-        draft.ends_with("typed while waiting"),
-        "the returned messages go before what was typed: {draft:?}"
+    });
+    pump_until(
+        cx,
+        &app,
+        "back on its pairing, it goes",
+        |_, server, _| server.ledger().posted == ["for this pairing only"],
+        &server,
     );
+}
+
+#[gpui_kit::test]
+fn a_send_while_a_turn_runs_queues_or_steers_as_chosen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dir");
+    let server = spawn_fake_server();
+    let (window, app) = open_app(cx, &server);
+    use_outbox(cx, &app, &dir);
+    let run = cx.read(|cx| {
+        app.read(cx).thread(OPEN).and_then(|t| {
+            t.entries.iter().find_map(|e| match e {
+                conn_state::TimelineEntry::User {
+                    run_id: Some(run), ..
+                } => Some(run.clone()),
+                _ => None,
+            })
+        })
+    });
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            if let Some(thread) = app.thread_mut(OPEN) {
+                thread.working = true;
+            }
+        });
+    });
+    send_with(cx, window, &app, "queued behind", SendDispatch::Queue);
+    pump_until(
+        cx,
+        &app,
+        "queued",
+        |_, s, _| s.ledger().dispatches.len() == 1,
+        &server,
+    );
+    send_with(cx, window, &app, "steer it", SendDispatch::Steer);
+    pump_until(
+        cx,
+        &app,
+        "steered",
+        |_, s, _| s.ledger().dispatches.len() == 2,
+        &server,
+    );
+    let ledger = server.ledger();
+    assert_eq!(ledger.dispatches[0].mode, "queue_after_active");
+    let steer_mode = &ledger.dispatches[1].mode;
+    if run.is_some() {
+        // A steer names the running turn when the thread knows it.
+        assert!(
+            steer_mode == "steer_active" || steer_mode == "queue_after_active",
+            "{steer_mode}"
+        );
+    }
 }

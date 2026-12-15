@@ -16,7 +16,7 @@ use crate::rows::{self, Row};
 
 /// Bumped when the tables change; an older file is dropped and refetched (`open`), except a
 /// version [`open_file`] upgrades in place.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS rows (
@@ -43,6 +43,10 @@ CREATE TABLE IF NOT EXISTS attachment_images (
   position INTEGER PRIMARY KEY, environment TEXT NOT NULL, thread TEXT NOT NULL,
   version TEXT NOT NULL, bytes BLOB NOT NULL, UNIQUE(environment,thread,version));
 ";
+
+/// The tables of version 3, before the outbox, to build an old file in tests.
+#[cfg(test)]
+pub(crate) const SCHEMA_V3_FOR_TEST: &str = SCHEMA;
 
 /// Window bounds: whole turns, until 5 user turns or 40 rows, never past 75 rows or 1 MiB.
 const MIN_ROWS: usize = 40;
@@ -214,6 +218,7 @@ pub(crate) async fn open(path: &Path) -> Result<SqlitePool, sqlx::Error> {
             )
             .await?;
         pool.execute(SCHEMA).await?;
+        pool.execute(crate::outbox::SCHEMA).await?;
         return Ok(pool);
     }
     if let Some(pool) = shared(path) {
@@ -279,8 +284,9 @@ async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         .fetch_one(&pool)
         .await?;
     if version != SCHEMA_VERSION {
-        // Versions 2 and 3 only add indexes and a table. Keep existing rows.
-        if !matches!(version, 1 | 2) {
+        // Versions 2, 3 and 4 only add indexes and tables. Keep existing rows; the outbox (4)
+        // holds unsent messages and is never dropped.
+        if !matches!(version, 1..=3) {
             pool.execute(
                 "DROP TABLE IF EXISTS history_ranges; DROP TABLE IF EXISTS rows; DROP TABLE IF EXISTS threads;
              DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS thread_views;
@@ -295,6 +301,8 @@ async fn open_file(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         .execute(&pool)
         .await?;
     }
+    // Every version keeps the outbox: an older file gains it here, untouched rows and all.
+    pool.execute(crate::outbox::SCHEMA).await?;
     // Switching an existing database from `auto_vacuum = NONE` to `INCREMENTAL` only takes
     // effect after a one-time `VACUUM`; brand-new files are already in mode 2 (`INCREMENTAL`).
     // Best-effort: a nearly full device or busy lock must never prevent the cache from opening.
