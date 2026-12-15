@@ -1128,3 +1128,325 @@ async fn a_settled_worktree_thread_runs_its_settle_script_in_its_own_checkout() 
     );
     terminals.shutdown().await;
 }
+
+/// A custom Codex model as the Station lists it, with its `reasoningEffort` choices.
+/// `None` lists no option descriptors, as an older descriptor does.
+fn codex_model(slug: &str, efforts: Option<&[&str]>) -> Value {
+    let mut model = json!({"slug": slug, "name": slug, "isCustom": true});
+    if let Some(efforts) = efforts {
+        let choices: Vec<Value> = efforts
+            .iter()
+            .map(|e| json!({"id": e, "label": e}))
+            .collect();
+        model["capabilities"] = json!({"optionDescriptors": [{
+            "id": "reasoningEffort", "label": "Reasoning", "type": "select", "options": choices,
+        }]});
+    }
+    model
+}
+
+/// A Station with one ready Codex instance, `research-west`, on an isolated fake provider.
+/// `models` is its live listing: a test changes it as discovery would.
+struct CodexStation {
+    f: Fixture,
+    models: Arc<std::sync::Mutex<Vec<Value>>>,
+    sessions: Arc<std::sync::atomic::AtomicUsize>,
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+fn codex_station(name: &str, models: Vec<Value>) -> CodexStation {
+    let models = Arc::new(std::sync::Mutex::new(models));
+    let provider = FakeProvider::new("research-west").with_driver("codex");
+    let (sessions, calls) = (provider.sessions.clone(), provider.calls.clone());
+    let listed = models.clone();
+    let f = fixture_listing(
+        name,
+        None,
+        vec![Arc::new(provider)],
+        Arc::new(move || {
+            let models = listed.lock().unwrap().clone();
+            vec![listing(
+                "research-west",
+                "codex",
+                "authenticated",
+                json!(models),
+            )]
+        }),
+        None,
+        None,
+    );
+    CodexStation {
+        f,
+        models,
+        sessions,
+        calls,
+    }
+}
+
+/// The work a station holds: threads listed, runs of each named thread, provider sessions
+/// opened, and turns started.
+#[derive(Debug, PartialEq)]
+struct Work {
+    threads: u64,
+    runs: Vec<usize>,
+    sessions: usize,
+    starts: usize,
+}
+
+impl CodexStation {
+    async fn work(&self, c: &mut Client<'_>, threads: &[&str]) -> Work {
+        let listed = c
+            .ok(
+                "conn_thread_list",
+                json!({"projectId": project_id(), "limit": 1}),
+            )
+            .await;
+        let mut runs = Vec::new();
+        for thread in threads {
+            runs.push(
+                projection_of(&self.f, thread).await["runs"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+            );
+        }
+        Work {
+            threads: listed["total"].as_u64().unwrap(),
+            runs,
+            sessions: self.sessions.load(std::sync::atomic::Ordering::SeqCst),
+            starts: self
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.starts_with("start "))
+                .count(),
+        }
+    }
+
+    /// The effort choices `orchestrator_capabilities` offers for `model`, in order.
+    async fn advertised_efforts(&self, c: &mut Client<'_>, model: &str) -> Vec<Value> {
+        let listed = c.ok("orchestrator_capabilities", json!({})).await;
+        let provider = listed["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["providerInstanceId"] == "research-west")
+            .unwrap_or_else(|| panic!("research-west is not offered: {listed}"))
+            .clone();
+        assert_eq!(provider["driverKind"], "codex", "{provider}");
+        assert_eq!(provider["canRunChildTask"], true, "{provider}");
+        let model = provider["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == model)
+            .unwrap_or_else(|| panic!("{model} is not offered: {provider}"))
+            .clone();
+        model["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|o| o["id"] == "reasoningEffort")
+            .map(|o| o["values"].as_array().unwrap().clone())
+            .unwrap_or_default()
+    }
+}
+
+fn codex_launch(key: &str, model: &str, options: Value) -> Value {
+    json!({
+        "projectId": project_id(), "title": key, "message": "hello", "clientRequestId": key,
+        "modelSelection": {"instanceId": "research-west", "model": model, "options": options},
+    })
+}
+
+/// Waits for a launched run to finish, so no turn is still starting when work is counted.
+async fn settle(c: &mut Client<'_>, launched: &Value) {
+    let waited = c
+        .ok(
+            "conn_thread_wait",
+            json!({"threadId": launched["threadId"], "runId": launched["runId"], "timeoutMs": 10_000}),
+        )
+        .await;
+    assert_eq!(waited["status"], "completed", "{waited}");
+}
+
+/// A Codex effort the model does not list is refused before any work starts, and the same
+/// request ID then launches the corrected choice once.
+#[tokio::test(flavor = "current_thread")]
+async fn launch_rejects_unsupported_codex_effort() {
+    let s = codex_station(
+        "codex-effort",
+        vec![
+            codex_model("private-model", Some(&["low", "medium"])),
+            codex_model("legacy-model", None),
+            codex_model("empty-model", Some(&[])),
+        ],
+    );
+    let mut c = Client::open(&s.f.service, client(true)).await;
+    assert_eq!(
+        s.advertised_efforts(&mut c, "private-model").await,
+        vec![json!("low"), json!("medium")]
+    );
+
+    let before = s.work(&mut c, &[]).await;
+    for options in [
+        json!({"reasoningEffort": "high"}),
+        json!({" reasoningEffort ": " high "}),
+        json!([{"id": "reasoningEffort", "value": "high"}]),
+    ] {
+        let (code, message) = c
+            .failure(
+                "conn_thread_launch",
+                codex_launch("effort-1", "private-model", options.clone()),
+            )
+            .await;
+        assert_eq!(code, "invalid_request", "{options}: {message}");
+        for word in ["private-model", "high", "low", "medium"] {
+            assert!(
+                message.contains(word),
+                "{options}: {word} missing: {message}"
+            );
+        }
+        assert_eq!(s.work(&mut c, &[]).await, before, "{options} started work");
+    }
+
+    // The refusal did not take the request ID: the corrected request launches once.
+    let corrected = codex_launch(
+        "effort-1",
+        "private-model",
+        json!({"reasoningEffort": "medium"}),
+    );
+    let launched = c.ok("conn_thread_launch", corrected.clone()).await;
+    settle(&mut c, &launched).await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    let medium = json!({"instanceId": "research-west", "model": "private-model",
+        "options": [{"id": "reasoningEffort", "value": "medium"}]});
+    assert_eq!(launched["modelSelection"], medium);
+    let saved = projection_of(&s.f, &thread).await;
+    assert_eq!(saved["thread"]["modelSelection"], medium);
+    assert_eq!(saved["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["runs"][0]["id"], launched["runId"]);
+    assert_eq!(saved["runs"][0]["modelSelection"], medium);
+    let after = s.work(&mut c, &[&thread]).await;
+    assert_eq!(
+        after,
+        Work {
+            threads: before.threads + 1,
+            runs: vec![1],
+            sessions: before.sessions + 1,
+            starts: before.starts + 1,
+        }
+    );
+    // Its retry replays the run and starts nothing.
+    let again = c.ok("conn_thread_launch", corrected).await;
+    assert_eq!(
+        (&again["threadId"], &again["runId"]),
+        (&launched["threadId"], &launched["runId"])
+    );
+    assert_eq!(s.work(&mut c, &[&thread]).await, after);
+
+    // Omitted effort, an older descriptor, and an empty choice list still launch.
+    for (key, model, options) in [
+        ("omitted", "private-model", json!({})),
+        ("legacy", "legacy-model", json!({"reasoningEffort": "high"})),
+        ("empty", "empty-model", json!({"reasoningEffort": "high"})),
+    ] {
+        let launched = c
+            .ok("conn_thread_launch", codex_launch(key, model, options))
+            .await;
+        settle(&mut c, &launched).await;
+        assert_eq!(launched["modelSelection"]["model"], model);
+    }
+
+    // Another environment's delegate launch keeps its admission as it was.
+    let delegated = c
+        .ok(
+            crate::remote_tasks::DELEGATE_LAUNCH,
+            json!({"projectId": project_id(), "title": "delegated", "message": "hello",
+                "delegatedFrom": {"environmentId": "env-peer", "threadId": "parent-there", "title": "P"},
+                "modelSelection": {"instanceId": "research-west", "model": "private-model",
+                    "options": {"reasoningEffort": "high"}}}),
+        )
+        .await;
+    settle(&mut c, &delegated).await;
+    assert_eq!(
+        delegated["modelSelection"]["options"],
+        json!([{"id": "reasoningEffort", "value": "high"}])
+    );
+}
+
+/// A choice accepted while the model listed it still replays after discovery drops it; a
+/// fresh request with it, or an idle launch's first message with it, is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn accepted_codex_effort_replays_after_the_model_drops_it() {
+    let s = codex_station(
+        "codex-effort-stale",
+        vec![codex_model(
+            "private-model",
+            Some(&["low", "medium", "high"]),
+        )],
+    );
+    let mut c = Client::open(&s.f.service, client(true)).await;
+    let high = json!({"reasoningEffort": "high"});
+    let first = codex_launch("effort-a", "private-model", high.clone());
+    let launched = c.ok("conn_thread_launch", first.clone()).await;
+    settle(&mut c, &launched).await;
+    let thread = launched["threadId"].as_str().unwrap().to_owned();
+    let high_selection = json!([{"id": "reasoningEffort", "value": "high"}]);
+    assert_eq!(
+        projection_of(&s.f, &thread).await["runs"][0]["modelSelection"]["options"],
+        high_selection
+    );
+    // An idle launch, made while high was listed, with no first message yet.
+    let mut idle = codex_launch(
+        "effort-idle",
+        "private-model",
+        json!({"reasoningEffort": "medium"}),
+    );
+    idle.as_object_mut().unwrap().remove("message");
+    let idle_thread = c.ok("conn_thread_launch", idle).await["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    s.models.lock().unwrap()[0] = codex_model("private-model", Some(&["low", "medium"]));
+    assert_eq!(
+        s.advertised_efforts(&mut c, "private-model").await,
+        vec![json!("low"), json!("medium")]
+    );
+    let before = s.work(&mut c, &[&thread, &idle_thread]).await;
+
+    let (code, message) = c
+        .failure(
+            "conn_thread_launch",
+            codex_launch("effort-b", "private-model", high.clone()),
+        )
+        .await;
+    assert_eq!(code, "invalid_request", "{message}");
+    assert!(message.contains("high"), "{message}");
+    assert_eq!(s.work(&mut c, &[&thread, &idle_thread]).await, before);
+
+    // The idle thread's first message would start a run: it is checked as new work.
+    let (code, message) = c
+        .failure(
+            "conn_thread_launch",
+            codex_launch("effort-idle", "private-model", high),
+        )
+        .await;
+    assert_eq!(code, "invalid_request", "{message}");
+    assert_eq!(s.work(&mut c, &[&thread, &idle_thread]).await, before);
+
+    let replay = c.ok("conn_thread_launch", first).await;
+    assert_eq!(
+        (&replay["threadId"], &replay["runId"]),
+        (&launched["threadId"], &launched["runId"])
+    );
+    let saved = projection_of(&s.f, &thread).await;
+    assert_eq!(saved["runs"][0]["id"], launched["runId"]);
+    assert_eq!(
+        saved["runs"][0]["modelSelection"]["options"],
+        high_selection
+    );
+    assert_eq!(s.work(&mut c, &[&thread, &idle_thread]).await, before);
+}

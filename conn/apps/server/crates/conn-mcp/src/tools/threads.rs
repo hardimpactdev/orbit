@@ -856,6 +856,14 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
     // An instance the settings do not enable is refused by the engine's dispatch with T3's
     // text (`ThreadManagementProviderInstanceDisabledError`); T3 checks nothing else here.
     let model_selection = normalize_selection(model_selection);
+    // A caller's own Codex effort must be one the model lists now, before new work starts.
+    // A delegate launch keeps its own admission.
+    if args.get("modelSelection").is_some()
+        && !args.get("delegatedFrom").is_some_and(Value::is_object)
+        && starts_new_work(cx, &command_id, str_arg(args, "message").is_some()).await?
+    {
+        check_codex_effort(cx, &model_selection)?;
+    }
     let runtime_mode = resolve_runtime_mode(&limits.runtime_mode, str_arg(args, "runtimeMode"))?;
     let interaction_mode =
         resolve_interaction_mode(&limits.interaction_mode, str_arg(args, "interactionMode"))?;
@@ -911,6 +919,115 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
         "runId": run.map_or(Value::Null, |r| r["id"].clone()),
         "status": run.map_or(Value::Null, |r| r["status"].clone()),
     }))
+}
+
+/// Whether a launch under `command_id` would make a thread or a run. A launch the engine
+/// handled, accepted or refused, replays from its receipt; only its idle thread still takes a
+/// first message as a new run.
+async fn starts_new_work(cx: &Cx<'_>, command_id: &str, message: bool) -> Result<bool, ToolError> {
+    let engine = cx.engine();
+    // An older build sent the first message as its own command; the engine replays it.
+    if engine
+        .has_receipt(&format!("{command_id}:initial-message"))
+        .await
+        .map_err(internal)?
+    {
+        return Ok(false);
+    }
+    if !engine.has_receipt(command_id).await.map_err(internal)? {
+        return Ok(true);
+    }
+    if !message
+        || engine
+            .created_run_status(command_id)
+            .await
+            .map_err(internal)?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    // No run came with the launch: a live thread it made takes this message as its first run.
+    match cx.projection(command_id).await {
+        Ok(launched) => Ok(launched["thread"]["deletedAt"].is_null()),
+        Err(ToolError::Failure {
+            code: "thread_not_found",
+            ..
+        }) => Ok(false),
+        Err(other) => Err(other),
+    }
+}
+
+/// Codex's effort option, as its model descriptors name it (`mapCodexModelCapabilities`).
+const CODEX_EFFORT: &str = "reasoningEffort";
+
+/// The effort values a selection asks for, as the engine stores them: an option array as given;
+/// an option map with its keys and values trimmed. A blank or non-text value leaves the
+/// provider's default.
+fn requested_efforts(options: &Value) -> Vec<&str> {
+    match options {
+        Value::Array(list) => list
+            .iter()
+            .filter(|o| o["id"] == CODEX_EFFORT)
+            .filter_map(|o| o["value"].as_str())
+            .filter(|v| !v.trim().is_empty())
+            .collect(),
+        Value::Object(map) => map
+            .iter()
+            .filter(|(id, _)| id.trim() == CODEX_EFFORT)
+            .filter_map(|(_, v)| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Refuses an effort that the selected Codex model does not list in the Station's current
+/// provider listing, the one `orchestrator_capabilities` reads. A model that is not listed, or
+/// whose descriptor has no effort choices, is left to the engine and the provider as before.
+fn check_codex_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
+    let (Some(instance), Some(model)) = (
+        selection["instanceId"].as_str(),
+        selection["model"].as_str(),
+    ) else {
+        return Ok(());
+    };
+    let requested = requested_efforts(&selection["options"]);
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let providers = (cx.config().providers)();
+    let Some(provider) = providers
+        .iter()
+        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
+        .filter(|p| p["driver"] == "codex")
+    else {
+        return Ok(());
+    };
+    let choices = provider["models"]
+        .as_array()
+        .and_then(|models| models.iter().find(|m| m["slug"] == model))
+        .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())
+        .and_then(|d| {
+            d.iter()
+                .find(|d| d["id"] == CODEX_EFFORT && d["type"] == "select")
+        })
+        .and_then(|d| d["options"].as_array())
+        .filter(|choices| !choices.is_empty());
+    let Some(choices) = choices else {
+        return Ok(());
+    };
+    let allowed: Vec<&str> = choices.iter().filter_map(|c| c["id"].as_str()).collect();
+    match requested.into_iter().find(|v| !allowed.contains(v)) {
+        Some(rejected) => Err(fail(
+            "invalid_request",
+            format!(
+                "Model {model} on Codex instance {instance} does not support {CODEX_EFFORT} \"{rejected}\". Choose one of: {}. orchestrator_capabilities lists each model's current options.",
+                allowed.join(", ")
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// TS `assertProjectWorktree`: an `existing_worktree` launch binds only one of the project's
