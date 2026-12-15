@@ -34,6 +34,9 @@ pub const MIN_VARNISH_MEMORY_MB: u32 = 16;
 pub const MAX_VARNISH_MEMORY_MB: u32 = 4096;
 pub const DEFAULT_VARNISH_MEMORY_MB: u32 = 128;
 
+/// Upper bound for a nested development copy's optional memory cap (1 TiB).
+pub const MAX_NESTED_MEMORY_CAP_GIB: u32 = 1024;
+
 /// Most VMs Apple's Virtualization.framework runs on one macOS host at once, and the default cap.
 pub const MAX_CONCURRENT_VMS_LIMIT: u8 = 2;
 
@@ -127,6 +130,9 @@ pub struct RoleSettings {
     /// Incus (`restricted.containers.nesting` and `restricted.containers.interception` set to `allow`). Off by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested_fleet: Option<bool>,
+    /// Per-copy memory ceiling for nested development features, in whole GiB. Unset uses Project sizing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_memory_cap_gib: Option<u32>,
     /// The matched pair a nested default is staged from on this node, `<project>/<instance>` in its Incus (such as
     /// `orbit-instances-nested/orbit-base`, the source the fan-out tooling keeps for Orbit's default instance). A staged
     /// default needs this pair: without it the create is refused (`instance.nested_fleet_source_missing`), with no
@@ -270,6 +276,14 @@ impl RoleSettings {
             return Err(err(
                 "max_concurrent_vms",
                 format!("must be an integer from 1 to {MAX_CONCURRENT_VMS_LIMIT}"),
+            ));
+        }
+        if let Some(cap) = self.nested_memory_cap_gib
+            && !(1..=MAX_NESTED_MEMORY_CAP_GIB).contains(&cap)
+        {
+            return Err(err(
+                "nested_memory_cap_gib",
+                format!("must be an integer from 1 to {MAX_NESTED_MEMORY_CAP_GIB} GiB"),
             ));
         }
         if let Some(source) = &self.nested_fleet_source

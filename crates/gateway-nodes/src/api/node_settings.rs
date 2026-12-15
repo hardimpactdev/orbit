@@ -93,6 +93,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "varnish_ignore_cookies",
     "nested_fleet",
     "nested_fleet_source",
+    "nested_memory_cap_gib",
     "max_concurrent_vms",
 ];
 
@@ -290,6 +291,9 @@ pub(super) fn apply_settings_patch(
     }
     if let Some(v) = opt_string(map, "nested_fleet_source")? {
         next.nested_fleet_source = v;
+    }
+    if let Some(v) = opt_u32(map, "nested_memory_cap_gib")? {
+        next.nested_memory_cap_gib = v;
     }
     if let Some(v) = opt_u8(map, "max_concurrent_vms")? {
         next.max_concurrent_vms = v;

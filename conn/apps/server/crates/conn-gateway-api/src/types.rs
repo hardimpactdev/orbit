@@ -290,6 +290,7 @@ pub struct NestedFleet {
     ///The inner volume's size where the pool needs one (ZFS).
     #[serde(default = "defaults::nested_fleet_inner_size")]
     pub inner_size: ::std::string::String,
+    ///Requested RAM. The node's applied nested_memory_cap_gib can lower the limit for feature copies.
     #[serde(default = "defaults::nested_fleet_memory")]
     pub memory: ::std::string::String,
     ///The inner app nodes, each a guest the inner Gateway manages as a node of that name.

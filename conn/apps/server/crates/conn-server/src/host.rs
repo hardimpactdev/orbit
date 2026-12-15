@@ -15,7 +15,7 @@ use conn_engine::{
     TurnObserver, TurnPoint, WorktreeRequest,
 };
 use conn_mcp::{McpService, ThreadCredentialRequest};
-use conn_provider::McpServer;
+use conn_provider::{DesktopAccess, McpServer};
 use conn_terminal::TerminalManager;
 use conn_vcs::setup::{ProvisionRequest, provision};
 use serde_json::Value;
@@ -352,10 +352,19 @@ impl EngineHost for Host {
 
     fn agent_tools(&self, session: AgentSession) -> Option<AgentTools> {
         let request = self.credential_request(session);
+        // A child's preview grant still covers server-side tools such as save_test_login.
+        let desktop = if request.subagent {
+            DesktopAccess::Unavailable
+        } else if request.preview {
+            DesktopAccess::WithBrowser
+        } else {
+            DesktopAccess::WithoutBrowser
+        };
         let device_tools = request.device;
         let entry = self.mcp()?.issue_thread_credential(request);
         Some(AgentTools {
             servers: vec![McpServer {
+                desktop,
                 device_tools,
                 name: conn_mcp::SERVER_NAME.to_owned(),
                 url: entry.url,

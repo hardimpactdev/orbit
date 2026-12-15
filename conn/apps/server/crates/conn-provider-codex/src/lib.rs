@@ -64,7 +64,7 @@ pub const DRIVER: &str = mapper::DRIVER;
 
 pub struct CodexProvider {
     instance_id: ProviderInstanceId,
-    config: CodexConfig,
+    config: Arc<CodexConfig>,
     server: Arc<client::AppServer>,
     models: Arc<Mutex<Vec<(String, String)>>>,
     /// The instance's `enabled`, `displayName`, `accentColor` and `customModels`.
@@ -87,7 +87,7 @@ impl CodexProvider {
     pub fn new(instance_id: ProviderInstanceId, config: CodexConfig) -> Self {
         let launch_args = config.launch_args_env();
         let host_has_originator = std::env::var_os(launch::ORIGINATOR_ENV).is_some();
-        let spec = launch::launch_spec(&config, launch_args.as_deref(), host_has_originator);
+        let env = launch::instance_env(&config, host_has_originator);
         let models = Arc::new(Mutex::new(
             config
                 .effective_home()
@@ -96,14 +96,20 @@ impl CodexProvider {
         ));
         // TS reads the gate's variables from `{...process.env, ...spawn environment}`.
         let gate = network_gate::Gate::from_env(|key| {
-            spec.env_set
-                .iter()
+            env.iter()
                 .rev()
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.clone())
                 .or_else(|| std::env::var(key).ok())
         });
-        let server = client::AppServer::with_gate(spec, Some(gate));
+        let config = Arc::new(config);
+        let launch_config = Arc::clone(&config);
+        let server = client::AppServer::with_launcher(
+            move || {
+                launch::launch_spec(&launch_config, launch_args.as_deref(), host_has_originator)
+            },
+            Some(gate),
+        );
         let settings = status::StatusSettings {
             enabled: true,
             ..status::StatusSettings::default()

@@ -1,6 +1,6 @@
 # Swamp proof cases for `node` family: `node:settings` (`PATCH /api/v1/nodes/{node}/settings`).
 command: node:settings
-chart: node/settings
+chart: node/update
 target: app-dev
 sources: [gateway]
 baseline: [operations]
@@ -35,6 +35,11 @@ cases:
       - api:
           method: PATCH
           path: nodes/app-dev/settings
+          body: {nested_memory_cap_gib: 0}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
           body: {nested_fleet: "yes"}
           expect: {status: 422, code: validation.failed, request: none}
       - api:
@@ -61,20 +66,22 @@ cases:
       - api:
           method: PATCH
           path: nodes/app-dev/settings
-          body: {mailpit_ui_port: 18025}
+          body: {mailpit_ui_port: 18025, nested_memory_cap_gib: 10}
           expect:
             status: 200
             request: none
             json:
               - {path: data.settings.mailpit_ui_port, equals: 18025}
+              - {path: data.settings.nested_memory_cap_gib, equals: 10}
       - api:
           method: PATCH
           path: nodes/app-dev/settings
-          body: {mailpit_ui_port: null}
+          body: {mailpit_ui_port: null, nested_memory_cap_gib: null}
           expect:
             status: 200
             request: none
             json:
               - {path: data.settings.mailpit_ui_port, is_null: true}
+              - {path: data.settings.nested_memory_cap_gib, is_null: true}
     expect:
       - unchanged: {since: act, what: [operations]}

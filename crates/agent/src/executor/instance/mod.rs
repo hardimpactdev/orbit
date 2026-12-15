@@ -548,7 +548,7 @@ fn copy_seed(
     instance_id: u64,
     name: &str,
     from: &CopyFrom<'_>,
-    inner_pool: Option<&str>,
+    inner: Option<(&str, String)>,
 ) -> Result<(), String> {
     if target == from.project && name == from.instance {
         return Err(format!(
@@ -568,7 +568,7 @@ fn copy_seed(
         ));
     }
     attach::own_acl(s, instance_id, &BTreeSet::new())?;
-    orbit_incus::instance_ensure(&copy_order(s, target, instance_id, name, from, inner_pool))
+    orbit_incus::instance_ensure(&copy_order(s, target, instance_id, name, from, inner))
         .map_err(incus::incus_error)?;
     // The copy is where the Instance's project says, never beside its source in another one.
     if !incus::exists(target, name)? {
@@ -589,18 +589,20 @@ pub(super) struct CopyFrom<'a> {
 
 /// The copy's create in project `target` (the node's shared Instance project, or its nested project for a nested
 /// Instance): the seed's snapshot with the copy's own NIC ([`copy_seed`]) and, for a nested-fleet copy, its own inner
-/// volume on `inner_pool` in place of its default's.
+/// volume and memory limit in place of its default's.
 fn copy_order(
     s: &Settings,
     target: &str,
     instance_id: u64,
     name: &str,
     from: &CopyFrom<'_>,
-    inner_pool: Option<&str>,
+    inner: Option<(&str, String)>,
 ) -> InstanceRequest {
     let mut devices =
         std::collections::BTreeMap::from([("eth0".into(), access::instance_nic(s, instance_id))]);
-    if let Some(pool) = inner_pool {
+    let mut config = settings();
+    if let Some((pool, memory)) = inner {
+        config.insert("limits.memory".into(), memory);
         devices.insert(
             orbit_proto::nested_fleet::DEVICE.into(),
             nested::device(pool, instance_id),
@@ -612,7 +614,7 @@ fn copy_order(
         timeout_seconds: 600,
         state: InstanceState::Stopped,
         profiles: Some(vec!["default".into()]),
-        config: Some(settings()),
+        config: Some(config),
         devices: Some(devices),
         source: Some(SnapshotSource {
             project: from.project.into(),
@@ -1478,7 +1480,7 @@ mod tests {
             9,
             "instance-9",
             &from,
-            Some("orbit-instances"),
+            Some(("orbit-instances", "32GiB".into())),
         );
         let source = order.source.clone().expect("source");
         assert_eq!(source.project, "orbit-instances-nested");

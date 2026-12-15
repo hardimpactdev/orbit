@@ -222,6 +222,109 @@ impl Server {
     }
 }
 
+/// Exercise the HTTP route with a provider session and an outside client. The marker is
+/// per request and narrows discovery only, even when both registrations share a token.
+#[tokio::test(flavor = "current_thread")]
+async fn codex_direct_listing_over_http() {
+    let server = Server::start("codex-list", "Local", None).await;
+    let agent = |thread_id: &str, subagent| {
+        let entry = server
+            .mcp
+            .issue_thread_credential(conn_mcp::ThreadCredentialRequest {
+                thread_id: thread_id.into(),
+                provider_instance_id: "codex".into(),
+                preview: false,
+                device: false,
+                subagent,
+            });
+        Secret::new(
+            entry
+                .authorization
+                .strip_prefix("Bearer ")
+                .unwrap()
+                .to_owned(),
+        )
+    };
+    let main = agent("main", false);
+    let child = agent("child", true);
+    let outside = Secret::new(server.orbit_session("{}").await.token);
+    let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    let direct = ("t3-direct-tools", "1".to_owned());
+    for (token, is_agent, subagent) in [
+        (&main, true, false),
+        (&child, true, true),
+        (&outside, false, false),
+    ] {
+        let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}});
+        let opened = send_peer(PeerLinks::mcp_request(&server.url, token, &init, &[]))
+            .await
+            .unwrap();
+        let session = opened.header("mcp-session-id").unwrap().to_owned();
+        let request = async |body: &Value, extra: &[(&'static str, String)]| {
+            let mut headers = vec![("mcp-session-id", session.clone())];
+            headers.extend_from_slice(extra);
+            let reply = send_peer(PeerLinks::mcp_request(&server.url, token, body, &headers))
+                .await
+                .unwrap();
+            assert_eq!(reply.status, 200);
+            serde_json::from_str::<Value>(&reply.text()).unwrap()
+        };
+        let names = async |extra: &[(&'static str, String)]| {
+            let reply = request(&list, extra).await;
+            let mut names = reply["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let only = std::slice::from_ref(&direct);
+        let marked = names(only).await;
+        let ordinary = names(&[]).await;
+        assert!(ordinary.iter().any(|name| name == "conn_environment_read"));
+        assert_eq!(names(&[("t3-direct-tools", "0".into())]).await, ordinary);
+        if !is_agent {
+            assert_eq!(marked, ordinary);
+            continue;
+        }
+        assert_eq!(marked, ["conn_thread_wait", "delegate_task"]);
+        assert_eq!(ordinary.iter().any(|name| name == "device_list"), !subagent);
+        assert_eq!(
+            names(&[direct.clone(), ("t3-tool-exposure", "deferred".into())]).await,
+            ["delegate_task"]
+        );
+        let call = |name: &str| {
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":name,"arguments":{}}})
+        };
+        ok(&request(&call("conn_environment_read"), only).await);
+        if !subagent {
+            continue;
+        }
+        let denied = request(&call("device_list"), only).await;
+        assert_eq!(denied["error"]["code"], -32602);
+        assert!(
+            denied["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Only main threads")
+        );
+    }
+    let invalid = Secret::new("invalid".to_owned());
+    let denied = send_peer(PeerLinks::mcp_request(
+        &server.url,
+        &invalid,
+        &list,
+        &[direct],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(denied.status, 401);
+    server.engine.shutdown().await;
+}
+
 /// One `tools/call` on the `/mcp` at `url` with `token`, in a fresh MCP session. Returns the
 /// JSON-RPC reply.
 async fn mcp_call(url: &str, token: &str, tool: &str, arguments: Value) -> Value {

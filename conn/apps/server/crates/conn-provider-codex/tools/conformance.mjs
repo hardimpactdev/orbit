@@ -17,8 +17,9 @@
 // 3. The two stub logs are compared: argv, the environment the child got (relative to the
 //    parent's), and every stdin frame in order (method and params; request ids renumbered).
 //
-// Differences listed in KNOWN (with the reason) are reported but do not fail the check. Any
-// other difference exits 1. Rerun on every Codex CLI change and every pinned-commit change.
+// RAW rows retain product and harness differences alongside the checked payloads.
+// KNOWN lists pre-existing exceptions. Any open difference exits 1. Incomplete
+// comparisons exit 2, even when differences have already been found.
 
 import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
@@ -26,13 +27,21 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
+import { contextKeys, reviewInstruction } from "./context-comparison.mjs";
 import { exampleBinary } from "../../../tools/check-binaries.mjs";
-import { t3Root, repoRoot } from "../../../tools/t3.mjs";
+import {
+  t3Root,
+  repoRoot,
+  t3ServerFixtureFile,
+  t3ServerRelativeImport,
+  t3ServerTestkitDir,
+  t3VpBin,
+} from "../../../tools/t3.mjs";
 import { sealedNodeEnv } from "../../../tools/sealed-env.mjs";
 import { GUARD_IMPORT } from "../../../tools/no-outside-fetch.mjs";
 
-const MONOREPO = t3Root();
 const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const STUB = NodePath.join(HERE, "codex-stub.mjs");
 
@@ -224,15 +233,19 @@ const KNOWN = [
   },
 ];
 
-// Every fixture variant in the T3 test kit that replays a Codex recording runs as
-// `rec-<fixture>`, unchanged, and both sides' stdin frames are asserted against the
-// recording's `expect_outbound` frames (normalized as the TS replay driver does).
-const FIXTURE_INDEX = NodePath.join(
-  MONOREPO,
-  "apps/server/src/orchestration-v2/testkit/fixtures/index.ts",
-);
-{
-  const index = NodeFS.readFileSync(FIXTURE_INDEX, "utf8");
+// Recordings no fixture runner replays (their tests drive custom steps): not run.
+const NOT_RUN = {
+  delegated_task_status: "used by a delegated-task test with its own steps, not a fixture",
+  thread_merge_back_siblings: "used by ThreadMergeBack.integration.test.ts with its own steps",
+  queued_cancelled_while_active:
+    "its steps hold recorded frames back with the replay gate; the stub has one, but neither conformance driver runs release_replay_gate steps (the engine fixture replay does)",
+};
+
+function preparePlan(args) {
+  // Every fixture variant in the T3 test kit that replays a Codex recording runs as
+  // `rec-<fixture>`, unchanged, and both sides' stdin frames are asserted against the
+  // recording's `expect_outbound` frames (normalized as the TS replay driver does).
+  const index = NodeFS.readFileSync(t3ServerFixtureFile("index.ts"), "utf8");
   const re = /\.\/([\w-]+)\/codex_transcript\.ndjson/g;
   let m;
   while ((m = re.exec(index))) {
@@ -242,56 +255,56 @@ const FIXTURE_INDEX = NodePath.join(
       SCENARIOS[`rec-${fixture}`] = { fixture, recording: true, covers: `recording ${m[1]}` };
     }
   }
-}
-SCENARIOS.resume.recording = true;
-SCENARIOS.fork.recording = true;
-// Recordings no fixture runner replays (their tests drive custom steps): not run.
-const NOT_RUN = {
-  delegated_task_status: "used by a delegated-task test with its own steps, not a fixture",
-  thread_merge_back_siblings: "used by ThreadMergeBack.integration.test.ts with its own steps",
-  queued_cancelled_while_active:
-    "its steps hold recorded frames back with the replay gate; the stub has one, but neither conformance driver runs release_replay_gate steps (the engine fixture replay does)",
-};
-delete SCENARIOS["rec-queued_cancelled_while_active"];
+  SCENARIOS.resume.recording = true;
+  SCENARIOS.fork.recording = true;
+  delete SCENARIOS["rec-queued_cancelled_while_active"];
 
-const args = process.argv.slice(2);
-const keep = args.includes("--keep");
-const names = args.filter((a) => !a.startsWith("--"));
-const selected = names.length > 0 ? names : Object.keys(SCENARIOS);
-for (const name of selected) {
-  if (!(name in SCENARIOS)) {
-    console.error(`unknown scenario ${name}; known: ${Object.keys(SCENARIOS).join(", ")}`);
-    process.exit(2);
+  const names = args.filter((a) => a !== "--keep");
+  const selected = names.length > 0 ? names : Object.keys(SCENARIOS);
+  for (const name of selected) {
+    if (!Object.hasOwn(SCENARIOS, name)) {
+      throw new Error(`unknown scenario ${name}; known: ${Object.keys(SCENARIOS).join(", ")}`);
+    }
   }
+
+  if (!selected.length) throw new Error("no scenarios selected");
+  if (new Set(selected).size !== selected.length) throw new Error("duplicate scenario selection");
+
+  const work = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-codex-conformance-")));
+  const codexHome = NodePath.join(work, "codex-home");
+  const attachmentsDir = NodePath.join(work, "attachments");
+  NodeFS.mkdirSync(codexHome);
+  NodeFS.mkdirSync(attachmentsDir);
+  // A 1x1 PNG and a text file, stored as T3's attachment store names them (`<id><ext>`).
+  NodeFS.writeFileSync(
+    NodePath.join(attachmentsDir, "conf-image-1.png"),
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==",
+      "base64",
+    ),
+  );
+  NodeFS.writeFileSync(NodePath.join(attachmentsDir, "conf-file-1.txt"), "conformance notes\n");
+
+  // The Codex catalog both sides see: T3's snapshot models, and Codex's models_cache.json that
+  // the Rust provider reads from CODEX_HOME.
+  const TITLE_MODELS = [
+    { slug: "gpt-6-luna", name: "GPT-6-Luna", isCustom: false, capabilities: null },
+    { slug: "gpt-6-astra", name: "GPT-6-Astra", isCustom: false, capabilities: null },
+  ];
+  NodeFS.writeFileSync(
+    NodePath.join(codexHome, "models_cache.json"),
+    JSON.stringify({
+      models: TITLE_MODELS.map((m, priority) => ({ slug: m.slug, display_name: m.name, visibility: "list", priority })),
+    }),
+  );
+
+  const plan = selected.map((name) => prepareScenario(work, name));
+  NodeFS.writeFileSync(
+    NodePath.join(work, "plan.json"),
+    JSON.stringify({ codexHome, attachmentsDir, titleModels: TITLE_MODELS, scenarios: plan }, null, 2),
+  );
+  return { plan, work };
 }
-
-const work = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "conn-codex-conformance-")));
-const codexHome = NodePath.join(work, "codex-home");
-const attachmentsDir = NodePath.join(work, "attachments");
-NodeFS.mkdirSync(codexHome);
-NodeFS.mkdirSync(attachmentsDir);
-// A 1x1 PNG and a text file, stored as T3's attachment store names them (`<id><ext>`).
-NodeFS.writeFileSync(
-  NodePath.join(attachmentsDir, "conf-image-1.png"),
-  Buffer.from(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==",
-    "base64",
-  ),
-);
-NodeFS.writeFileSync(NodePath.join(attachmentsDir, "conf-file-1.txt"), "conformance notes\n");
-
-// The Codex catalog both sides see: T3's snapshot models, and Codex's models_cache.json that
-// the Rust provider reads from CODEX_HOME.
-const TITLE_MODELS = [
-  { slug: "gpt-6-luna", name: "GPT-6-Luna", isCustom: false, capabilities: null },
-  { slug: "gpt-6-astra", name: "GPT-6-Astra", isCustom: false, capabilities: null },
-];
-NodeFS.writeFileSync(
-  NodePath.join(codexHome, "models_cache.json"),
-  JSON.stringify({
-    models: TITLE_MODELS.map((m, priority) => ({ slug: m.slug, display_name: m.name, visibility: "list", priority })),
-  }),
-);
 
 const wrapper = (dir, extra = {}) => {
   NodeFS.mkdirSync(dir, { recursive: true });
@@ -319,10 +332,7 @@ const wrapper = (dir, extra = {}) => {
  * recording expects T3's reply for the fixture's `approve_next_runtime_request`.
  */
 function deriveElicitation(fixture, dir) {
-  const source = NodePath.join(
-    MONOREPO,
-    `apps/server/src/orchestration-v2/testkit/fixtures/${fixture}/codex_transcript.ndjson`,
-  );
+  const source = t3ServerFixtureFile(`${fixture}/codex_transcript.ndjson`);
   let swapped = 0;
   const lines = NodeFS.readFileSync(source, "utf8")
     .split("\n")
@@ -378,10 +388,7 @@ function deriveElicitation(fixture, dir) {
  * compared; the recording holds the order T3 sends them in.
  */
 function deriveSubagentStop(fixture, dir) {
-  const source = NodePath.join(
-    MONOREPO,
-    `apps/server/src/orchestration-v2/testkit/fixtures/${fixture}/codex_transcript.ndjson`,
-  );
+  const source = t3ServerFixtureFile(`${fixture}/codex_transcript.ndjson`);
   const entries = NodeFS.readFileSync(source, "utf8")
     .split("\n")
     .filter((line) => line.trim() !== "")
@@ -470,7 +477,7 @@ function deriveCommandWake(fixture, dir) {
 function deriveWake(fixture, dir, pickLate) {
   const read = (name) =>
     NodeFS.readFileSync(
-      NodePath.join(MONOREPO, `apps/server/src/orchestration-v2/testkit/fixtures/${name}/codex_transcript.ndjson`),
+      t3ServerFixtureFile(`${name}/codex_transcript.ndjson`),
       "utf8",
     )
       .split("\n")
@@ -530,7 +537,7 @@ function loginShell(sideDir) {
   return { shell, path };
 }
 
-const plan = selected.map((name) => {
+function prepareScenario(work, name) {
   const dir = NodePath.join(work, name);
   const scenario = SCENARIOS[name];
   const extra = {
@@ -570,17 +577,13 @@ const plan = selected.map((name) => {
     tsCodex: login ? LOGIN_CODEX : tsCodex,
     rustCodex: login ? LOGIN_CODEX : rustCodex,
   };
-});
-NodeFS.writeFileSync(
-  NodePath.join(work, "plan.json"),
-  JSON.stringify({ codexHome, attachmentsDir, titleModels: TITLE_MODELS, scenarios: plan }, null, 2),
-);
+}
 
 // ---------------------------------------------------------------------------------------
 // 1. TS
 // ---------------------------------------------------------------------------------------
 
-const TEST_SOURCE = `
+const testSource = (TESTKIT_DIR, MONOREPO) => `
 import * as fs from "node:fs";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -598,15 +601,15 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import * as ServerConfig from "../../config.ts";
-import { fixPath } from "../../os-jank.ts";
-import * as PortScanner from "../../preview/PortScanner.ts";
-import * as CodexAdapterV2 from "../Adapters/CodexAdapterV2.ts";
-import { CodexOrchestratorReplayHarness } from "../Adapters/CodexAdapterV2.testkit.ts";
-import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
+import * as ServerConfig from "${t3ServerRelativeImport(TESTKIT_DIR, "src/config.ts", MONOREPO)}";
+import { fixPath } from "${t3ServerRelativeImport(TESTKIT_DIR, "src/os-jank.ts", MONOREPO)}";
+import * as PortScanner from "${t3ServerRelativeImport(TESTKIT_DIR, "src/preview/PortScanner.ts", MONOREPO)}";
+import * as CodexAdapterV2 from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/CodexAdapterV2.ts", MONOREPO)}";
+import { CodexOrchestratorReplayHarness } from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/CodexAdapterV2.testkit.ts", MONOREPO)}";
+import * as ProviderAdapterRegistry from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/ProviderAdapterRegistry.ts", MONOREPO)}";
 import { makeReplayServerConfig } from "./ProviderReplayHarness.ts";
 import { findReplayFixture, runReplayFixture } from "./ProviderReplayFixtures.ts";
-import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
+import { makeCodexTextGeneration } from "${t3ServerRelativeImport(TESTKIT_DIR, "src/textGeneration/CodexTextGeneration.ts", MONOREPO)}";
 import { buildThreadTitlePrompt } from "@t3tools/provider-core/server/textGenerationPrompts";
 import { toJsonSchemaObject } from "@t3tools/provider-core/server/textGenerationUtils";
 
@@ -642,24 +645,25 @@ const changedInput = (scenario: any, base: any) => {
   return { ...base, ...(scenario.runtimeMode ? { runtimeMode: scenario.runtimeMode } : {}), steps };
 };
 
+// Keep T3's in-memory approval and startup hooks. Only the session data is synthetic.
 const mcpLayer = (scenario: any) =>
-  Layer.succeed(McpProviderSessions.McpProviderSessions, {
-    set: () => Effect.void,
-    read: (threadId: any) =>
-      Effect.succeed({
-        environmentId: "env-conformance",
-        threadId,
-        providerSessionId: "provider-session:conformance",
-        providerInstanceId: "codex",
-        endpoint: "http://127.0.0.1:3773/mcp",
-        authorizationHeader: "Bearer conformance-token",
-        browserToolsAvailable: true,
-        ...(scenario.device ? { capabilities: new Set(["device"]) } : {}),
-      } as any),
-    clear: () => Effect.void,
-    recordHtmlRender: () => Effect.void,
-    takeHtmlRender: () => Effect.succeed(undefined),
-  } as any);
+  Layer.effect(
+    McpProviderSessions.McpProviderSessions,
+    Effect.map(McpProviderSessions.McpProviderSessions, (sessions) => ({
+      ...sessions,
+      read: (threadId: any) =>
+        Effect.succeed({
+          environmentId: "env-conformance",
+          threadId,
+          providerSessionId: "provider-session:conformance",
+          providerInstanceId: "codex",
+          endpoint: "http://127.0.0.1:3773/mcp",
+          authorizationHeader: "Bearer conformance-token",
+          browserToolsAvailable: true,
+          ...(scenario.device ? { capabilities: new Set(["device"]) } : {}),
+        } as any),
+    })),
+  ).pipe(Layer.provide(McpProviderSessions.layer));
 
 const harnessFor = (scenario: any, log: Array<unknown>) => {
   const factory = CodexAdapterV2.layerAppServerClientFactory.pipe(
@@ -720,7 +724,7 @@ const harnessFor = (scenario: any, log: Array<unknown>) => {
           serverConfig,
           NodeServices.layer,
           NodeCrypto.layer,
-          IdAllocator.layer,
+          IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
           PortScanner.layerTest,
         ),
       ),
@@ -802,7 +806,7 @@ if (titleScenarios.length > 0) describe("conn codex title conformance", () => {
       }).pipe(
         Effect.provide(
           ServerConfig.ServerConfig.layerTest(scenario.dir, { prefix: "conn-codex-title-" }).pipe(
-            Layer.provideMerge(NodeServices.layer),
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
           ),
         ),
         Effect.exit,
@@ -879,7 +883,7 @@ if (replayScenarios.length > 0) describe("conn codex conformance", () => {
         harness: harnessFor(scenario, log) as any,
         materializeWorkspace: (transcript, workspace) =>
           Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
-      })), Effect.ensuring(restore)).pipe(
+      })), Effect.provide(NodeCrypto.layer), Effect.ensuring(restore)).pipe(
         Effect.timeout("25 seconds"),
         Effect.exit,
         Effect.map((exit) => {
@@ -894,46 +898,53 @@ if (replayScenarios.length > 0) describe("conn codex conformance", () => {
 });
 `;
 
-const server = NodePath.join(MONOREPO, "apps/server");
-const testFile = NodePath.join(
-  server,
-  "src/orchestration-v2/testkit",
-  `ConnCodexConformance.${process.pid}.tmp.test.ts`,
-);
-NodeFS.writeFileSync(
-  testFile,
-  GUARD_IMPORT +
-    TEST_SOURCE.replace("__PLAN__", JSON.stringify(NodePath.join(work, "plan.json"))),
-);
-let tsStatus;
-try {
-  tsStatus = NodeChildProcess.spawnSync("vp", ["test", "run", NodePath.relative(server, testFile)], {
-    cwd: server,
-    stdio: ["ignore", "inherit", "inherit"],
-    // Sealed: T3's code and the stub it starts get a throwaway HOME and only what node needs.
-    env: sealedNodeEnv(NodePath.join(work, "ts-env")),
-  }).status;
-} finally {
-  NodeFS.rmSync(testFile, { force: true });
-}
-if (tsStatus !== 0) {
-  console.error(`the TS side failed (vp test exit ${tsStatus}); work folder: ${work}`);
-  process.exit(1);
-}
+function main(args) {
+  const MONOREPO = t3Root();
+  const TESTKIT_DIR = t3ServerTestkitDir(MONOREPO);
+  const VP_BIN = t3VpBin(MONOREPO);
+  const keep = args.includes("--keep");
+  const { plan, work } = preparePlan(args);
+  const server = NodePath.join(MONOREPO, "apps/server");
+  const testFile = NodePath.join(
+    TESTKIT_DIR,
+    `ConnCodexConformance.${process.pid}.tmp.test.ts`,
+  );
+  NodeFS.writeFileSync(
+    testFile,
+    GUARD_IMPORT +
+      testSource(TESTKIT_DIR, MONOREPO).replace("__PLAN__", JSON.stringify(NodePath.join(work, "plan.json"))),
+  );
+  let tsStatus;
+  try {
+    tsStatus = NodeChildProcess.spawnSync(process.execPath, [VP_BIN, "test", "run", NodePath.relative(server, testFile)], {
+      cwd: server,
+      stdio: ["ignore", "inherit", "inherit"],
+      // Sealed: T3's code and the stub it starts get a throwaway HOME and only what node needs.
+      env: sealedNodeEnv(NodePath.join(work, "ts-env")),
+    }).status;
+  } finally {
+    NodeFS.rmSync(testFile, { force: true });
+  }
+  if (tsStatus !== 0) {
+    throw new Error(`TS capture failed (vp test exit ${tsStatus}); work folder: ${work}`);
+  }
 
-// ---------------------------------------------------------------------------------------
-// 2. Rust
-// ---------------------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------------------
+  // 2. Rust
+  // ---------------------------------------------------------------------------------------
 
-const rust = NodeChildProcess.spawnSync(
-  NodePath.join(repoRoot, "tools/cargo-runner"),
-  [exampleBinary("conn-provider-codex", "conformance"), NodePath.join(work, "plan.json")],
-  // The same sealed runner as cargo run gives the example and its stub a throwaway HOME.
-  { cwd: repoRoot, stdio: ["ignore", "inherit", "inherit"], env: sealedNodeEnv(NodePath.join(work, "rust-env")) },
-);
-// A Rust call that failed is reported by the example and shows as a difference below.
-const rustFailed = rust.status !== 0;
-if (rustFailed) console.error(`the Rust side reported failures (exit ${rust.status}); comparing anyway`);
+  const rust = NodeChildProcess.spawnSync(
+    NodePath.join(repoRoot, "tools/cargo-runner"),
+    [exampleBinary("conn-provider-codex", "conformance"), NodePath.join(work, "plan.json")],
+    // The same sealed runner as cargo run gives the example and its stub a throwaway HOME.
+    { cwd: repoRoot, stdio: ["ignore", "inherit", "inherit"], env: sealedNodeEnv(NodePath.join(work, "rust-env")) },
+  );
+  for (const [name, reason] of Object.entries(NOT_RUN)) console.log(`\nnot run: ${name}: ${reason}`);
+  const status = reportConformance(plan, rust.status ?? rust.signal ?? rust.error?.message);
+  if (keep || status !== 0) console.log(`work folder: ${work}`);
+  else NodeFS.rmSync(work, { recursive: true, force: true });
+  return status;
+}
 
 // ---------------------------------------------------------------------------------------
 // 3. Compare
@@ -952,7 +963,7 @@ const processes = (log) => {
   const out = [];
   const auxiliary = new Map();
   for (const entry of log) {
-    if (entry.kind === "start") out.push({ start: entry, frames: [], childReads: [], extra: [], missing: [], end: [] });
+    if (entry.kind === "start") out.push({ start: entry, frames: [], childReads: [], extra: [], missing: [], exits: [], end: [] });
     // An old stub can still log its shutdown after the resumed process starts.
     const current = out.find((p) => p.start.pid === entry.pid);
     if (current === undefined) continue;
@@ -974,6 +985,7 @@ const processes = (log) => {
       if (at !== -1) current.frames.splice(at, 1);
       current.childReads.push(entry.frame);
     }
+    if (entry.kind === "runtime_exit") current.exits.push(entry.status);
     if (entry.kind === "extra") current.extra.push(entry.frame);
     if (entry.kind === "missing") current.missing.push(entry.expected);
     if (entry.kind === "alive") current.lastAlive = entry.afterMs;
@@ -1098,6 +1110,8 @@ const replayKey = (frame, ignoredConfigKeys) => {
   let f = norm(frame);
   if (["thread/start", "thread/resume", "thread/fork"].includes(f?.method) && f.params && typeof f.params === "object") {
     const { cwd: _c, model: _m, config, ...params } = f.params;
+    // T3 replay.ts: older recordings omitted the source for ordinary starts.
+    if (f.method === "thread/start" && params.threadSource === "user") delete params.threadSource;
     if (config && typeof config === "object") {
       const owned = Object.fromEntries(
         Object.entries(config).filter(
@@ -1123,10 +1137,147 @@ const diffPaths = (a, b, path = "") => {
   return [{ path: path || "<root>", ts: a, rust: b }];
 };
 
+// Only the two fresh MCP fixtures use this comparison. Both harnesses
+// have private prefixes. Match the entire parent PATH before the suffix.
+const launchPath = (child, parent) => {
+  if (child.HOME === parent.HOME) {
+    if (child.PATH === parent.PATH) return "inherited";
+    if (child.PATH === `${parent.PATH}:${parent.HOME}/.local/bin`) return "appended";
+  }
+  return "unexpected";
+};
+
+const freshMcp = (scenario) => SCENARIOS[scenario.name]?.mcp && !scenario.recording;
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function* serverDiffs(ts, rust, path, direct) {
+  const list = direct ? "enabled_tools" : "disabled_tools";
+  if (!isObject(ts) || !isObject(rust)) {
+    yield { path, ts, rust };
+    return;
+  }
+  const { [list]: a = [], ...left } = ts;
+  const { [list]: b = [], ...right } = rust;
+  yield* diffPaths(left, right, path);
+  if (!Array.isArray(a) || !Array.isArray(b)) {
+    yield { path: `${path}.${list}`, ts: a, rust: b };
+    return;
+  }
+  // Only the wait tool in the first slot changes name. Even identical lists
+  // are wrong if one side started using the other product's tool.
+  const raw = a[0] === "t3_thread_wait" && b[0] === "conn_thread_wait" ? "Conn wait tool" : undefined;
+  yield { path: `${path}.${list}[0]`, ts: a[0], rust: b[0], raw };
+  for (let i = 1; i < Math.max(2, a.length, b.length); i += 1) {
+    if (i !== 1 || a[i] !== "delegate_task" || b[i] !== "delegate_task") {
+      yield { path: `${path}.${list}[${i}]`, ts: a[i], rust: b[i] };
+    }
+  }
+}
+
+function* contextDiffs(ts, rust, path, key, device) {
+  if (!isObject(ts) || !isObject(rust)) {
+    yield { path, ts, rust };
+    return;
+  }
+  const { value: a, ...left } = ts;
+  const { value: b, ...right } = rust;
+  yield* diffPaths(left, right, path);
+  if (left.kind === right.kind && left.kind !== "application") {
+    yield { path: `${path}.kind`, ts: left.kind, rust: right.kind };
+  }
+  if (Object.keys(left).some((k) => k !== "kind" && Object.hasOwn(right, k))) {
+    yield { path: `${path}.unexpected-metadata`, ts: left, rust: right };
+  }
+  const valid = (v) => typeof v === "string" && v.length > 0 && Buffer.byteLength(v) <= 4000;
+  const review = valid(a) && valid(b) ? reviewInstruction(key, a, b, device) : {};
+  if (!review.reason) {
+    yield { path: `${path}.value`, ts: a, rust: b, mismatch: review.mismatch };
+  }
+  return review.reason;
+}
+
+function* frameDiffs(scenario, x, y) {
+  if (!freshMcp(scenario)) {
+    yield* diffPaths(x.params ?? x.result, y.params ?? y.result);
+    return;
+  }
+  // Compare the envelope too, including error replies and request vs notification.
+  const { params: a, ...left } = x;
+  const { params: b, ...right } = y;
+  yield* diffPaths(left, right, "frame");
+  const servers = x.method === "thread/start";
+  const context = x.method === "turn/start";
+  if (!servers && !context) {
+    for (const d of diffPaths(a, b)) {
+      if (x.method === "initialize" && d.path === "clientInfo.version" &&
+          !Object.hasOwn(a, d.path) && !Object.hasOwn(b, d.path)) {
+        d.raw = "client identity metadata, checked against each declaration";
+      }
+      yield d;
+    }
+    return;
+  }
+
+  const field = servers ? "config" : "additionalContext";
+  const ts = a?.[field];
+  const rust = b?.[field];
+  if (!isObject(ts) || !isObject(rust)) {
+    yield* diffPaths(a, b);
+    if (JSON.stringify(ts) === JSON.stringify(rust)) yield { path: field, ts, rust };
+    return;
+  }
+
+  // Remove only verified pairs from the ordinary comparison. Extra names,
+  // collisions, absent entries and all siblings stay in the comparison.
+  const tsRest = { ...ts };
+  const rustRest = { ...rust };
+  for (const key of servers ? ["", "-direct"] : contextKeys) {
+    const from = servers ? `mcp_servers.t3-code${key}` : `t3_code_${key}`;
+    const to = servers ? `mcp_servers.conn${key}` : `conn_${key}`;
+    const path = `${field}.${from}/${servers ? to.slice("mcp_servers.".length) : to}`;
+    if (!Object.hasOwn(ts, from) || !Object.hasOwn(rust, to) || Object.hasOwn(ts, to) || Object.hasOwn(rust, from)) {
+      yield { path: `${path}.identity`, ts: Object.hasOwn(ts, from), rust: Object.hasOwn(rust, to) };
+      continue;
+    }
+    const raw = servers ? "MCP server name" : "application key, body compared separately";
+    yield { path: `${field}.${from}`, ts: ts[from], raw };
+    let reason;
+    if (!servers) {
+      reason = yield* contextDiffs(ts[from], rust[to], path, key, !!SCENARIOS[scenario.name].device);
+    }
+    yield { path: `${field}.${to}`, rust: rust[to], raw: reason ?? raw };
+    delete tsRest[from];
+    delete rustRest[to];
+    if (servers) yield* serverDiffs(ts[from], rust[to], path, key === "-direct");
+  }
+  yield* diffPaths({ ...a, [field]: tsRest }, { ...b, [field]: rustRest });
+}
+
 const short = (v) => {
   const s = JSON.stringify(v);
   return s === undefined ? "<absent>" : s.length > 160 ? `${s.slice(0, 157)}...` : s;
 };
+
+// Do not echo header values, environment paths, prompts, arbitrary error text,
+// missing frames or containers that might hold any of them.
+function displayValue(d, v, mcp) {
+  if (v === undefined) return "<absent>";
+  if (d.kind === "env") return d.pathChange ? short(v) : "<redacted>";
+  if (d.kind === "login-shell") return "<redacted>";
+  if (!mcp) return short(v);
+  if (d.kind === "client-version" || d.path === "clientInfo.version") {
+    return versionString(v) ? short(v) : "<malformed>";
+  }
+  if (d.path?.startsWith("additionalContext.")) {
+    const body = isObject(v) ? v.value : v;
+    if (typeof body === "string") return `<redacted, ${Buffer.byteLength(body)} bytes>`;
+  }
+  if (d.path?.includes("http_headers")) return "<redacted>";
+  if (/\.(enabled_tools|disabled_tools|omit_tools_from)\[\d+\]$/.test(d.path) &&
+      typeof v === "string" && /^[a-z0-9_]+$/.test(v)) return short(v);
+  if (d.path === "threadSource" && ["user", "subagent"].includes(v)) return short(v);
+  return typeof v === "number" || typeof v === "boolean" ? short(v) : "<redacted>";
+}
 
 /**
  * A title scenario's CLI runs, comparable across sides: each command's argv (the schema and
@@ -1159,20 +1310,136 @@ const titleRuns = (log, sideEnv) => {
   return runs;
 };
 
-let unexplained = 0;
-const report = [];
-for (const scenario of plan) {
+const isProtocolFrame = (frame) =>
+  (typeof frame.method === "string" && frame.method.length > 0) ||
+  (frame.id != null && ("result" in frame || "error" in frame));
+
+const versionString = (v) => typeof v === "string" && /^\d+\.\d+\.\d+$/.test(v);
+
+function clientVersions() {
+  const pkg = NodeFS.readFileSync(NodePath.join(t3Root(), "apps/server/package.json"), "utf8");
+  const contract = NodeFS.readFileSync(NodePath.join(repoRoot, "crates/conn-contract/src/upstream.rs"), "utf8");
+  return {
+    ts: JSON.parse(pkg).version,
+    rust: /^pub const T3_SERVER_VERSION: &str = "([^"]+)";$/m.exec(contract)?.[1],
+  };
+}
+
+// A difference in client metadata is expected only if each process actually
+// identified itself by its own declaration. Even identical values can be wrong.
+function checkInitialization(run, side, process, versions, add, incomplete) {
+  const frames = run.frames.filter((frame) => frame.method === "initialize");
+  if (!frames.length) incomplete(`${side} process ${process} missing initialize`);
+  if (frames.length > 1 || (frames.length && run.frames[0] !== frames[0])) {
+    add("initialize-order", { process, [side]: frames.length });
+  }
+  for (const frame of frames) {
+    const value = frame.params?.clientInfo?.version;
+    if (value !== versions[side]) {
+      add("client-version", {
+        process,
+        method: `initialize ${side} clientInfo.version (process ${process}, expected ${versions[side]})`,
+        [side]: value,
+      });
+    }
+  }
+}
+
+// These are single-turn fixtures. Equal but truncated captures are not a match.
+const mcpFrames = [
+  "initialize", "initialized", "config/read", "thread/start", "thread/name/set", "config/read", "turn/start",
+];
+
+function checkMcpFrames(frames, side, process, add, incomplete) {
+  const methods = frames.map(label);
+  if (isDeepStrictEqual(methods, mcpFrames)) return;
+  add("frame-order", { process, [side]: methods });
+  // Keep the remaining differences visible even when evidence is missing.
+  for (const method of new Set(mcpFrames)) {
+    const count = (list) => list.filter((m) => m === method).length;
+    if (count(methods) < count(mcpFrames)) incomplete(`${side} missing ${method}`);
+  }
+}
+
+function checkMcpTurn(log, rustEvents, version, incomplete) {
+  const tsEvents = log.filter((e) => e.kind === "event").map((e) => e.event);
+  for (const [side, events] of [["TS", tsEvents], ["Rust", rustEvents]]) {
+    const terminal = events.filter((e) => e.type === "turn.terminal");
+    if (terminal.length !== 1 || terminal[0].status !== "completed") incomplete(`missing single completed ${side} turn`);
+  }
+  // The target also reads a cached flag. The historical adapter predates it.
+  const calls = log.filter((e) => e.kind === "call");
+  const expected = [
+    "openSession",
+    ...(version === "0.1.13" ? [] : ["supportsRestartSteerReceipts"]),
+    "ensureThread",
+    "normalizeThreadLoadModelSelection",
+    "startTurn",
+    "hasPendingBackgroundWorkForThread",
+  ];
+  if (!isDeepStrictEqual(calls.map((e) => e.method), expected) ||
+      calls.some((e) => e.method === "supportsRestartSteerReceipts" && e.input !== null)) {
+    incomplete("missing or unreviewed TS adapter call");
+  }
+}
+
+function compareScenario(scenario, incomplete, readVersions) {
+  const mcp = freshMcp(scenario);
+  const versions = mcp ? readVersions() : undefined;
+  if (mcp && (!versionString(versions?.ts) || !versionString(versions?.rust))) {
+    incomplete("missing or malformed client version declaration");
+    return;
+  }
+  const diffs = [];
+  const add = (kind, detail) => diffs.push({ kind, ...detail });
+  const read = (file) => JSON.parse(NodeFS.readFileSync(NodePath.join(scenario.dir, file), "utf8"));
+  const tsCalls = read("ts/calls.json");
+  // A protocol error can be part of a successful fixture. Only the outer Effect exit
+  // tells us whether the fixture itself completed.
+  if (tsCalls.ok !== true) {
+    incomplete("TS capture failed or missing success flag");
+  }
+  const tsEnv = read("ts/env.json");
+  const rustEnv = read("rust/env.json");
+  // A failed Rust replay may still have written comparable frames before stopping.
+  const readRustRows = (file) => {
+    if (NodeFS.existsSync(NodePath.join(scenario.dir, file))) return read(file);
+    incomplete(`missing ${file}`);
+    return [];
+  };
+  const rustResults = readRustRows("rust/results.json");
+  const capture = (side, env) => {
+    const entries = readLog(NodePath.join(scenario.dir, side, "stub.ndjson"));
+    const runs = scenario.title ? titleRuns(entries, env) : processes(entries);
+    if (!runs.length) {
+      incomplete(`${side} has no process evidence`);
+    } else if (scenario.title) {
+      if (!runs.some((r) => r.mcpList) || !runs.some((r) => r.stdin && r.schema)) {
+        incomplete(`${side} missing mcp list or exec evidence`);
+      }
+    } else if (runs.some((r) => !r.frames.some(isProtocolFrame))) {
+      incomplete(`${side} process has no protocol frames`);
+    }
+    if (mcp) {
+      if (typeof env.HOME !== "string" || !env.HOME || typeof env.PATH !== "string") {
+        incomplete(`${side} missing parent HOME or PATH`);
+      }
+      runs.forEach((run, p) => {
+        checkInitialization(run, side, p, versions, add, incomplete);
+        if (run.exits.length !== 1 || run.exits[0] !== "success") {
+          incomplete(`${side} process ${p} missing successful stub exit or duplicate exit`);
+        }
+        if (!run.frames.every(isProtocolFrame)) incomplete(`${side} invalid protocol capture`);
+        checkMcpFrames(run.frames, side, p, add, incomplete);
+      });
+    }
+    return runs;
+  };
+  const ts = capture("ts", tsEnv);
+  const rs = capture("rust", rustEnv);
+  const result = { processes: [ts.length, rs.length], frames: [0, 0], diffs };
+  if (ts.length !== rs.length || (mcp && ts.length !== 1)) add("process-count", { ts: ts.length, rust: rs.length });
   if (scenario.title) {
-    const tsCalls = JSON.parse(NodeFS.readFileSync(NodePath.join(scenario.dir, "ts/calls.json"), "utf8"));
-    const tsEnv = JSON.parse(NodeFS.readFileSync(NodePath.join(scenario.dir, "ts/env.json"), "utf8"));
-    const rustEnvPath = NodePath.join(scenario.dir, "rust/env.json");
-    const rustEnv = NodeFS.existsSync(rustEnvPath) ? JSON.parse(NodeFS.readFileSync(rustEnvPath, "utf8")) : {};
-    const rustResultsPath = NodePath.join(scenario.dir, "rust/results.json");
-    const rustResults = NodeFS.existsSync(rustResultsPath) ? JSON.parse(NodeFS.readFileSync(rustResultsPath, "utf8")) : [];
-    const ts = titleRuns(readLog(NodePath.join(scenario.dir, "ts/stub.ndjson")), tsEnv);
-    const rs = titleRuns(readLog(NodePath.join(scenario.dir, "rust/stub.ndjson")), rustEnv);
-    const diffs = [];
-    if (ts.length !== rs.length) diffs.push({ kind: "process-count", ts: ts.length, rust: rs.length });
     for (let p = 0; p < Math.min(ts.length, rs.length); p += 1) {
       const a = ts[p];
       const b = rs[p];
@@ -1189,32 +1456,21 @@ for (const scenario of plan) {
     if (JSON.stringify(stable(tsOut)) !== JSON.stringify(stable(rsOut))) {
       diffs.push({ kind: "result", method: "generateThreadTitle", path: "<root>", ts: tsOut, rust: rsOut });
     }
-    for (const d of diffs) {
-      const known = KNOWN.find((k) => (k.scenario == null || k.scenario === scenario.name) && k.match(d));
-      d.known = known?.reason;
-      if (!known) unexplained += 1;
-    }
-    report.push({ scenario: scenario.name, covers: scenario.covers, tsOk: tsCalls.ok, tsFailure: tsCalls.failure, processes: [ts.length, rs.length], frames: [0, 0], diffs });
-    continue;
+    if (tsOut === null || rsOut === null) incomplete("missing title result");
+    return result;
   }
-  const tsCalls = JSON.parse(NodeFS.readFileSync(NodePath.join(scenario.dir, "ts/calls.json"), "utf8"));
-  const tsEnv = JSON.parse(NodeFS.readFileSync(NodePath.join(scenario.dir, "ts/env.json"), "utf8"));
-  const rustEnvPath = NodePath.join(scenario.dir, "rust/env.json");
-  const rustEnv = NodeFS.existsSync(rustEnvPath) ? JSON.parse(NodeFS.readFileSync(rustEnvPath, "utf8")) : {};
-  const ts = processes(readLog(NodePath.join(scenario.dir, "ts/stub.ndjson")));
-  const rs = processes(readLog(NodePath.join(scenario.dir, "rust/stub.ndjson")));
-  const diffs = [];
-  const add = (kind, detail) => diffs.push({ kind, ...detail });
 
-  if (ts.length !== rs.length) add("process-count", { ts: ts.length, rust: rs.length });
+  result.frames = [ts, rs].map((runs) => runs.reduce((n, p) => n + p.frames.length, 0));
   // Wake requests: T3's adapter's offers (logged by the TS side) against our
   // \`continuation.requested\` events, in order: text, notice and delivery.
   {
     const tsWakes = tsCalls.log
       .filter((e) => e.kind === "continuation")
       .map((e) => ({ detail: e.request.detail ?? null, notification: e.request.notification ?? null, delivery: e.request.delivery ?? null }));
-    const rustEventsPath = NodePath.join(scenario.dir, "rust/events.json");
-    const rustEvents = NodeFS.existsSync(rustEventsPath) ? JSON.parse(NodeFS.readFileSync(rustEventsPath, "utf8")) : [];
+    const rustEvents = readRustRows("rust/events.json");
+    if (mcp) {
+      checkMcpTurn(tsCalls.log, rustEvents, versions.ts, incomplete);
+    }
     const rustWakes = rustEvents
       .filter((e) => e.type === "continuation.requested")
       .map((e) => ({ detail: e.detail ?? null, notification: e.notification ?? null, delivery: e.delivery ?? null }));
@@ -1252,9 +1508,19 @@ for (const scenario of plan) {
     }
     const da = loginPath(envDelta(a.start.env, tsEnv), scenario.tsShellPath, tsEnv);
     const db = loginPath(envDelta(b.start.env, rustEnv), scenario.rustShellPath, rustEnv);
-    for (const key of [...new Set([...Object.keys(da), ...Object.keys(db)])].sort()) {
+    const envKeys = new Set([...Object.keys(da), ...Object.keys(db)]);
+    if (mcp) envKeys.add("PATH");
+    for (const key of [...envKeys].sort()) {
       if (HOST_NOISE.test(key)) continue;
-      if (da[key] !== db[key]) add("env", { process: p, key, ts: da[key], rust: db[key] });
+      if (mcp && key === "PATH") {
+        const left = launchPath(a.start.env, tsEnv);
+        const right = launchPath(b.start.env, rustEnv);
+        const appended = left === "appended" && right === "appended";
+        if (!appended || da[key] !== db[key]) {
+          const raw = appended ? "each exact parent PATH plus HOME/.local/bin" : undefined;
+          add("env", { process: p, key, pathChange: true, ts: left, rust: right, raw });
+        }
+      } else if (da[key] !== db[key]) add("env", { process: p, key, ts: da[key], rust: db[key] });
     }
     const fa = normalizeFrames(a.frames);
     const fb = normalizeFrames(b.frames);
@@ -1265,7 +1531,17 @@ for (const scenario of plan) {
       const x = fa[i];
       const y = fb[j];
       if (x && y && label(x) === label(y)) {
-        for (const d of diffPaths(x.params ?? x.result, y.params ?? y.result)) {
+        // stable() sorts object keys. Check the original application entry
+        // order before comparing individual instruction bodies.
+        if (mcp && x.method === "turn/start") {
+          for (const [side, f, prefix] of [["ts", a.frames[i], "t3_code_"], ["rust", b.frames[j], "conn_"]]) {
+            const keys = Object.keys(f.params?.additionalContext ?? {});
+            if (keys.length !== contextKeys.length || keys.some((k, n) => k !== prefix + contextKeys[n])) {
+              add("frame", { process: p, method: label(x), path: "additionalContext.order", [side]: keys });
+            }
+          }
+        }
+        for (const d of frameDiffs(scenario, x, y)) {
           add("frame", { process: p, method: label(x), index: i, ...d });
         }
         i += 1;
@@ -1292,13 +1568,14 @@ for (const scenario of plan) {
     }
   }
   if (scenario.recording) {
-    const recorded = JSON.parse(NodeFS.readFileSync(NodePath.join(scenario.dir, "transcript.json"), "utf8"));
+    const recorded = read("transcript.json");
     const ignored = new Set(recorded.metadata?.recorderThreadConfigKeys ?? []);
     const expectations = [[]];
     for (const entry of recorded.entries) {
       if (entry.type === "runtime_exit") expectations.push([]);
       if (entry.type === "expect_outbound") expectations.at(-1).push(entry.frame);
     }
+    if (!expectations.some((frames) => frames.length)) incomplete("recording has no expected frames");
     for (const [side, procs] of [["ts", ts], ["rust", rs]]) {
       let matched = 0;
       let total = 0;
@@ -1327,8 +1604,6 @@ for (const scenario of plan) {
   }
   // Answers of rollbackThread and forkThread, in call order.
   const tsResults = tsCalls.log.filter((e) => e.kind === "result");
-  const rustResultsPath = NodePath.join(scenario.dir, "rust/results.json");
-  const rustResults = NodeFS.existsSync(rustResultsPath) ? JSON.parse(NodeFS.readFileSync(rustResultsPath, "utf8")) : [];
   if (tsResults.length !== rustResults.length) {
     add("result-count", { ts: tsResults.map((r) => r.method), rust: rustResults.map((r) => r.method) });
   }
@@ -1344,30 +1619,61 @@ for (const scenario of plan) {
     }
     for (const d of diffPaths(stable(ours), stable(theirs.output))) add("result", { method: r.method, ...d });
   });
-  for (const d of diffs) {
-    const known = KNOWN.find((k) => (k.scenario == null || k.scenario === scenario.name) && k.match(d));
-    d.known = known?.reason;
-    if (!known) unexplained += 1;
-  }
-  report.push({ scenario: scenario.name, recording: scenario.recording ? `${scenario.recording_ts} TS, ${scenario.recording_rust} Rust` : undefined, covers: scenario.covers, tsOk: tsCalls.ok, tsFailure: tsCalls.failure, processes: [ts.length, rs.length], frames: [ts.reduce((n, p) => n + p.frames.length, 0), rs.reduce((n, p) => n + p.frames.length, 0)], diffs });
+  if (scenario.recording) result.recording = `${scenario.recording_ts} TS, ${scenario.recording_rust} Rust`;
+  return result;
 }
 
-for (const r of report) {
-  const open = r.diffs.filter((d) => !d.known).length;
-  console.log(
-    `\n== ${r.scenario} (${r.covers}): ${r.processes[0]}/${r.processes[1]} processes, ${r.frames[0]}/${r.frames[1]} frames (TS/Rust)${r.recording ? `, recorded frames matched: ${r.recording}` : ""}, ${r.diffs.length - open} known, ${open} open`,
-  );
-  if (!r.tsOk) console.log(`   note: the TS fixture assertions failed: ${String(r.tsFailure).split("\n")[0]}`);
-  for (const d of r.diffs) {
-    const tag = d.known ? "known" : "OPEN ";
-    const where = d.kind === "frame" || d.kind === "result" ? `${d.method} ${d.path}` : d.kind === "env" || d.kind === "login-shell" ? d.key : (d.method ?? "");
-    const values =
-      d.kind === "rust-only-frame" || d.kind === "ts-only-frame" ? short(d.frame.params ?? d.frame.result ?? null) : `ts=${short(d.ts)} rust=${short(d.rust)}`;
-    console.log(`   ${tag} ${d.kind} ${where}: ${values}${d.known ? ` (${d.known})` : ""}`);
+export function reportConformance(plan, rustStatus, log = console.log, readVersions = clientVersions) {
+  let unexplained = 0;
+  let incomplete = false;
+  const gap = (message) => {
+    incomplete = true;
+    log(`INCOMPLETE: ${message}`);
+  };
+  if (!plan.length) gap("no scenarios selected");
+  if (rustStatus !== 0) gap(`Rust capture failed (status ${rustStatus})`);
+  for (const scenario of plan) {
+    const missing = (reason) => gap(`${scenario.name}: ${reason}`);
+    let r;
+    try {
+      r = compareScenario(scenario, missing, readVersions);
+      if (!r) continue;
+    } catch (error) {
+      missing(error instanceof SyntaxError ? "invalid capture or declaration JSON" : error.message);
+      continue;
+    }
+    for (const d of r.diffs) {
+      if (freshMcp(scenario)) continue;
+      d.known = KNOWN.find((k) => (k.scenario == null || k.scenario === scenario.name) && k.match(d))?.reason;
+    }
+    const raw = r.diffs.filter((d) => d.raw);
+    const compared = r.diffs.filter((d) => !d.raw);
+    const open = compared.filter((d) => !d.known).length;
+    unexplained += open;
+    log(
+      `\n== ${scenario.name} (${scenario.covers}): ${r.processes[0]}/${r.processes[1]} processes, ${r.frames[0]}/${r.frames[1]} frames (TS/Rust)${r.recording ? `, recorded frames matched: ${r.recording}` : ""}, ${compared.length - open} known, ${open} open, ${raw.length} raw product or harness differences`,
+    );
+    for (const d of [...raw, ...compared]) {
+      const tag = d.raw ? "RAW  " : d.known ? "known" : "OPEN ";
+      const where = d.kind === "frame" || d.kind === "result" ? `${d.method} ${d.path}` : d.kind === "env" || d.kind === "login-shell" ? d.key : (d.method ?? "");
+      const show = (v) => displayValue(d, v, freshMcp(scenario));
+      const values = d.kind === "rust-only-frame" || d.kind === "ts-only-frame"
+        ? show(d.frame.params ?? d.frame.result ?? null)
+        : `ts=${show(d.ts)} rust=${show(d.rust)}`;
+      const note = d.raw ?? d.known ?? (d.mismatch && `reviewed fragment ${d.mismatch} differs`);
+      log(`   ${tag} ${d.kind} ${where}: ${values}${note ? ` (${note})` : ""}`);
+    }
+  }
+  const outcome = incomplete ? "INCOMPLETE" : unexplained ? "FAIL" : "ok";
+  log(`\n${outcome}: ${unexplained} open difference(s) in ${plan.length} requested scenario(s)`);
+  return incomplete ? 2 : unexplained ? 1 : 0;
+}
+
+if (import.meta.main ?? (NodePath.resolve(process.argv[1] ?? "") === NodeURL.fileURLToPath(import.meta.url))) {
+  try {
+    process.exitCode = main(process.argv.slice(2));
+  } catch (error) {
+    console.error(`INCOMPLETE: ${error.message}`);
+    process.exitCode = 2;
   }
 }
-for (const [name, reason] of Object.entries(NOT_RUN)) console.log(`\nnot run: ${name}: ${reason}`);
-console.log(`\n${unexplained === 0 ? "ok" : "FAIL"}: ${unexplained} open difference(s) in ${report.length} scenario(s)`);
-if (keep || unexplained > 0) console.log(`work folder: ${work}`);
-else NodeFS.rmSync(work, { recursive: true, force: true });
-process.exit(unexplained === 0 ? 0 : 1);

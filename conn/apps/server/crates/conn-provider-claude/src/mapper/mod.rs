@@ -72,6 +72,44 @@ pub enum Out {
     ReadMemberTranscript(MemberTranscript),
 }
 
+/// The turn and ordinal are reserved before the session looks up Claude's settings.
+pub(super) struct AutoFallback(Value);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AutoDisabledBy {
+    Managed,
+    User,
+    Project,
+    Other,
+}
+
+impl AutoFallback {
+    /// `claudeAutoModeUnavailableNotice`.
+    pub(super) fn notice(self, reason: Option<AutoDisabledBy>) -> Out {
+        let text = match reason {
+            Some(AutoDisabledBy::Managed) => {
+                "Asking about each action: your organization's Claude settings turn auto mode off. Switch this thread to Supervised or Auto-accept edits."
+            }
+            Some(AutoDisabledBy::User) => {
+                "Asking about each action: your Claude settings turn auto mode off. Switch this thread to Supervised or Auto-accept edits, or change the setting."
+            }
+            Some(AutoDisabledBy::Project) => {
+                "Asking about each action: this project's Claude settings turn auto mode off. Switch this thread to Supervised or Auto-accept edits, or change the setting."
+            }
+            Some(AutoDisabledBy::Other) => {
+                "Asking about each action: Claude's settings turn auto mode off. Switch this thread to Supervised or Auto-accept edits, or change the setting."
+            }
+            None => {
+                "Asking about each action: Claude's auto mode is unavailable here, and Claude did not say why. Some models have none. Switch this thread to Supervised or Auto-accept edits, or try another model."
+            }
+        };
+        let mut item = self.0;
+        item["title"] = json!(text);
+        item["message"] = json!(text);
+        turn_item(item)
+    }
+}
+
 /// Frames held for a continuation turn the engine has not started yet.
 const WAKE_FRAME_CAP: usize = 512;
 /// Steers in flight in one turn.
@@ -115,6 +153,7 @@ pub struct Mapper<E: Env> {
     wakes: wakes::Wakes,
     /// How this CLI process echoes a prompt (`promptEchoMode`).
     echo_mode: EchoMode,
+    announced_auto_fallbacks: VecDeque<String>,
     /// Claude's pending `ScheduleWakeup` (`scheduledWakeupsByNativeThread`).
     scheduled: wakes::Scheduled,
     /// CronCreate and /loop jobs live only in the Claude process; each turn's Stop hook reports
@@ -287,6 +326,7 @@ struct Turn {
     native_turn_id: String,
     started_at: String,
     permission_mode: String,
+    requested_auto: bool,
     ordinals: HashMap<String, u32>,
     plan_ids: HashMap<String, String>,
     last_reply: Option<LastReply>,
@@ -433,6 +473,7 @@ impl<E: Env> Mapper<E> {
             last_provider_thread: None,
             wakes: wakes::Wakes::default(),
             echo_mode: EchoMode::Unknown,
+            announced_auto_fallbacks: VecDeque::new(),
             scheduled: wakes::Scheduled::default(),
             has_session_crons: false,
             closing: false,
@@ -632,6 +673,26 @@ impl<E: Env> Mapper<E> {
         }
     }
 
+    pub(super) fn take_auto_fallback(&mut self, native: &str) -> Option<AutoFallback> {
+        let turn = self.turn.as_mut()?;
+        if turn.continuation
+            || !turn.requested_auto
+            || turn.provider_thread["nativeThreadRef"]["nativeId"] != native
+            || self.announced_auto_fallbacks.iter().any(|id| id == native)
+        {
+            return None;
+        }
+        if self.announced_auto_fallbacks.len() == 1000 {
+            self.announced_auto_fallbacks.pop_front();
+        }
+        self.announced_auto_fallbacks.push_back(native.to_owned());
+        let id = format!("auto-mode-unavailable:{}", turn.provider_turn_id);
+        let mut item = notice_base(turn, &id, &self.env.now(), "completed");
+        item["nativeItemRef"]["strength"] = json!("weak");
+        item["type"] = json!("system_notice");
+        Some(AutoFallback(item))
+    }
+
     /// Opens a turn after its user message was written to the CLI.
     pub fn begin_turn(&mut self, input: &TurnInput, permission_mode: &str) -> Vec<Out> {
         self.wakes.start_user_turn();
@@ -665,6 +726,7 @@ impl<E: Env> Mapper<E> {
             native_turn_id,
             started_at: now.clone(),
             permission_mode: permission_mode.into(),
+            requested_auto: crate::session::requests_auto(&input.runtime_policy),
             ordinals: HashMap::new(),
             plan_ids: HashMap::new(),
             last_reply: None,
@@ -976,7 +1038,9 @@ impl<E: Env> Mapper<E> {
             return;
         };
         let message_id = msg.message.id.clone();
-        complete_retry(turn, &now, out);
+        if msg.message.model.as_deref() != Some("<synthetic>") {
+            complete_retry(turn, &now, out);
+        }
         turn.last_reply = None;
         let mut agent_launches = Vec::new();
         let mut todos = Vec::new();
@@ -3601,11 +3665,16 @@ fn is_task_notification_result(result: &ResultMsg) -> bool {
         == Some("task-notification")
 }
 
-/// `isClaudeResultForOtherTurn`, with one addition: a `task-notification` result belongs to
-/// another turn even before the CLI showed whether it echoes prompts. A resumed CLI first
-/// reports the background tasks its previous process left unfinished, ahead of the prompt;
-/// the prompt never yields that origin. T3 trusts the origin only once the echo mode is known,
-/// so its first turn on a resumed process ends empty there.
+/// A resumed CLI reports unfinished work with an empty success before the
+/// prompt. A queued wake can also have task origin, but runs a model turn.
+fn is_empty_task_report(result: &ResultMsg) -> bool {
+    result.num_turns == Some(0)
+        && result.subtype == "success"
+        && !result.is_error
+        && result.result.as_deref() == Some("")
+        && is_task_notification_result(result)
+}
+
 fn result_for_other_turn(
     result: &ResultMsg,
     prompt: &str,
@@ -3625,7 +3694,9 @@ fn result_for_other_turn(
             .iter()
             .any(|u| *u == prompt || steers.iter().any(|(s, _)| s == u));
     }
-    if is_task_notification_result(result) {
+    if is_empty_task_report(result)
+        || (result.queue_transcript_only && is_task_notification_result(result))
+    {
         return true;
     }
     mode != EchoMode::Unknown
@@ -3737,6 +3808,12 @@ impl<E: Env> Mapper<E> {
             return Some(message);
         };
         let Some(prompt) = turn.prompt_uuid.clone() else {
+            // A cold start opens the turn before the SDK accepts the prompt.
+            if !turn.continuation
+                && matches!(&message, Inbound::Result(r) if is_empty_task_report(r))
+            {
+                return None;
+            }
             return Some(message);
         };
         if turn.echo_confirmed {

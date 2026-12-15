@@ -788,6 +788,32 @@ impl Local {
         crate::volume::parse_push_sink_operation(path, code, &response)
     }
 
+    /// Opens a local push receiver. Only the initial answer contains the operation's
+    /// WebSocket secrets. The caller must bridge them before waiting for completion.
+    ///
+    /// # Errors
+    /// Returns an error if the request is not a push or Incus omits a required socket.
+    pub fn migration_sink(
+        &self,
+        path: &str,
+        body: &Value,
+        deadline: Instant,
+    ) -> Result<(String, std::collections::BTreeMap<String, String>), Failure> {
+        query_path(path)?;
+        if body["source"]["type"] != "migration" || body["source"]["mode"] != "push" {
+            return Err(Failure::new(
+                "incus.input_invalid",
+                "expected a push receiver",
+            ));
+        }
+        let (code, response) = self
+            .server
+            .until(deadline)
+            .envelope("POST", path, Some(body))?;
+        crate::volume::parse_push_sink_operation(path, code, &response)
+            .map_err(|e| Failure::new(e.code, "could not open migration receiver"))
+    }
+
     /// Waits on a locally opened migration. Never surface websocket URLs in a failure.
     ///
     /// # Errors

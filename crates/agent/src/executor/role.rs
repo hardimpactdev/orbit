@@ -165,6 +165,7 @@ where
         varnish_ignore_cookies: None,
         nested_fleet: None,
         nested_fleet_source: None,
+        nested_memory_cap_gib: None,
         max_concurrent_vms: None,
     };
     rs.validate()

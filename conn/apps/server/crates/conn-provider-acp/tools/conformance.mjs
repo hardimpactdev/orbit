@@ -29,12 +29,27 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 import { exampleBinary } from "../../../tools/check-binaries.mjs";
-import { t3Root, repoRoot } from "../../../tools/t3.mjs";
+import {
+  t3Root,
+  repoRoot,
+  t3ServerRelativeImport,
+  t3ServerTestkitDir,
+  t3VpBin,
+} from "../../../tools/t3.mjs";
 import { sealedNodeEnv } from "../../../tools/sealed-env.mjs";
 import { readScenarios, scenarioTestSource } from "./scenarios.mjs";
 import { GUARD_IMPORT } from "../../../tools/no-outside-fetch.mjs";
 
 const MONOREPO = t3Root();
+const TESTKIT_DIR = t3ServerTestkitDir(MONOREPO);
+const VP_BIN = t3VpBin(MONOREPO);
+const GROK_TESTKIT = NodePath.join(MONOREPO, "apps/server/src/orchestration-v2/Adapters/GrokAdapterV2.testkit.ts");
+if (!NodeFS.existsSync(GROK_TESTKIT)) {
+  console.error(
+    `Upstream T3 at ${MONOREPO} has no GrokAdapterV2.testkit.ts (T3 retired Grok ACP); run this comparator against a historical T3 revision such as the checkpoint.`,
+  );
+  process.exit(2);
+}
 const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const CRATE = NodePath.dirname(HERE);
 const STUB = NodePath.join(HERE, "acp-stub.mjs");
@@ -136,8 +151,8 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { GROK_DEFAULT_INSTANCE_ID, makeGrokAdapterV2 } from "@t3tools/provider-grok/testing";
-import { GrokOrchestratorReplayHarness } from "../Adapters/GrokAdapterV2.testkit.ts";
-import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
+import { GrokOrchestratorReplayHarness } from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/GrokAdapterV2.testkit.ts", MONOREPO)}";
+import * as ProviderAdapterRegistry from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/ProviderAdapterRegistry.ts", MONOREPO)}";
 import { itRunsReplayFixtures, runReplayFixture } from "./ProviderReplayFixtures.ts";
 
 // The stub's replay agent sees the workspace as its real path; give T3 a real path too.
@@ -207,7 +222,7 @@ const stubHarness = (scenario: any) => ({
           TestProviderHost.layer().pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
           NodeServices.layer,
           NodeCrypto.layer,
-          IdAllocator.layer,
+          IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
         ),
       ),
     ),
@@ -217,6 +232,7 @@ const runOne = (input: any) => {
     const scenario = PLAN.find((s: any) => s.name === input.fixtureName);
     if (scenario === undefined) return Effect.void;
     return runReplayFixture({ ...input, harness: stubHarness(scenario) as any }).pipe(
+      Effect.provide(NodeCrypto.layer),
       Effect.exit,
       Effect.tap((exit) => Effect.sync(() => fs.writeFileSync(scenario.dir + "/ts-outcome.txt", String(exit._tag === "Success" ? "passed" : exit.cause)))),
       Effect.asVoid,
@@ -232,8 +248,7 @@ __SCENARIO_TESTS__
 const server = NodePath.join(MONOREPO, "apps/server");
 // The name carries this run's PID, so runs side by side on one checkout do not collide.
 const testFile = NodePath.join(
-  server,
-  "src/orchestration-v2/testkit",
+  TESTKIT_DIR,
   `ConnAcpConformance.${process.pid}.tmp.test.ts`,
 );
 const tsParentEnv = NodePath.join(work, "ts-parent-env.json");
@@ -251,7 +266,7 @@ NodeFS.writeFileSync(
     ),
 );
 try {
-  NodeChildProcess.execFileSync("vp", ["test", "run", NodePath.relative(server, testFile)], {
+  NodeChildProcess.execFileSync(process.execPath, [VP_BIN, "test", "run", NodePath.relative(server, testFile)], {
     cwd: server,
     stdio: ["ignore", "ignore", "inherit"],
     // Sealed: T3's code and the stub it starts get a throwaway HOME and only what node needs.

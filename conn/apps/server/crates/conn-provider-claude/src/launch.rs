@@ -156,6 +156,19 @@ pub(crate) fn parse_compact_window(value: &str) -> Option<u64> {
     ((100_000..=1_000_000).contains(&window) && value == window.to_string()).then_some(window)
 }
 
+pub(super) fn launch_settings(args: &str, cwd: Option<&str>) -> Result<Option<Value>, String> {
+    let flags = launch_args::parse_flags(args);
+    let flag = flags
+        .iter()
+        .find(|(key, _)| key == "settings")
+        .map(|(_, value)| value.as_deref());
+    launch_args::read_settings(flag, cwd)?
+        .map(|s| {
+            serde_json::from_str(&launch_args::Json::Object(s).to_text()).map_err(|e| e.to_string())
+        })
+        .transpose()
+}
+
 /// The window Claude uses for context reporting. Explicitly disabling auto-compaction
 /// suppresses the threshold even when an instance requests a window.
 pub(crate) fn usage_compact_window(
@@ -171,15 +184,7 @@ pub(crate) fn usage_compact_window(
         None,
     );
     let home = config_dir(config, &env);
-    let flags = launch_args::parse_flags(&config.launch_args);
-    let flag = flags
-        .iter()
-        .find(|(key, _)| key == "settings")
-        .map(|(_, value)| value.as_deref());
-    let launch = launch_args::read_settings(flag, cwd)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&launch_args::Json::Object(s).to_text()).ok());
+    let launch = launch_settings(&config.launch_args, cwd).ok().flatten();
     let settings: Vec<Value> = launch
         .into_iter()
         .chain(

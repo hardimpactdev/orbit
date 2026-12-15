@@ -11,10 +11,18 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
-import { t3Root } from "../../../tools/t3.mjs";
+import {
+  t3Root,
+  t3ServerFixtureFile,
+  t3ServerRelativeImport,
+  t3ServerTestkitDir,
+  t3VpBin,
+} from "../../../tools/t3.mjs";
 import { gitEnv, sealedNodeEnv } from "../../../tools/sealed-env.mjs";
 
 const MONOREPO = t3Root();
+const TESTKIT_DIR = t3ServerTestkitDir(MONOREPO);
+const VP_BIN = t3VpBin(MONOREPO);
 const CRATE = NodePath.dirname(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)));
 const FIXTURES = [
   "simple",
@@ -42,13 +50,14 @@ const FIXTURES = [
 
 const TEST_SOURCE = `
 import * as fs from "node:fs";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { materializeReplayTranscriptWorkspace } from "@t3tools/provider-testing/replayTranscript";
-import { CodexOrchestratorReplayHarness } from "../Adapters/CodexAdapterV2.testkit.ts";
-import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
+import { CodexOrchestratorReplayHarness } from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/Adapters/CodexAdapterV2.testkit.ts", MONOREPO)}";
+import * as ProviderAdapterRegistry from "${t3ServerRelativeImport(TESTKIT_DIR, "src/orchestration-v2/ProviderAdapterRegistry.ts", MONOREPO)}";
 import { itRunsReplayFixtures, runReplayFixture } from "./ProviderReplayFixtures.ts";
 
 const OUT = __OUT__;
@@ -101,6 +110,7 @@ describe("conn codex capture", () => {
       materializeWorkspace: (transcript, workspace) =>
         Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
     }).pipe(
+      Effect.provide(NodeCrypto.layer),
       Effect.ensuring(
         Effect.sync(() => fs.writeFileSync(\`\${OUT}/\${input.fixtureName}.json\`, JSON.stringify(log))),
       ),
@@ -111,7 +121,7 @@ describe("conn codex capture", () => {
 
 const names = process.argv.length > 2 ? process.argv.slice(2) : FIXTURES;
 const server = NodePath.join(MONOREPO, "apps/server");
-const testkit = NodePath.join(server, "src/orchestration-v2/testkit");
+const testkit = TESTKIT_DIR;
 const testFile = NodePath.join(testkit, `ConnCodexCapture.${process.pid}.tmp.test.ts`);
 const cleanup = () => NodeFS.rmSync(testFile, { force: true });
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
@@ -131,7 +141,7 @@ const capturedOn = new Date().toISOString().slice(0, 10);
 // Vitest workers do not inherit the environment, so the output folder goes into the source.
 NodeFS.writeFileSync(testFile, TEST_SOURCE.replace("__OUT__", JSON.stringify(out)));
 try {
-  NodeChildProcess.execFileSync("vp", ["test", "run", NodePath.relative(server, testFile)], {
+  NodeChildProcess.execFileSync(process.execPath, [VP_BIN, "test", "run", NodePath.relative(server, testFile)], {
     cwd: server,
     stdio: "inherit",
     // Sealed: T3's code and the stub it starts get a throwaway HOME and only what node needs.
@@ -162,7 +172,7 @@ for (const name of names) {
     `${JSON.stringify(golden, null, 2)}\n`,
   );
   NodeFS.copyFileSync(
-    NodePath.join(testkit, "fixtures", name, "codex_transcript.ndjson"),
+    t3ServerFixtureFile(`${name}/codex_transcript.ndjson`, MONOREPO),
     NodePath.join(CRATE, "testdata/cli", `${name}.ndjson`),
   );
   console.log(`${name}: ${golden.events.length} events`);

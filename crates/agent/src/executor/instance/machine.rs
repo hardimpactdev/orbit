@@ -587,22 +587,44 @@ impl<'a> Container<'a> {
         })
     }
 
+    fn feature_memory(
+        &self,
+        fleet: &NestedFleet,
+        source: &Source,
+    ) -> Result<nested::FeatureMemory, ActionError> {
+        let memory = nested::FeatureMemory::resolve(&self.ctx.roles, fleet)?;
+        if source.replica.is_some() {
+            // A ready generation can outlive a cap change or a change in the Project's request.
+            super::replica::check_memory(&memory, super::host_mem_bytes())?;
+        }
+        Ok(memory)
+    }
+
     /// Before a nested container's first start (or any start while it is stopped): a default's empty inner volume, the
     /// volume attached and the nesting keys. A copy's volume came with [`Machine::make_container`].
     fn prepare_nested(&self) -> Result<(), ActionError> {
         let (Some(fleet), Some(inner)) = (&self.nested, self.inner()) else {
             return Ok(());
         };
-        let stopped =
-            incus::instance(&self.project, &self.name)?.is_some_and(|c| c.status != "Running");
-        if !stopped {
+        let Some(container) = incus::instance(&self.project, &self.name)? else {
+            return Ok(());
+        };
+        let running = container.status == "Running";
+        let memory = match &self.source {
+            Some(src) => self.feature_memory(fleet, src)?.for_start(
+                container.config.get("limits.memory").map(String::as_str),
+                running,
+            )?,
+            None => fleet.memory().to_owned(),
+        };
+        if running {
             return Ok(());
         }
         // A copy's and a staged default's volume came with the container; a default from the image gets an empty one.
         if self.source.is_none() && self.adopt.is_none() {
             inner.ensure_empty(fleet)?;
         }
-        inner.configure(&self.name, fleet)
+        inner.configure(&self.name, fleet, &memory)
     }
 
     fn worktree_state(&self) -> Result<WorktreeState, ActionError> {
@@ -912,8 +934,8 @@ impl Machine for Container<'_> {
             (None, Some(archive)) => {
                 import_seed_archive(self.ctx, &self.project, &self.name, archive)?
             }
-            (None, None) => match (&self.adopt, self.inner()) {
-                (Some(src), Some(inner)) => {
+            (None, None) => match (&self.adopt, self.inner().zip(self.nested.as_ref())) {
+                (Some(src), Some((inner, fleet))) => {
                     let pair = src.newest_pair()?;
                     // The inner half first: the container's copy names the Instance's own volume.
                     inner.copy_from_source(src, &pair)?;
@@ -927,7 +949,7 @@ impl Machine for Container<'_> {
                             instance: &src.instance,
                             snapshot: &pair.snapshot,
                         },
-                        Some(&inner.pool),
+                        Some((&inner.pool, fleet.memory().to_owned())),
                     )?;
                     "adopt"
                 }
@@ -942,14 +964,18 @@ impl Machine for Container<'_> {
             },
             (Some(src), _) => {
                 // The inner half first: the container's copy names the copy's own volume.
-                let inner = self.inner();
-                if let Some(inner) = &inner {
+                let inner = self.inner().zip(self.nested.as_ref());
+                let limits = if let Some((inner, fleet)) = &inner {
+                    let memory = self.feature_memory(fleet, src)?;
                     if let Some(replica) = &src.replica {
                         inner.copy_snapshot(&replica.volume(), &src.snapshot)?;
                     } else {
                         inner.copy_from(src.instance_id, &src.snapshot)?;
                     }
-                }
+                    Some((inner.pool.as_str(), memory.limit))
+                } else {
+                    None
+                };
                 copy_seed(
                     &self.ctx.roles,
                     &self.project,
@@ -960,7 +986,7 @@ impl Machine for Container<'_> {
                         instance: &src.container(),
                         snapshot: &src.snapshot,
                     },
-                    inner.as_ref().map(|i| i.pool.as_str()),
+                    limits,
                 )?;
                 "seed"
             }

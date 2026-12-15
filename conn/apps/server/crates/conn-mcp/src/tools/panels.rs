@@ -50,6 +50,7 @@ pub(super) async fn open(cx: &Cx<'_>, args: &Args) -> ToolResult {
         _ => return Err(super::internal("Unknown panel kind")),
     };
     if browser && (args.contains_key("url") || args.contains_key("tabId")) {
+        cx.require_preview()?;
         return browser_tab(cx, broker, caller, args).await;
     }
     let request = AgentPanelRequest {

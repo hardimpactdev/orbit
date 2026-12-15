@@ -46,6 +46,11 @@ impl conn_engine::EngineHost for CredentialHost {
         let entry = self.0.get()?.issue_thread_credential(request(&session));
         Some(AgentTools {
             servers: vec![conn_provider::McpServer {
+                desktop: if session.subagent {
+                    conn_provider::DesktopAccess::Unavailable
+                } else {
+                    conn_provider::DesktopAccess::WithBrowser
+                },
                 device_tools: !session.subagent,
                 name: conn_mcp::SERVER_NAME.to_owned(),
                 url: entry.url,
@@ -414,4 +419,201 @@ async fn a_handoff_on_a_shared_codex_process_keeps_and_reuses_the_credential() {
     .await;
     assert!(agent(&second).is_some());
     engine.shutdown().await;
+}
+
+#[derive(Clone, Copy)]
+enum Role {
+    Main,
+    LinkedMain,
+    LocalChild,
+    LinkedChild,
+}
+
+/// Drive the real engine, Host and provider through credential issuance to the stub's
+/// turn/start. A link alone is not a delegation.
+async fn codex_context(role: Role, mut settings: Value) -> Value {
+    use conn_server::{
+        environment::Environment,
+        host::{EngineHooks, Host},
+        methods::{Deps, terminal, vcs::VcsShared},
+        routes::mcp,
+    };
+
+    let dir = std::env::temp_dir().join(format!("conn-context-{}", conn_support::uuid_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = DirGuard(dir.clone());
+    let script = dir.join("codex");
+    conn_support::test_util::executable(&script, APP_SERVER).unwrap();
+    let log = dir.join("codex.stdin");
+    let environment =
+        Arc::new(Environment::load(&dir, None, dir.clone(), Default::default()).unwrap());
+    let root = dir.to_string_lossy().into_owned();
+    let project = SqliteEngine::project_id_for(&root);
+    if let Some(overrides) = settings.as_object_mut().unwrap().remove("project") {
+        settings["projectSettingsOverrides"] = json!({ (project.clone()): overrides });
+    }
+    environment.settings.update(settings, None).unwrap();
+    let host = Arc::new(Host::new(
+        environment.clone(),
+        None,
+        VcsShared::default(),
+        terminal::manager(Some(&environment)),
+    ));
+    let mut config = EngineConfig::new(dir.join("engine.sqlite"));
+    config.projects = vec![ProjectConfig {
+        title: "Project".into(),
+        workspace_root: root,
+    }];
+    config.providers = vec![Arc::new(CodexProvider::new(
+        "codex".into(),
+        CodexConfig {
+            binary: script,
+            home_path: Some(dir.clone()),
+            status_probe: false,
+            ..CodexConfig::default()
+        },
+    ))];
+    config.host = Some(host.clone());
+    let engine = Arc::new(SqliteEngine::open(config).unwrap());
+    let deps = Deps {
+        environment: Some(environment),
+        engine: Some(engine.clone()),
+        ..Deps::default()
+    };
+    host.attach(EngineHooks {
+        mcp: Some(mcp::service(&deps, "127.0.0.1:9".parse().unwrap()).unwrap()),
+        ..EngineHooks::default()
+    })
+    .unwrap();
+
+    let model = json!({"instanceId":"codex","model":"gpt-6-luna"});
+    let mut launch = json!({
+        "commandId":"launch", "threadId":"t1", "projectId":project, "title":"Main",
+        "modelSelection":model, "runtimeMode":"full-access", "interactionMode":"default",
+        "workspaceStrategy":{"type":"root"},
+        "initialMessage":{"messageId":"m1","text":"hang","attachments":[]}
+    });
+    if matches!(role, Role::LinkedMain | Role::LinkedChild) {
+        launch["linkOrigin"] = json!({"sessionId":"link","label":"Other","access":"full-access"});
+    }
+    if matches!(role, Role::LinkedChild) {
+        launch["delegatedFrom"] =
+            json!({"environmentId":"other","threadId":"parent","title":"Parent"});
+    }
+    let turn = |index| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|frame| frame["method"] == "turn/start")
+            .nth(index)
+            .map(|frame| frame["params"]["additionalContext"].clone())
+    };
+    engine.launch_thread(launch).await.unwrap();
+    until("initial turn", || turn(0).is_some()).await;
+    let context = if matches!(role, Role::LocalChild) {
+        engine
+            .dispatch(
+                from_json(json!({
+                    "type":"delegated_task.request", "commandId":"d1", "parentThreadId":"t1",
+                    "parentRunId":"run:t1:1", "parentNodeId":"node:run:t1:1:root",
+                    "task":"hang", "title":"Child", "modelSelection":model,
+                    "runtimeMode":"full-access", "interactionMode":"default",
+                    "createdBy":"agent", "creationSource":"mcp"
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        until("local child turn", || turn(1).is_some()).await;
+        turn(1).unwrap()
+    } else {
+        turn(0).unwrap()
+    };
+    engine.shutdown().await;
+    context
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn codex_main_uses_effective_browser_and_device_settings() {
+    for (role, settings, browser, device) in [
+        (Role::Main, json!({}), true, false),
+        (
+            Role::Main,
+            json!({"enableAgentBrowserAccess":false}),
+            false,
+            false,
+        ),
+        (
+            Role::LinkedMain,
+            json!({
+                "enableAgentBrowserAccess": false,
+                "project": {"enableAgentBrowserAccess": true},
+                "enableDeviceSupport": true,
+                "enableAgentDeviceAccess": true
+            }),
+            true,
+            true,
+        ),
+        (
+            Role::Main,
+            json!({
+                "enableAgentBrowserAccess": true,
+                "project": {"enableAgentBrowserAccess": false},
+                "enableDeviceSupport": true,
+                "enableAgentDeviceAccess": true
+            }),
+            false,
+            true,
+        ),
+    ] {
+        let context = codex_context(role, settings.clone()).await;
+        let visuals = context["conn_orchestration_03"]["value"].as_str().unwrap();
+        let tools = context["conn_tools"]["value"].as_str().unwrap_or_default();
+        assert_eq!(tools.contains("preview_run"), browser, "tools {settings}");
+        assert_eq!(
+            visuals.contains("preview_run"),
+            browser,
+            "visuals {settings}"
+        );
+        assert_eq!(tools.contains("device_open"), device, "{settings}");
+        if !browser {
+            assert!(!context.to_string().contains("preview_"), "{settings}");
+            assert!(!tools.contains("## Conn browser"), "{settings}");
+        }
+        assert!(visuals.contains("html_preview") && visuals.contains("html_render"));
+        assert!(
+            context["conn_orchestration_02"]["value"]
+                .as_str()
+                .unwrap()
+                .contains("request_secret")
+        );
+    }
+}
+
+async fn check_child_context(role: Role) {
+    let settings = json!({
+        "enableAgentBrowserAccess": true,
+        "enableDeviceSupport": true,
+        "enableAgentDeviceAccess": true
+    });
+    let context = codex_context(role, settings).await;
+    let text = context.to_string();
+    for tool in ["preview_", "device_", "request_secret", "html_render"] {
+        assert!(!text.contains(tool), "child was told to use {tool}");
+    }
+    assert!(context.get("conn_tools").is_none());
+    assert!(text.contains("html_preview"));
+    assert!(text.to_lowercase().contains("ask your parent"));
+    assert!(text.contains("schedule_task"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn codex_local_child_keeps_headless_tools_and_asks_parent_for_desktop() {
+    check_child_context(Role::LocalChild).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn codex_linked_child_keeps_headless_tools_and_asks_parent_for_desktop() {
+    check_child_context(Role::LinkedChild).await;
 }
