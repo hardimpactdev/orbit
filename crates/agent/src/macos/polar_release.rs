@@ -28,12 +28,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::os::unix::fs::{
     DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -121,6 +121,8 @@ const BUNDLE_NAME: &str = "Conn.app";
 const EXECUTABLE_NAME: &str = "Conn";
 const MAIN_EXEC_REL: &str = "Conn";
 const INFO_PLIST_REL: &str = "Info.plist";
+const POLAR_CLONE_PREFIX: &str = "orbit-polar-";
+const MAX_CLONE_NAME_LEN: usize = 64;
 
 /// Process-wide non-blocking lock: at most one `macos.polar_release` order runs on `nick` at once.
 static POLAR_LOCK: Mutex<()> = Mutex::new(());
@@ -383,6 +385,8 @@ struct PolarLedger {
     schema: u32,
     high_water_build: u64,
     #[serde(default)]
+    active_clone: Option<OwnedCloneRecord>,
+    #[serde(default)]
     releases: BTreeMap<String, ReleaseRecord>,
 }
 
@@ -391,8 +395,86 @@ impl Default for PolarLedger {
         Self {
             schema: LEDGER_SCHEMA_VERSION,
             high_water_build: POLAR_BASELINE_BUILD_NUMBER,
+            active_clone: None,
             releases: BTreeMap::new(),
         }
+    }
+}
+
+/// Persisted ownership record written atomically BEFORE any VMPal clone mutation so abrupt
+/// termination (SIGKILL, crash, or host reboot) can reconcile ONLY the exact proven owned clone
+/// without ever deleting by name prefix or touching template/unrelated VMs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OwnedCloneRecord {
+    clone_name: String,
+    template_vm: String,
+    release_id: String,
+    source_commit: String,
+    build_number: u64,
+    prepare_step: u64,
+    phase: CloneLifecyclePhase,
+    owner_pid: u32,
+    recorded_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CloneLifecyclePhase {
+    /// Persisted immediately before `vmpal clone`.
+    Cloning,
+    /// `vmpal clone` succeeded; `vmpal start` is starting.
+    Starting,
+    /// `vmpal start` succeeded; guest build is active.
+    Running,
+}
+
+fn canonical_polar_clone_name(source_commit: &str, build_number: u64, prepare_step: u64) -> String {
+    format!(
+        "{POLAR_CLONE_PREFIX}{}-{build_number}-s{prepare_step}",
+        &source_commit[..8]
+    )
+}
+
+impl OwnedCloneRecord {
+    fn validate(&self) -> Result<(), &'static str> {
+        if !is_valid_release_id(&self.release_id) {
+            return Err("owned Polar clone record has invalid release_id");
+        }
+        if self.source_commit.len() != 40
+            || !self
+                .source_commit
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err("owned Polar clone record has invalid source_commit");
+        }
+        if self.release_id != format!("polar-{}", self.source_commit) {
+            return Err("owned Polar clone record release_id disagrees with source_commit");
+        }
+        if self.build_number <= POLAR_BASELINE_BUILD_NUMBER {
+            return Err("owned Polar clone record has invalid build_number");
+        }
+        if self.prepare_step == 0 {
+            return Err("owned Polar clone record has invalid prepare_step");
+        }
+        if self.template_vm != POLAR_TEMPLATE_VM {
+            return Err("owned Polar clone record template_vm does not match nick-vm");
+        }
+        if self.clone_name == POLAR_TEMPLATE_VM {
+            return Err("owned Polar clone record must never target template VM nick-vm");
+        }
+        let expected =
+            canonical_polar_clone_name(&self.source_commit, self.build_number, self.prepare_step);
+        if self.clone_name != expected
+            || self.clone_name.len() > MAX_CLONE_NAME_LEN
+            || !self
+                .clone_name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err("owned Polar clone record clone_name does not match canonical identity");
+        }
+        Ok(())
     }
 }
 
@@ -403,6 +485,8 @@ struct ReleaseRecord {
     ci_run_id: u64,
     ci_run_attempt: u32,
     build_number: u64,
+    #[serde(default)]
+    prepare_step: u64,
     #[serde(default)]
     prepared: Option<PreparedRecord>,
     #[serde(default)]
@@ -442,12 +526,28 @@ enum DeliveryState {
     },
 }
 
+/// Cross-process non-blocking kernel `flock` guard proving no other active Polar worker process
+/// owns `<state_dir>/polar-release/` (released automatically by the OS kernel on crash/SIGKILL).
+struct PolarOwnerLock {
+    _file: fs::File,
+}
+
+/// Zero-cost witness proving both the in-process [`POLAR_LOCK`] and the cross-process kernel
+/// [`PolarOwnerLock`] are held, so no other active Polar owner exists during reconciliation or
+/// VM mutation.
+#[derive(Clone, Copy)]
+struct PolarOwnershipProof<'a> {
+    _polar: &'a MutexGuard<'static, ()>,
+    _owner: &'a PolarOwnerLock,
+}
+
 /// Private root-owned storage under `<state_dir>/polar-release/` holding the monotonic build
-/// ledger and immutable per-release `unsigned.zip` + `evidence.json`.
+/// ledger, cross-process owner lock, and immutable per-release `unsigned.zip` + `evidence.json`.
 struct PolarStore {
     root: PathBuf,
     releases_dir: PathBuf,
     ledger_path: PathBuf,
+    owner_lock_path: PathBuf,
 }
 
 impl PolarStore {
@@ -455,13 +555,67 @@ impl PolarStore {
         let root = state_dir.join("polar-release");
         let releases_dir = root.join("releases");
         let ledger_path = root.join("ledger.json");
+        let owner_lock_path = root.join("owner.lock");
         ensure_private_dir(&root, error_code::PREPARE_FAILED)?;
         ensure_private_dir(&releases_dir, error_code::PREPARE_FAILED)?;
         Ok(Self {
             root,
             releases_dir,
             ledger_path,
+            owner_lock_path,
         })
+    }
+
+    /// Acquires a non-blocking exclusive kernel `flock(2)` on `<state_dir>/polar-release/owner.lock`.
+    /// Returns transient [`error_code::BUSY`] if another active process holds the lock.
+    fn try_acquire_owner_lock(&self) -> Result<PolarOwnerLock, ActionError> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&self.owner_lock_path)
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::PREPARE_FAILED,
+                    "failed to open private polar owner lock file",
+                )
+            })?;
+        let meta = file.metadata().map_err(|_| {
+            ActionError::coded(
+                error_code::PREPARE_FAILED,
+                "failed to stat polar owner lock file",
+            )
+        })?;
+        if !meta.file_type().is_file() || meta.nlink() != 1 {
+            return Err(ActionError::coded(
+                error_code::PREPARE_FAILED,
+                "refused unsafe polar owner lock file",
+            ));
+        }
+        app_sign::fchmod_fd(file.as_fd(), 0o600).map_err(|_| {
+            ActionError::coded(
+                error_code::PREPARE_FAILED,
+                "failed to lock down polar owner lock file",
+            )
+        })?;
+        // SAFETY: `file` is a valid open file descriptor owned by this function.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(ActionError::coded(
+                    error_code::BUSY,
+                    "another active macos.polar_release owner holds the host lock on nick",
+                ));
+            }
+            return Err(ActionError::coded(
+                error_code::PREPARE_FAILED,
+                "failed to acquire host Polar ownership lock",
+            ));
+        }
+        Ok(PolarOwnerLock { _file: file })
     }
 
     fn load_ledger(&self, err_code: &'static str) -> Result<PolarLedger, ActionError> {
@@ -1062,14 +1216,16 @@ fn stage_pinned_git_archives(
 
 struct DisposableCloneGuard<'a> {
     vmpal: &'a dyn VmpalHost,
+    store: &'a PolarStore,
     clone_name: String,
     cleaned: bool,
 }
 
 impl<'a> DisposableCloneGuard<'a> {
-    fn new(vmpal: &'a dyn VmpalHost, clone_name: String) -> Self {
+    fn new(vmpal: &'a dyn VmpalHost, store: &'a PolarStore, clone_name: String) -> Self {
         Self {
             vmpal,
+            store,
             clone_name,
             cleaned: false,
         }
@@ -1079,27 +1235,73 @@ impl<'a> DisposableCloneGuard<'a> {
         if self.cleaned {
             return Ok(());
         }
-        let _lock = vmpal::exclusive_lock();
-        let out = self.vmpal.run(&VmpalCommand::Delete {
+        let vm_lock = vmpal::exclusive_lock();
+        self.delete_locked(&vm_lock)
+    }
+
+    /// Deletes the owned disposable clone while the caller already holds [`vmpal::exclusive_lock`],
+    /// avoiding self-deadlock on rollback paths and clearing the persisted ownership record ONLY
+    /// after deletion (or confirmed absence) succeeds.
+    fn delete_locked(&mut self, _vm_lock: &MutexGuard<'static, ()>) -> Result<(), String> {
+        if self.cleaned {
+            return Ok(());
+        }
+        let del_res = self.vmpal.run(&VmpalCommand::Delete {
             name: self.clone_name.clone(),
-        })?;
-        if out.success {
+        });
+        let deleted = match &del_res {
+            Ok(out) if out.success => true,
+            _ => {
+                // Confirm via bounded `list --json` whether the clone is already absent.
+                self.vmpal
+                    .run(&VmpalCommand::List)
+                    .ok()
+                    .filter(|o| o.success)
+                    .and_then(|o| parse_list(&o.stdout).ok())
+                    .is_some_and(|vms| !vms.iter().any(|vm| vm.name == self.clone_name))
+            }
+        };
+        if deleted {
             self.cleaned = true;
+            self.clear_ownership_record();
             Ok(())
         } else {
-            // Confirm via `list --json` whether the clone is already gone.
-            if let Ok(list_out) = self.vmpal.run(&VmpalCommand::List)
-                && list_out.success
-                && let Ok(vms) = parse_list(&list_out.stdout)
-                && !vms.iter().any(|vm| vm.name == self.clone_name)
-            {
-                self.cleaned = true;
-                return Ok(());
-            }
+            let detail = match del_res {
+                Ok(out) => format!("exit {:?}", out.code),
+                Err(err) => err,
+            };
             Err(format!(
-                "vmpal delete {} failed (exit {:?})",
-                self.clone_name, out.code
+                "vmpal delete {} failed ({detail})",
+                self.clone_name
             ))
+        }
+    }
+
+    fn clear_ownership_record(&self) {
+        match self.store.load_ledger(error_code::PREPARE_FAILED) {
+            Ok(mut ledger) => {
+                if ledger
+                    .active_clone
+                    .as_ref()
+                    .is_some_and(|owned| owned.clone_name == self.clone_name)
+                {
+                    ledger.active_clone = None;
+                    if let Err(err) = self.store.save_ledger(&ledger, error_code::PREPARE_FAILED) {
+                        tracing::warn!(
+                            clone = %self.clone_name,
+                            err = %err.message(),
+                            "failed to clear persisted Polar clone ownership record after deletion"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    clone = %self.clone_name,
+                    err = %err.message(),
+                    "failed to reload Polar ledger when clearing clone ownership record"
+                );
+            }
         }
     }
 }
@@ -1118,17 +1320,154 @@ impl Drop for DisposableCloneGuard<'_> {
     }
 }
 
-/// Clones stopped `nick-vm` into a disposable headless clone under VMPal's shared mutex and
-/// Apple's max-2 running VM limit (no SSH, no model credentials, no port forwards).
-fn boot_disposable_polar_clone<'a>(
-    vmpal: &'a dyn VmpalHost,
-    clone_name: &str,
-) -> Result<DisposableCloneGuard<'a>, ActionError> {
+/// Reconciles at most one previously persisted owned disposable clone left behind by an abrupt
+/// daemon termination (after `clone`, during `start`, or while `running`).
+///
+/// Requires [`PolarOwnershipProof`] (both `POLAR_LOCK` and cross-process kernel `owner.lock` held),
+/// acquires `vmpal::exclusive_lock()`, validates the exact canonical identity and `nick-vm`
+/// template in the ownership record, verifies `nick-vm` is present in VMPal and never targeted,
+/// and deletes ONLY the exact proven owned clone via bounded VMPal commands. Never deletes on
+/// mere name prefix; clears `ledger.active_clone` ONLY after confirmed removal or absence.
+fn reconcile_owned_orphan_clone(
+    _ownership: PolarOwnershipProof<'_>,
+    controls: &RunControls,
+    store: &PolarStore,
+    vmpal: &dyn VmpalHost,
+    ledger: &mut PolarLedger,
+) -> Result<(), ActionError> {
+    let Some(owned) = ledger.active_clone.clone() else {
+        return Ok(());
+    };
+    check_not_fenced(controls)?;
+
+    owned
+        .validate()
+        .map_err(|reason| ActionError::coded(error_code::PREPARE_FAILED, reason))?;
+
     let _vm_lock = vmpal::exclusive_lock();
 
-    let list_out = vmpal
-        .run(&VmpalCommand::List)
-        .map_err(|_| ActionError::coded(error_code::UNAVAILABLE, "vmpal list failed"))?;
+    let list_out = vmpal.run(&VmpalCommand::List).map_err(|err| {
+        if err == "cancelled" {
+            orbit_proto::rpc::cancelled()
+        } else {
+            ActionError::coded(
+                error_code::UNAVAILABLE,
+                "vmpal list failed while reconciling owned Polar clone",
+            )
+        }
+    })?;
+    if !list_out.success {
+        return Err(ActionError::coded(
+            error_code::UNAVAILABLE,
+            "vmpal list returned non-zero status while reconciling owned Polar clone",
+        ));
+    }
+    let vms = parse_list(&list_out.stdout).map_err(|_| {
+        ActionError::coded(
+            error_code::UNAVAILABLE,
+            "vmpal list output could not be parsed while reconciling owned Polar clone",
+        )
+    })?;
+
+    if !vms.iter().any(|vm| vm.name == POLAR_TEMPLATE_VM) {
+        return Err(ActionError::coded(
+            error_code::UNAVAILABLE,
+            format!(
+                "template VM {POLAR_TEMPLATE_VM} is missing from VMPal; refusing orphan reconciliation"
+            ),
+        ));
+    }
+
+    if let Some(found) = vms.iter().find(|vm| vm.name == owned.clone_name) {
+        debug_assert_ne!(found.name, POLAR_TEMPLATE_VM);
+        let del_out = vmpal
+            .run(&VmpalCommand::Delete {
+                name: found.name.clone(),
+            })
+            .map_err(|err| {
+                if err == "cancelled" {
+                    orbit_proto::rpc::cancelled()
+                } else {
+                    ActionError::coded(
+                        error_code::PREPARE_FAILED,
+                        "vmpal delete failed while reconciling owned Polar clone",
+                    )
+                }
+            })?;
+        if !del_out.success {
+            let still_present = vmpal
+                .run(&VmpalCommand::List)
+                .ok()
+                .filter(|o| o.success)
+                .and_then(|o| parse_list(&o.stdout).ok())
+                .is_none_or(|after| after.iter().any(|vm| vm.name == owned.clone_name));
+            if still_present {
+                return Err(ActionError::coded(
+                    error_code::PREPARE_FAILED,
+                    "could not delete orphaned owned Polar clone",
+                ));
+            }
+        }
+    }
+
+    ledger.active_clone = None;
+    store.save_ledger(ledger, error_code::PREPARE_FAILED)?;
+    Ok(())
+}
+
+/// Clones stopped `nick-vm` into a disposable headless clone under VMPal's shared mutex and
+/// Apple's max-2 running VM limit (no SSH, no model credentials, no port forwards).
+///
+/// Persists the exact [`OwnedCloneRecord`] in `ledger.active_clone` atomically BEFORE issuing
+/// `VmpalCommand::Clone`, updates it to `Starting` BEFORE `VmpalCommand::Start` and `Running`
+/// after `Start`, and never deletes any unowned VM.
+#[allow(clippy::too_many_arguments)]
+fn boot_disposable_polar_clone<'a>(
+    _ownership: PolarOwnershipProof<'_>,
+    controls: &RunControls,
+    store: &'a PolarStore,
+    vmpal: &'a dyn VmpalHost,
+    ledger: &mut PolarLedger,
+    release_id: &str,
+    source_commit: &str,
+    build_number: u64,
+    prepare_step: u64,
+    clone_name: &str,
+) -> Result<DisposableCloneGuard<'a>, ActionError> {
+    check_not_fenced(controls)?;
+    if ledger.active_clone.is_some() {
+        return Err(ActionError::coded(
+            error_code::PREPARE_FAILED,
+            "an unresolved owned Polar clone record is still present before clone",
+        ));
+    }
+    let owned = OwnedCloneRecord {
+        clone_name: clone_name.to_owned(),
+        template_vm: POLAR_TEMPLATE_VM.to_owned(),
+        release_id: release_id.to_owned(),
+        source_commit: source_commit.to_owned(),
+        build_number,
+        prepare_step,
+        phase: CloneLifecyclePhase::Cloning,
+        owner_pid: std::process::id(),
+        recorded_at: Utc::now(),
+    };
+    owned
+        .validate()
+        .map_err(|reason| ActionError::coded(error_code::PREPARE_FAILED, reason))?;
+
+    // Declare `guard` BEFORE `vm_lock` so Rust's reverse drop order ALWAYS releases `vm_lock`
+    // before `DisposableCloneGuard::drop` could ever run.
+    let mut guard: Option<DisposableCloneGuard<'a>> = None;
+    let vm_lock = vmpal::exclusive_lock();
+
+    let list_out = vmpal.run(&VmpalCommand::List).map_err(|err| {
+        if err == "cancelled" {
+            orbit_proto::rpc::cancelled()
+        } else {
+            ActionError::coded(error_code::UNAVAILABLE, "vmpal list failed")
+        }
+    })?;
     if !list_out.success {
         return Err(ActionError::coded(
             error_code::UNAVAILABLE,
@@ -1142,14 +1481,14 @@ fn boot_disposable_polar_clone<'a>(
         )
     })?;
 
-    // 1. Refuse if another owned disposable Polar build clone is already running.
+    // 1. Refuse (without deleting!) if an unowned running `orbit-polar-*` VM exists.
     if vms
         .iter()
-        .any(|vm| vm.name.starts_with("orbit-polar-") && vm.is_running())
+        .any(|vm| vm.name.starts_with(POLAR_CLONE_PREFIX) && vm.is_running())
     {
         return Err(ActionError::coded(
             error_code::BUSY,
-            "another disposable Polar build clone is already running on nick",
+            "an unowned Polar VM is already running on nick; refusing to delete or collide",
         ));
     }
 
@@ -1176,50 +1515,92 @@ fn boot_disposable_polar_clone<'a>(
         ));
     }
 
-    // 4. Clean any leftover stopped clone with the exact same name before cloning.
+    // 4. Refuse (without deleting!) if any unowned VM already occupies this exact unique name.
     if vms.iter().any(|vm| vm.name == clone_name) {
-        let del = vmpal
-            .run(&VmpalCommand::Delete {
-                name: clone_name.to_owned(),
-            })
-            .map_err(|_| {
-                ActionError::coded(
-                    error_code::PREPARE_FAILED,
-                    "failed to remove stale stopped Polar clone",
-                )
-            })?;
-        if !del.success {
-            return Err(ActionError::coded(
-                error_code::PREPARE_FAILED,
-                "could not remove stale stopped Polar clone",
-            ));
-        }
-    }
-
-    // 5. Clone stopped `nick-vm`.
-    let clone_out = vmpal
-        .run(&VmpalCommand::Clone {
-            template: POLAR_TEMPLATE_VM.to_owned(),
-            clone: clone_name.to_owned(),
-        })
-        .map_err(|_| ActionError::coded(error_code::PREPARE_FAILED, "vmpal clone failed"))?;
-    if !clone_out.success {
         return Err(ActionError::coded(
             error_code::PREPARE_FAILED,
-            "vmpal clone nick-vm returned non-zero status",
+            "refusing to overwrite or delete unowned VM occupying Polar clone name",
         ));
     }
 
-    // Arm RAII delete guard immediately after clone creation so every failure path tears down.
-    let guard = DisposableCloneGuard::new(vmpal, clone_name.to_owned());
+    // 5. Persist exact ownership record BEFORE issuing `vmpal clone`.
+    ledger.active_clone = Some(owned);
+    store.save_ledger(ledger, error_code::PREPARE_FAILED)?;
+    guard.replace(DisposableCloneGuard::new(
+        vmpal,
+        store,
+        clone_name.to_owned(),
+    ));
 
-    // 6. Start headless (`--background --wait`), without any SSH, model files, or port forward.
-    let start_out = vmpal
-        .run(&VmpalCommand::Start {
-            name: clone_name.to_owned(),
-        })
-        .map_err(|_| ActionError::coded(error_code::PREPARE_FAILED, "vmpal start failed"))?;
+    // 6. Clone stopped `nick-vm`.
+    let clone_out = match vmpal.run(&VmpalCommand::Clone {
+        template: POLAR_TEMPLATE_VM.to_owned(),
+        clone: clone_name.to_owned(),
+    }) {
+        Ok(out) if out.success => out,
+        Ok(_) => {
+            if let Some(g) = guard.as_mut()
+                && g.delete_locked(&vm_lock).is_ok()
+            {
+                ledger.active_clone = None;
+            }
+            return Err(ActionError::coded(
+                error_code::PREPARE_FAILED,
+                "vmpal clone nick-vm returned non-zero status",
+            ));
+        }
+        Err(err) => {
+            if let Some(g) = guard.as_mut()
+                && g.delete_locked(&vm_lock).is_ok()
+            {
+                ledger.active_clone = None;
+            }
+            return Err(if err == "cancelled" {
+                orbit_proto::rpc::cancelled()
+            } else {
+                ActionError::coded(error_code::PREPARE_FAILED, "vmpal clone failed")
+            });
+        }
+    };
+    let _ = clone_out;
+
+    // 7. Persist `Starting` transition BEFORE `vmpal start`.
+    if let Some(rec) = ledger.active_clone.as_mut() {
+        rec.phase = CloneLifecyclePhase::Starting;
+    }
+    if let Err(err) = store.save_ledger(ledger, error_code::PREPARE_FAILED) {
+        if let Some(g) = guard.as_mut()
+            && g.delete_locked(&vm_lock).is_ok()
+        {
+            ledger.active_clone = None;
+        }
+        return Err(err);
+    }
+
+    // 8. Start headless (`--background --wait`), without any SSH, model files, or port forward.
+    let start_out = match vmpal.run(&VmpalCommand::Start {
+        name: clone_name.to_owned(),
+    }) {
+        Ok(out) => out,
+        Err(err) => {
+            if let Some(g) = guard.as_mut()
+                && g.delete_locked(&vm_lock).is_ok()
+            {
+                ledger.active_clone = None;
+            }
+            return Err(if err == "cancelled" {
+                orbit_proto::rpc::cancelled()
+            } else {
+                ActionError::coded(error_code::PREPARE_FAILED, "vmpal start failed")
+            });
+        }
+    };
     if !start_out.success {
+        if let Some(g) = guard.as_mut()
+            && g.delete_locked(&vm_lock).is_ok()
+        {
+            ledger.active_clone = None;
+        }
         if is_vm_limit_error(&start_out.stdout, &start_out.stderr) {
             return Err(ActionError::coded(
                 error_code::UNAVAILABLE,
@@ -1232,7 +1613,21 @@ fn boot_disposable_polar_clone<'a>(
         ));
     }
 
-    Ok(guard)
+    // 9. Persist `Running` transition after `vmpal start` succeeds.
+    if let Some(rec) = ledger.active_clone.as_mut() {
+        rec.phase = CloneLifecyclePhase::Running;
+    }
+    if let Err(err) = store.save_ledger(ledger, error_code::PREPARE_FAILED) {
+        if let Some(g) = guard.as_mut()
+            && g.delete_locked(&vm_lock).is_ok()
+        {
+            ledger.active_clone = None;
+        }
+        return Err(err);
+    }
+
+    drop(vm_lock);
+    Ok(guard.expect("disposable clone guard armed before clone"))
 }
 
 // ---- Host inspection of unsigned iOS `Conn.app.zip` & evidence assembly -----
@@ -1877,6 +2272,11 @@ fn run_with_controls_inner(
     verify_physical_nick(tools)?;
 
     let store = PolarStore::open(state_dir)?;
+    let owner_lock = store.try_acquire_owner_lock()?;
+    let ownership = PolarOwnershipProof {
+        _polar: &_polar_guard,
+        _owner: &owner_lock,
+    };
 
     match order {
         PolarOrder::Prepare {
@@ -1885,6 +2285,7 @@ fn run_with_controls_inner(
             ci_run_id,
             ci_run_attempt,
         } => run_prepare(
+            ownership,
             tools,
             &scratch,
             &store,
@@ -1919,6 +2320,7 @@ fn run_with_controls_inner(
 
 #[allow(clippy::too_many_arguments)]
 fn run_prepare(
+    ownership: PolarOwnershipProof<'_>,
     tools: ToolContext<'_>,
     scratch: &SigningScratch,
     store: &PolarStore,
@@ -1928,11 +2330,16 @@ fn run_prepare(
     ci_run_id: u64,
     ci_run_attempt: u32,
 ) -> Result<Value, ActionError> {
-    // 1. Stage embedded trusted ios_release.py and query live Polar installed version/build +
+    // 1. Load ledger and reconcile any proven owned orphaned clone from an abrupt prior crash
+    //    (holding POLAR_LOCK + kernel owner.lock + vmpal::exclusive_lock) BEFORE checking VM
+    //    capacity or booting a new clone.
+    let mut ledger = store.load_ledger(error_code::PREPARE_FAILED)?;
+    reconcile_owned_orphan_clone(ownership, tools.controls, store, vmpal, &mut ledger)?;
+
+    // 2. Stage embedded trusted ios_release.py and query live Polar installed version/build +
     //    signing ledger high-water BEFORE allocating a build number.
     let ios_script = stage_embedded_ios_release_py(scratch, error_code::PREPARE_FAILED)?;
     let status = run_ios_release_status(tools, &ios_script)?;
-    let mut ledger = store.load_ledger(error_code::PREPARE_FAILED)?;
 
     let status_floor = POLAR_BASELINE_BUILD_NUMBER
         .max(status.installed_build)
@@ -1941,7 +2348,24 @@ fn run_prepare(
         .max(status.last_good_signed_build.unwrap_or(0))
         .max(status.pending_install_build.unwrap_or(0));
 
-    // 2. Safe idempotent replay: if this exact prepared run already succeeded and retained files
+    // 3. Preserve delivery ambiguity & completion guards: never overwrite an InProgress or
+    //    Completed delivery record for this release_id.
+    if let Some(existing) = ledger.releases.get(&release_id) {
+        if matches!(existing.delivery, DeliveryState::InProgress { .. }) {
+            return Err(ActionError::coded(
+                error_code::DELIVER_FAILED,
+                "prior Polar delivery for this release_id is in an ambiguous in-progress state; refusing to overwrite or re-prepare",
+            ));
+        }
+        if matches!(existing.delivery, DeliveryState::Completed { .. }) {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "Polar release for this release_id is already completed; refusing to overwrite delivery record",
+            ));
+        }
+    }
+
+    // 4. Safe idempotent replay: if this exact prepared run already succeeded and retained files
     //    re-hash cleanly and build_number still strictly exceeds installed Polar + baseline +
     //    signing ledger high-water, return the exact receipt without burning a build number or
     //    booting a VM.
@@ -1988,21 +2412,38 @@ fn run_prepare(
         });
     }
 
-    // 3. Allocate and persist strictly monotonic build number (> installed Polar, > 144, > high-water).
+    // 5. Allocate and persist strictly monotonic build number (> installed Polar, > 144, > high-water),
+    //    reusing an interrupted prepare's build_number under a new numbered step without burning
+    //    build allocations.
     let floor = status_floor.max(ledger.high_water_build);
 
-    let build_number = match ledger.releases.get(&release_id) {
+    let (build_number, prepare_step) = match ledger.releases.get(&release_id) {
         Some(existing)
             if existing.source_commit == source_commit
                 && existing.prepared.is_none()
                 && matches!(existing.delivery, DeliveryState::NotStarted)
                 && existing.build_number > status_floor =>
         {
-            existing.build_number
+            let next_step = existing.prepare_step.checked_add(1).ok_or_else(|| {
+                ActionError::coded(error_code::PREPARE_FAILED, "prepare step overflow")
+            })?;
+            (existing.build_number, next_step.max(1))
         }
-        _ => floor.checked_add(1).ok_or_else(|| {
-            ActionError::coded(error_code::PREPARE_FAILED, "build number overflow")
-        })?,
+        Some(existing) => {
+            let next_build = floor.checked_add(1).ok_or_else(|| {
+                ActionError::coded(error_code::PREPARE_FAILED, "build number overflow")
+            })?;
+            let next_step = existing.prepare_step.checked_add(1).ok_or_else(|| {
+                ActionError::coded(error_code::PREPARE_FAILED, "prepare step overflow")
+            })?;
+            (next_build, next_step.max(1))
+        }
+        None => {
+            let next_build = floor.checked_add(1).ok_or_else(|| {
+                ActionError::coded(error_code::PREPARE_FAILED, "build number overflow")
+            })?;
+            (next_build, 1)
+        }
     };
     if build_number > ledger.high_water_build {
         ledger.high_water_build = build_number;
@@ -2015,13 +2456,14 @@ fn run_prepare(
             ci_run_id,
             ci_run_attempt,
             build_number,
+            prepare_step,
             prepared: None,
             delivery: DeliveryState::NotStarted,
         },
     );
     store.save_ledger(&ledger, error_code::PREPARE_FAILED)?;
 
-    // 4. Create user work/out directories and stage clean git archives on host as primary_user.
+    // 6. Create user work/out directories and stage clean git archives on host as primary_user.
     let work_dir_str = path_str(&scratch.work_dir, error_code::PREPARE_FAILED)?;
     let out_dir_str = path_str(&scratch.out_dir, error_code::PREPARE_FAILED)?;
     tools.run(
@@ -2033,9 +2475,21 @@ fn run_prepare(
     )?;
     let (orbit_tar, dk_tar) = stage_pinned_git_archives(tools, scratch, &source_commit)?;
 
-    // 5. Boot disposable headless clone of stopped `nick-vm` under VMPal's shared mutex & max-2 cap.
-    let clone_name = format!("orbit-polar-{}-{build_number}", &source_commit[..8]);
-    let mut clone_guard = boot_disposable_polar_clone(vmpal, &clone_name)?;
+    // 7. Boot disposable headless clone of stopped `nick-vm` under VMPal's shared mutex & max-2 cap,
+    //    persisting exact ownership record BEFORE mutation.
+    let clone_name = canonical_polar_clone_name(&source_commit, build_number, prepare_step);
+    let mut clone_guard = boot_disposable_polar_clone(
+        ownership,
+        tools.controls,
+        store,
+        vmpal,
+        &mut ledger,
+        &release_id,
+        &source_commit,
+        build_number,
+        prepare_step,
+        &clone_name,
+    )?;
 
     // 6. Stage archives & embedded trusted `ios_guest_build.py` into guest via `vmpal cp`, run
     //    guest build & offscreen simulator tests via `vmpal exec`, verify guest report, and copy
@@ -2152,13 +2606,15 @@ fn run_prepare(
         ));
     }
 
-    // 7. Unconditionally stop and delete the disposable clone immediately after copying out the ZIP.
+    // 8. Unconditionally stop and delete the disposable clone immediately after copying out the ZIP
+    //    and ensure the in-memory ledger reflects cleared clone ownership.
     clone_guard.delete_once().map_err(|_| {
         ActionError::coded(
             error_code::PREPARE_FAILED,
             "failed to delete disposable Polar build clone after build",
         )
     })?;
+    ledger.active_clone = None;
 
     // 8. Seal `user/out/unsigned.zip` into root-owned immutable `in/unsigned.zip`, inspect ZIP +
     //    thin arm64 iOS Mach-O + Info.plist, and assemble immutable `evidence.json` on the host.
@@ -3751,5 +4207,737 @@ mod tests {
                 "pre_sign for {inner}"
             );
         }
+    }
+
+    /// Stateful VMPal double simulating a real VM inventory across crash/restart boundaries,
+    /// with optional ledger-on-disk assertions BEFORE clone/start mutations execute.
+    struct StatefulVmpal {
+        vms: RefCell<Vec<(String, String)>>,
+        commands: RefCell<Vec<VmpalCommand>>,
+        built_zip: RefCell<Vec<u8>>,
+        ledger_path: Option<PathBuf>,
+        observed_clone_phase: RefCell<Option<CloneLifecyclePhase>>,
+        observed_start_phase: RefCell<Option<CloneLifecyclePhase>>,
+        fail_clone: bool,
+        fail_start_vm_limit: bool,
+    }
+
+    impl StatefulVmpal {
+        fn new(initial: Vec<(&str, &str)>, zip: Vec<u8>) -> Self {
+            Self {
+                vms: RefCell::new(
+                    initial
+                        .into_iter()
+                        .map(|(n, s)| (n.to_owned(), s.to_owned()))
+                        .collect(),
+                ),
+                commands: RefCell::new(Vec::new()),
+                built_zip: RefCell::new(zip),
+                ledger_path: None,
+                observed_clone_phase: RefCell::new(None),
+                observed_start_phase: RefCell::new(None),
+                fail_clone: false,
+                fail_start_vm_limit: false,
+            }
+        }
+
+        fn vm_names(&self) -> Vec<(String, String)> {
+            self.vms.borrow().clone()
+        }
+
+        fn deleted_names(&self) -> Vec<String> {
+            self.commands
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    VmpalCommand::Delete { name } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl VmpalHost for StatefulVmpal {
+        fn run(&self, command: &VmpalCommand) -> Result<vmpal::CmdOutput, String> {
+            self.commands.borrow_mut().push(command.clone());
+            match command {
+                VmpalCommand::List => {
+                    let entries: Vec<Value> = self
+                        .vms
+                        .borrow()
+                        .iter()
+                        .map(|(name, state)| json!({"name": name, "state": state}))
+                        .collect();
+                    Ok(vmpal::CmdOutput {
+                        success: true,
+                        code: Some(0),
+                        stdout: json!({"vms": entries}).to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                VmpalCommand::Clone { clone, .. } => {
+                    // Verify ownership record was ALREADY persisted on disk BEFORE `vmpal clone`.
+                    if let Some(path) = &self.ledger_path {
+                        let bytes = fs::read(path).expect("ledger must exist before vmpal clone");
+                        let ledger: PolarLedger =
+                            serde_json::from_slice(&bytes).expect("valid ledger json");
+                        let owned = ledger
+                            .active_clone
+                            .expect("active_clone MUST be persisted before vmpal clone");
+                        assert_eq!(owned.clone_name, *clone);
+                        *self.observed_clone_phase.borrow_mut() = Some(owned.phase);
+                    }
+                    if self.fail_clone {
+                        return Ok(vmpal::CmdOutput {
+                            success: false,
+                            code: Some(1),
+                            stdout: String::new(),
+                            stderr: "clone failed".into(),
+                        });
+                    }
+                    self.vms
+                        .borrow_mut()
+                        .push((clone.clone(), "stopped".to_owned()));
+                    Ok(vmpal::CmdOutput {
+                        success: true,
+                        code: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                }
+                VmpalCommand::Start { name } => {
+                    if let Some(path) = &self.ledger_path {
+                        let bytes = fs::read(path).expect("ledger must exist before vmpal start");
+                        let ledger: PolarLedger =
+                            serde_json::from_slice(&bytes).expect("valid ledger json");
+                        let owned = ledger
+                            .active_clone
+                            .expect("active_clone MUST be persisted before vmpal start");
+                        assert_eq!(owned.clone_name, *name);
+                        *self.observed_start_phase.borrow_mut() = Some(owned.phase);
+                    }
+                    if self.fail_start_vm_limit {
+                        return Ok(vmpal::CmdOutput {
+                            success: false,
+                            code: Some(1),
+                            stdout: String::new(),
+                            stderr: "Two macOS VMs are running already, as many as macOS allows."
+                                .into(),
+                        });
+                    }
+                    for (vm_name, state) in self.vms.borrow_mut().iter_mut() {
+                        if vm_name == name {
+                            *state = "running".to_owned();
+                        }
+                    }
+                    Ok(vmpal::CmdOutput {
+                        success: true,
+                        code: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                }
+                VmpalCommand::Delete { name } => {
+                    let mut vms = self.vms.borrow_mut();
+                    let before = vms.len();
+                    vms.retain(|(vm_name, _)| vm_name != name);
+                    let removed = vms.len() < before;
+                    Ok(vmpal::CmdOutput {
+                        success: removed,
+                        code: Some(if removed { 0 } else { 1 }),
+                        stdout: String::new(),
+                        stderr: if removed {
+                            String::new()
+                        } else {
+                            "vm not found".into()
+                        },
+                    })
+                }
+                VmpalCommand::Exec { command, .. } => {
+                    let build_pos = command
+                        .iter()
+                        .position(|a| a == "--build-number")
+                        .expect("--build-number");
+                    let build_num = &command[build_pos + 1];
+                    Ok(vmpal::CmdOutput {
+                        success: true,
+                        code: Some(0),
+                        stdout: json!({
+                            "schema": GUEST_REPORT_SCHEMA,
+                            "status": "ok",
+                            "guest_host": "nick-vm-clone",
+                            "bundle_id": POLAR_BUNDLE_ID,
+                            "marketing_version": "0.1.0",
+                            "build_number": build_num,
+                            "deployment_target": "26.0",
+                            "output_zip": "polar-unsigned.zip",
+                            "simulator_deleted": true,
+                            "tests": {
+                                "result": "Passed",
+                                "total_tests": 42,
+                                "passed_tests": 42,
+                                "failed_tests": 0,
+                                "skipped_tests": 0
+                            }
+                        })
+                        .to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                VmpalCommand::Copy { from, to, .. } => {
+                    if from.ends_with(":polar-unsigned.zip") {
+                        fs::write(to, self.built_zip.borrow().as_slice())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(vmpal::CmdOutput {
+                        success: true,
+                        code: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                }
+                other => Err(format!("unexpected vmpal command: {other:?}")),
+            }
+        }
+
+        fn copy_in(
+            &self,
+            _name: &str,
+            guest_path: &str,
+            contents: &[u8],
+        ) -> Result<vmpal::CmdOutput, String> {
+            assert_eq!(guest_path, "polar-build.py");
+            assert!(!contents.is_empty());
+            Ok(vmpal::CmdOutput {
+                success: true,
+                code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn reconciles_owned_running_and_stopped_orphans_after_abrupt_termination_without_burning_build()
+    {
+        let _serial = serial_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        let host = nick_root_host(home_dir);
+        let release_id = release_id_for_commit(SAMPLE_COMMIT).unwrap();
+
+        // A. Simulate abrupt termination while an owned clone from step 1 (`build 145`) is still
+        //    RUNNING, alongside a running unrelated VM (`orbit-task-7`) and a stopped unowned
+        //    `orbit-polar-manual` VM. Without reconciliation this would return `polar.busy` and
+        //    saturate Apple's 2-VM cap indefinitely.
+        let store = PolarStore::open(&state_dir).unwrap();
+        let orphan_running = canonical_polar_clone_name(SAMPLE_COMMIT, 145, 1);
+        let mut seeded = PolarLedger {
+            schema: LEDGER_SCHEMA_VERSION,
+            high_water_build: 145,
+            active_clone: Some(OwnedCloneRecord {
+                clone_name: orphan_running.clone(),
+                template_vm: POLAR_TEMPLATE_VM.into(),
+                release_id: release_id.clone(),
+                source_commit: SAMPLE_COMMIT.into(),
+                build_number: 145,
+                prepare_step: 1,
+                phase: CloneLifecyclePhase::Running,
+                owner_pid: 999_999,
+                recorded_at: Utc::now(),
+            }),
+            releases: BTreeMap::new(),
+        };
+        seeded.releases.insert(
+            release_id.clone(),
+            ReleaseRecord {
+                release_id: release_id.clone(),
+                source_commit: SAMPLE_COMMIT.into(),
+                ci_run_id: 500,
+                ci_run_attempt: 1,
+                build_number: 145,
+                prepare_step: 1,
+                prepared: None,
+                delivery: DeliveryState::NotStarted,
+            },
+        );
+        store
+            .save_ledger(&seeded, error_code::PREPARE_FAILED)
+            .unwrap();
+
+        let mut vmpal_a = StatefulVmpal::new(
+            vec![
+                ("nick-vm", "stopped"),
+                (&orphan_running, "running"),
+                ("orbit-task-7", "running"),
+                ("orbit-polar-manual", "stopped"),
+            ],
+            build_unsigned_ios_zip("0.1.0", "145", 2),
+        );
+        vmpal_a.ledger_path = Some(store.ledger_path.clone());
+
+        // Restart interrupted prepare under new attempt -> must reconcile ONLY `orphan_running`,
+        // preserve `nick-vm`, `orbit-task-7`, and `orbit-polar-manual`, reuse build 145 without
+        // burning 146, and execute under step 2 (`-s2`).
+        let restart_order = PolarOrder::Prepare {
+            release_id: release_id.clone(),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 500,
+            ci_run_attempt: 2,
+        };
+        let prep_val = run_with_controls(
+            &host,
+            &state_dir,
+            &FakePolarTools::new(ToolFaults {
+                polar_installed_build: Some("144".into()),
+                ..ToolFaults::default()
+            }),
+            &vmpal_a,
+            &serde_json::to_value(&restart_order).unwrap(),
+            &RunControls::default(),
+        )
+        .expect("restarted prepare must reconcile running orphan and succeed");
+
+        let PolarReceipt::Prepared { build_number, .. } =
+            serde_json::from_value::<PolarReceipt>(prep_val).unwrap()
+        else {
+            panic!("expected Prepared receipt");
+        };
+        assert_eq!(
+            build_number, "145",
+            "interrupted prepare restart must not burn build allocations"
+        );
+        assert_eq!(
+            *vmpal_a.observed_clone_phase.borrow(),
+            Some(CloneLifecyclePhase::Cloning),
+            "ownership record must be persisted in Cloning phase BEFORE vmpal clone"
+        );
+        assert_eq!(
+            *vmpal_a.observed_start_phase.borrow(),
+            Some(CloneLifecyclePhase::Starting),
+            "ownership record must transition to Starting BEFORE vmpal start"
+        );
+
+        let step2_clone = canonical_polar_clone_name(SAMPLE_COMMIT, 145, 2);
+        assert_eq!(
+            vmpal_a.deleted_names(),
+            vec![orphan_running, step2_clone.clone()],
+            "must delete ONLY the proven owned orphan and the step-2 clone"
+        );
+        assert_eq!(
+            vmpal_a.vm_names(),
+            vec![
+                ("nick-vm".into(), "stopped".into()),
+                ("orbit-task-7".into(), "running".into()),
+                ("orbit-polar-manual".into(), "stopped".into()),
+            ],
+            "template, unrelated running VM, and unowned prefix VM must stay untouched"
+        );
+        let ledger_after_a = store.load_ledger(error_code::PREPARE_FAILED).unwrap();
+        assert_eq!(ledger_after_a.active_clone, None);
+        assert_eq!(ledger_after_a.high_water_build, 145);
+        assert_eq!(
+            ledger_after_a.releases[&release_id]
+                .prepared
+                .as_ref()
+                .unwrap()
+                .clone_name,
+            step2_clone
+        );
+
+        // B. Simulate abrupt termination right after `vmpal clone` before `vmpal start`
+        //    (orphaned STOPPED clone in `Starting` phase).
+        let tmp_b = tempfile::tempdir().unwrap();
+        let state_b = tmp_b.path().join("state");
+        fs::create_dir_all(&state_b).unwrap();
+        let store_b = PolarStore::open(&state_b).unwrap();
+        let orphan_stopped_s = canonical_polar_clone_name(SAMPLE_COMMIT, 146, 1);
+        let mut seeded_b = PolarLedger {
+            schema: LEDGER_SCHEMA_VERSION,
+            high_water_build: 146,
+            active_clone: Some(OwnedCloneRecord {
+                clone_name: orphan_stopped_s.clone(),
+                template_vm: POLAR_TEMPLATE_VM.into(),
+                release_id: release_id.clone(),
+                source_commit: SAMPLE_COMMIT.into(),
+                build_number: 146,
+                prepare_step: 1,
+                phase: CloneLifecyclePhase::Starting,
+                owner_pid: 777_777,
+                recorded_at: Utc::now(),
+            }),
+            releases: BTreeMap::new(),
+        };
+        seeded_b.releases.insert(
+            release_id.clone(),
+            ReleaseRecord {
+                release_id: release_id.clone(),
+                source_commit: SAMPLE_COMMIT.into(),
+                ci_run_id: 601,
+                ci_run_attempt: 1,
+                build_number: 146,
+                prepare_step: 1,
+                prepared: None,
+                delivery: DeliveryState::NotStarted,
+            },
+        );
+        store_b
+            .save_ledger(&seeded_b, error_code::PREPARE_FAILED)
+            .unwrap();
+
+        let vmpal_stopped = StatefulVmpal::new(
+            vec![("nick-vm", "stopped"), (&orphan_stopped_s, "stopped")],
+            build_unsigned_ios_zip("0.1.0", "146", 2),
+        );
+        let prep_b = run_with_controls(
+            &host,
+            &state_b,
+            &FakePolarTools::new(ToolFaults {
+                polar_installed_build: Some("145".into()),
+                ..ToolFaults::default()
+            }),
+            &vmpal_stopped,
+            &serde_json::to_value(PolarOrder::Prepare {
+                release_id: release_id.clone(),
+                source_commit: SAMPLE_COMMIT.into(),
+                ci_run_id: 601,
+                ci_run_attempt: 2,
+            })
+            .unwrap(),
+            &RunControls::default(),
+        )
+        .expect("restarted prepare must reconcile stopped clone left after clone");
+        let PolarReceipt::Prepared { build_number, .. } =
+            serde_json::from_value::<PolarReceipt>(prep_b).unwrap()
+        else {
+            panic!("expected Prepared");
+        };
+        assert_eq!(build_number, "146");
+        assert_eq!(
+            vmpal_stopped.deleted_names(),
+            vec![
+                orphan_stopped_s,
+                canonical_polar_clone_name(SAMPLE_COMMIT, 146, 2)
+            ]
+        );
+        assert_eq!(
+            store_b
+                .load_ledger(error_code::PREPARE_FAILED)
+                .unwrap()
+                .active_clone,
+            None
+        );
+
+        // C. Crash persisted `Cloning` BEFORE `vmpal clone` created any VM -> reconcile sees
+        //    absence, issues no delete for it, clears ownership, reuses build 146 under step 2.
+        let tmp_c = tempfile::tempdir().unwrap();
+        let state_c = tmp_c.path().join("state");
+        fs::create_dir_all(&state_c).unwrap();
+        let store_c = PolarStore::open(&state_c).unwrap();
+        let phantom_clone = canonical_polar_clone_name(SAMPLE_COMMIT, 146, 1);
+        let mut seeded_c = PolarLedger {
+            schema: LEDGER_SCHEMA_VERSION,
+            high_water_build: 146,
+            active_clone: Some(OwnedCloneRecord {
+                clone_name: phantom_clone.clone(),
+                template_vm: POLAR_TEMPLATE_VM.into(),
+                release_id: release_id.clone(),
+                source_commit: SAMPLE_COMMIT.into(),
+                build_number: 146,
+                prepare_step: 1,
+                phase: CloneLifecyclePhase::Cloning,
+                owner_pid: 666_666,
+                recorded_at: Utc::now(),
+            }),
+            releases: BTreeMap::new(),
+        };
+        seeded_c.releases.insert(
+            release_id.clone(),
+            ReleaseRecord {
+                release_id: release_id.clone(),
+                source_commit: SAMPLE_COMMIT.into(),
+                ci_run_id: 602,
+                ci_run_attempt: 1,
+                build_number: 146,
+                prepare_step: 1,
+                prepared: None,
+                delivery: DeliveryState::NotStarted,
+            },
+        );
+        store_c
+            .save_ledger(&seeded_c, error_code::PREPARE_FAILED)
+            .unwrap();
+
+        let vmpal_c = StatefulVmpal::new(
+            vec![("nick-vm", "stopped")],
+            build_unsigned_ios_zip("0.1.0", "146", 2),
+        );
+        let prep_c = run_with_controls(
+            &host,
+            &state_c,
+            &FakePolarTools::new(ToolFaults {
+                polar_installed_build: Some("145".into()),
+                ..ToolFaults::default()
+            }),
+            &vmpal_c,
+            &serde_json::to_value(PolarOrder::Prepare {
+                release_id,
+                source_commit: SAMPLE_COMMIT.into(),
+                ci_run_id: 602,
+                ci_run_attempt: 1,
+            })
+            .unwrap(),
+            &RunControls::default(),
+        )
+        .expect("reconcile of absent pre-clone ownership must succeed");
+        let PolarReceipt::Prepared { build_number, .. } =
+            serde_json::from_value::<PolarReceipt>(prep_c).unwrap()
+        else {
+            panic!("expected Prepared");
+        };
+        assert_eq!(build_number, "146");
+        assert_eq!(
+            vmpal_c.deleted_names(),
+            vec![canonical_polar_clone_name(SAMPLE_COMMIT, 146, 2)],
+            "must NOT issue delete for already-absent phantom clone"
+        );
+    }
+
+    #[test]
+    fn never_deletes_unowned_prefix_template_or_unrelated_vms_and_honors_active_owner_and_ambiguity()
+     {
+        let _serial = serial_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        let host = nick_root_host(home_dir);
+        let release_id = release_id_for_commit(SAMPLE_COMMIT).unwrap();
+        let prep_order = PolarOrder::Prepare {
+            release_id: release_id.clone(),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 700,
+            ci_run_attempt: 1,
+        };
+        let prep_params = serde_json::to_value(&prep_order).unwrap();
+
+        // 1. Unowned running `orbit-polar-*` VM with NO ownership record -> `polar.busy`, ZERO deletes.
+        let vmpal_unowned_running = StatefulVmpal::new(
+            vec![
+                ("nick-vm", "stopped"),
+                ("orbit-polar-stranger-145-s1", "running"),
+            ],
+            Vec::new(),
+        );
+        let err = run_with_controls(
+            &host,
+            &state_dir,
+            &FakePolarTools::new(ToolFaults::default()),
+            &vmpal_unowned_running,
+            &prep_params,
+            &RunControls::default(),
+        )
+        .expect_err("unowned running Polar VM must fail closed with polar.busy");
+        assert_eq!(err.code(), error_code::BUSY);
+        assert!(
+            vmpal_unowned_running.deleted_names().is_empty(),
+            "must NEVER delete an unowned VM by name prefix"
+        );
+
+        // 2. Unowned stopped VM occupying the exact target clone name -> refuse, ZERO deletes.
+        let target_name = canonical_polar_clone_name(SAMPLE_COMMIT, 145, 2);
+        let vmpal_unowned_exact = StatefulVmpal::new(
+            vec![("nick-vm", "stopped"), (&target_name, "stopped")],
+            Vec::new(),
+        );
+        let err = run_with_controls(
+            &host,
+            &state_dir,
+            &FakePolarTools::new(ToolFaults::default()),
+            &vmpal_unowned_exact,
+            &prep_params,
+            &RunControls::default(),
+        )
+        .expect_err("unowned VM occupying target clone name must be refused");
+        assert_eq!(err.code(), error_code::PREPARE_FAILED);
+        assert!(
+            vmpal_unowned_exact.deleted_names().is_empty(),
+            "must NEVER delete an unowned VM even on exact name collision"
+        );
+
+        // 3. Tampered ownership record pointing at template `nick-vm` or unrelated `orbit-task-9`
+        //    -> refuse before touching VMPal, ZERO deletes.
+        let store = PolarStore::open(&state_dir).unwrap();
+        for (bad_name, bad_template) in [
+            ("nick-vm", "nick-vm"),
+            ("orbit-task-9", "nick-vm"),
+            (
+                &canonical_polar_clone_name(SAMPLE_COMMIT, 145, 1),
+                "other-template",
+            ),
+        ] {
+            let mut ledger = store.load_ledger(error_code::PREPARE_FAILED).unwrap();
+            ledger.active_clone = Some(OwnedCloneRecord {
+                clone_name: bad_name.into(),
+                template_vm: bad_template.into(),
+                release_id: release_id.clone(),
+                source_commit: SAMPLE_COMMIT.into(),
+                build_number: 145,
+                prepare_step: 1,
+                phase: CloneLifecyclePhase::Running,
+                owner_pid: 1234,
+                recorded_at: Utc::now(),
+            });
+            store
+                .save_ledger(&ledger, error_code::PREPARE_FAILED)
+                .unwrap();
+
+            let vmpal_tampered = StatefulVmpal::new(
+                vec![("nick-vm", "stopped"), ("orbit-task-9", "running")],
+                Vec::new(),
+            );
+            let err = run_with_controls(
+                &host,
+                &state_dir,
+                &FakePolarTools::new(ToolFaults::default()),
+                &vmpal_tampered,
+                &prep_params,
+                &RunControls::default(),
+            )
+            .expect_err("invalid ownership record must fail closed");
+            assert_eq!(err.code(), error_code::PREPARE_FAILED);
+            assert!(
+                vmpal_tampered.commands.borrow().is_empty(),
+                "tampered ownership record must fail before any VMPal command"
+            );
+        }
+
+        // 4. Cross-process active owner holding `owner.lock` -> `polar.busy`, ZERO VMPal calls.
+        let mut ledger = store.load_ledger(error_code::PREPARE_FAILED).unwrap();
+        let active_name = canonical_polar_clone_name(SAMPLE_COMMIT, 145, 1);
+        ledger.active_clone = Some(OwnedCloneRecord {
+            clone_name: active_name.clone(),
+            template_vm: POLAR_TEMPLATE_VM.into(),
+            release_id: release_id.clone(),
+            source_commit: SAMPLE_COMMIT.into(),
+            build_number: 145,
+            prepare_step: 1,
+            phase: CloneLifecyclePhase::Running,
+            owner_pid: std::process::id(),
+            recorded_at: Utc::now(),
+        });
+        store
+            .save_ledger(&ledger, error_code::PREPARE_FAILED)
+            .unwrap();
+        let held_owner_lock = store.try_acquire_owner_lock().unwrap();
+        let vmpal_active = StatefulVmpal::new(
+            vec![("nick-vm", "stopped"), (&active_name, "running")],
+            Vec::new(),
+        );
+        let err = run_with_controls(
+            &host,
+            &state_dir,
+            &FakePolarTools::new(ToolFaults::default()),
+            &vmpal_active,
+            &prep_params,
+            &RunControls::default(),
+        )
+        .expect_err("active cross-process owner lock must return polar.busy");
+        assert_eq!(err.code(), error_code::BUSY);
+        assert!(
+            vmpal_active.commands.borrow().is_empty(),
+            "must NEVER inspect or reconcile VMs while another active owner holds owner.lock"
+        );
+        drop(held_owner_lock);
+
+        // 5a. `vmpal clone` failure rolls back and clears `active_clone` without deadlocking.
+        let mut ledger = store.load_ledger(error_code::PREPARE_FAILED).unwrap();
+        ledger.active_clone = None;
+        store
+            .save_ledger(&ledger, error_code::PREPARE_FAILED)
+            .unwrap();
+        let mut vmpal_clone_fail = StatefulVmpal::new(vec![("nick-vm", "stopped")], Vec::new());
+        vmpal_clone_fail.fail_clone = true;
+        let err = run_with_controls(
+            &host,
+            &state_dir,
+            &FakePolarTools::new(ToolFaults::default()),
+            &vmpal_clone_fail,
+            &prep_params,
+            &RunControls::default(),
+        )
+        .expect_err("failed vmpal clone must return polar.prepare_failed");
+        assert_eq!(err.code(), error_code::PREPARE_FAILED);
+        assert_eq!(
+            store
+                .load_ledger(error_code::PREPARE_FAILED)
+                .unwrap()
+                .active_clone,
+            None,
+            "failed clone rollback must clear active_clone when VM is absent"
+        );
+
+        // 5b. `vmpal start` VM-limit failure cleans up the created clone atomically without
+        //     deadlocking on `vmpal::exclusive_lock()` and clears `active_clone`.
+        let mut vmpal_start_fail = StatefulVmpal::new(vec![("nick-vm", "stopped")], Vec::new());
+        vmpal_start_fail.fail_start_vm_limit = true;
+        let err = run_with_controls(
+            &host,
+            &state_dir,
+            &FakePolarTools::new(ToolFaults::default()),
+            &vmpal_start_fail,
+            &prep_params,
+            &RunControls::default(),
+        )
+        .expect_err("VM limit during start must fail with polar.unavailable");
+        assert_eq!(err.code(), error_code::UNAVAILABLE);
+        assert_eq!(
+            vmpal_start_fail.vm_names(),
+            vec![("nick-vm".into(), "stopped".into())],
+            "failed start must roll back its clone without deadlocking"
+        );
+        assert_eq!(
+            store
+                .load_ledger(error_code::PREPARE_FAILED)
+                .unwrap()
+                .active_clone,
+            None,
+            "failed start rollback must clear active_clone after deletion"
+        );
+
+        // 6. Delivery ambiguity guard: `prepare` must refuse to overwrite `DeliveryState::InProgress`.
+        let mut ledger = store.load_ledger(error_code::PREPARE_FAILED).unwrap();
+        ledger.releases.get_mut(&release_id).unwrap().delivery = DeliveryState::InProgress {
+            started_at: Utc::now(),
+            build_number: 145,
+            unsigned_sha256: "a".repeat(64),
+            evidence_sha256: "b".repeat(64),
+        };
+        store
+            .save_ledger(&ledger, error_code::PREPARE_FAILED)
+            .unwrap();
+        let vmpal_ambiguous = StatefulVmpal::new(vec![("nick-vm", "stopped")], Vec::new());
+        let err = run_with_controls(
+            &host,
+            &state_dir,
+            &FakePolarTools::new(ToolFaults::default()),
+            &vmpal_ambiguous,
+            &prep_params,
+            &RunControls::default(),
+        )
+        .expect_err("prepare must refuse to overwrite DeliveryState::InProgress");
+        assert_eq!(err.code(), error_code::DELIVER_FAILED);
+        assert!(matches!(
+            store
+                .load_ledger(error_code::PREPARE_FAILED)
+                .unwrap()
+                .releases[&release_id]
+                .delivery,
+            DeliveryState::InProgress { .. }
+        ));
     }
 }
