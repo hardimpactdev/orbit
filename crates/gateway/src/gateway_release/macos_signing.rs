@@ -56,8 +56,11 @@ use uuid::Uuid;
 use crate::AppState;
 
 /// Private non-catalogue internal route for the single approved Agent Station `0.7.7` signing
-/// proof.
-pub(crate) const STATION_PROOF_ROUTE: &str = "/internal/macos-signing/proof/agent-station-0.7.7";
+/// proof. Lives under `/api/v1/internal/` solely so the private HTTPS edge proxy forwards it to
+/// the Hub, while remaining outside the public API catalogue, `/api/v1` `Api` middleware, OpenAPI,
+/// and MCP.
+pub(crate) const STATION_PROOF_ROUTE: &str =
+    "/api/v1/internal/macos-signing/proof/agent-station-0.7.7";
 
 /// Request header carrying the signed ASCII decimal Unix epoch seconds timestamp.
 pub(crate) const PROOF_TIMESTAMP_HEADER: &str = "x-orbit-proof-timestamp";
@@ -175,7 +178,9 @@ pub(crate) fn proof_route_timeout() -> Duration {
 }
 
 /// Registers the private, non-catalogue Agent Station `0.7.7` operator proof route directly on the
-/// Gateway router (outside `/api/v1`, `docs/openapi.json`, and MCP).
+/// Gateway router (outside the `Api` catalogue, `/api/v1` `Api` middleware, `docs/openapi.json`,
+/// and MCP). The literal path sits under `/api/v1/internal/` solely so the private HTTPS edge
+/// proxy forwards it to the Hub instead of dropping paths outside `/api/v1/` with a front-door 404.
 ///
 /// Uses a hard framework [`LimitBody::bytes`] bound equal to the exact pinned unsigned ZIP length
 /// (`19,667,715` bytes) rather than disabling body limits, and extracts [`AxumRequest`] directly
@@ -335,8 +340,13 @@ async fn handle_station_proof(
         ));
     }
 
-    // 5. Reject caller-supplied query parameters, Idempotency-Key, wrong Content-Type, or
-    //    malformed Content-Length BEFORE verifying signature or reading body bytes.
+    // 5. Verify detached Ed25519 operator approval signature and fresh timestamp BEFORE validating
+    //    request parameters or reading any body bytes. Never log or echo header values, signature,
+    //    or public key.
+    let approval_timestamp = verify_operator_approval(&parts.headers, &spec, now_unix)?;
+
+    // 6. Reject caller-supplied query parameters, Idempotency-Key, wrong Content-Type, or
+    //    malformed Content-Length BEFORE reading any body bytes.
     if parts.uri.query().is_some() {
         return Err(ApiError::validation(
             "query",
@@ -351,10 +361,6 @@ async fn handle_station_proof(
     }
     validate_zip_content_type(&parts.headers)?;
     let declared_length = parse_optional_content_length(&parts.headers)?;
-
-    // 6. Verify detached Ed25519 operator approval signature and fresh timestamp BEFORE reading
-    //    any request body bytes. Never log or echo header values, signature, or public key.
-    let approval_timestamp = verify_operator_approval(&parts.headers, &spec, now_unix)?;
 
     // 7. Early exact Content-Length check before buffering any bytes.
     if let Some(len) = declared_length {

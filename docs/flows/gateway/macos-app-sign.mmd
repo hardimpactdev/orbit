@@ -9,10 +9,10 @@ sequenceDiagram
   participant G as Gateway<br/>orbit-gateway
   participant S as Object store<br/>orbit-in-mini · orbit-out-mini
   participant M as Signing Node<br/>mini · orbit-agent
-  O->>G: Sign ApprovedRelease or POST /internal/macos-signing/proof/agent-station-0.7.7<br/>Internal Rust binding or raw 0.7.7 ZIP with detached Ed25519 operator approval
+  O->>G: Sign ApprovedRelease or POST /api/v1/internal/macos-signing/proof/agent-station-0.7.7<br/>Internal Rust binding or raw 0.7.7 ZIP with detached Ed25519 operator approval
   %%> Request:
   %%> - General release signing remains internal Hub Rust only (`orbit_gateway_core::macos_signing` and `gateway_release::macos_signing`); no general HTTP endpoint, MCP tool, or CI command is exposed
-  %%> - One temporary private operator-only proof route (`POST /internal/macos-signing/proof/agent-station-0.7.7`) accepts only the pinned Agent Station 0.7.7 unsigned ZIP (`19,667,715` bytes, fixed SHA-256) with no query parameters or caller-supplied metadata
+  %%> - One temporary private operator-only proof route (`POST /api/v1/internal/macos-signing/proof/agent-station-0.7.7`) lives under `/api/v1/internal/` solely so the private HTTPS proxy forwards it to the Hub (paths outside `/api/v1/` are dropped at the edge with 404); it stays outside the API catalogue, `/api/v1` public middleware, OpenAPI, and MCP, and accepts only the pinned Agent Station 0.7.7 unsigned ZIP (`19,667,715` bytes, fixed SHA-256) with no query parameters or caller-supplied metadata
   %%> - Agent Station (`Conn Server.app`) is the sole operable release target; Commander (`Conn GPUI.app`) is explicitly refused pending owner decision
   Note over G: Verify caller authority, proof approval, and static policy<br/>Refuse Commander · deny browsers · verify Ed25519 approval and exact ZIP
   %%> Requirements:
