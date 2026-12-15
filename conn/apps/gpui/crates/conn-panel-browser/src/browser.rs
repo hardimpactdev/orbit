@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use crate::runtime_warmup;
 use crate::screen_anchor;
-use conn_client::Connection;
 #[cfg(not(any(test, feature = "test-support")))]
 use conn_desktop::vault::VaultClient;
 use conn_desktop::vault::{PasskeyAnchor, PasskeyError};
@@ -49,11 +48,11 @@ use super::browser_passkeys::{self as passkeys, PasskeyGate, PasskeyMessage, Pas
 use crate::preview_host::{BrowserHandle, PageFacts};
 use conn_annotations::{
     AnnotationAction, AnnotationSubject, AnnotationUiState, QueuePopoverAnchor,
-    QueuePopoverCallbacks, is_annotation_toggle_shortcut, render_queue_popover,
+    QueuePopoverCallbacks, render_queue_popover,
 };
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar::{WebToolbar, host_script};
-use conn_ui::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
+use conn_ui::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
 
@@ -81,21 +80,10 @@ const ADDRESS_PLACEHOLDER: &str = "Search or enter URL";
 const SCROLL_LINE_PX: f32 = 40.0;
 const OVERLAY_RPC_PREFIX: &str = "__CONN_OVERLAY_RPC__:";
 const BROWSER_OVERLAY_BRIDGE_JS: &str = include_str!("browser_overlay_bridge.js");
-const CONN_ANNOTATION_OVERLAY_JS: &str = include_str!("../assets/annotation-overlay/inject.js");
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum OverlayBridgeMessage {
-    Rpc {
-        #[serde(rename = "requestId")]
-        request_id: String,
-        op: String,
-        #[serde(default)]
-        payload: serde_json::Value,
-    },
-    Mode {
-        active: bool,
-    },
     #[serde(rename = "laravelToolbar", alias = "webToolbar")]
     WebToolbar {
         kind: String,
@@ -145,12 +133,6 @@ enum BrowserOverlayEvent {
         png: Vec<u8>,
     },
     Passkey(PasskeyMessage),
-    Rpc {
-        request_id: String,
-        op: String,
-        payload: serde_json::Value,
-    },
-    Mode(bool),
     WebToolbar {
         kind: String,
         data: serde_json::Value,
@@ -229,7 +211,6 @@ static NEXT_ANNOTATOR_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 /// when toolbar-visible state changes, never on 60fps CEF page frames.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BrowserChromeSnapshot {
-    pub annotating: bool,
     pub queue_open: bool,
     pub project_ready: bool,
     pub confirming_remove: bool,
@@ -244,7 +225,6 @@ pub struct BrowserChromeSnapshot {
 pub struct BrowserPanel {
     card_clip: conn_ui::chrome::CardClip,
     tokens: Tokens,
-    connection: Option<Connection>,
     project_id: Option<String>,
     /// When true, `DeclarativeBrowserPanel` renders the toolbar chrome around this panel's body.
     hide_toolbar: bool,
@@ -268,7 +248,6 @@ pub struct BrowserPanel {
     rendered_frame: Option<(u64, Arc<RenderImage>)>,
     wake_task: Option<Task<()>>,
     overlay_task: Option<Task<()>>,
-    overlay_injected_load_count: Cell<Option<u32>>,
     last_bounds: Rc<Cell<Option<WebRect>>>,
     last_scale: Rc<Cell<f32>>,
     creating_view: Rc<Cell<bool>>,
@@ -330,13 +309,7 @@ pub struct BrowserPanel {
     reported_title: String,
     /// The address last reported with [`BrowserTabEvent::AddressChanged`].
     reported_url: String,
-    /// `__connAnnotationsChanged` calls, CEF view or not, so tests can count them.
-    #[cfg(any(test, feature = "test-support"))]
-    annotation_scripts: Cell<usize>,
-    /// What the page's overlay was answered, by request id, so tests can read it.
-    #[cfg(any(test, feature = "test-support"))]
-    overlay_replies: std::cell::RefCell<Vec<(String, Result<serde_json::Value, String>)>>,
-    /// A page loaded while hidden; its bridge and pins go in when it shows.
+    /// A page loaded while hidden; its bridge goes in when it shows.
     load_injection_pending: bool,
     /// A page started loading while hidden; the debug bar's host script goes in when it shows.
     host_script_pending: bool,
@@ -349,8 +322,6 @@ pub struct BrowserPanel {
     preview_requests: Cell<usize>,
     #[cfg(any(test, feature = "test-support"))]
     bridge_injections: Cell<usize>,
-    #[cfg(any(test, feature = "test-support"))]
-    overlay_injections: Cell<usize>,
     /// Fields the Vault fill path put into the page, in order.
     #[cfg(any(test, feature = "test-support"))]
     filled: RefCell<Vec<VaultLoginField>>,
@@ -379,7 +350,6 @@ impl fmt::Debug for BrowserPanel {
 impl BrowserPanel {
     pub fn new(
         tokens: Tokens,
-        connection: Option<Connection>,
         card_clip: conn_ui::chrome::CardClip,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -458,7 +428,6 @@ impl BrowserPanel {
         Self {
             card_clip,
             tokens,
-            connection,
             project_id: None,
             hide_toolbar: false,
             color_scheme: conn_panel_proto::ColorScheme::System,
@@ -479,7 +448,6 @@ impl BrowserPanel {
             rendered_frame: None,
             wake_task: None,
             overlay_task: None,
-            overlay_injected_load_count: Cell::new(None),
             last_bounds,
             last_scale: Rc::new(Cell::new(window.scale_factor().max(1.0))),
             creating_view: Rc::new(Cell::new(false)),
@@ -511,10 +479,6 @@ impl BrowserPanel {
             host_handle: Arc::new(BrowserHandle::default()),
             reported_title: String::new(),
             reported_url: String::new(),
-            #[cfg(any(test, feature = "test-support"))]
-            annotation_scripts: Cell::new(0),
-            #[cfg(any(test, feature = "test-support"))]
-            overlay_replies: std::cell::RefCell::default(),
             load_injection_pending: false,
             host_script_pending: false,
             #[cfg(any(test, feature = "test-support"))]
@@ -524,8 +488,6 @@ impl BrowserPanel {
             preview_requests: Cell::new(0),
             #[cfg(any(test, feature = "test-support"))]
             bridge_injections: Cell::new(0),
-            #[cfg(any(test, feature = "test-support"))]
-            overlay_injections: Cell::new(0),
             #[cfg(any(test, feature = "test-support"))]
             filled: RefCell::new(Vec::new()),
             #[cfg(any(test, feature = "test-support"))]
@@ -692,30 +654,6 @@ impl BrowserPanel {
         window.focus(&self.focus_handle, cx);
     }
 
-    /// A request from the page's annotation overlay (`__CONN_ANNOTATIONS__.submit` and the
-    /// others), as the page sends it.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn overlay_rpc_for_test(
-        &mut self,
-        request_id: &str,
-        op: &str,
-        payload: serde_json::Value,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.handle_overlay_rpc(request_id.to_owned(), op.to_owned(), payload, cx);
-    }
-
-    /// What the page's overlay was answered so far.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn overlay_replies_for_test(&self) -> Vec<(String, Result<serde_json::Value, String>)> {
-        self.overlay_replies.borrow().clone()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn annotation_scripts(&self) -> usize {
-        self.annotation_scripts.get()
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub fn project_for_test(&self) -> Option<&str> {
         self.project_id.as_deref()
@@ -822,12 +760,6 @@ impl BrowserPanel {
         }
     }
 
-    /// Returns whether page annotation mode is currently active.
-    #[must_use]
-    pub fn is_annotating(&self) -> bool {
-        self.annotations.annotating
-    }
-
     /// Returns the persisted color-scheme override for this page.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
@@ -893,7 +825,6 @@ impl BrowserPanel {
     #[must_use]
     pub fn chrome_snapshot(&self) -> BrowserChromeSnapshot {
         BrowserChromeSnapshot {
-            annotating: self.annotations.annotating,
             queue_open: self.annotations.queue_open,
             project_ready: self.annotations.project_ready,
             confirming_remove: self.annotations.confirming_remove,
@@ -939,11 +870,6 @@ impl BrowserPanel {
         self.report_title(cx);
     }
 
-    pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
-        self.connection = connection;
-        cx.notify();
-    }
-
     /// The Laravel debug bar entity, for the host to follow its events.
     #[cfg(feature = "panel-web-toolbar")]
     pub fn laravel_toolbar(&self) -> Entity<WebToolbar> {
@@ -984,7 +910,6 @@ impl BrowserPanel {
     pub fn set_project(&mut self, project_id: Option<String>, cx: &mut Context<'_, Self>) {
         if self.project_id != project_id {
             self.project_id = project_id;
-            self.notify_overlay_annotations_changed();
             cx.notify();
         }
     }
@@ -1004,8 +929,6 @@ impl BrowserPanel {
         }
         self.annotations.sync(annotations, claimers, project_ready);
         self.annotations_revision = self.annotations_revision.wrapping_add(1);
-        self.notify_overlay_annotations_changed();
-        self.maybe_show_existing_pins();
         cx.notify();
     }
 
@@ -1054,40 +977,11 @@ impl BrowserPanel {
             .unwrap_or_else(|| self.url.clone())
     }
 
-    fn current_origin(&self) -> Option<String> {
-        page_origin(&self.current_url())
-    }
-
-    fn toggle_annotating_mode(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if !self.annotations.project_ready {
-            return;
-        }
-        let next = !self.annotations.annotating;
-        self.annotations.annotating = next;
-        // The popover stays open: its Annotate switch shows the mode, also after the shortcut.
-        self.annotations.confirming_remove = false;
-        if next {
-            window.focus(&self.focus_handle, cx);
-            if let Some(view) = self.view.borrow().as_ref() {
-                view.set_focus(true);
-            }
-            self.ensure_overlay_injected(false);
-        }
-        if let Some(view) = self.view.borrow().as_ref() {
-            view.execute_javascript(&format!(
-                "window.__CONN_GPUI_OVERLAY_BRIDGE__?.setMode({next});"
-            ));
-        }
-        cx.notify();
-    }
-
-    /// A page finished loading. Its bridge and pins go in now only if it shows; a hidden tab
-    /// takes them when it is shown, so a page in the background runs none of our scripts.
+    /// A page finished loading. Its bridge goes in now only if it shows; a hidden tab
+    /// takes it when it is shown, so a page in the background runs none of our scripts.
     fn on_load_end(&mut self, cx: &mut Context<'_, Self>) {
         // The shim goes in at document start; this is the backstop, and does nothing when it ran.
         self.ensure_passkey_shim();
-        self.overlay_injected_load_count.set(None);
-        self.annotations.annotating = false;
         self.vault_logins.open = false;
         if self.visible.get() {
             self.inject_after_load();
@@ -1311,7 +1205,6 @@ impl BrowserPanel {
     fn inject_after_load(&mut self) {
         self.load_injection_pending = false;
         self.ensure_bridge_injected();
-        self.maybe_show_existing_pins();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1319,10 +1212,10 @@ impl BrowserPanel {
         self.on_load_end(cx);
     }
 
-    /// Bridge and overlay injections so far, CEF view or not.
+    /// Bridge injections so far, CEF view or not.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn injections_for_test(&self) -> (usize, usize) {
-        (self.bridge_injections.get(), self.overlay_injections.get())
+    pub fn bridge_injections_for_test(&self) -> usize {
+        self.bridge_injections.get()
     }
 
     fn ensure_bridge_injected(&self) {
@@ -1331,27 +1224,6 @@ impl BrowserPanel {
         if let Some(view) = self.view.borrow().as_ref() {
             view.execute_javascript(BROWSER_OVERLAY_BRIDGE_JS);
         }
-    }
-
-    fn ensure_overlay_injected(&self, force: bool) {
-        #[cfg(any(test, feature = "test-support"))]
-        self.overlay_injections
-            .set(self.overlay_injections.get() + 1);
-        let guard = self.view.borrow();
-        let Some(view) = guard.as_ref() else {
-            return;
-        };
-        let load_count = view.load_count();
-        if !force && self.overlay_injected_load_count.get() == Some(load_count) {
-            return;
-        }
-        view.execute_javascript(BROWSER_OVERLAY_BRIDGE_JS);
-        view.execute_javascript(
-            r#"window.__CONN_GPUI_OVERLAY_BRIDGE__?.configure({ floatingControl: false, dictation: { provider: "host", autoStart: true, stopOnNextElement: true } });"#,
-        );
-        view.execute_javascript(CONN_ANNOTATION_OVERLAY_JS);
-        view.execute_javascript("window.__CONN_GPUI_OVERLAY_BRIDGE__?.attachModeSync();");
-        self.overlay_injected_load_count.set(Some(load_count));
     }
 
     /// Evaluates JS in the active CEF page and returns its JSON result via the bridge.
@@ -1777,7 +1649,6 @@ impl BrowserPanel {
             || !self.visible.get()
             || self.vault_logins.open
             || self.context_menu.is_some()
-            || self.annotations.annotating
         {
             return None;
         }
@@ -1799,261 +1670,6 @@ impl BrowserPanel {
             &actions,
             cx,
         ))
-    }
-
-    fn notify_overlay_annotations_changed(&self) {
-        #[cfg(any(test, feature = "test-support"))]
-        self.annotation_scripts
-            .set(self.annotation_scripts.get() + 1);
-        if let Some(view) = self.view.borrow().as_ref() {
-            view.execute_javascript("window.__connAnnotationsChanged?.();");
-        }
-    }
-
-    fn maybe_show_existing_pins(&self) {
-        let Some(origin) = self.current_origin() else {
-            return;
-        };
-        let has_pins = self
-            .annotations
-            .annotations
-            .iter()
-            .any(|record| annotation_belongs_to_origin(record, &origin));
-        if has_pins {
-            self.ensure_overlay_injected(false);
-        }
-    }
-
-    fn reply_overlay_rpc(&self, request_id: &str, result: Result<serde_json::Value, String>) {
-        #[cfg(any(test, feature = "test-support"))]
-        self.overlay_replies
-            .borrow_mut()
-            .push((request_id.to_owned(), result.clone()));
-        let guard = self.view.borrow();
-        let Some(view) = guard.as_ref() else {
-            return;
-        };
-        let id_json = serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".to_owned());
-        let script = match result {
-            Ok(value) => {
-                let val_json = serde_json::to_string(&value).unwrap_or_else(|_| "null".to_owned());
-                format!("window.__CONN_OVERLAY_REPLY__?.({id_json}, true, {val_json});")
-            }
-            Err(err) => {
-                let err_json =
-                    serde_json::to_string(&err).unwrap_or_else(|_| "\"Error\"".to_owned());
-                format!("window.__CONN_OVERLAY_REPLY__?.({id_json}, false, {err_json});")
-            }
-        };
-        view.execute_javascript(&script);
-    }
-
-    fn handle_overlay_rpc(
-        &mut self,
-        request_id: String,
-        op: String,
-        payload: serde_json::Value,
-        cx: &mut Context<'_, Self>,
-    ) {
-        match op.as_str() {
-            "list" => {
-                let origin = self.current_origin();
-                let value = match origin.as_deref() {
-                    Some(origin) => overlay_annotation_list(
-                        &self.annotations.annotations,
-                        &self.annotations.claimers,
-                        origin,
-                    ),
-                    None => serde_json::json!([]),
-                };
-                self.reply_overlay_rpc(&request_id, Ok(value));
-            }
-            "capture" => {
-                let rect = (
-                    payload.get("x").and_then(serde_json::Value::as_f64),
-                    payload.get("y").and_then(serde_json::Value::as_f64),
-                    payload.get("width").and_then(serde_json::Value::as_f64),
-                    payload.get("height").and_then(serde_json::Value::as_f64),
-                );
-                let result = match rect {
-                    (Some(x), Some(y), Some(w), Some(h)) => {
-                        let frame = self.latest_frame();
-                        let scale = self.last_scale.get().max(1.0);
-                        frame
-                            .and_then(|f| encode_bgra_crop_png_data_url(&f, scale, x, y, w, h, 0.0))
-                            .map(serde_json::Value::String)
-                            .ok_or_else(|| "Could not capture browser frame.".to_owned())
-                    }
-                    _ => Err("Invalid capture rectangle.".to_owned()),
-                };
-                self.reply_overlay_rpc(&request_id, result);
-            }
-            "submit" => {
-                let capture: conn_contract::AnnotationCapture =
-                    match serde_json::from_value(payload) {
-                        Ok(c) => c,
-                        Err(err) => {
-                            self.reply_overlay_rpc(
-                                &request_id,
-                                Err(format!("Invalid annotation payload: {err}")),
-                            );
-                            return;
-                        }
-                    };
-                // The shell saves the pin in the thread that owns this tab and answers here. A
-                // refusal reaches the page's overlay, which keeps the pin with the error.
-                let panel = cx.entity().downgrade();
-                let reply = conn_annotations::CreateReply::new(move |result, cx| {
-                    let outcome = result.and_then(|record| {
-                        serde_json::to_value(&record).map_err(|e| e.to_string())
-                    });
-                    let request_id = request_id.clone();
-                    let _ = panel.update(cx, |panel, _| {
-                        panel.reply_overlay_rpc(&request_id, outcome);
-                    });
-                });
-                cx.emit(AnnotationAction::Create {
-                    capture,
-                    reply: Some(reply),
-                });
-            }
-            "remove" => {
-                let (Some(conn), Some(project_id)) =
-                    (self.connection.clone(), self.project_id.clone())
-                else {
-                    self.reply_overlay_rpc(
-                        &request_id,
-                        Err("Select a thread to remove annotations.".to_owned()),
-                    );
-                    return;
-                };
-                let ids: Vec<String> = payload
-                    .get("ids")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .map(ToOwned::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if ids.is_empty() {
-                    self.reply_overlay_rpc(&request_id, Ok(serde_json::Value::Null));
-                    return;
-                }
-                let input = conn_contract::AnnotationRemoveInput {
-                    project_id,
-                    ids: Some(ids),
-                    scope: None,
-                };
-                cx.spawn(async move |this, cx| {
-                    let outcome = conn_ui::RT
-                        .spawn(async move {
-                            conn.call::<conn_contract::AnnotationRemoveInput, conn_contract::AnnotationRemoveResult>(
-                                "annotations.remove",
-                                &input,
-                            )
-                            .await
-                            .map(|_| serde_json::Value::Null)
-                            .map_err(|e| e.to_string())
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()));
-                    let _ = this.update(cx, |panel, _| {
-                        panel.reply_overlay_rpc(&request_id, outcome);
-                    });
-                })
-                .detach();
-            }
-            "dictation" => {
-                let origin = self.current_origin();
-                cx.spawn(async move |this, cx| {
-                    let ok = conn_ui::RT
-                        .spawn(async move {
-                            let Ok(mut client) =
-                                conn_desktop::operator::OperatorClient::from_config()
-                            else {
-                                return false;
-                            };
-                            if let Some(origin) = origin {
-                                client = client.with_origin(origin);
-                            }
-                            client.legacy_toggle().await.is_ok()
-                        })
-                        .await
-                        .unwrap_or(false);
-                    let _ = this.update(cx, |panel, _| {
-                        panel.reply_overlay_rpc(&request_id, Ok(serde_json::Value::Bool(ok)));
-                    });
-                })
-                .detach();
-            }
-            "dictationSession" => {
-                let action = payload
-                    .get("action")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let session = payload
-                    .get("session")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let origin = self.current_origin();
-                cx.spawn(async move |this, cx| {
-                    let value = conn_ui::RT
-                        .spawn(async move {
-                            use conn_desktop::operator::{
-                                DictationStart, DictationWait, OperatorClient,
-                            };
-                            let Ok(mut client) = OperatorClient::from_config() else {
-                                return serde_json::json!(false);
-                            };
-                            if let Some(origin) = origin {
-                                client = client.with_origin(origin);
-                            }
-                            match action.as_str() {
-                                "start" => match client.start(&session).await {
-                                    Ok(DictationStart::Started) => serde_json::json!(true),
-                                    Ok(DictationStart::Unsupported) => {
-                                        serde_json::json!({ "unsupported": true })
-                                    }
-                                    Err(_) => serde_json::json!(false),
-                                },
-                                "stop" => match client.stop(&session).await {
-                                    Ok(text) => serde_json::json!({ "text": text }),
-                                    Err(_) => serde_json::json!(false),
-                                },
-                                "wait" => match client.wait(&session).await {
-                                    Ok(DictationWait::Transcript(text)) => {
-                                        serde_json::json!({ "text": text })
-                                    }
-                                    Ok(DictationWait::StillWaiting) => {
-                                        serde_json::json!({ "waiting": true })
-                                    }
-                                    Ok(DictationWait::Unsupported) => {
-                                        serde_json::json!({ "unsupported": true })
-                                    }
-                                    Err(_) => serde_json::json!(false),
-                                },
-                                "cancel" => {
-                                    serde_json::json!(client.cancel(&session).await.is_ok())
-                                }
-                                _ => serde_json::json!(false),
-                            }
-                        })
-                        .await
-                        .unwrap_or_else(|_| serde_json::json!(false));
-                    let _ = this.update(cx, |panel, _| {
-                        panel.reply_overlay_rpc(&request_id, Ok(value));
-                    });
-                })
-                .detach();
-            }
-            _ => {
-                self.reply_overlay_rpc(&request_id, Err(format!("Unknown overlay op: {op}")));
-            }
-        }
     }
 
     /// Shows or hides the browser panel. When hidden, CEF stops painting; when
@@ -2143,8 +1759,6 @@ impl BrowserPanel {
             "visible": self.visible.get(),
             "frameGeneration": view.as_ref().map(BrowserView::frame_generation),
             "bounds": self.last_bounds.get().map(|b| [b.x, b.y, b.width, b.height]),
-            "annotating": self.annotations.annotating,
-            "overlayInjected": self.overlay_injected_load_count.get().is_some(),
         })
     }
 
@@ -2381,7 +1995,8 @@ impl BrowserPanel {
                         passkeys::document_script(url, &passkey_token)
                     });
 
-                    // Console + load-end bridge for Conn's `@t3tools/annotation-overlay`.
+                    // Console + load-end bridge for Laravel toolbar, Vault autofill, passkeys,
+                    // and `preview_*` automation.
                     let (overlay_tx, mut overlay_rx) =
                         tokio::sync::mpsc::unbounded_channel::<BrowserOverlayEvent>();
                     let console_tx = overlay_tx.clone();
@@ -2391,18 +2006,6 @@ impl BrowserPanel {
                         };
                         if let Ok(parsed) = serde_json::from_str::<OverlayBridgeMessage>(json) {
                             let ev = match parsed {
-                                OverlayBridgeMessage::Rpc {
-                                    request_id,
-                                    op,
-                                    payload,
-                                } => BrowserOverlayEvent::Rpc {
-                                    request_id,
-                                    op,
-                                    payload,
-                                },
-                                OverlayBridgeMessage::Mode { active } => {
-                                    BrowserOverlayEvent::Mode(active)
-                                }
                                 OverlayBridgeMessage::WebToolbar { kind, data, url } => {
                                     BrowserOverlayEvent::WebToolbar { kind, data, url }
                                 }
@@ -2528,19 +2131,6 @@ impl BrowserPanel {
                                         }
                                         BrowserOverlayEvent::Passkey(message) => {
                                             panel.on_passkey(message, cx);
-                                        }
-                                        BrowserOverlayEvent::Rpc {
-                                            request_id,
-                                            op,
-                                            payload,
-                                        } => {
-                                            panel.handle_overlay_rpc(request_id, op, payload, cx);
-                                        }
-                                        BrowserOverlayEvent::Mode(active) => {
-                                            if panel.annotations.annotating != active {
-                                                panel.annotations.annotating = active;
-                                                cx.notify();
-                                            }
                                         }
                                         BrowserOverlayEvent::WebToolbar { kind, data, url } => {
                                             #[cfg(feature = "panel-web-toolbar")]
@@ -2695,6 +2285,7 @@ impl BrowserPanel {
     }
 
     /// The newest frame for a capture: one CEF painted since the last draw, else the frame drawn.
+    #[cfg(feature = "automation")]
     fn latest_frame(&self) -> Option<conn_web::FrameSnapshot> {
         let drawn = self.rendered_frame.as_ref();
         let newer =
@@ -2887,15 +2478,6 @@ impl BrowserPanel {
         if self.context_menu.is_some() {
             // The open menu takes the keyboard; nothing reaches the page.
             self.handle_context_menu_key(event.keystroke.key.as_str(), cx);
-            cx.stop_propagation();
-            return;
-        }
-        if is_annotation_toggle_shortcut(&event.keystroke) {
-            // Conn's `isAnnotationToggleShortcut` (`Cmd/Ctrl+Shift+A`): the page never sees it, so
-            // the overlay's own handler cannot toggle a second time.
-            if !event.is_held {
-                self.toggle_annotating_mode(window, cx);
-            }
             cx.stop_propagation();
             return;
         }
@@ -3423,7 +3005,7 @@ impl BrowserPanel {
         )
     }
 
-    /// Renders the toolbar Annotations button (comment icon, active tint, waiting badge).
+    /// Renders the toolbar Annotations button (comment icon and waiting badge).
     pub fn render_annotations_button(&self, cx: &mut Context<'_, Self>) -> gpui_kit::AnyElement {
         let fg = to_hsla(self.tokens.foreground);
         let hover_bg = to_hsla(self.tokens.shell_highlight);
@@ -3431,7 +3013,6 @@ impl BrowserPanel {
         let primary_fg = to_hsla(self.tokens.primary_foreground);
 
         let counts = self.annotations.counts();
-        let annotating = self.annotations.annotating;
         let annotations_open = self.annotations.queue_open;
         let annotations_label = if counts.waiting > 0 {
             format!("Annotations ({} waiting)", counts.waiting)
@@ -3454,9 +3035,6 @@ impl BrowserPanel {
             .gap(px(4.0))
             .cursor_pointer()
             .when(annotations_open, |el| el.bg(hover_bg))
-            .when(annotating, |el| {
-                el.bg(chrome::alpha(self.tokens.primary, 0.22))
-            })
             .hover(move |s| s.bg(hover_bg))
             .conn_tooltip(annotations_label, &self.tokens)
             .on_click(cx.listener(|this, _, _, cx| {
@@ -3466,7 +3044,7 @@ impl BrowserPanel {
             .child(superhero_icon(
                 "superhero/comment-text.svg",
                 NAV_ICON_SIZE_PX,
-                if annotating { primary } else { fg },
+                fg,
             ))
             .when(counts.waiting > 0, |el| {
                 el.child(
@@ -3498,14 +3076,7 @@ impl BrowserPanel {
         }
         let entity = cx.entity();
         let callbacks = QueuePopoverCallbacks {
-            on_toggle_annotating: {
-                let entity = entity.clone();
-                Rc::new(move |window, cx| {
-                    entity.update(cx, |this, cx| {
-                        this.toggle_annotating_mode(window, cx);
-                    });
-                })
-            },
+            on_toggle_annotating: None,
             on_remove_ids: {
                 let entity = entity.clone();
                 Rc::new(move |ids, _, cx| {
@@ -3556,8 +3127,6 @@ impl BrowserPanel {
         let hover_bg = to_hsla(self.tokens.shell_highlight);
         let control_bg = to_hsla(self.tokens.shell_control);
         let border = to_hsla(self.tokens.shell_divider_header);
-        let primary = to_hsla(self.tokens.primary);
-        let annotating = self.annotations.annotating;
 
         let annotations_btn = self.render_annotations_button(cx);
 
@@ -3593,7 +3162,7 @@ impl BrowserPanel {
                 .rounded(px(9999.0))
                 .bg(control_bg)
                 .border_1()
-                .border_color(if annotating { primary } else { border })
+                .border_color(border)
                 .child(annotations_btn)
                 .child(more_btn),
         );
@@ -4126,52 +3695,6 @@ fn map_cursor_style(kind: CursorKind) -> CursorStyle {
     }
 }
 
-/// Returns `http(s)://host[:port]` for HTTP/HTTPS URLs, matching Conn's `pageOrigin`.
-fn page_origin(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw.trim()).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return None;
-    }
-    Some(parsed.origin().ascii_serialization())
-}
-
-/// The overlay's `list` reply: the annotations of `origin`'s pages. An annotation in progress
-/// carries `connClaimedBy`, the title of the thread working on it, for its pin.
-fn overlay_annotation_list(
-    records: &[AnnotationRecord],
-    claimers: &conn_state::ClaimerTitles,
-    origin: &str,
-) -> serde_json::Value {
-    let records = records
-        .iter()
-        .filter(|record| annotation_belongs_to_origin(record, origin))
-        .filter_map(|record| {
-            let mut value = serde_json::to_value(record).ok()?;
-            let claimer = conn_state::annotation_claimer(record, claimers);
-            if let (Some(claimer), Some(fields)) = (claimer, value.as_object_mut()) {
-                fields.insert(
-                    "connClaimedBy".to_owned(),
-                    serde_json::Value::String(claimer),
-                );
-            }
-            Some(value)
-        })
-        .collect();
-    serde_json::Value::Array(records)
-}
-
-/// Only browser annotations belonging to `origin` are visible inside that site's overlay.
-fn annotation_belongs_to_origin(record: &AnnotationRecord, origin: &str) -> bool {
-    if record.source == Some(conn_state::AnnotationRecordSource::Device) {
-        return false;
-    }
-    record
-        .url
-        .as_deref()
-        .and_then(page_origin)
-        .is_some_and(|rec_origin| rec_origin == origin)
-}
-
 /// Whether the page-state count `current` differs from `seen`, which then records it.
 fn page_state_advanced(current: Option<u64>, seen: &mut Option<u64>) -> bool {
     if current == *seen {
@@ -4224,6 +3747,7 @@ fn wheel_deltas(
 }
 
 /// A capture of a drawn frame: GPUI keeps the pixels CEF painted, in the same BGRA layout.
+#[cfg(any(test, feature = "automation"))]
 fn snapshot_of_image(generation: u64, image: &RenderImage) -> Option<conn_web::FrameSnapshot> {
     let size = image.size(0);
     let width = u32::try_from(size.width.0).ok()?;
@@ -4237,80 +3761,6 @@ fn snapshot_of_image(generation: u64, image: &RenderImage) -> Option<conn_web::F
             bgra,
         },
     )
-}
-
-/// Crops a region around `(x, y, w, h)` (CSS viewport points) out of CEF's BGRA frame
-/// snapshot and encodes it as a `data:image/png;base64,...` string for `@t3tools/annotation-overlay`.
-fn encode_bgra_crop_png_data_url(
-    frame: &conn_web::FrameSnapshot,
-    scale: f32,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    pad: f64,
-) -> Option<String> {
-    use image::ImageEncoder as _;
-
-    if frame.width == 0 || frame.height == 0 {
-        return None;
-    }
-    let s = f64::from(scale.max(1.0));
-    let x0 = (((x - pad).max(0.0) * s).floor() as u32).min(frame.width.saturating_sub(1));
-    let y0 = (((y - pad).max(0.0) * s).floor() as u32).min(frame.height.saturating_sub(1));
-    let x1 = (((x + w + pad) * s).ceil() as u32).clamp(x0 + 1, frame.width);
-    let y1 = (((y + h + pad) * s).ceil() as u32).clamp(y0 + 1, frame.height);
-    let crop_w = x1.saturating_sub(x0);
-    let crop_h = y1.saturating_sub(y0);
-    if crop_w == 0 || crop_h == 0 {
-        return None;
-    }
-
-    let mut rgba = Vec::with_capacity((crop_w as usize) * (crop_h as usize) * 4);
-    let stride = (frame.width as usize) * 4;
-    for row in y0..y1 {
-        let row_start = (row as usize) * stride + (x0 as usize) * 4;
-        let row_end = row_start + (crop_w as usize) * 4;
-        let slice = frame.bgra.get(row_start..row_end)?;
-        for px in slice.as_chunks::<4>().0 {
-            // Convert BGRA -> RGBA.
-            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-        }
-    }
-
-    let mut png_bytes = Vec::new();
-    let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
-    encoder
-        .write_image(&rgba, crop_w, crop_h, image::ExtendedColorType::Rgba8)
-        .ok()?;
-    Some(format!(
-        "data:image/png;base64,{}",
-        encode_base64(&png_bytes)
-    ))
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = chunk.get(1).copied().map_or(0, u32::from);
-        let b2 = chunk.get(2).copied().map_or(0, u32::from);
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -4470,67 +3920,54 @@ mod surface_tests {
             }
         }
     }
-}
-
-#[cfg(test)]
-mod overlay_list_tests {
-    use super::*;
-
-    fn record(id: &str, url: &str, status: &str, thread: Option<&str>) -> AnnotationRecord {
-        let mut record = serde_json::json!({
-            "id": id, "comment": "Fix it", "source": "browser", "url": url,
-            "projectId": "p", "number": 1, "revision": 1, "status": status,
-            "hasScreenshot": false, "createdAt": "2026-12-11T12:00:00Z",
-        });
-        if let Some(thread) = thread {
-            record["claimedByThreadId"] = serde_json::json!(thread);
-        }
-        serde_json::from_value(record).expect("a record")
-    }
-
     #[test]
-    fn the_overlay_list_names_the_claiming_thread_of_its_origins_pins() {
-        let records = [
-            record(
-                "held",
-                "http://localhost:3000/a",
-                "in_progress",
-                Some("t-1"),
-            ),
-            record(
-                "lost",
-                "http://localhost:3000/b",
-                "in_progress",
-                Some("t-gone"),
-            ),
-            record("wait", "http://localhost:3000/c", "todo", None),
-            record("other", "https://example.com/", "in_progress", Some("t-1")),
-        ];
-        let titles = conn_state::ClaimerTitles::from([("t-1".to_owned(), "Fix it".to_owned())]);
-        let list = overlay_annotation_list(&records, &titles, "http://localhost:3000");
-        let pins: Vec<_> = list
-            .as_array()
-            .expect("a list")
-            .iter()
-            .map(|pin| {
-                (
-                    pin["id"].as_str().expect("an id"),
-                    pin.get("connClaimedBy").and_then(serde_json::Value::as_str),
-                )
-            })
-            .collect();
-        assert_eq!(
-            pins,
-            [
-                ("held", Some("Fix it")),
-                ("lost", Some(conn_state::UNKNOWN_CLAIMER)),
-                ("wait", None),
-            ],
-            "the origin's pins only; one in progress names its claimer"
-        );
-        assert_eq!(
-            list[0]["claimedByThreadId"], "t-1",
-            "the record keeps its fields"
-        );
+    fn browser_overlay_bundle_and_rpc_hooks_are_removed() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for removed in [
+            "assets/annotation-overlay/inject.js",
+            "assets/annotation-overlay/PROVENANCE.md",
+            "src/web-anchors.json",
+        ] {
+            assert!(
+                !manifest_dir.join(removed).exists(),
+                "deleted overlay asset must stay absent: {removed}"
+            );
+        }
+        for forbidden in [
+            "__CONN_ANNOTATIONS__",
+            "__ANNOTATOR_HOST__",
+            "__CONN_CAPTURE_HOOK__",
+            "__connAnnotationsChanged",
+            "__CONN_OVERLAY_REPLY__",
+            "ConnAnnotationOverlay",
+            "conn-annotation-host",
+            "attachModeSync",
+        ] {
+            assert!(
+                !BROWSER_OVERLAY_BRIDGE_JS.contains(forbidden),
+                "page bridge must not expose removed annotation overlay hook `{forbidden}`"
+            );
+        }
+        for retained in [
+            "__LARAVEL_TOOLBAR_HOST__",
+            "fillCredential",
+            "dismissCredentialInline",
+            "previewEval",
+            "previewCall",
+        ] {
+            assert!(
+                BROWSER_OVERLAY_BRIDGE_JS.contains(retained),
+                "page bridge must keep `{retained}`"
+            );
+        }
+        for removed_msg in [
+            serde_json::json!({ "type": "rpc", "requestId": "1", "op": "list" }),
+            serde_json::json!({ "type": "mode", "active": true }),
+        ] {
+            assert!(
+                serde_json::from_value::<OverlayBridgeMessage>(removed_msg.clone()).is_err(),
+                "removed overlay message must not deserialize: {removed_msg}"
+            );
+        }
     }
 }

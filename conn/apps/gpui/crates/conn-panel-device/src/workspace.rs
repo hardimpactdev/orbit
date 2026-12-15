@@ -913,7 +913,7 @@ fn render_controls_rail(
     }
     if panel.annotations.queue_open {
         let callbacks = QueuePopoverCallbacks {
-            on_toggle_annotating: {
+            on_toggle_annotating: Some({
                 let entity = entity.clone();
                 Rc::new(move |_, cx| {
                     entity.update(cx, |p, cx| {
@@ -921,7 +921,7 @@ fn render_controls_rail(
                         cx.notify();
                     });
                 })
-            },
+            }),
             on_remove_ids: {
                 let entity = entity.clone();
                 Rc::new(move |ids, _, cx| {

@@ -689,7 +689,7 @@ fn mount_with_server(
     (Mounted { window, app, chat }, seen)
 }
 
-/// What a pin's page overlay sends to `__CONN_ANNOTATIONS__.submit`.
+/// An annotation capture payload as created by a panel.
 fn capture_json(id: &str, comment: &str) -> Value {
     json!({
         "id": id, "comment": comment, "timestamp": 1.0,
@@ -702,49 +702,12 @@ fn capture(id: &str, comment: &str) -> conn_contract::AnnotationCapture {
     conn_contract::from_json(capture_json(id, comment)).expect("a capture decodes")
 }
 
-type Page = gpui_kit::WeakEntity<crate::panels::BrowserPanelHandle>;
-
-/// Submits a pin from `page`'s overlay, as the page's annotation overlay does.
-fn submit_pin(cx: &mut TestAppContext, page: &Page, request: &str, id: &str, comment: &str) {
-    cx.update(|cx| {
-        let page = page.upgrade().expect("the browser is alive");
-        page.update(cx, |page, cx| {
-            page.overlay_rpc_for_test(request, "submit", capture_json(id, comment), cx);
-        });
-    });
-}
-
-fn overlay_replies(cx: &mut TestAppContext, page: &Page) -> Vec<(String, Result<Value, String>)> {
-    cx.update(|cx| {
-        let page = page.upgrade().expect("the browser is alive");
-        page.read(cx).overlay_replies_for_test()
-    })
-}
-
 // ---------------------------------------------------------------------------------------------
 // Creating a pin.
 // ---------------------------------------------------------------------------------------------
 
-/// Waits for the overlay of `page` to hear back, and returns its replies.
-fn wait_for_overlay_replies(
-    cx: &mut TestAppContext,
-    mounted: &Mounted,
-    page: &Page,
-) -> Vec<(String, Result<Value, String>)> {
-    let mut replies = Vec::new();
-    for _ in 0..60 {
-        render_frames(cx, mounted.window);
-        replies = overlay_replies(cx, page);
-        if !replies.is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    replies
-}
-
-/// A pin made in a thread's browser tab is saved in that thread's project and queues nowhere:
-/// `annotations.create` names no thread, and no run joins the pile.
+/// An annotation action owned by a thread's browser tab is saved in that thread's project and
+/// queues nowhere: `annotations.create` names no thread, and no run joins the pile.
 #[gpui_kit::test]
 fn a_pin_in_a_threads_browser_tab_is_saved_without_a_thread(cx: &mut TestAppContext) {
     let (mounted, seen) = mount_with_server(
@@ -752,14 +715,28 @@ fn a_pin_in_a_threads_browser_tab_is_saved_without_a_thread(cx: &mut TestAppCont
         DispatchReply::Accept,
         CreateMode::Accept(Duration::ZERO),
     );
-    let (_, page) = open_thread_browser(cx, mounted.window, &mounted.app, THREAD);
+    let (tab, _) = open_thread_browser(cx, mounted.window, &mounted.app, THREAD);
     let mut log = Vec::new();
     wait_for(cx, &seen, &mut log, |e| {
         *e == Seen::Subscribe(PROJECT.to_owned())
     });
 
     mounted.show(cx, THREAD, queued_thread(THREAD, true, &[]));
-    submit_pin(cx, &page, "1", "ann-new", "Make the save button blue");
+    let replied: std::rc::Rc<std::cell::RefCell<Vec<Result<String, String>>>> =
+        std::rc::Rc::default();
+    let sink = replied.clone();
+    mounted.app.update(cx, |app, cx| {
+        app.annotation_action_for_test(
+            Some(tab),
+            AnnotationAction::Create {
+                capture: capture("ann-new", "Make the save button blue"),
+                reply: Some(CreateReply::new(move |result, _| {
+                    sink.borrow_mut().push(result.map(|record| record.id));
+                })),
+            },
+            cx,
+        );
+    });
     let created = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Create { .. }));
     assert_eq!(
         created,
@@ -769,13 +746,17 @@ fn a_pin_in_a_threads_browser_tab_is_saved_without_a_thread(cx: &mut TestAppCont
         },
         "annotations.create names no thread: a thread claims the pin"
     );
-    let replies = wait_for_overlay_replies(cx, &mounted, &page);
-    assert_eq!(replies.len(), 1, "the overlay hears back once");
-    assert_eq!(replies[0].0, "1");
+    for _ in 0..60 {
+        render_frames(cx, mounted.window);
+        if !replied.borrow().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(
-        replies[0].1.as_ref().ok().and_then(|v| v["id"].as_str()),
-        Some("ann-new"),
-        "the overlay gets the saved annotation, so its pin stays"
+        *replied.borrow(),
+        vec![Ok("ann-new".to_owned())],
+        "the caller gets the saved annotation"
     );
     let calls = annotation_calls(&quiet(cx, &seen));
     assert!(calls.is_empty(), "nothing queues the pin: {calls:?}");
@@ -854,18 +835,41 @@ fn a_pin_on_a_files_diagram_is_saved_in_the_shown_threads_project(cx: &mut TestA
     );
 }
 
-/// A refused create shows an error in the chat, and the panel hears it, so the page's overlay
-/// keeps the pin and its comment.
+/// A refused create shows an error in the chat, and the panel hears it so it keeps the pin
+/// and its comment.
 #[gpui_kit::test]
 fn a_refused_create_shows_an_error_and_keeps_the_pin(cx: &mut TestAppContext) {
     let (mounted, seen) = mount_with_server(cx, DispatchReply::Accept, CreateMode::Refuse);
-    let (_, page) = open_thread_browser(cx, mounted.window, &mounted.app, THREAD);
-    submit_pin(cx, &page, "7", "ann-refused", "Bigger title");
+    let (tab, _) = open_thread_browser(cx, mounted.window, &mounted.app, THREAD);
+    let browser_replied: std::rc::Rc<std::cell::RefCell<Vec<Result<String, String>>>> =
+        std::rc::Rc::default();
+    let browser_sink = browser_replied.clone();
+    mounted.app.update(cx, |app, cx| {
+        app.annotation_action_for_test(
+            Some(tab),
+            AnnotationAction::Create {
+                capture: capture("ann-refused", "Bigger title"),
+                reply: Some(CreateReply::new(move |result, _| {
+                    browser_sink
+                        .borrow_mut()
+                        .push(result.map(|record| record.id));
+                })),
+            },
+            cx,
+        );
+    });
     let mut log = Vec::new();
     wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Create { .. }));
-    let replies = wait_for_overlay_replies(cx, &mounted, &page);
-    assert_eq!(replies.len(), 1, "the overlay hears back once: {replies:?}");
-    let error = replies[0].1.clone().expect_err("the create was refused");
+    for _ in 0..60 {
+        render_frames(cx, mounted.window);
+        if !browser_replied.borrow().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let replies = browser_replied.borrow().clone();
+    assert_eq!(replies.len(), 1, "the caller hears back once: {replies:?}");
+    let error = replies[0].clone().expect_err("the create was refused");
     assert!(
         error.starts_with("Could not save the annotation: ") && error.contains(REFUSAL),
         "{error}"
@@ -968,12 +972,18 @@ fn draft_pins_are_saved_and_its_launch_queues_nothing(cx: &mut TestAppContext) {
         CreateMode::Accept(Duration::ZERO),
     );
     let tab = open_draft_browser(cx, &mounted);
-    let page = cx
-        .update(|cx| mounted.app.read(cx).browser_weak_for_test(tab, cx))
-        .expect("the draft's tab has a browser");
 
     let mut log = Vec::new();
-    submit_pin(cx, &page, "1", "draft-1", "First pin");
+    mounted.app.update(cx, |app, cx| {
+        app.annotation_action_for_test(
+            Some(tab),
+            AnnotationAction::Create {
+                capture: capture("draft-1", "First pin"),
+                reply: None,
+            },
+            cx,
+        );
+    });
     wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Create { .. }));
     assert_eq!(
         annotation_calls(&log),
@@ -1326,8 +1336,9 @@ fn there_is_no_annotation_strip_and_no_watch_switch(cx: &mut TestAppContext) {
         ] {
             assert!(window.try_find_by_label(gone).is_none(), "`{gone}` is gone");
         }
-        // The Annotate switch stays.
-        assert!(window.try_find("annotations-annotate-row").is_some());
+        // Browser uses standalone macOS Annotator, so the in-page Annotate switch is gone too.
+        assert!(window.try_find("annotations-annotate-row").is_none());
+        assert!(window.try_find("annotations-annotate-switch").is_none());
     })
     .expect("mounted window");
 }
