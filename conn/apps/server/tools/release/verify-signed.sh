@@ -1,7 +1,7 @@
 #!/bin/bash
 # Verifies a signed Conn Server.app zip against the unsigned zip and manifest it was signed from
 # (README.md beside this file). The release workflow runs it on a GitHub-hosted Mac before it
-# publishes; sign-macos.sh runs it with --no-run before it uploads.
+# publishes; sign-macos.sh runs it with --no-run before handoff.
 #
 #   verify-signed.sh --unsigned-dir <dir with the unsigned zip and manifest>
 #                    --signed-dir <dir with the signed zip and .sha256>
@@ -10,8 +10,9 @@
 # Checks: the manifest and the unsigned zip; the signed zip's .sha256, paths, modes and
 # Info.plist; codesign --verify --strict against the release's designated requirement (Apple
 # Developer ID trust, team, identifier) and that the signature embeds it; the identifier, team,
-# the Developer ID chain, hardened runtime and secure timestamp; no entitlements; that the signed bundle equals the unsigned one except Contents/_CodeSignature and
-# the executable's signature (each executable compared after `codesign --remove-signature`).
+# the Developer ID chain, hardened runtime and secure timestamp; no entitlements. Only
+# Contents/_CodeSignature, the executable signature and its proven __LINKEDIT page rounding
+# may differ between bundles (release-lib.mjs).
 # Without --no-run it then runs the signed `conn-server --version` and starts the SDK host from
 # Contents/Resources, on a throwaway runner only.
 set -euo pipefail
@@ -85,14 +86,15 @@ codesign -d --entitlements - --xml "$app" >"$work/entitlements" 2>/dev/null
 release check-entitlements --file "$work/entitlements"
 
 # The executable carries its signature inside; compare both without one.
-cp "$work/u/$APP/Contents/MacOS/conn-server" "$work/unsigned-exe"
-cp "$app/Contents/MacOS/conn-server" "$work/signed-exe"
+unsigned_exe="$work/u/$APP/Contents/MacOS/conn-server"
+signed_exe="$app/Contents/MacOS/conn-server"
+cp "$unsigned_exe" "$work/unsigned-exe"
+cp "$signed_exe" "$work/signed-exe"
 codesign --remove-signature "$work/unsigned-exe"
 codesign --remove-signature "$work/signed-exe"
-stripped_unsigned="$(shasum -a 256 "$work/unsigned-exe" | cut -d ' ' -f 1)"
-stripped_signed="$(shasum -a 256 "$work/signed-exe" | cut -d ' ' -f 1)"
 release compare-signed --manifest "$manifest" --signed-zip "$signed_zip" \
-  --stripped-unsigned "$stripped_unsigned" --stripped-signed "$stripped_signed"
+  --unsigned-exe "$unsigned_exe" --signed-exe "$signed_exe" \
+  --stripped-unsigned "$work/unsigned-exe" --stripped-signed "$work/signed-exe"
 
 if ((run)); then
   reported="$(env -i HOME="$work/home" PATH=/usr/bin:/bin "$app/Contents/MacOS/conn-server" --version)"

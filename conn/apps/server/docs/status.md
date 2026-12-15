@@ -6,6 +6,10 @@ it with every merged step.
 
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
+The [release verifier](../tools/release/README.md#isolated-rehearsal) checks retained
+`__LINKEDIT.vmsize` against each original arm64 signature allocation. Linux fixtures cover
+the rounding difference and tampering. Real Apple signing still needs a hardware check.
+
 The history route accepts `aroundItemId` and `afterItemId` alongside the existing older
 cursor. Timeline and messages pages report `hasNewer`. On first open, the engine builds
 a compact SQLite index for existing histories. The store tests cover inherited visibility,
