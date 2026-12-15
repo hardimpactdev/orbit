@@ -38,7 +38,7 @@ CANARY_OTHER_UDID = "00008130-9999888877776666"
 
 COMMIT_A = "a" * 40
 COMMIT_B = "b" * 40
-DESIGNKIT_COMMIT = "c" * 40
+DESIGNKIT_COMMIT = R.APPROVED_DESIGNKIT_COMMIT
 FIXED_NOW = datetime(2026, 12, 15, 22, 0, 0, tzinfo=timezone.utc)
 
 
@@ -199,7 +199,7 @@ def build_unix_zip(members: list[dict[str, object]]) -> bytes:
 def make_info_plist(
     *,
     version: str = "0.1.0",
-    build: str = "131",
+    build: str = "145",
     bundle_id: str = R.BUNDLE_ID,
     platforms: list[str] | None = None,
     dt_platform: str = "iphoneos",
@@ -227,7 +227,7 @@ def make_info_plist(
 def make_unsigned_bundle_members(
     *,
     version: str = "0.1.0",
-    build: str = "131",
+    build: str = "145",
     exe_bytes: bytes | None = None,
     info_bytes: bytes | None = None,
     extra: list[dict[str, object]] | None = None,
@@ -254,7 +254,7 @@ def make_evidence(
     zip_bytes: bytes,
     members: list[dict[str, object]],
     version: str = "0.1.0",
-    build: str = "131",
+    build: str = "145",
     commit: str = COMMIT_A,
     release_id: str | None = None,
     created_at: datetime = FIXED_NOW - timedelta(minutes=10),
@@ -352,6 +352,18 @@ class OfflineHarness:
         self.signed_macho, self.signed_stripped = build_ios_macho(sig_slot=0x2400)  # crosses 16 KiB boundary!
 
         self.write_xcent()
+        # Keep legacy Conn.xcent with get-task-allow=true beside Conn-Release.xcent to prove
+        # automated release reads Conn-Release.xcent and preserves legacy Conn.xcent untouched.
+        self.legacy_xcent_bytes = plistlib.dumps({
+            "application-identifier": R.APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": R.TEAM_ID,
+            "aps-environment": "development",
+            "keychain-access-groups": [R.APP_IDENTIFIER],
+            "get-task-allow": True,
+        }, fmt=plistlib.FMT_XML)
+        legacy = self.config_dir / "Conn.xcent"
+        legacy.write_bytes(self.legacy_xcent_bytes)
+        os.chmod(legacy, 0o600)
         self.write_profile()
         self.write_polar_pin()
         self.reset_fake_state()
@@ -363,9 +375,8 @@ class OfflineHarness:
             "com.apple.developer.team-identifier": R.TEAM_ID,
             "aps-environment": "development",
             "keychain-access-groups": [R.APP_IDENTIFIER],
-            "get-task-allow": False,
         }
-        p = self.config_dir / "Conn.xcent"
+        p = self.config_dir / R.RELEASE_XCENT_FILENAME
         p.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_XML))
         os.chmod(p, mode)
         return p
@@ -386,7 +397,8 @@ class OfflineHarness:
                 "application-identifier": R.APP_IDENTIFIER,
                 "com.apple.developer.team-identifier": R.TEAM_ID,
                 "aps-environment": "development",
-                "keychain-access-groups": [f"{R.TEAM_ID}.*"],
+                # Real Apple iOS profiles include literal com.apple.token alongside TEAM.*
+                "keychain-access-groups": [f"{R.TEAM_ID}.*", "com.apple.token"],
                 "get-task-allow": True,
             },
         }
@@ -461,17 +473,47 @@ class OfflineHarness:
         self.set_fake("signed_extra_file", "")
         self.set_fake("tamper_resource", "")
 
-        # Polar device state
-        self.set_devices([{
-            "identifier": CANARY_CORE_ID,
-            "connectionProperties": {"pairingState": "paired", "tunnelState": "connected", "transportType": "wired"},
-            "deviceProperties": {"name": "Polar", "osVersionNumber": "27.0", "bootState": "booted"},
-            "hardwareProperties": {"udid": CANARY_UDID, "platform": "iOS", "deviceType": "iPhone", "reality": "physical"},
-        }])
-        self.set_polar_app(version="0.1.0", build="130")
+        # Real Mac devicectl --omit-deprecated-fields-in-json shape (idle paired Polar over localNetwork)
+        self.set_devices([self.make_device()])
+        self.set_polar_app(version="0.1.0", build="144")
         self.set_fake("install_rc", "0")
         self.set_fake("install_outcome", "success")
         self.set_fake("install_updates_app", "1")
+
+    @staticmethod
+    def make_device(
+        *,
+        identifier: str = CANARY_CORE_ID,
+        udid: str = CANARY_UDID,
+        name: str = "Polar",
+        boot_state: str = "booted",
+        dev_mode: int = 1,
+        device_type: str = "iPhone",
+        reality: str = "physical",
+        pairing_state: str = "paired",
+        transport_type: str = "localNetwork",
+        conn_state: str = "disconnected",
+    ) -> dict[str, object]:
+        return {
+            "identifier": identifier,
+            "properties": {
+                "state": {
+                    "name": name,
+                    "bootState": boot_state,
+                    "developerModeStatus": {"enabled": {"mode": dev_mode}},
+                },
+                "hardware": {
+                    "udid": udid,
+                    "deviceType": device_type,
+                    "reality": reality,
+                },
+                "connection": {
+                    "pairingState": pairing_state,
+                    "transportType": transport_type,
+                    "state": conn_state,
+                },
+            },
+        }
 
     def set_devices(self, devices: list[dict[str, object]], *, outcome: str = "success", rc: int = 0) -> None:
         self.set_fake("devices.json", json.dumps({"info": {"outcome": outcome}, "result": {"devices": devices}}))
@@ -481,7 +523,9 @@ class OfflineHarness:
         self,
         *,
         version: str | None = "0.1.0",
-        build: str | None = "130",
+        build: str | None = "144",
+        device_identifier: str = CANARY_CORE_ID,
+        built_by_developer: bool = True,
         apps_override: list[dict[str, object]] | None = None,
         outcome: str = "success",
         rc: int = 0,
@@ -495,16 +539,24 @@ class OfflineHarness:
                 "bundleIdentifier": R.BUNDLE_ID,
                 "version": version,
                 "bundleVersion": build,
+                "builtByDeveloper": built_by_developer,
                 "name": "Conn",
             }]
-        self.set_fake("polar_apps.json", json.dumps({"info": {"outcome": outcome}, "result": {"apps": apps}}))
+        self.set_fake("polar_apps.json", json.dumps({
+            "info": {"outcome": outcome},
+            "result": {
+                "deviceIdentifier": device_identifier,
+                "matchingBundleIdentifier": R.BUNDLE_ID,
+                "apps": apps,
+            },
+        }))
         self.set_fake("polar_apps_rc", str(rc))
 
     def stage_release(
         self,
         *,
         version: str = "0.1.0",
-        build: str = "131",
+        build: str = "145",
         commit: str = COMMIT_A,
         release_id: str | None = None,
         members: list[dict[str, object]] | None = None,
@@ -759,30 +811,39 @@ for forbidden in ("uninstall", "launch", "altool", "notarytool", "pair", "settin
         sys.exit(99)
 
 if args[:3] == ["devicectl", "list", "devices"]:
+    assert "--omit-deprecated-fields-in-json" in args
     out = pathlib.Path(args[args.index("--json-output") + 1])
     out.write_text((f / "devices.json").read_text(), encoding="utf-8")
     sys.exit(int((f / "devices_rc").read_text().strip()))
 
 if args[:4] == ["devicectl", "device", "info", "apps"]:
+    assert "--omit-deprecated-fields-in-json" in args
     out = pathlib.Path(args[args.index("--json-output") + 1])
     out.write_text((f / "polar_apps.json").read_text(), encoding="utf-8")
     sys.exit(int((f / "polar_apps_rc").read_text().strip()))
 
 if args[:4] == ["devicectl", "device", "install", "app"]:
+    assert "--omit-deprecated-fields-in-json" in args
     out = pathlib.Path(args[args.index("--json-output") + 1])
     rc = int((f / "install_rc").read_text().strip())
     outcome = (f / "install_outcome").read_text().strip()
+    dev_id = args[args.index("--device") + 1]
     app_path = pathlib.Path(args[-1])
     info = plistlib.loads((app_path / "Info.plist").read_bytes())
     if rc == 0 and outcome == "success" and (f / "install_updates_app").read_text().strip() == "1":
         apps_payload = {
             "info": {"outcome": "success"},
-            "result": {"apps": [{
-                "bundleIdentifier": info["CFBundleIdentifier"],
-                "version": info["CFBundleShortVersionString"],
-                "bundleVersion": info["CFBundleVersion"],
-                "name": info["CFBundleDisplayName"],
-            }]},
+            "result": {
+                "deviceIdentifier": dev_id,
+                "matchingBundleIdentifier": info["CFBundleIdentifier"],
+                "apps": [{
+                    "bundleIdentifier": info["CFBundleIdentifier"],
+                    "version": info["CFBundleShortVersionString"],
+                    "bundleVersion": info["CFBundleVersion"],
+                    "builtByDeveloper": True,
+                    "name": info["CFBundleDisplayName"],
+                }],
+            },
         }
         (f / "polar_apps.json").write_text(json.dumps(apps_payload), encoding="utf-8")
     out.write_text(json.dumps({"info": {"outcome": outcome}, "result": {"installedApplications": []}}), encoding="utf-8")
@@ -817,7 +878,7 @@ class TestIosPolarRelease(unittest.TestCase):
 
     def test_happy_path_signs_verifies_retains_installs_and_rereads_without_leaks(self) -> None:
         h = self.make_harness()
-        art, ev, sha = h.stage_release(version="0.1.0", build="131")
+        art, ev, sha = h.stage_release(version="0.1.0", build="145")
         code, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
 
         self.assertEqual(code, R.EXIT_OK, res)
@@ -827,9 +888,11 @@ class TestIosPolarRelease(unittest.TestCase):
         self.assertFalse(res["app_launched"])
         self.assertEqual(res["bundle_id"], R.BUNDLE_ID)
         self.assertEqual(res["version"], "0.1.0")
-        self.assertEqual(res["build_number"], "131")
-        self.assertEqual(res["previous_build_number"], "130")
+        self.assertEqual(res["build_number"], "145")
+        self.assertEqual(res["previous_build_number"], "144")
         self.assertEqual(res["unsigned_archive_sha256"], sha)
+        # Legacy Conn.xcent preserved untouched
+        self.assertEqual((h.config_dir / "Conn.xcent").read_bytes(), h.legacy_xcent_bytes)
 
         # Retained signed archive + .sha256 exist privately with mode 0600
         retained = Path(res["signed_archive_path"])
@@ -866,22 +929,29 @@ class TestIosPolarRelease(unittest.TestCase):
         self.assert_no_canary_leaks(state_text, h)
         self.assert_no_canary_leaks(sha_file.read_text(encoding="utf-8"), h)
 
-        # Read-only status reports updated Polar build and leaks nothing
+        # Read-only status reports updated Polar build, ledger high-water, and leaks nothing
         sc, status = R.execute_status(ctx=h.runtime())
         self.assertEqual(sc, R.EXIT_OK, status)
-        self.assertEqual(status["polar_installed_build"], "131")
+        self.assertEqual(status["polar_installed_version"], "0.1.0")
+        self.assertEqual(status["polar_installed_build"], "145")
+        self.assertEqual(status["ledger_high_water_build"], "145")
+        self.assertIsNone(status["pending_install"])
+        self.assertNotIn("signed_archive_path", json.dumps(status))
         self.assert_no_canary_leaks(json.dumps(status), h)
 
-    def test_accepts_xcent_without_get_task_allow_and_private_parent_dir_staging(self) -> None:
+    def test_accepts_xcent_with_explicit_false_and_private_parent_dir_staging_and_connecting_tunnel(self) -> None:
         h = self.make_harness()
         h.write_xcent({
             "application-identifier": R.APP_IDENTIFIER,
             "com.apple.developer.team-identifier": R.TEAM_ID,
             "aps-environment": "development",
             "keychain-access-groups": [R.APP_IDENTIFIER],
+            "get-task-allow": False,
         })
+        # Paired Polar reporting connection.state="connecting" wakes cleanly via pinned info apps
+        h.set_devices([h.make_device(conn_state="connecting")])
         # Artifact is 0644 inside a 0700 private staging directory -> accepted
-        art, ev, sha = h.stage_release(version="0.1.0", build="131", artifact_mode=0o644, evidence_mode=0o644)
+        art, ev, sha = h.stage_release(version="0.1.0", build="145", artifact_mode=0o644, evidence_mode=0o644)
         code, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(code, R.EXIT_OK, res)
         self.assertEqual(res["status"], "installed")
@@ -977,6 +1047,26 @@ class TestIosPolarRelease(unittest.TestCase):
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(res["error_code"], "profile_entitlements_refused")
 
+        # Profile with ONLY com.apple.token (missing actual TEAM.* / APP_ID grant) -> refused
+        h.write_profile({"Entitlements": {
+            "application-identifier": R.APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": R.TEAM_ID,
+            "aps-environment": "development",
+            "keychain-access-groups": ["com.apple.token"],
+        }})
+        _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
+        self.assertEqual(res["error_code"], "profile_entitlements_refused")
+
+        # Profile with unauthorized third-party keychain group alongside com.apple.token -> refused
+        h.write_profile({"Entitlements": {
+            "application-identifier": R.APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": R.TEAM_ID,
+            "aps-environment": "development",
+            "keychain-access-groups": [f"{R.TEAM_ID}.*", "com.apple.token", "OTHERTEAM.*"],
+        }})
+        _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
+        self.assertEqual(res["error_code"], "profile_entitlements_refused")
+
         # CMS verification failure
         h.write_profile()
         h.set_fake("cms_rc", "1")
@@ -984,7 +1074,17 @@ class TestIosPolarRelease(unittest.TestCase):
         self.assertEqual(res["error_code"], "profile_invalid")
         h.set_fake("cms_rc", "0")
 
-        # Disallowed Conn.xcent entitlements (get-task-allow=true or extra group)
+        # Signed app Conn-Release.xcent must NEVER allow com.apple.token (profile-only!)
+        h.write_xcent({
+            "application-identifier": R.APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": R.TEAM_ID,
+            "aps-environment": "development",
+            "keychain-access-groups": [R.APP_IDENTIFIER, "com.apple.token"],
+        })
+        _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
+        self.assertEqual(res["error_code"], "entitlements_refused")
+
+        # Disallowed Conn-Release.xcent entitlements (get-task-allow=true or extra group)
         h.write_xcent({
             "application-identifier": R.APP_IDENTIFIER,
             "com.apple.developer.team-identifier": R.TEAM_ID,
@@ -1009,7 +1109,7 @@ class TestIosPolarRelease(unittest.TestCase):
         h.write_xcent()
         h.set_fake("find_identity_out", "     0 valid identities found\n")
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
-        self.assertEqual(res["error_code"], "signing_identity_missing")
+        self.assertEqual(res["error_code"], "identity_unavailable")
 
         cert2 = build_der_cert(cn="Apple Development: Second Cert (CANARYMEM2)", serial=2)
         sha2 = hashlib.sha1(cert2).hexdigest().upper()
@@ -1020,7 +1120,7 @@ class TestIosPolarRelease(unittest.TestCase):
             f'  2) {sha2} "Apple Development: Second Cert (CANARYMEM2)"\n',
         )
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
-        self.assertEqual(res["error_code"], "signing_identity_ambiguous")
+        self.assertEqual(res["error_code"], "identity_unavailable")
         self.assert_no_canary_leaks(json.dumps(res), h)
         self.assertNotIn("CANARYMEM2", json.dumps(res))
 
@@ -1045,11 +1145,12 @@ class TestIosPolarRelease(unittest.TestCase):
         _, res = R.execute_release(artifact_path=art_t, evidence_path=ev_t, expected_sha256=sha_t, ctx=h.runtime())
         self.assertEqual(res["error_code"], "digest_mismatch")
 
-        # Non-main ref, Debug config, failed CI/tests, stale evidence
+        # Non-main ref, Debug config, wrong DesignKit pin, failed CI/tests, stale evidence
         bad_cases = [
             ({"source": {"ref": "refs/heads/feature"}}, "source_refused"),
             ({"source": {"repository": "someone/fork"}}, "source_refused"),
             ({"source": {"configuration": "Debug"}}, "source_refused"),
+            ({"source": {"designkit_commit": "d" * 40}}, "source_refused"),
             ({"source": {"build_host": "nick"}}, "source_refused"),
             ({"checks": {"ci_verified": False}}, "checks_refused"),
             ({"checks": {"xcode_tests_passed": False}}, "checks_refused"),
@@ -1098,7 +1199,7 @@ class TestIosPolarRelease(unittest.TestCase):
             ],
         ))
         _, res = R.execute_release(artifact_path=a, evidence_path=e, expected_sha256=s, ctx=h.runtime())
-        self.assertEqual(res["error_code"], "unexpected_nested_code")
+        self.assertEqual(res["error_code"], "nested_code_refused")
 
         # Embedded framework
         a, e, s = h.stage_release(members=make_unsigned_bundle_members(
@@ -1109,7 +1210,7 @@ class TestIosPolarRelease(unittest.TestCase):
             ],
         ))
         _, res = R.execute_release(artifact_path=a, evidence_path=e, expected_sha256=s, ctx=h.runtime())
-        self.assertEqual(res["error_code"], "unexpected_nested_code")
+        self.assertEqual(res["error_code"], "nested_code_refused")
 
         # Nested Mach-O disguised as non-executable resource inside SwiftPM bundle
         a, e, s = h.stage_release(members=make_unsigned_bundle_members(
@@ -1117,7 +1218,7 @@ class TestIosPolarRelease(unittest.TestCase):
             extra=[{"path": "Conn.app/DesignKit_DesignKit.bundle/hidden", "type": "file", "mode": 0o644, "data": h.unsigned_macho}],
         ))
         _, res = R.execute_release(artifact_path=a, evidence_path=e, expected_sha256=s, ctx=h.runtime())
-        self.assertEqual(res["error_code"], "unexpected_nested_code")
+        self.assertEqual(res["error_code"], "nested_code_refused")
 
         # Nested shell script
         a, e, s = h.stage_release(members=make_unsigned_bundle_members(
@@ -1125,7 +1226,7 @@ class TestIosPolarRelease(unittest.TestCase):
             extra=[{"path": "Conn.app/helper", "type": "file", "mode": 0o644, "data": b"#!/bin/sh\necho pwn\n"}],
         ))
         _, res = R.execute_release(artifact_path=a, evidence_path=e, expected_sha256=s, ctx=h.runtime())
-        self.assertEqual(res["error_code"], "unexpected_nested_code")
+        self.assertEqual(res["error_code"], "nested_code_refused")
 
         # Pre-smuggled embedded.mobileprovision in unsigned input
         a, e, s = h.stage_release(members=make_unsigned_bundle_members(
@@ -1200,55 +1301,64 @@ class TestIosPolarRelease(unittest.TestCase):
         art, ev, sha = h.stage_release()
 
         # Absent (another iPhone connected, NOT Polar -> never guess!)
-        h.set_devices([{
-            "identifier": "99999999-9999-9999-9999-999999999999",
-            "connectionProperties": {"pairingState": "paired", "tunnelState": "connected"},
-            "deviceProperties": {"name": "OtherPhone", "bootState": "booted"},
-            "hardwareProperties": {"udid": CANARY_OTHER_UDID, "platform": "iOS", "deviceType": "iPhone", "reality": "physical"},
-        }])
+        h.set_devices([h.make_device(
+            identifier="99999999-9999-9999-9999-999999999999",
+            udid=CANARY_OTHER_UDID,
+            name="OtherPhone",
+            conn_state="connected",
+        )])
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
-        self.assertEqual(res["error_code"], "polar_absent")
+        self.assertEqual(res["error_code"], "polar_not_found")
 
         # Ambiguous (two devices named Polar)
         h.set_devices([
-            {
-                "identifier": CANARY_CORE_ID,
-                "connectionProperties": {"pairingState": "paired", "tunnelState": "connected"},
-                "deviceProperties": {"name": "Polar", "bootState": "booted"},
-                "hardwareProperties": {"udid": CANARY_UDID, "platform": "iOS", "deviceType": "iPhone", "reality": "physical"},
-            },
-            {
-                "identifier": "99999999-9999-9999-9999-999999999999",
-                "connectionProperties": {"pairingState": "paired", "tunnelState": "connected"},
-                "deviceProperties": {"name": "Polar", "bootState": "booted"},
-                "hardwareProperties": {"udid": CANARY_OTHER_UDID, "platform": "iOS", "deviceType": "iPhone", "reality": "physical"},
-            },
+            h.make_device(),
+            h.make_device(identifier="99999999-9999-9999-9999-999999999999", udid=CANARY_OTHER_UDID, name="Polar"),
         ])
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(res["error_code"], "polar_ambiguous")
 
         # Unpaired Polar
-        h.set_devices([{
-            "identifier": CANARY_CORE_ID,
-            "connectionProperties": {"pairingState": "unpaired", "tunnelState": "connected"},
-            "deviceProperties": {"name": "Polar", "bootState": "booted"},
-            "hardwareProperties": {"udid": CANARY_UDID, "platform": "iOS", "deviceType": "iPhone", "reality": "physical"},
-        }])
+        h.set_devices([h.make_device(pairing_state="unpaired")])
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(res["error_code"], "polar_unpaired")
+
+        # Developer Mode disabled on Polar -> refused
+        h.set_devices([h.make_device(dev_mode=0)])
+        _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
+        self.assertEqual(res["error_code"], "polar_unavailable")
+
+        # Idle disconnected Polar whose on-demand tunnel fails during info apps -> never installs!
+        h.set_devices([h.make_device(conn_state="disconnected")])
+        h.set_polar_app(rc=1)
+        _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
+        self.assertEqual(res["error_code"], "devicectl_info_failed")
+        self.assertNotIn("devicectl device install", h.read_log())
+
+        # Apps response deviceIdentifier mismatch -> refused, never installs!
+        h.reset_fake_state()
+        h.set_polar_app(device_identifier="99999999-9999-9999-9999-999999999999")
+        _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
+        self.assertEqual(res["error_code"], "polar_mismatch")
+
+        # Apps response builtByDeveloper=false -> refused, never installs!
+        h.reset_fake_state()
+        h.set_polar_app(built_by_developer=False)
+        _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
+        self.assertEqual(res["error_code"], "installed_app_invalid")
 
         # App absent on Polar -> fail closed (in-place update only)
         h.reset_fake_state()
         h.set_polar_app(version=None, build=None)
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
-        self.assertEqual(res["error_code"], "installed_app_absent")
+        self.assertEqual(res["error_code"], "polar_app_not_installed")
         self.assertNotRegex(h.read_log(), r"(?m)^codesign ")
 
     def test_refuses_downgrade_and_skips_equal_build_without_signing_or_installing(self) -> None:
         h = self.make_harness()
 
-        # Older build 129 vs installed 130 -> refused_downgrade (exit 3)
-        art_old, ev_old, sha_old = h.stage_release(version="0.1.0", build="129")
+        # Older build 143 vs installed 144 -> refused_downgrade (exit 3)
+        art_old, ev_old, sha_old = h.stage_release(version="0.1.0", build="143")
         code, res = R.execute_release(artifact_path=art_old, evidence_path=ev_old, expected_sha256=sha_old, ctx=h.runtime())
         self.assertEqual(code, R.EXIT_DOWNGRADE)
         self.assertEqual(res["status"], "refused_downgrade")
@@ -1256,24 +1366,24 @@ class TestIosPolarRelease(unittest.TestCase):
         self.assertNotRegex(h.read_log(), r"(?m)^codesign ")
         self.assertNotIn("devicectl device install", h.read_log())
 
-        # Older marketing version 0.0.9 even with higher build 131 -> refused_downgrade (exit 3)
-        art_ver_down, ev_ver_down, sha_ver_down = h.stage_release(version="0.0.9", build="131")
+        # Older marketing version 0.0.9 even with higher build 145 -> refused_downgrade (exit 3)
+        art_ver_down, ev_ver_down, sha_ver_down = h.stage_release(version="0.0.9", build="145")
         code, res = R.execute_release(
             artifact_path=art_ver_down, evidence_path=ev_ver_down, expected_sha256=sha_ver_down, ctx=h.runtime()
         )
         self.assertEqual(code, R.EXIT_DOWNGRADE)
         self.assertEqual(res["status"], "refused_downgrade")
 
-        # Marketing version bump 0.2.0 without increasing build 130 -> refused_downgrade (exit 3)
-        art_same_b, ev_same_b, sha_same_b = h.stage_release(version="0.2.0", build="130")
+        # Marketing version bump 0.2.0 without increasing build 144 -> refused_downgrade (exit 3)
+        art_same_b, ev_same_b, sha_same_b = h.stage_release(version="0.2.0", build="144")
         code, res = R.execute_release(
             artifact_path=art_same_b, evidence_path=ev_same_b, expected_sha256=sha_same_b, ctx=h.runtime()
         )
         self.assertEqual(code, R.EXIT_DOWNGRADE)
         self.assertEqual(res["status"], "refused_downgrade")
 
-        # Equal build 130 vs installed 130 -> skipped_equal (exit 0)
-        art_eq, ev_eq, sha_eq = h.stage_release(version="0.1.0", build="130")
+        # Equal build 144 vs installed 144 -> skipped_equal (exit 0)
+        art_eq, ev_eq, sha_eq = h.stage_release(version="0.1.0", build="144")
         code, res = R.execute_release(artifact_path=art_eq, evidence_path=ev_eq, expected_sha256=sha_eq, ctx=h.runtime())
         self.assertEqual(code, R.EXIT_OK, res)
         self.assertEqual(res["status"], "skipped_equal")
@@ -1285,62 +1395,69 @@ class TestIosPolarRelease(unittest.TestCase):
     def test_install_failure_preserves_last_good_and_retry_succeeds_and_lost_reply_replays(self) -> None:
         h = self.make_harness()
 
-        # 1. Install build 131 cleanly (establishes last good result)
-        art131, ev131, sha131 = h.stage_release(version="0.1.0", build="131", commit=COMMIT_A)
-        code, res131 = R.execute_release(artifact_path=art131, evidence_path=ev131, expected_sha256=sha131, ctx=h.runtime())
-        self.assertEqual(code, R.EXIT_OK, res131)
-        self.assertEqual(res131["status"], "installed")
+        # 1. Install build 145 cleanly (establishes last good result)
+        art145, ev145, sha145 = h.stage_release(version="0.1.0", build="145", commit=COMMIT_A)
+        code, res145 = R.execute_release(artifact_path=art145, evidence_path=ev145, expected_sha256=sha145, ctx=h.runtime())
+        self.assertEqual(code, R.EXIT_OK, res145)
+        self.assertEqual(res145["status"], "installed")
 
-        # 2. Attempt build 132 while devicectl install fails -> preserves last_verified_install=131
-        art132, ev132, sha132 = h.stage_release(version="0.1.0", build="132", commit=COMMIT_B)
+        # 2. Attempt build 146 while devicectl install fails -> preserves last_verified_install=145
+        art146, ev146, sha146 = h.stage_release(version="0.1.0", build="146", commit=COMMIT_B)
         h.set_fake("install_rc", "1")
-        code, res_fail = R.execute_release(artifact_path=art132, evidence_path=ev132, expected_sha256=sha132, ctx=h.runtime())
+        code, res_fail = R.execute_release(artifact_path=art146, evidence_path=ev146, expected_sha256=sha146, ctx=h.runtime())
         self.assertEqual(code, R.EXIT_ERROR)
         self.assertEqual(res_fail["error_code"], "polar_install_failed")
         self.assertTrue(res_fail["last_good_preserved"])
         state_after_fail = json.loads((h.state_dir / "state.json").read_text())
-        self.assertEqual(state_after_fail["last_verified_install"]["build_number"], "131")
-        self.assertTrue(Path(res131["signed_archive_path"]).is_file())
+        self.assertEqual(state_after_fail["last_verified_install"]["build_number"], "145")
+        self.assertTrue(Path(res145["signed_archive_path"]).is_file())
 
-        # 3. Retry build 132 once Polar is healthy -> installs 132 cleanly
+        # 3. Retry build 146 once Polar is healthy -> installs 146 cleanly
         h.set_fake("install_rc", "0")
-        code, res132 = R.execute_release(artifact_path=art132, evidence_path=ev132, expected_sha256=sha132, ctx=h.runtime())
-        self.assertEqual(code, R.EXIT_OK, res132)
-        self.assertEqual(res132["status"], "installed")
-        self.assertEqual(res132["build_number"], "132")
+        code, res146 = R.execute_release(artifact_path=art146, evidence_path=ev146, expected_sha256=sha146, ctx=h.runtime())
+        self.assertEqual(code, R.EXIT_OK, res146)
+        self.assertEqual(res146["status"], "installed")
+        self.assertEqual(res146["build_number"], "146")
 
-        # 4. Lost-reply retry of exact same build 132 -> idempotent replay without re-signing or re-installing
+        # 4. Lost-reply retry of exact same build 146 -> idempotent replay without re-signing or re-installing
         h.log_path.write_text("", encoding="utf-8")
-        code, res_replay = R.execute_release(artifact_path=art132, evidence_path=ev132, expected_sha256=sha132, ctx=h.runtime())
+        code, res_replay = R.execute_release(artifact_path=art146, evidence_path=ev146, expected_sha256=sha146, ctx=h.runtime())
         self.assertEqual(code, R.EXIT_OK, res_replay)
         self.assertEqual(res_replay["status"], "already_installed")
         self.assertTrue(res_replay["idempotent_replay"])
         self.assertFalse(res_replay["installed"])
-        self.assertEqual(res_replay["signed_archive_sha256"], res132["signed_archive_sha256"])
+        self.assertEqual(res_replay["signed_archive_sha256"], res146["signed_archive_sha256"])
         self.assertNotRegex(h.read_log(), r"(?m)^codesign ")
         self.assertNotIn("devicectl device install", h.read_log())
 
-        # 5. Post-install re-read mismatch (install reported success, Polar still shows 132) -> fail closed
-        art133, ev133, sha133 = h.stage_release(version="0.1.0", build="133", commit=COMMIT_B)
+        # 5. Post-install re-read mismatch (install reported success, Polar still shows 146) -> fail closed
+        art147, ev147, sha147 = h.stage_release(version="0.1.0", build="147", commit=COMMIT_B)
         h.set_fake("install_updates_app", "0")
-        code, res_reread = R.execute_release(artifact_path=art133, evidence_path=ev133, expected_sha256=sha133, ctx=h.runtime())
+        code, res_reread = R.execute_release(artifact_path=art147, evidence_path=ev147, expected_sha256=sha147, ctx=h.runtime())
         self.assertEqual(code, R.EXIT_ERROR)
         self.assertEqual(res_reread["error_code"], "post_install_verification_failed")
-        state_still_132 = json.loads((h.state_dir / "state.json").read_text())
-        self.assertEqual(state_still_132["last_verified_install"]["build_number"], "132")
+        state_still_146 = json.loads((h.state_dir / "state.json").read_text())
+        self.assertEqual(state_still_146["last_verified_install"]["build_number"], "146")
 
-        # 6. Crash-after-install recovery: Polar actually landed 133 while state had pending_install=133
-        h.set_polar_app(version="0.1.0", build="133")
+        # Status reflects high-water 147 (from pending_install/last_good_signed) while Polar is still 146
+        sc, st_pending = R.execute_status(ctx=h.runtime())
+        self.assertEqual(sc, R.EXIT_OK, st_pending)
+        self.assertEqual(st_pending["polar_installed_build"], "146")
+        self.assertEqual(st_pending["ledger_high_water_build"], "147")
+        self.assertEqual(st_pending["pending_install"]["build_number"], "147")
+
+        # 6. Crash-after-install recovery: Polar actually landed 147 while state had pending_install=147
+        h.set_polar_app(version="0.1.0", build="147")
         h.log_path.write_text("", encoding="utf-8")
-        code, res_rec = R.execute_release(artifact_path=art133, evidence_path=ev133, expected_sha256=sha133, ctx=h.runtime())
+        code, res_rec = R.execute_release(artifact_path=art147, evidence_path=ev147, expected_sha256=sha147, ctx=h.runtime())
         self.assertEqual(code, R.EXIT_OK, res_rec)
         self.assertEqual(res_rec["status"], "already_installed")
         self.assertTrue(res_rec["idempotent_replay"])
         self.assertTrue(res_rec["recovered_from_prior_install"])
         self.assertNotIn("devicectl device install", h.read_log())
-        state_now_133 = json.loads((h.state_dir / "state.json").read_text())
-        self.assertEqual(state_now_133["last_verified_install"]["build_number"], "133")
-        self.assertIsNone(state_now_133["pending_install"])
+        state_now_147 = json.loads((h.state_dir / "state.json").read_text())
+        self.assertEqual(state_now_147["last_verified_install"]["build_number"], "147")
+        self.assertIsNone(state_now_147["pending_install"])
 
     def test_concurrent_invocation_fails_closed_on_lock(self) -> None:
         h = self.make_harness()
@@ -1359,7 +1476,7 @@ class TestIosPolarRelease(unittest.TestCase):
 
     def test_sealed_environment_blocks_poisoned_caller_env_and_ledger_enforces_monotonicity(self) -> None:
         h = self.make_harness()
-        art131, ev131, sha131 = h.stage_release(version="0.1.0", build="131", commit=COMMIT_A)
+        art145, ev145, sha145 = h.stage_release(version="0.1.0", build="145", commit=COMMIT_A)
         poisoned = {
             "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
             "CODESIGN_ALLOCATE": "/tmp/evil-allocate",
@@ -1369,7 +1486,7 @@ class TestIosPolarRelease(unittest.TestCase):
         old = {k: os.environ.get(k) for k in poisoned}
         try:
             os.environ.update(poisoned)
-            code, res = R.execute_release(artifact_path=art131, evidence_path=ev131, expected_sha256=sha131, ctx=h.runtime())
+            code, res = R.execute_release(artifact_path=art145, evidence_path=ev145, expected_sha256=sha145, ctx=h.runtime())
             self.assertEqual(code, R.EXIT_OK, res)
             self.assertNotIn("LEAKED_ENV", h.read_log())
         finally:
@@ -1379,11 +1496,11 @@ class TestIosPolarRelease(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
-        # Even if Polar is manually reverted to 130, ledger refuses reusing build 131 with different bytes
-        h.set_polar_app(version="0.1.0", build="130")
-        art131_diff, ev131_diff, sha131_diff = h.stage_release(version="0.1.0", build="131", commit=COMMIT_B)
+        # Even if Polar is manually reverted to 144, ledger refuses reusing build 145 with different bytes
+        h.set_polar_app(version="0.1.0", build="144")
+        art145_diff, ev145_diff, sha145_diff = h.stage_release(version="0.1.0", build="145", commit=COMMIT_B)
         code, res = R.execute_release(
-            artifact_path=art131_diff, evidence_path=ev131_diff, expected_sha256=sha131_diff, ctx=h.runtime()
+            artifact_path=art145_diff, evidence_path=ev145_diff, expected_sha256=sha145_diff, ctx=h.runtime()
         )
         self.assertEqual(code, R.EXIT_DOWNGRADE)
         self.assertEqual(res["error_code"], "ledger_monotonicity_refused")

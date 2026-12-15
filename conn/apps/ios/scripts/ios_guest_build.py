@@ -1,0 +1,834 @@
+#!/usr/bin/env python3
+"""Standalone unsigned Release build and offscreen simulator test runner for `nick-vm`.
+
+Executes ONLY inside a disposable VMPal clone of stopped `nick-vm` (refuses to run on
+physical signing host `nick`). Designed to be embedded directly into the Technician
+(`crates/agent/src/macos/polar_release.rs`) and run under `/usr/local/bin/python3 -I`
+with stdlib only (no PyYAML or third-party dependencies).
+
+Callable interface (invoked inside the guest via `vmpal exec`):
+
+    /usr/local/bin/python3 -I polar-build.py \\
+        --orbit-archive polar-orbit.tar.gz \\
+        --designkit-archive polar-design-kit.tar.gz \\
+        --build-number <positive-decimal-int> \\
+        --output-zip polar-unsigned.zip \\
+        --work-dir polar-work-<build> \\
+        [--expected-marketing-version <X.Y.Z>] \\
+        [--output-report polar-build-report.json]
+
+Build & verification steps (all fail closed):
+    1. Verify macOS VM guest (`kern.hv_vmm_present == 1`, `hostname -s != nick`).
+    2. Safely extract pinned Orbit and sibling DesignKit tarballs into isolated work dir.
+    3. Verify `project.yml`, run `xcodegen generate --spec project.yml`, verify `Conn.xcodeproj`.
+    4. Run `apps/ios/scripts/ios-bindings.sh --check` and `apps/ios/scripts/build-core.sh`.
+    5. Create a dedicated disposable iOS simulator, run full `Conn` scheme simulator tests
+       (`ConnTests` + `ConnUITests`) offscreen with `CODE_SIGNING_ALLOWED=NO`, verify exact
+       `xcresulttool` summary & bundle test nodes, and unconditionally delete the simulator.
+    6. Archive generic iOS Release `Conn.app` with `CODE_SIGNING_ALLOWED=NO` and assigned
+       `CURRENT_PROJECT_VERSION=<build-number>`, verify unsigned bundle/Info.plist/Mach-O.
+    7. Package `Conn.app` with `ditto -c -k --keepParent --norsrc --noextattr --noacl`.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path, PurePosixPath
+import plistlib
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+from typing import Any
+
+SCHEMA_GUEST_REPORT = "conn-ios-guest-build-report/1"
+BUNDLE_NAME = "Conn.app"
+BUNDLE_ID = "com.nckrtl.conn.ios"
+EXECUTABLE_NAME = "Conn"
+TEAM_ID = "9SVJ4SYB9B"
+EXPECTED_DESIGNKIT_REL = "../../../../design-kit/DesignKit"
+FORBIDDEN_SIGNING_HOST = "nick"
+
+SAFE_HOME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+BUILD_INT_RE = re.compile(r"^[1-9][0-9]*$")
+VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$")
+
+# Thin arm64 iOS Mach-O constants
+MH_MAGIC_64 = 0xFEEDFACF
+CPU_TYPE_ARM64 = 0x0100000C
+CPU_SUBTYPE_ARM64_ALL = 0
+MH_EXECUTE = 2
+LC_VERSION_MIN_IPHONEOS = 0x25
+LC_BUILD_VERSION = 0x32
+PLATFORM_IOS = 2
+
+TOOL_TIMEOUT_QUICK = 120
+TOOL_TIMEOUT_RUST = 20 * 60
+TOOL_TIMEOUT_TEST = 20 * 60
+TOOL_TIMEOUT_ARCHIVE = 20 * 60
+
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+XCODEGEN_CANDIDATES = (
+    Path("/opt/homebrew/bin/xcodegen"),
+    Path("/usr/local/bin/xcodegen"),
+    Path("/usr/bin/xcodegen"),
+)
+
+MAX_TAR_ENTRIES = 65536
+MAX_TAR_BYTES = 2 * 1024 * 1024 * 1024
+
+
+class GuestBuildError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class GuestRuntime:
+    platform: str
+    home: Path
+    xcodebuild_bin: Path
+    xcrun_bin: Path
+    ditto_bin: Path
+    sysctl_bin: Path
+    hostname_bin: Path
+    bash_bin: Path
+    xcodegen_candidates: tuple[Path, ...] = XCODEGEN_CANDIDATES
+    extra_env: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def live(cls) -> GuestRuntime:
+        home_raw = os.environ.get("HOME", "")
+        if not home_raw or not home_raw.startswith("/"):
+            raise GuestBuildError("invalid_environment", "HOME must be an absolute path")
+        return cls(
+            platform=sys.platform,
+            home=Path(home_raw).resolve(),
+            xcodebuild_bin=Path("/usr/bin/xcodebuild"),
+            xcrun_bin=Path("/usr/bin/xcrun"),
+            ditto_bin=Path("/usr/bin/ditto"),
+            sysctl_bin=Path("/usr/sbin/sysctl"),
+            hostname_bin=Path("/bin/hostname"),
+            bash_bin=Path("/bin/bash"),
+        )
+
+    def tool_env(self, *, tmpdir: Path, cargo_target_dir: Path | None = None) -> dict[str, str]:
+        cargo_bin = self.home / ".cargo" / "bin"
+        path_parts = [str(cargo_bin)] if cargo_bin.is_dir() else []
+        path_parts.append(SYSTEM_PATH)
+        env: dict[str, str] = {
+            "PATH": ":".join(path_parts),
+            "HOME": str(self.home),
+            "USER": os.environ.get("USER", ""),
+            "LOGNAME": os.environ.get("LOGNAME", os.environ.get("USER", "")),
+            "TMPDIR": str(tmpdir),
+            "LANG": "C",
+            "LC_ALL": "C",
+            "CARGO_INCREMENTAL": "0",
+            "CARGO_BUILD_JOBS": "2",
+        }
+        if cargo_target_dir is not None:
+            env["CARGO_TARGET_DIR"] = str(cargo_target_dir)
+        if self.extra_env:
+            env.update(self.extra_env)
+        return env
+
+
+def run_cmd(
+    cmd: list[str],
+    rt: GuestRuntime,
+    *,
+    cwd: Path | None = None,
+    tmpdir: Path,
+    cargo_target_dir: Path | None = None,
+    timeout: int = TOOL_TIMEOUT_QUICK,
+) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd is not None else None,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=rt.tool_env(tmpdir=tmpdir, cargo_target_dir=cargo_target_dir),
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise GuestBuildError("tool_timeout", f"command timed out: {Path(cmd[0]).name}")
+    except OSError:
+        raise GuestBuildError("tool_unavailable", f"required tool unavailable: {Path(cmd[0]).name}")
+
+
+def _validate_home_rel_name(name: str, label: str) -> Path:
+    if not SAFE_HOME_NAME_RE.match(name) or "/" in name or "\\" in name or ".." in name:
+        raise GuestBuildError("unsafe_path", f"{label} must be a single safe filename under HOME")
+    return Path(name)
+
+
+def _find_xcodegen(rt: GuestRuntime) -> Path:
+    for cand in rt.xcodegen_candidates:
+        if cand.is_file() and not cand.is_symlink() and os.access(cand, os.X_OK):
+            return cand
+    raise GuestBuildError("tool_unavailable", "xcodegen binary not found at fixed guest paths")
+
+
+def verify_guest_vm_host(rt: GuestRuntime, tmpdir: Path) -> str:
+    """Refuse to run anywhere except inside a disposable macOS VM guest (never physical nick)."""
+    if rt.platform != "darwin":
+        raise GuestBuildError("host_refused", "guest build runs inside macOS VM guest only")
+    for bin_path in (rt.xcodebuild_bin, rt.xcrun_bin, rt.ditto_bin, rt.sysctl_bin, rt.hostname_bin, rt.bash_bin):
+        if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+            raise GuestBuildError("tool_unavailable", f"required guest tool missing: {bin_path.name}")
+
+    hv = run_cmd([str(rt.sysctl_bin), "-n", "kern.hv_vmm_present"], rt, tmpdir=tmpdir)
+    if hv.returncode != 0 or hv.stdout.decode("utf-8", "replace").strip() != "1":
+        raise GuestBuildError("host_refused", "guest build must run inside a VM (kern.hv_vmm_present != 1)")
+
+    hn = run_cmd([str(rt.hostname_bin), "-s"], rt, tmpdir=tmpdir)
+    short_host = hn.stdout.decode("utf-8", "replace").strip() if hn.returncode == 0 else ""
+    if not short_host or short_host.lower() == FORBIDDEN_SIGNING_HOST:
+        raise GuestBuildError("host_refused", "guest build refuses to run on physical signing host nick")
+    return short_host
+
+
+def safe_extract_tar_gz(archive_path: Path, dest_dir: Path, *, label: str) -> None:
+    """Extract a tar.gz strictly inside `dest_dir`, rejecting traversal, escaping links, and devices."""
+    if archive_path.is_symlink() or not archive_path.is_file():
+        raise GuestBuildError("archive_missing", f"{label} archive is missing or a symlink")
+    dest_resolved = dest_dir.resolve()
+    try:
+        with tarfile.open(archive_path, "r:gz") as tf:
+            members = tf.getmembers()
+            if not members or len(members) > MAX_TAR_ENTRIES:
+                raise GuestBuildError("archive_unsafe", f"{label} archive entry count out of bounds")
+            total_bytes = 0
+            for m in members:
+                if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+                    raise GuestBuildError("archive_unsafe", f"{label} archive contains special device entry")
+                raw = m.name
+                if raw.startswith("/") or "\\" in raw or "\x00" in raw:
+                    raise GuestBuildError("archive_unsafe", f"{label} archive contains unsafe path")
+                parts = PurePosixPath(raw).parts
+                if any(p == ".." for p in parts):
+                    raise GuestBuildError("archive_unsafe", f"{label} archive contains path traversal")
+                target = (dest_resolved / raw).resolve()
+                if target != dest_resolved and not target.is_relative_to(dest_resolved):
+                    raise GuestBuildError("archive_unsafe", f"{label} archive escapes destination directory")
+                if m.issym() or m.islnk():
+                    link_base = target.parent if m.issym() else dest_resolved
+                    link_target = (link_base / m.linkname).resolve()
+                    if link_target != dest_resolved and not link_target.is_relative_to(dest_resolved):
+                        raise GuestBuildError("archive_unsafe", f"{label} archive contains escaping link")
+                if m.isfile():
+                    total_bytes += m.size
+                    if total_bytes > MAX_TAR_BYTES:
+                        raise GuestBuildError("archive_unsafe", f"{label} archive exceeds extracted size cap")
+            tf.extractall(dest_resolved, members=members)
+    except GuestBuildError:
+        raise
+    except (tarfile.TarError, OSError):
+        raise GuestBuildError("archive_unsafe", f"failed to safely read or extract {label} tar.gz")
+
+
+@dataclass(frozen=True)
+class ProjectSpecInfo:
+    marketing_version: str
+    deployment_target: str
+    designkit_rel: str
+
+
+def parse_and_verify_project_yml(ios_dir: Path, repo_root: Path, expected_version: str | None) -> ProjectSpecInfo:
+    """Stdlib-only validation of project.yml (no PyYAML required in guest)."""
+    spec_path = ios_dir / "project.yml"
+    if spec_path.is_symlink() or not spec_path.is_file():
+        raise GuestBuildError("project_invalid", "conn/apps/ios/project.yml is missing")
+    text = spec_path.read_text(encoding="utf-8")
+
+    def extract_one(pattern: str, name: str) -> str:
+        matches = re.findall(pattern, text, re.M)
+        if not matches:
+            raise GuestBuildError("project_invalid", f"project.yml missing {name}")
+        return matches[0]
+
+    marketing_version = extract_one(r'^\s*MARKETING_VERSION:\s*"?([0-9]+(?:\.[0-9]+){1,2})"?\s*$', "MARKETING_VERSION")
+    if not VERSION_RE.match(marketing_version):
+        raise GuestBuildError("project_invalid", "project.yml MARKETING_VERSION is invalid")
+    if expected_version is not None and marketing_version != expected_version:
+        raise GuestBuildError(
+            "version_mismatch",
+            f"project.yml MARKETING_VERSION ({marketing_version}) does not match expected ({expected_version})",
+        )
+
+    bundle_id = extract_one(r'^\s*PRODUCT_BUNDLE_IDENTIFIER:\s*"?([^"\s]+)"?\s*$', "PRODUCT_BUNDLE_IDENTIFIER")
+    if bundle_id != BUNDLE_ID:
+        raise GuestBuildError("project_invalid", f"unexpected PRODUCT_BUNDLE_IDENTIFIER: {bundle_id}")
+
+    team_id = extract_one(r'^\s*DEVELOPMENT_TEAM:\s*"?([A-Z0-9]+)"?\s*$', "DEVELOPMENT_TEAM")
+    if team_id != TEAM_ID:
+        raise GuestBuildError("project_invalid", f"unexpected DEVELOPMENT_TEAM: {team_id}")
+
+    deployment_target = extract_one(r'^\s*iOS:\s*"([0-9.]+)"\s*$', "deploymentTarget.iOS")
+    dk_match = re.search(r"^\s*DesignKit:\s*\n\s*path:\s*([^\s#]+)\s*$", text, re.M)
+    if not dk_match:
+        raise GuestBuildError("project_invalid", "project.yml missing DesignKit package path")
+    designkit_rel = dk_match.group(1).strip('"').strip("'")
+    if designkit_rel != EXPECTED_DESIGNKIT_REL:
+        raise GuestBuildError("project_invalid", f"unexpected DesignKit path in project.yml: {designkit_rel}")
+
+    resolved_dk = Path(os.path.normpath(ios_dir / designkit_rel))
+    expected_dk = Path(os.path.normpath(repo_root.parent / "design-kit" / "DesignKit"))
+    if resolved_dk.is_relative_to(repo_root) or resolved_dk != expected_dk:
+        raise GuestBuildError("project_invalid", "DesignKit path must resolve outside workspace to sibling design-kit/DesignKit")
+    if not (resolved_dk / "Package.swift").is_file():
+        raise GuestBuildError("designkit_missing", "sibling DesignKit/Package.swift not found")
+
+    for req_src in ("Conn", "ConnCore/Generated/conn_ffi.swift", "ConnTests", "ConnUITests"):
+        if not (ios_dir / req_src).exists():
+            raise GuestBuildError("project_invalid", f"required source missing: {req_src}")
+
+    return ProjectSpecInfo(
+        marketing_version=marketing_version,
+        deployment_target=deployment_target,
+        designkit_rel=designkit_rel,
+    )
+
+
+def verify_generated_pbxproj(ios_dir: Path, expected_designkit_rel: str) -> None:
+    pbx = ios_dir / "Conn.xcodeproj" / "project.pbxproj"
+    if pbx.is_symlink() or not pbx.is_file():
+        raise GuestBuildError("project_invalid", "generated Conn.xcodeproj/project.pbxproj is missing")
+    text = pbx.read_text(encoding="utf-8")
+    refs = set(re.findall(r'(?:relativePath|path) = "?([^";]*design-kit[^";]*)"?;', text))
+    refs |= set(re.findall(r'XCLocalSwiftPackageReference "([^"]+)"', text))
+    if not refs or refs != {expected_designkit_rel}:
+        raise GuestBuildError("project_invalid", "generated Conn.xcodeproj DesignKit reference disagrees with project.yml")
+
+
+def _parse_version_tuple(raw: str) -> tuple[int, ...]:
+    parts = [int(p) for p in raw.split(".") if p.isdigit()]
+    return tuple(parts) if parts else (0,)
+
+
+def select_simulator_target(deployment_target: str, rt: GuestRuntime, tmpdir: Path) -> tuple[str, str]:
+    """Select an available iOS simulator runtime >= deployment_target and an iPhone device type."""
+    rt_res = run_cmd([str(rt.xcrun_bin), "simctl", "list", "runtimes", "--json"], rt, tmpdir=tmpdir)
+    if rt_res.returncode != 0:
+        raise GuestBuildError("simctl_failed", "xcrun simctl list runtimes failed")
+    dt_res = run_cmd([str(rt.xcrun_bin), "simctl", "list", "devicetypes", "--json"], rt, tmpdir=tmpdir)
+    if dt_res.returncode != 0:
+        raise GuestBuildError("simctl_failed", "xcrun simctl list devicetypes failed")
+
+    try:
+        runtimes = json.loads(rt_res.stdout.decode("utf-8")).get("runtimes", [])
+        devicetypes = json.loads(dt_res.stdout.decode("utf-8")).get("devicetypes", [])
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+        raise GuestBuildError("simctl_failed", "simctl returned malformed JSON")
+
+    min_ver = _parse_version_tuple(deployment_target)
+    ios_runtimes: list[tuple[tuple[int, ...], str]] = []
+    for item in runtimes:
+        if not isinstance(item, dict):
+            continue
+        if item.get("isAvailable") is not True:
+            continue
+        ident = item.get("identifier", "")
+        platform = item.get("platform", "")
+        ver = str(item.get("version", ""))
+        if not isinstance(ident, str) or ("iOS" not in ident and platform != "iOS"):
+            continue
+        vt = _parse_version_tuple(ver)
+        if vt >= min_ver:
+            ios_runtimes.append((vt, ident))
+    if not ios_runtimes:
+        raise GuestBuildError("simulator_unavailable", f"no available iOS simulator runtime >= {deployment_target}")
+    ios_runtimes.sort(key=lambda pair: pair[0], reverse=True)
+    runtime_id = ios_runtimes[0][1]
+
+    iphone_types: list[tuple[int, str]] = []
+    for item in devicetypes:
+        if not isinstance(item, dict):
+            continue
+        ident = item.get("identifier", "")
+        name = item.get("name", "")
+        family = item.get("productFamily", "")
+        if not isinstance(ident, str) or ("iPhone" not in ident and family != "iPhone"):
+            continue
+        priority = 2 if "Pro" in str(name) and "Max" not in str(name) else 1
+        iphone_types.append((priority, ident))
+    if not iphone_types:
+        raise GuestBuildError("simulator_unavailable", "no available iPhone simulator device type found")
+    iphone_types.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+    return iphone_types[0][1], runtime_id
+
+
+def verify_xcresult_tests(
+    summary_raw: bytes,
+    nodes_raw: bytes,
+) -> dict[str, Any]:
+    """Strictly verify full Conn scheme simulator test results (ConnTests + ConnUITests)."""
+    try:
+        summary = json.loads(summary_raw.decode("utf-8"))
+        nodes = json.loads(nodes_raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise GuestBuildError("test_result_invalid", "xcresulttool returned malformed test JSON")
+    if not isinstance(summary, dict) or not isinstance(nodes, dict):
+        raise GuestBuildError("test_result_invalid", "xcresulttool JSON roots must be objects")
+
+    if summary.get("result") != "Passed":
+        raise GuestBuildError("tests_failed", f"Conn simulator tests did not pass (result={summary.get('result')})")
+    total = summary.get("totalTestCount")
+    passed = summary.get("passedTests")
+    failed = summary.get("failedTests")
+    skipped = summary.get("skippedTests", 0)
+    expected_failures = summary.get("expectedFailures", 0)
+    failures_list = summary.get("testFailures", [])
+
+    if (
+        type(total) is not int
+        or type(passed) is not int
+        or type(failed) is not int
+        or type(skipped) is not int
+        or type(expected_failures) is not int
+        or total <= 0
+        or passed <= 0
+        or failed != 0
+        or expected_failures != 0
+        or (isinstance(failures_list, list) and len(failures_list) > 0)
+        or passed + skipped != total
+    ):
+        raise GuestBuildError("tests_failed", "Conn simulator test summary counts failed verification")
+
+    # Walk testNodes tree to verify per-bundle pass/fail/skip invariants:
+    # - ConnTests: must run with passed > 0, failed == 0, skipped == 0
+    # - ConnUITests: must run with passed > 0, failed == 0 (fixture-gated XCTSkip allowed)
+    bundle_counts: dict[str, dict[str, int]] = {}
+
+    def count_cases(node: Any, counts: dict[str, int]) -> None:
+        if not isinstance(node, dict):
+            return
+        ntype = node.get("nodeType")
+        if ntype == "Test Case":
+            res = node.get("result")
+            if res == "Passed":
+                counts["passed"] += 1
+            elif res == "Skipped":
+                counts["skipped"] += 1
+            else:
+                counts["failed"] += 1
+            return
+        for child in node.get("children", []) or []:
+            count_cases(child, counts)
+
+    def walk_bundles(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        if node.get("nodeType") == "Unit test bundle" or node.get("nodeType") == "UI test bundle" or node.get("name") in ("ConnTests", "ConnUITests"):
+            name = str(node.get("name", ""))
+            if name in ("ConnTests", "ConnUITests"):
+                c = bundle_counts.setdefault(name, {"passed": 0, "failed": 0, "skipped": 0})
+                count_cases(node, c)
+                return
+        for child in node.get("children", []) or []:
+            walk_bundles(child)
+
+    for root_node in nodes.get("testNodes", []) or []:
+        walk_bundles(root_node)
+
+    unit = bundle_counts.get("ConnTests")
+    if unit is None or unit["passed"] <= 0 or unit["failed"] != 0 or unit["skipped"] != 0:
+        raise GuestBuildError("tests_failed", "ConnTests unit test bundle must pass with zero failures and zero skips")
+    ui = bundle_counts.get("ConnUITests")
+    if ui is None or ui["passed"] <= 0 or ui["failed"] != 0:
+        raise GuestBuildError("tests_failed", "ConnUITests bundle must run with passed > 0 and zero failures")
+
+    return {
+        "result": "Passed",
+        "total_tests": total,
+        "passed_tests": passed,
+        "failed_tests": failed,
+        "skipped_tests": skipped,
+        "bundles": bundle_counts,
+    }
+
+
+def verify_unsigned_app_bundle(app_dir: Path, expected_version: str, expected_build: str) -> None:
+    """Confirm unsigned Release Conn.app is an iOS arm64 unsigned device app before packaging."""
+    if app_dir.is_symlink() or not app_dir.is_dir():
+        raise GuestBuildError("release_build_invalid", "archived Conn.app directory is missing")
+    for forbidden in ("_CodeSignature", "embedded.mobileprovision", "PlugIns", "Frameworks", "Extensions"):
+        if (app_dir / forbidden).exists() or (app_dir / forbidden).is_symlink():
+            raise GuestBuildError("release_build_invalid", f"unsigned Conn.app contains forbidden entry: {forbidden}")
+
+    info_path = app_dir / "Info.plist"
+    if info_path.is_symlink() or not info_path.is_file():
+        raise GuestBuildError("release_build_invalid", "unsigned Conn.app lacks Info.plist")
+    try:
+        info = plistlib.loads(info_path.read_bytes())
+    except Exception:
+        raise GuestBuildError("release_build_invalid", "unsigned Conn.app Info.plist is unreadable")
+    if (
+        info.get("CFBundleIdentifier") != BUNDLE_ID
+        or info.get("CFBundleExecutable") != EXECUTABLE_NAME
+        or info.get("CFBundlePackageType") != "APPL"
+        or info.get("CFBundleShortVersionString") != expected_version
+        or info.get("CFBundleVersion") != expected_build
+        or info.get("CFBundleSupportedPlatforms") != ["iPhoneOS"]
+    ):
+        raise GuestBuildError("release_build_invalid", "unsigned Conn.app Info.plist does not match Release expectations")
+
+    exe_path = app_dir / EXECUTABLE_NAME
+    if exe_path.is_symlink() or not exe_path.is_file():
+        raise GuestBuildError("release_build_invalid", "unsigned Conn.app lacks Conn executable")
+    exe = exe_path.read_bytes()
+    if len(exe) < 32:
+        raise GuestBuildError("release_build_invalid", "Conn executable is truncated")
+    magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds = struct.unpack_from("<IIIIII", exe, 0)
+    if (
+        magic != MH_MAGIC_64
+        or cputype != CPU_TYPE_ARM64
+        or (cpusubtype & 0x00FFFFFF) != CPU_SUBTYPE_ARM64_ALL
+        or filetype != MH_EXECUTE
+        or 32 + sizeofcmds > len(exe)
+    ):
+        raise GuestBuildError("release_build_invalid", "Conn executable is not a thin arm64 MH_EXECUTE binary")
+
+    pos = 32
+    saw_ios = False
+    for _ in range(ncmds):
+        if pos + 8 > 32 + sizeofcmds:
+            raise GuestBuildError("release_build_invalid", "malformed Mach-O load commands")
+        cmd, cmdsize = struct.unpack_from("<II", exe, pos)
+        if cmdsize < 8 or pos + cmdsize > 32 + sizeofcmds:
+            raise GuestBuildError("release_build_invalid", "malformed Mach-O command size")
+        if cmd == LC_BUILD_VERSION and cmdsize >= 24:
+            platform = struct.unpack_from("<I", exe, pos + 8)[0]
+            if platform != PLATFORM_IOS:
+                raise GuestBuildError("release_build_invalid", "Conn executable does not target PLATFORM_IOS")
+            saw_ios = True
+        elif cmd == LC_VERSION_MIN_IPHONEOS:
+            saw_ios = True
+        pos += cmdsize
+    if not saw_ios:
+        raise GuestBuildError("release_build_invalid", "Conn executable lacks iOS device platform load command")
+
+
+def execute_guest_build(
+    *,
+    orbit_archive_name: str,
+    designkit_archive_name: str,
+    build_number: str,
+    output_zip_name: str,
+    work_dir_name: str,
+    expected_marketing_version: str | None = None,
+    output_report_name: str | None = None,
+    rt: GuestRuntime | None = None,
+) -> tuple[int, dict[str, Any]]:
+    old_umask = os.umask(0o077)
+    try:
+        runtime = rt if rt is not None else GuestRuntime.live()
+        return _execute_guest_build_inner(
+            orbit_archive_name=orbit_archive_name,
+            designkit_archive_name=designkit_archive_name,
+            build_number=build_number,
+            output_zip_name=output_zip_name,
+            work_dir_name=work_dir_name,
+            expected_marketing_version=expected_marketing_version,
+            output_report_name=output_report_name,
+            rt=runtime,
+        )
+    except GuestBuildError as err:
+        return 1, {
+            "schema": SCHEMA_GUEST_REPORT,
+            "status": "failed",
+            "error_code": err.code,
+            "message": err.message,
+        }
+    finally:
+        os.umask(old_umask)
+
+
+def _execute_guest_build_inner(
+    *,
+    orbit_archive_name: str,
+    designkit_archive_name: str,
+    build_number: str,
+    output_zip_name: str,
+    work_dir_name: str,
+    expected_marketing_version: str | None,
+    output_report_name: str | None,
+    rt: GuestRuntime,
+) -> tuple[int, dict[str, Any]]:
+    if not BUILD_INT_RE.match(build_number):
+        raise GuestBuildError("invalid_arguments", "--build-number must be a positive base-10 integer")
+    if expected_marketing_version is not None and not VERSION_RE.match(expected_marketing_version):
+        raise GuestBuildError("invalid_arguments", "--expected-marketing-version is invalid")
+
+    orbit_rel = _validate_home_rel_name(orbit_archive_name, "--orbit-archive")
+    dk_rel = _validate_home_rel_name(designkit_archive_name, "--designkit-archive")
+    out_zip_rel = _validate_home_rel_name(output_zip_name, "--output-zip")
+    work_rel = _validate_home_rel_name(work_dir_name, "--work-dir")
+    report_rel = _validate_home_rel_name(output_report_name, "--output-report") if output_report_name else None
+
+    if not out_zip_rel.name.endswith(".zip"):
+        raise GuestBuildError("invalid_arguments", "--output-zip must end with .zip")
+    if len({orbit_rel.name, dk_rel.name, out_zip_rel.name, work_rel.name}) != 4:
+        raise GuestBuildError("unsafe_path", "guest input/output/work paths must be distinct")
+
+    work_dir = rt.home / work_rel
+    if work_dir.is_symlink():
+        raise GuestBuildError("unsafe_path", "work directory must not be a symlink")
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
+    work_dir.mkdir(mode=0o700)
+
+    tmpdir = work_dir / "tmp"
+    tmpdir.mkdir(mode=0o700)
+    guest_host = verify_guest_vm_host(rt, tmpdir)
+    xcodegen_bin = _find_xcodegen(rt)
+
+    workspace = work_dir / "workspace"
+    design_kit_dir = work_dir / "design-kit"
+    cargo_target_dir = work_dir / "target"
+    build_dir = work_dir / "build"
+    for d in (workspace, design_kit_dir, cargo_target_dir, build_dir):
+        d.mkdir(mode=0o700)
+
+    # 1. Extract pinned Orbit and DesignKit archives safely
+    safe_extract_tar_gz(rt.home / orbit_rel, workspace, label="orbit")
+    safe_extract_tar_gz(rt.home / dk_rel, design_kit_dir, label="design-kit")
+
+    conn_dir = workspace / "conn"
+    ios_dir = conn_dir / "apps" / "ios"
+    spec = parse_and_verify_project_yml(ios_dir, workspace, expected_marketing_version)
+
+    # 2. Regenerate Xcode project from project.yml via XcodeGen and verify references
+    xg_res = run_cmd(
+        [str(xcodegen_bin), "generate", "--spec", str(ios_dir / "project.yml")],
+        rt,
+        cwd=ios_dir,
+        tmpdir=tmpdir,
+    )
+    if xg_res.returncode != 0:
+        raise GuestBuildError("xcodegen_failed", "xcodegen generate failed")
+    verify_generated_pbxproj(ios_dir, spec.designkit_rel)
+
+    # 3. Verify UniFFI bindings and build release ConnCore.xcframework
+    bind_res = run_cmd(
+        [str(rt.bash_bin), str(ios_dir / "scripts" / "ios-bindings.sh"), "--check"],
+        rt,
+        cwd=conn_dir,
+        tmpdir=tmpdir,
+        cargo_target_dir=cargo_target_dir,
+        timeout=TOOL_TIMEOUT_RUST,
+    )
+    if bind_res.returncode != 0:
+        raise GuestBuildError("bindings_check_failed", "ios-bindings.sh --check failed")
+
+    core_res = run_cmd(
+        [str(rt.bash_bin), str(ios_dir / "scripts" / "build-core.sh")],
+        rt,
+        cwd=conn_dir,
+        tmpdir=tmpdir,
+        cargo_target_dir=cargo_target_dir,
+        timeout=TOOL_TIMEOUT_RUST,
+    )
+    if core_res.returncode != 0 or not (ios_dir / "build" / "ConnCore.xcframework").is_dir():
+        raise GuestBuildError("build_core_failed", "build-core.sh failed to produce ConnCore.xcframework")
+
+    # 4. Create disposable iOS simulator, run full Conn scheme tests offscreen, always delete simulator
+    dev_type, runtime_id = select_simulator_target(spec.deployment_target, rt, tmpdir)
+    sim_name = f"ConnPolarBuild-{build_number}-{os.getpid()}"
+    create_res = run_cmd([str(rt.xcrun_bin), "simctl", "create", sim_name, dev_type, runtime_id], rt, tmpdir=tmpdir)
+    sim_udid = create_res.stdout.decode("utf-8", "replace").strip().splitlines()[0] if create_res.returncode == 0 and create_res.stdout.strip() else ""
+    if not sim_udid:
+        raise GuestBuildError("simulator_create_failed", "xcrun simctl create failed")
+
+    xcresult_path = build_dir / "ConnTests.xcresult"
+    simulator_deleted = False
+    try:
+        test_res = run_cmd(
+            [
+                str(rt.xcodebuild_bin),
+                "test",
+                "-project",
+                str(ios_dir / "Conn.xcodeproj"),
+                "-scheme",
+                "Conn",
+                "-configuration",
+                "Debug",
+                "-destination",
+                f"platform=iOS Simulator,id={sim_udid}",
+                "-derivedDataPath",
+                str(work_dir / "DerivedData-Test"),
+                "-resultBundlePath",
+                str(xcresult_path),
+                "-parallel-testing-enabled",
+                "NO",
+                "CODE_SIGNING_ALLOWED=NO",
+                "CODE_SIGNING_REQUIRED=NO",
+                f"MARKETING_VERSION={spec.marketing_version}",
+                f"CURRENT_PROJECT_VERSION={build_number}",
+            ],
+            rt,
+            cwd=ios_dir,
+            tmpdir=tmpdir,
+            timeout=TOOL_TIMEOUT_TEST,
+        )
+        if test_res.returncode != 0 or not xcresult_path.exists():
+            raise GuestBuildError("tests_failed", "xcodebuild test -scheme Conn failed")
+
+        sum_res = run_cmd(
+            [str(rt.xcrun_bin), "xcresulttool", "get", "test-results", "summary", "--path", str(xcresult_path)],
+            rt,
+            tmpdir=tmpdir,
+        )
+        nodes_res = run_cmd(
+            [str(rt.xcrun_bin), "xcresulttool", "get", "test-results", "tests", "--path", str(xcresult_path)],
+            rt,
+            tmpdir=tmpdir,
+        )
+        if sum_res.returncode != 0 or nodes_res.returncode != 0:
+            raise GuestBuildError("test_result_invalid", "xcresulttool failed to read ConnTests.xcresult")
+        test_report = verify_xcresult_tests(sum_res.stdout, nodes_res.stdout)
+    finally:
+        run_cmd([str(rt.xcrun_bin), "simctl", "shutdown", sim_udid], rt, tmpdir=tmpdir)
+        del_res = run_cmd([str(rt.xcrun_bin), "simctl", "delete", sim_udid], rt, tmpdir=tmpdir)
+        simulator_deleted = del_res.returncode == 0
+
+    if not simulator_deleted:
+        raise GuestBuildError("simulator_cleanup_failed", "failed to delete disposable simulator")
+
+    # 5. Archive unsigned generic iOS Release Conn.app (CODE_SIGNING_ALLOWED=NO)
+    archive_path = build_dir / "Conn.xcarchive"
+    arch_res = run_cmd(
+        [
+            str(rt.xcodebuild_bin),
+            "-project",
+            str(ios_dir / "Conn.xcodeproj"),
+            "-scheme",
+            "Conn",
+            "-configuration",
+            "Release",
+            "-sdk",
+            "iphoneos",
+            "-destination",
+            "generic/platform=iOS",
+            "-derivedDataPath",
+            str(work_dir / "DerivedData-Release"),
+            "-archivePath",
+            str(archive_path),
+            "CODE_SIGNING_ALLOWED=NO",
+            "CODE_SIGNING_REQUIRED=NO",
+            "CODE_SIGN_IDENTITY=",
+            "CODE_SIGNING_ENTITLEMENTS=",
+            "PROVISIONING_PROFILE_SPECIFIER=",
+            f"MARKETING_VERSION={spec.marketing_version}",
+            f"CURRENT_PROJECT_VERSION={build_number}",
+            "archive",
+        ],
+        rt,
+        cwd=ios_dir,
+        tmpdir=tmpdir,
+        timeout=TOOL_TIMEOUT_ARCHIVE,
+    )
+    if arch_res.returncode != 0:
+        raise GuestBuildError("release_archive_failed", "xcodebuild Release archive failed")
+
+    app_path = archive_path / "Products" / "Applications" / BUNDLE_NAME
+    verify_unsigned_app_bundle(app_path, spec.marketing_version, build_number)
+
+    # 6. Package clean unsigned ZIP atomically into HOME/<output-zip>
+    out_zip_final = rt.home / out_zip_rel
+    if out_zip_final.is_symlink():
+        raise GuestBuildError("unsafe_path", "output zip target must not be a symlink")
+    tmp_zip = build_dir / f".{out_zip_rel.name}.tmp"
+    zip_res = run_cmd(
+        [
+            str(rt.ditto_bin),
+            "-c",
+            "-k",
+            "--keepParent",
+            "--norsrc",
+            "--noextattr",
+            "--noacl",
+            str(app_path),
+            str(tmp_zip),
+        ],
+        rt,
+        tmpdir=tmpdir,
+    )
+    if zip_res.returncode != 0 or not tmp_zip.is_file():
+        raise GuestBuildError("package_failed", "ditto failed to package unsigned Conn.app.zip")
+    os.chmod(tmp_zip, 0o600)
+    os.replace(tmp_zip, out_zip_final)
+
+    report = {
+        "schema": SCHEMA_GUEST_REPORT,
+        "status": "ok",
+        "guest_host": guest_host,
+        "bundle_id": BUNDLE_ID,
+        "marketing_version": spec.marketing_version,
+        "build_number": build_number,
+        "deployment_target": spec.deployment_target,
+        "output_zip": out_zip_rel.name,
+        "simulator_deleted": True,
+        "tests": test_report,
+    }
+    if report_rel is not None:
+        report_final = rt.home / report_rel
+        if report_final.is_symlink():
+            raise GuestBuildError("unsafe_path", "output report target must not be a symlink")
+        tmp_rep = build_dir / f".{report_rel.name}.tmp"
+        tmp_rep.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(tmp_rep, 0o600)
+        os.replace(tmp_rep, report_final)
+    return 0, report
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ios_guest_build.py",
+        description="Disposable nick-vm guest unsigned Conn.app Release builder and offscreen simulator test runner.",
+    )
+    parser.add_argument("--orbit-archive", required=True, help="Tar.gz filename in guest HOME containing pinned Orbit source")
+    parser.add_argument("--designkit-archive", required=True, help="Tar.gz filename in guest HOME containing pinned DesignKit/")
+    parser.add_argument("--build-number", required=True, help="Strictly positive integer CFBundleVersion assigned by host")
+    parser.add_argument("--output-zip", required=True, help="Output unsigned Conn.app zip filename in guest HOME")
+    parser.add_argument("--work-dir", required=True, help="Isolated work directory name in guest HOME")
+    parser.add_argument("--expected-marketing-version", default=None, help="Optional expected MARKETING_VERSION from source")
+    parser.add_argument("--output-report", default=None, help="Optional JSON report filename in guest HOME")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        return 0 if code == 0 else 1
+
+    code, result = execute_guest_build(
+        orbit_archive_name=args.orbit_archive,
+        designkit_archive_name=args.designkit_archive,
+        build_number=args.build_number,
+        output_zip_name=args.output_zip,
+        work_dir_name=args.work_dir,
+        expected_marketing_version=args.expected_marketing_version,
+        output_report_name=args.output_report,
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

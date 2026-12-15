@@ -11,13 +11,13 @@ certificates, profiles, private IDs, UDIDs, or keys.
 Caller interface (trusted orchestrator only, after CI and unsigned Release
 build verification):
 
-    python3 -I conn/apps/ios/scripts/ios_release.py release \\
+    /usr/local/bin/python3 -I conn/apps/ios/scripts/ios_release.py release \\
         --artifact /abs/path/to/Conn-<ver>-<build>-unsigned.zip \\
         --evidence /abs/path/to/evidence.json \\
         --expected-sha256 <64-char-lowercase-hex-sha256> \\
         [--expected-evidence-sha256 <64-char-lowercase-hex-sha256>]
 
-    python3 -I conn/apps/ios/scripts/ios_release.py status
+    /usr/local/bin/python3 -I conn/apps/ios/scripts/ios_release.py status
 
 Exit codes:
     0  Installed new build, replayed already-installed build, or skipped equal
@@ -60,6 +60,13 @@ ALLOWED_SCHEME = "Conn"
 ALLOWED_CONFIGURATION = "Release"
 ALLOWED_PROJECT_PATH = "conn/apps/ios/Conn.xcodeproj"
 ALLOWED_CI_WORKFLOW = ".github/workflows/ci.yml"
+# Exact approved private DesignKit commit pin (never includes DesignKit content in git/CI).
+APPROVED_DESIGNKIT_COMMIT = "74bd1a005da9718a6f100479e91149bcc96822c1"
+# Dedicated release entitlements file on nick (omits get-task-allow; preserves legacy Conn.xcent).
+RELEASE_XCENT_FILENAME = "Conn-Release.xcent"
+# Apple provisioning profiles may include literal com.apple.token alongside TEAM.* grants;
+# permitted in the profile only (never in the signed app's own entitlements).
+PROFILE_ONLY_KEYCHAIN_GROUPS = frozenset({"com.apple.token"})
 
 BUNDLE_NAME = "Conn.app"
 BUNDLE_ID = "com.nckrtl.conn.ios"
@@ -617,9 +624,9 @@ def verify_nick_host(ctx: RuntimeConfig, tmpdir: Path) -> None:
     try:
         kst = os.lstat(ctx.login_keychain)
     except FileNotFoundError:
-        raise ReleaseError("keychain_missing", "existing login keychain not found")
+        raise ReleaseError("keychain_unavailable", "existing login keychain not found")
     if not stat.S_ISREG(kst.st_mode) or kst.st_uid != ctx.uid or (kst.st_mode & 0o022) != 0:
-        raise ReleaseError("keychain_unsafe", "existing login keychain has unexpected type, owner, or permissions")
+        raise ReleaseError("keychain_unavailable", "existing login keychain has unexpected type, owner, or permissions")
 
 
 # ---- Minimal strict ASN.1 DER X.509 certificate parser ----------------------
@@ -823,7 +830,7 @@ def compare_version_build(
 class PolarPin:
     device_name: str
     udid: str
-    core_device_identifier: str | None
+    core_device_identifier: str
 
 
 @dataclass(frozen=True)
@@ -867,10 +874,12 @@ def load_polar_pin(ctx: RuntimeConfig, redactor: Redactor) -> PolarPin:
         raise ReleaseError("polar_config_invalid", "polar-device.json has missing or invalid pinned device ID")
     redactor.register(udid)
     core_id = data.get("coreDeviceIdentifier")
-    if core_id is not None:
-        if not isinstance(core_id, str) or not UUID_RE.match(core_id):
-            raise ReleaseError("polar_config_invalid", "polar-device.json has invalid CoreDevice identifier")
-        redactor.register(core_id)
+    if not isinstance(core_id, str) or not UUID_RE.match(core_id):
+        raise ReleaseError(
+            "polar_config_invalid",
+            "polar-device.json requires a valid pinned coreDeviceIdentifier UUID",
+        )
+    redactor.register(core_id)
     return PolarPin(device_name=ALLOWED_DEVICE_NAME, udid=udid, core_device_identifier=core_id)
 
 
@@ -983,7 +992,10 @@ def decode_and_validate_profile(
     if (
         not isinstance(p_kag, list)
         or not p_kag
-        or not all(isinstance(g, str) and g.startswith(f"{TEAM_ID}.") for g in p_kag)
+        or not all(
+            isinstance(g, str) and (g.startswith(f"{TEAM_ID}.") or g in PROFILE_ONLY_KEYCHAIN_GROUPS)
+            for g in p_kag
+        )
         or not (APP_IDENTIFIER in p_kag or f"{TEAM_ID}.*" in p_kag)
     ):
         raise ReleaseError("profile_entitlements_refused", "provisioning profile keychain-access-groups mismatch")
@@ -1033,7 +1045,7 @@ def match_login_keychain_identity(
         tmpdir,
     )
     if res.returncode != 0:
-        raise ReleaseError("keychain_query_failed", "cannot query valid codesigning identities in login keychain")
+        raise ReleaseError("keychain_unavailable", "cannot query valid codesigning identities in login keychain")
 
     matched: list[str] = []
     seen_sha1: set[str] = set()
@@ -1060,12 +1072,12 @@ def match_login_keychain_identity(
 
     if len(matched) == 0:
         raise ReleaseError(
-            "signing_identity_missing",
+            "identity_unavailable",
             "no valid Apple Development signing identity in existing login keychain matches conn.mobileprovision",
         )
     if len(matched) > 1:
         raise ReleaseError(
-            "signing_identity_ambiguous",
+            "identity_unavailable",
             "multiple Apple Development signing identities in login keychain match conn.mobileprovision; refusing ambiguity",
         )
     return matched[0]
@@ -1076,17 +1088,17 @@ def load_signing_material(ctx: RuntimeConfig, tmpdir: Path, redactor: Redactor) 
     polar_pin = load_polar_pin(ctx, redactor)
 
     xcent_bytes = read_safe_file(
-        ctx.config_dir / "Conn.xcent",
+        ctx.config_dir / RELEASE_XCENT_FILENAME,
         ctx,
         max_bytes=MAX_CONFIG_BYTES,
         strict_private_mode=True,
-        label="Conn.xcent",
+        label=RELEASE_XCENT_FILENAME,
     )
     try:
         xcent_raw = plistlib.loads(xcent_bytes)
     except Exception:
-        raise ReleaseError("entitlements_invalid", "Conn.xcent is not a valid plist")
-    xcent_entitlements = validate_app_entitlements(xcent_raw, source="Conn.xcent")
+        raise ReleaseError("entitlements_invalid", f"{RELEASE_XCENT_FILENAME} is not a valid plist")
+    xcent_entitlements = validate_app_entitlements(xcent_raw, source=RELEASE_XCENT_FILENAME)
 
     profile_bytes = read_safe_file(
         ctx.config_dir / "conn.mobileprovision",
@@ -1203,6 +1215,8 @@ def load_and_validate_evidence(
     designkit_commit = source.get("designkit_commit")
     if not isinstance(designkit_commit, str) or not HEX40_RE.match(designkit_commit):
         raise ReleaseError("source_refused", "release evidence designkit_commit must be a 40-char lowercase hex SHA")
+    if designkit_commit != APPROVED_DESIGNKIT_COMMIT:
+        raise ReleaseError("source_refused", "release evidence designkit_commit does not match approved DesignKit pin")
     build_host = source.get("build_host")
     if not isinstance(build_host, str) or not BUILD_HOST_RE.match(build_host):
         raise ReleaseError("source_refused", "release evidence build_host is invalid")
@@ -1515,14 +1529,14 @@ def _validate_bundle_member_policy(
         if path not in (CODE_SIGNATURE_DIR, CODE_RESOURCES_PATH):
             raise ReleaseError("archive_unsafe", f"unexpected file inside _CodeSignature: {path}")
     elif top in FORBIDDEN_TOP_DIRS:
-        raise ReleaseError("unexpected_nested_code", f"disallowed bundle directory inside Conn.app: {parts[1]}")
+        raise ReleaseError("nested_code_refused", f"disallowed bundle directory inside Conn.app: {parts[1]}")
 
     # Check every component below Conn.app/ for nested code bundle suffixes
     for seg in parts[1:]:
         low = seg.lower()
         for suffix in FORBIDDEN_CODE_BUNDLE_SUFFIXES:
             if low.endswith(suffix):
-                raise ReleaseError("unexpected_nested_code", f"unexpected nested code bundle in Conn.app: {path}")
+                raise ReleaseError("nested_code_refused", f"unexpected nested code bundle in Conn.app: {path}")
 
     if kind == "file":
         low_name = parts[-1].lower()
@@ -1535,7 +1549,7 @@ def _validate_bundle_member_policy(
 
         for suffix in FORBIDDEN_FILE_SUFFIXES:
             if low_name.endswith(suffix):
-                raise ReleaseError("unexpected_nested_code", f"forbidden file type inside Conn.app: {path}")
+                raise ReleaseError("nested_code_refused", f"forbidden file type inside Conn.app: {path}")
 
         if path == EXECUTABLE_PATH:
             if (mode & 0o111) == 0:
@@ -1544,11 +1558,11 @@ def _validate_bundle_member_policy(
 
         # Every non-main file must be non-executable pure data (no nested binaries or scripts)
         if (mode & 0o111) != 0:
-            raise ReleaseError("unexpected_nested_code", f"unexpected executable file inside Conn.app: {path}")
+            raise ReleaseError("nested_code_refused", f"unexpected executable file inside Conn.app: {path}")
         if data is not None:
             for magic in FORBIDDEN_MAGIC_PREFIXES:
                 if data.startswith(magic):
-                    raise ReleaseError("unexpected_nested_code", f"unexpected executable/binary content at {path}")
+                    raise ReleaseError("nested_code_refused", f"unexpected executable/binary content at {path}")
 
 
 # ---- Mach-O validation & stripped-signature comparison ----------------------
@@ -1745,7 +1759,7 @@ def validate_info_plist(
     if not isinstance(info, dict):
         raise ReleaseError("info_plist_invalid", "Conn.app/Info.plist must be a dictionary")
     if "NSExtension" in info:
-        raise ReleaseError("unexpected_nested_code", "Conn.app/Info.plist must not declare NSExtension")
+        raise ReleaseError("nested_code_refused", "Conn.app/Info.plist must not declare NSExtension")
     if info.get("CFBundleIdentifier") != BUNDLE_ID:
         raise ReleaseError("info_plist_mismatch", "Info.plist CFBundleIdentifier does not match com.nckrtl.conn.ios")
     if info.get("CFBundleExecutable") != EXECUTABLE_NAME:
@@ -1841,17 +1855,26 @@ def discover_polar_device(
 ) -> PolarDevice:
     out_json = tmpdir / f"devices-{os.urandom(4).hex()}.json"
     res = run_tool(
-        [str(ctx.xcrun_bin), "devicectl", "list", "devices", "--json-output", str(out_json), "--quiet"],
+        [
+            str(ctx.xcrun_bin),
+            "devicectl",
+            "list",
+            "devices",
+            "--json-output",
+            str(out_json),
+            "--omit-deprecated-fields-in-json",
+            "--quiet",
+        ],
         ctx,
         tmpdir,
         timeout=TOOL_TIMEOUT_QUICK,
     )
     if res.returncode != 0:
-        raise ReleaseError("polar_discovery_failed", "devicectl list devices failed")
+        raise ReleaseError("devicectl_list_failed", "devicectl list devices failed")
     result = _parse_devicectl_json(out_json, "list devices")
     devices = result.get("devices")
     if not isinstance(devices, list):
-        raise ReleaseError("polar_discovery_failed", "devicectl list devices returned invalid devices list")
+        raise ReleaseError("devicectl_list_failed", "devicectl list devices returned invalid devices list")
 
     udid_matches: list[dict[str, Any]] = []
     name_matches: list[dict[str, Any]] = []
@@ -1860,11 +1883,14 @@ def discover_polar_device(
     for dev in devices:
         if not isinstance(dev, dict):
             continue
-        hw = dev.get("hardwareProperties") or {}
-        dp = dev.get("deviceProperties") or {}
+        props = dev.get("properties")
+        if not isinstance(props, dict):
+            continue
+        hw = props.get("hardware")
+        st = props.get("state")
         ident = dev.get("identifier")
         udid = hw.get("udid") if isinstance(hw, dict) else None
-        name = dp.get("name") if isinstance(dp, dict) else None
+        name = st.get("name") if isinstance(st, dict) else None
         if isinstance(ident, str):
             redactor.register(ident)
         if isinstance(udid, str):
@@ -1873,42 +1899,53 @@ def discover_polar_device(
             udid_matches.append(dev)
         if isinstance(name, str) and name.lower() == polar_pin.device_name.lower():
             name_matches.append(dev)
-        if polar_pin.core_device_identifier and ident == polar_pin.core_device_identifier:
+        if ident == polar_pin.core_device_identifier:
             core_id_matches.append(dev)
 
     if len(udid_matches) == 0:
-        raise ReleaseError("polar_absent", "pinned Polar iPhone is not present in devicectl device list")
+        raise ReleaseError("polar_not_found", "pinned Polar iPhone is not present in devicectl device list")
     if len(udid_matches) > 1:
         raise ReleaseError("polar_ambiguous", "multiple devices match pinned Polar device ID")
     if len(name_matches) > 1:
         raise ReleaseError("polar_ambiguous", "multiple devices are named Polar; refusing ambiguity")
-    if polar_pin.core_device_identifier and len(core_id_matches) != 1:
+    if len(core_id_matches) != 1:
         raise ReleaseError("polar_ambiguous", "pinned CoreDevice identifier did not uniquely match Polar")
 
     dev = udid_matches[0]
-    hw = dev.get("hardwareProperties") or {}
-    dp = dev.get("deviceProperties") or {}
-    cp = dev.get("connectionProperties") or {}
+    props = dev.get("properties") or {}
+    hw = props.get("hardware") or {}
+    st = props.get("state") or {}
+    conn = props.get("connection") or {}
 
-    if dp.get("name") != polar_pin.device_name:
-        raise ReleaseError("polar_mismatch", "pinned device ID does not match expected device name Polar")
-    if polar_pin.core_device_identifier and dev.get("identifier") != polar_pin.core_device_identifier:
+    if dev.get("identifier") != polar_pin.core_device_identifier:
         raise ReleaseError("polar_mismatch", "pinned CoreDevice identifier does not match Polar")
-    if hw.get("platform") != "iOS" or hw.get("deviceType") != "iPhone":
-        raise ReleaseError("polar_mismatch", "pinned device is not an iOS iPhone")
-    reality = hw.get("reality")
-    if reality is not None and reality != "physical":
-        raise ReleaseError("polar_mismatch", "pinned device is not a physical iPhone")
-    if cp.get("pairingState") != "paired":
-        raise ReleaseError("polar_unpaired", "Polar is not paired; refusing to pair or prompt")
-    tunnel = cp.get("tunnelState")
-    if tunnel is not None and tunnel not in ("connected", "available"):
-        raise ReleaseError("polar_unavailable", "Polar is not currently connected/reachable via devicectl")
-    boot_state = dp.get("bootState")
-    if boot_state is not None and boot_state != "booted":
+    if st.get("name") != polar_pin.device_name:
+        raise ReleaseError("polar_mismatch", "pinned device ID does not match expected device name Polar")
+    if st.get("bootState") != "booted":
         raise ReleaseError("polar_unavailable", "Polar is not booted")
+    dev_mode = st.get("developerModeStatus")
+    if dev_mode is not None:
+        enabled = dev_mode.get("enabled") if isinstance(dev_mode, dict) else None
+        if not isinstance(enabled, dict) or enabled.get("mode") != 1:
+            raise ReleaseError("polar_unavailable", "Polar Developer Mode is not enabled")
 
-    target_id = dev.get("identifier") if isinstance(dev.get("identifier"), str) and dev.get("identifier") else polar_pin.udid
+    if hw.get("deviceType") != "iPhone" or hw.get("reality") != "physical":
+        raise ReleaseError("polar_mismatch", "pinned device is not a physical iPhone")
+    platform = hw.get("platform")
+    if platform is not None and platform != "iOS":
+        raise ReleaseError("polar_mismatch", "pinned device platform is not iOS")
+
+    if conn.get("pairingState") != "paired":
+        raise ReleaseError("polar_unpaired", "Polar is not paired; refusing to pair or prompt")
+    # Paired idle Polar over localNetwork may report connection.state == "disconnected" or
+    # "connecting" until an exact pinned `device info apps` query wakes the on-demand tunnel.
+    conn_state = conn.get("state")
+    if conn_state is None and "tunnelState" in conn:
+        conn_state = conn.get("tunnelState")
+    if conn_state is not None and conn_state not in ("connected", "available", "disconnected", "connecting"):
+        raise ReleaseError("polar_unavailable", "Polar connection state is not usable")
+
+    target_id = polar_pin.core_device_identifier
     redactor.register(target_id)
     return PolarDevice(target_id=target_id, device_name=ALLOWED_DEVICE_NAME)
 
@@ -1919,7 +1956,9 @@ def read_installed_app_on_polar(
     tmpdir: Path,
     *,
     phase: str,
+    redactor: Redactor | None = None,
 ) -> InstalledAppInfo:
+    is_post = phase == "after"
     out_json = tmpdir / f"apps-{phase}-{os.urandom(4).hex()}.json"
     res = run_tool(
         [
@@ -1934,6 +1973,7 @@ def read_installed_app_on_polar(
             BUNDLE_ID,
             "--json-output",
             str(out_json),
+            "--omit-deprecated-fields-in-json",
             "--quiet",
         ],
         ctx,
@@ -1941,22 +1981,64 @@ def read_installed_app_on_polar(
         timeout=TOOL_TIMEOUT_QUICK,
     )
     if res.returncode != 0:
-        raise ReleaseError("polar_app_read_failed", f"failed to read installed app state on Polar ({phase})")
-    result = _parse_devicectl_json(out_json, f"device info apps ({phase})")
+        raise ReleaseError(
+            "post_install_verification_failed" if is_post else "devicectl_info_failed",
+            f"failed to read installed app state on Polar ({phase})",
+        )
+    try:
+        result = _parse_devicectl_json(out_json, f"device info apps ({phase})")
+    except ReleaseError as exc:
+        if is_post:
+            raise ReleaseError("post_install_verification_failed", exc.message)
+        raise ReleaseError("devicectl_info_failed", exc.message)
+
+    # Enforce concrete pinned CoreDevice identity in the apps response itself.
+    resp_device_id = result.get("deviceIdentifier")
+    if isinstance(resp_device_id, str) and redactor is not None:
+        redactor.register(resp_device_id)
+    if resp_device_id != polar.target_id:
+        raise ReleaseError(
+            "post_install_verification_failed" if is_post else "polar_mismatch",
+            f"devicectl apps response deviceIdentifier does not match pinned Polar ({phase})",
+        )
+    matching_bid = result.get("matchingBundleIdentifier")
+    if matching_bid is not None and matching_bid != BUNDLE_ID:
+        raise ReleaseError(
+            "post_install_verification_failed" if is_post else "installed_app_ambiguous",
+            f"devicectl apps response matchingBundleIdentifier mismatch ({phase})",
+        )
+
     apps = result.get("apps")
     if not isinstance(apps, list):
-        raise ReleaseError("polar_app_read_failed", f"devicectl returned invalid apps list ({phase})")
+        raise ReleaseError(
+            "post_install_verification_failed" if is_post else "devicectl_info_failed",
+            f"devicectl returned invalid apps list ({phase})",
+        )
 
     matches = [a for a in apps if isinstance(a, dict) and a.get("bundleIdentifier") == BUNDLE_ID]
     unexpected = [a for a in apps if not isinstance(a, dict) or a.get("bundleIdentifier") != BUNDLE_ID]
     if unexpected:
-        raise ReleaseError("installed_app_ambiguous", f"devicectl returned unexpected app entries ({phase})")
+        raise ReleaseError(
+            "post_install_verification_failed" if is_post else "installed_app_ambiguous",
+            f"devicectl returned unexpected app entries ({phase})",
+        )
     if len(matches) == 0:
-        raise ReleaseError("installed_app_absent", f"com.nckrtl.conn.ios is not installed on Polar ({phase})")
+        raise ReleaseError(
+            "post_install_verification_failed" if is_post else "polar_app_not_installed",
+            f"com.nckrtl.conn.ios is not installed on Polar ({phase})",
+        )
     if len(matches) > 1:
-        raise ReleaseError("installed_app_ambiguous", f"multiple entries for com.nckrtl.conn.ios on Polar ({phase})")
+        raise ReleaseError(
+            "post_install_verification_failed" if is_post else "installed_app_ambiguous",
+            f"multiple entries for com.nckrtl.conn.ios on Polar ({phase})",
+        )
 
     entry = matches[0]
+    if entry.get("builtByDeveloper") is not True:
+        raise ReleaseError(
+            "post_install_verification_failed" if is_post else "installed_app_invalid",
+            f"installed com.nckrtl.conn.ios on Polar does not report builtByDeveloper=true ({phase})",
+        )
     ver = entry.get("version")
     build = entry.get("bundleVersion")
     parse_marketing_version(ver)
@@ -1983,6 +2065,7 @@ def install_app_in_place_on_polar(
             polar.target_id,
             "--json-output",
             str(out_json),
+            "--omit-deprecated-fields-in-json",
             "--quiet",
             str(verified_app),
         ],
@@ -2046,10 +2129,10 @@ def sign_and_verify_bundle(
     if cp_res.returncode != 0:
         raise ReleaseError("stage_failed", "failed to copy Conn.app into signing staging")
 
-    # Embed verified provisioning profile and stage verified entitlements
+    # Embed verified provisioning profile and stage verified release entitlements
     atomic_write_private(signing_app / "embedded.mobileprovision", material.profile_bytes)
     os.chmod(signing_app / "embedded.mobileprovision", 0o644)
-    staged_xcent = stage / "Conn.xcent"
+    staged_xcent = stage / RELEASE_XCENT_FILENAME
     atomic_write_private(staged_xcent, material.xcent_bytes)
 
     # Sign with Apple Development identity from existing login keychain
@@ -2203,7 +2286,10 @@ def verify_extracted_signed_app(
         raise ReleaseError("entitlements_verify_failed", "signed Conn.app entitlements are not valid XML plist")
     signed_ent = validate_app_entitlements(signed_ent_raw, source="signed Conn.app")
     if signed_ent != material.xcent_entitlements:
-        raise ReleaseError("entitlements_mismatch", "signed Conn.app entitlements differ from verified Conn.xcent")
+        raise ReleaseError(
+            "entitlements_mismatch",
+            f"signed Conn.app entitlements differ from verified {RELEASE_XCENT_FILENAME}",
+        )
 
     # 4. Embedded provisioning profile byte equality + re-validation
     embedded_path = verified_app / "embedded.mobileprovision"
@@ -2490,7 +2576,7 @@ def _execute_release_staged(
     # 7. Load private state ledger & inspect live Polar device + currently installed Conn build
     state = load_state(ctx)
     polar = discover_polar_device(material.polar_pin, ctx, stage, redactor)
-    installed_before = read_installed_app_on_polar(polar, ctx, stage, phase="before")
+    installed_before = read_installed_app_on_polar(polar, ctx, stage, phase="before", redactor=redactor)
 
     # 8. Enforce monotonicity, skip-equal, refuse-downgrade, and lost-reply idempotency
     last_install = state.get("last_verified_install")
@@ -2675,7 +2761,7 @@ def _execute_release_staged(
     install_app_in_place_on_polar(polar, verified_app, ctx, stage)
 
     # 12. Independently re-read installed bundle & build from Polar afterwards
-    installed_after = read_installed_app_on_polar(polar, ctx, stage, phase="after")
+    installed_after = read_installed_app_on_polar(polar, ctx, stage, phase="after", redactor=redactor)
     if (
         installed_after.bundle_id != BUNDLE_ID
         or installed_after.version != evidence.marketing_version
@@ -2732,8 +2818,45 @@ def _execute_release_staged(
     })
 
 
+def _compute_ledger_high_water(state: dict[str, Any]) -> str | None:
+    best_tuple: tuple[int, int, int] | None = None
+    best_str: str | None = None
+    for key in ("last_verified_install", "last_good_signed", "pending_install"):
+        rec = state.get(key)
+        if not isinstance(rec, dict):
+            continue
+        b = rec.get("build_number")
+        if not isinstance(b, str) or not BUILD_NUM_RE.match(b):
+            continue
+        parsed = parse_build_number(b)
+        if best_tuple is None or parsed > best_tuple:
+            best_tuple = parsed
+            best_str = b
+    return best_str
+
+
+def _redact_state_record_for_status(record: Any) -> dict[str, Any] | None:
+    if not isinstance(record, dict):
+        return None
+    out: dict[str, Any] = {}
+    for field_name in (
+        "version",
+        "build_number",
+        "commit",
+        "designkit_commit",
+        "release_id",
+        "unsigned_archive_sha256",
+        "signed_archive_sha256",
+        "installed_at",
+        "signed_at",
+    ):
+        if field_name in record:
+            out[field_name] = record[field_name]
+    return out
+
+
 def execute_status(*, ctx: RuntimeConfig | None = None) -> tuple[int, dict[str, Any]]:
-    """Read-only redacted status check of nick host, signing material, Polar, and last good state."""
+    """Read-only redacted status check of nick host, signing material, Polar, and ledger high-water."""
     redactor = Redactor()
     old_umask = os.umask(0o077)
     try:
@@ -2745,7 +2868,7 @@ def execute_status(*, ctx: RuntimeConfig | None = None) -> tuple[int, dict[str, 
             verify_nick_host(runtime, stage)
             material = load_signing_material(runtime, stage, redactor)
             polar = discover_polar_device(material.polar_pin, runtime, stage, redactor)
-            installed = read_installed_app_on_polar(polar, runtime, stage, phase="status")
+            installed = read_installed_app_on_polar(polar, runtime, stage, phase="status", redactor=redactor)
             state = load_state(runtime) if (runtime.state_dir / "state.json").exists() else {}
             return EXIT_OK, redactor.scrub_obj({
                 "schema": SCHEMA_RESULT,
@@ -2755,8 +2878,10 @@ def execute_status(*, ctx: RuntimeConfig | None = None) -> tuple[int, dict[str, 
                 "device_name": ALLOWED_DEVICE_NAME,
                 "polar_installed_version": installed.version,
                 "polar_installed_build": installed.build_number,
-                "last_verified_install": state.get("last_verified_install"),
-                "last_good_signed": state.get("last_good_signed"),
+                "ledger_high_water_build": _compute_ledger_high_water(state),
+                "last_verified_install": _redact_state_record_for_status(state.get("last_verified_install")),
+                "last_good_signed": _redact_state_record_for_status(state.get("last_good_signed")),
+                "pending_install": _redact_state_record_for_status(state.get("pending_install")),
             })
         finally:
             shutil.rmtree(stage, ignore_errors=True)
