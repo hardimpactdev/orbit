@@ -35,7 +35,8 @@ const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const LIMITS: Limits = Limits::new(512, Duration::from_secs(10));
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
-/// Conn and task runners pass these values to Claude, Codex, and Grok. The token is only a bridge credential.
+/// Conn and task runners pass these values to Claude, Codex, Grok, and Antigravity. The token is only a bridge
+/// credential.
 pub fn container_environment(gateway: std::net::Ipv4Addr, token: &str) -> String {
     format!(
         concat!(
@@ -45,6 +46,7 @@ pub fn container_environment(gateway: std::net::Ipv4Addr, token: &str) -> String
             "DISABLE_TELEMETRY=1\n",
             "DISABLE_ERROR_REPORTING=1\n",
             "ORBIT_MODEL_KEY={token}\n",
+            "GOOGLE_GEMINI_BASE_URL=http://{gateway}:{port}\n",
             "GROK_MODELS_BASE_URL=http://{gateway}:{port}/v1\n",
             "GROK_AUTH_PROVIDER_COMMAND='printf %s \"$ROUTER_TOKEN\"'\n",
             "ROUTER_TOKEN={token}\n",

@@ -2640,6 +2640,101 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Orbit dev-instance provider parity writes `userdata/settings.json` (with Grok and
+    /// Antigravity enabled and Antigravity's `apiKey` redacted) plus the instance-scoped
+    /// placeholder in `userdata/secrets/provider-config-YW50aWdyYXZpdHk-YW50aWdyYXZpdHk-YXBpS2V5.bin`.
+    /// Verify the real Conn loader materializes the secret, keeps client reads redacted, preserves
+    /// unrelated settings/providers, and leaves global Conn defaults disabled when unconfigured.
+    #[test]
+    fn orbit_dev_instance_provider_files_match_conn_loader_and_keep_global_defaults_off() {
+        let empty = temp("orbit-global-defaults");
+        let empty_store = conn_settings::SettingsStore::open(empty.join("settings.json"));
+        let empty_instances = empty_store.raw();
+        let empty_grok = conn_provider_acp::GrokSettings::from_instance(
+            empty_instances
+                .get("providerInstances")
+                .and_then(|v| v.get("grok")),
+        );
+        let empty_agy = conn_provider_acp::AntigravitySettings::from_instance(
+            empty_instances
+                .get("providerInstances")
+                .and_then(|v| v.get("antigravity")),
+        );
+        assert!(
+            !empty_grok.enabled,
+            "global Conn default for Grok stays off"
+        );
+        assert!(
+            !empty_agy.enabled,
+            "global Conn default for Antigravity stays off"
+        );
+        let _ = std::fs::remove_dir_all(&empty);
+
+        let dir = temp("orbit-dev-parity");
+        let secrets = dir.join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        let placeholder = "instance-190.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        std::fs::write(
+            secrets.join("provider-config-YW50aWdyYXZpdHk-YW50aWdyYXZpdHk-YXBpS2V5.bin"),
+            placeholder,
+        )
+        .unwrap();
+        let settings_json = serde_json::to_string_pretty(&json!({
+            "theme": "nord",
+            "providerInstances": {
+                "claudeAgent": {"driver": "claudeAgent", "enabled": true, "config": {}},
+                "codex": {"driver": "codex", "enabled": true, "config": {}},
+                "grok": {"driver": "grok", "enabled": true, "config": {}},
+                "antigravity": {
+                    "driver": "antigravity",
+                    "enabled": true,
+                    "config": {
+                        "authMethod": "gemini-api-key",
+                        "apiKey": conn_settings::SECRET_REDACTED
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        std::fs::write(dir.join("settings.json"), format!("{settings_json}\n")).unwrap();
+
+        let store = conn_settings::SettingsStore::open(dir.join("settings.json"));
+        assert!(
+            !store.needs_reload(),
+            "Orbit settings.json must decode cleanly without fallback"
+        );
+        let raw = store.raw();
+        let instances = raw
+            .get("providerInstances")
+            .and_then(Value::as_object)
+            .expect("providerInstances");
+        assert_eq!(raw.get("theme"), Some(&json!("nord")));
+        assert_eq!(instances["claudeAgent"]["enabled"], true);
+        assert_eq!(instances["codex"]["enabled"], true);
+
+        let grok = conn_provider_acp::GrokSettings::from_instance(instances.get("grok"));
+        assert!(grok.enabled);
+        assert_eq!(grok.binary_path, "grok");
+
+        let agy =
+            conn_provider_acp::AntigravitySettings::from_instance(instances.get("antigravity"));
+        assert!(agy.enabled);
+        assert_eq!(agy.auth_method, "gemini-api-key");
+        assert_eq!(agy.api_key, placeholder);
+        assert_eq!(agy.config_issue(), None);
+
+        let client = store.for_client();
+        assert!(
+            !client.to_string().contains(placeholder),
+            "client view must never expose Antigravity secret"
+        );
+        assert_eq!(
+            client["providerInstances"]["antigravity"]["config"]["apiKey"],
+            conn_settings::SECRET_REDACTED
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `requiredScopesForProjectMutation` holds over HTTP as over `/ws`: scripts run on the
     /// host, so a session without `settings:write` may not store them.
     #[tokio::test(flavor = "current_thread")]

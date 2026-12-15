@@ -256,6 +256,24 @@ fn expect_held(
     owner: orbit_incus::FileOwner,
     deadline: Instant,
 ) -> Result<(), String> {
+    expect_held_labeled(
+        client,
+        path,
+        bytes,
+        owner,
+        "Codex user configuration",
+        deadline,
+    )
+}
+
+fn expect_held_labeled(
+    client: &orbit_incus::Local,
+    path: orbit_incus::FilePath<'_>,
+    bytes: &[u8],
+    owner: orbit_incus::FileOwner,
+    label: &str,
+    deadline: Instant,
+) -> Result<(), String> {
     let wanted = Held {
         bytes: bytes.to_vec(),
         owner,
@@ -263,8 +281,410 @@ fn expect_held(
     if read_capped(client, path, bytes.len(), deadline)? == Some(wanted) {
         Ok(())
     } else {
-        Err("file.ensure_failed: Codex user configuration read-back".into())
+        Err(format!("file.ensure_failed: {label} read-back"))
     }
+}
+
+const AGENT_HOME: &str = "/home/agent";
+const AGENT_DIR: orbit_incus::FileOwner = orbit_incus::FileOwner {
+    uid: super::AGENT_UID,
+    gid: super::AGENT_UID,
+    mode: 0o755,
+};
+const AGENT_PRIVATE_DIR: orbit_incus::FileOwner = orbit_incus::FileOwner {
+    uid: super::AGENT_UID,
+    gid: super::AGENT_UID,
+    mode: 0o700,
+};
+const AGENT_PRIVATE_FILE: orbit_incus::FileOwner = orbit_incus::FileOwner {
+    uid: super::AGENT_UID,
+    gid: super::AGENT_UID,
+    mode: 0o600,
+};
+const CONN_SETTINGS_MAX: usize = 1024 * 1024;
+const CONN_SECRET_MAX: usize = 4096;
+
+/// Verifies `folder` is a real directory (never a symlink). When `create` is true, creates a missing directory owned by
+/// `owner` and verifies its read-back metadata. Answers whether the directory is ready to traverse.
+fn ensure_agent_dir(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    folder: &str,
+    owner: orbit_incus::FileOwner,
+    create: bool,
+    deadline: Instant,
+) -> Result<bool, String> {
+    let path = orbit_incus::FilePath::new(project, name, folder).map_err(incus::incus_error)?;
+    match client
+        .stat_file(path, deadline)
+        .map_err(incus::incus_error)?
+    {
+        Some(info) if info.kind == orbit_incus::FileKind::Directory => Ok(true),
+        Some(_) => {
+            tracing::warn!(
+                instance = name,
+                path = folder,
+                "leaving Conn provider configuration untouched: expected directory"
+            );
+            Ok(false)
+        }
+        None if !create => Ok(false),
+        None => {
+            client
+                .make_dir(path, owner, deadline)
+                .map_err(incus::incus_error)?;
+            let info = client
+                .stat_file(path, deadline)
+                .map_err(incus::incus_error)?;
+            if !info.is_some_and(|info| {
+                info.kind == orbit_incus::FileKind::Directory && info.owner == owner
+            }) {
+                return Err(format!("file.ensure_failed: {folder} read-back"));
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Reconciles Conn Server's per-Instance `userdata/settings.json` and protected Antigravity secret file so Grok and
+/// Antigravity are enabled beside Claude Code and Codex without touching unrelated user settings or global Conn
+/// defaults. Never follows symlinks, never writes credentials into `settings.json`, and returns whether either file
+/// changed (requiring a running Conn Server to restart so it reloads settings and secrets).
+fn sync_conn_provider_config(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    token: Option<&str>,
+    deadline: Instant,
+) -> Result<bool, String> {
+    let (Some(userdata_dir), Some(settings_path), Some(secrets_dir), Some(secret_path)) = (
+        orbit_ai_forwarder::conn_userdata_dir(name),
+        orbit_ai_forwarder::conn_settings_path(name),
+        orbit_ai_forwarder::conn_secrets_dir(name),
+        orbit_ai_forwarder::conn_antigravity_secret_path(name),
+    ) else {
+        return Ok(false);
+    };
+    let conn_dir = super::conn::STATE_PARENT;
+    let instance_dir = format!("{conn_dir}/{name}");
+
+    if !ensure_agent_dir(
+        client, project, name, AGENT_HOME, AGENT_DIR, false, deadline,
+    )? {
+        return Ok(false);
+    }
+
+    let Some(token) = token else {
+        for dir in [conn_dir, &instance_dir, &userdata_dir, &secrets_dir] {
+            if !ensure_agent_dir(client, project, name, dir, AGENT_DIR, false, deadline)? {
+                return Ok(false);
+            }
+        }
+        let secret_file =
+            orbit_incus::FilePath::new(project, name, &secret_path).map_err(incus::incus_error)?;
+        let Some(info) = client
+            .stat_file(secret_file, deadline)
+            .map_err(incus::incus_error)?
+        else {
+            return Ok(false);
+        };
+        if info.kind != orbit_incus::FileKind::File {
+            tracing::warn!(
+                instance = name,
+                path = secret_path,
+                "leaving Conn Antigravity secret untouched: not a regular file"
+            );
+            return Ok(false);
+        }
+        let Some(held) = read_capped(client, secret_file, CONN_SECRET_MAX, deadline)? else {
+            return Ok(false);
+        };
+        if !orbit_ai_forwarder::is_placeholder_for(&held.bytes, name) {
+            return Ok(false);
+        }
+        return client
+            .delete_file(secret_file, deadline)
+            .map_err(incus::incus_error);
+    };
+
+    for (dir, owner) in [
+        (conn_dir, AGENT_DIR),
+        (&instance_dir, AGENT_DIR),
+        (&userdata_dir, AGENT_DIR),
+        (&secrets_dir, AGENT_PRIVATE_DIR),
+    ] {
+        if !ensure_agent_dir(client, project, name, dir, owner, true, deadline)? {
+            return Ok(false);
+        }
+    }
+
+    let mut changed = false;
+    let mut effective_settings: Option<String> = None;
+
+    let settings_file =
+        orbit_incus::FilePath::new(project, name, &settings_path).map_err(incus::incus_error)?;
+    match client
+        .stat_file(settings_file, deadline)
+        .map_err(incus::incus_error)?
+    {
+        None => {
+            if let orbit_ai_forwarder::ConnSettingsUpdate::Updated(rendered) =
+                orbit_ai_forwarder::reconcile_conn_settings(None)
+            {
+                client
+                    .publish_file(
+                        settings_file,
+                        AGENT_PRIVATE_FILE,
+                        rendered.as_bytes(),
+                        deadline,
+                    )
+                    .map_err(incus::incus_error)?;
+                expect_held_labeled(
+                    client,
+                    settings_file,
+                    rendered.as_bytes(),
+                    AGENT_PRIVATE_FILE,
+                    "Conn settings",
+                    deadline,
+                )?;
+                effective_settings = Some(rendered);
+                changed = true;
+            }
+        }
+        Some(info) if info.kind == orbit_incus::FileKind::File => {
+            if let Some(held) = read_capped(client, settings_file, CONN_SETTINGS_MAX, deadline)? {
+                match std::str::from_utf8(&held.bytes).ok().map(|raw| {
+                    (
+                        raw.to_owned(),
+                        orbit_ai_forwarder::reconcile_conn_settings(Some(raw)),
+                    )
+                }) {
+                    Some((_, orbit_ai_forwarder::ConnSettingsUpdate::Updated(rendered))) => {
+                        client
+                            .publish_file(
+                                settings_file,
+                                AGENT_PRIVATE_FILE,
+                                rendered.as_bytes(),
+                                deadline,
+                            )
+                            .map_err(incus::incus_error)?;
+                        expect_held_labeled(
+                            client,
+                            settings_file,
+                            rendered.as_bytes(),
+                            AGENT_PRIVATE_FILE,
+                            "Conn settings",
+                            deadline,
+                        )?;
+                        effective_settings = Some(rendered);
+                        changed = true;
+                    }
+                    Some((raw, orbit_ai_forwarder::ConnSettingsUpdate::Unchanged)) => {
+                        effective_settings = Some(raw);
+                    }
+                    Some((_, orbit_ai_forwarder::ConnSettingsUpdate::Invalid))
+                    | Some((_, _))
+                    | None => {
+                        tracing::warn!(
+                            instance = name,
+                            path = settings_path,
+                            "leaving unreadable Conn settings.json untouched"
+                        );
+                    }
+                }
+            } else {
+                tracing::warn!(
+                    instance = name,
+                    path = settings_path,
+                    "leaving oversized Conn settings.json untouched"
+                );
+            }
+        }
+        Some(_) => {
+            tracing::warn!(
+                instance = name,
+                path = settings_path,
+                "leaving Conn settings.json untouched: not a regular file"
+            );
+        }
+    }
+
+    // Only manage the Antigravity secret file when `settings.json` uses Orbit's default `gemini-api-key`
+    // secret-store slot; preserve explicit opt-outs, custom auth methods, and personal user API keys.
+    if !effective_settings
+        .as_deref()
+        .is_some_and(orbit_ai_forwarder::conn_antigravity_uses_managed_key)
+    {
+        return Ok(changed);
+    }
+
+    let secret_file =
+        orbit_incus::FilePath::new(project, name, &secret_path).map_err(incus::incus_error)?;
+    let secret_bytes = token.as_bytes();
+    match client
+        .stat_file(secret_file, deadline)
+        .map_err(incus::incus_error)?
+    {
+        None => {
+            client
+                .publish_file(secret_file, AGENT_PRIVATE_FILE, secret_bytes, deadline)
+                .map_err(incus::incus_error)?;
+            expect_held_labeled(
+                client,
+                secret_file,
+                secret_bytes,
+                AGENT_PRIVATE_FILE,
+                "Conn Antigravity secret",
+                deadline,
+            )?;
+            changed = true;
+        }
+        Some(info) if info.kind == orbit_incus::FileKind::File => {
+            let Some(held) = read_capped(client, secret_file, CONN_SECRET_MAX, deadline)? else {
+                // Larger than a placeholder: treat as custom user credential and leave untouched.
+                return Ok(changed);
+            };
+            if held.owner == AGENT_PRIVATE_FILE && held.bytes == secret_bytes {
+                // Already converged on the current Orbit placeholder.
+            } else if held.bytes.is_empty() || orbit_ai_forwarder::is_orbit_placeholder(&held.bytes)
+            {
+                client
+                    .publish_file(secret_file, AGENT_PRIVATE_FILE, secret_bytes, deadline)
+                    .map_err(incus::incus_error)?;
+                expect_held_labeled(
+                    client,
+                    secret_file,
+                    secret_bytes,
+                    AGENT_PRIVATE_FILE,
+                    "Conn Antigravity secret",
+                    deadline,
+                )?;
+                changed = true;
+            }
+        }
+        Some(_) => {
+            tracing::warn!(
+                instance = name,
+                path = secret_path,
+                "leaving Conn Antigravity secret untouched: not a regular file"
+            );
+        }
+    }
+
+    Ok(changed)
+}
+
+/// A credential file removed from a default Instance before taking a seed snapshot and restored afterward.
+pub(super) struct SnapshotSecret {
+    path: String,
+    bytes: Vec<u8>,
+    owner: orbit_incus::FileOwner,
+}
+
+/// Pulls and removes every per-Instance model credential file (`MODEL_ENV`, the Conn Antigravity secret file, and any
+/// legacy `/home/agent/.orbit-model.env`) so a seed snapshot never captures a default Instance's credential.
+pub(super) fn pull_and_delete_snapshot_secrets(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    deadline: Instant,
+) -> Result<Vec<SnapshotSecret>, String> {
+    let mut saved = Vec::new();
+
+    let env_path = orbit_incus::FilePath::new(project, name, orbit_ai_forwarder::MODEL_ENV)
+        .map_err(incus::incus_error)?;
+    if let Some(info) = client
+        .stat_file(env_path, deadline)
+        .map_err(incus::incus_error)?
+        && info.kind == orbit_incus::FileKind::File
+    {
+        let mut bytes = Vec::new();
+        if let Some(owner) = client
+            .get_file(env_path, &mut bytes, deadline)
+            .map_err(incus::incus_error)?
+        {
+            client
+                .delete_file(env_path, deadline)
+                .map_err(incus::incus_error)?;
+            saved.push(SnapshotSecret {
+                path: orbit_ai_forwarder::MODEL_ENV.into(),
+                bytes,
+                owner,
+            });
+        }
+    }
+
+    if let (Some(userdata_dir), Some(secrets_dir), Some(secret_path)) = (
+        orbit_ai_forwarder::conn_userdata_dir(name),
+        orbit_ai_forwarder::conn_secrets_dir(name),
+        orbit_ai_forwarder::conn_antigravity_secret_path(name),
+    ) {
+        let conn_dir = super::conn::STATE_PARENT;
+        let instance_dir = format!("{conn_dir}/{name}");
+        let mut dirs_ok = true;
+        for dir in [
+            AGENT_HOME,
+            conn_dir,
+            &instance_dir,
+            &userdata_dir,
+            &secrets_dir,
+        ] {
+            if !ensure_agent_dir(client, project, name, dir, AGENT_DIR, false, deadline)? {
+                dirs_ok = false;
+                break;
+            }
+        }
+        if dirs_ok {
+            let secret_file = orbit_incus::FilePath::new(project, name, &secret_path)
+                .map_err(incus::incus_error)?;
+            if let Some(info) = client
+                .stat_file(secret_file, deadline)
+                .map_err(incus::incus_error)?
+                && info.kind == orbit_incus::FileKind::File
+                && let Some(held) = read_capped(client, secret_file, CONN_SECRET_MAX, deadline)?
+            {
+                client
+                    .delete_file(secret_file, deadline)
+                    .map_err(incus::incus_error)?;
+                saved.push(SnapshotSecret {
+                    path: secret_path,
+                    bytes: held.bytes,
+                    owner: held.owner,
+                });
+            }
+        }
+    }
+
+    remove_legacy_model_env(client, project, name, deadline)?;
+    Ok(saved)
+}
+
+/// Restores the per-Instance model credential files removed by [`pull_and_delete_snapshot_secrets`] with their exact
+/// original ownership and mode.
+pub(super) fn restore_snapshot_secrets(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    saved: &[SnapshotSecret],
+    deadline: Instant,
+) -> Result<(), String> {
+    for secret in saved {
+        let path =
+            orbit_incus::FilePath::new(project, name, &secret.path).map_err(incus::incus_error)?;
+        client
+            .publish_file(path, secret.owner, &secret.bytes, deadline)
+            .map_err(incus::incus_error)?;
+        expect_held_labeled(
+            client,
+            path,
+            &secret.bytes,
+            secret.owner,
+            "snapshot credential",
+            deadline,
+        )?;
+    }
+    Ok(())
 }
 
 /// A buffer that keeps at most `limit` bytes and notes whether there were more, so a larger file is left alone.
@@ -289,10 +709,11 @@ impl std::io::Write for Capped {
     }
 }
 
-/// Writes or removes the model routing files and removes the obsolete Codex provider from the user layer. Answers
-/// whether the Conn Server's own environment changed (its environment file, drop-in or the legacy file), which only a
-/// restart applies. Codex reads its configuration each time it starts, so a change to its configuration alone leaves
-/// the running Conn Server, and the turns it runs, alone.
+/// Writes or removes the model routing files, reconciles Conn Server's default Grok and Antigravity provider
+/// configuration and protected secret, and removes the obsolete Codex provider from the user layer. Answers whether
+/// the Conn Server's own environment, settings, or secret store changed (which only a restart applies). Codex reads its
+/// configuration each time it starts, so a change to its configuration alone leaves the running Conn Server, and the
+/// turns it runs, alone.
 fn sync_model_files(
     client: &orbit_incus::Local,
     project: &str,
@@ -326,6 +747,13 @@ fn sync_model_files(
         };
         changed |= file_changed && path != orbit_ai_forwarder::CODEX_CONFIG;
     }
+    changed |= sync_conn_provider_config(
+        client,
+        project,
+        name,
+        config.map(|(_, token)| token),
+        Instant::now() + Duration::from_secs(30),
+    )?;
     remove_obsolete_codex_provider(
         client,
         project,
@@ -373,6 +801,35 @@ pub(super) fn sync_running_model_env(
     project: &str,
     name: &str,
 ) -> Result<(), String> {
+    let restarted = sync_running_model_env_changed(ctx, project, name)?;
+    if !restarted
+        && let Some(id) = name
+            .strip_prefix("instance-")
+            .and_then(|id| id.parse::<u64>().ok())
+    {
+        let s = ctx.roles.effective();
+        let available = super::super::roles::runtime::installed_agent_drivers(&s);
+        if !available.is_empty()
+            && let Err(error) =
+                super::conn::refresh_providers_if_needed(project, name, id, &available, false)
+        {
+            tracing::warn!(
+                instance = id,
+                %error,
+                "Conn provider discovery refresh failed during model sync"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Syncs model forwarding files on a running Instance and restarts `conn-server.service` only when its environment,
+/// settings, or managed secret changed. Answers whether `conn-server.service` was restarted.
+pub(super) fn sync_running_model_env_changed(
+    ctx: &Context,
+    project: &str,
+    name: &str,
+) -> Result<bool, String> {
     if sync_model_env(ctx, project, name)? {
         let unit = orbit_incus::FilePath::new(project, name, super::conn::UNIT_PATH)
             .map_err(incus::incus_error)?;
@@ -384,7 +841,7 @@ pub(super) fn sync_running_model_env(
             .map_err(incus::incus_error)?
             .is_some();
         if !installed {
-            return Ok(());
+            return Ok(false);
         }
         super::wait_systemd(project, name)?;
         incus::exec(project, name, 30, &["systemctl", "daemon-reload"])?;
@@ -394,8 +851,9 @@ pub(super) fn sync_running_model_env(
             65,
             &["systemctl", "try-restart", super::conn::UNIT],
         )?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// One file to write, and whether it is written only over an Orbit-managed file already there (the mail proxies exist
@@ -1139,6 +1597,731 @@ mod tests {
         )
         .expect("symlink ignored");
         assert!(!removed);
+        fake.assert_file_exchanges_finished();
+    }
+
+    const INST_NAME: &str = "instance-7";
+    const AGENT_HOME_PATH: &str = "%2Fhome%2Fagent";
+    const CONN_ROOT_PATH: &str = "%2Fhome%2Fagent%2F.conn";
+    const INST_CONN_DIR_PATH: &str = "%2Fhome%2Fagent%2F.conn%2Finstance-7";
+    const INST_USERDATA_PATH: &str = "%2Fhome%2Fagent%2F.conn%2Finstance-7%2Fuserdata";
+    const INST_SECRETS_PATH: &str = "%2Fhome%2Fagent%2F.conn%2Finstance-7%2Fuserdata%2Fsecrets";
+    const INST_SETTINGS_PATH: &str =
+        "%2Fhome%2Fagent%2F.conn%2Finstance-7%2Fuserdata%2Fsettings.json";
+    const INST_AGY_SECRET_PATH: &str = "%2Fhome%2Fagent%2F.conn%2Finstance-7%2Fuserdata%2Fsecrets%2Fprovider-config-YW50aWdyYXZpdHk-YW50aWdyYXZpdHk-YXBpS2V5.bin";
+    const AGENT_DIR_HEADERS: [&str; 4] = [
+        "X-Incus-type: directory",
+        "X-Incus-uid: 2750",
+        "X-Incus-gid: 2750",
+        "X-Incus-mode: 0755",
+    ];
+    const AGENT_PRIVATE_DIR_HEADERS: [&str; 4] = [
+        "X-Incus-type: directory",
+        "X-Incus-uid: 2750",
+        "X-Incus-gid: 2750",
+        "X-Incus-mode: 0700",
+    ];
+
+    fn exchange_for(
+        fake: &orbit_incus::fake::Fake,
+        instance: &str,
+        method: &str,
+        path: &str,
+        headers: &[&str],
+        body: &[u8],
+        reply: &[u8],
+    ) {
+        fake.file_exchange(
+            &format!(
+                "{method} /1.0/instances/{instance}/files?project=orbit-dev&path={path} HTTP/1.0"
+            ),
+            headers,
+            body,
+            reply,
+        );
+    }
+
+    fn stopped_instance_fake(instance: &str) -> orbit_incus::fake::Fake {
+        let fake = orbit_incus::fake::Fake::new();
+        fake.insert(
+            &format!("/1.0/instances/{instance}?project=orbit-dev"),
+            serde_json::json!({"status": "Stopped"}),
+        );
+        fake
+    }
+
+    fn expect_model_file_for(
+        fake: &orbit_incus::fake::Fake,
+        instance: &str,
+        (target, parents, mode, body): (&str, &[&str], &str, &[u8]),
+        held: bool,
+    ) {
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange_for(fake, instance, method, path, headers, body, reply);
+        };
+        for p in parents {
+            ex("HEAD", p, &[], b"", DIR);
+        }
+        if held {
+            ex("HEAD", target, &[], b"", &file_resp(mode, b""));
+            ex("GET", target, &[], b"", &file_resp(mode, body));
+            return;
+        }
+        ex("HEAD", target, &[], b"", MISSING);
+        ex("HEAD", parents[parents.len() - 1], &[], b"", DIR);
+        ex("HEAD", target, &[], b"", MISSING);
+        ex(
+            "POST",
+            target,
+            &[
+                "X-Incus-type: file",
+                "X-Incus-uid: 0",
+                "X-Incus-gid: 0",
+                &format!("X-Incus-mode: {mode}"),
+            ],
+            body,
+            OK,
+        );
+        ex("HEAD", target, &[], b"", &file_resp(mode, b""));
+        ex("GET", target, &[], b"", &file_resp(mode, body));
+    }
+
+    #[test]
+    fn sync_model_files_provisions_fresh_dev_instance_conn_settings_and_secret() {
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let token = orbit_ai_forwarder::placeholder("seed-1", INST_NAME);
+        let config = (Ipv4Addr::new(10, 253, 7, 1), token.as_str());
+        let [env, drop_in, codex] = orbit_ai_forwarder::model_files(Some(config))
+            .map(|(_, body)| body.unwrap().into_bytes());
+        for file in [
+            (ENV_PATH, CONN_PARENTS, "0600", env.as_slice()),
+            (DROP_IN_PATH, CONN_PARENTS, "0644", drop_in.as_slice()),
+            (CODEX_PATH, CODEX_PARENTS, "0644", codex.as_slice()),
+        ] {
+            expect_model_file_for(&fake, INST_NAME, file, false);
+        }
+
+        let agent_dir = agent_resp("directory", "0755", b"");
+        let secret_dir = agent_resp("directory", "0700", b"");
+        let agent_file = agent_resp("file", "0600", b"");
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
+        };
+        ex("HEAD", AGENT_HOME_PATH, &[], b"", &agent_dir);
+        for (dir, headers, reply) in [
+            (CONN_ROOT_PATH, &AGENT_DIR_HEADERS[..], &agent_dir),
+            (INST_CONN_DIR_PATH, &AGENT_DIR_HEADERS[..], &agent_dir),
+            (INST_USERDATA_PATH, &AGENT_DIR_HEADERS[..], &agent_dir),
+            (
+                INST_SECRETS_PATH,
+                &AGENT_PRIVATE_DIR_HEADERS[..],
+                &secret_dir,
+            ),
+        ] {
+            ex("HEAD", dir, &[], b"", MISSING);
+            ex("POST", dir, headers, b"", OK);
+            ex("HEAD", dir, &[], b"", reply);
+        }
+        let orbit_ai_forwarder::ConnSettingsUpdate::Updated(settings_body) =
+            orbit_ai_forwarder::reconcile_conn_settings(None)
+        else {
+            panic!("expected fresh settings");
+        };
+        assert!(
+            !settings_body.contains(&token),
+            "credential must never enter settings.json"
+        );
+        ex("HEAD", INST_SETTINGS_PATH, &[], b"", MISSING);
+        ex("HEAD", INST_SETTINGS_PATH, &[], b"", MISSING);
+        ex(
+            "POST",
+            INST_SETTINGS_PATH,
+            &AGENT_FILE,
+            settings_body.as_bytes(),
+            OK,
+        );
+        ex("HEAD", INST_SETTINGS_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_SETTINGS_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", settings_body.as_bytes()),
+        );
+
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", MISSING);
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", MISSING);
+        ex(
+            "POST",
+            INST_AGY_SECRET_PATH,
+            &AGENT_FILE,
+            token.as_bytes(),
+            OK,
+        );
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", token.as_bytes()),
+        );
+
+        ex("HEAD", CODEX_USER_DIR_PATH, &[], b"", MISSING);
+        ex("HEAD", LEGACY_PATH, &[], b"", MISSING);
+
+        assert!(sync_model_files(&local, "orbit-dev", INST_NAME, Some(config)).expect("sync"));
+        fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn sync_model_files_preserves_unrelated_settings_and_is_idempotent_on_repeat() {
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let token = orbit_ai_forwarder::placeholder("seed-1", INST_NAME);
+        let config = (Ipv4Addr::new(10, 253, 7, 1), token.as_str());
+        let [env, drop_in, codex] = orbit_ai_forwarder::model_files(Some(config))
+            .map(|(_, body)| body.unwrap().into_bytes());
+        for file in [
+            (ENV_PATH, CONN_PARENTS, "0600", env.as_slice()),
+            (DROP_IN_PATH, CONN_PARENTS, "0644", drop_in.as_slice()),
+            (CODEX_PATH, CODEX_PARENTS, "0644", codex.as_slice()),
+        ] {
+            expect_model_file_for(&fake, INST_NAME, file, true);
+        }
+
+        let agent_dir = agent_resp("directory", "0755", b"");
+        let secret_dir = agent_resp("directory", "0700", b"");
+        let agent_file = agent_resp("file", "0600", b"");
+        let existing_settings = serde_json::json!({
+            "theme": "solarized",
+            "providerInstances": {
+                "claudeAgent": {"driver": "claudeAgent", "enabled": true, "config": {}},
+                "codex": {"driver": "codex", "enabled": true, "config": {}},
+                "personalAgy": {"driver": "antigravity", "enabled": false, "config": {"authMethod": "oauth-personal"}},
+                "grok": {"driver": "grok", "enabled": true, "displayName": "My Grok", "config": {}},
+                "antigravity": {
+                    "driver": "antigravity",
+                    "enabled": true,
+                    "config": {
+                        "authMethod": "gemini-api-key",
+                        "apiKey": orbit_ai_forwarder::CONN_SETTINGS_REDACTION_MARKER
+                    }
+                }
+            }
+        })
+        .to_string();
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
+        };
+        for (dir, reply) in [
+            (AGENT_HOME_PATH, &agent_dir),
+            (CONN_ROOT_PATH, &agent_dir),
+            (INST_CONN_DIR_PATH, &agent_dir),
+            (INST_USERDATA_PATH, &agent_dir),
+            (INST_SECRETS_PATH, &secret_dir),
+        ] {
+            ex("HEAD", dir, &[], b"", reply);
+        }
+        ex("HEAD", INST_SETTINGS_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_SETTINGS_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", existing_settings.as_bytes()),
+        );
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", token.as_bytes()),
+        );
+        ex("HEAD", CODEX_USER_DIR_PATH, &[], b"", MISSING);
+        ex("HEAD", LEGACY_PATH, &[], b"", MISSING);
+
+        assert!(
+            !sync_model_files(&local, "orbit-dev", INST_NAME, Some(config)).expect("idempotent"),
+            "converged instance must not restart conn-server"
+        );
+        fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn sync_conn_provider_config_repairs_missing_or_rotated_credentials_and_preserves_user_keys() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let agent_dir = agent_resp("directory", "0755", b"");
+        let secret_dir = agent_resp("directory", "0700", b"");
+        let agent_file = agent_resp("file", "0600", b"");
+
+        // 1. Existing instance with unrelated user settings + missing grok/antigravity + missing secret file.
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let old_token = orbit_ai_forwarder::placeholder("seed-old", INST_NAME);
+        let before = serde_json::json!({
+            "theme": "nord",
+            "providerInstances": {
+                "claudeAgent": {"driver": "claudeAgent", "enabled": true, "config": {}}
+            }
+        })
+        .to_string();
+        let orbit_ai_forwarder::ConnSettingsUpdate::Updated(repaired) =
+            orbit_ai_forwarder::reconcile_conn_settings(Some(&before))
+        else {
+            panic!("expected default providers added");
+        };
+        assert!(repaired.contains("\"theme\": \"nord\""));
+        assert!(repaired.contains("\"claudeAgent\""));
+        assert!(!repaired.contains(&old_token));
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
+        };
+        for (dir, reply) in [
+            (AGENT_HOME_PATH, &agent_dir),
+            (CONN_ROOT_PATH, &agent_dir),
+            (INST_CONN_DIR_PATH, &agent_dir),
+            (INST_USERDATA_PATH, &agent_dir),
+            (INST_SECRETS_PATH, &secret_dir),
+        ] {
+            ex("HEAD", dir, &[], b"", reply);
+        }
+        ex("HEAD", INST_SETTINGS_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_SETTINGS_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", before.as_bytes()),
+        );
+        ex("HEAD", INST_SETTINGS_PATH, &[], b"", &agent_file);
+        ex("DELETE", INST_SETTINGS_PATH, &[], b"", OK);
+        ex(
+            "POST",
+            INST_SETTINGS_PATH,
+            &AGENT_FILE,
+            repaired.as_bytes(),
+            OK,
+        );
+        ex("HEAD", INST_SETTINGS_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_SETTINGS_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", repaired.as_bytes()),
+        );
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", MISSING);
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", MISSING);
+        ex(
+            "POST",
+            INST_AGY_SECRET_PATH,
+            &AGENT_FILE,
+            old_token.as_bytes(),
+            OK,
+        );
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", old_token.as_bytes()),
+        );
+        assert!(
+            sync_conn_provider_config(&local, "orbit-dev", INST_NAME, Some(&old_token), deadline)
+                .expect("repair")
+        );
+        fake.assert_file_exchanges_finished();
+
+        // 2. Credential rotation: settings.json stays untouched, secret file rotates to the new placeholder.
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let new_token = orbit_ai_forwarder::placeholder("seed-new", INST_NAME);
+        assert_ne!(old_token, new_token);
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
+        };
+        for (dir, reply) in [
+            (AGENT_HOME_PATH, &agent_dir),
+            (CONN_ROOT_PATH, &agent_dir),
+            (INST_CONN_DIR_PATH, &agent_dir),
+            (INST_USERDATA_PATH, &agent_dir),
+            (INST_SECRETS_PATH, &secret_dir),
+        ] {
+            ex("HEAD", dir, &[], b"", reply);
+        }
+        ex("HEAD", INST_SETTINGS_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_SETTINGS_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", repaired.as_bytes()),
+        );
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", old_token.as_bytes()),
+        );
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex("DELETE", INST_AGY_SECRET_PATH, &[], b"", OK);
+        ex(
+            "POST",
+            INST_AGY_SECRET_PATH,
+            &AGENT_FILE,
+            new_token.as_bytes(),
+            OK,
+        );
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", new_token.as_bytes()),
+        );
+        assert!(
+            sync_conn_provider_config(&local, "orbit-dev", INST_NAME, Some(&new_token), deadline)
+                .expect("rotate")
+        );
+        fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn sync_conn_provider_config_preserves_opt_outs_custom_auth_and_personal_api_key_without_restart()
+     {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let agent_dir = agent_resp("directory", "0755", b"");
+        let secret_dir = agent_resp("directory", "0700", b"");
+        let agent_file = agent_resp("file", "0600", b"");
+        let token = orbit_ai_forwarder::placeholder("seed-1", INST_NAME);
+
+        // 1. Explicit opt-out + custom OAuth auth: neither settings nor secret is rewritten; no Conn restart.
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let opted_out = serde_json::json!({
+            "theme": "nord",
+            "providerInstances": {
+                "grok": {"driver": "grok", "enabled": false, "config": {}},
+                "antigravity": {
+                    "driver": "antigravity",
+                    "enabled": true,
+                    "config": {"authMethod": "oauth-personal"}
+                }
+            }
+        })
+        .to_string();
+        for (dir, reply) in [
+            (AGENT_HOME_PATH, &agent_dir),
+            (CONN_ROOT_PATH, &agent_dir),
+            (INST_CONN_DIR_PATH, &agent_dir),
+            (INST_USERDATA_PATH, &agent_dir),
+            (INST_SECRETS_PATH, &secret_dir),
+        ] {
+            exchange_for(&fake, INST_NAME, "HEAD", dir, &[], b"", reply);
+        }
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "HEAD",
+            INST_SETTINGS_PATH,
+            &[],
+            b"",
+            &agent_file,
+        );
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "GET",
+            INST_SETTINGS_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", opted_out.as_bytes()),
+        );
+        assert!(
+            !sync_conn_provider_config(&local, "orbit-dev", INST_NAME, Some(&token), deadline)
+                .expect("preserve opt-out and oauth"),
+            "explicit user choice must not trigger a write or Conn restart"
+        );
+        fake.assert_file_exchanges_finished();
+
+        // 2. Personal Gemini API key in the Antigravity secret file is never overwritten by Orbit's placeholder.
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let with_api_key = serde_json::json!({
+            "providerInstances": {
+                "grok": {"driver": "grok", "enabled": true, "config": {}},
+                "antigravity": {
+                    "driver": "antigravity",
+                    "enabled": true,
+                    "config": {
+                        "authMethod": "gemini-api-key",
+                        "apiKey": orbit_ai_forwarder::CONN_SETTINGS_REDACTION_MARKER
+                    }
+                }
+            }
+        })
+        .to_string();
+        for (dir, reply) in [
+            (AGENT_HOME_PATH, &agent_dir),
+            (CONN_ROOT_PATH, &agent_dir),
+            (INST_CONN_DIR_PATH, &agent_dir),
+            (INST_USERDATA_PATH, &agent_dir),
+            (INST_SECRETS_PATH, &secret_dir),
+        ] {
+            exchange_for(&fake, INST_NAME, "HEAD", dir, &[], b"", reply);
+        }
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "HEAD",
+            INST_SETTINGS_PATH,
+            &[],
+            b"",
+            &agent_file,
+        );
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "GET",
+            INST_SETTINGS_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", with_api_key.as_bytes()),
+        );
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "HEAD",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_file,
+        );
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", b"user-personal-gemini-key"),
+        );
+        assert!(
+            !sync_conn_provider_config(&local, "orbit-dev", INST_NAME, Some(&token), deadline)
+                .expect("preserve personal api key"),
+            "personal user secret must survive sync untouched without restarting Conn"
+        );
+        fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn sync_conn_provider_config_disable_removes_only_orbit_placeholder_and_ignores_symlinks() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let agent_dir = agent_resp("directory", "0755", b"");
+        let secret_dir = agent_resp("directory", "0700", b"");
+        let agent_file = agent_resp("file", "0600", b"");
+        let link = agent_resp("symlink", "0777", b"");
+
+        // Orbit placeholder is deleted when forwarding turns off.
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let token = orbit_ai_forwarder::placeholder("seed-1", INST_NAME);
+        for (dir, reply) in [
+            (AGENT_HOME_PATH, &agent_dir),
+            (CONN_ROOT_PATH, &agent_dir),
+            (INST_CONN_DIR_PATH, &agent_dir),
+            (INST_USERDATA_PATH, &agent_dir),
+            (INST_SECRETS_PATH, &secret_dir),
+        ] {
+            exchange_for(&fake, INST_NAME, "HEAD", dir, &[], b"", reply);
+        }
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "HEAD",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_file,
+        );
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", token.as_bytes()),
+        );
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "DELETE",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            OK,
+        );
+        assert!(
+            sync_conn_provider_config(&local, "orbit-dev", INST_NAME, None, deadline)
+                .expect("delete placeholder")
+        );
+        fake.assert_file_exchanges_finished();
+
+        // A non-Orbit user key stays intact when forwarding is off.
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        for (dir, reply) in [
+            (AGENT_HOME_PATH, &agent_dir),
+            (CONN_ROOT_PATH, &agent_dir),
+            (INST_CONN_DIR_PATH, &agent_dir),
+            (INST_USERDATA_PATH, &agent_dir),
+            (INST_SECRETS_PATH, &secret_dir),
+        ] {
+            exchange_for(&fake, INST_NAME, "HEAD", dir, &[], b"", reply);
+        }
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "HEAD",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_file,
+        );
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", b"user-personal-gemini-key"),
+        );
+        assert!(
+            !sync_conn_provider_config(&local, "orbit-dev", INST_NAME, None, deadline)
+                .expect("keep user key")
+        );
+        fake.assert_file_exchanges_finished();
+
+        // Symlinked state folder is never followed or written.
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "HEAD",
+            AGENT_HOME_PATH,
+            &[],
+            b"",
+            &agent_dir,
+        );
+        exchange_for(&fake, INST_NAME, "HEAD", CONN_ROOT_PATH, &[], b"", &link);
+        assert!(
+            !sync_conn_provider_config(&local, "orbit-dev", INST_NAME, Some(&token), deadline)
+                .expect("ignore symlink")
+        );
+        fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn snapshot_secrets_strip_and_restore_model_env_and_antigravity_secret() {
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let token = orbit_ai_forwarder::placeholder("seed-snap", INST_NAME);
+        let env_body =
+            orbit_ai_forwarder::container_environment(Ipv4Addr::new(10, 253, 7, 1), &token);
+        let agent_dir = agent_resp("directory", "0755", b"");
+        let secret_dir = agent_resp("directory", "0700", b"");
+        let agent_file = agent_resp("file", "0600", b"");
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
+        };
+
+        // Pull and delete both MODEL_ENV and the Antigravity secret file, plus check legacy env.
+        ex("HEAD", ENV_PATH, &[], b"", &file_resp("0600", b""));
+        ex(
+            "GET",
+            ENV_PATH,
+            &[],
+            b"",
+            &file_resp("0600", env_body.as_bytes()),
+        );
+        ex("DELETE", ENV_PATH, &[], b"", OK);
+        for (dir, reply) in [
+            (AGENT_HOME_PATH, &agent_dir),
+            (CONN_ROOT_PATH, &agent_dir),
+            (INST_CONN_DIR_PATH, &agent_dir),
+            (INST_USERDATA_PATH, &agent_dir),
+            (INST_SECRETS_PATH, &secret_dir),
+        ] {
+            ex("HEAD", dir, &[], b"", reply);
+        }
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", token.as_bytes()),
+        );
+        ex("DELETE", INST_AGY_SECRET_PATH, &[], b"", OK);
+        ex("HEAD", LEGACY_PATH, &[], b"", MISSING);
+
+        let saved = pull_and_delete_snapshot_secrets(&local, "orbit-dev", INST_NAME, deadline)
+            .expect("strip secrets");
+        assert_eq!(saved.len(), 2);
+
+        // Restore both with their exact original ownership and permissions.
+        let root_file_headers = [
+            "X-Incus-type: file",
+            "X-Incus-uid: 0",
+            "X-Incus-gid: 0",
+            "X-Incus-mode: 0600",
+        ];
+        ex("HEAD", ENV_PATH, &[], b"", MISSING);
+        ex(
+            "POST",
+            ENV_PATH,
+            &root_file_headers,
+            env_body.as_bytes(),
+            OK,
+        );
+        ex("HEAD", ENV_PATH, &[], b"", &file_resp("0600", b""));
+        ex(
+            "GET",
+            ENV_PATH,
+            &[],
+            b"",
+            &file_resp("0600", env_body.as_bytes()),
+        );
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", MISSING);
+        ex(
+            "POST",
+            INST_AGY_SECRET_PATH,
+            &AGENT_FILE,
+            token.as_bytes(),
+            OK,
+        );
+        ex("HEAD", INST_AGY_SECRET_PATH, &[], b"", &agent_file);
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", token.as_bytes()),
+        );
+
+        restore_snapshot_secrets(&local, "orbit-dev", INST_NAME, &saved, deadline)
+            .expect("restore secrets");
         fake.assert_file_exchanges_finished();
     }
 }

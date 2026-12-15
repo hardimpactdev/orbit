@@ -1728,32 +1728,23 @@ fi
             snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
             inner.snapshot_create(name)?;
         }
-        // A seed must never let a copy reuse its default Instance's model credential.
-        let env = orbit_ai_forwarder::MODEL_ENV;
+        // A seed must never let a copy reuse its default Instance's model credentials.
         let client = orbit_incus::Local::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let saved = incus::pull_file(&self.project, &self.name, env)?;
-        if saved.is_some() {
-            let path = orbit_incus::FilePath::new(&self.project, &self.name, env)
-                .map_err(incus::incus_error)?;
-            client
-                .delete_file(path, deadline)
-                .map_err(incus::incus_error)?;
-        }
-        // Clean up any legacy credential file left in `/home/agent` before snapshotting.
-        super::rebind::remove_legacy_model_env(&client, &self.project, &self.name, deadline)?;
+        let saved = super::rebind::pull_and_delete_snapshot_secrets(
+            &client,
+            &self.project,
+            &self.name,
+            deadline,
+        )?;
         let taken = snapshot(&self.project, &self.name, name, orbit_incus::State::Present);
-        let restored = saved.map_or(Ok(()), |(body, owner)| {
-            incus::push_file(
-                &self.project,
-                &self.name,
-                env,
-                owner.uid,
-                owner.gid,
-                &owner.mode,
-                &body,
-            )
-        });
+        let restored = super::rebind::restore_snapshot_secrets(
+            &client,
+            &self.project,
+            &self.name,
+            &saved,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
         restored?;
         taken?;
         Ok(())

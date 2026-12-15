@@ -1,5 +1,7 @@
 use std::net::Ipv4Addr;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Map, Value, json};
 use toml_edit::{DocumentMut, Item};
 
 /// Scoped model forwarding environment for a development Instance's Conn Server.
@@ -16,6 +18,256 @@ pub const CODEX_CONFIG: &str = "/etc/codex/config.toml";
 pub const CODEX_USER_DIR: &str = "/home/agent/.codex";
 /// Codex's user configuration layer, which Codex merges over [`CODEX_CONFIG`] key by key.
 pub const CODEX_USER_CONFIG: &str = "/home/agent/.codex/config.toml";
+
+/// The Conn Server settings redaction marker for secrets stored in `<state_dir>/secrets/<name>.bin`.
+pub const CONN_SETTINGS_REDACTION_MARKER: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
+/// Conn's protected secret-store name for `providerInstances.antigravity.config.apiKey`:
+/// `provider-config-<base64url(antigravity)>-<base64url(antigravity)>-<base64url(apiKey)>`.
+pub const CONN_ANTIGRAVITY_API_KEY_SECRET: &str =
+    "provider-config-YW50aWdyYXZpdHk-YW50aWdyYXZpdHk-YXBpS2V5";
+/// The filename inside `<state_dir>/secrets/` holding Antigravity's scoped forwarding placeholder.
+pub const CONN_ANTIGRAVITY_API_KEY_SECRET_FILE: &str =
+    "provider-config-YW50aWdyYXZpdHk-YW50aWdyYXZpdHk-YXBpS2V5.bin";
+
+/// Whether `container` is a development Instance container (`instance-<digits>`).
+pub fn is_instance_container(container: &str) -> bool {
+    container
+        .strip_prefix("instance-")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Conn Server's `userdata` state folder for a development Instance (`--base-dir /home/agent/.conn/<container>`).
+pub fn conn_userdata_dir(container: &str) -> Option<String> {
+    is_instance_container(container).then(|| format!("/home/agent/.conn/{container}/userdata"))
+}
+
+/// Conn Server's `settings.json` path inside a development Instance.
+pub fn conn_settings_path(container: &str) -> Option<String> {
+    conn_userdata_dir(container).map(|dir| format!("{dir}/settings.json"))
+}
+
+/// Conn Server's protected `secrets` directory inside a development Instance.
+pub fn conn_secrets_dir(container: &str) -> Option<String> {
+    conn_userdata_dir(container).map(|dir| format!("{dir}/secrets"))
+}
+
+/// Conn Server's protected secret file for Antigravity's `apiKey` inside a development Instance.
+pub fn conn_antigravity_secret_path(container: &str) -> Option<String> {
+    conn_secrets_dir(container).map(|dir| format!("{dir}/{CONN_ANTIGRAVITY_API_KEY_SECRET_FILE}"))
+}
+
+/// Whether `bytes` has the shape of an Orbit bridge placeholder (`<container>.<base64url(hmac-sha256)>`).
+pub fn is_placeholder_for(bytes: &[u8], container: &str) -> bool {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|value| value.strip_prefix(container))
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(is_placeholder_tag)
+}
+
+/// Whether `bytes` has the shape of an Orbit bridge placeholder for any development Instance
+/// (`instance-<digits>.<base64url(hmac-sha256)>`). Used to distinguish Orbit-managed Antigravity credentials from
+/// personal user keys stored in the same slot.
+pub fn is_orbit_placeholder(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|value| value.rsplit_once('.'))
+        .is_some_and(|(container, tag)| is_instance_container(container) && is_placeholder_tag(tag))
+}
+
+fn is_placeholder_tag(tag: &str) -> bool {
+    tag.len() == 43
+        && URL_SAFE_NO_PAD
+            .decode(tag)
+            .is_ok_and(|decoded| decoded.len() == 32)
+}
+
+/// Whether `settings_json` has Orbit's default Antigravity `gemini-api-key` slot enabled and backed by Conn's secret
+/// store (redacted marker), rather than disabled, using another auth method, or using an external secret reference.
+pub fn conn_antigravity_uses_managed_key(settings_json: &str) -> bool {
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(settings_json) else {
+        return false;
+    };
+    let Some(entry) = root
+        .get("providerInstances")
+        .and_then(Value::as_object)
+        .and_then(|instances| instances.get("antigravity"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    if entry
+        .get("driver")
+        .and_then(Value::as_str)
+        .is_some_and(|driver| driver != "antigravity")
+    {
+        return false;
+    }
+    let config = entry.get("config").and_then(Value::as_object);
+    let enabled = entry
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            config
+                .and_then(|c| c.get("enabled"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+    if !enabled {
+        return false;
+    }
+    let Some(config) = config else {
+        return false;
+    };
+    config.get("authMethod").and_then(Value::as_str) == Some("gemini-api-key")
+        && config.get("apiKey").and_then(Value::as_str) == Some(CONN_SETTINGS_REDACTION_MARKER)
+}
+
+/// Outcome of reconciling a development Instance's Conn `settings.json` for Orbit's default providers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConnSettingsUpdate {
+    /// The file was absent or needed Orbit's default Grok and Antigravity provider entries.
+    Updated(String),
+    /// The file already configures Grok and Antigravity (including explicit user opt-outs or custom auth).
+    Unchanged,
+    /// The existing file could not be parsed as the expected JSON shape and must be left untouched.
+    Invalid,
+}
+
+/// Ensures Grok and Antigravity are enabled by default in a development Instance's Conn `settings.json` when their
+/// slots are absent, without writing any credentials into the file and while preserving unrelated user settings, other
+/// `providerInstances` entries, explicit user opt-outs (`enabled: false`), custom drivers, custom `authMethod`, and
+/// custom `apiKey` / secret references on existing entries.
+pub fn reconcile_conn_settings(existing: Option<&str>) -> ConnSettingsUpdate {
+    let (mut root, mut changed) = match existing {
+        None => (Map::new(), true),
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(map)) => (map, false),
+            _ => return ConnSettingsUpdate::Invalid,
+        },
+    };
+    match root.get("providerInstances") {
+        None | Some(Value::Null) => {
+            root.insert("providerInstances".into(), Value::Object(Map::new()));
+            changed = true;
+        }
+        Some(Value::Object(_)) => {}
+        Some(_) => return ConnSettingsUpdate::Invalid,
+    }
+    let Some(instances) = root
+        .get_mut("providerInstances")
+        .and_then(Value::as_object_mut)
+    else {
+        return ConnSettingsUpdate::Invalid;
+    };
+
+    if ensure_default_provider(instances, "grok", "grok", &mut changed).is_none() {
+        return ConnSettingsUpdate::Invalid;
+    }
+    let Some((antigravity_default_driver, antigravity_enabled, antigravity_config)) =
+        ensure_default_provider(instances, "antigravity", "antigravity", &mut changed)
+    else {
+        return ConnSettingsUpdate::Invalid;
+    };
+    if antigravity_default_driver && antigravity_enabled {
+        let auth_missing = matches!(
+            antigravity_config.get("authMethod"),
+            None | Some(Value::Null)
+        ) || antigravity_config
+            .get("authMethod")
+            .and_then(Value::as_str)
+            .is_some_and(|method| method.trim().is_empty());
+        if auth_missing {
+            antigravity_config.insert("authMethod".into(), Value::String("gemini-api-key".into()));
+            changed = true;
+        }
+        if antigravity_config.get("authMethod").and_then(Value::as_str) == Some("gemini-api-key") {
+            let api_key_missing =
+                matches!(antigravity_config.get("apiKey"), None | Some(Value::Null))
+                    || antigravity_config
+                        .get("apiKey")
+                        .and_then(Value::as_str)
+                        .is_some_and(|key| key.trim().is_empty());
+            if api_key_missing {
+                antigravity_config.insert(
+                    "apiKey".into(),
+                    Value::String(CONN_SETTINGS_REDACTION_MARKER.into()),
+                );
+                changed = true;
+            }
+        }
+    }
+
+    if !changed {
+        return ConnSettingsUpdate::Unchanged;
+    }
+    match serde_json::to_string_pretty(&Value::Object(root)) {
+        Ok(mut rendered) => {
+            rendered.push('\n');
+            ConnSettingsUpdate::Updated(rendered)
+        }
+        Err(_) => ConnSettingsUpdate::Invalid,
+    }
+}
+
+/// Ensures `providerInstances[id]` exists with default `driver`, `enabled`, and `config` when absent, while preserving
+/// any explicit user choice (`enabled: false`, custom `driver`, custom `config` fields) on an already-present entry.
+/// Returns `(matches_default_driver, is_enabled, config_object)`.
+fn ensure_default_provider<'a>(
+    instances: &'a mut Map<String, Value>,
+    id: &str,
+    driver: &str,
+    changed: &mut bool,
+) -> Option<(bool, bool, &'a mut Map<String, Value>)> {
+    match instances.get(id) {
+        None | Some(Value::Null) => {
+            instances.insert(
+                id.into(),
+                json!({
+                    "driver": driver,
+                    "enabled": true,
+                    "config": {},
+                }),
+            );
+            *changed = true;
+        }
+        Some(Value::Object(_)) => {}
+        Some(_) => return None,
+    }
+    let entry = instances.get_mut(id).and_then(Value::as_object_mut)?;
+    if matches!(entry.get("driver"), None | Some(Value::Null)) {
+        entry.insert("driver".into(), Value::String(driver.into()));
+        *changed = true;
+    }
+    let matches_driver = entry.get("driver").and_then(Value::as_str) == Some(driver);
+    let legacy_disabled = entry
+        .get("config")
+        .and_then(Value::as_object)
+        .and_then(|config| config.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let enabled = match entry.get("enabled") {
+        None | Some(Value::Null) if !legacy_disabled => {
+            entry.insert("enabled".into(), Value::Bool(true));
+            *changed = true;
+            true
+        }
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(_) => return None,
+    };
+    match entry.get("config") {
+        None | Some(Value::Null) => {
+            entry.insert("config".into(), Value::Object(Map::new()));
+            *changed = true;
+        }
+        Some(Value::Object(_)) => {}
+        Some(_) => return None,
+    }
+    let config = entry.get_mut("config").and_then(Value::as_object_mut)?;
+    Some((matches_driver, enabled, config))
+}
 
 /// Codex's provider for the bridge forwarder. Codex fetches a custom provider's model catalogue
 /// (`/v1/models?client_version=`) only when the provider authenticates with `auth.command`; with `env_key` it shows its
@@ -98,7 +350,7 @@ pub fn model_files(config: Option<(Ipv4Addr, &str)>) -> [(&'static str, Option<S
             MODEL_DROP_IN,
             config.map(|_| {
                 format!(
-                    "[Service]\nEnvironmentFile=-{MODEL_ENV}\nUnsetEnvironment=XAI_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY\n"
+                    "[Service]\nEnvironmentFile=-{MODEL_ENV}\nUnsetEnvironment=XAI_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY\n"
                 )
             }),
         ),
@@ -111,8 +363,11 @@ mod tests {
     use std::{collections::BTreeMap, net::Ipv4Addr};
 
     use super::{
-        CODEX_CONFIG, LEGACY_MODEL_ENV, MODEL_DROP_IN, MODEL_ENV, model_files,
-        without_obsolete_codex_provider,
+        CODEX_CONFIG, CONN_ANTIGRAVITY_API_KEY_SECRET, CONN_SETTINGS_REDACTION_MARKER,
+        ConnSettingsUpdate, LEGACY_MODEL_ENV, MODEL_DROP_IN, MODEL_ENV,
+        conn_antigravity_secret_path, conn_antigravity_uses_managed_key, conn_secrets_dir,
+        conn_settings_path, conn_userdata_dir, is_instance_container, is_orbit_placeholder,
+        is_placeholder_for, model_files, reconcile_conn_settings, without_obsolete_codex_provider,
     };
 
     /// The user layer earlier Instance images carried, with a user's own settings around it.
@@ -228,14 +483,14 @@ mod tests {
         assert!(enabled[MODEL_ENV].contains("ANTHROPIC_AUTH_TOKEN=fixture\n"));
         assert!(enabled[MODEL_ENV].contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n"));
         assert!(enabled[MODEL_ENV].contains("ORBIT_MODEL_KEY=fixture\n"));
+        assert!(enabled[MODEL_ENV].contains("GOOGLE_GEMINI_BASE_URL=http://10.253.7.1:8319\n"));
         assert!(enabled[MODEL_ENV].contains("GROK_MODELS_BASE_URL=http://10.253.7.1:8319/v1"));
         assert!(enabled[MODEL_ENV].contains("GROK_AUTH_PROVIDER_COMMAND="));
         assert!(enabled[MODEL_ENV].contains("ROUTER_TOKEN=fixture"));
         assert!(enabled[MODEL_DROP_IN].contains(&format!("EnvironmentFile=-{MODEL_ENV}\n")));
-        assert!(
-            enabled[MODEL_DROP_IN]
-                .contains("UnsetEnvironment=XAI_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY")
-        );
+        assert!(enabled[MODEL_DROP_IN].contains(
+            "UnsetEnvironment=XAI_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY"
+        ));
         let codex = &enabled[CODEX_CONFIG];
         assert!(codex.contains("model_provider = \"orbit\"\n"));
         assert!(codex.contains("base_url = \"http://10.253.7.1:8319/v1\"\n"));
@@ -262,5 +517,255 @@ mod tests {
         assert!(printed.status.success());
         assert_eq!(printed.stdout, b"fixture");
         assert!(apply(None).is_empty());
+    }
+
+    #[test]
+    fn conn_provider_paths_and_secret_name_match_conn_schema() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let expected_secret = format!(
+            "provider-config-{}-{}-{}",
+            URL_SAFE_NO_PAD.encode("antigravity"),
+            URL_SAFE_NO_PAD.encode("antigravity"),
+            URL_SAFE_NO_PAD.encode("apiKey"),
+        );
+        assert_eq!(CONN_ANTIGRAVITY_API_KEY_SECRET, expected_secret);
+
+        assert!(is_instance_container("instance-190"));
+        assert_eq!(
+            conn_userdata_dir("instance-190").as_deref(),
+            Some("/home/agent/.conn/instance-190/userdata")
+        );
+        assert_eq!(
+            conn_settings_path("instance-190").as_deref(),
+            Some("/home/agent/.conn/instance-190/userdata/settings.json")
+        );
+        assert_eq!(
+            conn_secrets_dir("instance-190").as_deref(),
+            Some("/home/agent/.conn/instance-190/userdata/secrets")
+        );
+        assert_eq!(
+            conn_antigravity_secret_path("instance-190").as_deref(),
+            Some(
+                "/home/agent/.conn/instance-190/userdata/secrets/provider-config-YW50aWdyYXZpdHk-YW50aWdyYXZpdHk-YXBpS2V5.bin"
+            )
+        );
+        for non_instance in [
+            "demo",
+            "task-7",
+            "instance-",
+            "instance-1a",
+            "../instance-1",
+        ] {
+            assert!(!is_instance_container(non_instance), "{non_instance}");
+            assert_eq!(conn_settings_path(non_instance), None, "{non_instance}");
+            assert_eq!(
+                conn_antigravity_secret_path(non_instance),
+                None,
+                "{non_instance}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_conn_settings_provisions_fresh_and_is_idempotent() {
+        let ConnSettingsUpdate::Updated(fresh) = reconcile_conn_settings(None) else {
+            panic!("fresh settings must be created");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&fresh).expect("valid json");
+        assert_eq!(parsed["providerInstances"]["grok"]["driver"], "grok");
+        assert_eq!(parsed["providerInstances"]["grok"]["enabled"], true);
+        assert!(parsed["providerInstances"]["grok"]["config"].is_object());
+        assert_eq!(
+            parsed["providerInstances"]["antigravity"]["driver"],
+            "antigravity"
+        );
+        assert_eq!(parsed["providerInstances"]["antigravity"]["enabled"], true);
+        assert_eq!(
+            parsed["providerInstances"]["antigravity"]["config"]["authMethod"],
+            "gemini-api-key"
+        );
+        assert_eq!(
+            parsed["providerInstances"]["antigravity"]["config"]["apiKey"],
+            CONN_SETTINGS_REDACTION_MARKER
+        );
+        assert_eq!(
+            reconcile_conn_settings(Some(&fresh)),
+            ConnSettingsUpdate::Unchanged
+        );
+
+        let ConnSettingsUpdate::Updated(from_empty) = reconcile_conn_settings(Some("{}")) else {
+            panic!("empty object must be populated");
+        };
+        assert_eq!(from_empty, fresh);
+    }
+
+    #[test]
+    fn reconcile_conn_settings_preserves_unrelated_settings_opt_outs_and_custom_auth() {
+        // Explicit disables and custom auth choices survive reconcile without rewriting or restarting Conn.
+        let opted_out = serde_json::json!({
+            "defaultThreadEnvMode": "worktree",
+            "theme": "midnight",
+            "providerInstances": {
+                "claudeAgent": {
+                    "driver": "claudeAgent",
+                    "enabled": true,
+                    "displayName": "Work Claude",
+                    "config": {"customModels": ["claude-opus-custom"]}
+                },
+                "codex": {
+                    "driver": "codex",
+                    "enabled": true,
+                    "config": {"binaryPath": "/custom/codex"}
+                },
+                "personalAgy": {
+                    "driver": "antigravity",
+                    "enabled": false,
+                    "config": {"authMethod": "oauth-personal"}
+                },
+                "grok": {
+                    "driver": "grok",
+                    "enabled": false,
+                    "displayName": "Team Grok",
+                    "accentColor": "#ff6600",
+                    "environment": [{"name": "EXTRA_FLAG", "value": "1", "sensitive": false}],
+                    "config": {"customModels": [{"slug": "grok-custom"}]}
+                },
+                "antigravity": {
+                    "driver": "antigravity",
+                    "enabled": true,
+                    "displayName": "Personal OAuth Antigravity",
+                    "config": {
+                        "authMethod": "oauth-personal",
+                        "binaryPath": "/custom/agy"
+                    }
+                }
+            }
+        });
+        let raw_opted_out = serde_json::to_string_pretty(&opted_out).unwrap();
+        assert_eq!(
+            reconcile_conn_settings(Some(&raw_opted_out)),
+            ConnSettingsUpdate::Unchanged,
+            "explicit opt-outs and custom auth must never be overwritten"
+        );
+        assert!(!conn_antigravity_uses_managed_key(&raw_opted_out));
+
+        // Explicit disable on Antigravity (including legacy config.enabled: false) and secret references also stay.
+        for preserved in [
+            serde_json::json!({
+                "providerInstances": {
+                    "grok": {"driver": "grok", "enabled": true, "config": {}},
+                    "antigravity": {"driver": "antigravity", "enabled": false, "config": {}}
+                }
+            }),
+            serde_json::json!({
+                "providerInstances": {
+                    "grok": {"driver": "grok", "config": {"enabled": false}},
+                    "antigravity": {"driver": "antigravity", "config": {"enabled": false}}
+                }
+            }),
+            serde_json::json!({
+                "providerInstances": {
+                    "grok": {"driver": "grok", "enabled": true, "config": {}},
+                    "antigravity": {
+                        "driver": "antigravity",
+                        "enabled": true,
+                        "config": {
+                            "authMethod": "gemini-api-key",
+                            "apiKey": {"provider": "1password", "reference": "op://dev/gemini/key"}
+                        }
+                    }
+                }
+            }),
+        ] {
+            let raw = serde_json::to_string_pretty(&preserved).unwrap();
+            assert_eq!(
+                reconcile_conn_settings(Some(&raw)),
+                ConnSettingsUpdate::Unchanged,
+                "{raw}"
+            );
+            assert!(!conn_antigravity_uses_managed_key(&raw), "{raw}");
+        }
+
+        // Existing instance with unrelated settings/providers and missing grok/antigravity gets defaults added cleanly.
+        let existing = serde_json::json!({
+            "defaultThreadEnvMode": "worktree",
+            "theme": "midnight",
+            "providerInstances": {
+                "claudeAgent": {
+                    "driver": "claudeAgent",
+                    "enabled": true,
+                    "displayName": "Work Claude",
+                    "config": {"customModels": ["claude-opus-custom"]}
+                },
+                "codex": {
+                    "driver": "codex",
+                    "enabled": true,
+                    "config": {"binaryPath": "/custom/codex"}
+                }
+            }
+        });
+        let raw = serde_json::to_string_pretty(&existing).unwrap();
+        let ConnSettingsUpdate::Updated(updated) = reconcile_conn_settings(Some(&raw)) else {
+            panic!("missing default providers must be populated");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(parsed["defaultThreadEnvMode"], "worktree");
+        assert_eq!(parsed["theme"], "midnight");
+        assert_eq!(
+            parsed["providerInstances"]["claudeAgent"],
+            existing["providerInstances"]["claudeAgent"]
+        );
+        assert_eq!(
+            parsed["providerInstances"]["codex"],
+            existing["providerInstances"]["codex"]
+        );
+        assert_eq!(parsed["providerInstances"]["grok"]["enabled"], true);
+        assert_eq!(parsed["providerInstances"]["antigravity"]["enabled"], true);
+        assert_eq!(
+            parsed["providerInstances"]["antigravity"]["config"]["authMethod"],
+            "gemini-api-key"
+        );
+        assert_eq!(
+            parsed["providerInstances"]["antigravity"]["config"]["apiKey"],
+            CONN_SETTINGS_REDACTION_MARKER
+        );
+        assert!(conn_antigravity_uses_managed_key(&updated));
+        assert_eq!(
+            reconcile_conn_settings(Some(&updated)),
+            ConnSettingsUpdate::Unchanged
+        );
+    }
+
+    #[test]
+    fn reconcile_conn_settings_leaves_invalid_json_untouched_and_placeholder_check_is_scoped() {
+        for bad in [
+            "",
+            "{not json",
+            "[]",
+            r#"{"providerInstances": "bad"}"#,
+            r#"{"providerInstances": {"grok": 42}}"#,
+            r#"{"providerInstances": {"antigravity": {"config": "bad"}}}"#,
+        ] {
+            assert_eq!(
+                reconcile_conn_settings(Some(bad)),
+                ConnSettingsUpdate::Invalid,
+                "{bad}"
+            );
+        }
+
+        let token = crate::placeholder("seed-a", "instance-7");
+        assert!(is_placeholder_for(token.as_bytes(), "instance-7"));
+        assert!(is_orbit_placeholder(token.as_bytes()));
+        assert!(!is_placeholder_for(token.as_bytes(), "instance-8"));
+        assert!(!is_placeholder_for(
+            b"user-personal-gemini-key",
+            "instance-7"
+        ));
+        assert!(!is_orbit_placeholder(b"user-personal-gemini-key"));
+        assert!(!is_orbit_placeholder(
+            b"demo.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ));
+        assert!(!is_placeholder_for(b"instance-7.short", "instance-7"));
     }
 }

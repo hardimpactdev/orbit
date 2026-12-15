@@ -5,10 +5,12 @@
 //! live here once: their subjects, scopes and lifetimes, how an answer is read, and how a token is sealed. No token
 //! enters a command line, a log or an error.
 
-use std::io::{Read, Write as _};
+use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::net::{SocketAddrV4, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
+
+use base64::Engine as _;
 
 use orbit_proto::conn::ReceiptFile;
 use serde::Deserialize;
@@ -253,6 +255,279 @@ pub fn relay_args(access: Access) -> Vec<&'static str> {
 pub fn relay_session(cli: Cli<'_>, origin: String, access: Access) -> Result<Session, String> {
     let Issued { token, .. } = issue(cli, &relay_args(access))?;
     Ok(Session::new(origin, token))
+}
+
+/// Whether a Conn Server's reported `providers` list needs a targeted `server.refreshProviders` pass:
+/// either because the host runtime just updated agent CLI links (`force == true`), or because any enabled provider
+/// backed by a host-installed CLI (`available_drivers`) still reports `installed != true`.
+#[must_use]
+pub fn needs_provider_refresh(
+    providers: &[Value],
+    available_drivers: &[&str],
+    force: bool,
+) -> bool {
+    if force {
+        return true;
+    }
+    providers.iter().any(|entry| {
+        if entry["enabled"].as_bool() != Some(true) || entry["installed"].as_bool() == Some(true) {
+            return false;
+        }
+        let driver = entry["driver"]
+            .as_str()
+            .or_else(|| entry["instanceId"].as_str());
+        driver.is_some_and(|driver| available_drivers.contains(&driver))
+    })
+}
+
+/// Checks a running Conn Server over `/ws?orchestrationProtocol=2` and runs a non-disruptive
+/// `server.refreshProviders` pass only when [`needs_provider_refresh`] calls for one. If the first refresh joins an
+/// in-flight startup probe that started before the runtime links appeared and still reports a host-installed enabled
+/// provider as not installed, runs one follow-up refresh on the same socket. Returns whether any refresh ran.
+///
+/// # Errors
+/// Returns an error if the WebSocket handshake, framing, or RPC reply fails; the bearer token is never included.
+pub fn refresh_providers_if_needed(
+    at: SocketAddrV4,
+    bearer: &str,
+    available_drivers: &[&str],
+    force: bool,
+) -> Result<bool, String> {
+    let mut ws = WsClient::connect(at, bearer)?;
+    let config = ws.rpc("1", "server.getConfig", json!({}))?;
+    let providers = config["providers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if !needs_provider_refresh(providers, available_drivers, force) {
+        ws.close();
+        return Ok(false);
+    }
+    let refreshed = ws.rpc("2", "server.refreshProviders", json!({}))?;
+    let after = refreshed["providers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if !after.is_empty() && needs_provider_refresh(after, available_drivers, false) {
+        let _ = ws.rpc("3", "server.refreshProviders", json!({}))?;
+    }
+    ws.close();
+    Ok(true)
+}
+
+struct WsClient {
+    reader: BufReader<TcpStream>,
+}
+
+impl WsClient {
+    fn connect(at: SocketAddrV4, bearer: &str) -> Result<Self, String> {
+        let mut stream = TcpStream::connect_timeout(&at.into(), Duration::from_secs(5))
+            .map_err(|e| format!("conn.ws_connect: {e}"))?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(45)))
+            .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(10))))
+            .map_err(|e| format!("conn.ws_timeout: {e}"))?;
+        let key = base64::engine::general_purpose::STANDARD.encode(uuid::Uuid::new_v4().as_bytes());
+        let request = Zeroizing::new(format!(
+            "GET /ws?orchestrationProtocol=2 HTTP/1.1\r\n\
+             Host: {at}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Authorization: Bearer {bearer}\r\n\r\n"
+        ));
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|e| format!("conn.ws_upgrade_send: {e}"))?;
+        stream
+            .flush()
+            .map_err(|e| format!("conn.ws_upgrade_flush: {e}"))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader
+            .read_line(&mut status_line)
+            .map_err(|e| format!("conn.ws_upgrade_read: {e}"))?;
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok());
+        if status != Some(101) {
+            return Err(format!("conn.ws_upgrade_refused: status {status:?}"));
+        }
+        let mut header_bytes = status_line.len();
+        loop {
+            let mut line = String::new();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("conn.ws_upgrade_headers: {e}"))?;
+            if read == 0 {
+                return Err("conn.ws_upgrade_eof".into());
+            }
+            header_bytes += read;
+            if header_bytes > 16 * 1024 {
+                return Err("conn.ws_upgrade_headers_too_large".into());
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        Ok(Self { reader })
+    }
+
+    fn rpc(&mut self, id: &str, tag: &str, payload: Value) -> Result<Value, String> {
+        let frame = json!({
+            "_tag": "Request",
+            "id": id,
+            "tag": tag,
+            "payload": payload,
+            "headers": [],
+        })
+        .to_string();
+        self.write_frame(0x1, frame.as_bytes())?;
+        loop {
+            let text = self.read_text()?;
+            let Ok(msg) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if msg["_tag"].as_str() != Some("Exit") {
+                continue;
+            }
+            let matches_id = msg["requestId"].as_str() == Some(id)
+                || msg["requestId"]
+                    .as_u64()
+                    .is_some_and(|n| n.to_string() == id);
+            if !matches_id {
+                continue;
+            }
+            return if msg["exit"]["_tag"].as_str() == Some("Success") {
+                Ok(msg["exit"]["value"].clone())
+            } else {
+                Err(format!("conn.ws_rpc_failed: {tag}"))
+            };
+        }
+    }
+
+    fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+        let mask: [u8; 4] = uuid::Uuid::new_v4().as_bytes()[..4]
+            .try_into()
+            .unwrap_or([0x5a, 0xa5, 0x3c, 0xc3]);
+        let mut header = Vec::with_capacity(14);
+        header.push(0x80 | (opcode & 0x0f));
+        let len = payload.len();
+        if len < 126 {
+            header.push(0x80 | (len as u8));
+        } else if let Ok(len16) = u16::try_from(len) {
+            header.push(0x80 | 126);
+            header.extend_from_slice(&len16.to_be_bytes());
+        } else {
+            header.push(0x80 | 127);
+            header.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        header.extend_from_slice(&mask);
+        let masked: Vec<u8> = payload
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i % 4])
+            .collect();
+        let stream = self.reader.get_mut();
+        stream
+            .write_all(&header)
+            .and_then(|()| stream.write_all(&masked))
+            .and_then(|()| stream.flush())
+            .map_err(|e| format!("conn.ws_write: {e}"))
+    }
+
+    fn read_text(&mut self) -> Result<String, String> {
+        let mut message = Vec::new();
+        let mut in_text = false;
+        let max = MAX_ANSWER as usize;
+        loop {
+            let mut head = [0u8; 2];
+            self.reader
+                .read_exact(&mut head)
+                .map_err(|e| format!("conn.ws_read: {e}"))?;
+            let fin = head[0] & 0x80 != 0;
+            let opcode = head[0] & 0x0f;
+            let masked = head[1] & 0x80 != 0;
+            let len = match head[1] & 0x7f {
+                126 => {
+                    let mut b = [0u8; 2];
+                    self.reader
+                        .read_exact(&mut b)
+                        .map_err(|e| format!("conn.ws_read: {e}"))?;
+                    u64::from(u16::from_be_bytes(b))
+                }
+                127 => {
+                    let mut b = [0u8; 8];
+                    self.reader
+                        .read_exact(&mut b)
+                        .map_err(|e| format!("conn.ws_read: {e}"))?;
+                    u64::from_be_bytes(b)
+                }
+                short => u64::from(short),
+            };
+            if len > MAX_ANSWER {
+                return Err("conn.ws_frame_too_large".into());
+            }
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                self.reader
+                    .read_exact(&mut m)
+                    .map_err(|e| format!("conn.ws_read: {e}"))?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; len as usize];
+            self.reader
+                .read_exact(&mut payload)
+                .map_err(|e| format!("conn.ws_read: {e}"))?;
+            if let Some(m) = mask {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i % 4];
+                }
+            }
+            match opcode {
+                0x9 => {
+                    // Ping -> Pong
+                    self.write_frame(0xA, &payload)?;
+                }
+                0xA => {}
+                0x8 => return Err("conn.ws_closed".into()),
+                0x1 => {
+                    if in_text {
+                        return Err("conn.ws_unexpected_text_frame".into());
+                    }
+                    if payload.len() > max {
+                        return Err("conn.ws_message_too_large".into());
+                    }
+                    message = payload;
+                    if fin {
+                        return String::from_utf8(message)
+                            .map_err(|_| "conn.ws_invalid_utf8".into());
+                    }
+                    in_text = true;
+                }
+                0x0 if in_text => {
+                    if message.len().saturating_add(payload.len()) > max {
+                        return Err("conn.ws_message_too_large".into());
+                    }
+                    message.extend_from_slice(&payload);
+                    if fin {
+                        return String::from_utf8(message)
+                            .map_err(|_| "conn.ws_invalid_utf8".into());
+                    }
+                }
+                _ => return Err(format!("conn.ws_unsupported_opcode: {opcode}")),
+            }
+        }
+    }
+
+    fn close(mut self) {
+        let _ = self.write_frame(0x8, &[]);
+    }
 }
 
 /// The params of `conn.session_issue`.
@@ -544,5 +819,159 @@ mod tests {
         assert!(p("Upper", "mac", &seal).check().is_err());
         assert!(p("ok", "--flag", &seal).check().is_err());
         assert!(p("ok", "mac", "not-a-key").check().is_err());
+    }
+
+    #[test]
+    fn needs_provider_refresh_targets_missing_enabled_providers_or_forced_runtime_change() {
+        let available = ["claudeAgent", "codex", "antigravity", "grok"];
+        let ready = vec![
+            json!({"instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": true, "installed": true}),
+            json!({"instanceId": "codex", "driver": "codex", "enabled": true, "installed": true}),
+            json!({"instanceId": "antigravity", "driver": "antigravity", "enabled": true, "installed": true}),
+            json!({"instanceId": "grok", "driver": "grok", "enabled": true, "installed": true}),
+        ];
+        assert!(!needs_provider_refresh(&ready, &available, false));
+        assert!(needs_provider_refresh(&ready, &available, true));
+
+        // Explicit opt-outs (disabled) do not trigger a refresh even if installed is false.
+        let opted_out = vec![
+            json!({"instanceId": "antigravity", "driver": "antigravity", "enabled": false, "installed": false}),
+            json!({"instanceId": "grok", "driver": "grok", "enabled": false, "installed": false}),
+        ];
+        assert!(!needs_provider_refresh(&opted_out, &available, false));
+
+        // An enabled runtime-backed provider that still reports installed: false triggers refresh.
+        let stale = vec![
+            json!({"instanceId": "claudeAgent", "driver": "claudeAgent", "enabled": true, "installed": true}),
+            json!({"instanceId": "antigravity", "driver": "antigravity", "enabled": true, "installed": false}),
+            json!({"instanceId": "grok", "driver": "grok", "enabled": true, "installed": false}),
+        ];
+        assert!(needs_provider_refresh(&stale, &available, false));
+        assert!(!needs_provider_refresh(
+            &stale,
+            &["claudeAgent", "codex"],
+            false
+        ));
+    }
+
+    #[test]
+    fn refresh_providers_if_needed_speaks_ws_rpc_and_skips_when_already_ready() {
+        fn read_ws_text(reader: &mut BufReader<TcpStream>) -> String {
+            let mut h = [0u8; 2];
+            reader.read_exact(&mut h).unwrap();
+            let len = match h[1] & 0x7f {
+                126 => {
+                    let mut b = [0u8; 2];
+                    reader.read_exact(&mut b).unwrap();
+                    u16::from_be_bytes(b) as usize
+                }
+                short => short as usize,
+            };
+            let mut mask = [0u8; 4];
+            reader.read_exact(&mut mask).unwrap();
+            let mut payload = vec![0u8; len];
+            reader.read_exact(&mut payload).unwrap();
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            String::from_utf8(payload).unwrap()
+        }
+
+        fn send_ws_text(stream: &mut TcpStream, body: &str) {
+            let bytes = body.as_bytes();
+            let mut frame = vec![0x81];
+            if bytes.len() < 126 {
+                frame.push(bytes.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(bytes);
+            stream.write_all(&frame).unwrap();
+            stream.flush().unwrap();
+        }
+
+        fn serve_ws(replies: Vec<Value>) -> (SocketAddrV4, std::thread::JoinHandle<Vec<String>>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let std::net::SocketAddr::V4(at) = listener.local_addr().unwrap() else {
+                unreachable!()
+            };
+            let handle = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                reader
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                    )
+                    .unwrap();
+                let mut tags = Vec::new();
+                for reply in replies {
+                    let text = read_ws_text(&mut reader);
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    tags.push(req["tag"].as_str().unwrap().to_owned());
+                    let id = req["id"].clone();
+                    let exit = json!({
+                        "_tag": "Exit",
+                        "requestId": id,
+                        "exit": {"_tag": "Success", "value": reply}
+                    })
+                    .to_string();
+                    send_ws_text(reader.get_mut(), &exit);
+                }
+                tags
+            });
+            (at, handle)
+        }
+
+        let available = ["claudeAgent", "codex", "antigravity", "grok"];
+
+        // 1. Already ready: only `server.getConfig` runs; no `server.refreshProviders`.
+        let (at, server) = serve_ws(vec![json!({
+            "providers": [
+                {"instanceId": "antigravity", "driver": "antigravity", "enabled": true, "installed": true},
+                {"instanceId": "grok", "driver": "grok", "enabled": true, "installed": true}
+            ]
+        })]);
+        assert!(!refresh_providers_if_needed(at, "tok-1", &available, false).unwrap());
+        assert_eq!(server.join().unwrap(), vec!["server.getConfig"]);
+
+        // 2. Stale providers + first refresh joined an in-flight probe: retries once and succeeds.
+        let (at, server) = serve_ws(vec![
+            json!({
+                "providers": [
+                    {"instanceId": "antigravity", "driver": "antigravity", "enabled": true, "installed": false},
+                    {"instanceId": "grok", "driver": "grok", "enabled": true, "installed": false}
+                ]
+            }),
+            json!({
+                "providers": [
+                    {"instanceId": "antigravity", "driver": "antigravity", "enabled": true, "installed": false},
+                    {"instanceId": "grok", "driver": "grok", "enabled": true, "installed": true}
+                ]
+            }),
+            json!({
+                "providers": [
+                    {"instanceId": "antigravity", "driver": "antigravity", "enabled": true, "installed": true},
+                    {"instanceId": "grok", "driver": "grok", "enabled": true, "installed": true}
+                ]
+            }),
+        ]);
+        assert!(refresh_providers_if_needed(at, "tok-2", &available, false).unwrap());
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "server.getConfig",
+                "server.refreshProviders",
+                "server.refreshProviders"
+            ]
+        );
     }
 }
