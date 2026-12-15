@@ -14,10 +14,14 @@
 //!   bare-host execution is strictly restricted to trusted workloads on a dedicated trusted host.
 //! - **Secret exposure limits:** The one-use JIT configuration is handed from the root controller
 //!   to the bootstrap entrypoint solely over an anonymous stdin pipe (never in `argv`, initial
-//!   bootstrap `envp`, logs, or durable Orbit files). However, GitHub Actions Runner 2.339.0 reads
-//!   `ACTIONS_RUNNER_INPUT_JITCONFIG` from the environment, so once exported by the bootstrap
-//!   before `exec`, it resides in the runner child's `envp` until the runner clears it and is
-//!   subject to same-UID 503 visibility on the host.
+//!   bootstrap `envp`, Orbit logs, or durable Orbit files). However, GitHub Actions Runner 2.339.0
+//!   reads `ACTIONS_RUNNER_INPUT_JITCONFIG` from the environment, so once exported by the
+//!   bootstrap before `exec`ing `run.sh`, the variable remains in the environment of non-`exec`
+//!   wrapper shell processes (such as `run.sh` / `run-helper.sh`) for their entire lifetime (and
+//!   may remain in the process's initial exec environment block even if `Runner.Listener` unsets
+//!   its own in-process variable). Because both host-wide slots execute under the same UID
+//!   (`ci-runner`, UID 503), concurrent jobs and any other same-UID 503 processes on the host can
+//!   observe or access these wrapper and runner environments throughout their lifetime.
 //! - **Disabled / fail-closed production bootstrap:** Production macOS Runner 2.339.0 bootstrap has
 //!   not been verified on Apple Silicon macOS hardware yet. Actual macOS activation has no runtime
 //!   wiring AND [`SystemHost::verify_production_bootstrap`] fails closed unconditionally.

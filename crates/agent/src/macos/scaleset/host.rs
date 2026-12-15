@@ -95,8 +95,11 @@ pub enum RunnerProcessesState {
 ///
 /// The one-use JIT configuration is never placed in `argv` or initial bootstrap `envp`; it is
 /// handed solely over the child's private anonymous stdin pipe after `spawn_runner` returns.
-/// Once the bootstrap script exports `ACTIONS_RUNNER_INPUT_JITCONFIG` for Runner 2.339.0, the
-/// secret enters the runner child's environment until cleared by the runner.
+/// Once the bootstrap script exports `ACTIONS_RUNNER_INPUT_JITCONFIG` and executes `run.sh`, the
+/// variable remains in the environment of non-`exec` wrapper shell processes (such as `run.sh` /
+/// `run-helper.sh`) for their entire lifetime (and may remain in the process's initial exec
+/// environment block even if `Runner.Listener` unsets its own in-process copy), and is exposed to
+/// other same-UID 503 (`ci-runner`) processes on the host.
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
     /// Verified root-owned bootstrap entrypoint path (`argv[0]`, with zero secret arguments).
@@ -197,8 +200,16 @@ pub trait Host: Send + Sync + 'static {
     ) -> ProcessGroupState;
 
     /// Performs a host-wide scan to positively prove whether any process owned by `expected_uid`
-    /// is alive on the host.
-    fn inspect_runner_processes(&self, expected_uid: u32) -> RunnerProcessesState;
+    /// exists outside `allowed_pgids`.
+    ///
+    /// Pass `&[]` to require zero `expected_uid` processes anywhere on the host. Pass only
+    /// currently pinned active sibling slot PGIDs when conservatively accounting for an
+    /// overlapping trusted job whose leader has not yet been reaped.
+    fn inspect_runner_processes(
+        &self,
+        expected_uid: u32,
+        allowed_pgids: &[i32],
+    ) -> RunnerProcessesState;
 
     /// Recursively removes `path` using descriptor-relative `O_NOFOLLOW` operations (`openat`,
     /// `fchmod`, `fdopendir`, `fstatat(AT_SYMLINK_NOFOLLOW)`, `unlinkat`), never following

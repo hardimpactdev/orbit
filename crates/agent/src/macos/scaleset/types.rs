@@ -56,9 +56,12 @@ pub const JIT_CONFIG_ENV_VAR: &str = "ACTIONS_RUNNER_INPUT_JITCONFIG";
 /// # Secret Exposure Limits
 ///
 /// Because GitHub Actions Runner 2.339.0 reads `ACTIONS_RUNNER_INPUT_JITCONFIG` from the process
-/// environment, exporting it places the token in the runner child's `envp` until the runner clears
-/// it. Because both host-wide slots run under UID 503 (`ci-runner`), concurrent jobs share an OS
-/// security boundary and are not isolated from each other.
+/// environment, exporting it before `exec "$runner_exec"` places the token in the environment of
+/// `run.sh` and any non-`exec` wrapper shell processes (such as `run-helper.sh`) for their entire
+/// lifetime—not merely until `Runner.Listener` unsets its own in-process variable (and the
+/// initial exec environment block may also retain it). Because both host-wide slots run under the
+/// same UID (`ci-runner`, UID 503), concurrent jobs and any other same-UID 503 processes share an
+/// OS security boundary and can observe wrapper/runner environments throughout their lifetime.
 pub const MACOS_BOOTSTRAP_CONTRACT: &str = r#"#!/bin/sh
 set -eu
 umask 077
@@ -372,8 +375,7 @@ impl HostSlotSnapshot {
     }
 }
 
-/// Action taken for one slot during [`crate::macos::scaleset::NativeRunner::recover_on_startup`]
-/// (or Linux test equivalent).
+/// Action taken for one slot during [`super::runtime::NativeRunner::recover_on_startup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlotRecoveryOutcome {
     /// Slot had no durable record and remains free.

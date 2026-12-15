@@ -65,6 +65,9 @@ const ABSENCE_PROBE_INTERVAL: Duration = Duration::from_millis(15);
 /// Cleanup budget used during startup recovery when tearing down a verified-owned leftover PGID.
 const STARTUP_RECOVERY_CLEANUP_BUDGET: Duration = Duration::from_secs(10);
 
+/// Maximum bounded host-wide accounting scans when sibling slot state shifts mid-scan.
+const MAX_ACCOUNTING_SCANS: usize = 4;
+
 /// Native macOS GitHub Actions Scale Set runner managing two fixed host-wide slots.
 pub struct NativeRunner<H: Host = SystemHost> {
     config: NativeRunnerConfig,
@@ -181,10 +184,79 @@ impl<H: Host> NativeRunner<H> {
             (SlotId::Slot0, SlotRecoveryOutcome::Clean),
             (SlotId::Slot1, SlotRecoveryOutcome::Clean),
         ];
+        let mut pending_same_boot = Vec::new();
 
+        // Phase 1: classify each slot and terminate any verified-owned leftover same-boot PGIDs.
         for slot in SlotId::ALL {
-            let outcome = self.recover_single_slot(slot, boot_id.as_deref(), verified_runner_uid);
-            outcomes[slot.index()] = (slot, outcome);
+            match self.recover_single_slot_phase1(slot, boot_id.as_deref(), verified_runner_uid) {
+                Phase1Recovery::Resolved(outcome) => {
+                    outcomes[slot.index()] = (slot, outcome);
+                }
+                Phase1Recovery::PendingSameBootHostScan(pending) => {
+                    pending_same_boot.push(pending);
+                }
+            }
+        }
+
+        // Phase 2: once all eligible same-boot Active PGIDs are dead, positively prove zero
+        // unaccounted `ci-runner` processes exist anywhere on the host before freeing any
+        // same-boot Active slot (catches detached `setsid` descendants and failed quarantine
+        // persistence that left a stale `Active` record).
+        if !pending_same_boot.is_empty() {
+            let host_wide = match verified_runner_uid {
+                Some(uid) => self.host.inspect_runner_processes(uid, &[]),
+                None => RunnerProcessesState::Uncertain(format!(
+                    "cannot verify {RUNNER_USER} uid {RUNNER_UID} for host-wide recovery scan"
+                )),
+            };
+            for pending in pending_same_boot {
+                let outcome = match &host_wide {
+                    RunnerProcessesState::None => self.finish_active_slot_recovery(
+                        pending.slot,
+                        &pending.order_id,
+                        &pending.run_id,
+                        &pending.runner_name,
+                        &pending.boot_id,
+                        &pending.job_dir,
+                    ),
+                    RunnerProcessesState::SomeAlive => {
+                        let reason = format!(
+                            "unaccounted {RUNNER_USER} processes remain alive on boot {} during startup recovery; refusing to signal unknown PIDs or free slot",
+                            pending.boot_id
+                        );
+                        self.quarantine_slot_record(
+                            pending.slot,
+                            Some(pending.order_id),
+                            Some(pending.run_id),
+                            Some(pending.runner_name),
+                            QuarantineScope::UnknownProcessSameBoot {
+                                boot_id: pending.boot_id,
+                            },
+                            Some(pending.job_dir),
+                            &reason,
+                        );
+                        SlotRecoveryOutcome::Quarantined { reason }
+                    }
+                    RunnerProcessesState::Uncertain(detail) => {
+                        let reason = format!(
+                            "cannot positively prove host-wide {RUNNER_USER} process absence during startup recovery: {detail}"
+                        );
+                        self.quarantine_slot_record(
+                            pending.slot,
+                            Some(pending.order_id),
+                            Some(pending.run_id),
+                            Some(pending.runner_name),
+                            QuarantineScope::UnknownProcessSameBoot {
+                                boot_id: pending.boot_id,
+                            },
+                            Some(pending.job_dir),
+                            &reason,
+                        );
+                        SlotRecoveryOutcome::Quarantined { reason }
+                    }
+                };
+                outcomes[pending.slot.index()] = (pending.slot, outcome);
+            }
         }
 
         {
@@ -195,19 +267,19 @@ impl<H: Host> NativeRunner<H> {
         Ok(StartupRecoveryReport { slots: outcomes })
     }
 
-    fn recover_single_slot(
+    fn recover_single_slot_phase1(
         &self,
         slot: SlotId,
         current_boot_id: Option<&str>,
         runner_uid: Option<u32>,
-    ) -> SlotRecoveryOutcome {
+    ) -> Phase1Recovery {
         match self.store.load_slot(slot) {
             SlotLoad::Absent => {
                 let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
                 if !matches!(state.slots[slot.index()], SlotEntry::Active(_)) {
                     state.slots[slot.index()] = SlotEntry::Free;
                 }
-                SlotRecoveryOutcome::Clean
+                Phase1Recovery::Resolved(SlotRecoveryOutcome::Clean)
             }
             SlotLoad::Corrupt(detail) => {
                 let reason = format!("corrupt durable slot state: {detail}");
@@ -220,7 +292,7 @@ impl<H: Host> NativeRunner<H> {
                     None,
                     &reason,
                 );
-                SlotRecoveryOutcome::Quarantined { reason }
+                Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason })
             }
             SlotLoad::Present(SlotRecord::Quarantined {
                 order_id,
@@ -241,7 +313,7 @@ impl<H: Host> NativeRunner<H> {
                     reason: reason.clone(),
                     quarantined_at,
                 });
-                SlotRecoveryOutcome::RemainedQuarantined { reason }
+                Phase1Recovery::Resolved(SlotRecoveryOutcome::RemainedQuarantined { reason })
             }
             SlotLoad::Present(SlotRecord::Starting {
                 order_id,
@@ -263,7 +335,7 @@ impl<H: Host> NativeRunner<H> {
                     Some(job_dir),
                     &reason,
                 );
-                SlotRecoveryOutcome::Quarantined { reason }
+                Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason })
             }
             SlotLoad::Present(SlotRecord::Active {
                 order_id,
@@ -275,7 +347,7 @@ impl<H: Host> NativeRunner<H> {
                 process_start_time,
                 job_dir,
                 ..
-            }) => self.recover_active_slot(
+            }) => self.recover_active_slot_phase1(
                 slot,
                 &order_id,
                 &run_id,
@@ -295,7 +367,7 @@ impl<H: Host> NativeRunner<H> {
         clippy::too_many_arguments,
         reason = "internal helper unpacks durable Active slot fields during startup recovery"
     )]
-    fn recover_active_slot(
+    fn recover_active_slot_phase1(
         &self,
         slot: SlotId,
         order_id: &str,
@@ -308,13 +380,56 @@ impl<H: Host> NativeRunner<H> {
         job_dir: &Path,
         current_boot_id: Option<&str>,
         runner_uid: Option<u32>,
-    ) -> SlotRecoveryOutcome {
+    ) -> Phase1Recovery {
         let leader = process_start_time.map(|t| (pid, t));
-        let scope = QuarantineScope::KnownPgid {
+        let known_scope = QuarantineScope::KnownPgid {
             pgid,
             boot_id: record_boot_id.to_owned(),
             leader,
         };
+        let unknown_scope = QuarantineScope::UnknownProcessSameBoot {
+            boot_id: record_boot_id.to_owned(),
+        };
+
+        // Check durable order ledger first: if a prior cleanup failed and quarantine persistence
+        // itself failed leaving a stale `Active` slot file behind, NEVER signal the stale PGID or
+        // free the slot—fail closed immediately into `UnknownProcessSameBoot`.
+        match self.store.load_order(order_id) {
+            Ok(Some(LedgerRecord::Finished {
+                cleanup_verified: false,
+                ..
+            })) => {
+                let reason = format!(
+                    "stale Active slot record found for order {order_id} whose cleanup was unverified (prior quarantine persistence failed)"
+                );
+                self.quarantine_slot_record(
+                    slot,
+                    Some(order_id.to_owned()),
+                    Some(run_id.to_owned()),
+                    Some(runner_name.to_owned()),
+                    unknown_scope,
+                    Some(job_dir.to_path_buf()),
+                    &reason,
+                );
+                return Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason });
+            }
+            Err(err) => {
+                let reason = format!(
+                    "cannot read durable order ledger for Active slot order {order_id}: {err}"
+                );
+                self.quarantine_slot_record(
+                    slot,
+                    Some(order_id.to_owned()),
+                    Some(run_id.to_owned()),
+                    Some(runner_name.to_owned()),
+                    unknown_scope,
+                    Some(job_dir.to_path_buf()),
+                    &reason,
+                );
+                return Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason });
+            }
+            Ok(_) => {}
+        }
 
         let same_boot = match current_boot_id {
             Some(cur) if !cur.is_empty() => cur == record_boot_id,
@@ -327,46 +442,79 @@ impl<H: Host> NativeRunner<H> {
                     Some(order_id.to_owned()),
                     Some(run_id.to_owned()),
                     Some(runner_name.to_owned()),
-                    scope,
+                    unknown_scope,
                     Some(job_dir.to_path_buf()),
                     &reason,
                 );
-                return SlotRecoveryOutcome::Quarantined { reason };
+                return Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason });
             }
         };
 
-        if same_boot {
-            let Some(uid) = runner_uid else {
-                let reason = format!(
-                    "cannot verify {RUNNER_USER} uid {RUNNER_UID} ownership for leftover pgid {pgid} during startup recovery"
-                );
-                self.quarantine_slot_record(
-                    slot,
-                    Some(order_id.to_owned()),
-                    Some(run_id.to_owned()),
-                    Some(runner_name.to_owned()),
-                    scope,
-                    Some(job_dir.to_path_buf()),
-                    &reason,
-                );
-                return SlotRecoveryOutcome::Quarantined { reason };
-            };
-
-            let deadline = Instant::now() + STARTUP_RECOVERY_CLEANUP_BUDGET;
-            if let Err(reason) = self.verify_or_kill_recovery_pgid(pgid, uid, leader, deadline) {
-                self.quarantine_slot_record(
-                    slot,
-                    Some(order_id.to_owned()),
-                    Some(run_id.to_owned()),
-                    Some(runner_name.to_owned()),
-                    scope,
-                    Some(job_dir.to_path_buf()),
-                    &reason,
-                );
-                return SlotRecoveryOutcome::Quarantined { reason };
-            }
+        if !same_boot {
+            // Verified reboot: every process from `record_boot_id` is positively absent.
+            let outcome = self.finish_active_slot_recovery(
+                slot,
+                order_id,
+                run_id,
+                runner_name,
+                record_boot_id,
+                job_dir,
+            );
+            return Phase1Recovery::Resolved(outcome);
         }
 
+        let Some(uid) = runner_uid else {
+            let reason = format!(
+                "cannot verify {RUNNER_USER} uid {RUNNER_UID} ownership for leftover pgid {pgid} during startup recovery"
+            );
+            self.quarantine_slot_record(
+                slot,
+                Some(order_id.to_owned()),
+                Some(run_id.to_owned()),
+                Some(runner_name.to_owned()),
+                unknown_scope,
+                Some(job_dir.to_path_buf()),
+                &reason,
+            );
+            return Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason });
+        };
+
+        let deadline = Instant::now() + STARTUP_RECOVERY_CLEANUP_BUDGET;
+        if let Err(reason) = self.verify_or_kill_recovery_pgid(pgid, uid, leader, deadline) {
+            self.quarantine_slot_record(
+                slot,
+                Some(order_id.to_owned()),
+                Some(run_id.to_owned()),
+                Some(runner_name.to_owned()),
+                known_scope,
+                Some(job_dir.to_path_buf()),
+                &reason,
+            );
+            return Phase1Recovery::Resolved(SlotRecoveryOutcome::Quarantined { reason });
+        }
+
+        Phase1Recovery::PendingSameBootHostScan(PendingActiveRecovery {
+            slot,
+            order_id: order_id.to_owned(),
+            run_id: run_id.to_owned(),
+            runner_name: runner_name.to_owned(),
+            boot_id: record_boot_id.to_owned(),
+            job_dir: job_dir.to_path_buf(),
+        })
+    }
+
+    fn finish_active_slot_recovery(
+        &self,
+        slot: SlotId,
+        order_id: &str,
+        run_id: &str,
+        runner_name: &str,
+        record_boot_id: &str,
+        job_dir: &Path,
+    ) -> SlotRecoveryOutcome {
+        let scope = QuarantineScope::UnknownProcessSameBoot {
+            boot_id: record_boot_id.to_owned(),
+        };
         if let Err(reason) = self.remove_and_verify_dir_absent(job_dir) {
             self.quarantine_slot_record(
                 slot,
@@ -479,7 +627,10 @@ impl<H: Host> NativeRunner<H> {
                         }
                     })?;
                     match self.host.inspect_process_group(*pgid, acct.uid, *leader) {
-                        ProcessGroupState::Absent => false,
+                        ProcessGroupState::Absent => {
+                            self.require_positive_host_wide_runner_absence(slot, any_active)?;
+                            true
+                        }
                         ProcessGroupState::OwnedAlive => {
                             return Err(ScalesetError::CleanupUnverified {
                                 slot,
@@ -595,7 +746,7 @@ impl<H: Host> NativeRunner<H> {
             exit_code: None,
             detail: format!("invalid runner account for host-wide absence proof: {err}"),
         })?;
-        match self.host.inspect_runner_processes(acct.uid) {
+        match self.host.inspect_runner_processes(acct.uid, &[]) {
             RunnerProcessesState::None => Ok(()),
             RunnerProcessesState::SomeAlive => Err(ScalesetError::CleanupUnverified {
                 slot,
@@ -618,11 +769,14 @@ impl<H: Host> NativeRunner<H> {
 
     /// Signals cancellation for one exact `order_id`, or durably fences it if it has not started.
     ///
-    /// Never affects any other running order on the other host-wide slot.
+    /// Acquires the canonical host-wide exclusive lock before reading or mutating any durable order
+    /// state so a non-lock-holding controller cannot fence orders or race with the active
+    /// controller. Never affects any other running order on the other host-wide slot.
     ///
     /// # Errors
     ///
-    /// Returns [`ScalesetError::InvalidInput`] for an invalid order ID or
+    /// Returns [`ScalesetError::InvalidInput`] for an invalid order ID,
+    /// [`ScalesetError::HostLockContended`] if another controller holds the canonical host lock, or
     /// [`ScalesetError::StateError`] if durable fencing fails.
     pub fn cancel_order(&self, order_id: &str) -> Result<CancelOutcome, ScalesetError> {
         if !is_order_id(order_id) {
@@ -630,6 +784,8 @@ impl<H: Host> NativeRunner<H> {
                 "invalid order_id for cancellation".into(),
             ));
         }
+
+        self.ensure_host_lock()?;
 
         let state = self.state.lock().expect("scaleset runtime lock poisoned");
         if let Some(handle) = state.active_cancels.get(order_id) {
@@ -735,6 +891,7 @@ impl<H: Host> NativeRunner<H> {
         }
 
         let spec = build_spawn_spec(entrypoint, &assignment, claim.slot, &job_dirs, &account);
+        self.set_active_pgid_state(claim.slot, &claim.run_id, ActivePgid::Spawning);
         let spawned = match self.host.spawn_runner(&spec) {
             Ok(spawned) => spawned,
             Err(err) => {
@@ -753,13 +910,20 @@ impl<H: Host> NativeRunner<H> {
         if let Err(err) =
             self.record_active_pgid(&claim, &job_dirs, spawned.pid, spawned.pgid, start_time)
         {
+            self.set_active_pgid_state(claim.slot, &claim.run_id, ActivePgid::Pinned(spawned.pgid));
             let cleanup_deadline = Instant::now() + assignment.timeouts.cleanup;
             let mut spawned = spawned;
             let pre_reap = self
                 .kill_pgid_before_reap(spawned.pgid, spawned.pid, account.uid, cleanup_deadline)
                 .err();
+            self.set_active_pgid_state(
+                claim.slot,
+                &claim.run_id,
+                ActivePgid::Drained(spawned.pgid),
+            );
             let reaped = bounded_try_wait(&mut spawned.child, cleanup_deadline);
             let cleanup = self.finalize_post_reap_cleanup(
+                claim.slot,
                 spawned.pgid,
                 account.uid,
                 leader,
@@ -768,6 +932,7 @@ impl<H: Host> NativeRunner<H> {
                 reaped.is_ok(),
                 false,
                 &claim.boot_id,
+                cleanup_deadline,
             );
             return self.settle_execution_failure(
                 claim,
@@ -777,8 +942,16 @@ impl<H: Host> NativeRunner<H> {
             );
         }
 
-        let run_result = self.drive_process(spawned, &assignment, &claim.cancel, account.uid);
+        let run_result = self.drive_process(
+            claim.slot,
+            &claim.run_id,
+            spawned,
+            &assignment,
+            &claim.cancel,
+            account.uid,
+        );
         let cleanup = self.finalize_post_reap_cleanup(
+            claim.slot,
             run_result.pgid,
             account.uid,
             leader,
@@ -787,6 +960,7 @@ impl<H: Host> NativeRunner<H> {
             run_result.child_reaped,
             run_result.escaped_pipe_open,
             &claim.boot_id,
+            run_result.cleanup_deadline,
         );
 
         let redacted_tail =
@@ -978,7 +1152,7 @@ impl<H: Host> NativeRunner<H> {
             order_id: assignment.order_id.to_owned(),
             run_id: assignment.run_id.to_owned(),
             runner_name: assignment.runner_name.to_owned(),
-            pgid: None,
+            pgid: ActivePgid::PreSpawn,
             started_at,
         });
         state
@@ -994,6 +1168,15 @@ impl<H: Host> NativeRunner<H> {
             started_at,
             cancel,
         })
+    }
+
+    fn set_active_pgid_state(&self, slot: SlotId, run_id: &str, pgid_state: ActivePgid) {
+        let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
+        if let SlotEntry::Active(active) = &mut state.slots[slot.index()]
+            && active.run_id == run_id
+        {
+            active.pgid = pgid_state;
+        }
     }
 
     fn record_active_pgid(
@@ -1018,10 +1201,7 @@ impl<H: Host> NativeRunner<H> {
                 started_at: claim.started_at,
             },
         )?;
-        let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
-        if let SlotEntry::Active(active) = &mut state.slots[claim.slot.index()] {
-            active.pgid = Some(pgid);
-        }
+        self.set_active_pgid_state(claim.slot, &claim.run_id, ActivePgid::Pinned(pgid));
         Ok(())
     }
 
@@ -1041,7 +1221,7 @@ impl<H: Host> NativeRunner<H> {
                 let scope = QuarantineScope::UnknownProcessSameBoot {
                     boot_id: claim.boot_id.clone(),
                 };
-                self.quarantine_claim(&claim, scope, maybe_dir.clone(), &err);
+                self.quarantine_claim(&claim, scope, maybe_dir.clone(), None, &err);
                 Err(err)
             }
         };
@@ -1071,6 +1251,8 @@ impl<H: Host> NativeRunner<H> {
 
     fn drive_process(
         &self,
+        slot: SlotId,
+        run_id: &str,
         mut spawned: SpawnedProcess,
         assignment: &JobAssignment<'_>,
         cancel: &Arc<OrderCancelHandle>,
@@ -1199,6 +1381,10 @@ impl<H: Host> NativeRunner<H> {
             let _ = handle.join();
         }
 
+        // Mark PGID as drained BEFORE reaping `spawned.child`, so sibling slots performing
+        // host-wide detached-process accounting never treat a releasing/reaping PGID as pinned.
+        self.set_active_pgid_state(slot, run_id, ActivePgid::Drained(pgid));
+
         // Reap `spawned.child` strictly with bounded `try_wait()` (never unbounded `wait()`).
         let wait_status = bounded_try_wait(&mut spawned.child, cleanup_deadline);
         let child_reaped = wait_status.is_ok();
@@ -1247,6 +1433,7 @@ impl<H: Host> NativeRunner<H> {
             pre_reap_error,
             child_reaped,
             escaped_pipe_open,
+            cleanup_deadline,
         }
     }
 
@@ -1291,14 +1478,18 @@ impl<H: Host> NativeRunner<H> {
 
     /// Post-reap verification and directory cleanup.
     ///
-    /// Strictly read-only on `pgid` (NEVER sends signals after the leader is reaped, eliminating
-    /// any risk of signalling a recycled PGID or unrelated job).
+    /// Strictly read-only on processes (NEVER sends signals after the leader is reaped, and NEVER
+    /// signals unknown PIDs). After verifying the job's own PGID is absent, runs conservative
+    /// host-wide `ci-runner` process accounting against currently pinned active sibling PGIDs so a
+    /// fully detached `setsid` descendant with closed pipes cannot silently produce verified
+    /// cleanup.
     #[expect(
         clippy::too_many_arguments,
-        reason = "combines bounded pre-reap, reap, pipe, post-reap, and directory verification into one typed outcome"
+        reason = "combines bounded pre-reap, reap, pipe, post-reap, host-wide accounting, and directory verification into one typed outcome"
     )]
     fn finalize_post_reap_cleanup(
         &self,
+        slot: SlotId,
         pgid: i32,
         runner_uid: u32,
         leader: Option<(u32, u64)>,
@@ -1307,6 +1498,7 @@ impl<H: Host> NativeRunner<H> {
         child_reaped: bool,
         escaped_pipe_open: bool,
         boot_id: &str,
+        cleanup_deadline: Instant,
     ) -> Result<(), CleanupFailure> {
         let known_scope = QuarantineScope::KnownPgid {
             pgid,
@@ -1319,9 +1511,8 @@ impl<H: Host> NativeRunner<H> {
 
         if escaped_pipe_open {
             // An escaped descendant (e.g. `setsid`) outside `pgid` held stdout/stderr open past
-            // `PIPE_CLOSE_GRACE`. Still attempt best-effort directory removal only if `pgid` is
-            // absent, but unconditionally quarantine with `UnknownProcessSameBoot` so the slot
-            // cannot be cleared on this boot without positive host-wide absence proof.
+            // `PIPE_CLOSE_GRACE`. Unconditionally quarantine with `UnknownProcessSameBoot` so the
+            // slot cannot be cleared on this boot without positive host-wide absence proof.
             return Err(CleanupFailure {
                 scope: unknown_scope,
                 detail: "escaped descendant held stdout/stderr pipe open past cleanup grace; slot quarantined"
@@ -1364,11 +1555,148 @@ impl<H: Host> NativeRunner<H> {
             }
         }
 
+        // Conservative host-wide accounting: catches fully detached `setsid` descendants that
+        // closed all inherited pipes. Never signals unknown PIDs and never frees ambiguous slots.
+        self.verify_no_unaccounted_runner_processes(slot, runner_uid, boot_id, cleanup_deadline)?;
+
         self.remove_and_verify_dir_absent(job_dir)
             .map_err(|detail| CleanupFailure {
                 scope: known_scope,
                 detail,
             })
+    }
+
+    /// Positively verifies that zero `ci-runner` processes exist outside currently pinned active
+    /// sibling slot PGIDs. Never signals any process and fails closed into
+    /// [`QuarantineScope::UnknownProcessSameBoot`] whenever evidence is uncertain or an
+    /// unaccounted `ci-runner` process is observed.
+    fn verify_no_unaccounted_runner_processes(
+        &self,
+        slot: SlotId,
+        runner_uid: u32,
+        boot_id: &str,
+        deadline: Instant,
+    ) -> Result<(), CleanupFailure> {
+        let unknown_scope = || QuarantineScope::UnknownProcessSameBoot {
+            boot_id: boot_id.to_owned(),
+        };
+        let mut scan_attempt = 0_usize;
+
+        loop {
+            let pinned_siblings: Vec<(SlotId, String, i32)> = {
+                let state = self.state.lock().expect("scaleset runtime lock poisoned");
+                let mut spawning_sibling = false;
+                let mut pinned = Vec::new();
+                for other in SlotId::ALL {
+                    if other == slot {
+                        continue;
+                    }
+                    if let SlotEntry::Active(active) = &state.slots[other.index()] {
+                        match active.pgid {
+                            ActivePgid::Spawning => spawning_sibling = true,
+                            ActivePgid::Pinned(pgid) => {
+                                pinned.push((other, active.run_id.clone(), pgid));
+                            }
+                            ActivePgid::PreSpawn | ActivePgid::Drained(_) => {}
+                        }
+                    }
+                }
+                if spawning_sibling {
+                    drop(state);
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(CleanupFailure {
+                            scope: unknown_scope(),
+                            detail: "overlapping slot remained in Spawning state past cleanup deadline; cannot verify absence of detached runner processes".into(),
+                        });
+                    }
+                    let step = ABSENCE_PROBE_INTERVAL.min(deadline.saturating_duration_since(now));
+                    if !step.is_zero() {
+                        thread::sleep(step);
+                    }
+                    continue;
+                }
+                pinned
+            };
+
+            let allowed_pgids: Vec<i32> =
+                pinned_siblings.iter().map(|(_, _, pgid)| *pgid).collect();
+            scan_attempt += 1;
+
+            match self
+                .host
+                .inspect_runner_processes(runner_uid, &allowed_pgids)
+            {
+                RunnerProcessesState::None => {
+                    if pinned_siblings.is_empty() {
+                        return Ok(());
+                    }
+                    // Verify every excluded sibling PGID stayed pinned by the exact same unreaped
+                    // run across the entire scan.
+                    let siblings_unchanged = {
+                        let state = self.state.lock().expect("scaleset runtime lock poisoned");
+                        pinned_siblings.iter().all(|(other, run_id, pgid)| {
+                            matches!(
+                                &state.slots[other.index()],
+                                SlotEntry::Active(active)
+                                    if active.run_id == *run_id
+                                        && active.pgid == ActivePgid::Pinned(*pgid)
+                            )
+                        })
+                    };
+                    if siblings_unchanged {
+                        return Ok(());
+                    }
+                    if scan_attempt < MAX_ACCOUNTING_SCANS && Instant::now() < deadline {
+                        continue;
+                    }
+                    return Err(CleanupFailure {
+                        scope: unknown_scope(),
+                        detail: "overlapping slot state changed during detached-process accounting; refusing to free ambiguous slot".into(),
+                    });
+                }
+                RunnerProcessesState::SomeAlive => {
+                    // Check whether a sibling started spawning or pinned a new PGID mid-scan.
+                    let sibling_spawned_mid_scan = {
+                        let state = self.state.lock().expect("scaleset runtime lock poisoned");
+                        SlotId::ALL.into_iter().filter(|&o| o != slot).any(|other| {
+                            match &state.slots[other.index()] {
+                                SlotEntry::Active(active) => match active.pgid {
+                                    ActivePgid::Spawning => true,
+                                    ActivePgid::Pinned(pgid) => {
+                                        !pinned_siblings.iter().any(|(s, r, p)| {
+                                            *s == other && *r == active.run_id && *p == pgid
+                                        })
+                                    }
+                                    ActivePgid::PreSpawn | ActivePgid::Drained(_) => false,
+                                },
+                                SlotEntry::Free | SlotEntry::Quarantined(_) => false,
+                            }
+                        })
+                    };
+                    if sibling_spawned_mid_scan
+                        && scan_attempt < MAX_ACCOUNTING_SCANS
+                        && Instant::now() < deadline
+                    {
+                        continue;
+                    }
+                    return Err(CleanupFailure {
+                        scope: unknown_scope(),
+                        detail: format!(
+                            "unaccounted {RUNNER_USER} (uid {runner_uid}) process observed outside active slot process groups (e.g. detached setsid descendant); refusing to signal unknown PID or free slot"
+                        ),
+                    });
+                }
+                RunnerProcessesState::Uncertain(detail) => {
+                    return Err(CleanupFailure {
+                        scope: unknown_scope(),
+                        detail: format!(
+                            "cannot positively verify absence of detached {RUNNER_USER} (uid {runner_uid}) processes: {detail}"
+                        ),
+                    });
+                }
+            }
+        }
     }
 
     /// Startup-recovery-only teardown of an orphaned same-boot PGID (runs under the exclusive host
@@ -1392,6 +1720,11 @@ impl<H: Host> NativeRunner<H> {
                     return Err(format!("process group {pgid} state uncertain: {detail}"));
                 }
                 ProcessGroupState::OwnedAlive => {
+                    if expected_leader.is_none() {
+                        return Err(format!(
+                            "process group {pgid} is alive on same boot without recorded leader start time; refusing to signal potentially recycled PGID"
+                        ));
+                    }
                     if Instant::now() >= deadline {
                         return Err(format!(
                             "process group {pgid} still alive after startup recovery deadline"
@@ -1451,7 +1784,7 @@ impl<H: Host> NativeRunner<H> {
                     let scope = QuarantineScope::UnknownProcessSameBoot {
                         boot_id: claim.boot_id.clone(),
                     };
-                    self.quarantine_claim(&claim, scope, Some(job_dir), &err);
+                    self.quarantine_claim(&claim, scope, Some(job_dir), Some(exit_code), &err);
                     Err(ScalesetError::CleanupUnverified {
                         slot: claim.slot,
                         exit_code: Some(exit_code),
@@ -1460,7 +1793,13 @@ impl<H: Host> NativeRunner<H> {
                 }
             },
             Err(failure) => {
-                self.quarantine_claim(&claim, failure.scope, Some(job_dir), &failure.detail);
+                self.quarantine_claim(
+                    &claim,
+                    failure.scope,
+                    Some(job_dir),
+                    Some(exit_code),
+                    &failure.detail,
+                );
                 Err(ScalesetError::CleanupUnverified {
                     slot: claim.slot,
                     exit_code: Some(exit_code),
@@ -1484,12 +1823,12 @@ impl<H: Host> NativeRunner<H> {
                     let scope = QuarantineScope::UnknownProcessSameBoot {
                         boot_id: claim.boot_id.clone(),
                     };
-                    self.quarantine_claim(&claim, scope, Some(job_dir), &err);
+                    self.quarantine_claim(&claim, scope, Some(job_dir), None, &err);
                     (false, Some(claim.slot))
                 }
             },
             Err(err) => {
-                self.quarantine_claim(&claim, err.scope, Some(job_dir), &err.detail);
+                self.quarantine_claim(&claim, err.scope, Some(job_dir), None, &err.detail);
                 (false, Some(claim.slot))
             }
         };
@@ -1546,6 +1885,7 @@ impl<H: Host> NativeRunner<H> {
         claim: &SlotClaim,
         scope: QuarantineScope,
         job_dir: Option<std::path::PathBuf>,
+        exit_code: Option<i64>,
         reason: &str,
     ) {
         let _ = self.store.save_order(
@@ -1554,7 +1894,7 @@ impl<H: Host> NativeRunner<H> {
                 order_id: claim.order_id.clone(),
                 run_id: claim.run_id.clone(),
                 slot: u8::try_from(claim.slot.index()).unwrap_or(0),
-                exit_code: None,
+                exit_code,
                 cleanup_verified: false,
                 finished_at: Utc::now(),
             },
@@ -1596,13 +1936,17 @@ impl<H: Host> NativeRunner<H> {
             reason: reason.to_owned(),
             quarantined_at,
         };
-        if let Err(err) = self.store.save_slot(slot, &record) {
-            tracing::error!(
-                slot = %slot,
-                %err,
-                "failed to persist durable slot quarantine record"
-            );
-        }
+        let effective_reason = match self.store.save_slot(slot, &record) {
+            Ok(()) => reason.to_owned(),
+            Err(err) => {
+                tracing::error!(
+                    slot = %slot,
+                    %err,
+                    "failed to persist durable slot quarantine record"
+                );
+                format!("{reason} (durable quarantine persistence failed: {err})")
+            }
+        };
         let mut state = self.state.lock().expect("scaleset runtime lock poisoned");
         state.slots[slot.index()] = SlotEntry::Quarantined(QuarantineEntry {
             order_id,
@@ -1610,7 +1954,7 @@ impl<H: Host> NativeRunner<H> {
             runner_name,
             scope,
             job_dir,
-            reason: reason.to_owned(),
+            reason: effective_reason,
             quarantined_at,
         });
     }
@@ -1707,6 +2051,20 @@ pub(crate) fn redact_runner_output(text: &str, jit_config: &str) -> String {
     orbit_redact::redact_tail_bytes(&without_jit, MAX_OUTPUT_TAIL_BYTES)
 }
 
+enum Phase1Recovery {
+    Resolved(SlotRecoveryOutcome),
+    PendingSameBootHostScan(PendingActiveRecovery),
+}
+
+struct PendingActiveRecovery {
+    slot: SlotId,
+    order_id: String,
+    run_id: String,
+    runner_name: String,
+    boot_id: String,
+    job_dir: std::path::PathBuf,
+}
+
 #[derive(Debug)]
 struct CleanupFailure {
     scope: QuarantineScope,
@@ -1759,6 +2117,7 @@ struct DrivenProcess {
     pre_reap_error: Option<String>,
     child_reaped: bool,
     escaped_pipe_open: bool,
+    cleanup_deadline: Instant,
 }
 
 struct SlotClaim {
@@ -1818,12 +2177,29 @@ enum LifecyclePhase {
     Running,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivePgid {
+    PreSpawn,
+    Spawning,
+    Pinned(i32),
+    Drained(i32),
+}
+
+impl ActivePgid {
+    fn recorded(self) -> Option<i32> {
+        match self {
+            Self::PreSpawn | Self::Spawning => None,
+            Self::Pinned(pgid) | Self::Drained(pgid) => Some(pgid),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ActiveEntry {
     order_id: String,
     run_id: String,
     runner_name: String,
-    pgid: Option<i32>,
+    pgid: ActivePgid,
     started_at: DateTime<Utc>,
 }
 
@@ -1917,20 +2293,17 @@ impl RuntimeState {
                     run_id,
                     runner_name,
                     boot_id,
-                    pid,
-                    pgid,
-                    process_start_time,
                     job_dir,
                     started_at,
+                    ..
                 }) => SlotEntry::Quarantined(QuarantineEntry {
                     order_id: Some(order_id),
                     run_id: Some(run_id),
                     runner_name: Some(runner_name),
-                    scope: QuarantineScope::KnownPgid {
-                        pgid,
-                        boot_id,
-                        leader: process_start_time.map(|t| (pid, t)),
-                    },
+                    // Treat unrecovered `Active` records conservatively as unknown-process scope
+                    // until `recover_on_startup` reconciles them, so a failed quarantine
+                    // persistence leaving `Active` on disk cannot be cleared by PGID-only check.
+                    scope: QuarantineScope::UnknownProcessSameBoot { boot_id },
                     job_dir: Some(job_dir),
                     reason: "unrecovered active slot awaiting startup recovery".into(),
                     quarantined_at: started_at,
@@ -1952,7 +2325,7 @@ impl RuntimeState {
                 order_id: active.order_id.clone(),
                 run_id: active.run_id.clone(),
                 runner_name: active.runner_name.clone(),
-                pgid: active.pgid,
+                pgid: active.pgid.recorded(),
                 started_at: active.started_at,
             },
             SlotEntry::Quarantined(q) => SlotStatus::Quarantined {

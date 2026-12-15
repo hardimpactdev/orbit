@@ -27,10 +27,12 @@ use super::policy::{
 use super::runtime::NativeRunner;
 use super::state::{DurableStore, LedgerRecord, SlotRecord};
 use super::system::{
+    LIBPROC_MAX_PIDS, LibprocLimits, MACOS_SZOMB, MacosBsdInfo, MacosPidInfoError, MacosProcOps,
     SystemHost, acquire_local_host_lock, effective_uid, inspect_local_pgid,
-    inspect_local_pgid_live, local_path_exists, local_process_start_time, local_slot_dir_is_empty,
-    prepare_local_job_dirs, remove_local_job_dir, signal_local_pgid, spawn_local_unix_runner,
-    verify_local_entrypoint, verify_local_jobs_root, verify_local_runner_source,
+    inspect_local_pgid_live, inspect_macos_pgid_owners_with, inspect_macos_runner_processes_with,
+    local_path_exists, local_process_start_time, local_slot_dir_is_empty, prepare_local_job_dirs,
+    remove_local_job_dir, signal_local_pgid, spawn_local_unix_runner, verify_local_entrypoint,
+    verify_local_jobs_root, verify_local_runner_source,
 };
 use super::types::{
     CancelOutcome, JobAssignment, JobDirs, JobTimeouts, MACOS_BOOTSTRAP_CONTRACT,
@@ -49,6 +51,7 @@ struct FakeHostState {
     force_inspect_state: Option<ProcessGroupState>,
     force_post_reap_inspect_state: Option<ProcessGroupState>,
     force_runner_processes_state: Option<RunnerProcessesState>,
+    seen_jobs_roots: HashSet<PathBuf>,
     signaled_pgids: Vec<(i32, ProcessSignal)>,
 }
 
@@ -86,6 +89,7 @@ impl OfflineUnixHost {
                 force_inspect_state: None,
                 force_post_reap_inspect_state: None,
                 force_runner_processes_state: None,
+                seen_jobs_roots: HashSet::new(),
                 signaled_pgids: Vec::new(),
             })),
         }
@@ -157,6 +161,11 @@ impl Host for OfflineUnixHost {
         runner_source_dir: &Path,
         _account: &RunnerAccount,
     ) -> Result<JobDirs, String> {
+        self.inner
+            .lock()
+            .expect("fake host lock")
+            .seen_jobs_roots
+            .insert(jobs_root.to_path_buf());
         prepare_local_job_dirs(jobs_root, slot, run_id, runner_source_dir, None, false)
     }
 
@@ -229,19 +238,22 @@ impl Host for OfflineUnixHost {
         inspect_local_pgid(pgid, real_uid, expected_leader)
     }
 
-    fn inspect_runner_processes(&self, _expected_uid: u32) -> RunnerProcessesState {
-        if let Some(forced) = self
-            .inner
-            .lock()
-            .expect("fake host lock")
-            .force_runner_processes_state
-            .clone()
-        {
+    fn inspect_runner_processes(
+        &self,
+        _expected_uid: u32,
+        allowed_pgids: &[i32],
+    ) -> RunnerProcessesState {
+        let (forced, roots) = {
+            let guard = self.inner.lock().expect("fake host lock");
+            (
+                guard.force_runner_processes_state.clone(),
+                guard.seen_jobs_roots.clone(),
+            )
+        };
+        if let Some(forced) = forced {
             return forced;
         }
-        // In non-root offline tests the test process itself shares `real_process_uid`, so default
-        // to `SomeAlive` unless a test explicitly injects a positive host-wide `None` proof.
-        RunnerProcessesState::SomeAlive
+        inspect_test_scoped_processes(&roots, allowed_pgids)
     }
 
     fn remove_job_dir(&self, path: &Path) -> Result<(), String> {
@@ -2084,4 +2096,1010 @@ exit 0
     assert!(!root.join("jobs/slot-1/run-stage-1").exists());
     assert!(!root.join("jobs/slot-0/run-stage-2").exists());
     assert!(!root.join("jobs/slot-1/run-stage-2").exists());
+}
+
+/// Scans real local Unix processes launched under this test's `jobs_root` (identified by inherited
+/// `ORBIT_CI_WORK_DIR=<jobs_root>/` in `/proc/<pid>/environ`, which survives `setsid` + closed
+/// pipes) whose PGID is NOT in `allowed_pgids`.
+#[cfg(target_os = "linux")]
+fn inspect_test_scoped_processes(
+    jobs_roots: &HashSet<PathBuf>,
+    allowed_pgids: &[i32],
+) -> RunnerProcessesState {
+    if jobs_roots.is_empty() {
+        return RunnerProcessesState::None;
+    }
+    let markers: Vec<Vec<u8>> = jobs_roots
+        .iter()
+        .map(|root| format!("ORBIT_CI_WORK_DIR={}/", root.display()).into_bytes())
+        .collect();
+    let self_pid = std::process::id();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return RunnerProcessesState::Uncertain("cannot read /proc".into());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let Ok(environ) = fs::read(proc_dir.join("environ")) else {
+            continue;
+        };
+        let belongs_to_test = environ.split(|&b| b == 0).any(|entry_bytes| {
+            markers
+                .iter()
+                .any(|prefix| entry_bytes.starts_with(prefix.as_slice()))
+        });
+        if !belongs_to_test {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(proc_dir.join("stat")) else {
+            continue;
+        };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let mut fields = stat[close + 1..].trim_start().split_ascii_whitespace();
+        let Some(state) = fields.next().and_then(|s| s.chars().next()) else {
+            continue;
+        };
+        let _ppid = fields.next();
+        let Some(pgrp) = fields.next().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        if state == 'Z' {
+            continue;
+        }
+        if !allowed_pgids.contains(&pgrp) {
+            return RunnerProcessesState::SomeAlive;
+        }
+    }
+    RunnerProcessesState::None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn inspect_test_scoped_processes(
+    _jobs_roots: &HashSet<PathBuf>,
+    _allowed_pgids: &[i32],
+) -> RunnerProcessesState {
+    RunnerProcessesState::None
+}
+
+// ---------------------------------------------------------------------------
+// Darwin libproc return-unit, zombie, bounded-retry, and overflow tests
+// ---------------------------------------------------------------------------
+
+struct FakeMacosLibproc {
+    probe_pgrp: (i32, i32),
+    probe_all: (i32, i32),
+    /// Per-attempt responses for `proc_listpgrppids(pgid, Some(buf))`: each call pops front (or
+    /// repeats last) and writes up to `buf.len()` PIDs, returning `(written_pid_count, errno)`.
+    pgrp_batches: Mutex<Vec<Vec<i32>>>,
+    /// Per-attempt responses for `proc_listallpids(Some(buf))`.
+    all_batches: Mutex<Vec<Vec<i32>>>,
+    /// Optional forced raw `(retval, errno)` for `proc_listpgrppids` / `proc_listallpids` reads.
+    force_pgrp_read: Option<(i32, i32)>,
+    force_all_read: Option<(i32, i32)>,
+    /// Observed buffer capacities (in PIDs) passed on each call.
+    observed_caps: Mutex<Vec<usize>>,
+    /// Per-PID `PROC_PIDTBSDINFO` lookup table.
+    infos: std::collections::HashMap<i32, Result<MacosBsdInfo, MacosPidInfoError>>,
+    /// Result of `kill(-pgid, 0)`.
+    kill_zero: Result<(), i32>,
+}
+
+impl FakeMacosLibproc {
+    fn new(pgrp_pids: Vec<i32>, all_pids: Vec<i32>, infos: Vec<MacosBsdInfo>) -> Self {
+        let probe_pgrp = (i32::try_from(pgrp_pids.len()).unwrap_or(0) + 20, 0);
+        let probe_all = (i32::try_from(all_pids.len()).unwrap_or(0) + 20, 0);
+        let map = infos
+            .into_iter()
+            .map(|info| (i32::try_from(info.pid).unwrap(), Ok(info)))
+            .collect();
+        Self {
+            probe_pgrp,
+            probe_all,
+            pgrp_batches: Mutex::new(vec![pgrp_pids]),
+            all_batches: Mutex::new(vec![all_pids]),
+            force_pgrp_read: None,
+            force_all_read: None,
+            observed_caps: Mutex::new(Vec::new()),
+            infos: map,
+            kill_zero: Ok(()),
+        }
+    }
+
+    fn caps(&self) -> Vec<usize> {
+        self.observed_caps.lock().unwrap().clone()
+    }
+}
+
+impl MacosProcOps for FakeMacosLibproc {
+    fn proc_listpgrppids(&self, _pgid: i32, buf: Option<&mut [i32]>) -> (i32, i32) {
+        let Some(slice) = buf else {
+            return self.probe_pgrp;
+        };
+        self.observed_caps.lock().unwrap().push(slice.len());
+        if let Some(forced) = self.force_pgrp_read {
+            return forced;
+        }
+        let mut batches = self.pgrp_batches.lock().unwrap();
+        let pids = if batches.len() > 1 {
+            batches.remove(0)
+        } else {
+            batches.first().cloned().unwrap_or_default()
+        };
+        let n = pids.len().min(slice.len());
+        slice[..n].copy_from_slice(&pids[..n]);
+        // Match Apple `libproc.c`: returns PID count (`numpids / sizeof(int)`), NOT bytes!
+        (i32::try_from(n).unwrap_or(i32::MAX), 0)
+    }
+
+    fn proc_listallpids(&self, buf: Option<&mut [i32]>) -> (i32, i32) {
+        let Some(slice) = buf else {
+            return self.probe_all;
+        };
+        self.observed_caps.lock().unwrap().push(slice.len());
+        if let Some(forced) = self.force_all_read {
+            return forced;
+        }
+        let mut batches = self.all_batches.lock().unwrap();
+        let pids = if batches.len() > 1 {
+            batches.remove(0)
+        } else {
+            batches.first().cloned().unwrap_or_default()
+        };
+        let n = pids.len().min(slice.len());
+        slice[..n].copy_from_slice(&pids[..n]);
+        // Match Apple `libproc.c`: returns PID count (`numpids / sizeof(int)`), NOT bytes!
+        (i32::try_from(n).unwrap_or(i32::MAX), 0)
+    }
+
+    fn proc_bsdinfo(&self, pid: i32) -> Result<MacosBsdInfo, MacosPidInfoError> {
+        self.infos
+            .get(&pid)
+            .cloned()
+            .unwrap_or(Err(MacosPidInfoError::NotFound))
+    }
+
+    fn kill_pgrp_zero(&self, _pgid: i32) -> Result<(), i32> {
+        self.kill_zero
+    }
+}
+
+fn bsd_info(pid: u32, pgid: u32, uid: u32, status: u32, start_time_usec: u64) -> MacosBsdInfo {
+    MacosBsdInfo {
+        pid,
+        pgid,
+        uid,
+        ruid: uid,
+        svuid: uid,
+        status,
+        start_time_usec,
+    }
+}
+
+#[test]
+fn darwin_libproc_handles_1_to_3_pids_and_zombie_leader_with_pid_count_units() {
+    // Regression test for Apple `libproc.c` returning PID counts (NOT bytes) from
+    // `proc_listpgrppids`: dividing by `sizeof(pid_t) == 4` turned 1, 2, or 3 PIDs into `found = 0`!
+    let pgid = 7000;
+    let limits = LibprocLimits::pgrp_default();
+
+    // 1 PID (live owned leader) -> OwnedAlive (would have been Uncertain under `/ 4` bug).
+    let ops_1_live = FakeMacosLibproc::new(
+        vec![7000],
+        vec![7000],
+        vec![bsd_info(7000, 7000, RUNNER_UID, 2, 10_000)],
+    );
+    assert_eq!(
+        inspect_macos_pgid_owners_with(&ops_1_live, pgid, RUNNER_UID, Some(7000), None, limits),
+        ProcessGroupState::OwnedAlive
+    );
+
+    // 1 PID (zombie leader only, pre-reap live check) -> Absent.
+    let ops_1_zomb = FakeMacosLibproc::new(
+        vec![7000],
+        vec![7000],
+        vec![bsd_info(7000, 7000, RUNNER_UID, MACOS_SZOMB, 10_000)],
+    );
+    assert_eq!(
+        inspect_macos_pgid_owners_with(&ops_1_zomb, pgid, RUNNER_UID, Some(7000), None, limits),
+        ProcessGroupState::Absent
+    );
+    // Same zombie leader during post-reap / startup recovery (`ignore_zombie_leader = None`) ->
+    // OwnedAlive (zombie still pins the PGID until reaped).
+    assert_eq!(
+        inspect_macos_pgid_owners_with(
+            &ops_1_zomb,
+            pgid,
+            RUNNER_UID,
+            None,
+            Some((7000, 10_000)),
+            limits
+        ),
+        ProcessGroupState::OwnedAlive
+    );
+
+    // 2 PIDs (zombie leader + 1 live grandchild) -> OwnedAlive!
+    let ops_2 = FakeMacosLibproc::new(
+        vec![7000, 7001],
+        vec![7000, 7001],
+        vec![
+            bsd_info(7000, 7000, RUNNER_UID, MACOS_SZOMB, 10_000),
+            bsd_info(7001, 7000, RUNNER_UID, 3, 10_050),
+        ],
+    );
+    assert_eq!(
+        inspect_macos_pgid_owners_with(&ops_2, pgid, RUNNER_UID, Some(7000), None, limits),
+        ProcessGroupState::OwnedAlive
+    );
+
+    // 3 PIDs (zombie leader + 2 live grandchildren) -> OwnedAlive!
+    let ops_3 = FakeMacosLibproc::new(
+        vec![7000, 7001, 7002],
+        vec![7000, 7001, 7002],
+        vec![
+            bsd_info(7000, 7000, RUNNER_UID, MACOS_SZOMB, 10_000),
+            bsd_info(7001, 7000, RUNNER_UID, 2, 10_050),
+            bsd_info(7002, 7000, RUNNER_UID, 3, 10_060),
+        ],
+    );
+    assert_eq!(
+        inspect_macos_pgid_owners_with(&ops_3, pgid, RUNNER_UID, Some(7000), None, limits),
+        ProcessGroupState::OwnedAlive
+    );
+
+    // 3 PIDs where 3rd PID has foreign UID -> fails closed to Uncertain (proves all 3 inspected).
+    let ops_3_foreign = FakeMacosLibproc::new(
+        vec![7000, 7001, 7002],
+        vec![7000, 7001, 7002],
+        vec![
+            bsd_info(7000, 7000, RUNNER_UID, MACOS_SZOMB, 10_000),
+            bsd_info(7001, 7000, RUNNER_UID, 2, 10_050),
+            bsd_info(7002, 7000, 501, 3, 10_060),
+        ],
+    );
+    assert!(matches!(
+        inspect_macos_pgid_owners_with(&ops_3_foreign, pgid, RUNNER_UID, Some(7000), None, limits),
+        ProcessGroupState::Uncertain(_)
+    ));
+
+    // Recycled leader PID start time -> Uncertain.
+    assert!(matches!(
+        inspect_macos_pgid_owners_with(
+            &ops_1_live,
+            pgid,
+            RUNNER_UID,
+            None,
+            Some((7000, 99_999)),
+            limits
+        ),
+        ProcessGroupState::Uncertain(_)
+    ));
+
+    // `proc_pidinfo` short read fails closed to `Uncertain`, while vanished PID (`NotFound`) skips cleanly.
+    let mut ops_short = FakeMacosLibproc::new(
+        vec![7000, 7001],
+        vec![7000, 7001],
+        vec![bsd_info(7000, 7000, RUNNER_UID, MACOS_SZOMB, 10_000)],
+    );
+    ops_short.infos.insert(
+        7001,
+        Err(MacosPidInfoError::Failed(
+            "proc_pidinfo(7001) short read".into(),
+        )),
+    );
+    assert!(matches!(
+        inspect_macos_pgid_owners_with(&ops_short, pgid, RUNNER_UID, Some(7000), None, limits),
+        ProcessGroupState::Uncertain(_)
+    ));
+    assert!(matches!(
+        inspect_macos_runner_processes_with(
+            &ops_short,
+            RUNNER_UID,
+            &[7000],
+            LibprocLimits::all_default()
+        ),
+        RunnerProcessesState::Uncertain(_)
+    ));
+    ops_short
+        .infos
+        .insert(7001, Err(MacosPidInfoError::NotFound));
+    assert_eq!(
+        inspect_macos_pgid_owners_with(&ops_short, pgid, RUNNER_UID, Some(7000), None, limits),
+        ProcessGroupState::Absent
+    );
+
+    // `proc_listpgrppids` returning 0 with `kill(-pgid, 0) == ESRCH` -> Absent; without ESRCH -> Uncertain.
+    let mut ops_zero_esrch = FakeMacosLibproc::new(vec![], vec![], vec![]);
+    ops_zero_esrch.probe_pgrp = (0, 0);
+    ops_zero_esrch.kill_zero = Err(libc::ESRCH);
+    assert_eq!(
+        inspect_macos_pgid_owners_with(&ops_zero_esrch, pgid, RUNNER_UID, None, None, limits),
+        ProcessGroupState::Absent
+    );
+    ops_zero_esrch.kill_zero = Ok(());
+    assert!(matches!(
+        inspect_macos_pgid_owners_with(&ops_zero_esrch, pgid, RUNNER_UID, None, None, limits),
+        ProcessGroupState::Uncertain(_)
+    ));
+}
+
+#[test]
+fn darwin_libproc_bounded_retry_on_truncation_overflow_and_zero_return_fails_closed() {
+    let pgid = 8000;
+    let tight = LibprocLimits {
+        min_cap: 2,
+        headroom: 0,
+        max_pids: 8,
+        max_attempts: 3,
+    };
+
+    // 1. `proc_listpgrppids` buffer fills on attempt 1 (2/2 PIDs -> truncated), retries with
+    //    doubled buffer (cap=4) and fits 3 PIDs -> succeeds and inspects all 3!
+    let mut ops_retry_ok = FakeMacosLibproc::new(
+        vec![],
+        vec![],
+        vec![
+            bsd_info(8000, 8000, RUNNER_UID, MACOS_SZOMB, 1),
+            bsd_info(8001, 8000, RUNNER_UID, 2, 2),
+            bsd_info(8002, 8000, RUNNER_UID, 2, 3),
+        ],
+    );
+    ops_retry_ok.probe_pgrp = (2, 0);
+    *ops_retry_ok.pgrp_batches.lock().unwrap() = vec![vec![8000, 8001], vec![8000, 8001, 8002]];
+    assert_eq!(
+        inspect_macos_pgid_owners_with(&ops_retry_ok, pgid, RUNNER_UID, Some(8000), None, tight),
+        ProcessGroupState::OwnedAlive
+    );
+    assert_eq!(ops_retry_ok.caps(), vec![2, 4]);
+
+    // 2. `proc_listpgrppids` stays full/truncated through all retries -> fails closed (`Uncertain`).
+    let mut ops_trunc = FakeMacosLibproc::new(
+        vec![8000, 8001, 8002, 8003, 8004, 8005, 8006, 8007, 8008],
+        vec![],
+        vec![bsd_info(8000, 8000, RUNNER_UID, MACOS_SZOMB, 1)],
+    );
+    ops_trunc.probe_pgrp = (2, 0);
+    let state =
+        inspect_macos_pgid_owners_with(&ops_trunc, pgid, RUNNER_UID, Some(8000), None, tight);
+    assert!(
+        matches!(state, ProcessGroupState::Uncertain(ref msg) if msg.contains("full/truncated")),
+        "expected fail-closed truncation error, got {state:?}"
+    );
+    assert_eq!(ops_trunc.caps(), vec![2, 4, 8]);
+
+    // 3. Probe overflow (`i32::MAX` or `>= max_pids`) fails closed immediately with zero allocations.
+    let mut ops_overflow = FakeMacosLibproc::new(vec![], vec![], vec![]);
+    ops_overflow.probe_pgrp = (i32::MAX, 0);
+    assert!(matches!(
+        inspect_macos_pgid_owners_with(
+            &ops_overflow,
+            pgid,
+            RUNNER_UID,
+            None,
+            None,
+            LibprocLimits::pgrp_default()
+        ),
+        ProcessGroupState::Uncertain(_)
+    ));
+    assert!(ops_overflow.caps().is_empty());
+
+    ops_overflow.probe_all = (i32::try_from(LIBPROC_MAX_PIDS).unwrap(), 0);
+    assert!(matches!(
+        inspect_macos_runner_processes_with(
+            &ops_overflow,
+            RUNNER_UID,
+            &[],
+            LibprocLimits::all_default()
+        ),
+        RunnerProcessesState::Uncertain(_)
+    ));
+
+    // 4. `proc_listallpids` returning `0` (Apple `libproc.c` maps kernel `-1` errors to `0`) MUST
+    //    fail closed to `Uncertain`, NEVER `RunnerProcessesState::None`!
+    let mut ops_all_zero = FakeMacosLibproc::new(vec![], vec![], vec![]);
+    ops_all_zero.probe_all = (10, 0);
+    ops_all_zero.force_all_read = Some((0, libc::ENOMEM));
+    assert!(matches!(
+        inspect_macos_runner_processes_with(
+            &ops_all_zero,
+            RUNNER_UID,
+            &[],
+            LibprocLimits::all_default()
+        ),
+        RunnerProcessesState::Uncertain(_)
+    ));
+
+    // 5. `proc_listallpids` full/truncated retry catches a UID-503 process beyond initial cap,
+    //    and respects `allowed_pgids` accounting!
+    let mut ops_all_retry = FakeMacosLibproc::new(
+        vec![],
+        vec![],
+        vec![
+            bsd_info(1, 1, 0, 2, 1),
+            bsd_info(100, 100, 0, 2, 2),
+            bsd_info(9001, 9001, RUNNER_UID, 2, 3),
+        ],
+    );
+    ops_all_retry.probe_all = (2, 0);
+    *ops_all_retry.all_batches.lock().unwrap() = vec![vec![1, 100], vec![1, 100, 9001]];
+    assert_eq!(
+        inspect_macos_runner_processes_with(&ops_all_retry, RUNNER_UID, &[], tight),
+        RunnerProcessesState::SomeAlive
+    );
+    assert_eq!(ops_all_retry.caps(), vec![2, 4]);
+
+    // When 9001's PGID is in `allowed_pgids`, host-wide scan accounts for it and returns `None`;
+    // when a detached UID-503 process exists in another PGID (9002), it returns `SomeAlive`.
+    let ops_all_allowed = FakeMacosLibproc::new(
+        vec![],
+        vec![1, 9001],
+        vec![
+            bsd_info(1, 1, 0, 2, 1),
+            bsd_info(9001, 9001, RUNNER_UID, 2, 3),
+        ],
+    );
+    assert_eq!(
+        inspect_macos_runner_processes_with(
+            &ops_all_allowed,
+            RUNNER_UID,
+            &[9001],
+            LibprocLimits::all_default()
+        ),
+        RunnerProcessesState::None
+    );
+    let ops_all_detached = FakeMacosLibproc::new(
+        vec![],
+        vec![1, 9001, 9002],
+        vec![
+            bsd_info(1, 1, 0, 2, 1),
+            bsd_info(9001, 9001, RUNNER_UID, 2, 3),
+            bsd_info(9002, 9002, RUNNER_UID, 2, 4),
+        ],
+    );
+    assert_eq!(
+        inspect_macos_runner_processes_with(
+            &ops_all_detached,
+            RUNNER_UID,
+            &[9001],
+            LibprocLimits::all_default()
+        ),
+        RunnerProcessesState::SomeAlive
+    );
+
+    // 6. `proc_listallpids` remaining full/truncated after bounded retries fails closed.
+    let mut ops_all_trunc = FakeMacosLibproc::new(
+        vec![],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+        vec![bsd_info(1, 1, 0, 2, 1)],
+    );
+    ops_all_trunc.probe_all = (2, 0);
+    assert!(matches!(
+        inspect_macos_runner_processes_with(&ops_all_trunc, RUNNER_UID, &[], tight),
+        RunnerProcessesState::Uncertain(ref msg) if msg.contains("full/truncated")
+    ));
+}
+
+#[test]
+fn fully_detached_setsid_with_closed_pipes_quarantines_without_signalling_unknown_pid() {
+    let tmp = TempDir::new().unwrap();
+    let root = canonical_root(&tmp);
+    let detached_pid_file = root.join("detached-closed-pipes.pid");
+
+    // Spawn a fully detached `setsid` descendant that ALSO closes stdin, stdout, and stderr
+    // (`</dev/null >/dev/null 2>&1`), so both PGID teardown and pipe-EOF checks look clean.
+    let script_body = format!(
+        r#"#!/bin/sh
+set -eu
+IFS= read -r _jit
+if command -v setsid >/dev/null 2>&1; then
+    setsid sh -c 'echo $$ > "{pid_file}"; exec sleep 30' </dev/null >/dev/null 2>&1 &
+else
+    python3 -c 'import os, time; os.setsid(); open("{pid_file}", "w").write(str(os.getpid())); time.sleep(30)' </dev/null >/dev/null 2>&1 &
+fi
+while [ ! -s "{pid_file}" ]; do sleep 0.01; done
+echo "leader-exited-cleanly-with-detached-daemon"
+exit 0
+"#,
+        pid_file = detached_pid_file.display(),
+    );
+    let script = write_script(&root, "detached_closed.sh", &script_body);
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    let runner = NativeRunner::with_host(
+        &root.join("state"),
+        test_config(&root, script, source),
+        host.clone(),
+    );
+
+    let jit = ProtectedJitConfig::try_new("jit-detached-closed").unwrap();
+    let err = runner
+        .execute(sample_assignment("ord-detached-1", "run-detached-1", jit))
+        .unwrap_err();
+
+    // Must NOT silently produce verified cleanup; must durably quarantine Slot0.
+    assert_eq!(err.code(), "ci.runner_cleanup_unverified");
+    assert!(!err.cleanup_verified());
+    assert_eq!(err.quarantined_slot(), Some(SlotId::Slot0));
+    assert!(matches!(
+        runner.status().get(SlotId::Slot0),
+        SlotStatus::Quarantined { .. }
+    ));
+
+    let detached_pid: i32 = fs::read_to_string(&detached_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Must NEVER signal the unknown detached PID; it must still be alive.
+    assert!(
+        pid_exists(detached_pid),
+        "unknown detached pid {detached_pid} must not be signalled"
+    );
+    assert!(
+        host.signaled_pgids()
+            .iter()
+            .all(|&(pgid, _)| pgid != detached_pid),
+        "must never signal unknown detached pgid {detached_pid}: {:?}",
+        host.signaled_pgids()
+    );
+
+    // Same-boot quarantine clear MUST be refused while the detached process is alive.
+    let clear_err = runner.try_clear_quarantine(SlotId::Slot0).unwrap_err();
+    assert_eq!(clear_err.code(), "ci.runner_cleanup_unverified");
+
+    // Once the detached process exits, positive host-wide absence allows safe recovery.
+    // SAFETY: cleaning up our own test helper process created in this test.
+    unsafe {
+        libc::kill(detached_pid, libc::SIGKILL);
+    }
+    assert!(wait_until_pid_absent(detached_pid, Duration::from_secs(2)));
+    runner.try_clear_quarantine(SlotId::Slot0).unwrap();
+    assert_eq!(runner.status().free_count(), 2);
+
+    // Host-wide scan uncertainty during cleanup also fails closed and quarantines the slot.
+    let clean_script = write_script(
+        &root,
+        "clean_uncertain.sh",
+        "#!/bin/sh\nIFS= read -r _\nexit 0\n",
+    );
+    let clean_source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+    drop(runner);
+    let unc_host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    unc_host.mutate(|s| {
+        s.force_runner_processes_state = Some(RunnerProcessesState::Uncertain(
+            "proc_listallpids truncated".into(),
+        ));
+    });
+    let unc_runner = NativeRunner::with_host(
+        &root.join("state-uncertain-scan"),
+        test_config(&root, clean_script, clean_source),
+        unc_host.clone(),
+    );
+    let jit_unc = ProtectedJitConfig::try_new("jit-uncertain-scan").unwrap();
+    let unc_err = unc_runner
+        .execute(sample_assignment("ord-unc-scan", "run-unc-scan", jit_unc))
+        .unwrap_err();
+    assert_eq!(unc_err.code(), "ci.runner_cleanup_unverified");
+    assert!(!unc_err.cleanup_verified());
+    assert_eq!(unc_err.quarantined_slot(), Some(SlotId::Slot0));
+    assert!(unc_runner.try_clear_quarantine(SlotId::Slot0).is_err());
+    unc_host.mutate(|s| s.force_runner_processes_state = Some(RunnerProcessesState::None));
+    unc_runner.try_clear_quarantine(SlotId::Slot0).unwrap();
+    assert_eq!(unc_runner.status().free_count(), 2);
+}
+
+#[test]
+fn overlapping_trusted_jobs_conservatively_quarantine_ambiguous_detached_setsid() {
+    let tmp = TempDir::new().unwrap();
+    let root = canonical_root(&tmp);
+    let gate_dir = root.join("overlap-detached-gates");
+    fs::create_dir_all(&gate_dir).unwrap();
+    let detached_pid_file = gate_dir.join("detached-a.pid");
+    let release_b = gate_dir.join("release-b");
+
+    let script_body = format!(
+        r#"#!/bin/sh
+set -eu
+IFS= read -r _jit
+if [ "$ORBIT_CI_RUN_ID" = "run-det-a" ]; then
+    if command -v setsid >/dev/null 2>&1; then
+        setsid sh -c 'echo $$ > "{pid_file}"; exec sleep 30' </dev/null >/dev/null 2>&1 &
+    else
+        python3 -c 'import os, time; os.setsid(); open("{pid_file}", "w").write(str(os.getpid())); time.sleep(30)' </dev/null >/dev/null 2>&1 &
+    fi
+    while [ ! -s "{pid_file}" ]; do sleep 0.01; done
+    touch "{gate}/ready-a"
+    while [ ! -f "{gate}/ready-b" ]; do sleep 0.02; done
+    exit 0
+else
+    touch "{gate}/ready-b"
+    while [ ! -f "{release_b}" ]; do sleep 0.02; done
+    echo "job-b-finished-cleanly"
+    exit 0
+fi
+"#,
+        pid_file = detached_pid_file.display(),
+        gate = gate_dir.display(),
+        release_b = release_b.display(),
+    );
+    let script = write_script(&root, "overlap_detached.sh", &script_body);
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    let runner = Arc::new(NativeRunner::with_host(
+        &root.join("state"),
+        test_config(&root, script, source),
+        host.clone(),
+    ));
+
+    let r_a = Arc::clone(&runner);
+    let t_a = thread::spawn(move || {
+        let jit = ProtectedJitConfig::try_new("jit-det-a").unwrap();
+        r_a.execute(sample_assignment("ord-det-a", "run-det-a", jit))
+    });
+    let r_b = Arc::clone(&runner);
+    let t_b = thread::spawn(move || {
+        let jit = ProtectedJitConfig::try_new("jit-det-b").unwrap();
+        r_b.execute(sample_assignment("ord-det-b", "run-det-b", jit))
+    });
+
+    wait_for_file(&gate_dir.join("ready-a"), Duration::from_secs(5));
+    wait_for_file(&gate_dir.join("ready-b"), Duration::from_secs(5));
+
+    // Job A finishes while Job B is still active: conservative accounting sees the detached
+    // process outside Job B's pinned PGID and quarantines Job A's slot without signalling the
+    // unknown PID or disturbing Job B.
+    let err_a = t_a.join().unwrap().unwrap_err();
+    assert_eq!(err_a.code(), "ci.runner_cleanup_unverified");
+    assert!(!err_a.cleanup_verified());
+    let slot_a = err_a.quarantined_slot().expect("Job A slot quarantined");
+    assert_eq!(runner.status().active_count(), 1);
+    assert_eq!(runner.status().quarantined_count(), 1);
+
+    let detached_pid: i32 = fs::read_to_string(&detached_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid_exists(detached_pid));
+
+    // Release Job B while the unknown detached process is STILL alive: conservative accounting
+    // refuses to free Job B's ambiguous slot either and never signals `detached_pid`.
+    fs::write(&release_b, b"go").unwrap();
+    let err_b = t_b.join().unwrap().unwrap_err();
+    assert_eq!(err_b.code(), "ci.runner_cleanup_unverified");
+    assert!(!err_b.cleanup_verified());
+    let slot_b = err_b.quarantined_slot().expect("Job B slot quarantined");
+    assert_ne!(slot_a, slot_b);
+    assert_eq!(runner.status().quarantined_count(), 2);
+    assert!(
+        host.signaled_pgids()
+            .iter()
+            .all(|&(pgid, _)| pgid != detached_pid),
+        "must never signal unknown detached pgid {detached_pid}: {:?}",
+        host.signaled_pgids()
+    );
+
+    // Neither slot can clear quarantine while `detached_pid` is alive.
+    assert!(runner.try_clear_quarantine(slot_a).is_err());
+    assert!(runner.try_clear_quarantine(slot_b).is_err());
+
+    // Once `detached_pid` is terminated, both slots recover cleanly.
+    // SAFETY: cleaning up our own test helper process created in this test.
+    unsafe {
+        libc::kill(detached_pid, libc::SIGKILL);
+    }
+    assert!(wait_until_pid_absent(detached_pid, Duration::from_secs(2)));
+    runner.try_clear_quarantine(slot_a).unwrap();
+    runner.try_clear_quarantine(slot_b).unwrap();
+    assert_eq!(runner.status().free_count(), 2);
+}
+
+#[test]
+fn failed_quarantine_persistence_leaving_active_record_recovers_fail_closed_without_signalling() {
+    let tmp = TempDir::new().unwrap();
+    let root = canonical_root(&tmp);
+    let detached_pid_file = root.join("persist-fail-detached.pid");
+    let gate_dir = root.join("persist-gates");
+    fs::create_dir_all(&gate_dir).unwrap();
+    let ready = gate_dir.join("ready");
+    let release = gate_dir.join("release");
+
+    // Case 1: `slots/` becomes read-only (`0500`) after `Active` is persisted, so
+    // `save_slot(Quarantined)` fails leaving `SlotRecord::Active` on disk while `orders/` records
+    // `Finished { cleanup_verified: false }`.
+    let script_body = format!(
+        r#"#!/bin/sh
+set -eu
+IFS= read -r _jit
+if command -v setsid >/dev/null 2>&1; then
+    setsid sh -c 'echo $$ > "{pid_file}"; exec sleep 30' </dev/null >/dev/null 2>&1 &
+else
+    python3 -c 'import os, time; os.setsid(); open("{pid_file}", "w").write(str(os.getpid())); time.sleep(30)' </dev/null >/dev/null 2>&1 &
+fi
+while [ ! -s "{pid_file}" ]; do sleep 0.01; done
+touch "{ready}"
+while [ ! -f "{release}" ]; do sleep 0.02; done
+exit 0
+"#,
+        pid_file = detached_pid_file.display(),
+        ready = ready.display(),
+        release = release.display(),
+    );
+    let script = write_script(&root, "persist_fail.sh", &script_body);
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+    let state_dir = root.join("state-persist-fail");
+    let slots_dir = state_dir.join("scaleset/slots");
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+
+    {
+        let runner = Arc::new(NativeRunner::with_host(
+            &state_dir,
+            test_config(&root, script.clone(), source.clone()),
+            host.clone(),
+        ));
+        let r = Arc::clone(&runner);
+        let handle = thread::spawn(move || {
+            let jit = ProtectedJitConfig::try_new("jit-persist-fail").unwrap();
+            r.execute(sample_assignment("ord-persist-1", "run-persist-1", jit))
+        });
+
+        wait_for_file(&ready, Duration::from_secs(5));
+        // Confirm `Active` is on disk, then make `slots/` read-only so quarantine persistence fails.
+        let store = DurableStore::new(&state_dir);
+        assert!(matches!(
+            store.load_slot(SlotId::Slot0),
+            super::state::SlotLoad::Present(SlotRecord::Active { .. })
+        ));
+        fs::set_permissions(&slots_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        fs::write(&release, b"go").unwrap();
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.code(), "ci.runner_cleanup_unverified");
+        assert!(!err.cleanup_verified());
+        assert_eq!(err.quarantined_slot(), Some(SlotId::Slot0));
+
+        // Slot stays quarantined in memory, while disk STILL holds the stale `Active` record!
+        assert!(matches!(
+            runner.status().get(SlotId::Slot0),
+            SlotStatus::Quarantined { .. }
+        ));
+        assert!(matches!(
+            store.load_slot(SlotId::Slot0),
+            super::state::SlotLoad::Present(SlotRecord::Active { .. })
+        ));
+    } // drop controller (releases canonical host lock; simulates daemon restart)
+
+    // Restore write permissions on `slots/` before restart.
+    fs::set_permissions(&slots_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    host.clear_signaled_pgids();
+
+    // Restarted controller loads stale `Active` record fail-closed as `UnknownProcessSameBoot`:
+    // direct `try_clear_quarantine` MUST refuse while detached process is alive, and
+    // `recover_on_startup` MUST quarantine without sending any signal or freeing the slot!
+    let restarted = NativeRunner::with_host(
+        &state_dir,
+        test_config(&root, script.clone(), source.clone()),
+        host.clone(),
+    );
+    assert!(restarted.try_clear_quarantine(SlotId::Slot0).is_err());
+
+    let report = restarted.recover_on_startup().unwrap();
+    assert!(matches!(
+        report.slots[0],
+        (SlotId::Slot0, SlotRecoveryOutcome::Quarantined { .. })
+    ));
+    assert!(
+        host.signaled_pgids().is_empty(),
+        "stale Active from failed quarantine persistence must never be signalled on recovery: {:?}",
+        host.signaled_pgids()
+    );
+    assert!(restarted.try_clear_quarantine(SlotId::Slot0).is_err());
+
+    // Kill the detached helper process; now safe recovery clears quarantine cleanly.
+    let detached_pid: i32 = fs::read_to_string(&detached_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: cleaning up our own test helper process created in this test.
+    unsafe {
+        libc::kill(detached_pid, libc::SIGKILL);
+    }
+    assert!(wait_until_pid_absent(detached_pid, Duration::from_secs(2)));
+    restarted.try_clear_quarantine(SlotId::Slot0).unwrap();
+    assert_eq!(restarted.status().free_count(), 2);
+
+    // Case 2: Even if BOTH `orders/` and `slots/` failed persistence (leaving `Started` + `Active`
+    // on disk while an unaccounted runner process is alive), Phase 2 host-wide recovery scan MUST
+    // quarantine without freeing the slot or signalling unknown PIDs!
+    drop(restarted);
+    let state_dir_2 = root.join("state-both-fail");
+    let store_2 = DurableStore::new(&state_dir_2);
+    let job_dir_2 = root.join("jobs/slot-0/run-both-fail");
+    fs::create_dir_all(&job_dir_2).unwrap();
+    store_2
+        .save_order(
+            "ord-both-fail",
+            &LedgerRecord::Started {
+                order_id: "ord-both-fail".into(),
+                run_id: "run-both-fail".into(),
+                slot: 0,
+                started_at: Utc::now(),
+            },
+        )
+        .unwrap();
+    store_2
+        .save_slot(
+            SlotId::Slot0,
+            &SlotRecord::Active {
+                order_id: "ord-both-fail".into(),
+                run_id: "run-both-fail".into(),
+                runner_name: "runner-both-fail".into(),
+                boot_id: "boot-test-1".into(),
+                pid: 499_999,
+                pgid: 499_999,
+                process_start_time: Some(12345),
+                job_dir: job_dir_2.clone(),
+                started_at: Utc::now(),
+            },
+        )
+        .unwrap();
+    let host_2 = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    host_2.mutate(|s| {
+        s.force_inspect_state = Some(ProcessGroupState::Absent);
+        s.force_runner_processes_state = Some(RunnerProcessesState::SomeAlive);
+    });
+    let runner_2 = NativeRunner::with_host(
+        &state_dir_2,
+        test_config(&root, script, source),
+        host_2.clone(),
+    );
+    let report_2 = runner_2.recover_on_startup().unwrap();
+    assert!(matches!(
+        report_2.slots[0],
+        (SlotId::Slot0, SlotRecoveryOutcome::Quarantined { .. })
+    ));
+    assert!(host_2.signaled_pgids().is_empty());
+    assert!(runner_2.try_clear_quarantine(SlotId::Slot0).is_err());
+
+    // Once host-wide absence is positively proved, `try_clear_quarantine` removes `job_dir_2` and frees.
+    host_2.mutate(|s| s.force_runner_processes_state = Some(RunnerProcessesState::None));
+    runner_2.try_clear_quarantine(SlotId::Slot0).unwrap();
+    assert!(!job_dir_2.exists());
+    assert_eq!(runner_2.status().free_count(), 2);
+
+    // Case 3: Same-boot `Active` record with `process_start_time: None` whose PGID appears alive
+    // MUST NOT be signalled (cannot rule out PID reuse); quarantines fail-closed.
+    drop(runner_2);
+    let state_dir_3 = root.join("state-no-start-time");
+    let store_3 = DurableStore::new(&state_dir_3);
+    store_3
+        .save_slot(
+            SlotId::Slot0,
+            &SlotRecord::Active {
+                order_id: "ord-no-start".into(),
+                run_id: "run-no-start".into(),
+                runner_name: "runner-no-start".into(),
+                boot_id: "boot-test-1".into(),
+                pid: 488_888,
+                pgid: 488_888,
+                process_start_time: None,
+                job_dir: root.join("jobs/slot-0/run-no-start"),
+                started_at: Utc::now(),
+            },
+        )
+        .unwrap();
+    let host_3 = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+    host_3.mutate(|s| s.force_inspect_state = Some(ProcessGroupState::OwnedAlive));
+    let runner_3 = NativeRunner::with_host(
+        &state_dir_3,
+        test_config(
+            &root,
+            write_script(&root, "noop3.sh", "#!/bin/sh\nexit 0\n"),
+            create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n"),
+        ),
+        host_3.clone(),
+    );
+    let report_3 = runner_3.recover_on_startup().unwrap();
+    assert!(matches!(
+        report_3.slots[0],
+        (SlotId::Slot0, SlotRecoveryOutcome::Quarantined { .. })
+    ));
+    assert!(
+        host_3.signaled_pgids().is_empty(),
+        "must never signal same-boot PGID without leader start time: {:?}",
+        host_3.signaled_pgids()
+    );
+}
+
+#[test]
+fn cancel_order_by_non_lock_holder_is_refused_and_cannot_fence_or_disturb_active_controller() {
+    let tmp = TempDir::new().unwrap();
+    let root = canonical_root(&tmp);
+    let gate_dir = root.join("cancel-lock-gates");
+    fs::create_dir_all(&gate_dir).unwrap();
+    let release = gate_dir.join("release");
+
+    let script_body = format!(
+        r#"#!/bin/sh
+set -eu
+IFS= read -r _jit
+if [ "$ORBIT_CI_RUN_ID" = "run-held-live" ]; then
+    touch "{gate}/ready"
+    while [ ! -f "{release}" ]; do sleep 0.02; done
+fi
+echo "ok:$ORBIT_CI_RUN_ID"
+exit 0
+"#,
+        gate = gate_dir.display(),
+        release = release.display(),
+    );
+    let script = write_script(&root, "cancel_lock.sh", &script_body);
+    let source = create_pinned_runner_source(&root, "#!/bin/sh\nexit 0\n");
+    let shared_lock = host_lock_path(&root);
+    let shared_state = root.join("shared-state");
+
+    let host_a = OfflineUnixHost::trusted_macos_arm64(shared_lock.clone());
+    let host_b = OfflineUnixHost::trusted_macos_arm64(shared_lock);
+
+    // Controller A acquires canonical host lock on startup recovery.
+    let controller_a = Arc::new(NativeRunner::with_host(
+        &shared_state,
+        test_config(&root, script.clone(), source.clone()),
+        host_a,
+    ));
+    controller_a.recover_on_startup().unwrap();
+
+    // Controller B points at the SAME `state_dir` without holding the host lock: `cancel_order`
+    // MUST fail closed with `HostLockContended` and MUST NOT write a `Fenced` ledger record.
+    let controller_b =
+        NativeRunner::with_host(&shared_state, test_config(&root, script, source), host_b);
+    let cancel_err = controller_b
+        .cancel_order("ord-not-fenced-by-b")
+        .unwrap_err();
+    assert_eq!(cancel_err.code(), "ci.scaleset_lock_held");
+    assert!(matches!(cancel_err, ScalesetError::HostLockContended(_)));
+
+    // Verify Controller B wrote nothing to the order ledger and Controller A runs the order cleanly.
+    let store = DurableStore::new(&shared_state);
+    assert!(store.load_order("ord-not-fenced-by-b").unwrap().is_none());
+
+    // Start a live order on Controller A; Controller B attempting `cancel_order` on the live order
+    // is also refused with `HostLockContended` and does not disturb the running job.
+    let ca = Arc::clone(&controller_a);
+    let handle = thread::spawn(move || {
+        let jit = ProtectedJitConfig::try_new("jit-held-live").unwrap();
+        ca.execute(sample_assignment("ord-held-live", "run-held-live", jit))
+    });
+    wait_for_file(&gate_dir.join("ready"), Duration::from_secs(5));
+
+    let live_cancel_err = controller_b.cancel_order("ord-held-live").unwrap_err();
+    assert_eq!(live_cancel_err.code(), "ci.scaleset_lock_held");
+
+    fs::write(&release, b"go").unwrap();
+    let out_live = handle.join().unwrap().expect("active job undisturbed");
+    assert_eq!(out_live.exit_code, 0);
+    assert!(out_live.cleanup_verified);
+
+    // And the order Controller B tried to fence still executes cleanly on Controller A.
+    let jit2 = ProtectedJitConfig::try_new("jit-not-fenced").unwrap();
+    let out_unblocked = controller_a
+        .execute(sample_assignment(
+            "ord-not-fenced-by-b",
+            "run-not-fenced-by-b",
+            jit2,
+        ))
+        .unwrap();
+    assert_eq!(out_unblocked.exit_code, 0);
+    assert!(out_unblocked.cleanup_verified);
 }

@@ -189,8 +189,12 @@ impl Host for SystemHost {
         inspect_local_pgid(pgid, expected_uid, expected_leader)
     }
 
-    fn inspect_runner_processes(&self, expected_uid: u32) -> RunnerProcessesState {
-        inspect_local_runner_processes(expected_uid)
+    fn inspect_runner_processes(
+        &self,
+        expected_uid: u32,
+        allowed_pgids: &[i32],
+    ) -> RunnerProcessesState {
+        inspect_local_runner_processes(expected_uid, allowed_pgids)
     }
 
     fn remove_job_dir(&self, path: &Path) -> Result<(), String> {
@@ -1548,68 +1552,192 @@ pub(crate) fn inspect_local_pgid(
 }
 
 /// Scans all host processes to positively determine whether any process owned by `expected_uid`
-/// exists on the host.
-pub(crate) fn inspect_local_runner_processes(expected_uid: u32) -> RunnerProcessesState {
+/// exists outside `allowed_pgids`.
+pub(crate) fn inspect_local_runner_processes(
+    expected_uid: u32,
+    allowed_pgids: &[i32],
+) -> RunnerProcessesState {
     #[cfg(target_os = "macos")]
     {
-        inspect_macos_runner_processes(expected_uid)
+        inspect_macos_runner_processes(expected_uid, allowed_pgids)
     }
     #[cfg(target_os = "linux")]
     {
-        inspect_linux_runner_processes(expected_uid)
+        inspect_linux_runner_processes(expected_uid, allowed_pgids)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = expected_uid;
+        let _ = (expected_uid, allowed_pgids);
         RunnerProcessesState::Uncertain("unsupported OS for host-wide runner process scan".into())
     }
 }
 
+/// Apple XNU `SZOMB` process status (`pbi_status == 5`, awaiting collection by parent).
+pub(crate) const MACOS_SZOMB: u32 = 5;
+
 #[cfg(target_os = "macos")]
-fn inspect_macos_pgid_owners(
-    pgid: i32,
-    expected_uid: u32,
-    ignore_zombie_leader: Option<u32>,
-    expected_leader: Option<(u32, u64)>,
-) -> ProcessGroupState {
-    // SAFETY: probing required buffer size for `proc_listpgrppids`.
-    let bytes = unsafe { libc::proc_listpgrppids(pgid, ptr::null_mut(), 0) };
-    if bytes <= 0 {
-        // SAFETY: `kill(-pgid, 0)` probes existence only.
-        let rc = unsafe { libc::kill(-pgid, 0) };
-        if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            return ProcessGroupState::Absent;
+const _: () = assert!(MACOS_SZOMB == libc::SZOMB);
+
+/// Upper bound on PID buffer capacity for Darwin `libproc` scans (4 MiB; well below `i32::MAX`).
+pub(crate) const LIBPROC_MAX_PIDS: usize = 1_048_576;
+
+/// Bounded buffer-sizing and retry policy for Darwin `proc_listpgrppids` / `proc_listallpids`.
+///
+/// Per Apple XNU `libsyscall/wrappers/libproc/libproc.c` (`xnu-12377.1.9`,
+/// `apple-oss-distributions/xnu` commit `f6217f891ac0bb64f3d375211650a4c1ff8ca1ea`), both
+/// `proc_listpgrppids` and `proc_listallpids` divide `proc_listpids(...)` (bytes) by
+/// `sizeof(int)` and therefore return a **PID count** (never a byte count), while taking
+/// `buffersize` in **bytes**. Moreover, `proc_listpids` maps kernel `__proc_info == -1` errors
+/// to return `0` (with `errno` set), and `bsd/kern/proc_info.c` silently stops filling at
+/// `min(nprocs + 20, buffersize / sizeof(int))`, so `filled >= buf.len()` indicates possible
+/// truncation and must trigger a bounded retry or fail closed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LibprocLimits {
+    pub(crate) min_cap: usize,
+    pub(crate) headroom: usize,
+    pub(crate) max_pids: usize,
+    pub(crate) max_attempts: usize,
+}
+
+impl LibprocLimits {
+    pub(crate) const fn pgrp_default() -> Self {
+        Self {
+            min_cap: 32,
+            headroom: 64,
+            max_pids: LIBPROC_MAX_PIDS,
+            max_attempts: 5,
         }
-        return ProcessGroupState::Uncertain(format!(
-            "proc_listpgrppids({pgid}) returned {bytes} while process group still present"
-        ));
     }
-    let pid_size = std::mem::size_of::<libc::pid_t>();
-    let count = usize::try_from(bytes).unwrap_or(0) / pid_size + 16;
-    let mut pids = vec![0 as libc::pid_t; count];
-    let buf_bytes = libc::c_int::try_from(pids.len() * pid_size).unwrap_or(libc::c_int::MAX);
-    // SAFETY: `pids` is writable for `buf_bytes`.
-    let filled = unsafe {
-        libc::proc_listpgrppids(pgid, pids.as_mut_ptr().cast::<libc::c_void>(), buf_bytes)
-    };
-    if filled <= 0 {
-        // SAFETY: `kill(-pgid, 0)` probes existence only.
-        let rc = unsafe { libc::kill(-pgid, 0) };
-        if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            return ProcessGroupState::Absent;
+
+    pub(crate) const fn all_default() -> Self {
+        Self {
+            min_cap: 128,
+            headroom: 64,
+            max_pids: LIBPROC_MAX_PIDS,
+            max_attempts: 5,
         }
-        return ProcessGroupState::Uncertain(format!(
-            "proc_listpgrppids({pgid}) read returned {filled}"
-        ));
     }
-    let found = (usize::try_from(filled).unwrap_or(0) / pid_size).min(pids.len());
-    let mut verified_live = 0_usize;
-    let mut saw_zombie_leader = false;
-    let info_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
-    for &pid in &pids[..found] {
-        if pid <= 0 {
-            continue;
+}
+
+/// Decoded subset of Darwin `libc::proc_bsdinfo` used for ownership and PID-reuse verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MacosBsdInfo {
+    pub(crate) pid: u32,
+    pub(crate) pgid: u32,
+    pub(crate) uid: u32,
+    pub(crate) ruid: u32,
+    pub(crate) svuid: u32,
+    pub(crate) status: u32,
+    pub(crate) start_time_usec: u64,
+}
+
+/// Failure outcome from `proc_pidinfo(PROC_PIDTBSDINFO)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MacosPidInfoError {
+    /// Process vanished concurrently (`got <= 0` and `errno == ESRCH`).
+    NotFound,
+    /// Permission failure, short read, or unexpected kernel error (must fail closed).
+    Failed(String),
+}
+
+/// Abstracted Darwin `libproc` + `kill(-pgid, 0)` operations so the exact macOS parsing, unit
+/// handling, bounded retry, zombie handling, and overflow logic runs under offline Linux tests.
+pub(crate) trait MacosProcOps {
+    /// Calls `proc_listpgrppids(pgid, buf, buffersize_bytes)` and returns `(pid_count_or_0_or_neg, errno)`.
+    fn proc_listpgrppids(&self, pgid: i32, buf: Option<&mut [i32]>) -> (i32, i32);
+
+    /// Calls `proc_listallpids(buf, buffersize_bytes)` and returns `(pid_count_or_0_or_neg, errno)`.
+    fn proc_listallpids(&self, buf: Option<&mut [i32]>) -> (i32, i32);
+
+    /// Reads `PROC_PIDTBSDINFO` for `pid`.
+    fn proc_bsdinfo(&self, pid: i32) -> Result<MacosBsdInfo, MacosPidInfoError>;
+
+    /// Probes process-group existence via `kill(-pgid, 0)`. Returns `Err(errno)` on failure.
+    fn kill_pgrp_zero(&self, pgid: i32) -> Result<(), i32>;
+}
+
+#[cfg(target_os = "macos")]
+struct DarwinLibproc;
+
+#[cfg(target_os = "macos")]
+impl MacosProcOps for DarwinLibproc {
+    fn proc_listpgrppids(&self, pgid: i32, buf: Option<&mut [i32]>) -> (i32, i32) {
+        match buf {
+            None => {
+                // SAFETY: null buffer with size 0 queries the PID count estimate from `libproc`.
+                let ret = unsafe { libc::proc_listpgrppids(pgid, ptr::null_mut(), 0) };
+                let err = if ret <= 0 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                } else {
+                    0
+                };
+                (ret, err)
+            }
+            Some(slice) => {
+                let Some(buf_bytes) = slice
+                    .len()
+                    .checked_mul(std::mem::size_of::<libc::pid_t>())
+                    .and_then(|bytes| libc::c_int::try_from(bytes).ok())
+                else {
+                    return (-1, libc::EOVERFLOW);
+                };
+                // SAFETY: `slice` holds `slice.len()` writable `pid_t` (`i32`) elements matching
+                // `buf_bytes`.
+                let ret = unsafe {
+                    libc::proc_listpgrppids(
+                        pgid,
+                        slice.as_mut_ptr().cast::<libc::c_void>(),
+                        buf_bytes,
+                    )
+                };
+                let err = if ret <= 0 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                } else {
+                    0
+                };
+                (ret, err)
+            }
         }
+    }
+
+    fn proc_listallpids(&self, buf: Option<&mut [i32]>) -> (i32, i32) {
+        match buf {
+            None => {
+                // SAFETY: null buffer with size 0 queries the PID count estimate from `libproc`.
+                let ret = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
+                let err = if ret <= 0 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                } else {
+                    0
+                };
+                (ret, err)
+            }
+            Some(slice) => {
+                let Some(buf_bytes) = slice
+                    .len()
+                    .checked_mul(std::mem::size_of::<libc::pid_t>())
+                    .and_then(|bytes| libc::c_int::try_from(bytes).ok())
+                else {
+                    return (-1, libc::EOVERFLOW);
+                };
+                // SAFETY: `slice` holds `slice.len()` writable `pid_t` (`i32`) elements matching
+                // `buf_bytes`.
+                let ret = unsafe {
+                    libc::proc_listallpids(slice.as_mut_ptr().cast::<libc::c_void>(), buf_bytes)
+                };
+                let err = if ret <= 0 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                } else {
+                    0
+                };
+                (ret, err)
+            }
+        }
+    }
+
+    fn proc_bsdinfo(&self, pid: i32) -> Result<MacosBsdInfo, MacosPidInfoError> {
+        let info_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
+            .map_err(|_| MacosPidInfoError::Failed("proc_bsdinfo size overflow".into()))?;
         let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
         // SAFETY: `info` has size `info_size` matching `PROC_PIDTBSDINFO`.
         let got = unsafe {
@@ -1621,43 +1749,224 @@ fn inspect_macos_pgid_owners(
                 info_size,
             )
         };
-        if got < info_size {
+        if got <= 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ESRCH) {
-                continue;
+                return Err(MacosPidInfoError::NotFound);
             }
-            return ProcessGroupState::Uncertain(format!(
-                "proc_pidinfo({pid}) failed or short read ({got}/{info_size}): {err}"
-            ));
+            return Err(MacosPidInfoError::Failed(format!(
+                "proc_pidinfo({pid}) failed ({got}/{info_size}): {err}"
+            )));
+        }
+        if got < info_size {
+            return Err(MacosPidInfoError::Failed(format!(
+                "proc_pidinfo({pid}) short read ({got}/{info_size})"
+            )));
         }
         // SAFETY: `proc_pidinfo` wrote a full `proc_bsdinfo` (`got >= info_size`).
         let info = unsafe { info.assume_init() };
-        if info.pbi_pgid != u32::try_from(pgid).unwrap_or(0) {
+        Ok(MacosBsdInfo {
+            pid: info.pbi_pid,
+            pgid: info.pbi_pgid,
+            uid: info.pbi_uid,
+            ruid: info.pbi_ruid,
+            svuid: info.pbi_svuid,
+            status: info.pbi_status,
+            start_time_usec: info
+                .pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(info.pbi_start_tvusec),
+        })
+    }
+
+    fn kill_pgrp_zero(&self, pgid: i32) -> Result<(), i32> {
+        // SAFETY: `kill(-pgid, 0)` probes existence only without delivering a signal.
+        let rc = unsafe { libc::kill(-pgid, 0) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+        }
+    }
+}
+
+enum ListPidsOutcome {
+    Pids(Vec<i32>),
+    EmptyOrError { retval: i32, errno: i32 },
+    Uncertain(String),
+}
+
+fn checked_pid_buffer_bytes(cap: usize) -> Option<i32> {
+    cap.checked_mul(std::mem::size_of::<i32>())
+        .and_then(|bytes| i32::try_from(bytes).ok())
+}
+
+fn list_pids_bounded(
+    op_name: &str,
+    limits: LibprocLimits,
+    mut probe: impl FnMut() -> (i32, i32),
+    mut fill: impl FnMut(&mut [i32]) -> (i32, i32),
+) -> ListPidsOutcome {
+    if limits.max_attempts == 0 || limits.max_pids == 0 {
+        return ListPidsOutcome::Uncertain(format!("{op_name} configured with zero retry/cap"));
+    }
+    let (probe_count, probe_errno) = probe();
+    if probe_count <= 0 {
+        return ListPidsOutcome::EmptyOrError {
+            retval: probe_count,
+            errno: probe_errno,
+        };
+    }
+    let Ok(probe_usize) = usize::try_from(probe_count) else {
+        return ListPidsOutcome::Uncertain(format!(
+            "{op_name} probe count {probe_count} out of usize range"
+        ));
+    };
+    if probe_usize >= limits.max_pids {
+        return ListPidsOutcome::Uncertain(format!(
+            "{op_name} probe count {probe_usize} meets or exceeds maximum safe buffer limit {}",
+            limits.max_pids
+        ));
+    }
+    let Some(with_headroom) = probe_usize.checked_add(limits.headroom) else {
+        return ListPidsOutcome::Uncertain(format!(
+            "{op_name} buffer capacity overflow (probe={probe_usize}, headroom={})",
+            limits.headroom
+        ));
+    };
+    let mut cap = with_headroom.max(limits.min_cap).min(limits.max_pids);
+    if checked_pid_buffer_bytes(cap).is_none() {
+        return ListPidsOutcome::Uncertain(format!(
+            "{op_name} initial buffer byte size overflow for {cap} PIDs"
+        ));
+    }
+
+    for attempt in 0..limits.max_attempts {
+        if checked_pid_buffer_bytes(cap).is_none() {
+            return ListPidsOutcome::Uncertain(format!(
+                "{op_name} buffer byte size overflow for {cap} PIDs"
+            ));
+        }
+        let mut pids = vec![0_i32; cap];
+        let (filled, errno) = fill(&mut pids);
+        if filled <= 0 {
+            return ListPidsOutcome::EmptyOrError {
+                retval: filled,
+                errno,
+            };
+        }
+        let Ok(found) = usize::try_from(filled) else {
+            return ListPidsOutcome::Uncertain(format!(
+                "{op_name} returned invalid PID count {filled}"
+            ));
+        };
+        if found >= pids.len() {
+            // Buffer was completely filled (or over-reported); kernel `proc_listpids` silently
+            // truncates at `buffersize / sizeof(int)`, so retry with a larger buffer up to the
+            // configured bound, or fail closed.
+            if attempt + 1 < limits.max_attempts && cap < limits.max_pids {
+                let next_cap = cap.saturating_mul(2).min(limits.max_pids);
+                if next_cap > cap && checked_pid_buffer_bytes(next_cap).is_some() {
+                    cap = next_cap;
+                    continue;
+                }
+            }
+            return ListPidsOutcome::Uncertain(format!(
+                "{op_name} buffer full/truncated ({found} >= {cap} PIDs) after {} attempt(s)",
+                attempt + 1
+            ));
+        }
+        pids.truncate(found);
+        return ListPidsOutcome::Pids(pids);
+    }
+
+    ListPidsOutcome::Uncertain(format!(
+        "{op_name} exhausted {} bounded buffer retries",
+        limits.max_attempts
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_macos_pgid_owners(
+    pgid: i32,
+    expected_uid: u32,
+    ignore_zombie_leader: Option<u32>,
+    expected_leader: Option<(u32, u64)>,
+) -> ProcessGroupState {
+    inspect_macos_pgid_owners_with(
+        &DarwinLibproc,
+        pgid,
+        expected_uid,
+        ignore_zombie_leader,
+        expected_leader,
+        LibprocLimits::pgrp_default(),
+    )
+}
+
+pub(crate) fn inspect_macos_pgid_owners_with<O: MacosProcOps>(
+    ops: &O,
+    pgid: i32,
+    expected_uid: u32,
+    ignore_zombie_leader: Option<u32>,
+    expected_leader: Option<(u32, u64)>,
+    limits: LibprocLimits,
+) -> ProcessGroupState {
+    if pgid <= 1 {
+        return ProcessGroupState::Uncertain(format!("invalid process group {pgid}"));
+    }
+    let Ok(pgid_u32) = u32::try_from(pgid) else {
+        return ProcessGroupState::Uncertain(format!("invalid process group {pgid}"));
+    };
+    let pids = match list_pids_bounded(
+        "proc_listpgrppids",
+        limits,
+        || ops.proc_listpgrppids(pgid, None),
+        |buf| ops.proc_listpgrppids(pgid, Some(buf)),
+    ) {
+        ListPidsOutcome::Pids(pids) => pids,
+        ListPidsOutcome::EmptyOrError { retval, errno } => {
+            if ops.kill_pgrp_zero(pgid) == Err(libc::ESRCH) {
+                return ProcessGroupState::Absent;
+            }
+            return ProcessGroupState::Uncertain(format!(
+                "proc_listpgrppids({pgid}) returned {retval} (errno {errno}) while process group still present"
+            ));
+        }
+        ListPidsOutcome::Uncertain(detail) => return ProcessGroupState::Uncertain(detail),
+    };
+
+    let mut verified_live = 0_usize;
+    let mut saw_zombie_leader = false;
+    for pid in pids {
+        if pid <= 0 {
             continue;
         }
-        if info.pbi_uid != expected_uid
-            || info.pbi_ruid != expected_uid
-            || info.pbi_svuid != expected_uid
-        {
+        let info = match ops.proc_bsdinfo(pid) {
+            Ok(info) => info,
+            Err(MacosPidInfoError::NotFound) => continue,
+            Err(MacosPidInfoError::Failed(detail)) => {
+                return ProcessGroupState::Uncertain(detail);
+            }
+        };
+        if info.pgid != pgid_u32 {
+            continue;
+        }
+        if info.uid != expected_uid || info.ruid != expected_uid || info.svuid != expected_uid {
             return ProcessGroupState::Uncertain(format!(
                 "pid {pid} in pgid {pgid} is owned by uid {}, expected {expected_uid}",
-                info.pbi_uid
+                info.uid
             ));
         }
         if let Some((lpid, lstart)) = expected_leader
-            && info.pbi_pid == lpid
+            && info.pid == lpid
+            && info.start_time_usec != lstart
         {
-            let observed = info
-                .pbi_start_tvsec
-                .saturating_mul(1_000_000)
-                .saturating_add(info.pbi_start_tvusec);
-            if observed != lstart {
-                return ProcessGroupState::Uncertain(format!(
-                    "leader pid {lpid} in pgid {pgid} was recycled (start_time {observed} != {lstart})"
-                ));
-            }
+            return ProcessGroupState::Uncertain(format!(
+                "leader pid {lpid} in pgid {pgid} was recycled (start_time {} != {lstart})",
+                info.start_time_usec
+            ));
         }
-        if ignore_zombie_leader == Some(info.pbi_pid) && info.pbi_status == libc::SZOMB {
+        if ignore_zombie_leader == Some(info.pid) && info.status == MACOS_SZOMB {
             saw_zombie_leader = true;
             continue;
         }
@@ -1669,9 +1978,7 @@ fn inspect_macos_pgid_owners(
     if saw_zombie_leader {
         return ProcessGroupState::Absent;
     }
-    // SAFETY: `kill(-pgid, 0)` probes existence only.
-    let rc = unsafe { libc::kill(-pgid, 0) };
-    if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+    if ops.kill_pgrp_zero(pgid) == Err(libc::ESRCH) {
         ProcessGroupState::Absent
     } else {
         ProcessGroupState::Uncertain(format!(
@@ -1681,61 +1988,59 @@ fn inspect_macos_pgid_owners(
 }
 
 #[cfg(target_os = "macos")]
-fn inspect_macos_runner_processes(expected_uid: u32) -> RunnerProcessesState {
-    // SAFETY: querying current process count with null buffer.
-    let count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
-    if count <= 0 {
-        return RunnerProcessesState::Uncertain(format!(
-            "proc_listallpids count failed ({count}): {}",
-            io::Error::last_os_error()
-        ));
-    }
-    let cap = usize::try_from(count).unwrap_or(0).saturating_add(64);
-    let mut pids = vec![0 as libc::pid_t; cap];
-    let buf_bytes = libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::pid_t>())
-        .unwrap_or(libc::c_int::MAX);
-    // SAFETY: `pids` is writable for `buf_bytes`.
-    let filled =
-        unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast::<libc::c_void>(), buf_bytes) };
-    if filled < 0 {
-        return RunnerProcessesState::Uncertain(format!(
-            "proc_listallpids read failed ({filled}): {}",
-            io::Error::last_os_error()
-        ));
-    }
-    let found = usize::try_from(filled).unwrap_or(0).min(pids.len());
-    let info_size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
-    for &pid in &pids[..found] {
+fn inspect_macos_runner_processes(
+    expected_uid: u32,
+    allowed_pgids: &[i32],
+) -> RunnerProcessesState {
+    inspect_macos_runner_processes_with(
+        &DarwinLibproc,
+        expected_uid,
+        allowed_pgids,
+        LibprocLimits::all_default(),
+    )
+}
+
+pub(crate) fn inspect_macos_runner_processes_with<O: MacosProcOps>(
+    ops: &O,
+    expected_uid: u32,
+    allowed_pgids: &[i32],
+    limits: LibprocLimits,
+) -> RunnerProcessesState {
+    let pids = match list_pids_bounded(
+        "proc_listallpids",
+        limits,
+        || ops.proc_listallpids(None),
+        |buf| ops.proc_listallpids(Some(buf)),
+    ) {
+        ListPidsOutcome::Pids(pids) => pids,
+        ListPidsOutcome::EmptyOrError { retval, errno } => {
+            // `proc_listpids` converts kernel `-1` errors to `0`, and a live host always has at
+            // least the controller process itself, so `<= 0` must always fail closed.
+            return RunnerProcessesState::Uncertain(format!(
+                "proc_listallpids returned {retval} (errno {errno})"
+            ));
+        }
+        ListPidsOutcome::Uncertain(detail) => return RunnerProcessesState::Uncertain(detail),
+    };
+
+    for pid in pids {
         if pid <= 0 {
             continue;
         }
-        let mut info = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-        // SAFETY: `info` has size `info_size` matching `PROC_PIDTBSDINFO`.
-        let got = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                info.as_mut_ptr().cast::<libc::c_void>(),
-                info_size,
-            )
-        };
-        if got < info_size {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ESRCH) {
-                continue;
+        let info = match ops.proc_bsdinfo(pid) {
+            Ok(info) => info,
+            Err(MacosPidInfoError::NotFound) => continue,
+            Err(MacosPidInfoError::Failed(detail)) => {
+                return RunnerProcessesState::Uncertain(detail);
             }
-            return RunnerProcessesState::Uncertain(format!(
-                "proc_pidinfo({pid}) failed ({got}/{info_size}): {err}"
-            ));
-        }
-        // SAFETY: `proc_pidinfo` initialized `info` (`got >= info_size`).
-        let info = unsafe { info.assume_init() };
-        if info.pbi_uid == expected_uid
-            || info.pbi_ruid == expected_uid
-            || info.pbi_svuid == expected_uid
-        {
-            return RunnerProcessesState::SomeAlive;
+        };
+        if info.uid == expected_uid || info.ruid == expected_uid || info.svuid == expected_uid {
+            let accounted = i32::try_from(info.pgid)
+                .ok()
+                .is_some_and(|pg| pg > 1 && allowed_pgids.contains(&pg));
+            if !accounted {
+                return RunnerProcessesState::SomeAlive;
+            }
         }
     }
     RunnerProcessesState::None
@@ -1831,7 +2136,10 @@ fn inspect_linux_pgid_owners(
 }
 
 #[cfg(target_os = "linux")]
-fn inspect_linux_runner_processes(expected_uid: u32) -> RunnerProcessesState {
+fn inspect_linux_runner_processes(
+    expected_uid: u32,
+    allowed_pgids: &[i32],
+) -> RunnerProcessesState {
     let Ok(entries) = fs::read_dir("/proc") else {
         return RunnerProcessesState::Uncertain("cannot read /proc".into());
     };
@@ -1843,7 +2151,8 @@ fn inspect_linux_runner_processes(expected_uid: u32) -> RunnerProcessesState {
         if !name_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let status = match fs::read_to_string(entry.path().join("status")) {
+        let proc_dir = entry.path();
+        let status = match fs::read_to_string(proc_dir.join("status")) {
             Ok(status) => status,
             Err(err)
                 if err.kind() == io::ErrorKind::NotFound
@@ -1861,7 +2170,31 @@ fn inspect_linux_runner_processes(expected_uid: u32) -> RunnerProcessesState {
             return RunnerProcessesState::Uncertain(format!("cannot parse Uid for pid {name_str}"));
         };
         if ruid == expected_uid || euid == expected_uid || suid == expected_uid {
-            return RunnerProcessesState::SomeAlive;
+            if allowed_pgids.is_empty() {
+                return RunnerProcessesState::SomeAlive;
+            }
+            let stat = match fs::read_to_string(proc_dir.join("stat")) {
+                Ok(stat) => stat,
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || err.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    return RunnerProcessesState::Uncertain(format!(
+                        "cannot read /proc/{name_str}/stat: {err}"
+                    ));
+                }
+            };
+            let Some(parsed) = parse_linux_stat(&stat) else {
+                return RunnerProcessesState::Uncertain(format!(
+                    "cannot parse /proc/{name_str}/stat"
+                ));
+            };
+            if parsed.pgrp <= 1 || !allowed_pgids.contains(&parsed.pgrp) {
+                return RunnerProcessesState::SomeAlive;
+            }
         }
     }
     RunnerProcessesState::None
