@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 
@@ -21,7 +22,7 @@ use super::types::{JobDirs, SlotId};
 /// instance (in this process or another process, regardless of `state_dir`) from running startup
 /// recovery or admitting jobs concurrently.
 pub struct HostLock {
-    _file: File,
+    file: File,
     path: PathBuf,
 }
 
@@ -29,13 +30,37 @@ impl HostLock {
     /// Wraps an already-locked open file descriptor.
     #[must_use]
     pub(crate) fn new(file: File, path: PathBuf) -> Self {
-        Self { _file: file, path }
+        Self { file, path }
     }
 
     /// Canonical path of the held lock file.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Duplicates the underlying open file description to model a concurrent `fork()` child
+    /// transiently retaining an `O_CLOEXEC` descriptor before `execve()`.
+    #[cfg(test)]
+    pub(crate) fn duplicate_fd_for_test(&self) -> io::Result<File> {
+        self.file.try_clone()
+    }
+}
+
+impl Drop for HostLock {
+    fn drop(&mut self) {
+        // Explicitly release the advisory lock on the underlying open file description before
+        // closing our descriptor. Under Unix `flock(2)`, `close(2)` only releases a lock once the
+        // last duplicated descriptor to that open file description closes (including a transient
+        // `O_CLOEXEC` descriptor inherited by a concurrent `fork()` child before `execve()`).
+        // Calling `LOCK_UN` on final owner drop ensures immediate release without weakening
+        // host-wide exclusion while `HostLock` is held.
+        //
+        // SAFETY: `self.file` is uniquely owned by this `HostLock` and remains a valid open
+        // descriptor until `File::drop` closes it immediately after this method returns.
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
     }
 }
 
