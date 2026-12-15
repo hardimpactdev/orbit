@@ -1965,6 +1965,11 @@ where
         return Err(SignError::PolicyViolation(err));
     }
 
+    let retention_mode = if storage_root.is_some() {
+        RetentionMode::Retained
+    } else {
+        RetentionMode::Ephemeral
+    };
     let fingerprint = artifact_fingerprint(&request.artifact, input_sha256.as_str(), written.bytes);
     let op_input = build_operation_input(
         &request.artifact,
@@ -1972,6 +1977,7 @@ where
         &input_sha256,
         written.bytes,
         &output_object,
+        retention_mode,
     );
 
     let op = match record_keyed_operation(
@@ -2107,14 +2113,34 @@ fn build_sign_order(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetentionMode {
+    Ephemeral,
+    Retained,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetentionSummaryState<'a> {
+    Ephemeral,
+    Pending(&'a str),
+    Retained(&'a str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedResultState {
+    Retained,
+    PendingRecovery,
+}
+
 fn build_operation_input(
     artifact: &ApprovedArtifact,
     input_object: &ObjectKey,
     input_sha256: &Sha256Hex,
     input_bytes: u64,
     output_object: &ObjectKey,
+    retention_mode: RetentionMode,
 ) -> Value {
-    match artifact {
+    let mut input = match artifact {
         ApprovedArtifact::App(release) => {
             let policy = release.policy();
             json!({
@@ -2152,14 +2178,21 @@ fn build_operation_input(
                 "output_object": output_object.as_str(),
             })
         }
+    };
+    if retention_mode == RetentionMode::Retained
+        && let Some(map) = input.as_object_mut()
+    {
+        map.insert("retained".into(), Value::Bool(true));
     }
+    input
 }
 
 fn build_operation_summary(
     artifact: &ApprovedArtifact,
-    input: &InputArchive,
+    input_sha256: &str,
+    input_bytes: u64,
     receipt: &SignReceipt,
-    retained_filename: Option<&str>,
+    state: RetentionSummaryState<'_>,
 ) -> Value {
     let mut summary = match artifact {
         ApprovedArtifact::App(release) => json!({
@@ -2167,8 +2200,8 @@ fn build_operation_summary(
             "repository": release.repository(),
             "release_version": release.release_version(),
             "source_commit": release.source_commit(),
-            "input_sha256": input.sha256.as_str(),
-            "input_bytes": input.bytes,
+            "input_sha256": input_sha256,
+            "input_bytes": input_bytes,
             "receipt": receipt,
         }),
         ApprovedArtifact::Binary(release) => {
@@ -2180,20 +2213,30 @@ fn build_operation_summary(
                 "identifier": policy.identifier(),
                 "repository": release.repository(),
                 "source_commit": release.source_commit(),
-                "input_sha256": input.sha256.as_str(),
-                "input_bytes": input.bytes,
+                "input_sha256": input_sha256,
+                "input_bytes": input_bytes,
                 "receipt": receipt,
             })
         }
     };
-    if let Some(filename) = retained_filename
-        && let Some(map) = summary.as_object_mut()
-    {
-        map.insert("retained".into(), Value::Bool(true));
-        map.insert(
-            "retained_artifact".into(),
-            Value::String(filename.to_owned()),
-        );
+    if let Some(map) = summary.as_object_mut() {
+        match state {
+            RetentionSummaryState::Ephemeral => {}
+            RetentionSummaryState::Pending(filename) => {
+                map.insert("retained_pending".into(), Value::Bool(true));
+                map.insert(
+                    "retained_artifact".into(),
+                    Value::String(filename.to_owned()),
+                );
+            }
+            RetentionSummaryState::Retained(filename) => {
+                map.insert("retained".into(), Value::Bool(true));
+                map.insert(
+                    "retained_artifact".into(),
+                    Value::String(filename.to_owned()),
+                );
+            }
+        }
     }
     summary
 }
@@ -2404,7 +2447,26 @@ async fn handle_existing_key<R: AsyncRead + Unpin>(
                 operation.id
             ),
         }),
-        Status::Failed | Status::Cancelled => Err(operation_failed(operation)),
+        Status::Failed => {
+            if let Some(root) = storage_root
+                && is_recoverable_interrupted_retained(&operation)
+            {
+                return recover_interrupted_retained(
+                    state,
+                    caller,
+                    request,
+                    existing,
+                    operation,
+                    root,
+                    sha256,
+                    bytes,
+                    transfer_timeout,
+                )
+                .await;
+            }
+            Err(operation_failed(operation))
+        }
+        Status::Cancelled => Err(operation_failed(operation)),
         Status::Succeeded => {
             let Some(root) = storage_root else {
                 return Err(artifact_not_retained_error(&request.artifact, operation));
@@ -2421,12 +2483,13 @@ async fn handle_existing_key<R: AsyncRead + Unpin>(
 
             let expected_bucket =
                 object::out_bucket(&state.subject_prefix, request.artifact.signing_node());
-            let receipt = validate_settled_retained_result(
+            let receipt = validate_retained_operation_and_result(
                 &request.artifact,
                 &operation,
                 &expected_bucket,
                 sha256.as_str(),
                 bytes,
+                ExpectedResultState::Retained,
             )?;
 
             let expected_binding = RetainedBinding {
@@ -2446,28 +2509,8 @@ async fn handle_existing_key<R: AsyncRead + Unpin>(
                 receipt: receipt.clone(),
             };
 
-            let root_owned = root.to_path_buf();
-            let (archive, paths) = match tokio::time::timeout(
-                transfer_timeout,
-                tokio::task::spawn_blocking(move || {
-                    retention::load_and_verify_retained(&root_owned, &expected_binding, format)
-                }),
-            )
-            .await
-            {
-                Ok(Ok(result)) => result?,
-                Ok(Err(err)) => {
-                    return Err(SignError::Internal(format!(
-                        "retained artifact load task failed: {err}"
-                    )));
-                }
-                Err(_) => {
-                    return Err(SignError::TimedOut(format!(
-                        "timed out loading retained signed archive after {}s",
-                        transfer_timeout.as_secs()
-                    )));
-                }
-            };
+            let (archive, paths) =
+                load_retained_bounded(root, expected_binding, format, transfer_timeout).await?;
 
             Ok((
                 SignedArtifact {
@@ -2479,6 +2522,221 @@ async fn handle_existing_key<R: AsyncRead + Unpin>(
             ))
         }
     }
+}
+
+fn is_recoverable_interrupted_retained(operation: &Operation) -> bool {
+    operation.status == Status::Failed
+        && operation.kind == action::MACOS_APP_SIGN
+        && operation.error_code.as_deref() == Some(operations::interrupt::CODE)
+        && operation.error.as_deref() == Some(operations::interrupt::ERROR)
+        && operation.input.get("retained").and_then(Value::as_bool) == Some(true)
+        && operation
+            .result
+            .as_ref()
+            .and_then(|res| res.get("retained_pending"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        && operation
+            .result
+            .as_ref()
+            .and_then(|res| res.get("retained"))
+            .is_none()
+}
+
+async fn load_retained_bounded(
+    root: &Path,
+    expected_binding: RetainedBinding,
+    format: ArchiveFormat,
+    transfer_timeout: Duration,
+) -> Result<(Vec<u8>, RetainedArtifactPaths), SignError> {
+    let root_owned = root.to_path_buf();
+    match tokio::time::timeout(
+        transfer_timeout,
+        tokio::task::spawn_blocking(move || {
+            retention::load_and_verify_retained(&root_owned, &expected_binding, format)
+        }),
+    )
+    .await
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => Err(SignError::Internal(format!(
+            "retained artifact load task failed: {err}"
+        ))),
+        Err(_) => Err(SignError::TimedOut(format!(
+            "timed out loading retained signed archive after {}s",
+            transfer_timeout.as_secs()
+        ))),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal recovery helper binds verified request, idempotency record, interrupted operation, and storage root"
+)]
+async fn recover_interrupted_retained(
+    state: &AppState,
+    caller: &Caller,
+    request: &SignArtifactRequest,
+    existing: idb::Record,
+    operation: Operation,
+    storage_root: &Path,
+    sha256: Sha256Hex,
+    bytes: u64,
+    transfer_timeout: Duration,
+) -> Result<
+    (
+        SignedArtifact,
+        Option<(RetainedOutcome, RetainedArtifactPaths)>,
+    ),
+    SignError,
+> {
+    let format = request.artifact.archive_format();
+    let expected_bucket =
+        object::out_bucket(&state.subject_prefix, request.artifact.signing_node());
+    let receipt = validate_retained_operation_and_result(
+        &request.artifact,
+        &operation,
+        &expected_bucket,
+        sha256.as_str(),
+        bytes,
+        ExpectedResultState::PendingRecovery,
+    )?;
+
+    let expected_binding = RetainedBinding {
+        schema_version: BINDING_SCHEMA_VERSION,
+        operation_id: operation.id,
+        caller_scope: caller.idempotency_scope.clone(),
+        idempotency_key: request.idempotency_key.clone(),
+        fingerprint: existing.fingerprint,
+        policy: request.artifact.policy_id().to_owned(),
+        target: request.artifact.retained_target(),
+        repository: request.artifact.repository().to_owned(),
+        release_version: request.artifact.release_version().map(str::to_owned),
+        source_commit: request.artifact.source_commit().to_owned(),
+        input_sha256: sha256.clone(),
+        input_bytes: bytes,
+        artifact_filename: format.retained_filename().to_owned(),
+        receipt: receipt.clone(),
+    };
+
+    let (archive, paths) =
+        match load_retained_bounded(storage_root, expected_binding, format, transfer_timeout).await
+        {
+            Ok(loaded) => loaded,
+            // If retained files are missing (for example, the Hub crashed after writing the pending
+            // SQLite commitment and before `persist_retained` published the directory), preserve the
+            // terminal `operation.interrupted` failure without reconciling or re-dispatching.
+            Err(SignError::TransferFailed {
+                code: error_code::OUTPUT_UNAVAILABLE,
+                ..
+            }) => return Err(operation_failed(operation)),
+            Err(err) => return Err(err),
+        };
+
+    let settled_summary = build_operation_summary(
+        &request.artifact,
+        sha256.as_str(),
+        bytes,
+        &receipt,
+        RetentionSummaryState::Retained(format.retained_filename()),
+    );
+    let reconciled =
+        reconcile_interrupted_retained_operation(operation.id, &settled_summary).await?;
+
+    Ok((
+        SignedArtifact {
+            operation: reconciled,
+            receipt,
+            archive,
+        },
+        Some((RetainedOutcome::Replayed, paths)),
+    ))
+}
+
+async fn reconcile_interrupted_retained_operation(
+    operation_id: Uuid,
+    settled_result: &Value,
+) -> Result<Operation, SignError> {
+    let settled_json = settled_result.to_string();
+    let now = db::ts(chrono::Utc::now());
+    let updated = db::transaction(async |_| {
+        let updated = db::sql(
+            "UPDATE operations
+             SET status = 'succeeded',
+                 result = ?2,
+                 error = NULL,
+                 error_code = NULL,
+                 finished_at = COALESCE(finished_at, ?3)
+             WHERE id = ?1
+               AND kind = ?4
+               AND status = 'failed'
+               AND error_code = ?5
+               AND error = ?6
+               AND result IS NOT NULL",
+        )?
+        .bind(operation_id.to_string())
+        .bind(&settled_json)
+        .bind(&now)
+        .bind(action::MACOS_APP_SIGN)
+        .bind(operations::interrupt::CODE)
+        .bind(operations::interrupt::ERROR)
+        .update()
+        .await?;
+        if updated == 1 {
+            crate::realtime::updated(crate::realtime::Record::Operation(operation_id)).await?;
+        }
+        Ok(updated)
+    })
+    .await
+    .map_err(|err| SignError::Internal(err.to_string()))?;
+
+    if updated != 1 {
+        return Err(SignError::Internal(format!(
+            "failed to reconcile interrupted macOS signing operation {operation_id} (updated={updated})"
+        )));
+    }
+    let reconciled = db::get_operation(operation_id)
+        .await
+        .map_err(|err| SignError::Internal(err.to_string()))?
+        .ok_or_else(|| SignError::Internal("reconciled signing operation is missing".into()))?;
+    if reconciled.status != Status::Succeeded {
+        return Err(SignError::Internal(format!(
+            "reconciled signing operation {operation_id} has unexpected status {:?}",
+            reconciled.status
+        )));
+    }
+    Ok(reconciled)
+}
+
+async fn record_pending_retention_commitment(
+    operation_id: Uuid,
+    pending_result: &Value,
+) -> Result<(), JobError> {
+    let payload = pending_result.to_string();
+    let updated = db::sql(
+        "UPDATE operations
+         SET result = ?2
+         WHERE id = ?1
+           AND kind = ?3
+           AND status = 'running'
+           AND result IS NULL",
+    )
+    .map_err(|err| JobError::coded("internal", err))?
+    .bind(operation_id.to_string())
+    .bind(payload)
+    .bind(action::MACOS_APP_SIGN)
+    .update()
+    .await
+    .map_err(|err| JobError::coded("internal", err))?;
+    if updated != 1 {
+        return Err(JobError::coded(
+            "internal",
+            format!(
+                "could not record pending retention commitment for running operation {operation_id}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn artifact_not_retained_error(artifact: &ApprovedArtifact, operation: Operation) -> SignError {
@@ -2505,23 +2763,155 @@ fn artifact_not_retained_error(artifact: &ApprovedArtifact, operation: Operation
     }
 }
 
-fn validate_settled_retained_result(
+fn validate_operation_input(
+    artifact: &ApprovedArtifact,
+    operation: &Operation,
+    input_sha256: &str,
+    input_bytes: u64,
+) -> Result<ObjectKey, SignError> {
+    let bad = |msg: String| SignError::TransferFailed {
+        code: error_code::BAD_RECEIPT,
+        message: msg,
+    };
+
+    if operation.kind != action::MACOS_APP_SIGN || operation.node != artifact.signing_node() {
+        return Err(bad(
+            "stored Operation kind or node does not match approved signing target".into(),
+        ));
+    }
+    let Some(inp) = operation.input.as_object() else {
+        return Err(bad("stored Operation input is not a JSON object".into()));
+    };
+    if inp.get("retained").and_then(Value::as_bool) != Some(true) {
+        return Err(bad(
+            "stored Operation input was not admitted as a retained signing run".into(),
+        ));
+    }
+    if inp.get("policy").and_then(Value::as_str) != Some(artifact.policy_id()) {
+        return Err(bad(
+            "stored Operation input policy does not match request".into()
+        ));
+    }
+    if inp.get("team_id").and_then(Value::as_str) != Some(APPROVED_TEAM_ID) {
+        return Err(bad(
+            "stored Operation input team_id does not match approved team".into(),
+        ));
+    }
+    if inp.get("repository").and_then(Value::as_str) != Some(artifact.repository()) {
+        return Err(bad(
+            "stored Operation input repository does not match request".into(),
+        ));
+    }
+    if inp.get("source_commit").and_then(Value::as_str) != Some(artifact.source_commit()) {
+        return Err(bad(
+            "stored Operation input source_commit does not match request".into(),
+        ));
+    }
+    let Some(input_obj) = inp.get("input").and_then(Value::as_object) else {
+        return Err(bad("stored Operation input.input is missing".into()));
+    };
+    if input_obj
+        .get("object")
+        .and_then(Value::as_str)
+        .and_then(ObjectKey::parse)
+        .is_none()
+    {
+        return Err(bad(
+            "stored Operation input.input.object is missing or invalid".into(),
+        ));
+    }
+    let Some(stored_sha) = input_obj.get("sha256").and_then(Value::as_str) else {
+        return Err(bad("stored Operation input.input.sha256 is missing".into()));
+    };
+    if !constant_time_eq(stored_sha.as_bytes(), input_sha256.as_bytes()) {
+        return Err(bad(
+            "stored Operation input SHA-256 does not match request".into()
+        ));
+    }
+    if input_obj.get("bytes").and_then(Value::as_u64) != Some(input_bytes) {
+        return Err(bad(
+            "stored Operation input byte length does not match request".into(),
+        ));
+    }
+
+    match artifact {
+        ApprovedArtifact::App(release) => {
+            let policy = release.policy();
+            let expected_bundle = serde_json::to_value(policy.bundle).ok();
+            let expected_helpers = serde_json::to_value(policy.helpers).ok();
+            if inp.get("bundle") != expected_bundle.as_ref()
+                || inp.get("bundle_id").and_then(Value::as_str) != Some(policy.bundle_id())
+                || inp.get("helpers") != expected_helpers.as_ref()
+                || inp.get("release_version").and_then(Value::as_str)
+                    != Some(release.release_version())
+            {
+                return Err(bad(
+                    "stored Operation input app metadata does not match request".into(),
+                ));
+            }
+        }
+        ApprovedArtifact::Binary(release) => {
+            let policy = release.policy();
+            let expected_binary = serde_json::to_value(policy.binary).ok();
+            if inp.get("binary") != expected_binary.as_ref()
+                || inp.get("binary_name").and_then(Value::as_str) != Some(policy.binary_name())
+                || inp.get("identifier").and_then(Value::as_str) != Some(policy.identifier())
+            {
+                return Err(bad(
+                    "stored Operation input binary metadata does not match request".into(),
+                ));
+            }
+        }
+    }
+
+    inp.get("output_object")
+        .and_then(Value::as_str)
+        .and_then(ObjectKey::parse)
+        .ok_or_else(|| bad("stored Operation input missing valid output_object".into()))
+}
+
+fn validate_retained_operation_and_result(
     artifact: &ApprovedArtifact,
     operation: &Operation,
     expected_out_bucket: &str,
     input_sha256: &str,
     input_bytes: u64,
+    expected_state: ExpectedResultState,
 ) -> Result<SignReceipt, SignError> {
     let bad = |msg: String| SignError::TransferFailed {
         code: error_code::BAD_RECEIPT,
         message: msg,
     };
 
+    let expected_output_object =
+        validate_operation_input(artifact, operation, input_sha256, input_bytes)?;
+
     let Some(res) = operation.result.as_ref().and_then(Value::as_object) else {
         return Err(bad(
             "settled Operation result is missing or not an object".into()
         ));
     };
+    match expected_state {
+        ExpectedResultState::Retained => {
+            if res.get("retained").and_then(Value::as_bool) != Some(true)
+                || res.get("retained_pending").is_some()
+            {
+                return Err(bad(
+                    "settled Operation result is not marked as durably retained".into(),
+                ));
+            }
+        }
+        ExpectedResultState::PendingRecovery => {
+            if res.get("retained_pending").and_then(Value::as_bool) != Some(true)
+                || res.get("retained").is_some()
+            {
+                return Err(bad(
+                    "interrupted Operation result is not a valid pending retention commitment"
+                        .into(),
+                ));
+            }
+        }
+    }
     if res.get("policy").and_then(Value::as_str) != Some(artifact.policy_id()) {
         return Err(bad("settled Operation policy does not match request".into()));
     }
@@ -2535,7 +2925,10 @@ fn validate_settled_retained_result(
             "settled Operation source_commit does not match request".into(),
         ));
     }
-    if res.get("input_sha256").and_then(Value::as_str) != Some(input_sha256) {
+    let Some(res_input_sha) = res.get("input_sha256").and_then(Value::as_str) else {
+        return Err(bad("settled Operation input_sha256 is missing".into()));
+    };
+    if !constant_time_eq(res_input_sha.as_bytes(), input_sha256.as_bytes()) {
         return Err(bad(
             "settled Operation input_sha256 does not match request".into()
         ));
@@ -2575,12 +2968,6 @@ fn validate_settled_retained_result(
         }
     }
 
-    let expected_output_object = operation
-        .input
-        .get("output_object")
-        .and_then(Value::as_str)
-        .and_then(ObjectKey::parse)
-        .ok_or_else(|| bad("settled Operation input missing valid output_object".into()))?;
     let raw_receipt = res
         .get("receipt")
         .ok_or_else(|| bad("settled Operation result missing receipt".into()))?;
@@ -2767,12 +3154,28 @@ async fn execute_signing_job(
         ));
     }
 
-    // Durably persist verified signed output, checksum, and authenticated binding BEFORE settling
-    // Operation success. Any failure here fails the Operation so the Hub never settles `succeeded`
-    // without retained bytes and never re-dispatches on retry.
-    let (archive, retained_paths, retained_filename) = if let Some(root) = retention_root {
+    // Record independently trusted durable receipt commitment in SQLite BEFORE writing retained
+    // files, then persist verified signed output, checksum, and authenticated binding BEFORE
+    // settling Operation success.
+    //
+    // - If `persist_retained` fails, returning `Err` causes `operations::conclude` to clear
+    //   `operations.result = NULL` and settle `status = 'failed'` (`macos_signing.output_failed`).
+    // - If the Hub crashes AFTER `persist_retained` and BEFORE `operations::finish` settles
+    //   `succeeded`, `operations::resume` marks the Operation `failed` (`operation.interrupted`)
+    //   while preserving this SQLite commitment so a same-input retained replay can verify the
+    //   persisted files against the Hub-trusted commitment and reconcile truthful `succeeded`.
+    let input = order_input(order);
+    let (archive, retained_paths, summary_state) = if let Some(root) = retention_root {
         let filename = format.retained_filename();
-        let input = order_input(order);
+        let pending_summary = build_operation_summary(
+            &request.artifact,
+            input.sha256.as_str(),
+            input.bytes,
+            &receipt,
+            RetentionSummaryState::Pending(filename),
+        );
+        record_pending_retention_commitment(operation_id, &pending_summary).await?;
+
         let binding = RetainedBinding {
             schema_version: BINDING_SCHEMA_VERSION,
             operation_id,
@@ -2813,16 +3216,21 @@ async fn execute_signing_job(
             )
         })?
         .map_err(|err| JobError::coded(error_code::OUTPUT_FAILED, err))?;
-        (archive, Some(paths), Some(filename))
+        (
+            archive,
+            Some(paths),
+            RetentionSummaryState::Retained(filename),
+        )
     } else {
-        (archive, None, None)
+        (archive, None, RetentionSummaryState::Ephemeral)
     };
 
     let summary = build_operation_summary(
         &request.artifact,
-        order_input(order),
+        input.sha256.as_str(),
+        input.bytes,
         &receipt,
-        retained_filename,
+        summary_state,
     );
 
     // If the caller disconnected before completion, dropping `archive` here releases the in-memory

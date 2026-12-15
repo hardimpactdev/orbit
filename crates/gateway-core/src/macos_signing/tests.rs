@@ -2289,3 +2289,432 @@ fn retained_persistence_refuses_overwriting_changed_bytes_and_allows_identical_e
         SIGNED_TAR_GZ
     );
 }
+
+#[laravel::test(app = crate::testing::testing)]
+async fn crash_after_persist_before_sqlite_success_recovers_and_reconciles_station_and_technician(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("crash-recovery-store");
+
+    let cases: Vec<(SignArtifactRequest, &[u8], &[u8], &str)> = vec![
+        (
+            sample_station_artifact_request("crash-window-station-1"),
+            UNSIGNED_ZIP,
+            SIGNED_ZIP,
+            "signed.zip",
+        ),
+        (
+            sample_technician_request("crash-window-tech-1"),
+            UNSIGNED_TAR_GZ,
+            SIGNED_TAR_GZ,
+            "signed.tar.gz",
+        ),
+    ];
+
+    for (idx, (req, unsigned, expected_signed, filename)) in cases.into_iter().enumerate() {
+        let initial = sign_artifact_retained_bytes(&s, &caller, req.clone(), unsigned, &store)
+            .await
+            .expect("initial retained signing succeeds");
+        let op_id = initial.signed.operation.id;
+        assert_eq!(agent.runs().len(), idx + 1);
+
+        // Rewind SQLite to the exact post-`persist_retained`, pre-`db::finish_operation` crash
+        // state (`status = 'running'`, `result` holds the Hub-committed `retained_pending: true`
+        // summary while the verified files are already durably on disk).
+        let mut pending = initial
+            .signed
+            .operation
+            .result
+            .clone()
+            .expect("settled result");
+        let obj = pending.as_object_mut().expect("result object");
+        obj.remove("retained");
+        obj.insert("retained_pending".into(), Value::Bool(true));
+        assert_eq!(
+            obj.get("retained_artifact").and_then(Value::as_str),
+            Some(filename)
+        );
+        db::sql(
+            "UPDATE operations
+             SET status = 'running', result = ?1, finished_at = NULL, error = NULL, error_code = NULL
+             WHERE id = ?2",
+        )
+        .expect("rewind to crash window")
+        .bind(pending.to_string())
+        .bind(op_id.to_string())
+        .update()
+        .await
+        .expect("rewind update");
+
+        // Simulate Gateway restart: `operations::resume` marks the running Operation as terminal
+        // `failed` with `operation.interrupted` while preserving the pending SQLite commitment.
+        operations::resume(&s, |_, _| None)
+            .await
+            .expect("resume marks running op interrupted");
+        let interrupted = db::get_operation(op_id)
+            .await
+            .expect("get interrupted op")
+            .expect("op exists");
+        assert_eq!(interrupted.status, Status::Failed);
+        assert_eq!(
+            interrupted.error_code.as_deref(),
+            Some(operations::interrupt::CODE)
+        );
+        assert_eq!(
+            interrupted.error.as_deref(),
+            Some(operations::interrupt::ERROR)
+        );
+
+        // Ephemeral replay on the interrupted retained key MUST NOT recover, reconcile, or
+        // weaken ephemeral behavior.
+        let ephemeral_err = sign_artifact_bytes(&s, &caller, req.clone(), unsigned)
+            .await
+            .unwrap_err();
+        assert_eq!(ephemeral_err.code(), operations::interrupt::CODE);
+        assert_eq!(
+            db::get_operation(op_id)
+                .await
+                .expect("get op")
+                .expect("exists")
+                .status,
+            Status::Failed
+        );
+
+        // Take `mini` offline to prove crash recovery never touches or re-dispatches to `mini`.
+        s.presence.forget(SIGNING_HOST);
+
+        let recovered = sign_artifact_retained_bytes(&s, &caller, req.clone(), unsigned, &store)
+            .await
+            .expect("same-input retained replay recovers and reconciles interrupted signing");
+        assert_eq!(recovered.outcome, RetainedOutcome::Replayed);
+        assert_eq!(recovered.signed.operation.id, op_id);
+        assert_eq!(recovered.signed.operation.status, Status::Succeeded);
+        assert!(recovered.signed.operation.error.is_none());
+        assert!(recovered.signed.operation.error_code.is_none());
+        assert_eq!(
+            recovered
+                .signed
+                .operation
+                .result
+                .as_ref()
+                .and_then(|r| r.get("retained")),
+            Some(&Value::Bool(true))
+        );
+        assert!(
+            recovered
+                .signed
+                .operation
+                .result
+                .as_ref()
+                .and_then(|r| r.get("retained_pending"))
+                .is_none()
+        );
+        assert_eq!(recovered.signed.receipt, initial.signed.receipt);
+        assert_eq!(recovered.signed.archive, expected_signed);
+        assert_eq!(recovered.retained, initial.retained);
+        assert_eq!(
+            agent.runs().len(),
+            idx + 1,
+            "recovery must never re-dispatch to mini"
+        );
+
+        // SQLite now truthfully reflects `succeeded`, subsequent retained replay works, and
+        // subsequent ephemeral replay returns 410 artifact_not_retained.
+        let persisted_op = db::get_operation(op_id)
+            .await
+            .expect("get reconciled op")
+            .expect("op exists");
+        assert_eq!(persisted_op.status, Status::Succeeded);
+        assert!(persisted_op.error.is_none());
+        assert!(persisted_op.error_code.is_none());
+
+        let replay_again = sign_artifact_retained_bytes(&s, &caller, req.clone(), unsigned, &store)
+            .await
+            .expect("post-reconciliation retained replay succeeds");
+        assert_eq!(replay_again.outcome, RetainedOutcome::Replayed);
+        assert_eq!(replay_again.signed.archive, expected_signed);
+
+        let ephemeral_after = sign_artifact_bytes(&s, &caller, req, unsigned)
+            .await
+            .unwrap_err();
+        assert_eq!(ephemeral_after.code(), error_code::ARTIFACT_NOT_RETAINED);
+        assert_eq!(ephemeral_after.http_status(), StatusCode::GONE);
+        assert_eq!(agent.runs().len(), idx + 1);
+
+        // Bring `mini` back online for the next target case.
+        crate::presence::test_heartbeat(SIGNING_HOST, Utc::now())
+            .await
+            .expect("restore mini heartbeat");
+    }
+}
+
+#[laravel::test(app = crate::testing::testing)]
+async fn crash_recovery_refuses_forged_bindings_restore_missing_tampered_and_ambiguous_states(
+    app: Application,
+) {
+    let agent = make_unified_agent(happy_unified_mini_handler(
+        "orbit",
+        SIGNED_ZIP,
+        SIGNED_TAR_GZ,
+    ));
+    let (s, agent) = state_with_agent(&app, agent).await;
+    register_mini(&agent, "macos", true, true).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = temp.path().join("crash-refusal-store");
+
+    let req = sample_technician_request("crash-refusal-tech-1");
+    let initial = sign_artifact_retained_bytes(&s, &caller, req.clone(), UNSIGNED_TAR_GZ, &store)
+        .await
+        .expect("initial retained signing succeeds");
+    let op_id = initial.signed.operation.id;
+    let rec = idb::find(
+        &caller.idempotency_scope,
+        action::MACOS_APP_SIGN,
+        "crash-refusal-tech-1",
+    )
+    .await
+    .expect("find idempotency")
+    .expect("idempotency exists");
+    let output_object = initial
+        .signed
+        .operation
+        .input
+        .get("output_object")
+        .and_then(Value::as_str)
+        .and_then(ObjectKey::parse)
+        .expect("output_object");
+    let orig_artifact = std::fs::read(&initial.retained.artifact).expect("read artifact");
+    let orig_checksum = std::fs::read(&initial.retained.checksum).expect("read checksum");
+    let orig_binding = std::fs::read(&initial.retained.binding).expect("read binding");
+    let mut pending_result = initial
+        .signed
+        .operation
+        .result
+        .clone()
+        .expect("settled result");
+    {
+        let obj = pending_result.as_object_mut().expect("result object");
+        obj.remove("retained");
+        obj.insert("retained_pending".into(), Value::Bool(true));
+    }
+
+    let restore_files = || {
+        let _ = std::fs::remove_dir_all(&initial.retained.directory);
+        std::fs::create_dir(&initial.retained.directory).expect("mkdir");
+        set_mode(&initial.retained.directory, 0o700);
+        std::fs::write(&initial.retained.artifact, &orig_artifact).expect("write artifact");
+        set_mode(&initial.retained.artifact, 0o600);
+        std::fs::write(&initial.retained.checksum, &orig_checksum).expect("write checksum");
+        set_mode(&initial.retained.checksum, 0o600);
+        std::fs::write(&initial.retained.binding, &orig_binding).expect("write binding");
+        set_mode(&initial.retained.binding, 0o600);
+    };
+
+    let set_interrupted_state = |result: Option<&Value>, error_code: &str, error_msg: &str| {
+        let result_str = result.map(Value::to_string);
+        let op_id_str = op_id.to_string();
+        let error_code = error_code.to_owned();
+        let error_msg = error_msg.to_owned();
+        async move {
+            db::sql(
+                "UPDATE operations
+                 SET status = 'failed', result = ?1, error_code = ?2, error = ?3
+                 WHERE id = ?4",
+            )
+            .expect("update interrupted")
+            .bind(result_str)
+            .bind(error_code)
+            .bind(error_msg)
+            .bind(op_id_str)
+            .update()
+            .await
+            .expect("apply interrupted");
+        }
+    };
+
+    // 1. Crash BEFORE Hub committed a verified receipt (`result = NULL`) with an attacker-planted
+    //    100% self-consistent forged artifact + checksum + binding.json on disk MUST FAIL CLOSED!
+    set_interrupted_state(
+        None,
+        operations::interrupt::CODE,
+        operations::interrupt::ERROR,
+    )
+    .await;
+    let forged_tar_gz = b"\x1f\x8b\x08\x00attacker-forged-unsigned-orbit-agent-payload";
+    let forged_receipt = SignReceipt::Binary(BinarySignReceipt {
+        binary: ApprovedBinary::DarwinTechnician,
+        binary_name: "orbit-agent".into(),
+        identifier: "dev.hardimpact.orbit-agent".into(),
+        team_id: TRUSTED_TEAM_ID.into(),
+        source_commit: SAMPLE_COMMIT.into(),
+        binary_sha256: sha256_hex(b"attacker-binary"),
+        binary_bytes: 15,
+        sha256: sha256_hex(forged_tar_gz),
+        bytes: forged_tar_gz.len() as u64,
+        output: OutputObjectRef {
+            bucket: object::out_bucket(&s.subject_prefix, SIGNING_HOST),
+            object: output_object,
+        },
+    });
+    let forged_binding = RetainedBinding {
+        schema_version: BINDING_SCHEMA_VERSION,
+        operation_id: op_id,
+        caller_scope: caller.idempotency_scope.clone(),
+        idempotency_key: req.idempotency_key.clone(),
+        fingerprint: rec.fingerprint.clone(),
+        policy: "darwin-technician".into(),
+        target: RetainedTarget::DarwinTechnician,
+        repository: APPROVED_REPOSITORY.into(),
+        release_version: None,
+        source_commit: SAMPLE_COMMIT.into(),
+        input_sha256: sha256_hex(UNSIGNED_TAR_GZ),
+        input_bytes: UNSIGNED_TAR_GZ.len() as u64,
+        artifact_filename: "signed.tar.gz".into(),
+        receipt: forged_receipt,
+    };
+    std::fs::remove_dir_all(&initial.retained.directory).expect("rm original");
+    retention::persist_retained(&store, &forged_binding, forged_tar_gz, ArchiveFormat::TarGz)
+        .expect("plant attacker self-consistent forged directory");
+
+    let err = sign_artifact_retained_bytes(&s, &caller, req.clone(), UNSIGNED_TAR_GZ, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), operations::interrupt::CODE);
+    assert_eq!(err.http_status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        db::get_operation(op_id).await.unwrap().unwrap().status,
+        Status::Failed
+    );
+    assert_eq!(agent.runs().len(), 1);
+
+    // 2. Even WITH a valid Hub pending SQLite commitment, attacker's self-consistent forged files
+    //    on disk fail closed with OUTPUT_MISMATCH (receipt hash differs from SQLite commitment)
+    //    and leave the Operation Failed!
+    set_interrupted_state(
+        Some(&pending_result),
+        operations::interrupt::CODE,
+        operations::interrupt::ERROR,
+    )
+    .await;
+    let err = sign_artifact_retained_bytes(&s, &caller, req.clone(), UNSIGNED_TAR_GZ, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_MISMATCH);
+    assert_eq!(
+        db::get_operation(op_id).await.unwrap().unwrap().status,
+        Status::Failed
+    );
+    assert_eq!(agent.runs().len(), 1);
+
+    // 3. Missing files on disk (crash after SQLite pending commitment, before `persist_retained`
+    //    published) preserves terminal `operation.interrupted` without reconciling or re-signing.
+    std::fs::remove_dir_all(&initial.retained.directory).expect("remove dir");
+    let err = sign_artifact_retained_bytes(&s, &caller, req.clone(), UNSIGNED_TAR_GZ, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), operations::interrupt::CODE);
+    assert_eq!(err.http_status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        db::get_operation(op_id).await.unwrap().unwrap().status,
+        Status::Failed
+    );
+    assert_eq!(agent.runs().len(), 1);
+
+    // Restore authentic files for remaining refusal checks.
+    restore_files();
+
+    // 4. Database restore interruption (`operation.interrupted_by_database_restore`) MUST NEVER
+    //    recover even when pending SQLite commitment and files exist on disk!
+    set_interrupted_state(
+        Some(&pending_result),
+        operations::interrupt::RESTORE_CODE,
+        operations::interrupt::RESTORE_CODE,
+    )
+    .await;
+    let err = sign_artifact_retained_bytes(&s, &caller, req.clone(), UNSIGNED_TAR_GZ, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), operations::interrupt::RESTORE_CODE);
+    assert_eq!(err.http_status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        db::get_operation(op_id).await.unwrap().unwrap().status,
+        Status::Failed
+    );
+
+    // 5. Agent-reported `operation.interrupted` (non-Gateway-restart message) MUST NEVER recover.
+    set_interrupted_state(
+        Some(&pending_result),
+        operations::interrupt::CODE,
+        "macos.app_sign was interrupted before completion; send a fresh signing order",
+    )
+    .await;
+    let err = sign_artifact_retained_bytes(&s, &caller, req.clone(), UNSIGNED_TAR_GZ, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), operations::interrupt::CODE);
+    assert_eq!(
+        db::get_operation(op_id).await.unwrap().unwrap().status,
+        Status::Failed
+    );
+
+    // 6. Ordinary failed operation (`macos_signing.output_failed`) MUST NEVER recover.
+    set_interrupted_state(
+        Some(&pending_result),
+        error_code::OUTPUT_FAILED,
+        "disk full",
+    )
+    .await;
+    let err = sign_artifact_retained_bytes(&s, &caller, req.clone(), UNSIGNED_TAR_GZ, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), error_code::OUTPUT_FAILED);
+    assert_eq!(
+        db::get_operation(op_id).await.unwrap().unwrap().status,
+        Status::Failed
+    );
+
+    // 7. Replaying an interrupted retained key with different input/commit conflicts (409) and
+    //    leaves the Operation untouched.
+    set_interrupted_state(
+        Some(&pending_result),
+        operations::interrupt::CODE,
+        operations::interrupt::ERROR,
+    )
+    .await;
+    let other_commit_req = SignArtifactRequest::new(
+        ApprovedBinaryRelease::new(
+            BinaryTarget::DarwinTechnician,
+            APPROVED_REPOSITORY,
+            OTHER_COMMIT,
+            sha256_hex(UNSIGNED_TAR_GZ),
+        )
+        .expect("other commit"),
+        "crash-refusal-tech-1",
+    )
+    .expect("req");
+    let err = sign_artifact_retained_bytes(&s, &caller, other_commit_req, UNSIGNED_TAR_GZ, &store)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "operation.idempotency_conflict");
+    assert_eq!(
+        db::get_operation(op_id).await.unwrap().unwrap().status,
+        Status::Failed
+    );
+    assert_eq!(
+        agent.runs().len(),
+        1,
+        "none of the refusal cases may ever re-dispatch to mini"
+    );
+}
