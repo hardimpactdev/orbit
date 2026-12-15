@@ -247,12 +247,81 @@ pub(crate) fn expand_home(path: &Path) -> PathBuf {
     }
 }
 
+/// Static environment overrides. The network gate also uses these before first launch.
+pub(crate) fn instance_env(
+    config: &CodexConfig,
+    host_has_originator: bool,
+) -> Vec<(String, String)> {
+    // `codexAppServerEnvironment`: the originator comes first, so the host or instance
+    // environment can override it.
+    let mut env_set = Vec::new();
+    if !host_has_originator {
+        env_set.push((ORIGINATOR_ENV.to_owned(), CLIENT_NAME.to_owned()));
+    }
+    env_set.extend(config.instance_env.iter().cloned());
+    if let Some(home) = &config.home_path {
+        env_set.push((
+            "CODEX_HOME".to_owned(),
+            expand_home(home).to_string_lossy().into_owned(),
+        ));
+    }
+    env_set
+}
+
+/// Resolve the login variables as a group. A refresh may replace PATH and __MISE_DIFF
+/// together while a provider is idle or while a previous command is running.
+pub(crate) fn cli_env(config: &CodexConfig, host_has_originator: bool) -> Vec<(String, String)> {
+    let overlay = conn_support::login_env::vars();
+    let host = |name: &str| {
+        overlay
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+            .or_else(|| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()))
+    };
+    env_with_login(config, host_has_originator, host)
+}
+
+pub(crate) fn env_with_login(
+    config: &CodexConfig,
+    host_has_originator: bool,
+    host: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let mut env = instance_env(config, host_has_originator);
+    for name in conn_support::login_env::NAMES {
+        let value = if name == "PATH" {
+            config.search_path(host("PATH").as_deref(), host("HOME").as_deref())
+        } else if config.instance_env.get(name).is_some() {
+            continue;
+        } else {
+            host(name)
+        };
+        if let Some(value) = value {
+            env.retain(|(key, _)| key != name);
+            env.push((name.to_owned(), value));
+        }
+    }
+    env
+}
+
 /// argv and environment for one app-server, given the launch-args variable as read from the
 /// host environment.
 pub fn launch_spec(
     config: &CodexConfig,
     launch_args_env: Option<&str>,
     host_has_originator: bool,
+) -> LaunchSpec {
+    app_server_spec(
+        config,
+        launch_args_env,
+        cli_env(config, host_has_originator),
+    )
+}
+
+pub(crate) fn app_server_spec(
+    config: &CodexConfig,
+    launch_args_env: Option<&str>,
+    env_set: Vec<(String, String)>,
 ) -> LaunchSpec {
     let launch_args = launch_args_env
         .map(str::trim)
@@ -262,33 +331,22 @@ pub fn launch_spec(
         .map(String::from)
         .into();
     args.extend(tokenize_cli_args(launch_args));
-    // `codexAppServerEnvironment`: the originator comes first, so the host or instance
-    // environment can override it.
-    let mut env_set = Vec::new();
-    if !host_has_originator {
-        env_set.push((ORIGINATOR_ENV.to_owned(), CLIENT_NAME.to_owned()));
-    }
-    env_set.extend(config.instance_env.iter().cloned());
-    if !config.managed
-        && let Some(path) = config.cli_path()
-    {
-        env_set.retain(|(name, _)| name != "PATH");
-        env_set.push(("PATH".into(), path));
-    }
-    if let Some(home) = &config.home_path {
-        env_set.push((
-            "CODEX_HOME".to_owned(),
-            expand_home(home).to_string_lossy().into_owned(),
-        ));
-    }
+    // Process applies its own login overlay. Pin absent variables too, so a refresh
+    // during scope resolution cannot mix a new mise diff with the selected PATH.
+    let mut env_remove = conn_support::login_env::SCRUBBED_SERVER_ENV
+        .map(String::from)
+        .to_vec();
+    env_remove.extend(
+        conn_support::login_env::NAMES
+            .into_iter()
+            .filter(|name| !env_set.iter().any(|(key, _)| key == name))
+            .map(String::from),
+    );
     LaunchSpec {
         program: expand_home(&config.binary),
         args,
         cwd: None,
-        env_remove: vec![
-            "CONN_LARAVEL_APP_KEY".to_owned(),
-            "CONN_LARAVEL_APP_PREVIOUS_KEYS".to_owned(),
-        ],
+        env_remove,
         env_set,
     }
 }
@@ -754,6 +812,77 @@ fn skill_mention_text(text: &str) -> String {
 mod tests {
     use super::*;
 
+    // The login overlay is process-wide. Refresh it in an isolated copy of this test.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn app_server_uses_the_login_path_at_each_spawn() {
+        use conn_support::login_env;
+
+        const CHILD: &str = "CONN_TEST_CODEX_LOGIN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "launch::tests::app_server_uses_the_login_path_at_each_spawn",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PATH", "/usr/bin:/bin")
+                .env_remove("__MISE_DIFF")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("codex-login-{}", conn_support::uuid_v4()));
+        let bin = dir.join(".local/bin");
+        let login = dir.join("login");
+        for folder in [&bin, &login] {
+            std::fs::create_dir_all(folder).unwrap();
+            conn_support::test_util::executable(
+                &folder.join("codex"),
+                r#"#!/bin/sh
+echo "$0 $PATH $__MISE_DIFF" >> "$HOME/launches"
+read -r line
+exit 1
+"#,
+            )
+            .unwrap();
+        }
+        let config = CodexConfig::default().with_instance(Some(&json!({
+            "environment":[{"name":"HOME","value":dir}]
+        })));
+        let provider = crate::CodexProvider::new("codex".into(), config);
+        let (inbox, _events) = tokio::sync::mpsc::channel(8);
+        provider.server.add_session("test", inbox);
+        login_env::apply(&[
+            ("PATH", login.display().to_string()),
+            ("__MISE_DIFF", "fresh".into()),
+        ]);
+        assert_eq!(provider.config().find_binary(), Some(login.join("codex")));
+        // The stub exits during initialize, so the next start needs a fresh process.
+        assert!(provider.server.ensure_started().await.is_err());
+        login_env::clear();
+        assert!(provider.server.ensure_started().await.is_err());
+        let launches = std::fs::read_to_string(dir.join("launches")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let login = login.display();
+        let bin = bin.display();
+        assert_eq!(
+            launches,
+            format!(
+                "{login}/codex {login}:/usr/bin:/bin:{bin} fresh\n{bin}/codex /usr/bin:/bin:{bin} \n"
+            )
+        );
+    }
+
     #[test]
     fn the_effort_override_matches_the_astra_family_only() {
         assert_eq!(default_effort_override("gpt-6-astra"), Some("medium"));
@@ -772,6 +901,28 @@ mod tests {
         ] {
             assert_eq!(default_effort_override(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn absent_path_stays_absent_and_instance_login_values_win() {
+        let config = CodexConfig::default().with_instance(Some(&json!({
+            "environment":[
+                {"name":"HOME","value":"/work"},
+                {"name":"__MISE_DIFF","value":"instance"}
+            ]
+        })));
+        let env = env_with_login(&config, false, |name| match name {
+            "__MISE_DIFF" | "JAVA_HOME" => Some("login".into()),
+            _ => None,
+        });
+        let spec = app_server_spec(&config, None, env);
+        assert!(spec.env_remove.iter().any(|key| key == "PATH"));
+        assert!(!spec.env_set.iter().any(|(key, _)| key == "PATH"));
+        assert!(
+            spec.env_set
+                .contains(&("__MISE_DIFF".into(), "instance".into()))
+        );
+        assert!(spec.env_set.contains(&("JAVA_HOME".into(), "login".into())));
     }
 
     #[test]
@@ -1093,8 +1244,12 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
         );
         assert_eq!(
             spec.env_remove,
-            ["CONN_LARAVEL_APP_KEY", "CONN_LARAVEL_APP_PREVIOUS_KEYS"],
-            "only Conn's embedded Laravel encryption keys are stripped from the host environment"
+            [
+                "CONN_LARAVEL_APP_KEY",
+                "CONN_LARAVEL_APP_PREVIOUS_KEYS",
+                "__MISE_DIFF",
+                "JAVA_HOME"
+            ]
         );
         let from_env = launch_spec(&config, Some("--disable bar"), true);
         assert_eq!(

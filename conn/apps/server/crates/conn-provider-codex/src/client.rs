@@ -192,7 +192,7 @@ struct State {
 }
 
 pub struct AppServer {
-    spec: LaunchSpec,
+    launch: Box<dyn Fn() -> LaunchSpec + Send + Sync>,
     /// The Orbit MCP network wait, run once before the first spawn.
     gate: Option<network_gate::Gate>,
     gate_done: tokio::sync::OnceCell<()>,
@@ -218,8 +218,15 @@ impl AppServer {
     }
 
     pub fn with_gate(spec: LaunchSpec, gate: Option<network_gate::Gate>) -> Arc<Self> {
+        Self::with_launcher(move || spec.clone(), gate)
+    }
+
+    pub(crate) fn with_launcher(
+        launch: impl Fn() -> LaunchSpec + Send + Sync + 'static,
+        gate: Option<network_gate::Gate>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            spec,
+            launch: Box::new(launch),
             gate,
             gate_done: tokio::sync::OnceCell::new(),
             state: Mutex::new(State::default()),
@@ -447,14 +454,16 @@ impl AppServer {
         let (tx, rx) = mpsc::channel(SESSION_INBOX);
         // One app-server serves every Codex thread: a shared scope that keeps running after a
         // tool's OOM kill (T3's `makeCodexAppServerSpawnCommand`, `shared: true`).
+        let spec = (self.launch)();
+        let program = spec.program.clone();
         let launch = conn_provider_support::agent_scope::current()
             .wrap_spec(
-                self.spec.clone(),
+                spec,
                 conn_provider_support::agent_scope::ScopeTarget::shared("codex"),
             )
             .await;
         let process = Process::spawn_scoped(&launch, MAX_LINE_BYTES, tx, None)
-            .map_err(|e| CallError::Spawn(format!("{}: {e}", self.spec.program.display())))?;
+            .map_err(|e| CallError::Spawn(format!("{}: {e}", program.display())))?;
         let generation = {
             let mut state = self.lock();
             state.generation += 1;

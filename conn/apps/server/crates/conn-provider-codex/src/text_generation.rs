@@ -185,23 +185,15 @@ fn launch_args(config: &CodexConfig) -> String {
         .unwrap_or_else(|| config.launch_args.trim().to_owned())
 }
 
-/// The environment the CLI gets on top of the server's: the originator (T3's
-/// `codexAppServerEnvironment`, unless the server's environment sets one), the instance's
-/// entries, then `CODEX_HOME` when a home is set.
+/// The version command clears its inherited environment. Give it the same
+/// originator and login search path as the listing and execution commands.
 fn env_set(config: &CodexConfig) -> Vec<(String, String)> {
-    let mut env = Vec::new();
-    if conn_support::login_env::var_os(launch::ORIGINATOR_ENV).is_none() {
-        env.push((
-            launch::ORIGINATOR_ENV.to_owned(),
-            launch::CLIENT_NAME.to_owned(),
-        ));
-    }
-    env.extend(config.instance_env.0.iter().cloned());
-    if let Some(home) = &config.home_path {
-        env.push((
-            "CODEX_HOME".to_owned(),
-            launch::expand_home(home).to_string_lossy().into_owned(),
-        ));
+    let originator = std::env::var(launch::ORIGINATOR_ENV).ok();
+    let mut env = launch::cli_env(config, originator.is_some());
+    if let Some(value) = originator
+        && config.instance_env.get(launch::ORIGINATOR_ENV).is_none()
+    {
+        env.push((launch::ORIGINATOR_ENV.to_owned(), value));
     }
     env
 }
@@ -386,8 +378,7 @@ async fn run(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .envs(conn_support::login_env::vars());
+        .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
     for (key, value) in env {
@@ -575,20 +566,19 @@ async fn run_exec(
         .then(|| service_tier(&request.model_selection))
         .flatten();
     let launch_args = launch_args(config);
-    let env = env_set(config);
     let binary = if config.binary.as_os_str().is_empty() {
         PathBuf::from("codex")
     } else {
         launch::expand_home(&config.binary)
     };
-    let enabled = enabled_mcp_servers(&binary, &launch_args, &env, &request.cwd).await;
+    let enabled = enabled_mcp_servers(&binary, &launch_args, &env_set(config), &request.cwd).await;
     let strict_config = exec_launch_args(&launch_args)
         .iter()
         .any(|arg| arg == "--strict-config");
     let strict_config_version = if strict_config {
         crate::status::cli_version(
             &binary.to_string_lossy(),
-            &env,
+            &env_set(config),
             Path::new(&request.cwd),
             MCP_LIST_TIMEOUT,
         )
@@ -613,7 +603,7 @@ async fn run_exec(
     let ran = match run(
         &binary,
         &args,
-        &env,
+        &env_set(config),
         &request.cwd,
         Some(&request.prompt),
         timeout,
@@ -677,6 +667,66 @@ fn exec_launch_args(launch_args: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn title_commands_find_codex_only_in_the_instance_home() {
+        use conn_provider::Provider;
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!("codex-title-{}", conn_support::uuid_v4()));
+        let bin = dir.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        conn_support::test_util::executable(
+            &bin.join("codex"),
+            r#"#!/bin/sh
+case "$*" in
+    --version) echo 'codex-cli 0.177.4'; step=version ;;
+    *"mcp list --json") echo '[{"name":"sample","enabled":true}]'; step=list ;;
+    exec*)
+        case "$*" in *mcp_servers.sample.enabled=false*daybreak=false*) ;; *) exit 1 ;; esac
+        while [ "$1" != --output-last-message ]; do shift; done
+        read -r prompt
+        [ "$prompt" = "name this" ] || exit 1
+        echo '{"title":"Stub title"}' > "$2"
+        step=exec ;;
+    *) exit 1 ;;
+esac
+echo "$step $PATH $CODEX_INTERNAL_ORIGINATOR_OVERRIDE" >> "$HOME/launches"
+"#,
+        )
+        .unwrap();
+        let config = CodexConfig::default().with_instance(Some(&json!({
+            "config":{"launchArgs":"--strict-config"},
+            "environment":[
+                {"name":"HOME","value":dir},
+                {"name":"PATH","value":"/missing"},
+                {"name":launch::ORIGINATOR_ENV,"value":"instance"}
+            ]
+        })));
+        let provider = crate::CodexProvider::new("codex".into(), config);
+        let title = provider
+            .generate_text(TextGenerationRequest {
+                project_cwd: None,
+                operation: "generateThreadTitle".into(),
+                cwd: dir.display().to_string(),
+                prompt: "name this".into(),
+                output_schema: r#"{"type":"object"}"#.into(),
+                model_selection: conn_contract::from_json(
+                    json!({"instanceId":"codex","model":"gpt-6-luna"}),
+                )
+                .unwrap(),
+                image_paths: Vec::new(),
+                timeout: None,
+                investigate: false,
+            })
+            .await;
+        let launches = std::fs::read_to_string(dir.join("launches")).unwrap_or_default();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(title.unwrap(), json!({"title":"Stub title"}));
+        let env = format!("/missing:{} instance", bin.display());
+        assert_eq!(launches, format!("list {env}\nversion {env}\nexec {env}\n"));
+    }
 
     #[test]
     fn exec_launch_args_drop_a_hook_enable() {

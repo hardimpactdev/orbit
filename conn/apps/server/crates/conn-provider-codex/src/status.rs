@@ -1806,11 +1806,14 @@ fn account_status(
 /// `MISE_OFFLINE=1` and the instance's home, in the server's working folder.
 fn probe_spec(input: &ProbeInput<'_>) -> LaunchSpec {
     let config = input.config;
-    let mut spec = launch::launch_spec(
+    // Use the same login snapshot as the fallback version command, even if a
+    // refresh runs between collecting the probe inputs and starting the CLI.
+    let env = launch::env_with_login(
         config,
-        config.launch_args_env().as_deref(),
         get(&input.host_env, launch::ORIGINATOR_ENV).is_some(),
+        |name| get(&input.host_env, name).map(str::to_owned),
     );
+    let mut spec = launch::app_server_spec(config, config.launch_args_env().as_deref(), env);
     spec.cwd = Some(input.cwd.to_string_lossy().into_owned());
     spec.env_set.push(("MISE_OFFLINE".into(), "1".into()));
     if let Some(home) = &config.home_path {
@@ -1966,6 +1969,31 @@ pub async fn check(input: ProbeInput<'_>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_commands_share_the_supplied_login_snapshot() {
+        let config = CodexConfig::default();
+        let input = ProbeInput {
+            instance_id: "codex",
+            config: &config,
+            settings: &StatusSettings::default(),
+            host_env: vec![
+                ("HOME".into(), "/probe".into()),
+                ("PATH".into(), "/login".into()),
+                ("__MISE_DIFF".into(), "login".into()),
+            ],
+            cwd: "/".into(),
+            checked_at: String::new(),
+        };
+        let spec = probe_spec(&input);
+        let version = process_environment(&config, &resolved_environment(&config, &input.host_env));
+        for env in [&spec.env_set, &version] {
+            assert_eq!(get(env, "PATH"), Some("/login:/probe/.local/bin"));
+            assert_eq!(get(env, "__MISE_DIFF"), Some("login"));
+            assert_eq!(get(env, "MISE_OFFLINE"), Some("1"));
+        }
+        assert!(spec.env_remove.iter().any(|key| key == "JAVA_HOME"));
+    }
 
     #[test]
     fn cli_versions() {
