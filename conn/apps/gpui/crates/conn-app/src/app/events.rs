@@ -93,11 +93,11 @@ impl ConnApp {
 
     /// Pushes the selected thread's timeline (or active draft state) into the chat view and right panel.
     pub(super) fn sync_chat(&mut self, cx: &mut Context<'_, Self>) {
+        self.prepare_history(cx);
         if self.sync_panel_owner() {
             self.save_thread_panels(cx);
         }
         self.sync_preview_host(cx);
-        self.refresh_selected_outline(cx);
         self.sync_chat_environment(cx);
         self.sync_thread_directory(cx);
         let child_approvals = self.sync_child_approvals(cx);
@@ -143,7 +143,6 @@ impl ConnApp {
         let perf_source = selected
             .filter(|_| conn_client::perf::enabled())
             .and_then(|id| self.thread_source(id));
-        let thread_connected = selected.is_some_and(|id| self.thread_connected(id));
         let outline = selected.and_then(|id| self.cached_outline(id));
         let timeline = selected.and_then(|id| self.thread(id));
         let fallback = selected.map(conn_state::ThreadState::new);
@@ -315,9 +314,6 @@ impl ConnApp {
             chat.set_linked_pull_requests(linked_pull_requests, cx);
             chat.set_goal(goal, cx);
             chat.set_outline(outline, cx);
-            if thread_connected {
-                chat.clear_offline_prompt_notice(cx);
-            }
             chat.set_child_approvals(child_approvals, cx);
             chat.set_subagent_children(subagent_children, cx);
             chat.set_branch_context(branch_context, cx);
@@ -326,6 +322,7 @@ impl ConnApp {
                 chat.set_model_selection(model_instance, model, model_options, cx);
             }
         });
+        self.restore_history(cx);
         self.sync_pending_sends(cx);
         self.sync_annotations_state(project_id.as_deref(), cx);
     }

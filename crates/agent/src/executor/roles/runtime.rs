@@ -1,14 +1,16 @@
 //! The runtime folder `/opt/<prefix>-runtime`: static PHP (with FrankenPHP) and Bun per pinned minor, and Composer,
-//! Phpactor, Node.js, Vite+ (`vp`), Claude Code and the Codex CLI shared by every Instance.
+//! Phpactor, Node.js, Vite+ (`vp`), Claude Code, Codex, Antigravity (`agy`) and Grok Unified shared by every Instance.
 //!
 //! Layout, each tool in folders named by version, with live links that flip atomically:
 //! - `php/<patch>/bin/{php,frankenphp}` and `php/<minor> -> <patch>`, for each PHP minor the node serves
 //! - `bun/<patch>/bin/{bun,bunx}` and `bun/<minor> -> <patch>`, for each Bun minor the node serves
 //! - `node/<patch>/...`, `node/<minor> -> <patch>` and `node/current -> <minor>`
 //! - `composer/<version>/composer.phar`, `phpactor/<version>/phpactor.phar`, `vp/<version>/vp`,
-//!   `claude/<version>/claude`, `codex/<version>/bin/codex` (the Codex package), each with `current`
+//!   `claude/<version>/claude`, `codex/<version>/bin/codex` (the Codex package), `agy/<version>/agy`,
+//!   `grok/<version>/grok`, each with `current`
 //! - `vite-plus/<vp-home-id>`, the read-only Vite+ home, and `vite-plus-home -> vite-plus/<vp-home-id>`
-//! - `bin/{claude,codex,composer,node,npm,npx,vp}` and, when the node serves the default Bun minor, `bin/{bun,bunx}`
+//! - `bin/{agy,claude,codex,composer,grok,node,npm,npx,vp}` and, when the node serves the default Bun minor,
+//!   `bin/{bun,bunx}`
 //! - `<view>/` (12 hex characters) holding the links the folder's earlier layout offered: `php/<minor>` for every served
 //!   PHP minor, `bin`, `composer`, `phpactor`, `node/node-v<node>-linux-x64`, `vite-plus/vp` and `vite-plus-home`; and
 //!   `current -> <view>`, so a unit or script that still names `/opt/<prefix>-runtime/current/...` keeps working.
@@ -86,9 +88,37 @@ pub fn bun_bin(root: &str, minor: &str) -> String {
     format!("{root}/bun/{minor}/bin")
 }
 
-/// `<root>/bin`: Claude Code, Codex, Composer, Node.js, npm, npx, Vite+ and the default Bun.
+/// `<root>/bin`: Antigravity (`agy`), Claude Code, Codex, Composer, Grok, Node.js, npm, npx, Vite+ and the default
+/// Bun.
 pub fn shared_bin(root: &str) -> String {
     format!("{root}/bin")
+}
+
+/// Conn provider drivers whose managed CLI executables are currently exposed under `<root>/bin/`.
+pub(crate) fn installed_agent_drivers(s: &Settings) -> Vec<&'static str> {
+    let bin = shared_bin(&root(s));
+    [
+        ("claude", "claudeAgent"),
+        ("codex", "codex"),
+        ("agy", "antigravity"),
+        ("grok", "grok"),
+    ]
+    .into_iter()
+    .filter(|(binary, _)| Path::new(&format!("{bin}/{binary}")).exists())
+    .map(|(_, driver)| driver)
+    .collect()
+}
+
+/// Whether any changed step description from an `app-dev` converge installed or relinked an agent CLI.
+pub(crate) fn agent_cli_step_changed(s: &Settings, changed_steps: &[&str]) -> bool {
+    let root = root(s);
+    changed_steps.iter().any(|step| {
+        ["claude", "codex", "agy", "grok"].iter().any(|cli| {
+            step.starts_with(&format!("runtime {cli} "))
+                || step.starts_with(&format!("link {root}/bin/{cli} -> "))
+                || step.starts_with(&format!("link {root}/{cli}/current -> "))
+        })
+    })
 }
 
 fn short_digest(parts: &[&str]) -> String {
@@ -155,6 +185,10 @@ pub struct Layout {
     pub claude: String,
     /// The Codex CLI that each development Instance's Conn Server runs.
     pub codex: String,
+    /// The Antigravity (`agy`) CLI that each development Instance's Conn Server runs.
+    pub agy: String,
+    /// The Grok Unified CLI that each development Instance's Conn Server runs.
+    pub grok: String,
     pub vp_home_id: String,
     pub view: String,
     /// The SHA-256 of every download the layout builds from, kept in the parts cache.
@@ -176,6 +210,8 @@ impl Layout {
                 pins::VP_CLI.sha256,
                 pins::CLAUDE_CODE.sha256,
                 pins::CODEX.sha256,
+                pins::AGY.sha256,
+                pins::GROK.sha256,
             ])
             .map(str::to_owned)
             .collect();
@@ -194,6 +230,8 @@ impl Layout {
             vp: pins::VITE_PLUS_VERSION.to_owned(),
             claude: pins::CLAUDE_CODE_VERSION.to_owned(),
             codex: pins::CODEX_VERSION.to_owned(),
+            agy: pins::AGY_VERSION.to_owned(),
+            grok: pins::GROK_VERSION.to_owned(),
             vp_home_id: vite_plus_home_id(),
             view: view(php.iter().map(|m| m.minor), pins::NODE_VERSION),
             cache_files,
@@ -218,6 +256,8 @@ pub fn install(s: &Settings) -> Vec<Step> {
     let vp_cli = cached(s, pins::VP_CLI.sha256);
     let claude = cached(s, pins::CLAUDE_CODE.sha256);
     let codex = cached(s, pins::CODEX.sha256);
+    let agy = cached(s, pins::AGY.sha256);
+    let grok = cached(s, pins::GROK.sha256);
     let mut steps = vec![
         Step::Packages(vec!["ca-certificates".into(), "curl".into()]),
         Step::Dir(Owned::root(root.clone(), 0o755)),
@@ -265,6 +305,20 @@ pub fn install(s: &Settings) -> Vec<Step> {
             version: pins::CODEX_VERSION.into(),
             archive: codex,
         },
+        fetch(&pins::AGY, agy.clone()),
+        Step::RuntimeAgentCli {
+            cli: AgentCli::Agy,
+            root: root.clone(),
+            version: pins::AGY_VERSION.into(),
+            archive: agy,
+        },
+        fetch(&pins::GROK, grok.clone()),
+        Step::RuntimeAgentCli {
+            cli: AgentCli::Grok,
+            root: root.clone(),
+            version: pins::GROK_VERSION.into(),
+            archive: grok,
+        },
     ];
     // Each served minor: its patch unpacked and checked, then its live link.
     let served = [
@@ -308,6 +362,8 @@ pub fn install(s: &Settings) -> Vec<Step> {
         link(format!("{root}/vp/current"), pins::VITE_PLUS_VERSION),
         link(format!("{root}/claude/current"), pins::CLAUDE_CODE_VERSION),
         link(format!("{root}/codex/current"), pins::CODEX_VERSION),
+        link(format!("{root}/agy/current"), pins::AGY_VERSION),
+        link(format!("{root}/grok/current"), pins::GROK_VERSION),
         link(
             vite_plus_home(s),
             format!("vite-plus/{}", vite_plus_home_id()),
@@ -322,6 +378,8 @@ pub fn install(s: &Settings) -> Vec<Step> {
     steps.push(link(bin("vp"), "../vite-plus-home/bin/vp"));
     steps.push(link(bin("claude"), "../claude/current/claude"));
     steps.push(link(bin("codex"), "../codex/current/bin/codex"));
+    steps.push(link(bin("agy"), "../agy/current/agy"));
+    steps.push(link(bin("grok"), "../grok/current/grok"));
     let default_bun = runtimes.bun.contains(pins::BUN_DEFAULT);
     for name in ["bun", "bunx"] {
         steps.push(if default_bun {
@@ -477,8 +535,8 @@ pub fn uninstall_cache(s: &Settings) -> Vec<Step> {
 }
 
 /// The tool folders whose entries are named by version.
-const TOOL_DIRS: [&str; 8] = [
-    "php", "bun", "node", "composer", "phpactor", "vp", "claude", "codex",
+const TOOL_DIRS: [&str; 10] = [
+    "php", "bun", "node", "composer", "phpactor", "vp", "claude", "codex", "agy", "grok",
 ];
 
 /// What running processes and containers still use in the runtime folder.
@@ -872,6 +930,8 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
         ("vp", single(&keep.vp), &none),
         ("claude", single(&keep.claude), &none),
         ("codex", single(&keep.codex), &none),
+        ("agy", single(&keep.agy), &none),
+        ("grok", single(&keep.grok), &none),
     ] {
         changed |= prune_tool(&root.join(tool), &desired, &refs.tool(tool), extra);
     }

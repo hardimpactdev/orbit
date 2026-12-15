@@ -215,7 +215,11 @@ impl ConnApp {
         thread: ThreadState,
         cx: &mut Context<'_, Self>,
     ) {
-        self.insert_local_thread(thread_id.clone(), thread);
+        if let Some(current) = self.thread_mut(&thread_id) {
+            *current = thread;
+        } else {
+            self.insert_local_thread(thread_id.clone(), thread);
+        }
         self.layout.selected_thread_id = Some(thread_id.clone());
         if let Some(shell_thread) = self.shell.find_thread(&thread_id) {
             self.layout.selected_project_id = Some(shell_thread.project_id.clone());

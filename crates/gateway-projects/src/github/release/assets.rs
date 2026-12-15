@@ -8,6 +8,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use zeroize::Zeroizing;
 
+use super::super::{PAGE_SIZE, PAGES};
 use super::{BUILDS_TAG, GitHubError, Result, Settings, token, valid_sha};
 
 const MAX_ASSET: u64 = 256 * 1024 * 1024;
@@ -75,19 +76,28 @@ impl Builds {
             return Ok(builds);
         }
         let release: Release = json(response).await?;
-        for page in 1.. {
-            let path = format!("/releases/{}/assets?per_page=100&page={page}", release.id);
+        for page in 1..=PAGES {
+            let path = format!(
+                "/releases/{}/assets?per_page={PAGE_SIZE}&page={page}",
+                release.id
+            );
             let assets: Vec<Asset> =
                 json(builds.get(&path, "application/vnd.github+json").await?).await?;
-            let more = assets.len() == 100;
+            if assets.len() > PAGE_SIZE {
+                return Err(GitHubError::Unavailable);
+            }
+            let more = assets.len() == PAGE_SIZE;
             for asset in assets.into_iter().filter(|asset| asset.state == "uploaded") {
-                builds.assets.insert(asset.name.clone(), asset);
+                if builds.assets.insert(asset.name.clone(), asset).is_some() {
+                    return Err(GitHubError::Unavailable);
+                }
             }
             if !more {
-                break;
+                return Ok(builds);
             }
         }
-        Ok(builds)
+        // A truncated listing cannot prove absence.
+        Err(GitHubError::Unavailable)
     }
 
     async fn get(&self, path: &str, accept: &'static str) -> Result<Response> {
@@ -110,13 +120,18 @@ impl Builds {
             .map_err(|_| GitHubError::Unavailable)
     }
 
-    fn pair(&self, binary: Binary, sha: &str) -> Option<(&Asset, &Asset)> {
+    fn uploaded_pair(&self, binary: Binary, sha: &str) -> Option<(&Asset, &Asset)> {
         if !valid_sha(sha) {
             return None;
         }
         let name = binary.asset(sha);
         let asset = self.assets.get(&name)?;
         let checksum = self.assets.get(&format!("{name}.sha256"))?;
+        Some((asset, checksum))
+    }
+
+    fn pair(&self, binary: Binary, sha: &str) -> Option<(&Asset, &Asset)> {
+        let (asset, checksum) = self.uploaded_pair(binary, sha)?;
         (asset.size > 0
             && asset.size <= MAX_ASSET
             && checksum.size > 0
@@ -148,9 +163,9 @@ impl Builds {
 }
 
 async fn json<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
-    let response = response
-        .error_for_status()
-        .map_err(|_| GitHubError::Unavailable)?;
+    if response.status() != StatusCode::OK {
+        return Err(GitHubError::Unavailable);
+    }
     orbit_http::read_bounded_json(response, super::super::BODY_LIMIT)
         .await
         .map_err(|_| GitHubError::Unavailable)
@@ -215,6 +230,15 @@ pub struct Download {
 impl Settings {
     async fn builds(&self, api: &str) -> Result<Builds> {
         Builds::open(self, api, token(self, api, &["contents"]).await?).await
+    }
+
+    /// Only publication is a precondition. Size, digest and contents are checked by the release job.
+    pub async fn gateway_published(&self, api: &str, sha: &str) -> Result<bool> {
+        Ok(self
+            .builds(api)
+            .await?
+            .uploaded_pair(Binary::Gateway, sha)
+            .is_some())
     }
 
     pub async fn checksum(&self, api: &str, binary: Binary, sha: &str) -> Result<Option<String>> {

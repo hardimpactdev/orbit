@@ -1108,3 +1108,5 @@ async fn wal_reader_pool_settings_and_concurrent_reads_during_write_tx() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+mod history_windows;

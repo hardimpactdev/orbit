@@ -1,5 +1,5 @@
 //! What a thread view reads beside its snapshot: images kept on the device (the engine's image
-//! table), the prompt outline and a window around a prompt, both from the server.
+//! table), and the prompt outline from the server.
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
@@ -10,7 +10,7 @@ use conn_cache::Images;
 use conn_client::Connection;
 use conn_state::ThreadState;
 
-use crate::{FfiError, FfiThreadSnapshot, types::build_thread_snapshot};
+use crate::FfiError;
 
 #[derive(Debug, uniffi::Record)]
 pub struct FfiPromptMarker {
@@ -257,22 +257,6 @@ impl OfflineReader {
             .forget(&thread, &image_version(&file)?)
             .await
             .map_err(read_error)
-    }
-
-    /// The window around one prompt, from the server.
-    pub async fn prompt_window(
-        &self,
-        thread: String,
-        id: String,
-        online: bool,
-    ) -> Result<FfiThreadSnapshot, FfiError> {
-        if !online {
-            return Err(read_error("Reconnect to read this prompt."));
-        }
-        let page = self.connection.fetch_thread_window(&thread, &id).await?;
-        let mut state = ThreadState::new(thread);
-        state.prepend_history_page(page);
-        Ok(build_thread_snapshot(&state, None, &Default::default()))
     }
 
     /// The thread's prompts, from the server.

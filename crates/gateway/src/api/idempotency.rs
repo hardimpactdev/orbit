@@ -324,6 +324,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     endpoint("POST", "/api/v1/instances/{}/rollback", "instance.rollback"),
     endpoint("POST", "/api/v1/instances/{}/sleep", "instance.sleep"),
     endpoint("POST", "/api/v1/instances/{}/wake", "instance.wake"),
+    endpoint(
+        "POST",
+        "/api/v1/instances/{}/replicas",
+        orbit_proto::action::INSTANCE_REPLICA,
+    ),
     endpoint("POST", "/api/v1/instances/{}/transfer", "instance.transfer"),
     endpoint("POST", "/api/v1/instances/{}/rename", "route.update"),
     endpoint(

@@ -1,0 +1,70 @@
+sequenceDiagram
+  %% command: gateway:release:deploy
+  %% kind: gateway.release
+  autonumber
+  participant C as Caller
+  participant G as Gateway
+  participant H as GitHub
+  participant D as Gateway records
+  participant U as Gateway updater
+  alt Manual deploy or rollback
+    C->>G: Request a full commit or retained release ID
+    alt Access denied
+      G--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required
+    else Invalid request
+      G--xC: 422 gateway.release_commit_invalid · gateway.release_id_invalid · validation.failed
+    else Accepted request already recorded for this key
+      G-->>C: 202 Existing release record
+    end
+    G->>D: Check for an active release and the serving Node
+    alt Release active, unmanaged Gateway or current target
+      G--xC: 409 gateway.release_in_progress · gateway.release_not_adopted · gateway.release_already_current
+    else Rollback lacks the previous release or requested backup
+      G--xC: 409 gateway.release_not_prepared
+    else Deploy without a staged pair or retained version
+      G->>H: Look up both uploads for this SHA on builds-main
+      alt Binary or checksum missing
+        G--xC: 409 gateway.release_not_ready
+      else Cannot establish publication
+        G--xC: 503 gateway.release_source_unavailable
+      end
+      Note over G,D: Either refusal leaves Operations, releases and pauses unchanged
+    end
+    opt Ready for admission
+      G->>D: Recheck admission guards and record the Operation and release together
+      G-->>C: 202 Queued release with Operation ID
+      Note over G,D: Pause for rollback or an older or unconfirmed manual pin
+    end
+  else Automatic check while enabled and unpaused
+    G->>D: Read serving commit, fleet pins and failed releases
+    G->>H: Read builds-main assets and main history
+    loop Follow first parents back to the current commit, root or page limit
+      Note over G: Skip missing pairs and excluded Gateway commits
+      G->>H: Check the exact SHA of each published candidate, newest first
+      Note over G: Skip unsuccessful checks and require strict descent from the previous SHA
+    end
+    alt Source read failed
+      G->>D: Record gateway.release_source_unavailable
+    else New Gateway
+      G->>D: Recheck controls, current commit and active release before admission
+    else No Gateway change or verified handover
+      G->>G: Select the Agent by the same history and check rules
+      G->>D: Verify the Agent and commit pins with fleet converge when needed
+      Note over G,D: A failed converge pauses automation
+    end
+  end
+  opt Admitted Gateway release
+    G->>G: Verify SHA-256 and back up SQLite
+    alt Preparation or journal failure
+      G->>D: Fail and pause · gateway.release_prepare_failed · gateway.release_journal_invalid
+    else Prepared
+      G->>U: Switch atomically, restart and probe health
+      alt Healthy
+        U-->>G: Verified
+        G->>D: Settle and keep the previous version
+      else Unhealthy or switch failed
+        U-->>G: Report switch back or failure
+        G->>D: Fail and pause · gateway.release_switched_back · gateway.release_swap_failed · gateway.release_rollback_failed
+      end
+    end
+  end

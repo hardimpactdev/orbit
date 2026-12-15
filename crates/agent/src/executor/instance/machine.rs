@@ -24,6 +24,15 @@ use super::{
 use crate::executor::Context;
 use crate::executor::roles::{Settings, instances};
 
+impl Source {
+    fn container(&self) -> String {
+        self.replica.as_ref().map_or_else(
+            || container_name(self.instance_id),
+            orbit_proto::replica::Verified::container,
+        )
+    }
+}
+
 /// Wait up to 60 s on the per-Instance work-tree checkout flock before failing busy.
 const LOCK_WAIT_MS: u64 = 60_000;
 
@@ -300,6 +309,17 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     p.conn.check()?;
     if let Some(a) = &p.attachments {
         a.check()?;
+    }
+    if let Some(src) = &p.source
+        && let Some(replica) = &src.replica
+    {
+        super::replica::check_copy(
+            ctx,
+            &src.snapshot,
+            replica,
+            p.nested.is_some(),
+            p.instance_id,
+        )?;
     }
     let mut m = Container::new(ctx, p.instance_id, p.instance_name, p.repository_url)?;
     m.token = p.source_token;
@@ -924,7 +944,11 @@ impl Machine for Container<'_> {
                 // The inner half first: the container's copy names the copy's own volume.
                 let inner = self.inner();
                 if let Some(inner) = &inner {
-                    inner.copy_from(src.instance_id, &src.snapshot)?;
+                    if let Some(replica) = &src.replica {
+                        inner.copy_snapshot(&replica.volume(), &src.snapshot)?;
+                    } else {
+                        inner.copy_from(src.instance_id, &src.snapshot)?;
+                    }
                 }
                 copy_seed(
                     &self.ctx.roles,
@@ -933,7 +957,7 @@ impl Machine for Container<'_> {
                     &self.name,
                     &CopyFrom {
                         project: &self.project,
-                        instance: &container_name(src.instance_id),
+                        instance: &src.container(),
                         snapshot: &src.snapshot,
                     },
                     inner.as_ref().map(|i| i.pool.as_str()),
@@ -958,7 +982,7 @@ impl Machine for Container<'_> {
         self.prepare_nested()?;
         // A copy's files and a staged default's still carry their source's ID map.
         let unshift = match (&self.source, &self.adopt) {
-            (Some(s), _) => Some((self.project.clone(), container_name(s.instance_id))),
+            (Some(s), _) => Some((self.project.clone(), s.container())),
             (None, Some(a)) => Some((a.project.clone(), a.instance.clone())),
             (None, None) => None,
         };
@@ -995,6 +1019,16 @@ impl Machine for Container<'_> {
                     },
                     self.id,
                 )?;
+                if self.source.as_ref().is_some_and(|s| s.replica.is_some()) {
+                    super::replica::prepare_feature(
+                        &self.project,
+                        &self.name,
+                        &self.ctx.roles.prefix,
+                        self.inner()
+                            .as_ref()
+                            .map(|inner| (inner.pool.as_str(), self.id)),
+                    )?;
+                }
                 own_machine_id(&self.project, &self.name)?;
                 // The seed holds its default's unit and proxy port; the copy starts with its own.
                 if let Some(conn) = &self.conn {
@@ -1002,7 +1036,9 @@ impl Machine for Container<'_> {
                 }
             }
             // A seed archive may come from another node. Each local copy gets its own model key.
-            if self.seed_archive.is_some() {
+            if self.seed_archive.is_some()
+                || self.source.as_ref().is_some_and(|s| s.replica.is_some())
+            {
                 super::rebind::rewrite(self.ctx, &self.project, &self.name, self.web.as_ref())?;
             } else if stopped {
                 super::rebind::sync_model_env(self.ctx, &self.project, &self.name)?;
@@ -1736,35 +1772,32 @@ fi
             snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
             inner.snapshot_create(name)?;
         }
-        // A seed must never let a copy reuse its default Instance's model credential.
-        let env = orbit_ai_forwarder::MODEL_ENV;
+        // A seed must never let a copy reuse its default Instance's model credentials.
         let client = orbit_incus::Local::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let saved = incus::pull_file(&self.project, &self.name, env)?;
-        if saved.is_some() {
-            let path = orbit_incus::FilePath::new(&self.project, &self.name, env)
-                .map_err(incus::incus_error)?;
-            client
-                .delete_file(path, deadline)
-                .map_err(incus::incus_error)?;
-        }
-        // Clean up any legacy credential file left in `/home/agent` before snapshotting.
-        super::rebind::remove_legacy_model_env(&client, &self.project, &self.name, deadline)?;
+        let saved = super::rebind::pull_and_delete_snapshot_secrets(
+            &client,
+            &self.project,
+            &self.name,
+            deadline,
+        )?;
         let taken = snapshot(&self.project, &self.name, name, orbit_incus::State::Present);
-        let restored = saved.map_or(Ok(()), |(body, owner)| {
-            incus::push_file(
-                &self.project,
-                &self.name,
-                env,
-                owner.uid,
-                owner.gid,
-                &owner.mode,
-                &body,
+        let restored = super::rebind::restore_snapshot_secrets(
+            &client,
+            &self.project,
+            &self.name,
+            &saved,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        match (taken, restored) {
+            (Ok(_), Ok(())) => Ok(()),
+            (Ok(_), Err(restore_err)) => Err(restore_err.into()),
+            (Err(take_err), Ok(())) => Err(take_err.into()),
+            (Err(take_err), Err(restore_err)) => Err(format!(
+                "{take_err}; restoring snapshot credentials failed too: {restore_err}"
             )
-        });
-        restored?;
-        taken?;
-        Ok(())
+            .into()),
+        }
     }
 
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError> {

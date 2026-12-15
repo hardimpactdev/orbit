@@ -70,15 +70,20 @@ pub(crate) struct InvalidCursor;
 pub(crate) struct Cursor {
     pub(crate) source_thread: String,
     pub(crate) source_item: String,
-    position: u64,
+    pub(crate) position: u64,
     pub(crate) inclusive: bool,
+    pub(crate) ordinal: Option<i64>,
 }
 
 pub(crate) fn encode_cursor(sequence: u64, row: &Value) -> String {
-    let payload = json!({
+    let mut payload = json!({
         "v": 1, "seq": sequence, "st": row["sourceThreadId"], "si": row["sourceItemId"],
         "p": row["position"],
     });
+    // A deleted boundary can still seek by its stable key. Old readers ignore this hint.
+    if let Some(ordinal) = row["item"]["ordinal"].as_i64() {
+        payload["o"] = json!(ordinal);
+    }
     conn_support::base64::url_encode(payload.to_string().as_bytes())
 }
 
@@ -107,6 +112,7 @@ pub(crate) fn decode_cursor(cursor: &str) -> Result<Cursor, InvalidCursor> {
             source_item,
             position,
             inclusive,
+            ordinal: v["o"].as_i64(),
         }),
         _ => Err(InvalidCursor),
     }
@@ -185,7 +191,7 @@ fn is_user_turn(item: &Value) -> bool {
 }
 
 /// `isConversationHistoryItem`.
-fn is_conversation_item(item: &Value) -> bool {
+pub(crate) fn is_conversation_item(item: &Value) -> bool {
     !matches!(
         item["type"].as_str(),
         Some("command_execution" | "reasoning" | "file_change" | "dynamic_tool")
@@ -308,7 +314,8 @@ pub(crate) fn renumber(rows: impl IntoIterator<Item = Value>) -> Vec<Value> {
         .collect()
 }
 
-/// `findCursorEndIndex`.
+/// `findCursorEndIndex` for the whole-history reference tests.
+#[cfg(test)]
 fn cursor_end(rows: &[Value], cursor: &Cursor) -> usize {
     if let Some(at) = rows.iter().position(|row| {
         row["sourceThreadId"] == cursor.source_thread.as_str()
@@ -369,43 +376,14 @@ fn older_policy(rows: &[Value], end: usize, through: Option<&str>) -> Policy {
     }
 }
 
-/// `missingInterruptRequests`: a page carries the interrupt requests its results need, as
-/// clients hide a result that has no request.
-fn missing_interrupt_requests(rows: &[Value], page: &[Value]) -> Vec<Value> {
-    let run_of = |row: &Value, kind: &str| {
-        (row["item"]["type"] == kind)
-            .then(|| row["item"]["runId"].as_str())
-            .flatten()
-            .map(str::to_owned)
-    };
-    let mut runs: HashSet<String> = page
-        .iter()
-        .filter_map(|row| run_of(row, "run_interrupt_result"))
-        .collect();
-    for row in page {
-        if let Some(run) = run_of(row, "run_interrupt_request") {
-            runs.remove(&run);
-        }
-    }
-    if runs.is_empty() {
-        return vec![];
-    }
-    rows.iter()
-        .filter(|row| run_of(row, "run_interrupt_request").is_some_and(|run| runs.contains(&run)))
-        .cloned()
-        .collect()
-}
-
-/// `getThreadHistoryPage` without work folding: the index rows of the page before `cursor`,
-/// the interrupt requests they need first. `conversation_only` is `view=conversation`.
+/// The store already sought to the exclusive boundary. Work remains in the timeline.
 pub(crate) fn page_rows(
     index: &[Value],
     sequence: u64,
-    cursor: &Cursor,
     through: Option<&str>,
     conversation_only: bool,
 ) -> Page {
-    let end = cursor_end(index, cursor);
+    let end = index.len();
     let policy = older_policy(index, end, through);
     let page = select_older(index, end, sequence, policy, |_| 0);
     let has_user_turns = conversation_only
@@ -422,8 +400,7 @@ pub(crate) fn page_rows(
     let bounded = select_older(&rows, rows.len(), sequence, policy, |row| {
         size_of(row, "rowBytes")
     });
-    let mut out = missing_interrupt_requests(index, &bounded.rows);
-    out.extend(bounded.rows);
+    let mut out = bounded.rows;
     if conversation_only {
         out.retain(|row| is_conversation_item(&row["item"]));
     }
@@ -437,6 +414,98 @@ pub(crate) fn page_rows(
         },
         has_more_history: bounded.has_more_history || page.has_more_history,
     }
+}
+
+/// Messages have their own 100-row page policy, including when a fork hides rows.
+pub(crate) fn messages(rows: &[Value], sequence: u64) -> Page {
+    select_older(
+        rows,
+        rows.len(),
+        sequence,
+        Policy {
+            max_user_turns: 100,
+            max_items: 100,
+            max_turn_items: 100,
+            ..PAGE_POLICY
+        },
+        |row| size_of(row, "rowBytes"),
+    )
+}
+
+/// A jump retains the legacy 24 predecessors and 75 successors. A saved item
+/// gets neighbors alternately from the two sides so large work rows cannot
+/// exhaust the budget before the anchor. Never skip a row to fit a smaller one.
+pub(crate) fn adjacent(
+    before: Vec<Value>,
+    anchor: Option<Value>,
+    after: Vec<Value>,
+    sequence: u64,
+    jump: bool,
+) -> (Page, bool) {
+    let exclusive = anchor.is_none();
+    let mut rows = std::collections::VecDeque::new();
+    let mut bytes = 0;
+    let mut turns = 0;
+    let mut raw = 0;
+    if let Some(row) = anchor {
+        bytes = size_of(&row, "rowBytes");
+        turns = usize::from(is_user_turn(&row["item"]));
+        raw = usize::from(is_turn_start(&row["item"]));
+        rows.push_back(row);
+    }
+    let mut left = before.into_iter().peekable();
+    let mut right = after.into_iter().peekable();
+    let mut left_full = false;
+    let mut right_full = false;
+    let mut predecessors = 0;
+    while rows.len() < 100 && !(left_full && right_full) {
+        let older = !left_full && (right_full || jump || predecessors * 2 < rows.len());
+        let next = if older { left.peek() } else { right.peek() };
+        let fits = next.is_some_and(|row| {
+            let item = &row["item"];
+            let count = turns + usize::from(is_user_turn(item));
+            (rows.is_empty() || bytes + size_of(row, "rowBytes") <= PAGE_POLICY.max_encoded_bytes)
+                && (!older || !jump || predecessors < 24)
+                && (older || !jump || rows.len() - predecessors < 76)
+                && (jump
+                    || (count <= OLDER_USER_TURN_LIMIT
+                        && raw < MAX_RAW_TURNS
+                        && (count > 0 || rows.len() < PAGE_POLICY.max_items)))
+        });
+        if !fits {
+            if older {
+                left_full = true;
+            } else {
+                right_full = true;
+            }
+            continue;
+        }
+        let Some(row) = (if older { left.next() } else { right.next() }) else {
+            break;
+        };
+        bytes += size_of(&row, "rowBytes");
+        turns += usize::from(is_user_turn(&row["item"]));
+        raw += usize::from(is_turn_start(&row["item"]));
+        if older {
+            rows.push_front(row);
+            predecessors += 1;
+        } else {
+            rows.push_back(row);
+        }
+    }
+    let has_more_history = left.peek().is_some() || (exclusive && !rows.is_empty());
+    let next_cursor = rows
+        .front()
+        .filter(|_| has_more_history)
+        .map(|row| encode_cursor(sequence, row));
+    (
+        Page {
+            rows: rows.into(),
+            next_cursor,
+            has_more_history,
+        },
+        right.peek().is_some(),
+    )
 }
 
 fn array(value: &Value) -> &[Value] {
@@ -498,27 +567,13 @@ pub(crate) fn select_window(
 ) -> Page {
     let policy = PAGE_POLICY;
     let thread_id = &control["thread"]["id"];
-    let dependency_reserve: usize = dependencies.iter().map(encoded_bytes).sum();
-    let latest_todo = latest_todo_list(control);
-    let mut kept = control.clone();
-    kept["plans"] = json!(
-        array(&control["plans"])
-            .iter()
-            .filter(|p| p["status"] == "active" || p["id"].as_str() == latest_todo.as_deref())
-            .collect::<Vec<_>>()
-    );
-    kept["contextHandoffs"] = json!(
-        array(&control["contextHandoffs"])
-            .iter()
-            .filter(|h| matches!(h["status"].as_str(), Some("pending" | "ready")))
-            .collect::<Vec<_>>()
-    );
+    let dependency_reserve: usize = dependencies.iter().map(|item| size_of(item, "bytes")).sum();
     // Control state cannot be paged, so the window keeps half the budget; dependency cards
     // take their reserve from that half.
     let half = (policy.max_encoded_bytes / 2).saturating_sub(dependency_reserve);
     let rest = policy
         .max_encoded_bytes
-        .saturating_sub(dependency_reserve + encoded_bytes(&kept) + 1_024);
+        .saturating_sub(dependency_reserve + encoded_bytes(control) + 1_024);
     let window_policy = Policy {
         max_encoded_bytes: half.max(rest),
         ..policy
@@ -555,33 +610,6 @@ pub(crate) fn cohort_runs(control: &Value, rows: &[Value]) -> Vec<String> {
         .filter(|id| seen.insert(*id))
         .map(str::to_owned)
         .collect()
-}
-
-/// Narrows the run records to the cohort, as T3's windowed reads do: the runs, attempts and
-/// checkpoints of cohort runs, and any attempt still at work.
-pub(crate) fn keep_cohort(control: &mut Value, cohort: &[String]) {
-    let keep = |run: &Value| {
-        run.as_str()
-            .is_some_and(|id| cohort.iter().any(|c| c == id))
-    };
-    let retain = |control: &mut Value, kind: &str, rule: &dyn Fn(&Value) -> bool| {
-        if let Some(rows) = control[kind].as_array_mut() {
-            rows.retain(|row| rule(row));
-        }
-    };
-    retain(control, "runs", &|run| keep(&run["id"]));
-    retain(control, "attempts", &|attempt| {
-        keep(&attempt["runId"])
-            || matches!(
-                attempt["status"].as_str(),
-                Some("pending" | "starting" | "running" | "waiting")
-            )
-    });
-    for kind in ["checkpoints", "checkpointScopes"] {
-        retain(control, kind, &|row| {
-            row["runId"].is_null() || keep(&row["runId"])
-        });
-    }
 }
 
 /// The message ids and run ids whose messages a bounded projection keeps
@@ -653,15 +681,8 @@ pub(crate) fn omit_local_items(projection: &mut Value) -> bool {
     }
 }
 
-/// `buildBoundedThreadProjection`, step two: the plans and handoffs the window needs, older
-/// ones without their bodies, and the window's rows.
-pub(crate) fn finish(
-    mut control: Value,
-    rows: Vec<Value>,
-    turn_items: Vec<Value>,
-    messages: Vec<Value>,
-) -> Value {
-    let latest_todo = latest_todo_list(&control);
+pub(crate) fn keep_details(control: &mut Value, turn_items: &[Value]) {
+    let latest_todo = latest_todo_list(control);
     let ids_of = |kinds: &[&str], field: &str| -> HashSet<String> {
         turn_items
             .iter()
@@ -712,6 +733,17 @@ pub(crate) fn finish(
         .collect();
     control["plans"] = json!(plans);
     control["contextHandoffs"] = json!(handoffs);
+}
+
+/// `buildBoundedThreadProjection`, step two: the plans and handoffs the window needs, older
+/// ones without their bodies, and the window's rows.
+pub(crate) fn finish(
+    mut control: Value,
+    rows: Vec<Value>,
+    turn_items: Vec<Value>,
+    messages: Vec<Value>,
+) -> Value {
+    keep_details(&mut control, &turn_items);
     control["messages"] = json!(messages);
     control["turnItems"] = json!(turn_items);
     control["visibleTurnItems"] = json!(renumber(rows));
@@ -824,7 +856,7 @@ mod tests {
         assert_eq!(window.rows.len(), 20);
         assert_eq!(ids(&window).first().map(String::as_str), Some("u6"));
         let cursor = decode_cursor(window.next_cursor.as_deref().unwrap()).unwrap();
-        let page = page_rows(&index, 7, &cursor, None, false);
+        let page = page_rows(&index[..cursor_end(&index, &cursor)], 7, None, false);
         assert_eq!(ids(&page).first().map(String::as_str), Some("u0"));
         assert_eq!(ids(&page).last().map(String::as_str), Some("a5"));
         assert!(!page.has_more_history && page.next_cursor.is_none());
@@ -850,7 +882,12 @@ mod tests {
         let mut seen = ids(&window);
         let mut cursor = window.next_cursor;
         while let Some(next) = cursor {
-            let page = page_rows(&index, 1, &decode_cursor(&next).unwrap(), None, false);
+            let page = page_rows(
+                &index[..cursor_end(&index, &decode_cursor(&next).unwrap())],
+                1,
+                None,
+                false,
+            );
             assert_eq!(page.has_more_history, page.next_cursor.is_some());
             let mut older = ids(&page);
             older.append(&mut seen);

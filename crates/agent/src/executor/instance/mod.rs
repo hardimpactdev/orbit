@@ -40,6 +40,8 @@ pub(super) mod php_bridge;
 mod phpactor;
 pub(super) mod publish;
 mod release;
+mod replica;
+pub(super) use replica::run as replicate;
 pub mod render;
 mod source;
 mod step_command;
@@ -171,6 +173,81 @@ fn sync_project_model_forwarding(ctx: &Context, project: &str) -> Result<(), Str
     Ok(())
 }
 
+/// Reconciles existing development Instances after `app-dev` converges its shared runtime: syncs any pending model
+/// forwarding files and triggers a non-disruptive targeted `server.refreshProviders` pass on running Conn Servers that
+/// were not just restarted when either agent CLI links changed or an enabled host-installed provider still reports
+/// `installed != true`. Best-effort per Instance so a single unreachable guest never fails node convergence.
+pub(crate) fn reconcile_conn_after_runtime(ctx: &Context, s: &Settings, runtime_cli_changed: bool) {
+    let available = super::roles::runtime::installed_agent_drivers(s);
+    for project in dev_projects(s) {
+        if let Err(error) =
+            reconcile_project_after_runtime(ctx, &project, &available, runtime_cli_changed)
+        {
+            tracing::warn!(%project, %error, "post-runtime Conn provider reconciliation failed");
+        }
+    }
+}
+
+fn reconcile_project_after_runtime(
+    ctx: &Context,
+    project: &str,
+    available: &[&str],
+    runtime_cli_changed: bool,
+) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Container {
+        name: String,
+    }
+
+    let list = orbit_incus::Local::default()
+        .query_optional::<Vec<Container>>(
+            &format!("/1.0/instances?project={project}&recursion=1"),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .map_err(incus::incus_error)?;
+    for container in list.into_iter().flatten() {
+        let name = &container.name;
+        let Some(id) = name
+            .strip_prefix("instance-")
+            .and_then(|id| id.parse().ok())
+        else {
+            continue;
+        };
+        let _lock = super::instance_lock::hold(id);
+        let update = (|| match incus::instance(project, name)?
+            .as_ref()
+            .map(|instance| instance.status.as_str())
+        {
+            Some("Running") => {
+                let restarted = rebind::sync_running_model_env_changed(ctx, project, name)?;
+                if !restarted
+                    && !available.is_empty()
+                    && let Err(error) = conn::refresh_providers_if_needed(
+                        project,
+                        name,
+                        id,
+                        available,
+                        runtime_cli_changed,
+                    )
+                {
+                    tracing::warn!(
+                        instance = id,
+                        %error,
+                        "Conn provider discovery refresh failed after runtime publication"
+                    );
+                }
+                Ok(())
+            }
+            Some("Stopped") => rebind::sync_model_env(ctx, project, name).map(|_| ()),
+            _ => Ok(()),
+        })();
+        if let Err(error) = update {
+            tracing::warn!(instance = id, %error, "Instance Conn reconciliation after runtime failed");
+        }
+    }
+    Ok(())
+}
+
 /// The node's bare mirror of an Instance's repository: Git fetches there, never in the container.
 fn mirror(s: &Settings, id: u64) -> String {
     format!("{}/instance-repositories/{id}.git", s.lib())
@@ -279,6 +356,7 @@ struct Environment {
 struct Source {
     instance_id: u64,
     snapshot: String,
+    replica: Option<orbit_proto::replica::Verified>,
 }
 
 /// The `store` credential line of a GitHub App token for `url`'s host, as `orbit-git` takes it.

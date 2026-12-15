@@ -143,6 +143,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::WEBSOCKET_LISTENER => {
             websocket::listener(ctx, &req.params).map_err(ActionError::from)
         }
+        action::INSTANCE_REPLICA => instance::replicate(ctx, &req.params),
         action::INSTANCE_CREATE => instance::create(ctx, &req.params),
         action::INSTANCE_DEPLOY => instance::deploy(ctx, &req.params),
         action::INSTANCE_SPLIT_WORKER_PREPARE => instance::split_worker_prepare(ctx, &req.params),

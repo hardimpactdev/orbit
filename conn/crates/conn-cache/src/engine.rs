@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::db::{self, ServerPage, ThreadIndex, ThreadWrite, Window};
+use crate::db::{self, Read, Span, ThreadIndex, ThreadWrite, Window};
 use crate::rows::{self, Change, OWN};
 
 /// How long the database task gathers writes before it commits them, unless a read comes.
@@ -89,7 +89,7 @@ enum Job {
     Shell(Box<ShellState>),
     Read {
         thread: String,
-        before: Option<f64>,
+        read: Read,
         reply: oneshot::Sender<Option<Window>>,
     },
     /// Resolves after all writes, reads, and shell saves queued before it complete.
@@ -100,13 +100,8 @@ struct Held {
     state: ThreadState,
     /// The lowest timeline place in memory; rows below it stay on the device.
     floor: Option<f64>,
-    more_local: bool,
-    older: Option<String>,
     /// Where its first rows came from, for the `sync.open_drawn` line.
     source: &'static str,
-    /// Changes when a fresh window replaces the rows, so an older page asked for before is
-    /// not put on top of the new window.
-    generation: u64,
 }
 
 struct BufferedItem {
@@ -115,7 +110,47 @@ struct BufferedItem {
     own_row: Option<(String, Option<f64>)>,
 }
 
-/// A window on its way from the device, for [`Engine::finish_open`] or [`Engine::finish_older`].
+struct PageRead {
+    ticket: u64,
+    read: Read,
+    sequence: Option<i64>,
+    // The device read follows every earlier write. Keep only timeline
+    // changes since enqueue, as controls still reduce while reading history.
+    updates: Option<Vec<(String, Item)>>,
+}
+
+impl PageRead {
+    fn observe(&mut self, item: &Item, own_row: Option<&(String, Option<f64>)>) {
+        let Some(updates) = &mut self.updates else {
+            return;
+        };
+        let id = if let Some((id, _)) = own_row {
+            // A full row supersedes every earlier edit or delta for this id.
+            updates.retain(|(previous, _)| previous != id);
+            id.as_str()
+        } else if let Item::Event2(event) = item
+            && (event.event.r#type.ends_with(".delta")
+                || event.event.r#type.ends_with(".completed"))
+            && let Some(Some(payload)) = &event.event.payload
+            && let Some(id) = payload
+                .get("id")
+                .or_else(|| payload.get("itemId"))
+                .and_then(Value::as_str)
+        {
+            id
+        } else {
+            return;
+        };
+        if updates.len() == 3 * db::MAX_ROWS {
+            // Never graft a partial replay onto an old tail.
+            self.updates = None;
+        } else {
+            updates.push((id.to_owned(), item.clone()));
+        }
+    }
+}
+
+/// A device or server page. Pass the result to the matching engine completion method.
 pub type Pending = oneshot::Receiver<Option<Window>>;
 
 type Committed = std::sync::Arc<std::sync::Mutex<HashMap<String, i64>>>;
@@ -131,7 +166,7 @@ pub struct Engine {
     held: HashMap<String, Held>,
     /// Stream items for threads whose window is being read, applied once it arrives, each
     /// carrying its snapshot floor and own timeline row identity/ordinal for floor filtering.
-    loading: HashMap<String, Vec<BufferedItem>>,
+    loading: HashMap<String, (u64, Vec<BufferedItem>)>,
     open: Vec<String>,
     /// Closed threads still in memory, newest first.
     recent: VecDeque<String>,
@@ -156,12 +191,12 @@ pub struct Engine {
     committed: Committed,
     /// Threads whose stream sent something this client cannot read: their cursor stays put.
     stale: HashSet<String>,
-    /// Threads whose rows a rollback hid: they wait for a fresh window.
+    /// Threads whose cached timeline is no longer reliable, awaiting a fresh window.
     resetting: HashSet<String>,
     /// Threads (re)subscribed whose `synchronized` has not come yet.
     catching_up: HashSet<String>,
-    /// Older pages on their way, by thread, with the window generation they were asked for.
-    older_in_flight: HashMap<String, u64>,
+    /// Only the request holding this ticket can complete or clear a page load.
+    in_flight: HashMap<String, PageRead>,
     /// The thread list saved on the device, until the app takes it to draw before the server
     /// answers.
     saved_shell: Option<ShellState>,
@@ -255,7 +290,7 @@ impl Engine {
             stale: HashSet::new(),
             resetting: HashSet::new(),
             catching_up: HashSet::new(),
-            older_in_flight: HashMap::new(),
+            in_flight: HashMap::new(),
             next_generation: 1,
             runtime: tokio::runtime::Handle::current(),
             perf: Perf::default(),
@@ -408,7 +443,9 @@ impl Engine {
                         let floor = self.index.get(thread).and_then(|ix| ix.floor);
                         let below = row.kind == OWN
                             && floor.is_some_and(|floor| row.ord.is_some_and(|ord| ord < floor));
-                        if !below {
+                        if below {
+                            write.edits.insert(row.id.clone(), row);
+                        } else {
                             write.put(row);
                         }
                     }
@@ -424,6 +461,7 @@ impl Engine {
             Item::Event2(event) => write.seq = Some(event.sequence),
         }
         if let Item::Snapshot(_) = &item {
+            self.in_flight.remove(thread);
             // A fresh window replaces everything: nothing hidden or unread is left.
             self.resetting.remove(thread);
             self.stale.remove(thread);
@@ -456,7 +494,10 @@ impl Engine {
         if synchronized && conn_client::perf::enabled() {
             self.note_synchronized(thread, caught_up);
         }
-        if let Some(buffer) = self.loading.get_mut(thread) {
+        if let Some((_, buffer)) = self.loading.get_mut(thread) {
+            if matches!(item, Item::Snapshot(_)) {
+                buffer.clear();
+            }
             buffer.push(BufferedItem {
                 item,
                 snapshot_floor,
@@ -464,15 +505,14 @@ impl Engine {
             });
             return false;
         }
+        if let Some(page) = self.in_flight.get_mut(thread) {
+            page.observe(&item, own_row.as_ref());
+        }
         let Some(held) = self.held.get_mut(thread) else {
             return false;
         };
-        if let Item::Snapshot(snapshot) = &item {
-            held.generation = self.next_generation;
-            self.next_generation += 1;
+        if matches!(item, Item::Snapshot(_)) {
             held.floor = snapshot_floor;
-            held.more_local = false;
-            held.older = snapshot.history_cursor.clone().flatten();
         }
         // An update of a row below the window stays on the device; drawing it at the end
         // would put an old row under the newest.
@@ -518,9 +558,10 @@ impl Engine {
         }
     }
 
-    /// A run of the thread was rolled back: the server now hides rows the device holds. Keep
-    /// the cursor where it is and ask for a fresh window, which replaces them.
+    /// After a rollback or a gap we cannot bridge, keep the cursor where it
+    /// is and request a fresh window from the subscription.
     fn reset(&mut self, thread: &str) {
+        self.cancel_page(thread);
         self.stale.insert(thread.to_owned());
         if !self.resetting.insert(thread.to_owned()) {
             return;
@@ -618,15 +659,30 @@ impl Engine {
         if self.loading.contains_key(id) {
             return None;
         }
-        self.loading.insert(id.to_owned(), vec![]);
-        Some(self.read(id, None))
+        let ticket = self.next_generation;
+        self.next_generation += 1;
+        self.loading.insert(id.to_owned(), (ticket, vec![]));
+        let device = self.read(id, None);
+        let (reply, rx) = oneshot::channel();
+        self.runtime.spawn(async move {
+            let window = device.await.ok().flatten().map(|mut w| {
+                w.request = ticket;
+                w
+            });
+            let _ = reply.send(window);
+        });
+        Some(rx)
     }
 
     fn read(&self, id: &str, before: Option<f64>) -> Pending {
+        self.read_page(id, before.map_or(Read::Open, Read::Before))
+    }
+
+    fn read_page(&self, id: &str, read: Read) -> Pending {
         let (reply, rx) = oneshot::channel();
         let _ = self.jobs.send(Job::Read {
             thread: id.to_owned(),
-            before,
+            read,
             reply,
         });
         rx
@@ -635,7 +691,15 @@ impl Engine {
     /// The window [`Self::open_thread`] asked for. A thread the device does not hold yet waits
     /// for its first snapshot. Returns whether the thread is now in memory.
     pub fn finish_open(&mut self, id: &str, window: Option<Window>) -> bool {
-        let Some(buffer) = self.loading.remove(id) else {
+        if let Some(window) = &window
+            && self
+                .loading
+                .get(id)
+                .is_some_and(|(ticket, _)| window.request != *ticket)
+        {
+            return false;
+        }
+        let Some((_, buffer)) = self.loading.remove(id) else {
             return self.held.contains_key(id);
         };
         let mut held = match window {
@@ -643,19 +707,13 @@ impl Engine {
             None => Held {
                 state: ThreadState::new(id),
                 floor: None,
-                more_local: false,
-                older: None,
                 source: "server",
-                generation: 0,
             },
         };
-        held.generation = self.next_generation;
-        self.next_generation += 1;
+
         for buffered in buffer {
-            if let Item::Snapshot(snapshot) = &buffered.item {
+            if matches!(buffered.item, Item::Snapshot(_)) {
                 held.floor = buffered.snapshot_floor;
-                held.more_local = false;
-                held.older = snapshot.history_cursor.clone().flatten();
             }
             // An update of a row below the window stays on the device; drawing it at the end
             // would put an old row under the newest.
@@ -684,6 +742,7 @@ impl Engine {
     /// outside the live background set leaves its stream now; a thread outside the kept set
     /// also drops its device rows once it leaves memory.
     pub fn close_thread(&mut self, id: &str) {
+        self.cancel_page(id);
         self.open.retain(|open| open != id);
         if !self.is_live_kept(id) {
             self.unsubscribe_only(id);
@@ -752,64 +811,205 @@ impl Engine {
         self.live_kept.as_ref().is_none_or(|live| live.contains(id))
     }
 
-    /// Asks for older rows of an open thread: from the device while it holds them, else one
-    /// server page, fetched outside the database task and shown without being stored. `None`
-    /// when nothing older exists or a read is on its way.
+    /// Pins a visible timeline row during live updates. Clear when following the tail.
+    pub fn set_history_anchor(&mut self, id: &str, item_id: Option<&str>) {
+        if let Some(held) = self.held.get_mut(id) {
+            held.state.set_history_anchor(item_id);
+        }
+    }
+
+    /// Requests one older page from the device, then the server on a miss.
     pub fn older(&mut self, id: &str) -> Option<Pending> {
-        let held = self.held.get_mut(id)?;
-        if !(held.more_local || held.older.is_some()) || self.older_in_flight.contains_key(id) {
+        let held = self.held.get(id)?;
+        if !held.state.has_more_history {
             return None;
         }
-        self.older_in_flight.insert(id.to_owned(), held.generation);
-        held.state.loading_earlier = true;
-        let (floor, local, cursor) = (held.floor, held.more_local, held.older.clone());
-        let device = local.then(|| self.read(id, Some(floor.unwrap_or(f64::MAX))));
+        let read = held.state.older_item_id().map_or_else(
+            || Read::Before(held.floor.unwrap_or(f64::MAX)),
+            |edge| Read::Older(edge.to_owned()),
+        );
+        self.start_page(id, read)
+    }
+
+    /// Requests one page exclusively after the current window.
+    pub fn newer(&mut self, id: &str) -> Option<Pending> {
+        let state = self.thread(id)?;
+        if !state.has_newer_history {
+            return None;
+        }
+        self.start_page(id, Read::Newer(state.newer_item_id()?.to_owned()))
+    }
+
+    /// Requests a window containing a visible item, without walking intervening pages.
+    pub fn seek(&mut self, id: &str, item_id: &str) -> Option<Pending> {
+        self.start_page(id, Read::Around(item_id.to_owned()))
+    }
+
+    /// Returns to the bounded live tail, including changes while reading history.
+    pub fn latest(&mut self, id: &str) -> Option<Pending> {
+        self.start_page(id, Read::Latest)
+    }
+
+    fn start_page(&mut self, id: &str, read: Read) -> Option<Pending> {
+        if self.in_flight.contains_key(id) || self.resetting.contains(id) {
+            return None;
+        }
+        let held = self.held.get_mut(id)?;
+        held.state.loading_earlier = !matches!(read, Read::Newer(_));
+        held.state.loading_newer = !matches!(read, Read::Older(_) | Read::Before(_));
+        let cursor = held.state.history_cursor.clone();
+        let ticket = self.next_generation;
+        self.next_generation += 1;
+        self.in_flight.insert(
+            id.to_owned(),
+            PageRead {
+                ticket,
+                read: read.clone(),
+                sequence: held.state.sequence,
+                updates: Some(Vec::new()),
+            },
+        );
+        let device = self.read_page(id, read.clone());
         let (reply, rx) = oneshot::channel();
-        let (connection, thread) = (self.connection.clone(), id.to_owned());
+        let (connection, thread, jobs) =
+            (self.connection.clone(), id.to_owned(), self.jobs.clone());
+        let (pool, env) = (self.pool.clone(), self.env.clone());
         self.runtime.spawn(async move {
-            if let Some(device) = device
-                && let Ok(Some(window)) = device.await
-                && !window.timeline.is_empty()
-            {
-                let _ = reply.send(Some(window));
-                return;
-            }
-            let window = match cursor {
-                Some(cursor) => server_page(&connection, &thread, &cursor, floor).await,
-                None => None,
-            };
-            let _ = reply.send(window);
+            let device = device.await.ok().flatten();
+            let window =
+                match load_page(&connection, &pool, &env, &thread, &read, device, cursor).await {
+                    Ok(window) => window,
+                    Err(error) if conn_client::is_invalid_history_cursor(&error) => {
+                        let (reply, rx) = oneshot::channel();
+                        let _ = jobs.send(Job::Read {
+                            thread,
+                            read: Read::Latest,
+                            reply,
+                        });
+                        rx.await.ok().flatten()
+                    }
+                    Err(_) => None,
+                };
+            let _ = reply.send(Some(tagged(window, ticket)));
         });
         Some(rx)
     }
 
-    /// The window [`Self::older`] asked for. Returns how many rows were added on top. A page
-    /// asked for before a fresh window replaced the rows is dropped.
-    pub fn finish_older(&mut self, id: &str, window: Option<Window>) -> usize {
-        let asked = self.older_in_flight.remove(id);
-        let Some(held) = self.held.get_mut(id) else {
-            return 0;
-        };
-        held.state.loading_earlier = false;
-        let Some(window) = window.filter(|_| asked == Some(held.generation)) else {
-            return 0;
-        };
-        let first = match &window.page {
-            Some(server) => server.floor,
-            None => window.timeline.first().and_then(|row| row.ord),
-        };
-        if let Some(first) = first {
-            held.floor = Some(held.floor.map_or(first, |floor| floor.min(first)));
+    fn cancel_page(&mut self, id: &str) -> Option<PageRead> {
+        if let Some(held) = self.held.get_mut(id) {
+            held.state.loading_earlier = false;
+            held.state.loading_newer = false;
         }
-        held.more_local = window.more_local;
-        held.older = window.older.clone();
-        match history_page(id, window) {
-            Ok(page) => held.state.prepend_history_page(page),
-            Err(_) => {
-                held.state.loading_earlier = false;
-                0
+        self.in_flight.remove(id)
+    }
+
+    /// Applies a matching older reply. A failed read is retryable at the same edge.
+    pub fn finish_older(&mut self, id: &str, window: Option<Window>) -> usize {
+        self.finish_page(id, window, |r| {
+            matches!(r, Read::Older(_) | Read::Before(_))
+        })
+        .unwrap_or(0)
+    }
+
+    /// Applies a matching newer reply, returning the number of rows advanced.
+    pub fn finish_newer(&mut self, id: &str, window: Option<Window>) -> usize {
+        self.finish_page(id, window, |r| matches!(r, Read::Newer(_)))
+            .unwrap_or(0)
+    }
+
+    /// Completes a seek or return to latest. Invalid anchors fall back to the
+    /// cached tail. Transport failures preserve the previous window for retry.
+    pub fn finish_seek(&mut self, id: &str, window: Option<Window>) -> bool {
+        self.finish_page(id, window, |r| matches!(r, Read::Around(_) | Read::Latest))
+            .is_some()
+    }
+
+    fn finish_page(
+        &mut self,
+        id: &str,
+        window: Option<Window>,
+        accepts: impl FnOnce(&Read) -> bool,
+    ) -> Option<usize> {
+        let flight = self.in_flight.get(id)?;
+        if !accepts(&flight.read) || window.as_ref().is_some_and(|w| w.request != flight.ticket) {
+            return None;
+        }
+        let PageRead {
+            read,
+            sequence,
+            updates,
+            ..
+        } = self.cancel_page(id)?;
+        let mut window = window.filter(|w| w.page.is_some() || !w.record.is_null())?;
+        let latest = window.latest;
+        let incomplete = window.incomplete;
+        let server = window.page.is_some();
+        let store = window.store.take();
+        let (page, controls) = history_page(id, window).ok()?;
+        let held = self.held.get_mut(id)?;
+        if !latest
+            && match &read {
+                Read::Older(edge) => held.state.older_item_id() != Some(edge.as_str()),
+                Read::Newer(edge) => held.state.newer_item_id() != Some(edge.as_str()),
+                _ => false,
+            }
+        {
+            return None;
+        }
+        let extends_tail = latest || !matches!(read, Read::Older(_) | Read::Before(_));
+        let snapshot = page.snapshot_sequence;
+        // A device cursor is a resume token. It can be frozen even while
+        // new rows commit. Only an HTTP reply can predate the request.
+        if extends_tail
+            && page.has_newer != Some(true)
+            && (incomplete
+                || updates.is_none()
+                || (server && sequence.is_some_and(|seq| seq > snapshot)))
+        {
+            self.reset(id);
+            return None;
+        }
+        if let Some(write) = store {
+            let _ = self.jobs.send(Job::Write(id.to_owned(), write));
+        }
+        held.state.restore_history_controls(
+            &controls.runs,
+            &controls.checkpoints,
+            &controls.messages,
+        );
+        let mut updates = updates.unwrap_or_default();
+        if !latest && matches!(read, Read::Newer(_)) && !updates.is_empty() {
+            // The retained half of an append has already reduced these
+            // edits. Reapplying a text delta there would duplicate it.
+            let drawn: HashSet<_> = held.state.entries.iter().map(|entry| entry.id()).collect();
+            updates.retain(|(id, _)| !drawn.contains(id.as_str()));
+        }
+        let wire_count = page.items.len();
+        let added = match read {
+            Read::Older(_) | Read::Before(_) if !latest => held.state.prepend_history_page(page),
+            Read::Newer(_) if !latest => held.state.append_history_page(page),
+            _ => held.state.replace_history_page(page),
+        };
+        // A page with a gap still filters tail inserts via outside_window.
+        // On reaching the end, replay before accepting more live events.
+        if extends_tail {
+            for (_, update) in updates {
+                let seq = match &update {
+                    Item::Event(event) => event.sequence,
+                    Item::Event2(event) => event.sequence,
+                    _ => continue,
+                };
+                if !server || seq > snapshot {
+                    held.state.apply(update);
+                }
             }
         }
+        // After navigation the reducer filters edits by the ordinals of its
+        // retained entries. The old snapshot floor may now be above them.
+        held.floor = None;
+        // A page made entirely of filtered wire rows still advances the
+        // edge. Consumers distinguish progress from a retryable failure.
+        Some(if added == 0 { wire_count } else { added })
     }
 
     /// The thread list saved on the device at the last launch, to draw at once (not
@@ -999,7 +1199,7 @@ impl Engine {
         self.resetting.remove(id);
         self.stale.remove(id);
         self.loading.remove(id);
-        self.older_in_flight.remove(id);
+        self.in_flight.remove(id);
         self.perf.current_on_load.remove(id);
         self.perf.synchronized.remove(id);
         if let Some(kept) = &mut self.kept {
@@ -1036,7 +1236,7 @@ impl Engine {
         self.catching_up.remove(id);
         self.resetting.remove(id);
         self.stale.remove(id);
-        self.older_in_flight.remove(id);
+        self.in_flight.remove(id);
         self.perf.current_on_load.remove(id);
         self.perf.synchronized.remove(id);
         self.index.remove(id);
@@ -1157,25 +1357,43 @@ fn saved_shell(bytes: &[u8], env: &str) -> Option<ShellState> {
     Some(shell)
 }
 
-/// An older page as the thread reducer takes it: a server page as sent, or the device rows
-/// moved into one.
+#[derive(Default)]
+struct HistoryControls {
+    runs: Vec<conn_contract::OrchestrationV2Run>,
+    checkpoints: Vec<conn_contract::OrchestrationV2Checkpoint>,
+    messages: Vec<conn_contract::OrchestrationV2ConversationMessage>,
+}
+
+/// A server or device page and the cached controls for its visible rows.
 fn history_page(
     id: &str,
     window: Window,
-) -> Result<OrchestrationV2ThreadHistoryPage, serde_json::Error> {
+) -> Result<(OrchestrationV2ThreadHistoryPage, HistoryControls), serde_json::Error> {
+    let mut controls = HistoryControls::default();
     let more = window.more_local || window.older.is_some();
-    if let Some(ServerPage { mut page, .. }) = window.page {
-        page.has_more_history = more;
-        return Ok(page);
+    let mut subagents = Vec::new();
+    for row in window.control {
+        match row.kind.as_str() {
+            "runs" => controls.runs.push(from_json(row.body)?),
+            "checkpoints" => controls.checkpoints.push(from_json(row.body)?),
+            "messages" => controls.messages.push(from_json(row.body)?),
+            "subagents" => subagents.push(row.body),
+            _ => {}
+        }
+    }
+    if let Some(page) = window.page {
+        return Ok((page, controls));
     }
     let mut page = Map::new();
     page.insert("snapshotSequence".into(), json!(window.cursor.unwrap_or(0)));
     page.insert("items".into(), rows::visible_rows(id, window.timeline));
     page.insert("nextCursor".into(), json!(window.older));
     page.insert("hasMoreHistory".into(), json!(more));
-    let subagents = window.control.into_iter().map(|row| row.body).collect();
+    if window.newer {
+        page.insert("hasNewer".into(), json!(true));
+    }
     page.insert("subagents".into(), Value::Array(subagents));
-    from_json(Value::Object(page))
+    Ok((from_json(Value::Object(page))?, controls))
 }
 
 fn held_from(id: &str, window: Window) -> Held {
@@ -1193,6 +1411,7 @@ fn held_from(id: &str, window: Window) -> Held {
     snapshot.insert("snapshotSequence".into(), json!(window.cursor.unwrap_or(0)));
     snapshot.insert("projection".into(), projection);
     snapshot.insert("hasMoreHistory".into(), json!(more));
+    snapshot.insert("historyCursor".into(), json!(window.older));
     let snapshot = Value::Object(snapshot);
     // The snapshot struct itself, not the item union, whose `Deserialize` copies the whole
     // window into a second DOM first (`conn_client`'s `decode_thread_stream_item`).
@@ -1208,10 +1427,7 @@ fn held_from(id: &str, window: Window) -> Held {
     Held {
         state,
         floor,
-        more_local: window.more_local,
-        older: window.older,
         source,
-        generation: 0,
     }
 }
 
@@ -1319,11 +1535,14 @@ async fn run(
         if !reads.is_empty() {
             read_turns += 1;
         }
-        for (thread, before, reply) in reads.drain(..) {
-            let window = db::read_window(&pool, &env, &thread, before, true)
+        for (thread, read, reply) in reads.drain(..) {
+            let mut window = db::read_page(&pool, &env, &thread, &read, true)
                 .await
                 .ok()
                 .flatten();
+            if let Some(window) = &mut window {
+                window.incomplete = frozen.contains(&thread);
+            }
             let _ = reply.send(window);
         }
         // Flushes taken from here on may follow jobs this turn has not done yet.
@@ -1359,7 +1578,7 @@ async fn run(
     }
 }
 
-type Reads = Vec<(String, Option<f64>, oneshot::Sender<Option<Window>>)>;
+type Reads = Vec<(String, Read, oneshot::Sender<Option<Window>>)>;
 type Flushes = Vec<oneshot::Sender<()>>;
 
 fn take(
@@ -1378,29 +1597,100 @@ fn take(
         },
         Job::Read {
             thread,
-            before,
+            read,
             reply,
-        } => reads.push((thread, before, reply)),
+        } => reads.push((thread, read, reply)),
         Job::Shell(list) => *shell = Some(list),
         Job::Flush(reply) => flushes.push(reply),
     }
 }
 
-/// One older server page as a window below `floor`, drawn as sent: its oldest row's place is
-/// where [`rows::timeline_rows`] would put it.
-async fn server_page(
+/// Tag misses too. A delayed offline failure must not clear a newer request
+/// for the same thread after it has closed and reopened.
+fn tagged(window: Option<Window>, ticket: u64) -> Window {
+    let mut window = window.unwrap_or_default();
+    window.request = ticket;
+    window
+}
+
+async fn load_page(
     connection: &Connection,
+    pool: &SqlitePool,
+    env: &str,
     thread: &str,
-    cursor: &str,
-    floor: Option<f64>,
-) -> Option<Window> {
-    match connection.fetch_thread_history_page(thread, cursor).await {
-        Ok(page) => Some(server_window(thread, page, floor)),
-        Err(e) => {
-            eprintln!("conn-cache: older page of {thread}: {e}");
-            None
-        }
+    read: &Read,
+    device: Option<Window>,
+    cursor: Option<String>,
+) -> Result<Option<Window>, conn_client::ClientError> {
+    if device.as_ref().is_some_and(|w| {
+        !w.timeline.is_empty() || w.latest || (matches!(read, Read::Newer(_)) && !w.newer)
+    }) {
+        return Ok(device);
     }
+    let boundary = device.as_ref().and_then(|w| w.boundary);
+    let page = match read {
+        Read::Open | Read::Latest => return Ok(None),
+        Read::Around(id) => connection.fetch_thread_history_around(thread, id).await?,
+        Read::Newer(id) => connection.fetch_thread_history_after(thread, id).await?,
+        Read::Older(_) | Read::Before(_) => {
+            if let Some(cursor) = device.and_then(|w| w.older).or(cursor) {
+                connection
+                    .fetch_thread_history_page(thread, &cursor)
+                    .await?
+            } else if let Read::Older(edge) = read {
+                connection.fetch_thread_history_before(thread, edge).await?
+            } else {
+                return Ok(None);
+            }
+        }
+    };
+    let mut window = server_window(thread, page, boundary);
+    if let Some(span) = window.store.as_ref().and_then(|write| write.spans.first()) {
+        window.control = db::read_controls(pool, env, thread, read, true, &span.rows)
+            .await
+            .unwrap_or_default();
+    }
+    // Inherited positions are relative to the *following* device row. A
+    // disconnected fork seek or a forward page has no such coordinate.
+    // Never let its synthetic positions overlap the cached tail.
+    if (!matches!(read, Read::Older(_) | Read::Before(_)) || boundary.is_none())
+        && window.store.as_ref().is_some_and(|write| {
+            write
+                .spans
+                .iter()
+                .flat_map(|span| &span.rows)
+                .any(|row| row.kind == rows::SHOWN)
+        })
+    {
+        window.store = None;
+    }
+    Ok(Some(window))
+}
+
+/// A history fetch never advances the stream's resume sequence. Only a
+/// successfully applied reply can extend the reader's stored range.
+fn page_write(
+    thread: &str,
+    page: &OrchestrationV2ThreadHistoryPage,
+    boundary: Option<f64>,
+) -> Option<ThreadWrite> {
+    let Value::Array(items) = serde_json::to_value(&page.items).ok()? else {
+        return None;
+    };
+    let mut timeline = rows::timeline_rows(thread, items, boundary.unwrap_or(0.0));
+    let lo = timeline.first()?.ord?;
+    let hi = timeline.last()?.ord?;
+    for sub in page.subagents.iter().flatten() {
+        timeline.push(rows::row("subagents", serde_json::to_value(sub).ok()?));
+    }
+    let mut write = ThreadWrite::default();
+    write.spans.push(Span {
+        rows: timeline,
+        lo: boundary.map_or(lo, |edge| edge.min(lo)),
+        hi: boundary.map_or(hi, |edge| edge.max(hi)),
+        older: page.next_cursor.clone(),
+    });
+    Some(write)
 }
 
 fn server_window(
@@ -1409,17 +1699,15 @@ fn server_window(
     floor: Option<f64>,
 ) -> Window {
     Window {
-        older: page.next_cursor.clone(),
-        page: Some(ServerPage {
-            floor: rows::page_floor(thread, &page, floor.unwrap_or(0.0)),
-            page,
-        }),
+        store: page_write(thread, &page, floor),
+        page: Some(page),
         ..Window::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod history;
     use super::*;
 
     fn stream(name: &str) -> Vec<Value> {
@@ -1602,6 +1890,7 @@ mod tests {
             .unwrap_or("")
             .to_owned();
         let mut engine = engine(&path, Settings::default()).await;
+        open(&mut engine, &thread).await;
         engine.handle(
             &thread,
             from_json(items[0].clone()).unwrap_or_else(|e| panic!("{e}")),
@@ -1638,6 +1927,20 @@ mod tests {
             cursor(index),
             items[0]["snapshotSequence"].as_i64(),
             "frozen"
+        );
+        let reply = engine.latest(&thread).expect("latest").await.expect("read");
+        assert!(!engine.finish_seek(&thread, reply));
+        assert!(
+            engine.resetting.contains(&thread),
+            "request a fresh snapshot after a lost write"
+        );
+        assert!(
+            engine
+                .thread(&thread)
+                .expect("held")
+                .entries
+                .iter()
+                .any(|entry| entry.id() == "boom")
         );
         let mut fresh = items[0].clone();
         fresh["snapshotSequence"] = json!(9_000_002);
@@ -1681,16 +1984,17 @@ mod tests {
         let pending = engine
             .older(&thread)
             .unwrap_or_else(|| panic!("older rows on the device"));
+        // Hold the original result across the reset. A reset that wins the
+        // race with the SQLite read can legitimately remove its anchor.
+        let window = pending.await.ok().flatten();
+        assert!(
+            window.as_ref().is_some_and(|w| !w.timeline.is_empty()),
+            "the page itself arrived"
+        );
         let mut fresh = items[0].clone();
         fresh["snapshotSequence"] = json!(9_100_000);
         engine.handle(&thread, from_json(fresh).unwrap_or_else(|e| panic!("{e}")));
         let before = engine.thread(&thread).map_or(0, |s| s.entries.len());
-        let window = pending.await.ok().flatten();
-        assert!(
-            window.is_some_and(|w| !w.timeline.is_empty()),
-            "the page itself arrived"
-        );
-        let window = engine.read(&thread, Some(2_000_100.0)).await.ok().flatten();
         assert_eq!(engine.finish_older(&thread, window), 0, "dropped");
         assert_eq!(
             engine.thread(&thread).map_or(0, |s| s.entries.len()),
@@ -2118,7 +2422,12 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{e}"));
         let mut batch = HashMap::new();
-        batch.insert("t".to_owned(), long_thread(60, 3, 16));
+        let mut write = long_thread(60, 3, 16);
+        write.put(rows::row(
+            "messages",
+            json!({"id":"outside", "runId":"r59", "text":"not on this page"}),
+        ));
+        batch.insert("t".to_owned(), write);
         db::commit(&pool, "env", batch)
             .await
             .unwrap_or_else(|e| panic!("{e}"));
@@ -2176,7 +2485,14 @@ mod tests {
             now.iter().any(|(k, _)| k == "providerTurns"),
             "attempt rows"
         );
-        assert!(!now.iter().any(|(_, id)| id == "loose"), "out of scope");
+        assert!(
+            !now.iter().any(|(_, id)| id == "loose" || id == "outside"),
+            "out of scope"
+        );
+        assert!(
+            now.iter().filter(|(kind, _)| kind == "runs").count() <= runs.len() + 1,
+            "only visible and live runs"
+        );
         assert_eq!(now, before);
     }
 
@@ -2802,7 +3118,12 @@ mod tests {
             let timeline = rows::timeline_rows(&thread, rows_of_page, 10.0);
             let server = server_window(&thread, page.clone(), Some(10.0));
             assert_eq!(
-                server.page.as_ref().and_then(|server| server.floor),
+                server.store.as_ref().and_then(|write| write
+                    .spans
+                    .iter()
+                    .flat_map(|span| &span.rows)
+                    .filter_map(|row| row.ord)
+                    .reduce(f64::min)),
                 timeline.first().and_then(|row| row.ord),
                 "{leading}: the same floor"
             );
@@ -2811,8 +3132,8 @@ mod tests {
                 older: Some("older".into()),
                 ..Window::default()
             };
-            let from_rows = history_page(&thread, device).unwrap_or_else(|e| panic!("{e}"));
-            let as_sent = history_page(&thread, server).unwrap_or_else(|e| panic!("{e}"));
+            let (from_rows, _) = history_page(&thread, device).unwrap_or_else(|e| panic!("{e}"));
+            let (as_sent, _) = history_page(&thread, server).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(as_sent, page, "{leading}: drawn as sent");
             assert_eq!(
                 from_rows, as_sent,
@@ -2842,7 +3163,7 @@ mod tests {
                     let (reply, rx) = oneshot::channel();
                     let read = Job::Read {
                         thread: "t".into(),
-                        before: None,
+                        read: Read::Latest,
                         reply,
                     };
                     if jobs.send(read).is_err() || rx.await.is_err() {

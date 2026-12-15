@@ -80,7 +80,7 @@ On an `app-dev` node, a Project's first Instance must be its **`default`** Insta
 
 1. Orbit creates the container from the stock image, checks out the default branch through the node's repository mirror, writes `.env`, runs the Project's setup steps, installs and starts FrankenPHP and matching development [Processes](/concepts/processes), and publishes its `.orbit` [Route](/concepts/routes).
 2. Orbit then snapshots the `default` container as **`seed-<commit>`**.
-3. Every additional development Instance of the Project copies that seed snapshot on the `default` Instance's node, checks out its branch, merges its own `.env`, installs its own Process records, and publishes its own Route.
+3. Every additional development Instance of the Project copies that seed snapshot on the default's node or from a [ready replica](/api/instance/replica-list) on a selected node in the same Cluster, checks out its branch, merges its own `.env`, installs its own Process records, and publishes its own Route.
 
 A development default can opt into [automatic deployment](/api/instance/auto-deploy-enable) when its branch advances. Each deployment refreshes the default's seed for new copies. Existing copies keep their own checkouts.
 

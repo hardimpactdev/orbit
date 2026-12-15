@@ -281,6 +281,23 @@ mod tests {
                 Proof::IngressTlsRouting
             ]
         );
+        for cli in ["claude-code", "codex", "agy", "grok"] {
+            let pkg = recipe
+                .packages
+                .get(cli)
+                .unwrap_or_else(|| panic!("Core YAML must pin {cli}"));
+            assert!(pkg.version.is_some(), "{cli} needs a pinned version");
+            assert!(!pkg.artifacts.is_empty(), "{cli} needs a pinned artifact");
+            assert_eq!(
+                recipe
+                    .proofs_for([cli])
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                [Proof::NodeConvergence, Proof::Doctor, Proof::AgentExecution,],
+                "{cli} proofs"
+            );
+        }
         assert_eq!(recipe.proofs_for([]).unwrap().len(), 2);
     }
 

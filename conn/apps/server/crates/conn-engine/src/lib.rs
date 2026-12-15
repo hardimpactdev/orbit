@@ -889,6 +889,16 @@ pub trait Engine: Send + Sync {
         unsupported("thread history pages")
     }
 
+    /// A window containing a visible item, or the next page after it.
+    fn thread_history_window(
+        &self,
+        _thread_id: ThreadId,
+        _anchor: HistoryAnchor,
+        _view: HistoryView,
+    ) -> BoxFuture<'_, Result<ThreadHistory, EngineError<GetThreadProjectionError>>> {
+        unsupported("adjacent history windows")
+    }
+
     /// Compact whole-thread prompt index in timeline order.
     fn thread_outline(
         &self,
@@ -942,6 +952,15 @@ pub enum HistoryView {
     Messages,
 }
 
+/// A visible turn item in the requested history view.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HistoryAnchor {
+    /// Include this item and its neighbors.
+    Around(String),
+    /// Start immediately after this item.
+    After(String),
+}
+
 /// The outcome of [`Engine::thread_history_page`].
 #[derive(Debug, PartialEq)]
 pub enum ThreadHistory {
@@ -949,7 +968,7 @@ pub enum ThreadHistory {
     Page(Value),
     /// No such thread, or it was deleted (`thread_not_found`).
     NotFound,
-    /// The cursor does not decode (`invalid_history_cursor`).
+    /// The cursor does not decode or the anchor is no longer visible (`invalid_history_cursor`).
     InvalidCursor,
 }
 

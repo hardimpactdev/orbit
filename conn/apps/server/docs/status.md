@@ -6,6 +6,12 @@ it with every merged step.
 
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
+The history route accepts `aroundItemId` and `afterItemId` alongside the existing older
+cursor. Timeline and messages pages report `hasNewer`. On first open, the engine builds
+a compact SQLite index for existing histories. The store tests cover inherited visibility,
+rollback, concurrent appends and reads outside the selected window. Run the larger synthetic
+Linux check with `cargo test -p conn-engine --lib large_history_reads -- --ignored --nocapture`.
+
 `panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
 
 Only main threads can call Desktop-facing MCP tools. Local and linked delegates keep
@@ -1684,6 +1690,7 @@ builder with a test that fails without the fix.
 - **Release `conn-server-v0.7.3`**: read APIs for Orbit's task sidecar (`GET /api/orbit/events`, `/api/orbit/threads/{id}/usage`, `/api/orbit/threads/{id}/line-diff`, `/api/orbit/work`; #678); per-agent systemd scopes (`AgentScope`; #685, #686, #694); Claude, Codex, Antigravity, Grok, and steering/recovery fixes (#677, #679, #681–#684, #687–#697, #705, #708); server crate splits and `laravel-rust` 0.3 / `rusqlite` 0.43 (#699, #701, #703). The version bump is its own PR.
 - **Release `conn-server-v0.7.4`**: Orbit Gateway sessions and discovery after the Gateway cutover. Held sessions with `"expires_at": null` are kept until refused, environments come from `GET /api/v1/nodes` and `GET /api/v1/instances`, and Operations with UUID ids are followed.
 - **Release `conn-server-v0.7.5`**: claim-based annotations with annotation auto-queueing removed (#742); forbid native schedules for PR waits, forward watch `until`, and require `instanceId` in MCP `modelSelection` (#741); keep running subagents on `thread.stop` (#735); Codex client, status, goal and policy fixes from T3 (#738); Antigravity manifest ranges and `executedModel` thinking-level suffixes (#737); Grok external auth router and transport exit details (#736); external editor integrations removed (#725). The version bump is its own PR.
+- **Release `conn-server-v0.7.6`**: Desktop and iOS can resume reading around a saved item and page forward through thread history (Orbit #166). The server shares held-session handling with the clients (#142), stops sending titles to the retired Hub index (#162) and uses unique temporary files for atomic writes (#164). The version bump is its own PR.
 
 ## Partly followed to Conn `444f032be7` (the 2026-11-18 sync)
 

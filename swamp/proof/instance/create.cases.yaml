@@ -224,6 +224,13 @@ cases:
             operation: [{path: status, equals: succeeded}]
     expect:
       - api:
+          method: GET
+          path: "instances/${default_id}/replicas"
+          expect:
+            status: 200
+            request: none
+            json: [{path: data, equals: []}]
+      - api:
           method: POST
           path: instances
           body: {project: "${proj.slug}", node: app-dev, name: seed-after}

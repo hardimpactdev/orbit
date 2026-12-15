@@ -71,21 +71,41 @@ struct Params {
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
 /// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
-    converge_with(
+    converge_with_post_app_dev(
         ctx,
         params,
         crate::host_maintenance::converge_unattended_upgrades,
         |ca, prefix| ca.install(&Files::system(), &mut SystemHost, prefix),
         super::firewall::reconcile,
+        super::instance::reconcile_conn_after_runtime,
     )
 }
 
+#[cfg(test)]
 pub(super) fn converge_with(
     ctx: &Context,
     params: &Value,
     configure_apt: impl FnOnce() -> Result<(), String>,
     install_fleet_root_ca: impl FnOnce(&FleetRootCa, &str) -> Result<(), SetupError>,
     configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
+) -> Result<Value, String> {
+    converge_with_post_app_dev(
+        ctx,
+        params,
+        configure_apt,
+        install_fleet_root_ca,
+        configure_firewall,
+        |_, _, _| {},
+    )
+}
+
+fn converge_with_post_app_dev(
+    ctx: &Context,
+    params: &Value,
+    configure_apt: impl FnOnce() -> Result<(), String>,
+    install_fleet_root_ca: impl FnOnce(&FleetRootCa, &str) -> Result<(), SetupError>,
+    configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
+    reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, bool),
 ) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
@@ -101,7 +121,7 @@ pub(super) fn converge_with(
         .map(FleetRootCa::parse)
         .transpose()
         .map_err(|e| e.to_string())?;
-    let _lock = role::lock(&ctx.roles)?;
+    let lock = role::lock(&ctx.roles)?;
     configure_apt()?;
     if let Some(ca) = &fleet_root_ca {
         install_fleet_root_ca(ca, &ctx.roles.prefix).map_err(|e| e.to_string())?;
@@ -123,6 +143,8 @@ pub(super) fn converge_with(
     }
     let before = observe(&s, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();
+    let mut app_dev_ready = false;
+    let mut runtime_cli_changed = false;
     // One run for every role: a path one role changes restarts the services of the roles after it.
     let mut run = roles::Run::default();
     if let Some(instances) = p.instances {
@@ -135,6 +157,9 @@ pub(super) fn converge_with(
     }
     for name in &p.roles {
         if !p.full && before.roles.get(name).is_some_and(|r| r.in_sync()) {
+            if name == "app-dev" {
+                app_dev_ready = true;
+            }
             outcomes.insert(name.clone(), json!({"status": "unchanged"}));
             continue;
         }
@@ -146,6 +171,13 @@ pub(super) fn converge_with(
                     .filter(|st| st["changed"] == true)
                     .map(|st| &st["step"])
                     .collect();
+                if name == "app-dev" {
+                    app_dev_ready = true;
+                    let changed_names: Vec<&str> =
+                        changed.iter().filter_map(|v| v.as_str()).collect();
+                    runtime_cli_changed |=
+                        roles::runtime::agent_cli_step_changed(&s, &changed_names);
+                }
                 let mut outcome = json!({
                     "status": "converged",
                     "steps": steps.len(),
@@ -171,6 +203,10 @@ pub(super) fn converge_with(
     }
     configure_firewall(&s, p.transport_ports)?;
     let state = observe(&s, &ctx.node, &ctx.session_key);
+    drop(lock);
+    if app_dev_ready {
+        reconcile_after_app_dev(ctx, &s, runtime_cli_changed);
+    }
     Ok(json!({"roles": outcomes, "state": state}))
 }
 
@@ -414,5 +450,41 @@ mod tests {
         );
         assert!(converge_for_test(&ctx, &json!({"roles": [], "base": true})).is_ok());
         assert!(converge_for_test(&ctx, &json!({})).is_err());
+    }
+
+    #[test]
+    fn post_runtime_hook_triggers_only_after_app_dev_and_detects_agent_cli_changes() {
+        let s = crate::executor::roles::tests::settings("orbit");
+        assert!(roles::runtime::agent_cli_step_changed(
+            &s,
+            &["link /opt/orbit-runtime/bin/agy -> ../agy/current/agy"]
+        ));
+        assert!(roles::runtime::agent_cli_step_changed(
+            &s,
+            &["link /opt/orbit-runtime/grok/current -> 2.0.21"]
+        ));
+        assert!(roles::runtime::agent_cli_step_changed(
+            &s,
+            &["runtime agy 1.5.30"]
+        ));
+        assert!(!roles::runtime::agent_cli_step_changed(
+            &s,
+            &["caddy load", "service orbit-mailpit.service"]
+        ));
+
+        // Non-app-dev converge does not invoke the post-app-dev Conn reconciliation hook.
+        let ctx = ctx();
+        let called = std::cell::Cell::new(false);
+        converge_with_post_app_dev(
+            &ctx,
+            &json!({"roles": ["gateway"]}),
+            || Ok(()),
+            |_, _| unreachable!(),
+            crate::executor::firewall::reconcile,
+            |_, _, _| called.set(true),
+        )
+        .unwrap();
+        assert!(!called.get());
+        std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }
 }

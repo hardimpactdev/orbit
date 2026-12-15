@@ -1,5 +1,4 @@
 //! Fill missing task receipts without paging the visible conversation.
-use std::collections::HashSet;
 
 use conn_contract::OrchestrationV2ThreadHistoryPage;
 use gpui_kit::{Context, Task};
@@ -17,6 +16,7 @@ struct HistoryRequest {
 #[derive(Debug)]
 pub(crate) struct TaskHistoryRead {
     request: HistoryRequest,
+    cursor: String,
     _reader: Task<()>,
 }
 
@@ -42,51 +42,55 @@ impl ConnApp {
         ))
     }
 
-    pub(super) fn sync_details_task_history(&mut self, cx: &mut Context<'_, Self>) {
-        let Some((request, next)) = self.details_history_request() else {
-            self.thread_details.task_history = None;
-            return;
-        };
-        if self
-            .thread_details
-            .task_history
-            .as_ref()
-            .is_some_and(|read| read.request == request)
+    pub(super) fn can_load_task_links(&self) -> bool {
+        self.details_history_request().is_some()
+    }
+
+    /// Rendering or switching threads can cancel a read, but never starts one.
+    pub(super) fn sync_details_task_history(&mut self) {
+        if let Some(read) = &self.thread_details.task_history
+            && self
+                .details_history_request()
+                .is_none_or(|(request, cursor)| request != read.request || cursor != read.cursor)
         {
+            self.thread_details.task_history = None;
+        }
+    }
+
+    pub(crate) fn load_older_task_links(&mut self, cx: &mut Context<'_, Self>) {
+        if self.thread_details.task_history.is_some() {
             return;
         }
-        let Some(connection) = self.connection_for_thread(&request.thread) else {
-            self.thread_details.task_history = None;
+        let Some((request, next)) = self.details_history_request() else {
             return;
         };
-        let mut cursor = next.to_owned();
+        let Some(connection) = self.connection_for_thread(&request.thread) else {
+            return;
+        };
+        let cursor = next.to_owned();
         let target = request.clone();
+        let after = cursor.clone();
         let reader = cx.spawn(async move |this, cx| {
-            let mut visited = HashSet::new();
-            while visited.insert(cursor.clone()) {
-                let page = match connection
-                    .fetch_thread_history_page(&target.thread, &cursor)
-                    .await
-                {
-                    Ok(page) => page,
+            let result = connection
+                .fetch_thread_history_page(&target.thread, &after)
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.thread_details.task_history = None;
+                match result {
+                    Ok(page) => app.apply_details_history_page(&target, &after, page, cx),
                     Err(error) => {
-                        eprintln!("thread details: could not load older task links: {error}");
-                        return;
+                        eprintln!("thread details: could not load older task links: {error}")
                     }
-                };
-                let Ok(Some(next)) = this.update(cx, |app, cx| {
-                    app.apply_details_history_page(&target, &cursor, page, cx)
-                }) else {
-                    return;
-                };
-                cursor = next;
-            }
-            eprintln!("thread details: repeated older history cursor");
+                }
+                cx.notify();
+            });
         });
         self.thread_details.task_history = Some(TaskHistoryRead {
             request,
+            cursor,
             _reader: reader,
         });
+        cx.notify();
     }
 
     fn apply_details_history_page(
@@ -95,21 +99,15 @@ impl ConnApp {
         cursor: &str,
         page: OrchestrationV2ThreadHistoryPage,
         cx: &mut Context<'_, Self>,
-    ) -> Option<String> {
-        let (current, next) = self.details_history_request()?;
-        if &current != target || next != cursor {
-            return None;
+    ) {
+        if let Some((current, next)) = self.details_history_request()
+            && &current == target
+            && next == cursor
+            && let Some(state) = self.thread_mut(&target.thread)
+            && state.task_links.apply_page(&target.snapshot, cursor, page)
+        {
+            cx.notify();
         }
-        let state = self.thread_mut(&target.thread)?;
-        if !state.task_links.apply_page(&target.snapshot, cursor, page) {
-            return None;
-        }
-        let next = state
-            .task_links
-            .next_page()
-            .map(|(_, cursor)| cursor.to_owned());
-        cx.notify();
-        next
     }
 }
 

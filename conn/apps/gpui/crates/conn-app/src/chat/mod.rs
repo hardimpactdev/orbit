@@ -53,6 +53,7 @@ mod link_preview;
 pub(crate) use conn_markdown::markdown;
 mod mcp_sign_in;
 mod navigation;
+pub(crate) use navigation::{HistoryAction, ReadingPosition};
 mod notice_rows;
 #[cfg(test)]
 mod picker_settings_shots;
@@ -202,8 +203,6 @@ pub(crate) struct DraftViewInfo {
     pub(crate) launching: bool,
 }
 
-pub(crate) const OFFLINE_PROMPT_NOTICE: &str = "Connect to load this message";
-
 /// What an agent message card shows for its sender: the title (empty when unknown) and whether
 /// `Open thread` can reach the sender's environment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -306,10 +305,10 @@ pub(crate) enum ChatEvent {
         thread_id: String,
         command: String,
     },
-    /// Request the next older history page for the active bounded thread.
-    LoadEarlierHistory,
-    JumpToPrompt(String),
-    ReturnToLatest,
+    History {
+        thread: String,
+        action: HistoryAction,
+    },
     /// Promote a queued message to steer the active turn (or start it when stopped).
     PromoteQueuedMessage {
         run_id: String,
@@ -401,7 +400,8 @@ pub(crate) struct ChatView {
     list_state: ListState,
     whole_outline: Option<std::sync::Arc<ThreadOutline>>,
     anchored_prompt: Option<String>,
-    pending_prompt: Option<String>,
+    has_newer_history: bool,
+    loading_newer: bool,
     toc_hovered_slot: Option<usize>,
     toc_pinned_slot: Option<usize>,
     editing_queued_run_id: Option<String>,
@@ -574,7 +574,7 @@ impl ChatView {
             // GPUI holds the list borrow while dispatching scroll callbacks; notify after.
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |view, cx| {
-                    view.maybe_request_earlier_history(cx);
+                    view.timeline_scrolled(cx);
                     cx.notify();
                 });
             });
@@ -733,7 +733,8 @@ impl ChatView {
             list_state,
             whole_outline: None,
             anchored_prompt: None,
-            pending_prompt: None,
+            has_newer_history: false,
+            loading_newer: false,
             toc_hovered_slot: None,
             toc_pinned_slot: None,
             editing_queued_run_id: None,
@@ -984,12 +985,6 @@ impl ChatView {
             .update(cx, |c, cx| c.set_draft_mode(is_draft, launching, cx));
     }
 
-    pub(crate) fn clear_offline_prompt_notice(&mut self, cx: &mut Context<'_, Self>) {
-        if self.error_banner.as_deref() == Some(OFFLINE_PROMPT_NOTICE) {
-            self.set_error(None, cx);
-        }
-    }
-
     /// Shows `rows` as the messages on their way to the server.
     pub(crate) fn set_pending_sends(
         &mut self,
@@ -1218,6 +1213,7 @@ impl ChatView {
                     let delta = view.selection_autoscroll_delta?;
                     let pos = view.selection_autoscroll_pos?;
                     view.list_state.scroll_by(px(delta));
+                    view.timeline_scrolled(cx);
                     cx.notify();
                     Some(pos)
                 });
@@ -1269,7 +1265,13 @@ impl ChatView {
                     {
                         return;
                     }
-                    let _ = ups.update(cx, |view, _| view.stop_selection_autoscroll());
+                    let _ = ups.update(cx, |view, cx| {
+                        // Scrollbar changes bypass the wheel callback. Page once on release.
+                        if view.list_state.is_scrollbar_dragging() {
+                            view.timeline_scrolled(cx);
+                        }
+                        view.stop_selection_autoscroll();
+                    });
                 });
             },
         )

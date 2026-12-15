@@ -93,6 +93,26 @@ packages:
       CODEX:
         url: https://github.com/openai/codex/releases/download/rust-v0.177.1/codex-package-x86_64-unknown-linux-musl.tar.gz
         sha256: adddda54e486a41e38b700771d4bb0da1a1d51cc77a2b57dbd0ebfb08f06abf3
+  # Antigravity CLI (agy) for each development Instance's Conn Server, once per node in the runtime folder (bin/agy).
+  # Conn finds it on PATH. The archive is Google's official linux-x64 release tarball from the Antigravity CLI manifest,
+  # containing the single `antigravity` executable; its SHA-256 was verified after checking the manifest's SHA-512.
+  agy:
+    proofs: [agent-execution]
+    version: "1.5.30"
+    artifacts:
+      AGY:
+        url: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-x64/cli_linux_x64.tar.gz
+        sha256: 716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060
+  # Grok Unified CLI for each development Instance's Conn Server, once per node in the runtime folder (bin/grok).
+  # Conn finds it on PATH and runs `grok agent stdio` with the Instance's model forwarding environment. The download is
+  # xAI's standalone Linux x86_64 unified agent-host executable.
+  grok:
+    proofs: [agent-execution]
+    version: "2.0.21"
+    artifacts:
+      GROK:
+        url: https://x.ai/cli/unified/agent-host-2.0.21-linux-x86_64
+        sha256: c2e1e0e9b2fdc73e22ca750b739661e937f235ae5813dd2c4549c350f55bc08a
   # Install incus-base and incus-client for LTS 7.0. The incus metapackage adds VM tools the container host does not need.
   # Upstream no longer serves this build. The archived PHP repository still hosts the mirror.
   incus:

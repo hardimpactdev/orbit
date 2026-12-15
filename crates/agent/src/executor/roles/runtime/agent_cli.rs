@@ -1,4 +1,5 @@
-//! Claude Code and the Codex CLI, each unpacked from its pinned archive into `<root>/<cli>/<version>`.
+//! Claude Code, Codex, Antigravity (`agy`) and Grok Unified CLIs, each installed from its pinned artifact into
+//! `<root>/<cli>/<version>`.
 //!
 //! - Claude Code comes from npm's Linux x64 (glibc) platform package, whose one executable is `package/claude`; no npm
 //!   runs. Its folder holds `claude` alone, and a folder that exists is complete.
@@ -6,8 +7,12 @@
 //!   `codex-path/rg`, `codex-resources/bwrap`) and `codex-package.json`. A folder that holds `codex-package.json` is
 //!   complete; one without it holds an earlier install of the bare binary alone, which the package replaces in one
 //!   exchange (a Codex still running from it keeps its open binary).
+//! - Antigravity (`agy`) comes from Google's Linux x64 release tarball, whose one executable is `antigravity`, exposed
+//!   as `agy`. Its folder holds `agy` alone, and a folder that exists is complete.
+//! - Grok Unified comes from xAI's standalone Linux x86_64 executable, installed as `grok`. Its folder holds `grok`
+//!   alone, and a folder that exists is complete.
 //!
-//! Each unpacks under a sibling staging name, runs once with a scratch home to prove its version, and is renamed into
+//! Each stages under a sibling staging name, runs once with a scratch home to prove its version, and is renamed into
 //! place last ([`super::stage`]), so a failure leaves the live install as it was.
 
 use std::fs;
@@ -30,6 +35,8 @@ const CHECK_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbi
 pub enum AgentCli {
     Claude,
     Codex,
+    Agy,
+    Grok,
 }
 
 impl AgentCli {
@@ -38,6 +45,8 @@ impl AgentCli {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Agy => "agy",
+            Self::Grok => "grok",
         }
     }
 
@@ -45,15 +54,17 @@ impl AgentCli {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
+            Self::Agy => "Antigravity",
+            Self::Grok => "Grok",
         }
     }
 }
 
-/// Unpacks `cli` `version` from `archive` at `<root>/<cli>/<version>`. Returns whether it changed anything.
+/// Unpacks or copies `cli` `version` from `archive` at `<root>/<cli>/<version>`. Returns whether it changed anything.
 ///
 /// # Errors
 ///
-/// Fails, leaving the live install as it was, when the archive does not unpack safely, lacks a required file, does not
+/// Fails, leaving the live install as it was, when the download does not unpack safely, lacks a required file, does not
 /// run or reports another version, or the folder cannot be published.
 pub(in crate::executor::roles) fn install(
     cli: AgentCli,
@@ -67,11 +78,11 @@ pub(in crate::executor::roles) fn install(
     }
     let dir = root.join(cli.folder()).join(version);
     let complete = match cli {
-        AgentCli::Claude => dir.clone(),
+        AgentCli::Claude | AgentCli::Agy | AgentCli::Grok => dir.clone(),
         AgentCli::Codex => dir.join("codex-package.json"),
     };
     if fs::symlink_metadata(&complete).is_ok_and(|meta| match cli {
-        AgentCli::Claude => meta.is_dir(),
+        AgentCli::Claude | AgentCli::Agy | AgentCli::Grok => meta.is_dir(),
         AgentCli::Codex => meta.is_file(),
     }) {
         return Ok(false);
@@ -112,11 +123,37 @@ pub(in crate::executor::roles) fn install(
                 }
             }
         }
+        AgentCli::Agy => {
+            let unpack = stage.path().join(".unpack");
+            fs::create_dir(&unpack).map_err(|e| io("stage", e))?;
+            tarball::unpack_tree(archive, &unpack, Symlinks::Reject)
+                .map_err(|e| format!("the {label} {version} archive does not unpack: {e}"))?;
+            let binary = unpack.join("antigravity");
+            if !fs::symlink_metadata(&binary).is_ok_and(|meta| meta.is_file()) {
+                return Err(format!("the {label} {version} archive has no antigravity"));
+            }
+            let agy = stage.path().join("agy");
+            fs::rename(&binary, &agy).map_err(|e| io("install", e))?;
+            fs::set_permissions(&agy, fs::Permissions::from_mode(0o755))
+                .map_err(|e| io("install", e))?;
+            fs::remove_dir_all(&unpack).map_err(|e| io("install", e))?;
+        }
+        AgentCli::Grok => {
+            if !fs::symlink_metadata(archive).is_ok_and(|meta| meta.is_file()) {
+                return Err(format!(
+                    "the {label} {version} download is not a regular file"
+                ));
+            }
+            let grok = stage.path().join("grok");
+            fs::copy(archive, &grok).map_err(|e| io("install", e))?;
+            fs::set_permissions(&grok, fs::Permissions::from_mode(0o755))
+                .map_err(|e| io("install", e))?;
+        }
     }
     prove_version(cli, stage.path(), version)?;
     stage::seal(stage.path()).map_err(|e| io("set ownership and modes", e))?;
     let existing = match cli {
-        AgentCli::Claude => Existing::Keep,
+        AgentCli::Claude | AgentCli::Agy | AgentCli::Grok => Existing::Keep,
         AgentCli::Codex => Existing::Replace,
     };
     stage.publish(existing).map_err(|e| io("publish", e))?;
@@ -132,32 +169,57 @@ fn prove_version(cli: AgentCli, staged: &Path, version: &str) -> Result<(), Stri
         .tempdir()
         .map_err(|e| format!("{label} {version}: scratch home: {e}"))?;
     let home = scratch.path();
-    let (program, expected) = match cli {
-        AgentCli::Claude => (staged.join("claude"), format!("{version} (Claude Code)")),
-        AgentCli::Codex => (staged.join("bin/codex"), format!("codex-cli {version}")),
+    let program = match cli {
+        AgentCli::Claude => staged.join("claude"),
+        AgentCli::Codex => staged.join("bin/codex"),
+        AgentCli::Agy => staged.join("agy"),
+        AgentCli::Grok => staged.join("grok"),
     };
-    let mut command = BoundedCommand::new(&program, VERSION_CHECK_LIMIT);
-    command
-        .arg("--version")
-        .env_clear()
-        .env("PATH", CHECK_PATH)
-        .env("HOME", home)
-        .discard_stderr();
-    match cli {
-        AgentCli::Claude => command
-            .env("CLAUDE_CONFIG_DIR", home)
-            .env("DISABLE_AUTOUPDATER", "1"),
-        AgentCli::Codex => command.env("CODEX_HOME", home),
-    };
-    let output = command
-        .run()
-        .map_err(|_| format!("{label} {version} does not run"))?;
+    let output = super::tools::run_unpacked(|| {
+        let mut command = BoundedCommand::new(&program, VERSION_CHECK_LIMIT);
+        command
+            .arg("--version")
+            .env_clear()
+            .env("PATH", CHECK_PATH)
+            .env("HOME", home)
+            .discard_stderr();
+        match cli {
+            AgentCli::Claude => {
+                command
+                    .env("CLAUDE_CONFIG_DIR", home)
+                    .env("DISABLE_AUTOUPDATER", "1");
+            }
+            AgentCli::Codex => {
+                command.env("CODEX_HOME", home);
+            }
+            AgentCli::Agy => {
+                command
+                    .env("GEMINI_HOME", home)
+                    .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+            }
+            AgentCli::Grok => {
+                command
+                    .env("GROK_HOME", home)
+                    .env("GROK_DISABLE_AUTOUPDATER", "1");
+            }
+        }
+        command
+    })
+    .map_err(|_| format!("{label} {version} does not run"))?;
     if !output.success() {
         return Err(format!("{label} {version} does not run"));
     }
     let stdout = output.stdout_lossy();
     let got = stdout.trim_end_matches('\n');
-    if got != expected {
+    let matches = match cli {
+        AgentCli::Claude => got == format!("{version} (Claude Code)"),
+        AgentCli::Codex => got == format!("codex-cli {version}"),
+        AgentCli::Agy => got == version,
+        AgentCli::Grok => got
+            .strip_prefix(&format!("grok {version}"))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')),
+    };
+    if !matches {
         return Err(format!("the {label} {version} archive holds {got}"));
     }
     Ok(())

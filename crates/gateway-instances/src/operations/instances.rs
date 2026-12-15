@@ -513,10 +513,19 @@ async fn create_phases(
                         .map_err(db_err)?
                         .ok_or("the default Instance was removed")?;
                     seed_source = Some(SeedSource::read(&d).await.map_err(db_err)?);
+                    let mut source = json!({"instance_id": d.id});
+                    if d.node != i.node {
+                        source["replica"] = json!(
+                            crate::api::instances::replicas::ready(state, &d, &i.node)
+                                .await
+                                .map_err(|e| JobError::coded(e.code, e.message))?
+                        );
+                    }
                     let snapshot = d.seed_snapshot.ok_or_else(|| {
                         JobError::coded("instance.default_seed_missing", "the default has no seed")
                     })?;
-                    json!({"instance_id": d.id, "snapshot": snapshot})
+                    source["snapshot"] = json!(snapshot);
+                    source
                 }
             };
             // As Orbit: the Instance's Processes come from its Project processes, as records of its own; a copy's seed units go.
@@ -570,9 +579,25 @@ async fn create_phases(
                 "conn": conn,
                 "runtime": runtime,
             });
+            let generation = params["source"]["replica"]["generation"]
+                .as_str()
+                .map(str::to_owned);
             let made = match send_action(state, &i.node, action::INSTANCE_CREATE, params).await {
                 Ok(made) => made,
                 Err(e) => {
+                    if let Some(generation) = generation
+                        && matches!(
+                            e.code(),
+                            "instance.replica_invalid"
+                                | "instance.default_seed_unpaired"
+                                | "instance.default_seed_moved"
+                                | "instance.default_seed_missing"
+                        )
+                    {
+                        crate::db::replicas::invalidate(&i.node, &generation)
+                            .await
+                            .map_err(db_err)?;
+                    }
                     jobs::fail_instance_plan(&plan).await?;
                     return Err(e);
                 }

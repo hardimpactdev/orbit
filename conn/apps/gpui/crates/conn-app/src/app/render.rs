@@ -231,6 +231,7 @@ impl ConnApp {
                     thread,
                     state: &self.thread_details,
                     task_links: self.selected_timeline().map(|t| &t.task_links),
+                    can_load_task_links: self.can_load_task_links(),
                     timeline: self.selected_timeline(),
                     catalog: self.server_config.catalog(),
                     subagent_children: &subagent_children,
@@ -685,7 +686,7 @@ impl ConnApp {
 
 impl Render for ConnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        self.sync_details_task_history(cx);
+        self.sync_details_task_history();
         self.sync_details_schedules(cx);
         self.refresh_workspace_images();
         RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

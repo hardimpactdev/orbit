@@ -17,6 +17,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("conn-server", "CONN_SERVER_VERSION"),
         ("claude-code", "CLAUDE_CODE_VERSION"),
         ("codex", "CODEX_VERSION"),
+        ("agy", "AGY_VERSION"),
+        ("grok", "GROK_VERSION"),
         ("incus", "INCUS_VERSION"),
         ("mailpit", "MAILPIT_VERSION"),
     ] {

@@ -29,7 +29,7 @@ const iso = (ms) => new Date(ms).toISOString();
 // "long": 200 finished turns of a question, four commands and a reply. It is windowed like the
 // real server: the snapshot holds the newest 10 turns (at most 75 items) with a history cursor,
 // older pages come from `/api/orchestration/threads/long/history` (at most 20 turns, 75 items),
-// and the outline and prompt window answer for every prompt.
+// and the outline and bounded around/after queries cover every turn.
 const LONG_TURNS = Number(process.env.LONG_TURNS ?? 200);
 const LONG_COMMANDS = 4;
 const commandTemplate = read("thread_permission_stream.json")
@@ -63,6 +63,9 @@ let held = [];
 const sockets = new Set();
 let refuseUntil = 0;
 let historyRequests = 0;
+let aroundRequests = 0;
+let afterRequests = 0;
+let failNextRead = false;
 
 // A 300 x 900 PNG, so a loaded image is taller than the 4:3 tile it shows before it loads.
 function png(width, height) {
@@ -233,22 +236,36 @@ function longProjection(start, end) {
   return p;
 }
 
-function longPage(cursor) {
-  const end = Number(String(cursor).split(":")[1] ?? 0);
-  const start = longWindow(end, 20, 75);
-  const items = longTurns.slice(start, end).flatMap((t) => t.items).map((item, i) => ({
-    position: i, visibility: "local", sourceThreadId: "long", sourceItemId: item.id, item }));
-  return { snapshotSequence: sequences.get("long") ?? 1, items, nextCursor: start > 0 ? "long:" + start : null, hasMoreHistory: start > 0 };
-}
-
-// The prompt window: the turn of `entryId` and the turns around it.
-function longPromptWindow(entryId) {
-  const n = longTurns.findIndex((t) => t.items[0].id === entryId);
-  const start = Math.max(0, n - 2);
-  const end = Math.min(longTurns.length, n + 3);
-  const items = longTurns.slice(start, end).flatMap((t) => t.items).map((item, i) => ({
-    position: i, visibility: "local", sourceThreadId: "long", sourceItemId: item.id, item }));
-  return { snapshotSequence: 1, items, nextCursor: start > 0 ? "long:" + start : null, hasMoreHistory: start > 0 };
+function longPage(query) {
+  const keys = ["cursor", "aroundItemId", "afterItemId"].filter((key) => query.has(key));
+  const invalid = () => Response.json({ code: "invalid_history_cursor" }, { status: 400 });
+  if (keys.length !== 1) return invalid();
+  const key = keys[0];
+  const value = query.get(key);
+  const timeline = longTurns.flatMap((turn) => turn.items);
+  const limit = 12 * (LONG_COMMANDS + 2);
+  let start, end;
+  if (key === "cursor") {
+    if (!/^long:\d+$/.test(value)) return invalid();
+    end = Number(value.slice(5));
+    if (end > timeline.length) return invalid();
+    start = Math.max(0, end - limit);
+  } else {
+    const index = timeline.findIndex((item) => item.id === value);
+    if (index < 0) return invalid();
+    if (key === "aroundItemId") {
+      aroundRequests++;
+      start = Math.max(0, index - limit / 2);
+    } else {
+      afterRequests++;
+      start = index + 1;
+    }
+    end = Math.min(timeline.length, start + limit);
+  }
+  const items = timeline.slice(start, end).map((item, i) => ({
+    position: start + i, visibility: "local", sourceThreadId: "long", sourceItemId: item.id, item }));
+  return Response.json({ snapshotSequence: sequences.get("long") ?? 1, items,
+    nextCursor: start > 0 ? "long:" + start : null, hasMoreHistory: start > 0, hasNewer: end < timeline.length });
 }
 
 function longOutline() {
@@ -262,7 +279,7 @@ function snapshot(id) {
     sequences.set(id, sequences.get(id) ?? 1);
     const start = longWindow(longTurns.length, 10, 75);
     return { kind: "snapshot", snapshotSequence: sequences.get(id), projection: longProjection(start, longTurns.length),
-      ...(start > 0 ? { historyCursor: "long:" + start, hasMoreHistory: true } : {}) };
+      ...(start > 0 ? { historyCursor: "long:" + start * (LONG_COMMANDS + 2), hasMoreHistory: true } : {}) };
   }
   if (!projections.has(id)) {
     projections.set(id, buildProjection(id));
@@ -291,6 +308,8 @@ const server = Bun.serve({
     if (path === "/ws" && server.upgrade(req)) return;
     if (path === "/reset") {
       projections.clear();
+      historyRequests = aroundRequests = afterRequests = 0;
+      failNextRead = false;
       streamLines = 0;
       extraReplies = 0;
       holdSync = false;
@@ -336,17 +355,25 @@ const server = Bun.serve({
     if (path === "/api/orchestration/threads/long/history") {
       longTurns ??= buildLongTurns();
       historyRequests++;
-      return Response.json(longPage(url.searchParams.get("cursor")));
+      if (failNextRead) {
+        failNextRead = false;
+        return new Response(null, { status: 503 });
+      }
+      return longPage(url.searchParams);
     }
-    if (path === "/api/orchestration/threads/long/window") {
-      longTurns ??= buildLongTurns();
-      return Response.json(longPromptWindow(url.searchParams.get("entryId")));
+    if (path === "/fail-next-history") {
+      failNextRead = true;
+      return Response.json({ ok: true });
+    }
+    if (path === "/refresh-long") {
+      push("long");
+      return Response.json({ ok: true });
     }
     if (path === "/api/orchestration/threads/long/outline") {
       longTurns ??= buildLongTurns();
       return Response.json(longOutline());
     }
-    if (path === "/stats") return Response.json({ historyRequests });
+    if (path === "/stats") return Response.json({ historyRequests, aroundRequests, afterRequests });
     if (path.endsWith("/outline")) return Response.json({ snapshotSequence: 1, markers: [] });
     if (path === "/api/auth/session") return Response.json({ authenticated: true });
     if (path === "/oauth/token") return Response.json({ access_token: "fixture" });

@@ -31,7 +31,7 @@ use std::sync::{Arc, RwLock};
 pub use crate::device_hub::{
     DEFAULT_DEVICE_HUB_BASE_PATH, DeviceHubAccess, DeviceHubVendor, mint_device_hub_access,
 };
-pub use crate::history::build_thread_history_url;
+pub use crate::history::{build_thread_history_url, is_invalid_history_cursor};
 
 use conn_contract::{
     AttachmentCreateUploadUrlInput, AttachmentCreateUploadUrlInputFile,

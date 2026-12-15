@@ -13,6 +13,7 @@ use url::Url;
 use crate::{ClientError, Connection};
 
 const ORCHESTRATION_PROTOCOL_HEADER: &str = "x-t3-orchestration-protocol";
+const UNSUPPORTED_ANCHOR: &str = "server does not support history anchors";
 const HISTORY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const TAG_GET_TURN_ITEM: &str = "orchestration.getTurnItem";
 
@@ -49,6 +50,14 @@ fn thread_url(http_base_url: &Url, thread_id: &str, resource: &str) -> Result<Ur
     Ok(url)
 }
 
+/// The server rejected a cursor or does not understand an item-based query.
+/// Keep the current window on transport errors so the same read can be retried.
+#[must_use]
+pub fn is_invalid_history_cursor(error: &ClientError) -> bool {
+    matches!(error, ClientError::Connection(message)
+        if message == UNSUPPORTED_ANCHOR || message.starts_with("thread history request failed (400 "))
+}
+
 impl Connection {
     /// Fetches one older page of timeline items for `thread_id` starting at `cursor` via
     /// `GET {base_url}/api/orchestration/threads/{thread_id}/history?cursor={urlencoded_cursor}`.
@@ -68,6 +77,77 @@ impl Connection {
     ) -> Result<OrchestrationV2ThreadHistoryPage, ClientError> {
         let url = build_thread_history_url(&self.http_base_url, thread_id, cursor)?;
         self.get_history_json(url).await
+    }
+
+    /// Reads one timeline window containing the visible item and its neighbors.
+    ///
+    /// # Errors
+    /// Returns an error on an invalid anchor, unsupported server or failed request.
+    pub async fn fetch_thread_history_around(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+    ) -> Result<OrchestrationV2ThreadHistoryPage, ClientError> {
+        self.history_from_item(thread_id, "aroundItemId", item_id)
+            .await
+    }
+
+    /// Recovers an older edge when live eviction left no server cursor and
+    /// the device cache is unavailable. Use the cursor directly when present.
+    ///
+    /// # Errors
+    /// Returns an error on an invalid anchor, unsupported server or failed request.
+    pub async fn fetch_thread_history_before(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+    ) -> Result<OrchestrationV2ThreadHistoryPage, ClientError> {
+        let mut page = self.fetch_thread_history_around(thread_id, item_id).await?;
+        let Some(at) = page.items.iter().position(|row| {
+            row.source_item_id == item_id
+                || serde_json::to_value(&row.item).is_ok_and(|item| item["id"] == item_id)
+        }) else {
+            return Err(ClientError::Connection(UNSUPPORTED_ANCHOR.into()));
+        };
+        // One oversized anchor may have used the whole byte budget.
+        if at == 0
+            && let Some(cursor) = page.next_cursor
+        {
+            return self.fetch_thread_history_page(thread_id, &cursor).await;
+        }
+        page.items.truncate(at);
+        page.has_newer = Some(true);
+        Ok(page)
+    }
+
+    /// Reads one newer timeline page, excluding the visible boundary item.
+    ///
+    /// # Errors
+    /// Returns an error on an invalid anchor, unsupported server or failed request.
+    pub async fn fetch_thread_history_after(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+    ) -> Result<OrchestrationV2ThreadHistoryPage, ClientError> {
+        self.history_from_item(thread_id, "afterItemId", item_id)
+            .await
+    }
+
+    async fn history_from_item(
+        &self,
+        thread_id: &str,
+        parameter: &str,
+        item_id: &str,
+    ) -> Result<OrchestrationV2ThreadHistoryPage, ClientError> {
+        let mut url = thread_url(&self.http_base_url, thread_id, "history")?;
+        url.query_pairs_mut().append_pair(parameter, item_id);
+        let page: OrchestrationV2ThreadHistoryPage = self.get_history_json(url).await?;
+        // A legacy server can silently ignore unknown parameters and return an
+        // unrelated tail. Never splice that response onto a historical window.
+        if page.has_newer.is_none() {
+            return Err(ClientError::Connection(UNSUPPORTED_ANCHOR.into()));
+        }
+        Ok(page)
     }
 
     /// Fetches the ordered prompt index without downloading transcript bodies.
@@ -343,7 +423,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let mut captured_requests = Vec::new();
-            while captured_requests.len() < 2 {
+            while captured_requests.len() < 4 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -359,6 +439,17 @@ mod tests {
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                         body_for_server.len(),
                         body_for_server
+                    )
+                } else if req_text.starts_with(
+                    "GET /api/orchestration/threads/thread-99/history?aroundItemId=i%2F%2B%26 ",
+                ) || req_text.starts_with(
+                    "GET /api/orchestration/threads/thread-99/history?afterItemId=i%2F%2B%26 ",
+                ) {
+                    captured_requests.push(req_text);
+                    let body = body_for_server.replace(r#""items""#, r#""hasNewer":true,"items""#);
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
                     )
                 } else if req_text
                     .starts_with("GET /api/orchestration/threads/thread-99/history?cursor=cur-2 ")
@@ -389,6 +480,19 @@ mod tests {
         assert_eq!(page.next_cursor, None);
         assert!(!page.has_more_history);
 
+        assert_eq!(page.has_newer, None);
+        assert_eq!(
+            conn.fetch_thread_history_around("thread-99", "i/+&")
+                .await?
+                .has_newer,
+            Some(true)
+        );
+        assert_eq!(
+            conn.fetch_thread_history_after("thread-99", "i/+&")
+                .await?
+                .has_newer,
+            Some(true)
+        );
         let err = conn.fetch_thread_history_page("thread-99", "cur-2").await;
         assert!(
             matches!(err, Err(ClientError::Auth(_))),

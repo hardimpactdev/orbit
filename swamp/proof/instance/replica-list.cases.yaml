@@ -1,0 +1,30 @@
+command: instance:replica:list
+chart: instance/replica-list
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: no-implicit-destinations
+    batch: service-fleet
+    timeout: 900
+    covers: [main, read, not-found]
+    summary: A new default has no replica destinations. Reading them starts no Operation.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+    act:
+      - api:
+          method: GET
+          path: "instances/${inst.id}/replicas"
+          expect:
+            status: 200
+            request: none
+            json: [{path: data, equals: []}]
+      - api:
+          method: GET
+          path: instances/999999/replicas
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

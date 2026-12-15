@@ -2,6 +2,7 @@ json_object(
     'id', id, 'threadId', thread_id, 'type', body ->> '$.type',
     'runId', body ->> '$.runId', 'nodeId', body ->> '$.nodeId',
     'status', body ->> '$.status', 'createdBy', body ->> '$.createdBy',
+    'ordinal', ifnull(ordinal,-1), 'requestId', body ->> '$.requestId', 'messageId', body ->> '$.messageId',
     'inputIntent', body ->> '$.inputIntent',
     'text', CASE WHEN body ->> '$.type' IN ('user_message','assistant_message')
                  THEN substr(trim(body ->> '$.text', char(9,10,13,32)), 1, 256) END,

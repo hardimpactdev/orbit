@@ -708,13 +708,8 @@ impl ConnApp {
                 crate::chat::ChatEvent::GoalCommand { thread_id, command } => {
                     app.send_goal_command(thread_id.clone(), command.clone(), cx);
                 }
-                crate::chat::ChatEvent::JumpToPrompt(id) => app.resolve_prompt(id, cx),
-                crate::chat::ChatEvent::ReturnToLatest => {
-                    app.sync_chat(cx);
-                    app.chat.update(cx, |chat, cx| chat.scroll_to_latest(cx));
-                }
-                crate::chat::ChatEvent::LoadEarlierHistory => {
-                    app.load_earlier_history(cx);
+                crate::chat::ChatEvent::History { thread, action } => {
+                    app.navigate_history(thread, action, cx);
                 }
                 crate::chat::ChatEvent::PromoteQueuedMessage { run_id } => {
                     app.promote_queued_message(run_id, cx);

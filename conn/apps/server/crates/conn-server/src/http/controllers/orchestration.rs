@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use conn_engine::{Engine, EngineError, ThreadHistory, ThreadTranscript};
+use conn_engine::{Engine, EngineError, HistoryAnchor, ThreadHistory, ThreadTranscript};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -163,8 +163,8 @@ pub async fn thread_transcript(Path(thread_id): Path<String>) -> Response {
     }
 }
 
-/// `GET /api/orchestration/threads/:threadId/history?cursor=` (`OrchestrationV2ThreadHistoryPage`):
-/// the page before a bounded snapshot's or an earlier page's cursor (T3's `threadHistoryPage`).
+/// Read one older page by cursor, a window around a visible item, or the next newer page.
+/// All three return `OrchestrationV2ThreadHistoryPage` in chronological order.
 pub async fn thread_history(
     Path(thread_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
@@ -181,23 +181,43 @@ pub async fn thread_history(
             "invalid_history_cursor",
         )
     };
-    let Some(cursor) = query.get("cursor").cloned() else {
-        return invalid();
-    };
     let view = match query.get("view").map(String::as_str) {
         Some("messages") => conn_engine::HistoryView::Messages,
         Some("conversation") => conn_engine::HistoryView::Conversation,
         _ => conn_engine::HistoryView::Timeline,
     };
-    match engine
-        .thread_history_page(
-            thread_id.into(),
-            cursor,
-            query.get("throughEntryId").cloned(),
-            view,
-        )
-        .await
-    {
+    let result = match (
+        query.get("cursor"),
+        query.get("aroundItemId"),
+        query.get("afterItemId"),
+    ) {
+        (Some(cursor), None, None) => {
+            engine
+                .thread_history_page(
+                    thread_id.into(),
+                    cursor.clone(),
+                    query.get("throughEntryId").cloned(),
+                    view,
+                )
+                .await
+        }
+        (None, Some(id), None) | (None, None, Some(id))
+            if !id.is_empty()
+                && !query.contains_key("throughEntryId")
+                && view != conn_engine::HistoryView::Conversation =>
+        {
+            let anchor = if query.contains_key("aroundItemId") {
+                HistoryAnchor::Around(id.clone())
+            } else {
+                HistoryAnchor::After(id.clone())
+            };
+            engine
+                .thread_history_window(thread_id.into(), anchor, view)
+                .await
+        }
+        _ => return invalid(),
+    };
+    match result {
         Ok(ThreadHistory::Page(page)) => Json(page).into_response(),
         Ok(ThreadHistory::NotFound) => error(
             StatusCode::NOT_FOUND,
