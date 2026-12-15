@@ -1,0 +1,72 @@
+sequenceDiagram
+  %% kind: macos.app_sign
+  autonumber
+  %% lane O icon=workflow pill=caller tone=gray
+  %% lane G icon=gateway pill=control tone=blue
+  %% lane S icon=database pill=stores tone=green
+  %% lane M icon=server pill=signer tone=amber
+  participant O as Hub release orchestration<br/>Internal Rust only
+  participant G as Gateway<br/>orbit-gateway
+  participant S as Object store<br/>orbit-in-mini · orbit-out-mini
+  participant M as Signing Node<br/>mini · orbit-agent
+  O->>G: Sign ApprovedRelease<br/>target · release_version · source_commit · expected_input_sha256 · Idempotency-Key · ZIP
+  %%> Request:
+  %%> - Internal Hub Rust entry point only; no HTTP endpoint, MCP tool, or general CI command is exposed until a trusted release approval gate exists
+  %%> - Requires a validated `ApprovedRelease` binding `hardimpactdev/orbit`, semantic `release_version`, 40-character lowercase `source_commit`, and mandatory `expected_input_sha256`
+  %%> - Agent Station (`Conn Server.app`) is the sole operable release target; Commander (`Conn GPUI.app`) is explicitly refused pending owner decision
+  Note over G: Verify Hub control-plane authority and static policy<br/>Refuse Commander · require exact repo and valid metadata
+  %%> Requirements:
+  %%> - Caller must hold Hub control-plane authority (`403 macos_signing.caller_forbidden` for ordinary peers, CI runners with grants, or `mini`)
+  %%> - Target must be operable (`422 macos_signing.policy_violation` for Commander or wrong repository) and metadata and key valid (`422 validation.failed`)
+  alt Unauthorized, unapproved target, or invalid metadata
+    G--xO: Error<br/>403 macos_signing.caller_forbidden · 422 macos_signing.policy_violation · 422 validation.failed
+  else Authorized and valid
+    Note over G: Try immediate Idempotency-Key claim<br/>Never wait on an in-flight key
+    alt Same key busy in flight
+      G--xO: Immediate conflict<br/>409 operation.in_progress
+    else Key free locally
+      alt Existing Idempotency-Key in SQLite
+        Note over G: Hash ZIP within 180 s · check expected_input_sha256 and fingerprint<br/>Never return 200 JSON on repeat
+        alt Invalid archive, digest mismatch, or transfer timeout
+          G--xO: Error<br/>422 macos_signing.archive_invalid · 422 macos_signing.input_mismatch · 504 operation.timed_out
+        else Fingerprint differs
+          G--xO: Conflict<br/>409 operation.idempotency_conflict
+        else Stored Operation queued or running
+          G--xO: In progress<br/>409 operation.in_progress
+        else Stored Operation failed or cancelled
+          G--xO: Original failure<br/>Original error code and HTTP status
+        else Stored Operation succeeded
+          G--xO: Already consumed<br/>410 macos_signing.artifact_not_retained
+        end
+      else Fresh Idempotency-Key
+        Note over G: Check mini readiness and take exclusive mini claim<br/>macOS agent · seal key · online · one run at a time
+        alt mini missing, wrong host, offline, or busy
+          G--xO: Refusal<br/>503 node.not_found · 503 node.offline · 422 macos_signing.host_refused · 409 operation.target_busy
+        else mini ready and claimed
+          G->>S: Stream ZIP into orbit-in-mini (180 s timeout)<br/>Verify PK header · 1..=512 MiB · expected_input_sha256 · prepare orbit-out-mini
+          alt Staging fails, digest mismatches, times out, or caller disconnects
+            G->>S: Delete staged input object (15 s bound) and release claims
+            G--xO: Error<br/>422 archive_invalid · 422 input_mismatch · 502 input_unavailable · 504 operation.timed_out
+          else Input staged and verified
+            Note over G: Record Operation + Idempotency-Key atomically in SQLite<br/>Spawn job holding mini and key claims across disconnects
+            G->>M: Sealed order macos.app_sign (990 s order budget)<br/>bundle · release_version · source_commit · input ref · output key
+            M->>S: Download unsigned ZIP (180 s) · sign and verify · upload signed ZIP (180 s)
+            %%> Signing rules on mini:
+            %%> - Runs as active logged-in `primary_user` with Developer ID Application for team `9SVJ4SYB9B`, hardened runtime, secure timestamp, and no entitlements
+            %%> - Re-extracts the signed ZIP and verifies signature, designated requirement, `CFBundleShortVersionString`, and source commit plist key before upload
+            M-->>G: Typed AppSignReceipt or coded ActionError
+            alt Receipt valid and signed ZIP matches within 180 s transfer and 1,170 s job budget
+              G->>S: Take verified signed ZIP from orbit-out-mini
+              G->>S: Delete orbit-in-mini and orbit-out-mini objects (15 s bound each)
+              Note over G: Settle Operation succeeded (receipt only, no ZIP bytes)<br/>Release mini and key claims after settlement
+              G-->>O: SignedRelease<br/>Verified signed ZIP bytes + receipt (dropped if caller disconnected)
+            else Agent failure, bad receipt, output mismatch, or timeout
+              G->>S: Delete orbit-in-mini and orbit-out-mini objects (15 s bound each)
+              Note over G: Settle Operation failed with original error code<br/>Release mini and key claims after settlement
+              G--xO: Original failure<br/>Original error code and HTTP status
+            end
+          end
+        end
+      end
+    end
+  end

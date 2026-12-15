@@ -1,0 +1,93 @@
+---
+title: "macOS release signing"
+description: "How the Hub authorizes, dispatches, verifies, and cleans up macOS application release signing on mini."
+---
+
+Orbit signs approved macOS application release bundles through the internal `macos.app_sign` Operation, dispatched from the Hub to the `mini` signing Node over sealed JetStream orders and temporary object channels.
+
+<div className="flow-at" data-chart="gateway/macos-app-sign"></div>
+
+## Call boundary and approval
+
+Release signing is currently internal to trusted Hub Rust orchestration only (`orbit_gateway_core::macos_signing` and `gateway_release::macos_signing`). Orbit does not expose an HTTP endpoint, an MCP tool, or a general CI command for macOS signing because the Hub does not yet hold a live trusted release manifest or approval gate that can authenticate HTTP-submitted release bindings. Exposing an unguarded HTTP route would let a general Hub peer claim arbitrary versions or commits without verified approval.
+
+Every signing call requires both of the following:
+
+- **Hub control-plane authority.** The caller must resolve to the serving Gateway Node or a Node holding an active `gateway` role, matching its registered canonical WireGuard identity. Ordinary peers, CI runners (even with `node_access` grants to the Gateway or `mini`), and `mini` itself are refused with `403 macos_signing.caller_forbidden`.
+- **An immutable `ApprovedRelease` binding.** Callers must pass a validated binding naming the closed target, the sole approved repository (`hardimpactdev/orbit`), a semantic `release_version`, a 40-character lowercase `source_commit`, and a mandatory `expected_input_sha256` digest of the unsigned `.app` ZIP. Callers cannot pick arbitrary nodes, teams, certificate identities, bundle identifiers, helpers, entitlements, or signing flags.
+
+### Operable targets
+
+Policy is compiled statically for team `9SVJ4SYB9B`, certificate class `Developer ID Application` (Apple Developer ID CA OID `1.2.840.113635.100.6.2.6` and leaf OID `1.2.840.113635.100.6.1.13`), hardened runtime, secure timestamp, and zero entitlements on Node `mini`.
+
+| Target | Bundle | Bundle ID | Source commit plist key | Release signing status |
+| --- | --- | --- | --- | --- |
+| `AgentStation` | `Conn Server.app` | `com.nckrtl.conn-server` | `ConnServerCommit` | Operable. Sole release target enabled for signing. |
+| `Commander` | `Conn GPUI.app` | `com.nckrtl.conn` | `OrbitSourceCommit` | Refused (`422 macos_signing.policy_violation`) pending owner decision. |
+
+Commander's on-demand CEF framework is incompatible with hardened runtime under Orbit's no-entitlements signing policy. Orbit keeps the `Commander` (`ConnGpui`) schema intact to preserve unsigned packaging preparation without weakening entitlements or library validation, and explicitly refuses release signing execution until an owner decision settles the policy.
+
+## Execution, claims, and cleanup
+
+Before staging bytes, the Hub verifies caller authority, policy, idempotency state, `mini` readiness (registered managed macOS agent with a seal key and online presence), and exclusive lock availability on `mini`.
+
+1. The Hub verifies the `PK\x03\x04` local ZIP header, streams the unsigned ZIP into `orbit-in-mini`, enforces the 512 MiB cap, and checks the computed SHA-256 against `expected_input_sha256` in constant time. Any failure or disconnect during staging removes the staged object and sends no order.
+2. The Hub records the `macos.app_sign` Operation and `Idempotency-Key` atomically in SQLite. Neither the sealed `AppSignOrder` nor SQLite ever stores raw archive bytes.
+3. Ownership of both the exclusive `mini` claim and the `Idempotency-Key` claim transfers into the spawned Operation task. Dropping the caller future on disconnect detaches the wait without releasing either claim early, so no second caller can race `mini` or the key while `mini` is still signing.
+4. `mini` executes the order under the active logged-in unprivileged `primary_user` session, signs with hardened runtime and no entitlements, re-extracts and verifies the signature, designated requirement, `CFBundleShortVersionString`, and source commit plist entry, uploads the signed ZIP to `orbit-out-mini`, and returns a typed `AppSignReceipt`.
+5. The Hub validates every field of the receipt against static policy and the sent order, reads and verifies the signed ZIP's node ownership, size, SHA-256, and ZIP header from `orbit-out-mini`, deletes both temporary objects from `orbit-in-mini` and `orbit-out-mini`, settles the Operation in SQLite, and releases both claims. If the caller disconnected before completion, the Hub drops the in-memory signed archive buffer immediately after settlement.
+
+## Retention, idempotency, and retry
+
+The Hub never retains signed ZIP bytes after delivering them to the original caller. Repeated calls with the same `(caller, Idempotency-Key)` never return HTTP `200 OK` JSON and never re-dispatch work to `mini`:
+
+| Prior state for key | Result | HTTP status | Error code |
+| --- | --- | --- | --- |
+| Same key currently in flight | Rejected immediately (no blocking wait) | `409 Conflict` | `operation.in_progress` |
+| Recorded Operation `queued` or `running` | Rejected without re-dispatch | `409 Conflict` | `operation.in_progress` |
+| Recorded Operation `failed` or `cancelled` | Returns stored failure details | Original status | Original error code |
+| Recorded Operation `succeeded` (ZIP consumed) | Explicitly refused; includes `operation_id` and receipt metadata | `410 Gone` | `macos_signing.artifact_not_retained` |
+| Key reused with different target, version, commit, or ZIP | Rejected without touching `mini` | `409 Conflict` | `operation.idempotency_conflict` |
+
+To retry after a failure, or to produce a fresh signed ZIP if the original output was lost after a `succeeded` run, allocate a new `Idempotency-Key`.
+
+## Failure modes and error codes
+
+Every failure maps to a stable machine-readable code and canonical non-2xx HTTP status:
+
+| Error code | HTTP status | Cause |
+| --- | --- | --- |
+| `macos_signing.caller_forbidden` | `403` | Caller lacks Hub control-plane authority or identity scope does not match the registered Node. |
+| `macos_signing.policy_violation` | `422` | Unapproved repository, unsupported or disabled target (such as `Commander`), or bundle policy violation. |
+| `validation.failed` | `422` | Invalid `release_version`, `source_commit`, `Idempotency-Key`, or output path collision. |
+| `macos_signing.host_refused` | `422` | Signing Node is not `mini` or is not a managed macOS agent Node. |
+| `macos_signing.archive_invalid` | `422` | Empty, oversized, symlinked, non-regular, or non-ZIP input archive. |
+| `macos_signing.input_mismatch` | `422` | Computed unsigned ZIP SHA-256 did not match mandatory `expected_input_sha256` or `mini` observed a mismatch. |
+| `operation.target_busy` | `409` | Another `macos.app_sign` run is already holding `mini`. |
+| `operation.in_progress` | `409` | Same `(caller, Idempotency-Key)` is already in flight, queued, or running. |
+| `operation.idempotency_conflict` | `409` | Same `Idempotency-Key` was reused with different release metadata or unsigned ZIP bytes. |
+| `operation.cancelled` | `409` | Signing Operation was cancelled before completion. |
+| `macos_signing.artifact_not_retained` | `410` | Prior signing for this key succeeded and its signed ZIP was already consumed. |
+| `node.not_found`, `node.offline` | `503` | `mini` is unregistered, has no seal key, or is offline. |
+| `macos_signing.session_unavailable`, `macos_signing.identity_unavailable` | `503` | Active `primary_user` console session or unambiguous team `9SVJ4SYB9B` Developer ID identity is unavailable on `mini`. |
+| `operation.timed_out` | `504` | Input staging, repeat hashing, `mini` signing order, or signed ZIP download exceeded its timeout budget. |
+| `macos_signing.input_unavailable`, `macos_signing.output_unavailable`, `macos_signing.output_failed` | `502` | JetStream object channel read/write or local file write failed. |
+| `macos_signing.sign_failed`, `macos_signing.verify_failed` | `502` | `codesign`, `ditto`, or post-signing verification failed on `mini`. |
+| `macos_signing.bad_receipt`, `macos_signing.output_mismatch` | `502` | Agent receipt failed static policy checks or signed ZIP bytes did not match receipt size, SHA-256, or ZIP header. |
+
+## Limits and operational boundaries
+
+| Limit | Value |
+| --- | --- |
+| Maximum compressed ZIP size (input or output) | 512 MiB |
+| Maximum total extracted size across archive entries | 1 GiB |
+| Maximum archive entry count | 32,768 |
+| Concurrency on `mini` | 1 signing Operation at a time |
+| Transfer timeout (per Hub or agent upload/download) | 180 seconds |
+| Agent signing work budget (`ACTION_TIMEOUT`) | 600 seconds |
+| Gateway `macos.app_sign` order timeout | 990 seconds (600 s signing + 2 x 180 s transfers + 30 s margin) |
+| Spawned Hub Operation total timeout | 1,170 seconds (990 s order + 180 s Hub output download) |
+| Cleanup delete bound per temporary object | 15 seconds (bucket TTL expires any leftover after 24 hours) |
+| `Idempotency-Key` format | 1 to 128 ASCII chars from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-` |
+
+Because `macos.app_sign` is not a public HTTP or MCP endpoint and is not listed in `docs/openapi.json`, it has no public OpenAPI Swamp proof spec; behavior is verified through deterministic Rust unit and Gateway release-layer tests. See [Operations](/concepts/operations) for shared JetStream order sealing, journal, and timeout rules, and [Automatic releases and fleet rollouts](/concepts/fleet-releases) for Gateway and Agent fleet rollouts.

@@ -1,8 +1,9 @@
 //! macOS NATS RPC responder (`orbit_proto::rpc::serve`) and JetStream order consumer.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::ai_forwarder;
+use super::app_sign;
 use super::vmpal;
 use super::wireguard::WireGuardManager;
 use super::{config, host, metrics, sync::MacSync};
@@ -41,6 +43,8 @@ pub struct MacContext {
     pub sync: Arc<MacSync>,
     /// The agent Tool's version: the `/opt/orbit-agent/<version>` folder this agent runs from.
     pub runtime_version: Option<String>,
+    /// The private routes that publish the clones' Conn Servers on the node's Orbit address.
+    pub(crate) routes: Arc<vmpal::Routes>,
 }
 
 impl MacContext {
@@ -117,15 +121,28 @@ fn conn_guest(ctx: &MacContext) -> vmpal::SystemGuest {
     })
 }
 
-/// Core NATS RPC handler for macOS nodes (`node.doctor`, `tool.scan`, `task:turn`, `task.metrics`).
+/// Core NATS RPC handler for macOS nodes (`node.doctor`, `tool.scan`, `task:turn`, `task.metrics`,
+/// `operation.cancel`).
 pub struct MacRpcHandler {
     ctx: Arc<MacContext>,
     relay: Arc<MacRelay>,
+    journal: Journal,
+    in_flight: InFlight,
 }
 
 impl MacRpcHandler {
-    pub(crate) fn new(ctx: Arc<MacContext>, relay: Arc<MacRelay>) -> Self {
-        Self { ctx, relay }
+    pub(crate) fn new(
+        ctx: Arc<MacContext>,
+        relay: Arc<MacRelay>,
+        journal: Journal,
+        in_flight: InFlight,
+    ) -> Self {
+        Self {
+            ctx,
+            relay,
+            journal,
+            in_flight,
+        }
     }
 }
 
@@ -247,6 +264,10 @@ impl rpc::Handler for MacRpcHandler {
 
     async fn task_metrics(&self, call: rpc::TaskMetrics) -> Result<rpc::TaskMetricsReply, String> {
         self.relay.task_metrics(call).await
+    }
+
+    fn cancel_order(&self, call: rpc::CancelOrder) -> Result<rpc::CancelOrderReply, String> {
+        self.in_flight.cancel(&self.journal, call)
     }
 
     fn process_logs(&self, _: rpc::ProcessLogs) -> Result<rpc::ProcessLogsReply, String> {
@@ -505,19 +526,29 @@ pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
     json!({ "managers": managers })
 }
 
-/// Dispatches one opened JetStream order on macOS. `instance.task_export` needs the node's out-bucket and is refused
-/// here; the order consumer runs it through [`dispatch_order_with`].
+/// Dispatches one opened JetStream order on macOS. `instance.task_export` and `macos.app_sign` need
+/// the node's object channels and are refused here; the order consumer runs them through
+/// [`dispatch_order_with`].
 #[cfg(test)]
 pub fn dispatch_order(ctx: &MacContext, kind: &str, params: &Value) -> ActionResult {
-    dispatch_order_with(ctx, kind, params, None)
+    dispatch_order_with(
+        ctx,
+        kind,
+        params,
+        None,
+        None,
+        app_sign::RunControls::default(),
+    )
 }
 
-/// [`dispatch_order`] with the sink `instance.task_export` uploads its verified bundle to.
+/// [`dispatch_order`] with the object channels used by `instance.task_export` and `macos.app_sign`.
 fn dispatch_order_with(
     ctx: &MacContext,
     kind: &str,
     params: &Value,
     sink: Option<&dyn vmpal::BundleSink>,
+    signing_objects: Option<&dyn app_sign::ObjectChannel>,
+    signing_controls: app_sign::RunControls,
 ) -> ActionResult {
     let run_id = Uuid::new_v4();
     match kind {
@@ -640,11 +671,19 @@ fn dispatch_order_with(
                 })
             };
             vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
-                vmpal::create(uid, state_dir, &model, params)
+                vmpal::create(uid, state_dir, &ctx.routes, &model, params)
             })
         }
-        action::INSTANCE_DESTROY => vmpal_result(run_id, ctx, kind, params, vmpal::destroy),
+        action::INSTANCE_DESTROY => {
+            vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
+                vmpal::destroy(uid, state_dir, &ctx.routes, params)
+            })
+        }
         action::CONN_SESSION_ISSUE => match conn_session_issue(ctx, params) {
+            Ok(output) => ActionResult::success(run_id, output),
+            Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
+        },
+        action::CONN_SESSION_REVOKE => match vmpal::session_revoke(&conn_guest(ctx), params) {
             Ok(output) => ActionResult::success(run_id, output),
             Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
         },
@@ -673,6 +712,33 @@ fn dispatch_order_with(
                 ),
             ),
         },
+        action::MACOS_APP_SIGN => match signing_objects {
+            Some(objects) => match macos_signing_host_state(ctx) {
+                Ok(host_state) => {
+                    let runner = app_sign::SystemToolRunner {
+                        cancel: signing_controls.cancel.clone(),
+                    };
+                    match app_sign::run_with_controls(
+                        &host_state,
+                        objects,
+                        &runner,
+                        params,
+                        &signing_controls,
+                    ) {
+                        Ok(output) => ActionResult::success(run_id, output),
+                        Err(err) => ActionResult::failure(run_id, err),
+                    }
+                }
+                Err(err) => ActionResult::failure(run_id, err),
+            },
+            None => ActionResult::failure(
+                run_id,
+                ActionError::coded(
+                    orbit_proto::macos_signing::error_code::INPUT_UNAVAILABLE,
+                    "object channel unavailable for macos.app_sign",
+                ),
+            ),
+        },
         other => ActionResult::failure(
             run_id,
             ActionError::coded(
@@ -691,6 +757,25 @@ fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Val
     } else {
         apply_tool_write(ctx.primary_user.as_deref(), p, update)
     }
+}
+
+/// Snapshots and validates this macOS host's identity, actual root effective uid, active console
+/// uid, and resolved distinct non-root `primary_user` for `macos.app_sign`.
+fn macos_signing_host_state(ctx: &MacContext) -> Result<app_sign::HostState, ActionError> {
+    let primary_user = ctx
+        .primary_user
+        .as_deref()
+        .and_then(|name| host::resolve_unprivileged_user(name).ok())
+        .map(|user| {
+            let home = PathBuf::from(user.home());
+            app_sign::SigningUser {
+                name: user.name,
+                uid: user.uid,
+                gid: user.gid,
+                home,
+            }
+        });
+    app_sign::HostState::from_live_host(ctx.node.clone(), host::console_uid(), primary_user)
 }
 
 /// The uid VMPal commands run as: the `primary_user` under the root daemon, none in a developer's own run.
@@ -749,36 +834,111 @@ pub async fn restore_ai_clones(ctx: &Arc<MacContext>) {
     }
 }
 
-/// The orders this agent runs now, by id. It outlives one consumer pull, so a redelivery after a pull restart never
-/// runs an order a second time while the first run goes on.
+/// Publishes the private Conn routes of the clones this Mac's records trust, and closes routes whose clone is gone.
+/// Runs at startup and then on every tick, so a route whose guest or tunnel is not up yet opens once it is.
+pub async fn reconcile_conn_routes(ctx: &Arc<MacContext>) {
+    let ctx = Arc::clone(ctx);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let run_as =
+            vmpal_run_as(ctx.primary_user.as_deref()).map_err(|e| e.message().to_owned())?;
+        vmpal::recover_routes(run_as, Path::new(&ctx.state_dir), &ctx.routes)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "could not list the VMPal clones for their Conn routes")
+        }
+        Err(err) => tracing::warn!(%err, "reconciling the Conn routes panicked"),
+    }
+}
+
+/// The orders this agent runs now, by id, with each running order's cancellation flag. It outlives
+/// one consumer pull, so a redelivery after a pull restart never runs an order a second time while
+/// the first run goes on, and `operation.cancel` can signal running orders or fence queued ones.
 #[derive(Clone, Default)]
-pub struct InFlight(Arc<Mutex<HashSet<String>>>);
+pub struct InFlight(Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
 
 impl InFlight {
     fn claim(&self, order: &str) -> Option<Claim> {
-        self.0
+        let mut map = self
+            .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(order.to_owned())
-            .then(|| Claim(self.clone(), order.to_owned()))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.contains_key(order) {
+            return None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        map.insert(order.to_owned(), Arc::clone(&cancel));
+        Some(Claim {
+            in_flight: self.clone(),
+            order: order.to_owned(),
+            cancel,
+        })
+    }
+
+    /// Signals an in-flight order or durably fences an unstarted order in the journal so a stale
+    /// delivery cannot run later.
+    pub(crate) fn cancel(
+        &self,
+        journal: &Journal,
+        call: rpc::CancelOrder,
+    ) -> Result<rpc::CancelOrderReply, String> {
+        use rpc::CancelOrderReply::{Fenced, Finished, Recovering, Signaled};
+
+        if !orbit_proto::is_order_id(&call.id) {
+            return Err("validation.failed: invalid order id".into());
+        }
+        let map = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = journal
+            .get(&call.id)
+            .map_err(|err| format!("operation.cancel_failed: could not read the journal: {err}"))?;
+        if entry.as_ref().is_some_and(|entry| entry.result.is_some()) {
+            return Ok(Finished);
+        }
+        if let Some(cancel) = map.get(&call.id) {
+            cancel.store(true, Ordering::Release);
+            return Ok(Signaled);
+        }
+        if entry.is_some() {
+            return Ok(Recovering);
+        }
+        let result = ActionResult::failure(Uuid::nil(), rpc::cancelled());
+        journal
+            .put(&call.id, &call.kind, &result)
+            .map_err(|_| "operation.cancel_failed: could not fence the order".to_owned())?;
+        Ok(Fenced)
     }
 }
 
 /// An order this agent runs. Dropping it releases the id.
-struct Claim(InFlight, String);
+struct Claim {
+    in_flight: InFlight,
+    order: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Claim {
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+}
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        (self.0)
+        self.in_flight
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.1);
+            .remove(&self.order);
     }
 }
 
 /// The results journal folder in the agent's state folder.
-fn journal_dir(state_dir: &str) -> PathBuf {
+pub(crate) fn journal_dir(state_dir: &str) -> PathBuf {
     Path::new(state_dir).join("journal")
 }
 
@@ -871,17 +1031,40 @@ impl OrderHandler for MacOrderHandler {
     async fn execute<D: OrderDelivery>(
         &self,
         delivery: &D,
-        _claim: &Self::Claim,
-        _resuming: bool,
+        claim: &Self::Claim,
+        resuming: bool,
+        expires_at: DateTime<Utc>,
         request: orbit_proto::ActionRequest,
         ack_wait: Duration,
     ) -> (ActionResult, Option<Self::After>) {
+        if resuming && request.kind == action::MACOS_APP_SIGN {
+            return (
+                ActionResult::failure(
+                    request.id,
+                    ActionError::coded(
+                        "operation.interrupted",
+                        "macos.app_sign never resumes an interrupted order; send a fresh order with a new output key",
+                    ),
+                ),
+                None,
+            );
+        }
         let ctx = Arc::clone(&self.ctx);
         let sink = vmpal::JetStreamSink {
             client: self.client.clone(),
             runtime: tokio::runtime::Handle::current(),
             prefix: self.prefix.clone(),
             node: ctx.node.clone(),
+        };
+        let signing_objects = app_sign::JetStreamObjectChannel {
+            client: self.client.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            prefix: self.prefix.clone(),
+            node: ctx.node.clone(),
+        };
+        let signing_controls = app_sign::RunControls {
+            cancel: Some(claim.cancel_flag()),
+            expires_at: Some(expires_at),
         };
         with_progress_ack(delivery, ack_wait, async move {
             let mutation_lock = ctx.sync.mutation_lock();
@@ -893,7 +1076,14 @@ impl OrderHandler for MacOrderHandler {
             let kind = request.kind;
             let params = request.params;
             tokio::task::spawn_blocking(move || {
-                let result = dispatch_order_with(&ctx, &kind, &params, Some(&sink));
+                let result = dispatch_order_with(
+                    &ctx,
+                    &kind,
+                    &params,
+                    Some(&sink),
+                    Some(&signing_objects),
+                    signing_controls,
+                );
                 // The swap an agent Tool write prepared on this thread starts once the receipt is stored.
                 let pending = agent_install::take_pending().map(|plan| PendingSwap {
                     plan: Some(plan),
@@ -983,10 +1173,10 @@ pub async fn run_orders(
     ctx: Arc<MacContext>,
     changed: Arc<Notify>,
     shutdown: Arc<Notify>,
+    journal: Journal,
     in_flight: InFlight,
 ) -> anyhow::Result<()> {
     let js = jetstream::new(client.clone());
-    let journal = Journal::open(&journal_dir(&ctx.state_dir))?;
     match journal.prune() {
         Ok(0) => {}
         Ok(n) => tracing::info!(results = n, "pruned old journal results"),
@@ -1047,6 +1237,7 @@ mod tests {
             primary_user: None,
             started_at: Utc::now(),
             runtime_version: None,
+            routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
         }
     }
 
@@ -1384,5 +1575,106 @@ mod tests {
         assert!(in_flight.claim("op.1").is_some());
         drop(claim);
         assert!(in_flight.claim("op.0").is_some());
+    }
+
+    #[test]
+    fn macos_app_sign_refuses_without_object_channel() {
+        let result = dispatch_order(&ctx(), action::MACOS_APP_SIGN, &json!({}));
+        assert!(!result.ok);
+        assert_eq!(
+            result.error_code.as_deref(),
+            Some(orbit_proto::macos_signing::error_code::INPUT_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn macos_app_sign_refuses_non_root_agent_at_host_state_construction_before_storage() {
+        if host::is_root() {
+            return;
+        }
+        struct PanicObjects;
+        impl app_sign::ObjectChannel for PanicObjects {
+            fn out_bucket(&self) -> String {
+                panic!("object storage must not be touched when host state is refused");
+            }
+            fn download(
+                &self,
+                _: &str,
+                _: &std::path::Path,
+                _: u64,
+            ) -> Result<(u64, String), String> {
+                panic!("object download must not run when host state is refused");
+            }
+            fn upload(
+                &self,
+                _: &str,
+                _: &std::path::Path,
+                _: u64,
+            ) -> Result<(u64, String), String> {
+                panic!("object upload must not run when host state is refused");
+            }
+        }
+        let mut mini_ctx = ctx();
+        mini_ctx.node = orbit_proto::macos_signing::SIGNING_HOST.into();
+        let err = macos_signing_host_state(&mini_ctx)
+            .expect_err("non-root agent must fail host state construction");
+        assert_eq!(
+            err.code(),
+            orbit_proto::macos_signing::error_code::SESSION_UNAVAILABLE
+        );
+        let result = dispatch_order_with(
+            &mini_ctx,
+            action::MACOS_APP_SIGN,
+            &json!({}),
+            None,
+            Some(&PanicObjects),
+            app_sign::RunControls::default(),
+        );
+        assert!(!result.ok);
+        assert_eq!(
+            result.error_code.as_deref(),
+            Some(orbit_proto::macos_signing::error_code::SESSION_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn in_flight_cancel_fences_queued_signals_running_and_reports_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let in_flight = InFlight::default();
+        let cancel = |id: &str| rpc::CancelOrder {
+            id: id.into(),
+            kind: action::MACOS_APP_SIGN.into(),
+        };
+
+        assert_eq!(
+            in_flight.cancel(&journal, cancel("op.sign.0")).unwrap(),
+            rpc::CancelOrderReply::Fenced
+        );
+        let crate::journal::Recall::Answer(fenced) =
+            journal.recall("op.sign.0", action::MACOS_APP_SIGN).unwrap()
+        else {
+            panic!("fenced order must answer from journal");
+        };
+        assert_eq!(fenced.error_code.as_deref(), Some("operation.cancelled"));
+        assert_eq!(
+            in_flight.cancel(&journal, cancel("op.sign.0")).unwrap(),
+            rpc::CancelOrderReply::Finished
+        );
+
+        let claim = in_flight.claim("op.sign.1").unwrap();
+        assert!(!claim.cancel_flag().load(Ordering::Acquire));
+        assert_eq!(
+            in_flight.cancel(&journal, cancel("op.sign.1")).unwrap(),
+            rpc::CancelOrderReply::Signaled
+        );
+        assert!(claim.cancel_flag().load(Ordering::Acquire));
+        drop(claim);
+
+        journal.start("op.sign.2", action::MACOS_APP_SIGN).unwrap();
+        assert_eq!(
+            in_flight.cancel(&journal, cancel("op.sign.2")).unwrap(),
+            rpc::CancelOrderReply::Recovering
+        );
     }
 }

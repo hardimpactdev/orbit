@@ -16,8 +16,20 @@ use serde_json::{Value, json};
 use super::export::{self, BundleSink};
 use super::git::{self, Origin};
 use super::guest::{GUEST_WORKSPACE, GuestVm, SCRIPT_TIMEOUT};
+use super::route::{Routes, fake};
 use super::system::SystemHost;
 use super::{ModelFiles, check, create, destroy};
+
+/// The private address a live clone's route listens on: `ORBIT_TEST_VMPAL_LISTEN`, else a private address of this host
+/// standing in for the Orbit tunnel's. The routes admit only that address.
+pub(super) fn smoke_routes() -> (Routes, String) {
+    let listen = std::env::var("ORBIT_TEST_VMPAL_LISTEN")
+        .ok()
+        .and_then(|listen| listen.parse().ok())
+        .or_else(|| fake::stand_in().map(|(_, listen)| listen))
+        .expect("a private IPv4 address for the route: set ORBIT_TEST_VMPAL_LISTEN");
+    (fake::routes_for(listen), listen.to_string())
+}
 
 /// Model files for a live clone outside a node: a placeholder no forwarder admits, and the real Codex provider.
 pub(super) fn smoke_model(_: u64) -> Result<ModelFiles, String> {
@@ -38,11 +50,11 @@ fi
 /usr/bin/git rev-parse HEAD
 "#;
 
-struct Destroy(u64, std::path::PathBuf);
+struct Destroy<'a>(u64, std::path::PathBuf, &'a Routes);
 
-impl Drop for Destroy {
+impl Drop for Destroy<'_> {
     fn drop(&mut self) {
-        let _ = destroy(None, &self.1, &json!({"instance_id": self.0}));
+        let _ = destroy(None, &self.1, self.2, &json!({"instance_id": self.0}));
     }
 }
 
@@ -130,18 +142,20 @@ fn verify_check_merge_base_and_export_in_a_real_clone() {
         .unwrap_or(48374);
     let instance_id = 9_100_000_000 + u64::from(std::process::id());
     let state = tempfile::tempdir().expect("state dir");
+    let (routes, listen) = smoke_routes();
     create(
         None,
         state.path(),
+        &routes,
         &smoke_model,
         &json!({
             "instance_id": instance_id,
             "vm_template": {"name": template},
-            "conn": {"port": port, "title": "Smoke"},
+            "conn": {"listen": listen, "port": port, "title": "Smoke"},
         }),
     )
     .expect("create the clone");
-    let _destroy = Destroy(instance_id, state.path().to_path_buf());
+    let _destroy = Destroy(instance_id, state.path().to_path_buf(), &routes);
     let host = SystemHost::new(None);
     let guest = GuestVm::new(&host, instance_id);
 

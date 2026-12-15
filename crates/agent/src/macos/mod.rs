@@ -2,6 +2,7 @@
 //! local Unix-socket IPC for `Orbit.app`, NATS nkey auth, and JetStream KV presence & state.
 
 mod ai_forwarder;
+pub(crate) mod app_sign;
 pub mod config;
 pub mod host;
 pub mod ipc;
@@ -30,6 +31,9 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::credentials;
+
+/// How often the agent publishes the private Conn routes its records trust and closes those whose clone is gone.
+const CONN_ROUTE_INTERVAL_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Copy)]
 enum RefreshRequest {
@@ -272,7 +276,7 @@ async fn serve(
         changed: changed.clone(),
         sync: Arc::clone(&sync),
         activity: Mutex::new(Vec::new()),
-        wireguard: wg,
+        wireguard: wg.clone(),
         enroll_tx,
     });
     let _ipc_task = AbortOnDrop(tokio::spawn({
@@ -481,6 +485,10 @@ async fn serve(
         started_at,
         sync: Arc::clone(&sync),
         runtime_version: agent.runtime_version.clone(),
+        routes: Arc::new(vmpal::Routes::new(vmpal::tunnel_admit({
+            let wg = wg.clone();
+            move || wg.interface()
+        }))),
     });
 
     let mut presence_loop = tokio::spawn({
@@ -561,12 +569,21 @@ async fn serve(
         }
     }));
 
+    let journal = crate::journal::Journal::open(&nats::journal_dir(&state_dir))
+        .with_context(|| format!("open macOS order journal in {state_dir}"))?;
+    let in_flight = nats::InFlight::default();
+
     let _rpc_loop = AbortOnDrop(tokio::spawn({
         let client = client.clone();
         let prefix = subject_prefix.clone();
         let node = node.clone();
         let seal = Arc::clone(&seal);
-        let handler = Arc::new(nats::MacRpcHandler::new(Arc::clone(&ctx), relay));
+        let handler = Arc::new(nats::MacRpcHandler::new(
+            Arc::clone(&ctx),
+            relay,
+            journal.clone(),
+            in_flight.clone(),
+        ));
         async move {
             loop {
                 if let Err(err) = rpc::serve(
@@ -594,6 +611,18 @@ async fn serve(
         subject_prefix: subject_prefix.clone(),
     })));
 
+    // The private Conn routes of the clones that outlive this process; each opens once its guest and tunnel are up.
+    let _conn_routes = AbortOnDrop(tokio::spawn({
+        let ctx = Arc::clone(&ctx);
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(CONN_ROUTE_INTERVAL_SECS));
+            loop {
+                tick.tick().await;
+                nats::reconcile_conn_routes(&ctx).await;
+            }
+        }
+    }));
+
     let _orders_loop = AbortOnDrop(tokio::spawn({
         let client = client.clone();
         let prefix = subject_prefix;
@@ -601,7 +630,6 @@ async fn serve(
         let ctx = Arc::clone(&ctx);
         let changed = Arc::clone(&changed);
         let node_removed = Arc::clone(&node_removed);
-        let in_flight = nats::InFlight::default();
         async move {
             loop {
                 if let Err(err) = nats::run_orders(
@@ -611,6 +639,7 @@ async fn serve(
                     Arc::clone(&ctx),
                     Arc::clone(&changed),
                     Arc::clone(&node_removed),
+                    journal.clone(),
                     in_flight.clone(),
                 )
                 .await
@@ -721,6 +750,7 @@ mod tests {
             started_at: Utc::now(),
             sync: Arc::new(sync::MacSync::new("/tmp/orbit-mac-unused")),
             runtime_version: None,
+            routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
         };
         let ping = nats::dispatch_order(&ctx, orbit_proto::action::PING, &serde_json::json!({}));
         assert!(ping.ok);
