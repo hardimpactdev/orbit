@@ -113,7 +113,9 @@ MAX_COMPRESSION_RATIO = 100
 COMPRESSION_RATIO_MIN_BYTES = 10 * 1024 * 1024
 MAX_EVIDENCE_BYTES = 8 * 1024 * 1024
 MAX_CONFIG_BYTES = 2 * 1024 * 1024
-MAX_EVIDENCE_AGE_SECONDS = 24 * 3600
+# Covers ~72h offline-Polar retry windows while exact artifact & evidence bytes remain pinned
+# by SHA-256 and Hub revalidates exact CI before dispatch.
+MAX_EVIDENCE_AGE_SECONDS = 4 * 24 * 3600
 MAX_CLOCK_SKEW_SECONDS = 300
 MIN_VALIDITY_MARGIN_SECONDS = 300
 MAX_STORED_OPERATIONS = 64
@@ -293,6 +295,7 @@ class RuntimeConfig:
     sysctl_bin: Path
     hostname_bin: Path
     now_utc: datetime | None = None
+    quick_timeout_seconds: int = TOOL_TIMEOUT_QUICK
     allowed_root_symlinks: frozenset[tuple[str, str]] = frozenset({
         ("/var", "private/var"),
         ("/tmp", "private/tmp"),
@@ -564,6 +567,15 @@ def atomic_write_private(path: Path, data: bytes) -> None:
 
 
 # ---- Subprocess runner (fixed binaries, sealed environment, no shell) -------
+
+def _is_keychain_interaction_refused(stdout: bytes, stderr: bytes) -> bool:
+    """Return True only when Apple explicitly reports non-interactive keychain lock/ACL refusal."""
+    combined = (stderr + b"\n" + stdout).decode("utf-8", "replace").lower()
+    return (
+        "errsecinteractionnotallowed" in combined
+        or "user interaction is not allowed" in combined
+    )
+
 
 def run_tool(
     cmd: list[str],
@@ -1043,8 +1055,11 @@ def match_login_keychain_identity(
         [str(ctx.security_bin), "find-identity", "-v", "-p", "codesigning", str(ctx.login_keychain)],
         ctx,
         tmpdir,
+        timeout=ctx.quick_timeout_seconds,
     )
     if res.returncode != 0:
+        if _is_keychain_interaction_refused(res.stdout, res.stderr):
+            raise ReleaseError("keychain_locked", "non-interactive login keychain access refused")
         raise ReleaseError("keychain_unavailable", "cannot query valid codesigning identities in login keychain")
 
     matched: list[str] = []
@@ -1854,24 +1869,32 @@ def discover_polar_device(
     redactor: Redactor,
 ) -> PolarDevice:
     out_json = tmpdir / f"devices-{os.urandom(4).hex()}.json"
-    res = run_tool(
-        [
-            str(ctx.xcrun_bin),
-            "devicectl",
-            "list",
-            "devices",
-            "--json-output",
-            str(out_json),
-            "--omit-deprecated-fields-in-json",
-            "--quiet",
-        ],
-        ctx,
-        tmpdir,
-        timeout=TOOL_TIMEOUT_QUICK,
-    )
+    try:
+        res = run_tool(
+            [
+                str(ctx.xcrun_bin),
+                "devicectl",
+                "list",
+                "devices",
+                "--json-output",
+                str(out_json),
+                "--omit-deprecated-fields-in-json",
+                "--quiet",
+            ],
+            ctx,
+            tmpdir,
+            timeout=ctx.quick_timeout_seconds,
+        )
+    except ReleaseError as exc:
+        if exc.code == "tool_timeout":
+            raise ReleaseError("devicectl_list_failed", "devicectl list devices timed out")
+        raise
     if res.returncode != 0:
         raise ReleaseError("devicectl_list_failed", "devicectl list devices failed")
-    result = _parse_devicectl_json(out_json, "list devices")
+    try:
+        result = _parse_devicectl_json(out_json, "list devices")
+    except ReleaseError as exc:
+        raise ReleaseError("devicectl_list_failed", exc.message)
     devices = result.get("devices")
     if not isinstance(devices, list):
         raise ReleaseError("devicectl_list_failed", "devicectl list devices returned invalid devices list")
@@ -1960,26 +1983,34 @@ def read_installed_app_on_polar(
 ) -> InstalledAppInfo:
     is_post = phase == "after"
     out_json = tmpdir / f"apps-{phase}-{os.urandom(4).hex()}.json"
-    res = run_tool(
-        [
-            str(ctx.xcrun_bin),
-            "devicectl",
-            "device",
-            "info",
-            "apps",
-            "--device",
-            polar.target_id,
-            "--bundle-id",
-            BUNDLE_ID,
-            "--json-output",
-            str(out_json),
-            "--omit-deprecated-fields-in-json",
-            "--quiet",
-        ],
-        ctx,
-        tmpdir,
-        timeout=TOOL_TIMEOUT_QUICK,
-    )
+    try:
+        res = run_tool(
+            [
+                str(ctx.xcrun_bin),
+                "devicectl",
+                "device",
+                "info",
+                "apps",
+                "--device",
+                polar.target_id,
+                "--bundle-id",
+                BUNDLE_ID,
+                "--json-output",
+                str(out_json),
+                "--omit-deprecated-fields-in-json",
+                "--quiet",
+            ],
+            ctx,
+            tmpdir,
+            timeout=ctx.quick_timeout_seconds,
+        )
+    except ReleaseError as exc:
+        if exc.code == "tool_timeout":
+            raise ReleaseError(
+                "post_install_verification_failed" if is_post else "devicectl_info_failed",
+                f"timed out reading installed app state on Polar ({phase})",
+            )
+        raise
     if res.returncode != 0:
         raise ReleaseError(
             "post_install_verification_failed" if is_post else "devicectl_info_failed",
@@ -2155,6 +2186,14 @@ def sign_and_verify_bundle(
         timeout=TOOL_TIMEOUT_SIGN,
     )
     if sign_res.returncode != 0:
+        # Classify explicit Apple non-interactive keychain refusal into retryable `keychain_locked`
+        # (staging only; no archive retained and no install attempted). Never echo raw stderr/stdout
+        # and never reclassify unknown codesign failures as retryable.
+        if _is_keychain_interaction_refused(sign_res.stdout, sign_res.stderr):
+            raise ReleaseError(
+                "keychain_locked",
+                "non-interactive login keychain access refused during codesign",
+            )
         raise ReleaseError("codesign_failed", "codesign failed to sign Conn.app with Apple Development identity")
 
     # Package signed Conn.app into a deterministic zip archive

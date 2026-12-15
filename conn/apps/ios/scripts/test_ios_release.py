@@ -453,6 +453,7 @@ class OfflineHarness:
             f'  1) {self.cert_sha1} "{CANARY_CERT_CN}"\n     1 valid identities found\n',
         )
         self.set_fake("codesign_sign_rc", "0")
+        self.set_fake("codesign_sign_stderr", "")
         self.set_fake("codesign_verify_rc", "0")
         self.set_fake(
             "codesign_dvv",
@@ -479,6 +480,9 @@ class OfflineHarness:
         self.set_fake("install_rc", "0")
         self.set_fake("install_outcome", "success")
         self.set_fake("install_updates_app", "1")
+        self.set_fake("devices_sleep", "0")
+        self.set_fake("apps_before_sleep", "0")
+        self.set_fake("apps_after_sleep", "0")
 
     @staticmethod
     def make_device(
@@ -588,7 +592,13 @@ class OfflineHarness:
         os.chmod(ev_path, evidence_mode)
         return art_path, ev_path, hashlib.sha256(zip_bytes).hexdigest()
 
-    def runtime(self, *, platform: str = "darwin", now_utc: datetime = FIXED_NOW) -> R.RuntimeConfig:
+    def runtime(
+        self,
+        *,
+        platform: str = "darwin",
+        now_utc: datetime = FIXED_NOW,
+        quick_timeout_seconds: int = R.TOOL_TIMEOUT_QUICK,
+    ) -> R.RuntimeConfig:
         return R.RuntimeConfig(
             platform=platform,
             uid=os.getuid(),
@@ -605,6 +615,7 @@ class OfflineHarness:
             sysctl_bin=self.bin_dir / "sysctl",
             hostname_bin=self.bin_dir / "hostname",
             now_utc=now_utc,
+            quick_timeout_seconds=quick_timeout_seconds,
             extra_subprocess_env={
                 "FAKE_DIR": str(self.fake_dir),
                 "FAKE_LOG": str(self.log_path),
@@ -745,6 +756,9 @@ args = sys.argv[1:]
 if "--force" in args and "--sign" in args:
     rc = int((f / "codesign_sign_rc").read_text().strip())
     if rc != 0:
+        err_msg = (f / "codesign_sign_stderr").read_text()
+        if err_msg:
+            sys.stderr.write(err_msg)
         sys.exit(rc)
     app = pathlib.Path(args[-1])
     ent_path = pathlib.Path(args[args.index("--entitlements") + 1])
@@ -798,7 +812,7 @@ sys.stderr.write("unexpected codesign args\\n")
 sys.exit(98)
 """)
         self._write_exe("xcrun", """
-import json, os, pathlib, plistlib, sys
+import json, os, pathlib, plistlib, sys, time
 f = pathlib.Path(os.environ["FAKE_DIR"])
 with open(os.environ["FAKE_LOG"], "a") as lg:
     lg.write("xcrun " + " ".join(sys.argv[1:]) + "\\n")
@@ -812,6 +826,9 @@ for forbidden in ("uninstall", "launch", "altool", "notarytool", "pair", "settin
 
 if args[:3] == ["devicectl", "list", "devices"]:
     assert "--omit-deprecated-fields-in-json" in args
+    slp = float((f / "devices_sleep").read_text().strip())
+    if slp > 0:
+        time.sleep(slp)
     out = pathlib.Path(args[args.index("--json-output") + 1])
     out.write_text((f / "devices.json").read_text(), encoding="utf-8")
     sys.exit(int((f / "devices_rc").read_text().strip()))
@@ -819,6 +836,10 @@ if args[:3] == ["devicectl", "list", "devices"]:
 if args[:4] == ["devicectl", "device", "info", "apps"]:
     assert "--omit-deprecated-fields-in-json" in args
     out = pathlib.Path(args[args.index("--json-output") + 1])
+    slp_key = "apps_after_sleep" if out.name.startswith("apps-after-") else "apps_before_sleep"
+    slp = float((f / slp_key).read_text().strip())
+    if slp > 0:
+        time.sleep(slp)
     out.write_text((f / "polar_apps.json").read_text(), encoding="utf-8")
     sys.exit(int((f / "polar_apps_rc").read_text().strip()))
 
@@ -1155,12 +1176,20 @@ class TestIosPolarRelease(unittest.TestCase):
             ({"checks": {"ci_verified": False}}, "checks_refused"),
             ({"checks": {"xcode_tests_passed": False}}, "checks_refused"),
             ({"checks": {"ci_head_sha": COMMIT_B}}, "checks_refused"),
-            ({"created_at": (FIXED_NOW - timedelta(hours=30)).isoformat().replace("+00:00", "Z")}, "evidence_stale"),
+            ({"created_at": (FIXED_NOW - timedelta(hours=97)).isoformat().replace("+00:00", "Z")}, "evidence_stale"),
         ]
         for overrides, expected_code in bad_cases:
             a, e, s = h.stage_release(evidence_overrides=overrides)
             _, res = R.execute_release(artifact_path=a, evidence_path=e, expected_sha256=s, ctx=h.runtime())
             self.assertEqual(res["error_code"], expected_code, overrides)
+
+        # 72h-old (3-day) evidence passes when exact bytes & digests match (covers ~72h offline Polar retries)
+        a72, e72, s72 = h.stage_release(
+            evidence_overrides={"created_at": (FIXED_NOW - timedelta(hours=72)).isoformat().replace("+00:00", "Z")}
+        )
+        code, res = R.execute_release(artifact_path=a72, evidence_path=e72, expected_sha256=s72, ctx=h.runtime())
+        self.assertEqual(code, R.EXIT_OK, res)
+        self.assertEqual(res["status"], "installed")
 
     def test_refuses_unsafe_archives_nested_code_extensions_and_simulator_builds(self) -> None:
         h = self.make_harness()
@@ -1504,6 +1533,73 @@ class TestIosPolarRelease(unittest.TestCase):
         )
         self.assertEqual(code, R.EXIT_DOWNGRADE)
         self.assertEqual(res["error_code"], "ledger_monotonicity_refused")
+
+    def test_pre_sign_devicectl_timeouts_vs_post_install_timeout_and_codesign_keychain_locked(self) -> None:
+        h = self.make_harness()
+        art, ev, sha = h.stage_release(version="0.1.0", build="145")
+
+        # 1. Pre-sign devicectl list devices timeout -> devicectl_list_failed (no codesign/install)
+        h.set_fake("devices_sleep", "2")
+        code, res = R.execute_release(
+            artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime(quick_timeout_seconds=1)
+        )
+        self.assertEqual(code, R.EXIT_ERROR)
+        self.assertEqual(res["error_code"], "devicectl_list_failed")
+        self.assertNotRegex(h.read_log(), r"(?m)^codesign ")
+        self.assertNotIn("devicectl device install", h.read_log())
+
+        # 2. Pre-sign devicectl device info apps timeout -> devicectl_info_failed (no codesign/install)
+        h.reset_fake_state()
+        h.log_path.write_text("", encoding="utf-8")
+        h.set_fake("apps_before_sleep", "2")
+        code, res = R.execute_release(
+            artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime(quick_timeout_seconds=1)
+        )
+        self.assertEqual(code, R.EXIT_ERROR)
+        self.assertEqual(res["error_code"], "devicectl_info_failed")
+        self.assertNotRegex(h.read_log(), r"(?m)^codesign ")
+        self.assertNotIn("devicectl device install", h.read_log())
+
+        # 3. codesign locked keychain (errSecInteractionNotAllowed / User interaction is not allowed)
+        #    -> stable `keychain_locked`, zero raw sensitive output leaked, no archive retained/installed
+        for apple_msg in (
+            f"errSecInteractionNotAllowed: {CANARY_CERT_CN} ({h.cert_sha1})\n",
+            f"Warning: User interaction is not allowed. ({CANARY_UDID})\n",
+        ):
+            h.reset_fake_state()
+            h.log_path.write_text("", encoding="utf-8")
+            h.set_fake("codesign_sign_rc", "1")
+            h.set_fake("codesign_sign_stderr", apple_msg)
+            code, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
+            self.assertEqual(code, R.EXIT_ERROR)
+            self.assertEqual(res["error_code"], "keychain_locked")
+            self.assertNotIn("devicectl device install", h.read_log())
+            self.assertFalse((h.state_dir / "archives").exists())
+            self.assertNotIn("errSecInteractionNotAllowed", json.dumps(res))
+            self.assertNotIn("User interaction is not allowed", json.dumps(res))
+            self.assert_no_canary_leaks(json.dumps(res), h)
+
+        # 4. Unknown codesign failure -> `codesign_failed` (never reclassified as `keychain_locked`)
+        h.reset_fake_state()
+        h.set_fake("codesign_sign_rc", "1")
+        h.set_fake("codesign_sign_stderr", "CSSMERR_TP_CERT_REVOKED\n")
+        code, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
+        self.assertEqual(code, R.EXIT_ERROR)
+        self.assertEqual(res["error_code"], "codesign_failed")
+        self.assertNotIn("CSSMERR_TP_CERT_REVOKED", json.dumps(res))
+
+        # 5. Post-install devicectl device info apps timeout -> post_install_verification_failed
+        #    (NEVER devicectl_info_failed; preserves separate post-install evidence / pending_install!)
+        h.reset_fake_state()
+        h.set_fake("apps_after_sleep", "2")
+        code, res = R.execute_release(
+            artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime(quick_timeout_seconds=1)
+        )
+        self.assertEqual(code, R.EXIT_ERROR)
+        self.assertEqual(res["error_code"], "post_install_verification_failed")
+        state = json.loads((h.state_dir / "state.json").read_text())
+        self.assertIsNone(state["last_verified_install"])
+        self.assertEqual(state["pending_install"]["build_number"], "145")
 
     def test_cli_exposes_no_developer_bypass_or_override_flags(self) -> None:
         parser = R.build_parser()
