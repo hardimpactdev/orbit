@@ -31,7 +31,7 @@ sequenceDiagram
         Note over G: Skip cAdvisor update · desired spec and WireGuard /healthz probe already match
       else Active running cAdvisor spec differs
         G->>N: In-place sealed process.update order for existing cAdvisor Process
-        %%> Triggered when the stored active cAdvisor spec differs from the desired spec, such as adding the private WireGuard `http://<wireguard_ip>:19102/healthz` Docker `HEALTHCHECK`.
+        %%> Triggered only by explicit `metrics:exporter:enable` calls when the stored active cAdvisor spec differs from the desired spec, such as adding the private WireGuard `http://<wireguard_ip>:19102/healthz` Docker `HEALTHCHECK`. Automatic post-converge hooks (`node:add`, `node:converge`) leave an already active running cAdvisor Process and its stored spec unchanged.
         N->>D: Park current container, start replacement with WireGuard /healthz HEALTHCHECK, verify stability and Docker health
         alt Candidate passes stability and Docker health check
           D-->>N: Running and healthy
@@ -55,6 +55,6 @@ sequenceDiagram
     G->>N: Converge node_exporter (port 19100) and cAdvisor (port 19102) Processes on Linux
     N->>D: Keep active running node_exporter or recreate if missing, stopped, or failed
     N->>D: Reconcile cAdvisor using the same spec check, in-place process.update, rollback, or create flow
-    %%> Docker mode preserves active running `node_exporter` and reconciles `cAdvisor` with the same rules as host mode: skip when the active spec matches, run in-place `process.update` with rollback or `process.rollback_failed` when the spec differs (such as a missing private WireGuard `/healthz` probe), or recreate via `process.create` when missing, stopped, or failed.
+    %%> Explicit `metrics:exporter:enable` in Docker mode preserves active running `node_exporter` and reconciles `cAdvisor` with the same rules as explicit host mode: skip when the active spec matches, run in-place `process.update` with rollback or `process.rollback_failed` when the spec differs (such as a missing private WireGuard `/healthz` probe), or recreate via `process.create` when missing, stopped, or failed.
   end
   Note over G: Settle the Operation

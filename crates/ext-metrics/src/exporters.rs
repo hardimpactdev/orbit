@@ -33,6 +33,12 @@ pub(super) enum Exporter {
     Cadvisor,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunningProcess {
+    Keep,
+    ReconcileSpec,
+}
+
 impl Exporter {
     pub(super) const ALL: [Self; 2] = [Self::Node, Self::Cadvisor];
 
@@ -196,7 +202,16 @@ pub(super) async fn enable(
             let existing = store::node_exporters(&db, &node).await?;
             match mode {
                 ExporterMode::Host => {
-                    converge_host(&*job_host, &db, &facts, existing, address, port).await
+                    converge_host(
+                        &*job_host,
+                        &db,
+                        &facts,
+                        existing,
+                        address,
+                        port,
+                        RunningProcess::ReconcileSpec,
+                    )
+                    .await
                 }
                 ExporterMode::Docker => {
                     install_docker(&*job_host, &db, &node, existing, address).await
@@ -314,7 +329,11 @@ async fn install_docker(
     }
     store::select_exporters(db, &selected).await?;
     for exporter in Exporter::ALL {
-        ensure_process(host, &selected, exporter).await?;
+        let running = match exporter {
+            Exporter::Node => RunningProcess::Keep,
+            Exporter::Cadvisor => RunningProcess::ReconcileSpec,
+        };
+        ensure_process(host, &selected, exporter, running).await?;
     }
     Ok(())
 }
@@ -352,6 +371,7 @@ async fn converge_host(
     existing: Option<Exporters>,
     address: Ipv4Addr,
     port: u16,
+    running_cadvisor: RunningProcess,
 ) -> HostResult<()> {
     let node = &facts.name;
     let mut selected = placement(node, address, ExporterMode::Host, port);
@@ -396,7 +416,7 @@ async fn converge_host(
     }
     if result.docker_available {
         remove_process(host, &selected, Exporter::Node).await?;
-        ensure_process(host, &selected, Exporter::Cadvisor).await?;
+        ensure_process(host, &selected, Exporter::Cadvisor, running_cadvisor).await?;
     } else {
         for exporter in Exporter::ALL {
             if let Err(error) = remove_process(host, &selected, exporter).await {
@@ -484,13 +504,23 @@ pub(super) async fn auto_enroll(host: &dyn Host, node: &str) -> HostResult<()> {
         return Ok(());
     }
     let port = existing.as_ref().map_or(NODE_EXPORTER_PORT, |row| row.port);
-    converge_host(host, &db, &facts, existing, address, port).await
+    converge_host(
+        host,
+        &db,
+        &facts,
+        existing,
+        address,
+        port,
+        RunningProcess::Keep,
+    )
+    .await
 }
 
 async fn ensure_process(
     host: &dyn Host,
     placement: &Exporters,
     exporter: Exporter,
+    running: RunningProcess,
 ) -> HostResult<()> {
     let desired = exporter.spec(placement);
     if let Some(process) = host
@@ -500,7 +530,7 @@ async fn ensure_process(
         if process.status == "active"
             && host.docker_process_state(&process).await?.as_deref() == Some("running")
         {
-            if matches!(exporter, Exporter::Cadvisor)
+            if running == RunningProcess::ReconcileSpec
                 && let Some(operation) = host.process_reconcile_docker(process.id, desired).await?
             {
                 settled(host, operation).await?;

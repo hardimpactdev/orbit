@@ -1670,11 +1670,48 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
         .assert_status(409)
         .assert_json_path("error.code", "process.extension_managed");
 
+    let expected_healthcheck = json!([
+        "wget",
+        "-q",
+        "-O",
+        "/dev/null",
+        "http://127.0.0.1:19102/healthz"
+    ]);
     let state = state(&app).await;
     let agent = state.bus.agent().unwrap();
+
+    // Automatic post-converge hook preserves an already active running legacy cAdvisor as-is.
+    let before_auto = agent.runs().len();
+    orbit_gateway_core::extensions::node_converged(EXPORTER).await;
+    let auto_runs = &agent.runs()[before_auto..];
+    assert!(
+        auto_runs
+            .iter()
+            .any(|run| run.node == EXPORTER && run.kind == action::METRICS_EXPORTER_CONVERGE),
+        "auto_enroll should still converge the native host exporter: {auto_runs:?}"
+    );
+    assert!(
+        !auto_runs.iter().any(|run| matches!(
+            run.kind.as_str(),
+            action::PROCESS_UPDATE | action::PROCESS_CREATE | action::PROCESS_DESTROY
+        )),
+        "auto_enroll must not update, recreate, or destroy a running cAdvisor: {auto_runs:?}"
+    );
+    let after_auto = db::processes::get_process(cadvisor.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_auto.status, "active");
+    assert_eq!(after_auto.spec, legacy_spec);
+    assert!(
+        after_auto.spec["startup"]
+            .get("healthcheck_command")
+            .is_none()
+    );
+
     let before = agent.runs().len();
 
-    // Negative: first update rolls back -> operation fails, stored spec keeps legacy shape.
+    // Negative: first explicit enable update rolls back -> operation fails, stored spec keeps legacy shape.
     let rolled_back = put().await;
     rolled_back.assert_status(202);
     assert_eq!(
@@ -1692,7 +1729,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
             .is_none()
     );
 
-    // Positive: targeted retry applies in-place to the same Process ID with private /healthz.
+    // Positive: explicit host enable applies in-place to the same Process ID with private /healthz.
     let applied = put().await;
     applied.assert_status(202);
     settled(&app, &applied.json()["data"], "metrics.exporter_enable").await;
@@ -1702,13 +1739,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
         .unwrap();
     assert_eq!(
         updated.spec["startup"]["healthcheck_command"],
-        json!([
-            "wget",
-            "-q",
-            "-O",
-            "/dev/null",
-            "http://127.0.0.1:19102/healthz"
-        ])
+        expected_healthcheck
     );
 
     let runs = agent.runs();
@@ -1723,13 +1754,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
         assert_eq!(run.params["process_id"], json!(cadvisor.id));
         assert_eq!(
             run.params["startup"]["healthcheck_command"],
-            json!([
-                "wget",
-                "-q",
-                "-O",
-                "/dev/null",
-                "http://127.0.0.1:19102/healthz"
-            ])
+            expected_healthcheck
         );
     }
     assert!(!recent.iter().any(|run| matches!(
@@ -1737,7 +1762,7 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
         action::PROCESS_CREATE | action::PROCESS_DESTROY
     )));
 
-    // Idempotence: a subsequent targeted enable does not recreate or update cAdvisor again.
+    // Idempotence: a subsequent explicit host enable does not recreate or update cAdvisor again.
     let after_apply = agent.runs().len();
     let repeat = put().await;
     repeat.assert_status(202);
@@ -1749,6 +1774,110 @@ async fn cadvisor_healthcheck_reconciles_running_legacy_process_targeted_and_ide
             action::PROCESS_UPDATE | action::PROCESS_CREATE | action::PROCESS_DESTROY
         )),
         "converged cadvisor must not be recreated or updated again: {repeat_runs:?}"
+    );
+
+    // Explicit docker-mode enable also reconciles a running legacy cAdvisor in-place and is idempotent.
+    let put_docker = || {
+        app.request(Method::PUT, EXPORTERS)
+            .json(json!({"mode": "docker"}))
+    };
+    let switched = put_docker().await;
+    switched.assert_status(202);
+    settled(&app, &switched.json()["data"], "metrics.exporter_enable").await;
+    db::processes::set_spec(cadvisor.id, &legacy_spec, Utc::now())
+        .await
+        .unwrap();
+
+    let before_docker_reconcile = agent.runs().len();
+    let docker_reconciled = put_docker().await;
+    docker_reconciled.assert_status(202);
+    settled(
+        &app,
+        &docker_reconciled.json()["data"],
+        "metrics.exporter_enable",
+    )
+    .await;
+    let docker_runs = &agent.runs()[before_docker_reconcile..];
+    let docker_updates: Vec<_> = docker_runs
+        .iter()
+        .filter(|run| run.kind == action::PROCESS_UPDATE)
+        .collect();
+    assert_eq!(docker_updates.len(), 1);
+    assert_eq!(docker_updates[0].node, EXPORTER);
+    assert_eq!(docker_updates[0].params["process_id"], json!(cadvisor.id));
+    assert_eq!(
+        docker_updates[0].params["startup"]["healthcheck_command"],
+        expected_healthcheck
+    );
+    assert!(!docker_runs.iter().any(|run| matches!(
+        run.kind.as_str(),
+        action::PROCESS_CREATE | action::PROCESS_DESTROY
+    )));
+    assert_eq!(
+        db::processes::get_process(cadvisor.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .spec["startup"]["healthcheck_command"],
+        expected_healthcheck
+    );
+
+    let after_docker_reconcile = agent.runs().len();
+    let docker_repeat = put_docker().await;
+    docker_repeat.assert_status(202);
+    settled(
+        &app,
+        &docker_repeat.json()["data"],
+        "metrics.exporter_enable",
+    )
+    .await;
+    let docker_repeat_runs = &agent.runs()[after_docker_reconcile..];
+    assert!(
+        !docker_repeat_runs.iter().any(|run| matches!(
+            run.kind.as_str(),
+            action::PROCESS_UPDATE | action::PROCESS_CREATE | action::PROCESS_DESTROY
+        )),
+        "converged docker-mode cadvisor must not be recreated or updated again: {docker_repeat_runs:?}"
+    );
+
+    // Automatic repair via node_converged recreates a failed cAdvisor with the private /healthz probe.
+    let back_to_host = put().await;
+    back_to_host.assert_status(202);
+    settled(
+        &app,
+        &back_to_host.json()["data"],
+        "metrics.exporter_enable",
+    )
+    .await;
+    db::processes::set_state(cadvisor.id, "failed", None, None, Utc::now())
+        .await
+        .unwrap();
+    let before_repair = agent.runs().len();
+    orbit_gateway_core::extensions::node_converged(EXPORTER).await;
+    let repair_runs = &agent.runs()[before_repair..];
+    assert!(
+        repair_runs
+            .iter()
+            .any(|run| run.kind == action::PROCESS_DESTROY
+                && run.params["process_id"] == json!(cadvisor.id))
+    );
+    assert!(
+        repair_runs
+            .iter()
+            .any(|run| run.kind == action::PROCESS_CREATE
+                && run.params["startup"]["healthcheck_command"] == expected_healthcheck)
+    );
+    let repaired = db::processes::list_processes(&owner, None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name.starts_with("metrics-cadvisor-"))
+        .expect("repaired cadvisor process");
+    assert_ne!(repaired.id, cadvisor.id);
+    assert_eq!(repaired.status, "active");
+    assert_eq!(
+        repaired.spec["startup"]["healthcheck_command"],
+        expected_healthcheck
     );
     server.abort();
 }
