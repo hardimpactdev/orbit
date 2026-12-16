@@ -1677,3 +1677,158 @@ async fn macos_migration_handles_restart_unified_retry_budget_manual_bypass_and_
     .unwrap();
     assert_eq!(action, MacosNodeAction::Halted);
 }
+
+/// How a scripted Linux agent answers its next agent swap.
+#[derive(Clone, Copy, Debug)]
+enum Swap {
+    /// The agent keeps running and records `tool.agent_update_busy` with this `busy_reason`.
+    Busy(Option<&'static str>),
+    /// The new agent runs and passed its checks.
+    Install,
+    /// The swap rolled back with this code.
+    Fail(&'static str),
+}
+
+type Scripts = Arc<Mutex<std::collections::HashMap<String, std::collections::VecDeque<Swap>>>>;
+
+/// A Gateway whose fake Linux agents answer each agent swap from `scripts` (default: install) and
+/// report it in their heartbeat, as `wait_for_swap` reads it. Every other Tool converges unchanged,
+/// except an apt Tool named `held`, which fails.
+fn scripted(gateway: &AppState, scripts: &Scripts) -> AppState {
+    let presence = gateway.presence.clone();
+    let scripts = Arc::clone(scripts);
+    let agent = crate::bus::fake::Agent::new_with_node(move |node_name, kind, params| {
+        if kind != action::TOOL_CONVERGE {
+            return Ok(json!({"roles": {}}));
+        }
+        let mut results = Vec::new();
+        for tool in params["tools"].as_array().unwrap() {
+            if tool["manager"] != tools::AGENT_MANAGER {
+                results.push(if tool["package"] == "held" {
+                    json!({"id": tool["id"], "status": "failed",
+                        "error_code": "tool.package_held", "error": "held"})
+                } else {
+                    json!({"id": tool["id"], "status": "installed", "outcome": "unchanged",
+                        "installed_version": tool["desired_version"]})
+                });
+                continue;
+            }
+            let version = tool["desired_version"].as_str().unwrap().to_owned();
+            let step = scripts
+                .lock()
+                .unwrap()
+                .get_mut(node_name)
+                .and_then(std::collections::VecDeque::pop_front)
+                .unwrap_or(Swap::Install);
+            let install_id = Uuid::new_v4();
+            let mut hb = presence.online_heartbeat(node_name).expect("node online");
+            let (outcome, code, reason) = match step {
+                Swap::Install => {
+                    hb.runtime_version = Some(version.clone());
+                    hb.sha256 = Some(DIGEST.into());
+                    ("installed", None, None)
+                }
+                Swap::Busy(reason) => ("rolled_back", Some("tool.agent_update_busy"), reason),
+                Swap::Fail(code) => ("rolled_back", Some(code), None),
+            };
+            hb.install = Some(
+                serde_json::from_value(json!({
+                    "id": install_id, "version": version, "previous": "old",
+                    "outcome": outcome, "error": code.map(|c| format!("{c}: refused")),
+                    "error_code": code, "busy_reason": reason, "at": Utc::now(),
+                }))
+                .unwrap(),
+            );
+            presence.test_put(hb, Utc::now());
+            results.push(json!({
+                "id": tool["id"], "status": "swapping", "outcome": "applied",
+                "install_id": install_id, "installed_version": "old",
+                "source_sha256": tool["release"]["sha256"],
+            }));
+        }
+        Ok(json!({"tools": results}))
+    });
+    let mut gateway = gateway.clone();
+    gateway.bus = Arc::new(
+        crate::bus::Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(agent),
+    );
+    gateway
+}
+
+fn script(entries: &[(&str, &[Swap])]) -> Scripts {
+    Arc::new(Mutex::new(
+        entries
+            .iter()
+            .map(|(node, steps)| ((*node).to_owned(), steps.iter().copied().collect()))
+            .collect(),
+    ))
+}
+
+/// One agent-only automation pass for `agent_sha` on Gateway [`GATEWAY`].
+async fn agent_tick(gateway: &AppState, agent_sha: &str) -> Work {
+    tick(
+        gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: agent_sha.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(Some(agent_sha.into())),
+        async |sha, _| Ok(ResolvedPin::linux(pin(&sha, DIGEST))),
+    )
+    .await
+    .unwrap()
+}
+
+/// Starts an admitted fleet converge, waits until it ends with `expected` and settles it.
+async fn run_fleet(gateway: &AppState, work: Work, expected: db::Status) -> db::Operation {
+    let Work::Fleet(admitted) = work else {
+        panic!("expected a fleet converge, got {work:?}");
+    };
+    let id = admitted.operation.id;
+    admitted.start(gateway);
+    let operation = operations::wait_settled(gateway, id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(operation.status, expected, "{operation:?}");
+    assert!(matches!(
+        settle(&state().await.unwrap()).await.unwrap(),
+        Some(Work::Recheck)
+    ));
+    operation
+}
+
+async fn paused() -> bool {
+    super::super::state().await.unwrap().pause.is_some()
+}
+
+fn latest_json(fleet: &State) -> Value {
+    serde_json::to_value(fleet).unwrap()["latest"].clone()
+}
+
+/// The 16 December pause: a replica transfer refused the canary's agent swap, and the Gateway
+/// paused automatic releases although the transfer ended seconds later.
+#[laravel::test(app = testing)]
+async fn busy_replica_transfer_defers_the_rollout_instead_of_pausing(app: Application) {
+    record_serving().await;
+    let base = gateway_state(&app).await;
+    let scripts = script(&[("prod1", &[Swap::Busy(Some("replica_transfer"))])]);
+    let gateway = scripted(&base, &scripts);
+    change(Change::Enable).await.unwrap();
+    node(&gateway, "prod1", &[], true).await;
+    node(&gateway, "db", &["database"], true).await;
+
+    let failed = run_fleet(
+        &gateway,
+        agent_tick(&gateway, AGENT).await,
+        db::Status::Failed,
+    )
+    .await;
+    assert!(!paused().await, "a busy replica transfer must not pause");
+    let latest = latest_json(&state().await.unwrap());
+    assert_eq!(latest["status"], "deferred", "{latest}");
+    assert_eq!(latest["error_code"], "tool.agent_update_busy");
+    assert_eq!(latest["operation_id"], failed.id.to_string());
+}
