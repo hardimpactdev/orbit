@@ -34,6 +34,8 @@ impl ChatView {
             self.has_thread = false;
             self.thread_id = None;
             self.anchored_prompt = None;
+            *self.pending_anchor.get_mut() = None;
+            self.older_evict_entry_id = None;
             self.synchronized = true;
             self.working = false;
             self.has_more_history = false;
@@ -73,6 +75,8 @@ impl ChatView {
         let switched_thread = self.thread_id.as_deref() != Some(thread.thread_id.as_str());
         if switched_thread {
             self.anchored_prompt = None;
+            *self.pending_anchor.get_mut() = None;
+            self.older_evict_entry_id = None;
             self.thread_id = Some(thread.thread_id.clone());
             self.expanded_ids.clear();
             self.wrapped_code_keys.clear();
@@ -168,6 +172,7 @@ impl ChatView {
         self.has_newer_history = thread.has_newer_history;
         self.loading_newer = thread.loading_newer;
         self.loading_earlier = thread.loading_earlier;
+        self.older_evict_entry_id = thread.older_prepend_evict_start().map(str::to_owned);
         self.entry_timings = thread.entry_timings.clone();
         self.subagent_models = thread
             .subagent_of_entry

@@ -322,7 +322,7 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_virtual_item(
+    pub(super) fn render_virtual_item(
         &self,
         idx: usize,
         window: &Window,
@@ -941,6 +941,8 @@ impl Render for ChatView {
                 self.loading_newer || self.anchored_prompt.is_some() || !self.is_at_bottom();
 
             let timeline_bounds = Rc::clone(&self.timeline_bounds);
+            let has_pending_anchor = self.pending_anchor.borrow().is_some();
+            let anchor_view = cx.weak_entity();
             let mut container = div()
                 .id("chat-timeline-scroll")
                 .test_support()
@@ -968,8 +970,16 @@ impl Render for ChatView {
                 )
                 .child(
                     gpui_kit::canvas(
-                        move |bounds, _, _| {
+                        move |bounds, window, cx| {
                             timeline_bounds.set(Some(bounds));
+                            if has_pending_anchor {
+                                ChatView::resolve_pending_anchor(
+                                    &anchor_view,
+                                    bounds.size.width,
+                                    window,
+                                    cx,
+                                );
+                            }
                         },
                         |_, _, _, _| {},
                     )
