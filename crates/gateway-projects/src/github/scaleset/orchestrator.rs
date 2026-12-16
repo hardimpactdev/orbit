@@ -1313,7 +1313,7 @@ async fn verified_hub_teardown(
     }
 }
 
-async fn verify_and_remove_runner_by_id(
+pub(super) async fn verify_and_remove_runner_by_id(
     client: &ScaleSetClient,
     scale_set_id: i64,
     runner_id: i64,
@@ -1346,7 +1346,7 @@ async fn verify_and_remove_runner_by_id(
     Ok(())
 }
 
-async fn verify_and_remove_runner_by_name(
+pub(super) async fn verify_and_remove_runner_by_name(
     client: &ScaleSetClient,
     scale_set_id: i64,
     runner_name: &str,

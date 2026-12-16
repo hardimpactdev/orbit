@@ -9,6 +9,8 @@ pub fn testing_with(change: fn(&mut AppState)) -> Application {
     orbit_gateway_test_support::with_routes(
         orbit_gateway_test_support::builder(change).with_services(|services| {
             services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
+            services
+                .singleton(|_| async { Ok(crate::github::scaleset::MacosScaleSetHub::default()) });
         }),
         |api| {
             crate::api::projects::routes(api);

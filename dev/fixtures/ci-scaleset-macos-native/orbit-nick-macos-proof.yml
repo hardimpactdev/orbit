@@ -1,0 +1,171 @@
+# Safe reproducible private manual test workflow fixture for native macOS CI on `nick`.
+#
+# Copy this file into a dedicated PRIVATE repository under `hardimpactdev` (NOT `hardimpactdev/orbit`
+# and NOT `hardimpactdev/orbit-ci-sabre-proof-20261215`) as:
+#   .github/workflows/orbit-nick-macos-proof.yml
+#
+# Safety invariants:
+# - Manual `workflow_dispatch` only (no `push`, `pull_request`, `schedule`, or `workflow_call`)
+# - Zero `GITHUB_TOKEN` permissions (`permissions: {}`)
+# - No secrets, no `actions/checkout`, no third-party actions, and no external network traffic
+# - Uses the repository's dedicated unique `orbit-ci-nick-*` label
+# - Runs a real local Swift/Xcode compile on Apple Silicon with a bounded overlap window so two
+#   concurrent jobs demonstrably overlap on `nick` while the third waits for a verified free slot.
+
+name: Orbit Nick Native macOS Proof
+
+on:
+  workflow_dispatch:
+    inputs:
+      overlap_seconds:
+        description: "Bounded local overlap hold in seconds after Swift compile (1-30)"
+        required: false
+        default: "10"
+        type: string
+
+permissions: {}
+
+jobs:
+  macos-swift-a:
+    name: macos-swift-a
+    runs-on: orbit-ci-nick-macos-proof
+    timeout-minutes: 5
+    steps:
+      - name: Compile and run self-contained Swift binary (slot A)
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        env:
+          OVERLAP_SECONDS: ${{ inputs.overlap_seconds }}
+        run: |
+          START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "job=macos-swift-a start_utc=${START_UTC} uid=$(id -u) user=$(id -un) arch=$(uname -m)"
+          echo "temp=${RUNNER_TEMP} home=${HOME}"
+          xcodebuild -version
+          swiftc --version
+
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP}/orbit-swift-proof.XXXXXX")"
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+
+          cat > "${WORK_DIR}/main.swift" <<'EOF'
+          import Foundation
+
+          func checksum(_ limit: Int) -> UInt64 {
+              var acc: UInt64 = 1469598103934665603
+              for i in 1...limit {
+                  acc ^= UInt64(i)
+                  acc &*= 1099511628211
+              }
+              return acc
+          }
+
+          let arch: String = {
+              #if arch(arm64)
+              return "arm64"
+              #else
+              return "other"
+              #endif
+          }()
+
+          let digest = checksum(200_000)
+          print("orbit-swift-proof ok arch=\(arch) digest=\(String(digest, radix: 16))")
+          EOF
+
+          swiftc -O "${WORK_DIR}/main.swift" -o "${WORK_DIR}/orbit-swift-proof"
+          "${WORK_DIR}/orbit-swift-proof"
+
+          HOLD="${OVERLAP_SECONDS:-10}"
+          if ! [[ "${HOLD}" =~ ^[0-9]+$ ]] || [ "${HOLD}" -lt 1 ] || [ "${HOLD}" -gt 30 ]; then
+            HOLD=10
+          fi
+          sleep "${HOLD}"
+          END_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "job=macos-swift-a end_utc=${END_UTC} overlap_seconds=${HOLD}"
+
+  macos-swift-b:
+    name: macos-swift-b
+    runs-on: orbit-ci-nick-macos-proof
+    timeout-minutes: 5
+    steps:
+      - name: Compile and run self-contained Swift binary (slot B)
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        env:
+          OVERLAP_SECONDS: ${{ inputs.overlap_seconds }}
+        run: |
+          START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "job=macos-swift-b start_utc=${START_UTC} uid=$(id -u) user=$(id -un) arch=$(uname -m)"
+          echo "temp=${RUNNER_TEMP} home=${HOME}"
+          xcodebuild -version
+          swiftc --version
+
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP}/orbit-swift-proof.XXXXXX")"
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+
+          cat > "${WORK_DIR}/main.swift" <<'EOF'
+          import Foundation
+
+          func checksum(_ limit: Int) -> UInt64 {
+              var acc: UInt64 = 1469598103934665603
+              for i in 1...limit {
+                  acc ^= UInt64(i)
+                  acc &*= 1099511628211
+              }
+              return acc
+          }
+
+          let arch: String = {
+              #if arch(arm64)
+              return "arm64"
+              #else
+              return "other"
+              #endif
+          }()
+
+          let digest = checksum(200_000)
+          print("orbit-swift-proof ok arch=\(arch) digest=\(String(digest, radix: 16))")
+          EOF
+
+          swiftc -O "${WORK_DIR}/main.swift" -o "${WORK_DIR}/orbit-swift-proof"
+          "${WORK_DIR}/orbit-swift-proof"
+
+          HOLD="${OVERLAP_SECONDS:-10}"
+          if ! [[ "${HOLD}" =~ ^[0-9]+$ ]] || [ "${HOLD}" -lt 1 ] || [ "${HOLD}" -gt 30 ]; then
+            HOLD=10
+          fi
+          sleep "${HOLD}"
+          END_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "job=macos-swift-b end_utc=${END_UTC} overlap_seconds=${HOLD}"
+
+  macos-swift-c:
+    name: macos-swift-c
+    runs-on: orbit-ci-nick-macos-proof
+    timeout-minutes: 5
+    steps:
+      - name: Compile and run self-contained Swift binary (waits for verified free slot)
+        shell: /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "job=macos-swift-c start_utc=${START_UTC} uid=$(id -u) user=$(id -un) arch=$(uname -m)"
+          echo "temp=${RUNNER_TEMP} home=${HOME}"
+          xcodebuild -version
+          swiftc --version
+
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP}/orbit-swift-proof.XXXXXX")"
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+
+          cat > "${WORK_DIR}/main.swift" <<'EOF'
+          import Foundation
+
+          let arch: String = {
+              #if arch(arm64)
+              return "arm64"
+              #else
+              return "other"
+              #endif
+          }()
+
+          print("orbit-swift-proof-slot-reuse ok arch=\(arch)")
+          EOF
+
+          swiftc -O "${WORK_DIR}/main.swift" -o "${WORK_DIR}/orbit-swift-proof"
+          "${WORK_DIR}/orbit-swift-proof"
+          END_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "job=macos-swift-c end_utc=${END_UTC}"

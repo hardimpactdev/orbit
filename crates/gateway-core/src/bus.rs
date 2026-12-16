@@ -144,6 +144,33 @@ impl Bus {
         }
     }
 
+    /// Delivers a single held receipt matching `order_id` while leaving all other held receipts
+    /// in flight.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn release_order(&self, order_id: &str) -> bool {
+        if let Some(agent) = &self.agent
+            && let Some((node, receipt)) = agent.take_pending(order_id)
+        {
+            self.deliver(&node, receipt);
+            return true;
+        }
+        false
+    }
+
+    /// Drops a held receipt and its waiter to simulate a lost Technician reply without waiting
+    /// for the full order timeout.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn lose_order_reply(&self, order_id: &str) -> bool {
+        if let Some(agent) = &self.agent {
+            let _ = agent.take_pending(order_id);
+        }
+        self.waiters
+            .lock()
+            .expect("waiters")
+            .remove(order_id)
+            .is_some()
+    }
+
     /// Tests: the agent [`Bus::with_agent`] set.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn agent(&self) -> Option<&std::sync::Arc<fake::Agent>> {
@@ -746,6 +773,13 @@ pub mod fake {
         /// Drains receipts held while [`hold`] was set.
         pub fn drain_pending(&self) -> Vec<(String, super::Receipt)> {
             std::mem::take(&mut *self.pending.lock().expect("fake agent lock poisoned"))
+        }
+
+        /// Removes and returns one held receipt matching `order_id`, leaving others held.
+        pub fn take_pending(&self, order_id: &str) -> Option<(String, super::Receipt)> {
+            let mut pending = self.pending.lock().expect("fake agent lock poisoned");
+            let pos = pending.iter().position(|(_, r)| r.order == order_id)?;
+            Some(pending.remove(pos))
         }
 
         /// Waits for the fake agent to hold a receipt before a test releases it.

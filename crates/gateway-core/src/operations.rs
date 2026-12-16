@@ -472,6 +472,14 @@ pub fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
                 keys.push(Key::new(ResourceKind::CiScaleSet, format!("node:{node}")));
             }
         }
+        kinds::CI_SCALESET_MACOS_NATIVE => {
+            if let Some(run_id) = input["run_id"].as_str() {
+                keys.push(Key::new(
+                    ResourceKind::CiScaleSet,
+                    format!("macos:run:{run_id}"),
+                ));
+            }
+        }
         _ => {}
     }
     keys
@@ -766,7 +774,7 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Gateway restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Gateway release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 8] = [
+pub const DURABLE: [&str; 9] = [
     kind::NODE_ADD,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
@@ -775,6 +783,7 @@ pub const DURABLE: [&str; 8] = [
     kinds::ROLE_RELOCATE,
     kinds::GATEWAY_RELEASE,
     kinds::CI_SCALESET_PROOF,
+    kinds::CI_SCALESET_MACOS_NATIVE,
 ];
 
 /// After a Gateway restart: every running durable Operation runs again and waits for the orders it already sent;
