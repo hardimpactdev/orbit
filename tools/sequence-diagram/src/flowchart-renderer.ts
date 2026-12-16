@@ -32,17 +32,17 @@ function renderNodeShape(ln: LayoutNode): string {
 
   if (decisionKind === 'card') {
     const accent = tone === 'gray' ? 'var(--amber)' : toneVar(tone);
-    const pillW = 74;
-    const pillH = 15;
+    const pillW = 76;
+    const pillH = 16;
     const pillX = cx - pillW / 2;
     const pillY = y + 7;
     const gx = pillX + 10;
     const gy = pillY + pillH / 2;
     return (
       `<rect class="${shapeClass}" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="10"${style}/>` +
-      `<rect class="fc-dpill" x="${fmt(pillX)}" y="${fmt(pillY)}" width="${pillW}" height="${pillH}" rx="7.5" style="fill:color-mix(in srgb,${accent} 16%,var(--card));stroke:color-mix(in srgb,${accent} 45%,transparent)"/>` +
+      `<rect class="fc-dpill" x="${fmt(pillX)}" y="${fmt(pillY)}" width="${pillW}" height="${pillH}" rx="8" style="fill:color-mix(in srgb,${accent} 16%,var(--card));stroke:color-mix(in srgb,${accent} 50%,transparent)"/>` +
       `<path class="fc-dglyph" d="M${fmt(gx)},${fmt(gy - 4)} L${fmt(gx + 4)},${fmt(gy)} L${fmt(gx)},${fmt(gy + 4)} L${fmt(gx - 4)},${fmt(gy)} Z" style="stroke:${accent};fill:color-mix(in srgb,${accent} 24%,transparent)"/>` +
-      `<text class="fc-dtag" x="${fmt(pillX + 44)}" y="${fmt(pillY + 10.5)}" text-anchor="middle" style="fill:${accent}">DECISION</text>`
+      `<text class="fc-dtag" x="${fmt(pillX + 45)}" y="${fmt(pillY + 11)}" text-anchor="middle" style="fill:${accent}">DECISION</text>`
     );
   }
 
@@ -130,7 +130,7 @@ function renderNodeShape(ln: LayoutNode): string {
     }
     case 'rect':
     default:
-      return `<rect class="${shapeClass}" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="8"${style}/>`;
+      return `<rect class="${shapeClass}" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="10"${style}/>`;
   }
 }
 
@@ -156,7 +156,7 @@ function renderSubgraph(ls: LayoutSubgraph): string {
   const cls = depth > 1 ? 'fc-sg fc-sg-nested' : 'fc-sg';
   const parts: string[] = [
     `<g class="fc-subgraph" data-subgraph="${escAttr(subgraph.id)}">`,
-    `<rect class="${cls}" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="12"/>`,
+    `<rect class="${cls}" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="10"/>`,
   ];
   if (titleLines.length > 0) {
     titleLines.forEach((line, i) => {
@@ -250,8 +250,8 @@ function renderEdgeHead(head: EdgeHead, tip: Point, from: Point, color: string):
   const py = ux;
 
   if (head === 'arrow') {
-    const back = 9.5;
-    const half = 4.6;
+    const back = 9;
+    const half = 5;
     const p1 = { x: tip.x - ux * back + px * half, y: tip.y - uy * back + py * half };
     const p2 = { x: tip.x - ux * back - px * half, y: tip.y - uy * back - py * half };
     return `<polygon class="fc-head-arrow" points="${fmt(tip.x)},${fmt(tip.y)} ${fmt(p1.x)},${fmt(p1.y)} ${fmt(p2.x)},${fmt(p2.y)}" style="fill:${color}"/>`;
@@ -263,10 +263,10 @@ function renderEdgeHead(head: EdgeHead, tip: Point, from: Point, color: string):
     return `<circle class="fc-head-circle" cx="${fmt(cx)}" cy="${fmt(cy)}" r="4" style="stroke:${color}"/>`;
   }
 
-  // cross
+  // cross (9x9 matching sequence diagram's failed arrow)
   const cx = tip.x - ux * 6.5;
   const cy = tip.y - uy * 6.5;
-  const r = 4.2;
+  const r = 4.5;
   return `<path class="fc-head-cross" d="M${fmt(cx - r)},${fmt(cy - r)} L${fmt(cx + r)},${fmt(cy + r)} M${fmt(cx + r)},${fmt(cy - r)} L${fmt(cx - r)},${fmt(cy + r)}" style="stroke:${color}"/>`;
 }
 
@@ -324,13 +324,13 @@ function renderEdge(
     const borderCol = isSolid
       ? toneVar(tone)
       : tone
-        ? `color-mix(in srgb,${toneVar(tone)} 52%,transparent)`
+        ? `color-mix(in srgb,${toneVar(tone)} 55%,transparent)`
         : 'color-mix(in srgb,var(--border) 82%,transparent)';
     const pillCls = isSolid ? 'fc-epill fc-epill-solid' : 'fc-epill';
     const lblCls = isSolid ? 'fc-elbl fc-elbl-solid' : 'fc-elbl';
     const lblStyle = isSolid ? '' : ` style="fill:${tone ? toneVar(tone) : 'var(--muted)'}"`;
     const lineH = 14.5;
-    const textStartY = y - (lines.length * lineH) / 2 + 11;
+    const textStartY = lines.length === 1 ? y + 3.8 : y - (lines.length * lineH) / 2 + 11;
     const rx = lines.length > 1 ? 8 : lh / 2;
 
     const lParts: string[] = [

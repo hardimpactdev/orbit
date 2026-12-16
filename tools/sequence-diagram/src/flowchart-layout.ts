@@ -252,7 +252,7 @@ function measureEdgeLabel(label: string): { width: number; height: number; lines
   const textW = Math.max(...lines.map((l) => measureTextWidth(l, 11, true)), 16);
   return {
     width: Math.ceil(textW + 18),
-    height: Math.ceil(lines.length * LABEL_LINE_H + 8),
+    height: lines.length === 1 ? 20 : Math.ceil(lines.length * LABEL_LINE_H + 8),
     lines,
   };
 }
