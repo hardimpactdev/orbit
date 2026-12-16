@@ -1267,7 +1267,7 @@ impl ChatView {
         self.card_epoch == epoch
             && self.environment_key.as_deref() == environment_key
             && self.thread_id.as_deref() == Some(thread_id)
-            && self.pending_card_ids.contains(entry_id)
+            && self.pending_card_ids.iter().any(|id| id == entry_id)
             && self
                 .user_input_questions(entry_id)
                 .is_some_and(|(current_request_id, _)| current_request_id == request_id)
@@ -1406,7 +1406,7 @@ impl ChatView {
     ) {
         if self.environment_key.as_deref() != environment_key
             || self.thread_id.as_deref() != Some(thread_id)
-            || !self.pending_card_ids.contains(entry_id)
+            || !self.pending_card_ids.iter().any(|id| id == entry_id)
             || !self
                 .user_input_questions(entry_id)
                 .is_some_and(|(current_request_id, _)| current_request_id == request_id)

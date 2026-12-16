@@ -3159,7 +3159,19 @@ impl ConnApp {
                 item,
                 generation,
             } => {
+                let synchronized = matches!(
+                    item,
+                    conn_contract::OrchestrationV2ThreadStreamItem::Synchronized(_)
+                );
                 self.apply_thread_item(Some(&environment_id), &thread_id, generation, item);
+                if synchronized {
+                    self.note_thread_stream_synchronized(
+                        Some(&environment_id),
+                        &thread_id,
+                        generation,
+                        cx,
+                    );
+                }
                 if self.task_agent_thread() == Some(thread_id.as_str()) {
                     self.sync_task_agent_chat(cx);
                 }
@@ -3169,7 +3181,7 @@ impl ConnApp {
                 generation,
             } => {
                 batch.shows |= self.thread_on_screen(&thread_id);
-                self.thread_stale(Some(&environment_id), &thread_id, generation);
+                self.thread_stale(Some(&environment_id), &thread_id, generation, cx);
             }
             ClientEvent::StreamEnded {
                 tag,

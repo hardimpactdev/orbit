@@ -12,7 +12,8 @@ use super::ConnApp;
 const QUESTION_RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum automatic retries for an actively open thread whose `subscribeThread` stream ended
-/// with a non-not-found error. Bounded so a permanently refusing server never loops.
+/// with a non-not-found error or hit a plain-fallback decode gap (`ThreadStale`). Bounded so a
+/// permanently failing or malformed stream never loops.
 const MAX_STREAM_ERROR_RETRIES: u8 = 3;
 
 const STREAM_ERROR_RETRY_DELAYS: [Duration; 3] = [
@@ -20,6 +21,11 @@ const STREAM_ERROR_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(3),
 ];
+
+/// How long a recovered stream must stay healthy after `Synchronized` before its retry counter
+/// resets without a reconnect or forget. Prevents repeated open-then-fail attempts from resetting
+/// the retry budget on every `Snapshot`/`Synchronized`.
+const STREAM_STABLE_RESET_DELAY: Duration = Duration::from_secs(30);
 
 struct PendingQuestionReconcile {
     environment_key: Option<String>,
@@ -35,6 +41,15 @@ struct PendingQuestionReconcile {
 struct StreamErrorRetry {
     attempts: u8,
     _task: Option<Task<()>>,
+    /// True once the current attempt has errored or gone stale; cleared only when a retry fires.
+    unhealthy: bool,
+    /// True after a plain-fallback refresh until a fresh `Snapshot` arrives on the retried stream,
+    /// so an older buffered `Synchronized` cannot arm the stability reset early.
+    awaiting_snapshot: bool,
+    /// Timer that clears the retry counter only after the recovered stream stays healthy for
+    /// [`STREAM_STABLE_RESET_DELAY`]. Cancelled immediately on any error, stale event, reconnect,
+    /// or forget.
+    _stable_reset: Option<Task<()>>,
 }
 
 #[derive(Default)]
@@ -140,8 +155,10 @@ impl ConnApp {
     }
 
     /// Notes a valid `Snapshot` or `Synchronized` item on the current stream generation for
-    /// `(env, thread_id)`, clearing any stream error retry state and marking an in-flight
-    /// question reconciliation ready to settle once `sync_chat` runs.
+    /// `(env, thread_id)`, marking an in-flight question reconciliation ready to settle once
+    /// `sync_chat` runs and noting that a plain-fallback recovery snapshot has arrived.
+    /// Does not delete stream retry counters here: repeated open-then-fail attempts must stay
+    /// bounded until reconnect, forget, or a genuinely stable session.
     pub(super) fn note_thread_stream_progress(
         &mut self,
         env: Option<&str>,
@@ -157,7 +174,13 @@ impl ConnApp {
             return;
         }
         let key = (env.to_owned(), thread_id.to_owned());
-        self.question_recovery.stream_retries.remove(&key);
+        if is_snapshot
+            && let Some(retry) = self.question_recovery.stream_retries.get_mut(&key)
+            && retry._task.is_none()
+            && !retry.unhealthy
+        {
+            retry.awaiting_snapshot = false;
+        }
         if let Some(pending) = self.question_recovery.reconciles.get_mut(&key) {
             if is_snapshot {
                 pending.awaiting_snapshot = false;
@@ -165,6 +188,72 @@ impl ConnApp {
             } else if !pending.awaiting_snapshot {
                 pending.ready = true;
             }
+        }
+    }
+
+    /// Arms a stability timer after `Synchronized` so a recovered stream that stays healthy for
+    /// [`STREAM_STABLE_RESET_DELAY`] without errors or `ThreadStale` resets its retry budget.
+    pub(super) fn note_thread_stream_synchronized(
+        &mut self,
+        env: Option<&str>,
+        thread_id: &str,
+        generation: Option<u64>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(env) = env else {
+            return;
+        };
+        if self.question_recovery.stream_retries.is_empty()
+            || !self.is_current_thread_generation(Some(env), thread_id, generation)
+        {
+            return;
+        }
+        let key = (env.to_owned(), thread_id.to_owned());
+        let Some(attempts) = self
+            .question_recovery
+            .stream_retries
+            .get(&key)
+            .filter(|retry| retry._task.is_none() && !retry.unhealthy && !retry.awaiting_snapshot)
+            .map(|retry| retry.attempts)
+        else {
+            return;
+        };
+        let conn_gen = self.connection_gen;
+        let reset_env = env.to_owned();
+        let reset_thread = thread_id.to_owned();
+        let stable_reset = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(STREAM_STABLE_RESET_DELAY)
+                .await;
+            let _ = this.update(cx, |app, _cx| {
+                if app.connection_gen != conn_gen {
+                    return;
+                }
+                if app.thread_env(&reset_thread) != Some(reset_env.as_str())
+                    || !app.is_thread_open_in_env(&reset_env, &reset_thread)
+                    || !app.is_current_thread_generation(
+                        Some(&reset_env),
+                        &reset_thread,
+                        generation,
+                    )
+                {
+                    return;
+                }
+                let reset_key = (reset_env, reset_thread);
+                let should_clear = app
+                    .question_recovery
+                    .stream_retries
+                    .get(&reset_key)
+                    .is_some_and(|retry| {
+                        retry.attempts == attempts && retry._task.is_none() && !retry.unhealthy
+                    });
+                if should_clear {
+                    app.question_recovery.stream_retries.remove(&reset_key);
+                }
+            });
+        });
+        if let Some(retry) = self.question_recovery.stream_retries.get_mut(&key) {
+            retry._stable_reset = Some(stable_reset);
         }
     }
 
@@ -242,6 +331,16 @@ impl ConnApp {
             .retain(|(owner, _), _| owner != env);
     }
 
+    /// Drops stream-error retry state for one thread (e.g. when a deleted thread is forgotten).
+    pub(super) fn clear_stream_retry_for_thread(&mut self, env: Option<&str>, thread_id: &str) {
+        let Some(env) = env else {
+            return;
+        };
+        self.question_recovery
+            .stream_retries
+            .remove(&(env.to_owned(), thread_id.to_owned()));
+    }
+
     /// Drops recovery state for a thread that was deleted or forgotten.
     pub(super) fn clear_thread_recovery(
         &mut self,
@@ -297,14 +396,59 @@ impl ConnApp {
                 );
             });
         }
+        if let Some(retry) = self.question_recovery.stream_retries.get_mut(&key) {
+            retry.unhealthy = true;
+            retry._stable_reset = None;
+        }
         if !self.is_thread_open_in_env(env, thread_id) {
             return;
         }
-        let attempts = self
-            .question_recovery
-            .stream_retries
-            .get(&key)
-            .map_or(0, |retry| retry.attempts);
+        self.schedule_stream_recovery(env, thread_id, generation, false, cx);
+    }
+
+    /// Handles `ClientEvent::ThreadStale` on a plain (no-engine) thread stream: schedules bounded
+    /// backoff refresh so a malformed item recovers without waiting for manual reconnect and
+    /// without looping if malformed items keep arriving.
+    pub(super) fn handle_plain_thread_stale(
+        &mut self,
+        env: Option<&str>,
+        thread_id: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(env) = env else {
+            return;
+        };
+        if self.has_engine_for_env(env) {
+            return;
+        }
+        let key = (env.to_owned(), thread_id.to_owned());
+        if let Some(retry) = self.question_recovery.stream_retries.get_mut(&key) {
+            retry.unhealthy = true;
+            retry._stable_reset = None;
+        }
+        if !self.is_thread_open_in_env(env, thread_id) {
+            return;
+        }
+        self.schedule_stream_recovery(env, thread_id, None, true, cx);
+    }
+
+    fn schedule_stream_recovery(
+        &mut self,
+        env: &str,
+        thread_id: &str,
+        generation: Option<u64>,
+        plain_only: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let key = (env.to_owned(), thread_id.to_owned());
+        let attempts = if let Some(retry) = self.question_recovery.stream_retries.get(&key) {
+            if retry._task.is_some() {
+                return;
+            }
+            retry.attempts
+        } else {
+            0
+        };
         if attempts >= MAX_STREAM_ERROR_RETRIES {
             return;
         }
@@ -327,14 +471,19 @@ impl ConnApp {
                         &retry_thread,
                         generation,
                     )
+                    || (plain_only && app.has_engine_for_env(&retry_env))
                 {
                     app.question_recovery.stream_retries.remove(&retry_key);
                     return;
                 }
+                let expects_snapshot = !app.has_engine_for_env(&retry_env);
                 if let Some(retry) = app.question_recovery.stream_retries.get_mut(&retry_key)
                     && retry.attempts == next_attempt
                 {
                     retry._task = None;
+                    retry.unhealthy = false;
+                    retry.awaiting_snapshot = expects_snapshot;
+                    retry._stable_reset = None;
                 }
                 app.resubscribe_thread_after_error(&retry_env, &retry_thread);
             });
@@ -344,6 +493,9 @@ impl ConnApp {
             StreamErrorRetry {
                 attempts: next_attempt,
                 _task: Some(task),
+                unhealthy: true,
+                awaiting_snapshot: false,
+                _stable_reset: None,
             },
         );
     }

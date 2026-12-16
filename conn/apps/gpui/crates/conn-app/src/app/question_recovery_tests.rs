@@ -249,7 +249,7 @@ fn stale_skip_ok_without_delta_reconciles_and_reveals_next_question(cx: &mut Tes
             request_id: req.id.clone(),
             values: vec![shell_snapshot(), json!({ "kind": "synchronized" })],
         }],
-        "orchestration.subscribeThread" => {
+        "orchestration.subscribeThread" if req.payload["threadId"] == OPEN => {
             let n = sub_calls_srv.fetch_add(1, Ordering::AcqRel);
             let snap = if n == 0 {
                 snapshot_with_questions(
@@ -331,7 +331,7 @@ fn skip_ok_with_still_pending_authoritative_status_unlocks_without_clearing(
             request_id: req.id.clone(),
             values: vec![shell_snapshot(), json!({ "kind": "synchronized" })],
         }],
-        "orchestration.subscribeThread" => {
+        "orchestration.subscribeThread" if req.payload["threadId"] == OPEN => {
             let n = sub_calls_srv.fetch_add(1, Ordering::AcqRel);
             let snap = snapshot_with_questions(
                 20 + i64::try_from(n).unwrap_or(0),
@@ -398,7 +398,7 @@ fn stale_answer_rejected_as_closed_reconciles_and_clears_card(cx: &mut TestAppCo
             request_id: req.id.clone(),
             values: vec![shell_snapshot(), json!({ "kind": "synchronized" })],
         }],
-        "orchestration.subscribeThread" => {
+        "orchestration.subscribeThread" if req.payload["threadId"] == OPEN => {
             let n = sub_calls_srv.fetch_add(1, Ordering::AcqRel);
             let snap = if n == 0 {
                 snapshot_with_questions(
@@ -474,7 +474,7 @@ fn absent_ack_without_delta_reconciles_without_replaying_answer(cx: &mut TestApp
             request_id: req.id.clone(),
             values: vec![shell_snapshot(), json!({ "kind": "synchronized" })],
         }],
-        "orchestration.subscribeThread" => {
+        "orchestration.subscribeThread" if req.payload["threadId"] == OPEN => {
             let n = sub_calls_srv.fetch_add(1, Ordering::AcqRel);
             let snap = if n == 0 {
                 snapshot_with_questions(
@@ -547,7 +547,7 @@ fn plain_fallback_stream_error_recovers_automatically_and_bounds_retries(cx: &mu
             request_id: req.id.clone(),
             values: vec![shell_snapshot(), json!({ "kind": "synchronized" })],
         }],
-        "orchestration.subscribeThread" => {
+        "orchestration.subscribeThread" if req.payload["threadId"] == OPEN => {
             let n = sub_calls_srv.fetch_add(1, Ordering::AcqRel);
             if n == 0 {
                 // Initial stream fails with a transient error after delivering Q1.
@@ -628,7 +628,7 @@ fn answer_rejected_while_still_pending_keeps_card_unlocked_with_error_and_draft(
             request_id: req.id.clone(),
             values: vec![shell_snapshot(), json!({ "kind": "synchronized" })],
         }],
-        "orchestration.subscribeThread" => {
+        "orchestration.subscribeThread" if req.payload["threadId"] == OPEN => {
             let n = sub_calls_srv.fetch_add(1, Ordering::AcqRel);
             let snap = snapshot_with_questions(
                 20 + i64::try_from(n).unwrap_or(0),
@@ -704,7 +704,7 @@ fn plain_fallback_stream_error_stops_at_retry_bound(cx: &mut TestAppContext) {
             request_id: req.id.clone(),
             values: vec![shell_snapshot(), json!({ "kind": "synchronized" })],
         }],
-        "orchestration.subscribeThread" => {
+        "orchestration.subscribeThread" if req.payload["threadId"] == OPEN => {
             sub_calls_srv.fetch_add(1, Ordering::AcqRel);
             vec![FromServer::Exit {
                 request_id: req.id.clone(),
@@ -749,7 +749,7 @@ fn cancelled_request_without_item_completion_reveals_next_question_and_run_end_k
             request_id: req.id.clone(),
             values: vec![shell_snapshot(), json!({ "kind": "synchronized" })],
         }],
-        "orchestration.subscribeThread" => {
+        "orchestration.subscribeThread" if req.payload["threadId"] == OPEN => {
             let mut snap = snapshot_with_questions(
                 20,
                 vec![runtime_request_json(Q1_REQ, "pending", true)],
@@ -800,4 +800,206 @@ fn cancelled_request_without_item_completion_reveals_next_question_and_run_end_k
         &mut seen,
         &server,
     );
+}
+
+/// Regression: if every `subscribeThread` attempt delivers `Snapshot` + `Synchronized` and then
+/// immediately fails with `Exit::fail`, stream progress must not reset the retry counter into an
+/// infinite loop; recovery stops after the bounded budget (1 initial + 3 retries = 4 total).
+#[gpui_kit::test]
+fn snapshot_synchronized_then_immediate_error_stops_at_retry_bound(cx: &mut TestAppContext) {
+    let sub_calls = Arc::new(AtomicUsize::new(0));
+    let sub_calls_srv = Arc::clone(&sub_calls);
+    let server = spawn_mock_server(move |req| match req.tag.as_str() {
+        "orchestration.subscribeShell" => vec![FromServer::Chunk {
+            request_id: req.id.clone(),
+            values: vec![shell_snapshot(), json!({ "kind": "synchronized" })],
+        }],
+        "orchestration.subscribeThread" if req.payload["threadId"] == OPEN => {
+            sub_calls_srv.fetch_add(1, Ordering::AcqRel);
+            vec![
+                FromServer::Chunk {
+                    request_id: req.id.clone(),
+                    values: vec![
+                        snapshot_with_questions(
+                            20,
+                            vec![runtime_request_json(Q1_REQ, "pending", true)],
+                            vec![question_item_json(Q1_ITEM, Q1_REQ, 100, "waiting")],
+                        ),
+                        json!({ "kind": "synchronized" }),
+                    ],
+                },
+                FromServer::Exit {
+                    request_id: req.id.clone(),
+                    exit: Exit::fail(json!({
+                        "message": "synthetic immediate stream failure after synchronized"
+                    })),
+                },
+            ]
+        }
+        _ => Vec::new(),
+    });
+
+    let mut seen = Vec::new();
+    let app = mount_and_open(cx, &server, &mut seen);
+    pump_until(
+        cx,
+        &app,
+        "snapshot+synchronized then Exit::fail reaches 4 total attempts (1 initial + 3 retries)",
+        |_, _, _| sub_calls.load(Ordering::Acquire) == 4,
+        &mut seen,
+        &server,
+    );
+    // Advance well past both the largest retry delay (3s) and the stability window (30s).
+    for _ in 0..450 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        seen.extend(server.seen.try_iter());
+    }
+    assert_eq!(
+        sub_calls.load(Ordering::Acquire),
+        4,
+        "snapshot+synchronized followed by Exit::fail must stop after 3 retries and never loop"
+    );
+}
+
+/// Plain no-engine `ThreadStale` recovers automatically via bounded refresh without skipping the
+/// malformed sequence (21) when a valid later event (24) arrives in the same chunk.
+#[gpui_kit::test]
+fn plain_fallback_thread_stale_recovers_automatically_without_skipping_malformed_seq(
+    cx: &mut TestAppContext,
+) {
+    let sub_calls = Arc::new(AtomicUsize::new(0));
+    let sub_calls_srv = Arc::clone(&sub_calls);
+    let server = spawn_mock_server(move |req| match req.tag.as_str() {
+        "orchestration.subscribeShell" => vec![FromServer::Chunk {
+            request_id: req.id.clone(),
+            values: vec![shell_snapshot(), json!({ "kind": "synchronized" })],
+        }],
+        "orchestration.subscribeThread" if req.payload["threadId"] == OPEN => {
+            let n = sub_calls_srv.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                vec![FromServer::Chunk {
+                    request_id: req.id.clone(),
+                    values: vec![
+                        snapshot_with_questions(
+                            20,
+                            vec![runtime_request_json(Q1_REQ, "pending", true)],
+                            vec![question_item_json(Q1_ITEM, Q1_REQ, 100, "waiting")],
+                        ),
+                        // Malformed seq 21 followed by valid seq 24.
+                        json!({ "kind": "event", "sequence": "bad" }),
+                        thread_event_json(24, "custom.noop", None, Value::Null),
+                        json!({ "kind": "synchronized" }),
+                    ],
+                }]
+            } else {
+                vec![FromServer::Chunk {
+                    request_id: req.id.clone(),
+                    values: vec![
+                        snapshot_with_questions(
+                            24,
+                            vec![runtime_request_json(Q2_REQ, "pending", true)],
+                            vec![
+                                question_item_json(Q1_ITEM, Q1_REQ, 100, "waiting"),
+                                question_item_json(Q2_ITEM, Q2_REQ, 101, "waiting"),
+                            ],
+                        ),
+                        json!({ "kind": "synchronized" }),
+                    ],
+                }]
+            }
+        }
+        _ => Vec::new(),
+    });
+
+    let mut seen = Vec::new();
+    let app = mount_and_open(cx, &server, &mut seen);
+    let chat = cx.read(|cx| app.read(cx).chat_for_test());
+    pump_until(
+        cx,
+        &app,
+        "plain fallback ThreadStale recovers automatically and reveals Q2",
+        |_, cx, _| chat.read(cx).request_stack_order_for_test() == [format!("question:{Q2_ITEM}")],
+        &mut seen,
+        &server,
+    );
+    assert_eq!(
+        sub_calls.load(Ordering::Acquire),
+        2,
+        "plain fallback ThreadStale should recover in one automatic refresh"
+    );
+    let retry_sub = seen
+        .iter()
+        .filter(|r| r.tag == "orchestration.subscribeThread" && r.payload["threadId"] == OPEN)
+        .nth(1)
+        .unwrap_or_else(|| panic!("recovery subscribeThread missing"));
+    assert!(
+        retry_sub.payload.get("afterSequence").is_none(),
+        "plain ThreadStale recovery must omit afterSequence instead of skipping malformed seq 21: {:?}",
+        retry_sub.payload
+    );
+}
+
+/// Plain no-engine `ThreadStale` stays strictly bounded (1 initial + 3 retries = 4 total) when
+/// every refresh keeps delivering a malformed stream item.
+#[gpui_kit::test]
+fn plain_fallback_persistent_thread_stale_stops_at_retry_bound(cx: &mut TestAppContext) {
+    let sub_calls = Arc::new(AtomicUsize::new(0));
+    let sub_calls_srv = Arc::clone(&sub_calls);
+    let server = spawn_mock_server(move |req| match req.tag.as_str() {
+        "orchestration.subscribeShell" => vec![FromServer::Chunk {
+            request_id: req.id.clone(),
+            values: vec![shell_snapshot(), json!({ "kind": "synchronized" })],
+        }],
+        "orchestration.subscribeThread" if req.payload["threadId"] == OPEN => {
+            sub_calls_srv.fetch_add(1, Ordering::AcqRel);
+            vec![FromServer::Chunk {
+                request_id: req.id.clone(),
+                values: vec![
+                    snapshot_with_questions(
+                        20,
+                        vec![runtime_request_json(Q1_REQ, "pending", true)],
+                        vec![question_item_json(Q1_ITEM, Q1_REQ, 100, "waiting")],
+                    ),
+                    json!({ "kind": "event", "sequence": "bad" }),
+                    thread_event_json(24, "custom.noop", None, Value::Null),
+                    json!({ "kind": "synchronized" }),
+                ],
+            }]
+        }
+        _ => Vec::new(),
+    });
+
+    let mut seen = Vec::new();
+    let app = mount_and_open(cx, &server, &mut seen);
+    pump_until(
+        cx,
+        &app,
+        "persistent plain ThreadStale reaches 4 total attempts (1 initial + 3 retries)",
+        |_, _, _| sub_calls.load(Ordering::Acquire) == 4,
+        &mut seen,
+        &server,
+    );
+    for _ in 0..450 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        seen.extend(server.seen.try_iter());
+    }
+    assert_eq!(
+        sub_calls.load(Ordering::Acquire),
+        4,
+        "persistent malformed items on plain fallback must stop after 3 retries and never loop"
+    );
+    let subs: Vec<&Value> = seen
+        .iter()
+        .filter(|r| r.tag == "orchestration.subscribeThread" && r.payload["threadId"] == OPEN)
+        .map(|r| &r.payload)
+        .collect();
+    assert_eq!(subs.len(), 4, "expected exactly 4 subscribeThread requests");
+    for retry in &subs[1..] {
+        assert!(
+            retry.get("afterSequence").is_none(),
+            "plain ThreadStale retry must not advance past malformed seq 21: {retry:?}"
+        );
+    }
 }

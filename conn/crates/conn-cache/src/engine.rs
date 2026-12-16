@@ -689,17 +689,21 @@ impl Engine {
         self.catching_up.insert(thread.to_owned());
     }
 
+    fn resume_cursor(&self, id: &str) -> Option<i64> {
+        if self.resetting.contains(id) {
+            None
+        } else {
+            self.cursor(id)
+        }
+    }
+
     /// Subscribes a kept thread again after its stream ended, at its rank and committed cursor.
     /// False when the engine does not keep the thread.
     pub fn resubscribe(&mut self, id: &str) -> bool {
         let Some(rank) = self.subscribed.get(id).copied() else {
             return false;
         };
-        let after = if self.resetting.contains(id) || self.stale.contains(id) {
-            None
-        } else {
-            self.cursor(id)
-        };
+        let after = self.resume_cursor(id);
         let generation = self.allocate_sub_generation(id);
         self.connection
             .subscribe_thread_from(id, after, rank, generation);
@@ -748,11 +752,7 @@ impl Engine {
             ix.opened_at = now_ms();
         }
         // The open thread catches up first.
-        let after = if self.resetting.contains(id) || self.stale.contains(id) {
-            None
-        } else {
-            self.cursor(id)
-        };
+        let after = self.resume_cursor(id);
         if self.subscribed.get(id) != Some(&0) {
             let generation = if self.subscribed.contains_key(id) {
                 self.sub_generation

@@ -326,6 +326,7 @@ impl ConnApp {
             self.note_thread_stream_progress(env, id, is_snapshot);
         }
         if self.opened_before_shell(id) && self.thread(id).is_some_and(|thread| thread.deleted) {
+            self.clear_stream_retry_for_thread(env, id);
             self.forget_unlisted_thread(env, id);
         }
         self.note_child_open(id, live, "server");
@@ -371,9 +372,17 @@ impl ConnApp {
         found
     }
 
-    pub(super) fn thread_stale(&mut self, env: Option<&str>, id: &str, generation: Option<u64>) {
+    pub(super) fn thread_stale(
+        &mut self,
+        env: Option<&str>,
+        id: &str,
+        generation: Option<u64>,
+        cx: &mut Context<'_, Self>,
+    ) {
         if let Some(slot) = env.and_then(|env| self.threads.engines.get_mut(env)) {
             slot.engine.mark_stale_for(id, generation);
+        } else {
+            self.handle_plain_thread_stale(env, id, cx);
         }
     }
 
@@ -438,6 +447,11 @@ impl ConnApp {
     /// lists the thread.
     pub(super) fn keeps_stream(&self, id: &str) -> bool {
         self.threads.open.keys().any(|(_, open)| open == id) || self.thread(id).is_some()
+    }
+
+    /// Whether `env` currently runs a SQLite-backed thread cache engine.
+    pub(super) fn has_engine_for_env(&self, env: &str) -> bool {
+        self.threads.engines.contains_key(env)
     }
 
     /// Whether `id` is currently opened in `env` (selected, approval child, prefetch, or sidebar).

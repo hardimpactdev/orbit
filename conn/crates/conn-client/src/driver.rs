@@ -115,8 +115,9 @@ struct ThreadSubState {
     /// Subscription generation assigned by the store (`subscribe_thread_from`), stamped onto
     /// every `ClientEvent` emitted by this stream so stale in-flight items are ignored.
     generation: Option<u64>,
-    /// Set when a stream chunk failed to decode: freezes cursor advancement on subsequent events
-    /// and forces the next subscribe/reconnect to request a fresh authoritative snapshot.
+    /// Plain (`!store_owned`) stream only: set when a stream chunk failed to decode, freezing
+    /// cursor advancement on subsequent events and forcing the next subscribe/reconnect to
+    /// request a fresh authoritative snapshot. Store-owned streams manage their own cursor.
     stale: bool,
 }
 
@@ -161,23 +162,11 @@ struct PendingCall {
 }
 
 impl PendingCall {
-    /// User-input answer and dismissal commands are reconciled from authoritative server state
-    /// after transport loss rather than blindly replayed (and their payloads are never kept).
-    fn is_user_input_command(payload: &Value) -> bool {
-        match payload.get("type").and_then(Value::as_str) {
-            Some("thread.user-input.dismiss") => true,
-            Some("runtime-request.respond") => payload.get("answers").is_some(),
-            _ => false,
-        }
-    }
-
     /// Whether sending this call again after a lost session cannot do its work twice.
-    /// `dispatchCommand` is deduplicated by `commandId` on the server: a repeat returns the
-    /// first receipt. User-input question answers/dismissals are excluded so ambiguous outcomes
-    /// reconcile from authoritative status without replaying or retaining user answers.
+    /// `dispatchCommand` is deduplicated by `commandId` on the server: a repeat with the same
+    /// `commandId` returns the first receipt.
     fn retry_safe(&self) -> bool {
         self.tag == TAG_DISPATCH_COMMAND
-            && !Self::is_user_input_command(&self.payload)
             && self
                 .payload
                 .get("commandId")
@@ -363,9 +352,6 @@ impl DriverState {
         match self.thread_subs.get_mut(&thread_id) {
             Some(sub) if sub.store_owned => {
                 sub.after_sequence = after;
-                if after.is_none() {
-                    sub.stale = false;
-                }
                 sub.priority = priority;
                 sub.touched = touched;
                 if sub.request_id.is_none() {
@@ -1310,8 +1296,8 @@ where
         .thread_subs
         .get(thread_id)
         .is_some_and(|s| s.store_owned);
-    let stale = state.thread_subs.get(thread_id).is_some_and(|s| s.stale);
-    let after_sequence = if stale {
+    let plain_stale = !store_owned && state.thread_subs.get(thread_id).is_some_and(|s| s.stale);
+    let after_sequence = if plain_stale {
         None
     } else {
         state
@@ -1681,15 +1667,17 @@ where
                             "conn-client failed to decode thread stream item ({thread_id}): {err}"
                         );
                         warn!("conn-client failed to decode thread stream item: {err}");
-                        // Never advance the resume cursor past an undecodable item; force the next
-                        // reconnect/resubscribe to fetch an authoritative snapshot instead.
-                        if let Some(sub) = state.thread_subs.get_mut(&thread_id) {
+                        // For plain streams, freeze the resume cursor so later valid events cannot
+                        // skip past the undecodable item and the next reconnect/refresh fetches an
+                        // authoritative snapshot. Store-owned streams own their cursor via
+                        // `ClientEvent::ThreadStale`.
+                        if let Some(sub) = state.thread_subs.get_mut(&thread_id)
+                            && !sub.store_owned
+                        {
                             sub.stale = true;
-                            if !sub.store_owned {
-                                sub.after_sequence = None;
-                            }
+                            sub.after_sequence = None;
+                            state.thread_last_sequences.remove(&thread_id);
                         }
-                        state.thread_last_sequences.remove(&thread_id);
                         if events_tx
                             .send(ClientEvent::ThreadStale {
                                 thread_id: thread_id.clone(),
@@ -2376,10 +2364,17 @@ mod tests {
 
         // Reconnect requests a fresh snapshot (afterSequence omitted), not afterSequence: 24.
         state.clear_active_streams();
-        frames.clear();
-        restore_subscriptions_and_pending(&mut state, &mut sink)
-            .await
-            .unwrap_or_else(|e| panic!("{e}"));
+        let mut frames = Vec::new();
+        {
+            let sink = futures::sink::unfold(&mut frames, |frames, frame: Frame| async move {
+                frames.push(frame);
+                Ok::<_, WebSocketError>(frames)
+            });
+            let mut sink = std::pin::pin!(sink);
+            restore_subscriptions_and_pending(&mut state, &mut sink)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
         let sent: Vec<Value> = frames
             .iter()
             .filter_map(|f| serde_json::from_slice(f.payload()).ok())
@@ -2394,56 +2389,214 @@ mod tests {
         );
     }
 
-    /// Question answer and dismissal commands are never marked retry-safe for blind replay, while
-    /// message sends and approval responses retain their existing behavior.
+    /// Store-owned streams keep their last committed cursor (`changesAfterSequence`) across a
+    /// generic decode error so the driver never defeats the store cursor or forces a cache wipe.
+    #[tokio::test]
+    async fn malformed_store_owned_stream_preserves_store_cursor_on_reconnect() {
+        let mut state = state();
+        let mut frames = Vec::new();
+        let sink = futures::sink::unfold(&mut frames, |frames, frame: Frame| async move {
+            frames.push(frame);
+            Ok::<_, WebSocketError>(frames)
+        });
+        let mut sink = std::pin::pin!(sink);
+        let (events_tx, mut events_rx) = mpsc::channel(16);
+
+        handle_online_command(
+            &mut state,
+            Command::SubscribeThreadFrom {
+                thread_id: "t-store".into(),
+                after: Some(20),
+                priority: 0,
+                generation: 1,
+            },
+            &mut sink,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        let req_id = state
+            .thread_subs
+            .get("t-store")
+            .and_then(|s| s.request_id.clone())
+            .unwrap_or_else(|| panic!("request id"));
+
+        let timing = MessageTiming {
+            started_at: std::time::Instant::now(),
+            bytes: 0,
+        };
+        let mut missed = 0;
+
+        let malformed21 = RawValue::from_string(r#"{"kind":"event","sequence":"bad"}"#.into())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let valid24 = RawValue::from_string(
+            r#"{"kind":"event","sequence":24,"event":{"type":"custom.noop","payload":null}}"#
+                .into(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            handle_incoming_frame(
+                &mut state,
+                IncomingServerFrame::Chunk {
+                    request_id: req_id,
+                    values: vec![malformed21, valid24],
+                },
+                &mut sink,
+                &events_tx,
+                &mut missed,
+                timing,
+            )
+            .await
+            .is_ok(),
+            "store-owned chunk with malformed 21 and valid 24 handled"
+        );
+        let sub = state
+            .thread_subs
+            .get("t-store")
+            .unwrap_or_else(|| panic!("sub"));
+        assert!(
+            !sub.stale,
+            "driver must not mark store-owned stream stale and override its cursor"
+        );
+        assert_eq!(
+            sub.after_sequence,
+            Some(20),
+            "store-owned stream retains last committed cursor 20"
+        );
+
+        let mut saw_stale = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(
+                ev,
+                ClientEvent::ThreadStale {
+                    ref thread_id,
+                    generation: Some(1)
+                } if thread_id == "t-store"
+            ) {
+                saw_stale = true;
+            }
+        }
+        assert!(
+            saw_stale,
+            "ThreadStale emitted so the store can freeze its committed cursor"
+        );
+
+        // Reconnect preserves `changesAfterSequence: 20` instead of wiping cached history.
+        state.clear_active_streams();
+        let mut frames = Vec::new();
+        {
+            let sink = futures::sink::unfold(&mut frames, |frames, frame: Frame| async move {
+                frames.push(frame);
+                Ok::<_, WebSocketError>(frames)
+            });
+            let mut sink = std::pin::pin!(sink);
+            restore_subscriptions_and_pending(&mut state, &mut sink)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        let sent: Vec<Value> = frames
+            .iter()
+            .filter_map(|f| serde_json::from_slice(f.payload()).ok())
+            .collect();
+        let resub = sent
+            .iter()
+            .find(|v| v["tag"] == TAG_SUBSCRIBE_THREAD)
+            .unwrap_or_else(|| panic!("resubscribe sent: {sent:?}"));
+        assert_eq!(
+            resub["payload"].get("changesAfterSequence"),
+            Some(&serde_json::json!(20)),
+            "store-owned reconnect after decode error must preserve committed cursor 20, got {resub}"
+        );
+        assert!(
+            resub["payload"].get("afterSequence").is_none(),
+            "store-owned reconnect must use changesAfterSequence, got {resub}"
+        );
+    }
+
+    /// `dispatchCommand` calls with a non-empty `commandId` keep the same-ID idempotent transport
+    /// retry contract across clients (including Desktop and iPhone); commands without a `commandId`
+    /// or non-dispatch calls are never retried.
     #[test]
-    fn user_input_commands_are_not_blindly_retried_after_transport_loss() {
-        let make = |payload: Value| PendingCall {
-            tag: TAG_DISPATCH_COMMAND.to_owned(),
+    fn dispatch_commands_keep_same_id_idempotent_retry_contract() {
+        let make = |tag: &str, payload: Value| PendingCall {
+            tag: tag.to_owned(),
             payload,
             reply: oneshot::channel().0,
             attempts: 0,
         };
         assert!(
-            !make(serde_json::json!({
-                "type": "runtime-request.respond",
-                "commandId": "cmd-q-ans",
-                "threadId": "t-1",
-                "requestId": "req-q-1",
-                "answers": { "q1": "synthetic-choice" }
-            }))
+            make(
+                TAG_DISPATCH_COMMAND,
+                serde_json::json!({
+                    "type": "runtime-request.respond",
+                    "commandId": "cmd-q-ans",
+                    "threadId": "t-1",
+                    "requestId": "req-q-1",
+                    "answers": { "q1": "synthetic-choice" }
+                })
+            )
             .retry_safe(),
-            "question answers must not be blindly replayed"
+            "question answer with commandId uses same-ID idempotent retry contract"
         );
         assert!(
-            !make(serde_json::json!({
-                "type": "thread.user-input.dismiss",
-                "commandId": "cmd-q-skip",
-                "threadId": "t-1",
-                "requestId": "req-q-1"
-            }))
+            make(
+                TAG_DISPATCH_COMMAND,
+                serde_json::json!({
+                    "type": "thread.user-input.dismiss",
+                    "commandId": "cmd-q-skip",
+                    "threadId": "t-1",
+                    "requestId": "req-q-1"
+                })
+            )
             .retry_safe(),
-            "question dismissals must not be blindly replayed"
+            "question dismissal with commandId uses same-ID idempotent retry contract"
         );
         assert!(
-            make(serde_json::json!({
-                "type": "runtime-request.respond",
-                "commandId": "cmd-appr",
-                "threadId": "t-1",
-                "requestId": "req-a-1",
-                "decision": "accept"
-            }))
+            make(
+                TAG_DISPATCH_COMMAND,
+                serde_json::json!({
+                    "type": "runtime-request.respond",
+                    "commandId": "cmd-appr",
+                    "threadId": "t-1",
+                    "requestId": "req-a-1",
+                    "decision": "accept"
+                })
+            )
             .retry_safe(),
-            "approval decisions keep independent behavior"
+            "approval decisions keep same-ID idempotent retry contract"
         );
         assert!(
-            make(serde_json::json!({
-                "type": "message.dispatch",
-                "commandId": "cmd-msg",
-                "threadId": "t-1"
-            }))
+            make(
+                TAG_DISPATCH_COMMAND,
+                serde_json::json!({
+                    "type": "message.dispatch",
+                    "commandId": "cmd-msg",
+                    "threadId": "t-1"
+                })
+            )
             .retry_safe(),
             "message sends remain retry-safe"
+        );
+        assert!(
+            !make(
+                TAG_DISPATCH_COMMAND,
+                serde_json::json!({
+                    "type": "runtime-request.respond",
+                    "commandId": "",
+                    "threadId": "t-1",
+                    "requestId": "req-q-1",
+                    "answers": { "q1": "synthetic-choice" }
+                })
+            )
+            .retry_safe(),
+            "empty commandId is never retry-safe"
+        );
+        assert!(
+            !make(
+                "test.mutate",
+                serde_json::json!({ "commandId": "cmd-non-dispatch" })
+            )
+            .retry_safe(),
+            "non-dispatch calls are never retry-safe"
         );
     }
 }

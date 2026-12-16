@@ -600,7 +600,19 @@ impl ConnApp {
                     .map(|(_, opened_at)| (thread_stream_item_kind(&item), *opened_at));
                 let apply_start = std::time::Instant::now();
                 let env = self.server_url.clone();
+                let synchronized = matches!(
+                    item,
+                    conn_contract::OrchestrationV2ThreadStreamItem::Synchronized(_)
+                );
                 self.apply_thread_item(env.as_deref(), &thread_id, generation, item);
+                if synchronized {
+                    self.note_thread_stream_synchronized(
+                        env.as_deref(),
+                        &thread_id,
+                        generation,
+                        cx,
+                    );
+                }
                 if self.task_agent_thread() == Some(thread_id.as_str()) {
                     self.sync_task_agent_chat(cx);
                 }
@@ -620,7 +632,7 @@ impl ConnApp {
                 generation,
             } => {
                 let env = self.server_url.clone();
-                self.thread_stale(env.as_deref(), &thread_id, generation);
+                self.thread_stale(env.as_deref(), &thread_id, generation, cx);
             }
             ClientEvent::ServerConfig(event) => self.apply_server_config_event(*event, cx),
             ClientEvent::PanelRequest(request) => {
