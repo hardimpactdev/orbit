@@ -155,8 +155,7 @@ pub async fn check_runs(
 ) -> Result<Vec<CheckRun>> {
     let path = format!("{}/commits/{sha}/check-runs", repository.path());
     let mut runs = Vec::new();
-    let mut read = 0;
-    let mut total = None;
+    let mut pages = PageTally::default();
     for page in 1..=PAGES {
         let response = send(
             request(client_get(), api, &path)
@@ -168,34 +167,83 @@ pub async fn check_runs(
         let data = ok_json(&response)?;
         let rows = data["check_runs"]
             .as_array()
-            .filter(|rows| rows.len() <= PAGE_SIZE)
             .ok_or(GitHubError::Unavailable)?;
         let count = data["total_count"]
             .as_u64()
             .and_then(|c| usize::try_from(c).ok())
             .ok_or(GitHubError::Unavailable)?;
-        if total.is_some_and(|t| t != count) {
-            return Err(GitHubError::Unavailable);
-        }
-        total = Some(count);
-        read += rows.len();
+        let progress = pages
+            .add(count, rows.len())
+            .map_err(|_| GitHubError::Unavailable)?;
         for row in rows {
             let run = CheckRun::from_row(row).ok_or(GitHubError::Unavailable)?;
             if run.name == check_name {
                 runs.push(run);
             }
         }
-        if read > count {
-            return Err(GitHubError::Unavailable);
-        }
-        if read == count {
+        if progress == PageProgress::Complete {
             return Ok(runs);
-        }
-        if rows.is_empty() {
-            return Err(GitHubError::Unavailable);
         }
     }
     Err(GitHubError::Unavailable)
+}
+
+/// Where a paged read stands after one more page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageProgress {
+    /// Fewer rows than GitHub's `total_count` were read so far: read the next page.
+    More,
+    /// Exactly `total_count` rows were read.
+    Complete,
+}
+
+/// Why a page set is not the full answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageFault {
+    /// A page held more than [`PAGE_SIZE`] rows.
+    Oversized,
+    /// GitHub's `total_count` changed between pages.
+    CountChanged,
+    /// More rows were read than `total_count`.
+    Overrun,
+    /// A page came back empty before `total_count` was reached.
+    RanOut,
+}
+
+/// GitHub's page-completeness rule for a list read page by page until its `total_count`: a page over
+/// [`PAGE_SIZE`] rows, a count that changes between pages, more rows than the count, or an empty page before the
+/// count is reached make the page set inconsistent, and the read is not the full answer.
+#[derive(Debug, Default)]
+pub(super) struct PageTally {
+    read: usize,
+    total: Option<usize>,
+}
+
+impl PageTally {
+    /// Counts one page of `rows` rows that reported `total`.
+    pub(super) fn add(
+        &mut self,
+        total: usize,
+        rows: usize,
+    ) -> std::result::Result<PageProgress, PageFault> {
+        if rows > PAGE_SIZE {
+            return Err(PageFault::Oversized);
+        }
+        if self.total.is_some_and(|t| t != total) {
+            return Err(PageFault::CountChanged);
+        }
+        self.total = Some(total);
+        self.read += rows;
+        if self.read > total {
+            Err(PageFault::Overrun)
+        } else if self.read == total {
+            Ok(PageProgress::Complete)
+        } else if rows == 0 {
+            Err(PageFault::RanOut)
+        } else {
+            Ok(PageProgress::More)
+        }
+    }
 }
 
 fn client_get() -> laravel::http::client::reqwest::Method {
