@@ -1,5 +1,7 @@
+import { DEFAULT_ARROWHEAD_RADIUS, edgeHeadTrim, edgeTargetOutwardOffset, fmtArrow, renderEdgeHead } from './arrows.ts';
 import { icon } from './icons.ts';
 import { parseSequenceDiagram } from './parser.ts';
+import type { ArrowHeadKind, EdgeHeadTarget } from './arrows.ts';
 import type { DiagramRow, ParseLimits, RenderedDiagram, RenderedStep } from './types.ts';
 
 export function esc(s: string): string {
@@ -102,6 +104,7 @@ export function renderSequenceDiagramSvg(
 
   // activation bars: a call stays open on the receiver until its reply
   const open: Array<{ from: string; to: string; y: number }> = [];
+  const bars: Array<{ lane: number; target: EdgeHeadTarget }> = [];
   laidOut.forEach(({ row: r, y: ry }) => {
     // An async message waits for no reply and a self-message stays on its own lane: neither opens or closes a bar.
     if (r.kind !== 'msg' || r.arrow.endsWith(')') || r.from === r.to) return;
@@ -115,8 +118,12 @@ export function renderSequenceDiagramSvg(
         if (o.from !== r.to || o.to !== r.from) continue;
         open.splice(k, 1);
         const i = idx(o.to);
+        const bx = cx(i) - 5;
+        const by = o.y - 8;
+        const bh = ay - o.y + 16;
+        bars.push({ lane: i, target: { box: { x: bx, y: by, width: 10, height: bh }, shape: 'rect' } });
         out.push(
-          `<rect class="act" x="${cx(i) - 5}" y="${o.y - 8}" width="10" height="${ay - o.y + 16}" rx="3" style="fill:color-mix(in srgb,${tone(i)} 22%,var(--card));stroke:color-mix(in srgb,${tone(i)} 60%,transparent)"/>`
+          `<rect class="act" x="${bx}" y="${by}" width="10" height="${bh}" rx="3" style="fill:color-mix(in srgb,${tone(i)} 22%,var(--card));stroke:color-mix(in srgb,${tone(i)} 60%,transparent)"/>`
         );
         break;
       }
@@ -177,6 +184,16 @@ export function renderSequenceDiagramSvg(
     });
   }
 
+  function targetTipX(lane: number, targetY: number, dir: 1 | -1): number {
+    const bar = bars.find(
+      (b) => b.lane === lane && targetY >= b.target.box.y && targetY <= b.target.box.y + b.target.box.height
+    );
+    if (!bar) return cx(lane) - dir * 6;
+    const rawX = cx(lane) - dir * (bar.target.box.width / 2);
+    const offset = edgeTargetOutwardOffset(bar.target, { x: rawX, y: targetY }, { x: dir, y: 0 }, 'elevated');
+    return rawX - dir * offset;
+  }
+
   // rows
   laidOut.forEach(({ row: r, main, details, h, y: ry }, i) => {
     const n = numbered ? `${i + 1}` : '';
@@ -185,40 +202,36 @@ export function renderSequenceDiagramSvg(
       const a = idx(r.from);
       const b = idx(r.to);
       const self = a === b;
-      const dir = Math.sign(b - a) || 1;
+      const dir: 1 | -1 = b < a ? -1 : 1;
       const fail = r.arrow.endsWith('x');
       const asyncMsg = r.arrow.endsWith(')');
       const ret = r.arrow.startsWith('--');
       const c = fail ? 'var(--red)' : tone(a);
       const ay = ry + 18;
-      // The arrowhead at (x, y), pointing along `d` (1 right, -1 left): a cross, an open head or a filled one.
-      const head = (x: number, yy: number, d: number): string =>
-        fail
-          ? `<path class="x" d="M${x - 4.5},${yy - 4.5} l9,9 m0,-9 l-9,9" style="stroke:${c}"/>`
-          : asyncMsg
-            ? `<path class="open" d="M${x - d * 9},${yy - 5} L${x},${yy} L${x - d * 9},${yy + 5}" style="stroke:${c}"/>`
-            : `<path d="M${x - d * 9},${yy - 5} L${x},${yy} L${x - d * 9},${yy + 5} z" style="fill:${c}"/>`;
-      // A filled head covers the last 8 px of its line; a cross and an open head sit on the line's end.
-      const gap = fail || asyncMsg ? 0 : 8;
+      const headKind: ArrowHeadKind = fail ? 'cross' : asyncMsg ? 'open' : 'arrow';
       let mid: number;
       if (self) {
         // A message to the sender's own lane: a loop that leaves the lifeline and comes back below.
         const x0 = cx(a) + 6;
         const xr = x0 + 26;
         const w = pillWidth(main, n);
+        const tipX = targetTipX(a, ay + 8, -1);
+        const trim = edgeHeadTrim(headKind, { x: -1, y: 0 }, DEFAULT_ARROWHEAD_RADIUS);
         out.push(
-          `<path class="edge loop${ret ? ' ret' : ''}" d="M${x0},${ay - 8} H${xr - 6} a6,6 0 0,1 6,6 v4 a6,6 0 0,1 -6,6 H${x0 + gap}" style="stroke:${c}"/>`
+          `<path class="edge loop${ret ? ' ret' : ''}" d="M${x0},${ay - 8} H${xr - 6} a6,6 0 0,1 6,6 v4 a6,6 0 0,1 -6,6 H${fmtArrow(tipX + trim)}" style="stroke:${c}"/>`
         );
         if (!ret) out.push(`<circle cx="${x0}" cy="${ay - 8}" r="2.6" style="fill:${c}"/>`);
-        out.push(head(x0, ay + 8, -1));
+        out.push(renderEdgeHead(headKind, { x: tipX, y: ay + 8 }, { x: tipX + 1, y: ay + 8 }, c, DEFAULT_ARROWHEAD_RADIUS));
         // The label sits right of the loop, pulled back inside the canvas when the lane is the last one.
         mid = Math.min(xr + 8 + w / 2, W - P - 6 - w / 2);
       } else {
         const x1 = cx(a) + dir * 6;
         const x2 = cx(b) - dir * 6;
-        out.push(`<line class="edge${ret ? ' ret' : ''}" x1="${x1}" y1="${ay}" x2="${x2 - dir * gap}" y2="${ay}" style="stroke:${c}"/>`);
+        const tipX = targetTipX(b, ay, dir);
+        const trim = edgeHeadTrim(headKind, { x: dir, y: 0 }, DEFAULT_ARROWHEAD_RADIUS);
+        out.push(`<line class="edge${ret ? ' ret' : ''}" x1="${x1}" y1="${ay}" x2="${fmtArrow(tipX - dir * trim)}" y2="${ay}" style="stroke:${c}"/>`);
         if (!ret) out.push(`<circle cx="${x1}" cy="${ay}" r="2.6" style="fill:${c}"/>`);
-        out.push(head(x2, ay, dir));
+        out.push(renderEdgeHead(headKind, { x: tipX, y: ay }, { x: tipX - dir, y: ay }, c, DEFAULT_ARROWHEAD_RADIUS));
         mid = (x1 + x2) / 2;
       }
       out.push(pill(mid, ay, main, n, c));
