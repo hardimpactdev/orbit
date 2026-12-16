@@ -925,6 +925,22 @@ pub(crate) async fn has_linux_queued_starts() -> Result<bool> {
     .is_some())
 }
 
+/// Whether another Linux task start (excluding `task`) is waiting in the FIFO capacity queue.
+pub(crate) async fn has_other_linux_queued_starts(task: i64) -> Result<bool> {
+    Ok(sql(
+        "SELECT 1 FROM task_instances b JOIN tasks t ON t.id = b.task_id
+         WHERE b.task_id != ?1 AND b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
+           AND b.waiting_code = ?2 AND b.start_requested_at IS NOT NULL
+           AND b.instance_id IS NULL AND t.status = 'todo'
+         LIMIT 1",
+    )?
+    .bind(task)
+    .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    .select_one()
+    .await?
+    .is_some())
+}
+
 /// The hosts that have a start queued for a slot.
 pub(crate) async fn queued_hosts() -> Result<Vec<String>> {
     sql(

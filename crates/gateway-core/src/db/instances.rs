@@ -625,31 +625,56 @@ pub async fn vm_template(id: i64) -> Result<Option<String>> {
         .await
 }
 
+macro_rules! counted_linux_dev_copy {
+    () => {
+        "i.kind != ?2
+         AND i.name != ?3
+         AND i.status IN (?4, ?5, ?6)
+         AND i.power = ?7
+         AND NOT EXISTS (
+             SELECT 1 FROM instance_nested AS n
+             WHERE n.instance_id = i.id AND n.candidate = 1
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM project_previous_defaults AS pd
+             WHERE pd.instance_id = i.id
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM instance_vm_templates AS v
+             WHERE v.instance_id = i.id
+         )"
+    };
+}
+
+/// Whether `status` keeps an awake Linux development copy occupying a shared `task_slots` slot.
+fn status_counts_linux_slot(value: &str) -> bool {
+    matches!(
+        value,
+        status::CREATING | status::ACTIVE | status::DESTROYING
+    )
+}
+
+async fn is_counted_linux_dev_copy(id: i64) -> Result<bool> {
+    Ok(sql(concat!(
+        "SELECT 1 FROM instances AS i WHERE i.id = ?1 AND ",
+        counted_linux_dev_copy!()
+    ))?
+    .bind(id)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .bind(status::CREATING)
+    .bind(status::ACTIVE)
+    .bind(status::DESTROYING)
+    .bind(power::AWAKE)
+    .select_one()
+    .await?
+    .is_some())
+}
+
 pub async fn set_status(id: i64, next_status: &str, now: DateTime<Utc>) -> Result<()> {
     crate::db::transaction(async |_| {
-        let freed_linux_slot = if next_status == status::FAILED {
-            sql("SELECT 1 FROM instances AS i
-                 WHERE i.id = ?1
-                   AND i.status = ?2
-                   AND i.power = ?3
-                   AND i.kind != ?4
-                   AND i.name != ?5
-                   AND NOT EXISTS (
-                       SELECT 1 FROM instance_nested AS n
-                       WHERE n.instance_id = i.id AND n.candidate = 1
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM instance_vm_templates AS v
-                       WHERE v.instance_id = i.id
-                   )")?
-            .bind(id)
-            .bind(status::CREATING)
-            .bind(power::AWAKE)
-            .bind(kind::PRODUCTION)
-            .bind(DEFAULT)
-            .select_one()
-            .await?
-            .is_some()
+        let freed_linux_slot = if !status_counts_linux_slot(next_status) {
+            is_counted_linux_dev_copy(id).await?
         } else {
             false
         };
@@ -883,30 +908,8 @@ pub async fn set_environment(
 
 pub async fn set_power(id: i64, next_power: &str, now: DateTime<Utc>) -> Result<()> {
     crate::db::transaction(async |_| {
-        let freed_linux_slot = if next_power == power::ASLEEP {
-            sql("SELECT 1 FROM instances AS i
-                 WHERE i.id = ?1
-                   AND i.power = ?2
-                   AND i.kind != ?3
-                   AND i.name != ?4
-                   AND i.status IN (?5, ?6)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM instance_nested AS n
-                       WHERE n.instance_id = i.id AND n.candidate = 1
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM instance_vm_templates AS v
-                       WHERE v.instance_id = i.id
-                   )")?
-            .bind(id)
-            .bind(power::AWAKE)
-            .bind(kind::PRODUCTION)
-            .bind(DEFAULT)
-            .bind(status::CREATING)
-            .bind(status::ACTIVE)
-            .select_one()
-            .await?
-            .is_some()
+        let freed_linux_slot = if next_power != power::AWAKE {
+            is_counted_linux_dev_copy(id).await?
         } else {
             false
         };
@@ -935,6 +938,12 @@ pub async fn move_to(
 ) -> Result<()> {
     let now = ts(now);
     crate::db::transaction(async |_| {
+        let moved_node = sql("SELECT 1 FROM instances WHERE id = ?1 AND node != ?2")?
+            .bind(id)
+            .bind(node)
+            .select_one()
+            .await?
+            .is_some();
         sql("UPDATE instances SET node = ?2, container = ?3, address = ?4, power = 'awake', seed_snapshot = NULL,
              seed_commit = NULL, updated_at = ?5 WHERE id = ?1")?
         .bind(id)
@@ -944,6 +953,9 @@ pub async fn move_to(
         .bind(&now)
         .update()
         .await?;
+        if moved_node {
+            crate::extensions::linux_task_capacity_changed().await?;
+        }
         realtime::updated(Record::Instance(id)).await?;
         let processes = sql("UPDATE processes SET node = ?2, updated_at = ?3 WHERE instance_id = ?1 RETURNING id")?
             .bind(id)
@@ -1010,6 +1022,10 @@ pub async fn delete(id: i64) -> Result<()> {
                    WHERE n.instance_id = i.id AND n.candidate = 1
                )
                AND NOT EXISTS (
+                   SELECT 1 FROM project_previous_defaults AS pd
+                   WHERE pd.instance_id = i.id
+               )
+               AND NOT EXISTS (
                    SELECT 1 FROM instance_vm_templates AS v
                    WHERE v.instance_id = i.id
                )")?
@@ -1041,24 +1057,20 @@ pub async fn delete(id: i64) -> Result<()> {
     .await
 }
 
-/// Counts awake or creating non-default, non-staged-default development Instances on `node` across
-/// all Projects and owners (shared across task Instances and ordinary feature Instances).
+/// Counts awake non-default, non-staged-default, non-previous-default Linux development copies on
+/// `node` across all Projects and owners (`creating`, `active`, and `destroying` until deletion
+/// commits or status transitions to an uncounted state such as `failed`).
 pub async fn awake_dev_copy_count(node: &str) -> Result<usize> {
-    let count: i64 = sql("SELECT COUNT(*) FROM instances AS i
-         WHERE i.node = ?1
-           AND i.kind != ?2
-           AND i.name != ?3
-           AND i.status IN (?4, ?5)
-           AND i.power = ?6
-           AND NOT EXISTS (
-               SELECT 1 FROM instance_nested AS n
-               WHERE n.instance_id = i.id AND n.candidate = 1
-           )")?
+    let count: i64 = sql(concat!(
+        "SELECT COUNT(*) FROM instances AS i WHERE i.node = ?1 AND ",
+        counted_linux_dev_copy!()
+    ))?
     .bind(node)
     .bind(kind::PRODUCTION)
     .bind(DEFAULT)
     .bind(status::CREATING)
     .bind(status::ACTIVE)
+    .bind(status::DESTROYING)
     .bind(power::AWAKE)
     .scalar()
     .await?
@@ -1349,16 +1361,44 @@ mod unit_tests {
         let other = insert(&on_n2, now).await.unwrap();
         set_status(other.id, status::ACTIVE, now).await.unwrap();
 
+        // Excluded: awake `previous_default` (`default-<id>` in `project_previous_defaults`).
+        let prev_def = insert(&new(p2, DEFAULT, None), now).await.unwrap();
+        set_status(prev_def.id, status::ACTIVE, now).await.unwrap();
+        let staged_p2 = insert(&new(p2, "staged-p2", None), now).await.unwrap();
+        set_status(staged_p2.id, status::ACTIVE, now).await.unwrap();
+        db::nested_fleets::mark(staged_p2.id, true).await.unwrap();
+        db::nested_fleets::promote(p2, staged_p2.id, Some(prev_def.id), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            get(prev_def.id).await.unwrap().unwrap().name,
+            format!("default-{}", prev_def.id)
+        );
+        assert_eq!(
+            db::nested_fleets::previous_default(p2).await.unwrap(),
+            Some(prev_def.id)
+        );
+
         assert_eq!(awake_dev_copy_count("n1").await.unwrap(), 3);
         assert_eq!(awake_dev_copy_count("n2").await.unwrap(), 1);
 
-        // Failing the creating copy immediately frees its slot; sleeping the active task copy frees another.
-        set_status(creating_feat.id, status::FAILED, now)
+        // `active -> destroying` stays counted until deletion commits or destroy fails.
+        set_status(nested_copy.id, status::DESTROYING, now)
+            .await
+            .unwrap();
+        assert_eq!(awake_dev_copy_count("n1").await.unwrap(), 3);
+
+        // `destroying -> failed` releases the slot; failing a creating copy and sleeping an active copy release theirs.
+        set_status(nested_copy.id, status::FAILED, now)
             .await
             .unwrap();
         assert_eq!(awake_dev_copy_count("n1").await.unwrap(), 2);
-        set_power(active_task.id, power::ASLEEP, now).await.unwrap();
+        set_status(creating_feat.id, status::FAILED, now)
+            .await
+            .unwrap();
         assert_eq!(awake_dev_copy_count("n1").await.unwrap(), 1);
+        set_power(active_task.id, power::ASLEEP, now).await.unwrap();
+        assert_eq!(awake_dev_copy_count("n1").await.unwrap(), 0);
     }
 
     #[laravel::test(app = crate::testing::testing)]

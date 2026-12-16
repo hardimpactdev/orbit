@@ -1067,12 +1067,12 @@ async fn role_add(
                 patch,
             )?;
             db::node_settings::set_settings(&node, &next).await?;
-            if super::node_settings::linux_task_capacity_expanded(&current_node.settings, &next) {
+            if super::node_settings::linux_task_settings_changed(&current_node.settings, &next) {
                 crate::extensions::linux_task_capacity_changed().await?;
             }
         } else if let Some(next) = &merged_settings {
             db::node_settings::set_settings(&node, next).await?;
-            if super::node_settings::linux_task_capacity_expanded(&current_node.settings, next) {
+            if super::node_settings::linux_task_settings_changed(&current_node.settings, next) {
                 crate::extensions::linux_task_capacity_changed().await?;
             }
         }

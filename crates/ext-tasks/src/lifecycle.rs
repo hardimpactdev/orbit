@@ -123,6 +123,23 @@ enum Trigger {
     Requested,
     /// The Project's default finished refreshing, or the Gateway started, while the start waited.
     Resumed,
+    /// The single Linux FIFO capacity drain worker (`queue::drain_linux`).
+    LinuxDrain,
+}
+
+/// Whether a Linux capacity refusal should re-wake the FIFO drain worker after committing its wait.
+///
+/// No-spin invariant:
+/// - Non-drain callers (`Requested` and `Resumed` from seed/reconcile) were not yet in
+///   `linux_queued_starts()` before `wait_linux_capacity` committed. If a post-commit capacity
+///   wakeup ran between reading `before` and commit (`after != before`), its drain missed this
+///   row, so re-waking once guarantees a drain pass observes the committed wait.
+/// - `LinuxDrain` already runs inside the single `run_linux` worker with this row durable in
+///   `linux_queued_starts()`: any concurrent capacity wakeup stores a `Notify` permit that runs
+///   a follow-up drain pass automatically, and when no capacity changed it must never re-wake
+///   itself.
+fn should_rewake_linux_capacity(trigger: Trigger, before: Option<u64>, after: u64) -> bool {
+    trigger != Trigger::LinuxDrain && before.is_some_and(|epoch| epoch != after)
 }
 
 /// What a provisioning attempt reached.
@@ -328,7 +345,7 @@ async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResul
     if !requested || tasks::status_of(&task)? != TaskStatus::Todo {
         return Ok(());
     }
-    start_resumed(&host, lock, id, None).await
+    start_resumed(&host, lock, id, Trigger::Resumed, None).await
 }
 
 /// Starts the provisioning attempt of a resumed or queued start, holding the task's lock until it ends. It is the same
@@ -337,6 +354,7 @@ async fn start_resumed(
     host: &Arc<dyn Host>,
     lock: HostLock,
     id: i64,
+    trigger: Trigger,
     admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<()> {
     let worker = Arc::clone(host);
@@ -344,7 +362,7 @@ async fn start_resumed(
         PROVISION,
         lock,
         Box::pin(async move {
-            OperationOutput::new(attempt(&worker, id, None, Trigger::Resumed, admitted).await?)
+            OperationOutput::new(attempt(&worker, id, None, trigger, admitted).await?)
         }),
     )
     .await?;
@@ -371,7 +389,7 @@ pub(crate) async fn start_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()
         }
         return Ok(());
     }
-    start_resumed(host, lock, id, None).await
+    start_resumed(host, lock, id, Trigger::Resumed, None).await
 }
 
 /// Starts one waiting Linux task from the FIFO capacity queue ([`queue`]). Awaits only the core
@@ -398,7 +416,7 @@ pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostRes
         return Ok(());
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
-    start_resumed(host, lock, id, Some(tx)).await?;
+    start_resumed(host, lock, id, Trigger::LinuxDrain, Some(tx)).await?;
     let _ = rx.await;
     Ok(())
 }
@@ -462,7 +480,7 @@ async fn attempt(
 /// A resumed start whose copy is ready but whose first implementer turn could not be handed off: the task needs
 /// attention for the turn, not the start. A requested start reports it to its caller, who retries with `task:start`.
 async fn turn_failed(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<()> {
-    if trigger != Trigger::Resumed {
+    if trigger == Trigger::Requested {
         return Ok(());
     }
     tasks::transaction(async {
@@ -486,7 +504,7 @@ async fn turn_failed(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<(
 async fn end_wait(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<()> {
     tasks::transaction(async {
         let mut changed = store::end_request(id).await?;
-        if trigger == Trigger::Resumed {
+        if trigger != Trigger::Requested {
             changed |= store::flag(
                 id,
                 AttentionReason::StartFailed,
@@ -576,6 +594,44 @@ async fn provision(
     {
         return Ok(Provisioned::Waiting(waiting));
     }
+    // Preserve strict FIFO order when other Linux task starts are already queued: enqueue behind
+    // existing waiters and wake the single drain worker immediately. The drain pass tries older
+    // waiters first and, if they belong to full Projects, admits this start in the same pass
+    // without cross-project head-of-line blocking.
+    if runner.is_none()
+        && trigger == Trigger::Requested
+        && store::has_other_linux_queued_starts(id).await?
+    {
+        let stored = start.stored_text();
+        let message = binding
+            .waiting
+            .as_ref()
+            .filter(|wait| wait.code == INSTANCE_TASK_CAPACITY_REACHED)
+            .map_or_else(
+                || {
+                    "Linux task starts are already waiting for capacity; this start queued in FIFO order."
+                        .to_owned()
+                },
+                |wait| wait.message.clone(),
+            );
+        tasks::transaction(async {
+            store::wait_linux_capacity(
+                id,
+                INSTANCE_TASK_CAPACITY_REACHED,
+                &message,
+                stored.as_deref(),
+                Utc::now(),
+            )
+            .await?;
+            tasks::publish(tasks::UPDATED, id).await
+        })
+        .await?;
+        queue::wake_linux(host).await;
+        return Ok(Provisioned::Waiting(WaitingView {
+            code: INSTANCE_TASK_CAPACITY_REACHED,
+            message,
+        }));
+    }
     let linux_epoch = if runner.is_none() {
         Some(queue::linux_epoch().await)
     } else {
@@ -634,10 +690,7 @@ async fn provision(
                 tasks::publish(tasks::UPDATED, id).await
             })
             .await?;
-            if trigger == Trigger::Requested
-                && let Some(before) = linux_epoch
-                && queue::linux_epoch().await != before
-            {
+            if should_rewake_linux_capacity(trigger, linux_epoch, queue::linux_epoch().await) {
                 queue::wake_linux(host).await;
             }
             return Ok(Provisioned::Waiting(WaitingView {
@@ -965,7 +1018,7 @@ fn receipt_files() -> Vec<AgentHomeFile> {
 
 #[cfg(test)]
 mod tests {
-    use super::Start;
+    use super::{Start, Trigger, should_rewake_linux_capacity};
 
     #[test]
     fn a_waiting_start_keeps_only_a_requested_policy() {
@@ -978,5 +1031,31 @@ mod tests {
         let stored = Start::stored(&text).unwrap();
         assert!(stored.requested());
         assert_eq!(stored.max_requests, Some(7));
+    }
+
+    #[test]
+    fn linux_capacity_rewake_guard_covers_requested_and_resumed_without_drain_spin() {
+        // Non-drain callers re-wake only when a capacity wakeup happened during the refusal->commit window.
+        assert!(!should_rewake_linux_capacity(
+            Trigger::Requested,
+            Some(4),
+            4
+        ));
+        assert!(should_rewake_linux_capacity(Trigger::Requested, Some(4), 5));
+        assert!(!should_rewake_linux_capacity(Trigger::Resumed, Some(4), 4));
+        assert!(should_rewake_linux_capacity(Trigger::Resumed, Some(4), 5));
+        assert!(!should_rewake_linux_capacity(Trigger::Resumed, None, 5));
+
+        // The single drain worker never re-wakes itself: any concurrent wakeup already stores a Notify permit.
+        assert!(!should_rewake_linux_capacity(
+            Trigger::LinuxDrain,
+            Some(4),
+            4
+        ));
+        assert!(!should_rewake_linux_capacity(
+            Trigger::LinuxDrain,
+            Some(4),
+            5
+        ));
     }
 }

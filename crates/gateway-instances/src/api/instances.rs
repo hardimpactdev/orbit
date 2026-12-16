@@ -729,6 +729,50 @@ async fn select_linux_task_placement(
     Ok((placed, selected, seed, nested))
 }
 
+/// Enforces live readiness and shared `task_slots` capacity on the pinned node before retrying a
+/// `failed` restricted Linux copy (`status::FAILED -> status::CREATING`). A copy already in
+/// `creating` or `active` already holds its slot and replays without calling this.
+async fn enforce_pinned_linux_task_capacity(
+    state: &AppState,
+    node: &db::Node,
+    nested: bool,
+) -> ApiResult<()> {
+    if !state.presence.is_online(&node.name) {
+        return Err(ApiError::new(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+            format!(
+                "Pinned Linux task node {} is currently offline; the start will wait until it comes online.",
+                node.name
+            ),
+        ));
+    }
+    if nested && nested_ready(state, node).is_err() {
+        return Err(ApiError::new(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+            format!(
+                "Pinned Linux task node {} is not ready for nested-fleet Instances yet; the start will wait.",
+                node.name
+            ),
+        ));
+    }
+    if let Some(cap) = node.settings.task_slots {
+        let occupied = idb::awake_dev_copy_count(&node.name).await?;
+        if occupied >= usize::from(cap) {
+            return Err(ApiError::new(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+                format!(
+                    "Pinned Linux task node {} is at its Linux task slot ceiling ({occupied}/{cap}); the start will wait for free capacity.",
+                    node.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Admits a macOS runner: its template name is valid, no Linux-only create field comes with it, its Project names the
 /// `default_branch` the VM's checkout branches from (`422 validation.failed`), and its node is a macOS node that is
 /// online (`409 instance.host_unavailable`). A macOS node needs no `app-dev` role.
@@ -1321,10 +1365,12 @@ async fn create_instance(
                             format!("instance {} is busy", existing.id),
                         ));
                     }
-                    if nested {
+                    let source = retry_source(state, &existing, &node.name).await?;
+                    if linux_restricted {
+                        enforce_pinned_linux_task_capacity(state, &node, nested).await?;
+                    } else if nested {
                         nested_ready(state, &node)?;
                     }
-                    let source = retry_source(state, &existing, &node.name).await?;
                     hold_seed(&mut input, source.as_ref());
                     if c.runner.is_none() {
                         check_development_processes(p.id).await?;
