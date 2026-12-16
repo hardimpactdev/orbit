@@ -49,6 +49,9 @@
   --tasks-popover-rule: color-mix(in oklab, var(--popover) 80%, var(--foreground));
   --tasks-merged: color-mix(in srgb, var(--info-foreground) 52%, var(--destructive));
   --tasks-claude: #d97757;
+  /* "Waiting for merge" status purple: Tailwind purple-500, the 500 step the native palette uses
+     for its fixed status hues (info blue-500, success emerald-500), the same in every theme. */
+  --tasks-purple: oklch(62.7% 0.265 303.9);
   --diff-added: var(--success);
   --diff-removed: var(--destructive);
 
@@ -104,6 +107,7 @@
   --color-tasks-chart-grid: var(--tasks-chart-grid);
   --color-tasks-popover-rule: var(--tasks-popover-rule);
   --color-tasks-merged: var(--tasks-merged);
+  --color-tasks-purple: var(--tasks-purple);
   --color-diff-added: var(--diff-added);
   --color-diff-removed: var(--diff-removed);
 

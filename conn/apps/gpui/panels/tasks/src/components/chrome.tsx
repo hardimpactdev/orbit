@@ -1,4 +1,4 @@
-// Shared Conn chrome the native Tasks panel drew: project monograms with status dots, the
+// Shared Conn chrome the native Tasks panel drew: project monograms, status indicators, the
 // unified empty state (`conn-ui/src/empty_state.rs`), ghost icon buttons, and tooltips.
 
 import {
@@ -12,7 +12,8 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { type ProjectIconColor, type StatusDot, projectIconCssColor } from "@/lib/board";
+import { type ProjectIconColor, projectIconCssColor } from "@/lib/board";
+import { DISPLAY_STYLE, type DisplayStatus } from "@/lib/status";
 import { Icon, type IconName } from "./Icon";
 
 /** Conn's tinted project monogram tile (`ProjectMonogram.tsx`): 25% radius, 14% tint, bold mono. */
@@ -37,31 +38,71 @@ export function ProjectMonogram({ text, color, size }: { text: string; color: Pr
   );
 }
 
-const DOT_COLOR: Record<StatusDot, string> = {
-  working: "var(--info)",
-  waiting: "color-mix(in srgb, var(--muted-foreground) 70%, transparent)",
-  done: "var(--success)",
-  failed: "var(--destructive)",
-};
+/** Native badge geometry (`sidebar/thread_list.rs`): a 13px disc with a 10px glyph, centred 1px
+ *  inside the mark's top-right corner. */
+const BADGE_RADIUS_PX = 6.5;
+const BADGE_GLYPH_PX = 10;
+const BADGE_CORNER_INSET_PX = 1;
 
 /**
- * Conn's `StatusDotBadge`: a 6px dot in a 2px cutout ring (10px disc) centred on the icon's
- * top-right corner. `ring` is the opaque fill under the icon.
+ * A status indicator: the thread-list badge glyph and colour for a display state, named in plain
+ * words by its tooltip and accessible label. With `children` it sits as a badge over the mark's
+ * top-right corner on a `ring` disc and draws nothing for Done or not started, as the native list.
+ * Without, it stands inline at `size`; Done reads as a muted check and not started as a faint ring
+ * so a row's lead never goes empty. Nothing animates.
  */
-export function StatusDotBadge({ state, ring, children }: { state: StatusDot | null; ring: string; children: ReactNode }) {
+export function StatusIndicator({
+  status,
+  size = 16,
+  ring,
+  children,
+}: {
+  status: DisplayStatus;
+  size?: number;
+  ring?: string;
+  children?: ReactNode;
+}) {
+  const style = DISPLAY_STYLE[status.state];
+  if (children !== undefined) {
+    return (
+      <span className="relative flex shrink-0 items-center justify-center">
+        {children}
+        {style.glyph ? (
+          <Tooltip text={status.label}>
+            <span
+              role="img"
+              aria-label={status.label}
+              data-status={status.state}
+              className="absolute flex items-center justify-center rounded-full"
+              style={{
+                top: BADGE_CORNER_INSET_PX - BADGE_RADIUS_PX,
+                right: BADGE_CORNER_INSET_PX - BADGE_RADIUS_PX,
+                width: 2 * BADGE_RADIUS_PX,
+                height: 2 * BADGE_RADIUS_PX,
+                background: ring ?? "var(--background)",
+              }}
+            >
+              <Icon name={style.glyph} size={BADGE_GLYPH_PX} style={{ color: style.color }} />
+            </span>
+          </Tooltip>
+        ) : null}
+      </span>
+    );
+  }
+  const glyph: IconName = style.glyph ?? (status.state === "done" ? "check" : "circle");
+  const color =
+    status.state === "idle" ? "color-mix(in srgb, var(--muted-foreground) 40%, transparent)" : style.color;
   return (
-    <span className="relative flex shrink-0 items-center justify-center">
-      {children}
-      {state ? (
-        <span
-          aria-hidden
-          className="absolute flex items-center justify-center rounded-full transition-colors"
-          style={{ top: -5, right: -5, width: 10, height: 10, background: ring }}
-        >
-          <span className="rounded-full" style={{ width: 6, height: 6, background: DOT_COLOR[state] }} />
-        </span>
-      ) : null}
-    </span>
+    <Tooltip text={status.label}>
+      <span
+        role="img"
+        aria-label={status.label}
+        data-status={status.state}
+        className="inline-flex shrink-0 items-center justify-center"
+      >
+        <Icon name={glyph} size={size} style={{ color }} />
+      </span>
+    </Tooltip>
   );
 }
 
