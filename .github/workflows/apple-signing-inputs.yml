@@ -23,8 +23,11 @@ name: Apple signing inputs
 # - `workflow_call` only (no `push`, `pull_request`, `workflow_dispatch`, `schedule`, or tags).
 # - Every job independently requires `github.event_name == 'push' && github.ref == 'refs/heads/main'
 #   && github.repository == 'hardimpactdev/orbit'`.
-# - GitHub-hosted runners only (`xcode-27` for builds, `ubuntu-24.04` for attest/verify); no
-#   self-hosted runners, no Apple identities, no long-lived credentials, no secrets.
+# - Build jobs (`build-station`, `build-commander`) run on the dedicated repo-level `orbit-nick`
+#   runners when `ORBIT_NICK_CI_ENABLED == 'true'` on trusted canonical `main` pushes (reusing
+#   the exact `macos-agent` trust predicate), and on GitHub-hosted `xcode-27` otherwise.
+#   Attestation (`attest-*`) and verification (`verify-*`) jobs stay GitHub-hosted (`ubuntu-24.04`)
+#   only. No Apple identities, no long-lived credentials, no secrets.
 # - Attestation jobs (`id-token: write`, `attestations: write`) and verification jobs
 #   (`attestations: read`, `actions: read`) run with NO repository checkout.
 # - Final verified artifacts (`apple-signing-verified-<target>-<run_id>-<run_attempt>`) are
@@ -82,7 +85,51 @@ jobs:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'hardimpactdev/orbit' && inputs.station
-    runs-on: xcode-27
+    # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
+    # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted runs (reusing the
+    # exact trust predicate from `ci.yml` `macos-agent`); hosted xcode-27 otherwise.
+    runs-on: >-
+      ${{
+      vars.ORBIT_NICK_CI_ENABLED == 'true'
+      && github.repository == 'hardimpactdev/orbit'
+      && ((github.actor != ''
+      && !endsWith(github.actor, '[bot]')
+      && github.triggering_actor != ''
+      && !endsWith(github.triggering_actor, '[bot]')
+      && github.event.sender.type == 'User'
+      && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+      || (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
+      && github.event.pull_request.user.type == 'User'
+      && github.event.pull_request.user.login != ''
+      && !endsWith(github.event.pull_request.user.login, '[bot]')
+      && (github.event.pull_request.author_association == 'OWNER'
+      || github.event.pull_request.author_association == 'MEMBER'
+      || github.event.pull_request.author_association == 'COLLABORATOR'
+      || (github.event.pull_request.user.id == 18613261
+      && github.actor_id == '18613261'
+      && github.triggering_actor == github.actor)))))
+      || (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
+      && github.event.pull_request.user.type == 'Bot'
+      && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'
+      && github.event.pull_request.user.id == 331678173
+      && github.actor == 'orbit-nckrtl[bot]'
+      && github.actor_id == '331678173'
+      && github.triggering_actor == 'orbit-nckrtl[bot]'
+      && github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'orbit-nckrtl[bot]'
+      && github.event.sender.id == 331678173)
+      || (github.event_name == 'push'
+      && github.ref == 'refs/heads/main'
+      && github.actor == 'github-merge-queue[bot]'
+      && github.actor_id == '118344674'
+      && github.triggering_actor == 'github-merge-queue[bot]'
+      && github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'github-merge-queue[bot]'
+      && github.event.sender.id == 118344674))
+      && 'orbit-nick' || 'xcode-27'
+      }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -97,14 +144,19 @@ jobs:
       - name: macOS 27 with its SDK
         # Before checkout: the repository root exists, a job's default folder does not yet.
         working-directory: .
+        env:
+          ROUTE_NICK_ENABLED: ${{ vars.ORBIT_NICK_CI_ENABLED == 'true' }}
         run: |
+          set -euo pipefail
           os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
-          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
+          echo "orbit-nick routing: flag=${ROUTE_NICK_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::build-station requires macOS 27 with the macOS 27 SDK"; exit 1; }
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          clean: true
           persist-credentials: false
           sparse-checkout: |
             /conn/apps/server/
@@ -113,11 +165,85 @@ jobs:
             /conn/apps/gpui/icons/Conn.icns
           sparse-checkout-cone-mode: false
 
+      - name: Isolate self-hosted work and temp directories
+        if: runner.environment != 'github-hosted'
+        working-directory: .
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          umask 077
+          work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
+          work_root="$(mktemp -d /tmp/on.XXXXXXXX)"
+          trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
+          [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] || { echo "::error::Unexpected self-hosted work directory: $work_root" >&2; exit 1; }
+          chmod 700 "$work_root"
+          mkdir -m 700 "$work_root/target" "$work_root/tmp"
+          for bin_dir in /opt/homebrew/bin /usr/local/bin; do
+            if [[ -d "$bin_dir" ]]; then
+              echo "$bin_dir" >> "$GITHUB_PATH"
+            fi
+          done
+          {
+            echo "CARGO_BUILD_JOBS=4"
+            echo "CARGO_TARGET_DIR=$work_root/target"
+            echo "TMPDIR=$work_root/tmp"
+            echo "ORBIT_RUNNER_WORK_DIR=$work_root"
+          } >> "$GITHUB_ENV"
+          trap - EXIT
+
       - name: Setup Rust
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: aarch64-apple-darwin
+
+      - name: Verify pinned Rust toolchain
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          if [[ -x "$HOME/.cargo/bin/rustup" ]]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          expected="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
+          [[ -n "$expected" && "$expected" == "$RUST_TOOLCHAIN" ]] || { echo "::error::Expected rust-toolchain.toml channel ${RUST_TOOLCHAIN}, got: ${expected:-missing}"; exit 1; }
+          if [[ "$RUNNER_ENV" != "github-hosted" ]]; then
+            need_install=0
+            installed_components="$(rustup component list --toolchain "$expected" --installed 2>/dev/null || true)"
+            installed_targets="$(rustup target list --toolchain "$expected" --installed 2>/dev/null || true)"
+            if ! grep -Eq '^rustc(-|$)' <<<"$installed_components" || ! grep -qx 'aarch64-apple-darwin' <<<"$installed_targets"; then
+              need_install=1
+            fi
+            if [[ "$need_install" == "1" ]]; then
+              lock_dir="/tmp/orbit-nick-rustup.lock"
+              acquired_lock=0
+              trap 'if [[ "$acquired_lock" == "1" ]]; then rmdir "$lock_dir" 2>/dev/null || true; fi' EXIT
+              for _ in $(seq 1 180); do
+                if mkdir "$lock_dir" 2>/dev/null; then
+                  acquired_lock=1
+                  break
+                fi
+                sleep 1
+              done
+              [[ "$acquired_lock" == "1" ]] || { echo "::error::Timed out waiting for rustup lock $lock_dir"; exit 1; }
+              installed_components="$(rustup component list --toolchain "$expected" --installed 2>/dev/null || true)"
+              installed_targets="$(rustup target list --toolchain "$expected" --installed 2>/dev/null || true)"
+              if ! grep -Eq '^rustc(-|$)' <<<"$installed_components"; then
+                rustup toolchain install "$expected" --profile minimal --target aarch64-apple-darwin --no-self-update
+              elif ! grep -qx 'aarch64-apple-darwin' <<<"$installed_targets"; then
+                rustup target add --toolchain "$expected" aarch64-apple-darwin
+              fi
+              rmdir "$lock_dir" 2>/dev/null || true
+              acquired_lock=0
+            fi
+          fi
+          rustup show active-toolchain
+          actual="$(rustc --version)"
+          echo "$actual"
+          [[ "$actual" == "rustc ${expected} "* ]] || { echo "::error::Expected rustc ${expected} from conn/apps/server/rust-toolchain.toml, got: ${actual}"; exit 1; }
+          grep -qx 'aarch64-apple-darwin' <<<"$(rustup target list --installed)" || { echo "::error::Missing Rust target aarch64-apple-darwin for Rust ${expected}"; exit 1; }
 
       - name: Setup Node
         uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
@@ -166,6 +292,7 @@ jobs:
         run: |
           set -euo pipefail
           eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
+          rm -rf dist/unsigned
           mkdir -p dist/unsigned
           ditto -c -k --keepParent --norsrc --noextattr --noacl "dist/app/Conn Server.app" "dist/unsigned/$n_unsignedZip"
           node tools/release/release.mjs manifest --zip "dist/unsigned/$n_unsignedZip" --version "$VERSION" --tag "" \
@@ -191,6 +318,25 @@ jobs:
           path: ${{ env.CONN_SERVER }}/dist/unsigned/
           if-no-files-found: error
           retention-days: 1
+
+      - name: Clean up self-hosted work and temp directories
+        if: always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''
+        working-directory: .
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          work_root="${ORBIT_RUNNER_WORK_DIR:-}"
+          if [[ -n "$work_root" ]]; then
+            work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
+            [[ "$work_root" =~ $work_re && ! -L "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
+            if [[ -e "$work_root" ]]; then
+              [[ -d "$work_root" && -O "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
+              rm -rf -- "$work_root"
+            fi
+          fi
+          if [[ -d conn/apps/server/dist && ! -L conn/apps/server/dist && -O conn/apps/server/dist ]]; then
+            rm -rf -- conn/apps/server/dist
+          fi
 
   attest-station:
     name: Attest Station unsigned provenance
@@ -869,7 +1015,51 @@ jobs:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main'
       && github.repository == 'hardimpactdev/orbit' && inputs.commander
-    runs-on: xcode-27
+    # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
+    # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted runs (reusing the
+    # exact trust predicate from `ci.yml` `macos-agent`); hosted xcode-27 otherwise.
+    runs-on: >-
+      ${{
+      vars.ORBIT_NICK_CI_ENABLED == 'true'
+      && github.repository == 'hardimpactdev/orbit'
+      && ((github.actor != ''
+      && !endsWith(github.actor, '[bot]')
+      && github.triggering_actor != ''
+      && !endsWith(github.triggering_actor, '[bot]')
+      && github.event.sender.type == 'User'
+      && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+      || (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
+      && github.event.pull_request.user.type == 'User'
+      && github.event.pull_request.user.login != ''
+      && !endsWith(github.event.pull_request.user.login, '[bot]')
+      && (github.event.pull_request.author_association == 'OWNER'
+      || github.event.pull_request.author_association == 'MEMBER'
+      || github.event.pull_request.author_association == 'COLLABORATOR'
+      || (github.event.pull_request.user.id == 18613261
+      && github.actor_id == '18613261'
+      && github.triggering_actor == github.actor)))))
+      || (github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
+      && github.event.pull_request.user.type == 'Bot'
+      && github.event.pull_request.user.login == 'orbit-nckrtl[bot]'
+      && github.event.pull_request.user.id == 331678173
+      && github.actor == 'orbit-nckrtl[bot]'
+      && github.actor_id == '331678173'
+      && github.triggering_actor == 'orbit-nckrtl[bot]'
+      && github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'orbit-nckrtl[bot]'
+      && github.event.sender.id == 331678173)
+      || (github.event_name == 'push'
+      && github.ref == 'refs/heads/main'
+      && github.actor == 'github-merge-queue[bot]'
+      && github.actor_id == '118344674'
+      && github.triggering_actor == 'github-merge-queue[bot]'
+      && github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'github-merge-queue[bot]'
+      && github.event.sender.id == 118344674))
+      && 'orbit-nick' || 'xcode-27'
+      }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -889,21 +1079,102 @@ jobs:
       - name: macOS 27 with its SDK
         # Before checkout: the repository root exists, a job's default folder does not yet.
         working-directory: .
+        env:
+          ROUTE_NICK_ENABLED: ${{ vars.ORBIT_NICK_CI_ENABLED == 'true' }}
         run: |
+          set -euo pipefail
           os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
           echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
-          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
+          echo "orbit-nick routing: flag=${ROUTE_NICK_ENABLED:-unset} runner=${RUNNER_NAME:-unknown} env=${RUNNER_ENVIRONMENT:-unknown}"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::build-commander requires macOS 27 with the macOS 27 SDK"; exit 1; }
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          clean: true
           persist-credentials: false
 
+      - name: Isolate self-hosted work and temp directories
+        if: runner.environment != 'github-hosted'
+        working-directory: .
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          umask 077
+          work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
+          work_root="$(mktemp -d /tmp/on.XXXXXXXX)"
+          trap 'if [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then rm -rf -- "$work_root"; fi' EXIT
+          [[ "$work_root" =~ $work_re && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] || { echo "::error::Unexpected self-hosted work directory: $work_root" >&2; exit 1; }
+          chmod 700 "$work_root"
+          mkdir -m 700 "$work_root/target" "$work_root/tmp" "$work_root/bun" "$work_root/bun-cache"
+          for bin_dir in /opt/homebrew/bin /usr/local/bin; do
+            if [[ -d "$bin_dir" ]]; then
+              echo "$bin_dir" >> "$GITHUB_PATH"
+            fi
+          done
+          {
+            echo "CARGO_BUILD_JOBS=4"
+            echo "CARGO_TARGET_DIR=$work_root/target"
+            echo "TMPDIR=$work_root/tmp"
+            echo "BUN_INSTALL=$work_root/bun"
+            echo "BUN_INSTALL_CACHE_DIR=$work_root/bun-cache"
+            echo "ORBIT_RUNNER_WORK_DIR=$work_root"
+          } >> "$GITHUB_ENV"
+          trap - EXIT
+
       - name: Setup Rust
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: aarch64-apple-darwin
+
+      - name: Verify pinned Rust toolchain
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          if [[ -x "$HOME/.cargo/bin/rustup" ]]; then
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          expected="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
+          [[ -n "$expected" && "$expected" == "$RUST_TOOLCHAIN" ]] || { echo "::error::Expected rust-toolchain.toml channel ${RUST_TOOLCHAIN}, got: ${expected:-missing}"; exit 1; }
+          if [[ "$RUNNER_ENV" != "github-hosted" ]]; then
+            need_install=0
+            installed_components="$(rustup component list --toolchain "$expected" --installed 2>/dev/null || true)"
+            installed_targets="$(rustup target list --toolchain "$expected" --installed 2>/dev/null || true)"
+            if ! grep -Eq '^rustc(-|$)' <<<"$installed_components" || ! grep -qx 'aarch64-apple-darwin' <<<"$installed_targets"; then
+              need_install=1
+            fi
+            if [[ "$need_install" == "1" ]]; then
+              lock_dir="/tmp/orbit-nick-rustup.lock"
+              acquired_lock=0
+              trap 'if [[ "$acquired_lock" == "1" ]]; then rmdir "$lock_dir" 2>/dev/null || true; fi' EXIT
+              for _ in $(seq 1 180); do
+                if mkdir "$lock_dir" 2>/dev/null; then
+                  acquired_lock=1
+                  break
+                fi
+                sleep 1
+              done
+              [[ "$acquired_lock" == "1" ]] || { echo "::error::Timed out waiting for rustup lock $lock_dir"; exit 1; }
+              installed_components="$(rustup component list --toolchain "$expected" --installed 2>/dev/null || true)"
+              installed_targets="$(rustup target list --toolchain "$expected" --installed 2>/dev/null || true)"
+              if ! grep -Eq '^rustc(-|$)' <<<"$installed_components"; then
+                rustup toolchain install "$expected" --profile minimal --target aarch64-apple-darwin --no-self-update
+              elif ! grep -qx 'aarch64-apple-darwin' <<<"$installed_targets"; then
+                rustup target add --toolchain "$expected" aarch64-apple-darwin
+              fi
+              rmdir "$lock_dir" 2>/dev/null || true
+              acquired_lock=0
+            fi
+          fi
+          rustup show active-toolchain
+          actual="$(rustc --version)"
+          echo "$actual"
+          [[ "$actual" == "rustc ${expected} "* ]] || { echo "::error::Expected rustc ${expected} from conn/apps/gpui/rust-toolchain.toml, got: ${actual}"; exit 1; }
+          grep -qx 'aarch64-apple-darwin' <<<"$(rustup target list --installed)" || { echo "::error::Missing Rust target aarch64-apple-darwin for Rust ${expected}"; exit 1; }
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -1049,6 +1320,7 @@ jobs:
         run: |
           set -euo pipefail
           zip_name="conn-gpui-$VERSION-macos-arm64-unsigned.zip"
+          rm -rf dist/unsigned
           mkdir -p dist/unsigned
           cef_args=()
           if [[ "$CEF_PIN_STATUS" == "pinned" ]]; then
@@ -1078,6 +1350,25 @@ jobs:
           path: ${{ env.CONN_GPUI }}/dist/unsigned/
           if-no-files-found: error
           retention-days: 1
+
+      - name: Clean up self-hosted work and temp directories
+        if: always() && runner.environment != 'github-hosted' && env.ORBIT_RUNNER_WORK_DIR != ''
+        working-directory: .
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          work_root="${ORBIT_RUNNER_WORK_DIR:-}"
+          if [[ -n "$work_root" ]]; then
+            work_re='^/tmp/on\.[A-Za-z0-9]{8}$'
+            [[ "$work_root" =~ $work_re && ! -L "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
+            if [[ -e "$work_root" ]]; then
+              [[ -d "$work_root" && -O "$work_root" ]] || { echo "::error::Refusing unsafe self-hosted work directory: $work_root" >&2; exit 1; }
+              rm -rf -- "$work_root"
+            fi
+          fi
+          if [[ -d conn/apps/gpui/dist && ! -L conn/apps/gpui/dist && -O conn/apps/gpui/dist ]]; then
+            rm -rf -- conn/apps/gpui/dist
+          fi
 
   attest-commander:
     name: Attest Commander unsigned provenance

@@ -1066,7 +1066,7 @@ export const HOSTED_EXPRESSIONS = [
   "${{ github.event.repository.private && 'ubuntu-24.04-8core' || 'ubuntu-24.04' }}",
 ];
 
-const MINI_VM_TRUST_CONDITION =
+const SELF_HOSTED_TRUST_CONDITION =
   "github.repository == 'hardimpactdev/orbit' && (" +
   "(github.actor != '' && !endsWith(github.actor, '[bot]') && github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && github.event.sender.type == 'User' && (" +
   "(github.event_name == 'push' && github.ref == 'refs/heads/main') || " +
@@ -1076,19 +1076,20 @@ const MINI_VM_TRUST_CONDITION =
   "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit' && github.event.pull_request.user.type == 'Bot' && github.event.pull_request.user.login == 'orbit-nckrtl[bot]' && github.event.pull_request.user.id == 331678173 && github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && github.triggering_actor == 'orbit-nckrtl[bot]' && github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173) || " +
   "(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]' && github.actor_id == '118344674' && github.triggering_actor == 'github-merge-queue[bot]' && github.event.sender.type == 'Bot' && github.event.sender.login == 'github-merge-queue[bot]' && github.event.sender.id == 118344674))";
 
-function miniVmRunsOn(extraVar) {
-  const gate = extraVar
-    ? `vars.ORBIT_MINI_VM_ENABLED == 'true' && vars.${extraVar} == 'true'`
-    : "vars.ORBIT_MINI_VM_ENABLED == 'true'";
-  return `\${{ ${gate} && ${MINI_VM_TRUST_CONDITION} && 'orbit-mini-vm' || 'xcode-27' }}`;
+function selfHostedMacRunsOn(flagVar, runnerLabel) {
+  return `\${{ vars.${flagVar} == 'true' && ${SELF_HOSTED_TRUST_CONDITION} && '${runnerLabel}' || 'xcode-27' }}`;
 }
 
 /**
- * The three reviewed non-hosted `runs-on` exceptions for workflows reachable from pull requests:
- * - `.github/workflows/ci.yml` `macos-agent` (master `ORBIT_MINI_VM_ENABLED`)
- * - `.github/workflows/conn-gpui-checks.yml` `macos` (master + `ORBIT_MINI_VM_GPUI_ENABLED`)
- * - `.github/workflows/conn-ios-checks.yml` `apple` (master + `ORBIT_MINI_VM_IOS_ENABLED`)
- * Each routes to the dedicated `orbit-mini-vm` runner only under its exact expression on
+ * The seven reviewed non-hosted `runs-on` exceptions for macOS CI/build jobs:
+ * - `.github/workflows/ci.yml` `macos-agent` (`ORBIT_MINI_VM_ENABLED` -> `orbit-mini-vm`)
+ * - `.github/workflows/ci.yml` `release-agent-darwin` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`)
+ * - `.github/workflows/macos-ipc.yml` `swift` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`)
+ * - `.github/workflows/conn-gpui-checks.yml` `macos` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`)
+ * - `.github/workflows/conn-ios-checks.yml` `apple` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`)
+ * - `.github/workflows/apple-signing-inputs.yml` `build-station` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`)
+ * - `.github/workflows/apple-signing-inputs.yml` `build-commander` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`)
+ * Each routes to its fixed self-hosted runner label only under its exact expression on
  * `hardimpactdev/orbit` for trusted human same-repo PRs, same-repo PRs authored and triggered by
  * the official `orbit-nckrtl[bot]` GitHub App user ID 331678173, human pushes to `main`, or
  * verified `github-merge-queue[bot]` (user ID 118344674) pushes to `main`, falling back to
@@ -1100,19 +1101,43 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
     workflow: ".github/workflows/ci.yml",
     job: "macos-agent",
     allowWorkflowCall: false,
-    runsOn: miniVmRunsOn(),
+    runsOn: selfHostedMacRunsOn("ORBIT_MINI_VM_ENABLED", "orbit-mini-vm"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/ci.yml",
+    job: "release-agent-darwin",
+    allowWorkflowCall: false,
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/macos-ipc.yml",
+    job: "swift",
+    allowWorkflowCall: true,
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
   }),
   Object.freeze({
     workflow: ".github/workflows/conn-gpui-checks.yml",
     job: "macos",
     allowWorkflowCall: true,
-    runsOn: miniVmRunsOn("ORBIT_MINI_VM_GPUI_ENABLED"),
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
   }),
   Object.freeze({
     workflow: ".github/workflows/conn-ios-checks.yml",
     job: "apple",
     allowWorkflowCall: true,
-    runsOn: miniVmRunsOn("ORBIT_MINI_VM_IOS_ENABLED"),
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/apple-signing-inputs.yml",
+    job: "build-station",
+    allowWorkflowCall: true,
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
+  }),
+  Object.freeze({
+    workflow: ".github/workflows/apple-signing-inputs.yml",
+    job: "build-commander",
+    allowWorkflowCall: true,
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
   }),
 ]);
 
