@@ -388,6 +388,26 @@ impl ConnApp {
         }
     }
 
+    /// Connects a saved Orbit session as the primary server through `connect_orbit_target`,
+    /// exercising the production late-connect primary startup path after launching with no
+    /// startup server.
+    pub(crate) fn automation_connect_primary(
+        &mut self,
+        id: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<(), String> {
+        if !self.orbit.sessions.sessions.contains_key(id) {
+            let mut loaded = conn_desktop::orbit::OrbitSessionStore::load_default();
+            let session = loaded
+                .sessions
+                .remove(id)
+                .ok_or_else(|| format!("Missing saved environment {id}"))?;
+            self.orbit.sessions.sessions.insert(id.to_owned(), session);
+        }
+        self.connect_orbit_target(id.to_owned(), cx);
+        Ok(())
+    }
+
     pub(crate) fn spike_files_state(&self, window: &Window, cx: &App) -> serde_json::Value {
         let mut state = self.right_panel.read(cx).spike_files_state(window, cx);
         if let PanelSurface::File(path) = self.right_panel.read(cx).displayed_surface(

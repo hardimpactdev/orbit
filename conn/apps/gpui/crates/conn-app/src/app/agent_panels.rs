@@ -1044,6 +1044,9 @@ impl ConnApp {
         let Some(addon) = addon else {
             return Err(format!("Add-on panel '{addon_id}' is not installed."));
         };
+        if let Some(reason) = addon.unavailable_reason() {
+            return Err(reason);
+        }
 
         if addon.manifest.needs_project && !has_project {
             return Err(format!(

@@ -301,7 +301,11 @@ mod tests {
         let check = |child: &ThreadShell, offline: Offline<'_>, expected| {
             let mut shell = conn_state::ShellState::default();
             shell.threads.push(child.clone());
-            let agents = SidebarAgents::new(&shell, |_| None, offline);
+            let agents = SidebarAgents::from_subagents(
+                &shell,
+                |_| std::iter::empty::<&conn_state::SubagentRecord>(),
+                offline,
+            );
             let actual = agents.agent_status(
                 &shell,
                 "parent",

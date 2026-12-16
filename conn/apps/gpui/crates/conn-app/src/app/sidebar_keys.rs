@@ -1091,9 +1091,9 @@ impl ConnApp {
             &[],
             pending,
         );
-        let agents = crate::sidebar::thread_list::SidebarAgents::new(
+        let agents = crate::sidebar::thread_list::SidebarAgents::from_subagents(
             &self.shell,
-            |id| self.thread(id),
+            |id| self.thread_subagents(id),
             self.offline_environments(),
         );
         let shelf = self.settled_shelf_rows();
