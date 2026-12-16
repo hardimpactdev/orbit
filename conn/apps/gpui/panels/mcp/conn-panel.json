@@ -4,7 +4,7 @@
   "icon": "mcp",
   "needsProject": false,
   "entry": "dist/index.html",
-  "capabilities": ["mcp.servers", "mcp.connect", "mcp.call", "mcp.configure"],
+  "capabilities": ["api.send"],
   "tools": [
     {
       "name": "connect_server",
@@ -25,7 +25,7 @@
     },
     {
       "name": "call_tool",
-      "description": "Call one tool of a saved MCP server once, in the MCP Client panel. Connecting first needs the panel's mcp.connect capability. The panel fills the tool's form and shows the result.",
+      "description": "Call one tool of a saved MCP server once, in the MCP Client panel. Connects the saved server first when it is not connected. The panel fills the tool's form and shows the result.",
       "inputSchema": {
         "type": "object",
         "properties": {
