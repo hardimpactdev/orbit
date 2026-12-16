@@ -212,3 +212,240 @@ fn one_shot_calls_the_tool_with_the_thread_credential_and_ends_its_session() {
     assert!(seen[2].contains(r#""arguments":{"thread":"one"}"#));
     assert!(seen[3].starts_with("DELETE /mcp"));
 }
+
+#[cfg(unix)]
+#[test]
+fn uds_multiplexed_bridge_concurrent_and_faster_than_http() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sock_path = std::env::temp_dir().join(format!(
+        "conn-m14-bench-{}-{}.sock",
+        std::process::id(),
+        stamp % 1_000_000_000
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let uds_listener = UnixListener::bind(&sock_path).unwrap();
+    let uds_accepts = Arc::new(AtomicUsize::new(0));
+
+    // Spawn a multi-threaded multiplexed UDS mock MCP server speaking the exact bridge UDS frame protocol.
+    let uds_accepts_srv = Arc::clone(&uds_accepts);
+    std::thread::spawn(move || {
+        for stream in uds_listener.incoming() {
+            let Ok(mut read_stream) = stream else { return };
+            uds_accepts_srv.fetch_add(1, Ordering::Relaxed);
+            let write_stream = Arc::new(Mutex::new(read_stream.try_clone().unwrap()));
+            std::thread::spawn(move || {
+                loop {
+                    let mut len_buf = [0u8; 4];
+                    if read_stream.read_exact(&mut len_buf).is_err() {
+                        break;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut buf = vec![0u8; len];
+                    if read_stream.read_exact(&mut buf).is_err() {
+                        break;
+                    }
+                    let req: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+                    let seq = req["seq"].as_u64().unwrap();
+                    let body = req["body"].as_str().unwrap().to_owned();
+                    let ws = Arc::clone(&write_stream);
+                    // Spawn per-request worker to exercise true concurrent multiplexing over 1 UDS.
+                    std::thread::spawn(move || {
+                        let msg: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or_default();
+                        if let Some(delay_ms) = msg["params"]["delayMs"].as_u64() {
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                        let reply = match msg["method"].as_str() {
+                            Some("initialize") => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+                            })
+                            .to_string(),
+                            Some("tools/call") => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {"ok": true}
+                            })
+                            .to_string(),
+                            _ => String::new(),
+                        };
+                        let status = if reply.is_empty() { 202u16 } else { 200u16 };
+                        let resp = serde_json::json!({
+                            "seq": seq,
+                            "status": status,
+                            "sid": "uds-s-1",
+                            "ct": "application/json",
+                            "body": reply,
+                        });
+                        let encoded = serde_json::to_vec(&resp).unwrap();
+                        let frame_len = (encoded.len() as u32).to_be_bytes();
+                        let mut guard = ws.lock().unwrap();
+                        let _ = guard.write_all(&frame_len);
+                        let _ = guard.write_all(&encoded);
+                        let _ = guard.flush();
+                    });
+                }
+            });
+        }
+    });
+
+    // Spawn a TCP HTTP listener for the A/B comparison (and to prove zero HTTP calls when UDS env is set).
+    let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_seen = Arc::new(Mutex::new(Vec::new()));
+    serve(http_listener, Arc::clone(&http_seen));
+
+    // --- Part 1: UDS multiplexed bridge: out-of-order concurrency + 200-call latency benchmark ---
+    let mut uds_child = Command::new(env!("CARGO_BIN_EXE_conn-server"))
+        .arg("acp-mcp-bridge")
+        .env(
+            "T3_ACP_MCP_ENDPOINT",
+            format!("http://127.0.0.1:{http_port}/mcp"),
+        )
+        .env("CONN_ACP_MCP_AUTHORIZATION", "Bearer secret")
+        .env("CONN_ACP_MCP_UDS", &sock_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut uds_in = uds_child.stdin.take().unwrap();
+    let mut uds_out = BufReader::new(uds_child.stdout.take().unwrap());
+
+    writeln!(
+        uds_in,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+    )
+    .unwrap();
+    writeln!(
+        uds_in,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    let mut init_line = String::new();
+    uds_out.read_line(&mut init_line).unwrap();
+    let init_val: serde_json::Value = serde_json::from_str(&init_line).unwrap();
+    assert_eq!(init_val["id"], 1);
+
+    // Send slow call (120ms) then fast call (0ms): fast call MUST return first (zero HoL blocking!).
+    writeln!(
+        uds_in,
+        r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"delayMs":120}}}}"#
+    )
+    .unwrap();
+    writeln!(
+        uds_in,
+        r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"delayMs":0}}}}"#
+    )
+    .unwrap();
+    uds_in.flush().unwrap();
+
+    let mut first = String::new();
+    let mut second = String::new();
+    uds_out.read_line(&mut first).unwrap();
+    uds_out.read_line(&mut second).unwrap();
+    let first_v: serde_json::Value = serde_json::from_str(&first).unwrap();
+    let second_v: serde_json::Value = serde_json::from_str(&second).unwrap();
+    assert_eq!(
+        first_v["id"], 11,
+        "fast concurrent MCP call must complete ahead of slow call over single UDS (got first={first_v}, second={second_v})"
+    );
+    assert_eq!(second_v["id"], 10);
+
+    // Same-clock 200-call sequential round-trip benchmark over UDS.
+    let calls = 200usize;
+    let t_uds = Instant::now();
+    for i in 0..calls {
+        let id = 1000 + i;
+        writeln!(
+            uds_in,
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{}}}}"#
+        )
+        .unwrap();
+        let mut resp_line = String::new();
+        uds_out.read_line(&mut resp_line).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&resp_line).unwrap();
+        assert_eq!(v["id"], id);
+    }
+    let uds_total_ms = t_uds.elapsed().as_secs_f64() * 1000.0;
+    drop(uds_in);
+    assert!(uds_child.wait().unwrap().success());
+
+    assert_eq!(
+        uds_accepts.load(Ordering::Relaxed),
+        1,
+        "all 204 requests must reuse ONE persistent UDS connection"
+    );
+    assert_eq!(
+        http_seen.lock().unwrap().len(),
+        0,
+        "zero HTTP/TCP requests should be made when UDS is active"
+    );
+
+    // --- Part 2: Legacy HTTP/TCP Connection: close 200-call benchmark ---
+    let mut http_child = Command::new(env!("CARGO_BIN_EXE_conn-server"))
+        .arg("acp-mcp-bridge")
+        .env(
+            "T3_ACP_MCP_ENDPOINT",
+            format!("http://127.0.0.1:{http_port}/mcp"),
+        )
+        .env("CONN_ACP_MCP_AUTHORIZATION", "Bearer secret")
+        .env("CONN_MCP_UDS", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut http_in = http_child.stdin.take().unwrap();
+    let mut http_out = BufReader::new(http_child.stdout.take().unwrap());
+
+    writeln!(
+        http_in,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+    )
+    .unwrap();
+    writeln!(
+        http_in,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    let mut http_init = String::new();
+    http_out.read_line(&mut http_init).unwrap();
+
+    let t_http = Instant::now();
+    for i in 0..calls {
+        let id = 2000 + i;
+        writeln!(
+            http_in,
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{}}}}"#
+        )
+        .unwrap();
+        let mut resp_line = String::new();
+        http_out.read_line(&mut resp_line).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&resp_line).unwrap();
+        assert_eq!(v["id"], id);
+    }
+    let http_total_ms = t_http.elapsed().as_secs_f64() * 1000.0;
+    drop(http_in);
+    assert!(http_child.wait().unwrap().success());
+
+    let http_conns = http_seen.lock().unwrap().len();
+    eprintln!(
+        "M1.4_UDS_BRIDGE_BENCH calls={calls} uds_total_ms={uds_total_ms:.2} uds_per_call_ms={:.3} http_total_ms={http_total_ms:.2} http_per_call_ms={:.3} speedup={:.2}x uds_connections=1 http_connections={http_conns}",
+        uds_total_ms / calls as f64,
+        http_total_ms / calls as f64,
+        http_total_ms / uds_total_ms.max(0.001)
+    );
+    assert!(
+        uds_total_ms < http_total_ms,
+        "expected persistent UDS ({uds_total_ms:.2} ms) to beat per-call HTTP/TCP ({http_total_ms:.2} ms)"
+    );
+
+    let _ = std::fs::remove_file(&sock_path);
+}

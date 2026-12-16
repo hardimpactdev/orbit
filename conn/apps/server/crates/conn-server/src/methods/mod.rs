@@ -49,6 +49,8 @@ pub struct Deps {
     pub environment: Option<Arc<Environment>>,
     /// `/mcp`; `serve.rs` builds it with `routes::mcp::service`.
     pub mcp: Option<Arc<conn_mcp::McpService>>,
+    /// Local multiplexed Unix Domain Socket path for `acp-mcp-bridge` (Unix only).
+    pub mcp_uds_path: Option<Arc<str>>,
     pub vcs: vcs::VcsShared,
     /// One PR service for RPC reads, refreshes and HTTP diffs.
     pub pull_requests: pull_requests::Shared,
