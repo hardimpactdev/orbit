@@ -198,3 +198,12 @@
 .flow .fc-elbl.fc-elbl-solid {
   fill: var(--fc-solid-ink);
 }
+
+.flow .fc-step-badge {
+  stroke-width: 1;
+}
+
+.flow .fc-step-num {
+  font-size: 9.5px;
+  font-weight: 700;
+}

@@ -1,7 +1,7 @@
 import { decode, esc } from './renderer.ts';
 import { parseFlowchart } from './flowchart-parser.ts';
 import { layoutFlowchart } from './flowchart-layout.ts';
-import { renderNodeShape, toneVar } from './flowchart-shapes.ts';
+import { renderInlineIconBadge, renderNodeShape, toneVar } from './flowchart-shapes.ts';
 import type { CanvasStyle, EdgeHead, EdgeRoutingStyle, FlowchartLimits, FlowchartRenderOptions, FormattedLine, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, OutcomeLabelStyle, Point, RenderedFlowchart } from './flowchart-types.ts';
 
 let patternCounter = 0;
@@ -31,23 +31,38 @@ function renderFormattedLine(spans: FormattedLine, baseBold: boolean): string {
 }
 
 function renderNodeText(ln: LayoutNode): string {
-  const { x, y, width: w, height: h, lines, formattedLines, node, decisionKind, textBox } = ln;
-  if (lines.length === 0) return '';
+  const { x, y, width: w, height: h, lines, formattedLines, node, decisionKind, textBox, tone } = ln;
+  const hasInlineIcon = Boolean(node.media?.inlineIcon);
+  if (lines.length === 0 && !hasInlineIcon) return '';
   const lineH = 17.5;
-  const textX = textBox ? textBox.x + textBox.width / 2 : x + w / 2;
   const textCy = textBox ? textBox.y + textBox.height / 2 : y + h / 2;
+
+  if (lines.length === 0 && hasInlineIcon) {
+    const iconX = textBox ? textBox.x + textBox.width / 2 : x + w / 2;
+    return renderInlineIconBadge(iconX, textCy, tone);
+  }
+
+  let iconSvg = '';
+  let textX = textBox ? textBox.x + textBox.width / 2 : x + w / 2;
+  if (hasInlineIcon && textBox) {
+    iconSvg = renderInlineIconBadge(textBox.x + 8, textCy, tone);
+    textX = textBox.x + 20 + (textBox.width - 20) / 2;
+  }
+
   const totalH = lines.length * lineH;
   const startY = textCy - totalH / 2 + 13;
   const baseBold = decisionKind !== null || node.shape === 'stadium';
   const cls = baseBold ? 'fc-lbl fc-lbl-strong' : 'fc-lbl';
 
-  return lines
+  const textSvg = lines
     .map((line, idx) => {
       const fl = formattedLines[idx];
       const inner = fl ? renderFormattedLine(fl, baseBold) : esc(decode(line));
       return `<text class="${cls}" x="${fmt(textX)}" y="${fmt(startY + idx * lineH)}" text-anchor="middle">${inner}</text>`;
     })
     .join('');
+
+  return iconSvg + textSvg;
 }
 
 function renderSubgraph(ls: LayoutSubgraph): string {
@@ -249,7 +264,7 @@ function renderEdge(
 
   let labelSvg = '';
   if (re.label) {
-    const { x, y, width: lw, height: lh, lines, formattedLines } = re.label;
+    const { x, y, width: lw, height: lh, lines, formattedLines, step } = re.label;
     const isSolid = tone !== null && outcomeLabelStyle === 'solid';
     const pillBg = isSolid ? toneVar(tone) : canvasMode === 'transparent' ? 'var(--card)' : 'var(--canvas)';
     const borderCol = isSolid
@@ -261,20 +276,40 @@ function renderEdge(
     const lblCls = isSolid ? 'fc-elbl fc-elbl-solid' : 'fc-elbl';
     const lblStyle = isSolid ? '' : ` style="fill:${tone ? toneVar(tone) : 'var(--muted)'}"`;
     const lineH = 14.5;
-    const textStartY = lines.length === 1 ? y + 3.8 : y - (lines.length * lineH) / 2 + 11;
     const rx = lines.length > 1 ? 8 : lh / 2;
 
     const lParts: string[] = [
-      `<g class="fc-elbl-group" data-edge="${edge.index}"${idAttr}${tone ? ` data-tone="${tone}"` : ''}>`,
+      `<g class="fc-elbl-group" data-edge="${edge.index}"${idAttr}${tone ? ` data-tone="${tone}"` : ''}${step !== null ? ` data-step="${step}"` : ''}>`,
       `<rect class="${pillCls}" x="${fmt(x - lw / 2)}" y="${fmt(y - lh / 2)}" width="${fmt(lw)}" height="${fmt(lh)}" rx="${fmt(rx)}" style="fill:${pillBg};stroke:${borderCol}"/>`,
     ];
-    lines.forEach((line, idx) => {
-      const fl = formattedLines[idx];
-      const inner = fl ? renderFormattedLine(fl, true) : esc(decode(line));
+
+    if (lines.length === 0 && step !== null) {
       lParts.push(
-        `<text class="${lblCls}" x="${fmt(x)}" y="${fmt(textStartY + idx * lineH)}" text-anchor="middle"${lblStyle}>${inner}</text>`
+        `<text class="${lblCls} fc-step-num" x="${fmt(x)}" y="${fmt(y + 3.8)}" text-anchor="middle"${lblStyle}>${step}</text>`
       );
-    });
+    } else {
+      let textX = x;
+      if (step !== null) {
+        const badgeCx = x - lw / 2 + 10.5;
+        const badgeFill = isSolid
+          ? 'color-mix(in srgb,var(--fc-solid-ink) 20%,transparent)'
+          : 'color-mix(in srgb,var(--lane) 90%,var(--card))';
+        const badgeStroke = isSolid ? 'var(--fc-solid-ink)' : borderCol;
+        lParts.push(
+          `<circle class="fc-step-badge" cx="${fmt(badgeCx)}" cy="${fmt(y)}" r="7" style="fill:${badgeFill};stroke:${badgeStroke}"/>`,
+          `<text class="${lblCls} fc-step-num" x="${fmt(badgeCx)}" y="${fmt(y + 3.2)}" text-anchor="middle"${lblStyle}>${step}</text>`
+        );
+        textX = x + 8;
+      }
+      const textStartY = lines.length === 1 ? y + 3.8 : y - (lines.length * lineH) / 2 + 11;
+      lines.forEach((line, idx) => {
+        const fl = formattedLines[idx];
+        const inner = fl ? renderFormattedLine(fl, true) : esc(decode(line));
+        lParts.push(
+          `<text class="${lblCls}" x="${fmt(textX)}" y="${fmt(textStartY + idx * lineH)}" text-anchor="middle"${lblStyle}>${inner}</text>`
+        );
+      });
+    }
     lParts.push('</g>');
     labelSvg = lParts.join('');
   }

@@ -5,7 +5,7 @@ import { NAMED_SHAPE_SHORT_NAMES, parseFlowchart } from '../src/flowchart-parser
 import { layoutFlowchart } from '../src/flowchart-layout.ts';
 import { renderFlowchartSvg } from '../src/flowchart-renderer.ts';
 import { renderSequenceDiagramSvg } from '../src/index.ts';
-import { NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from '../playground/samples.js';
+import { HELD_FOR_DECISION_SAMPLES, NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from '../playground/samples.js';
 import {
   CLOSEUP_DEFINITIONS,
   INSTALL_SEQUENCE_URL,
@@ -1172,4 +1172,89 @@ flowchart LR
   const initParsed = parseFlowchart(initSrc);
   assert.equal(initParsed.config.curve, 'curved');
   assert.ok(renderFlowchartSvg(initSrc).svg.includes('data-routing="curved"'));
+});
+
+test('supports held-for-decision stand-ins safely: icons, zero-URL image placeholders, and static animation/step pills', () => {
+  assert.equal(HELD_FOR_DECISION_SAMPLES.length, 3);
+
+  // 1. Icon shapes + inline fa:fa-* tokens (no external icon fonts/packs)
+  const iconSrc = `flowchart LR
+    U@{ icon: "fa:user", form: "circle", label: "User", pos: "b", h: 44 } --> S@{ icon: "fa:server", form: "square", label: "Server", pos: "t", h: 36 }
+    S --> R@{ icon: "fa:box", form: "rounded", label: "Box", pos: "b", h: 40 }
+    R --> N@{ icon: "fa:bolt", label: "Bare", pos: "b", h: 32 }
+    N --> Inline["fa:fa-check Verified"]`;
+  const iconParsed = parseFlowchart(iconSrc);
+  assert.equal(iconParsed.nodes[0].shape, 'icon');
+  assert.equal(iconParsed.nodes[0].media.form, 'circle');
+  assert.equal(iconParsed.nodes[1].media.pos, 't');
+  assert.equal(iconParsed.nodes[4].media.inlineIcon, true);
+  assert.equal(iconParsed.nodes[4].label, 'Verified');
+  const iconOut = renderFlowchartSvg(iconSrc);
+  assert.ok(iconOut.svg.includes('class="fc-placeholder-glyph"'));
+  assert.ok(!/fa:fa-/i.test(iconOut.svg), 'raw fa:fa-* token should be replaced by placeholder glyph');
+  assert.ok(!/fontawesome|@import|https?:/i.test(iconOut.svg), 'no external font or URL should be emitted');
+
+  // 2. Image shapes: framed placeholder at requested w x h, ZERO http/URL/image tag in SVG
+  const imgSrc = `flowchart TD
+    Pic1@{ img: "https://evil.example.com/secret.png?token=123", label: "Diagram Preview", w: 120, h: 72, pos: "b", constraint: "on" }
+    Pic2@{ img: "http://another.example/pic.jpg", label: "Top Caption", w: 96, h: 54, pos: "t", constraint: "off" }
+    Pic3@{ img: "https://no-label.example/a.webp", h: 60, constraint: "on" }
+    Pic1 --> Pic2 --> Pic3`;
+  const imgOut = renderFlowchartSvg(imgSrc);
+  assert.ok(!/http/i.test(imgOut.svg), 'image placeholder SVG must contain no "http" substring');
+  assert.ok(!/evil\.example\.com|secret\.png|another\.example|no-label\.example/i.test(imgOut.svg));
+  assert.ok(!/<image\b|href=/i.test(imgOut.svg), 'must never emit SVG <image> or href');
+  assert.ok(imgOut.svg.includes('fc-img-frame'));
+  assert.ok(imgOut.svg.includes('width="120" height="72"'));
+  assert.ok(imgOut.svg.includes('width="96" height="54"'));
+  assert.ok(imgOut.svg.includes('Diagram Preview'));
+  assert.ok(imgOut.svg.includes('Top Caption'));
+
+  // 3. Animation & step numbers: static edges, no motion, step number shown on edge label pill
+  const animSrc = `---
+config:
+  flowchart:
+    stepNumbers: true
+    stepDuration: 800
+---
+flowchart LR
+  A[Start] e1@-->|prepare| B[Run]
+  B e2@--> C[Finish]
+  C e3@-->|done| D([End])
+  e1@{ animate: true, step: 1 }
+  e2@{ animation: fast, step: 2 }
+  e3@{ animation: slow }`;
+  const animParsed = parseFlowchart(animSrc);
+  assert.equal(animParsed.config.stepNumbers, true);
+  assert.equal(animParsed.config.stepDuration, 800);
+  assert.equal(animParsed.edges[0].animate, true);
+  assert.equal(animParsed.edges[0].step, 1);
+  assert.equal(animParsed.edges[1].animation, 'fast');
+  assert.equal(animParsed.edges[1].step, 2);
+  assert.equal(animParsed.edges[2].animation, 'slow');
+  assert.equal(animParsed.edges[2].step, null);
+
+  const animOut = renderFlowchartSvg(animSrc);
+  assert.ok(animOut.svg.includes('data-step="1"'));
+  assert.ok(animOut.svg.includes('data-step="2"'));
+  assert.ok(animOut.svg.includes('fc-step-badge'));
+  assert.ok(animOut.svg.includes('fc-step-num'));
+  assert.ok(!/<animate|@keyframes|animation:/i.test(animOut.svg), 'edges must be static with no motion');
+
+  // 4. All Held-for-decision playground samples pass geometric invariants in all 5 directions
+  for (const sample of HELD_FOR_DECISION_SAMPLES) {
+    for (const dir of ALL_DIRECTIONS) {
+      const redirected = rewriteHeaderDirection(sample.source, dir);
+      const parsed = parseFlowchart(redirected);
+      const laid = layoutFlowchart(parsed);
+      assertLayoutInvariants(laid, `${sample.id} (${dir})`);
+      for (const ln of laid.nodes) {
+        assertTextInsideShape(ln, `${sample.id} (${dir}) node ${ln.node.id}`);
+      }
+      if (sample.id === 'held-images') {
+        const out = renderFlowchartSvg(redirected);
+        assert.ok(!/http/i.test(out.svg), `held-images (${dir}) SVG must contain no http`);
+      }
+    }
+  }
 });

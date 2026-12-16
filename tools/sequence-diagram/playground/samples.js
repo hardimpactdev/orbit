@@ -320,3 +320,44 @@ export const NAMED_SHAPES_SAMPLES = [
   m1@{ shape: sm-circ, label: "sm-circ" } --> m2@{ shape: f-circ, label: "f-circ" } --> m3@{ shape: fr-circ, label: "fr-circ" } --> m4@{ shape: cross-circ, label: "cross-circ" } --> m5@{ shape: fork, label: "fork" } --> m6@{ shape: hourglass, label: "hourglass" } --> m7@{ shape: bolt, label: "bolt" }`,
   },
 ];
+
+export const HELD_FOR_DECISION_SAMPLES = [
+  {
+    id: 'held-icons',
+    title: 'Icon Shapes & Inline fa:fa-* Tokens (Neutral Stand-in)',
+    description:
+      'Accepts @{ icon, form, label, pos, h } and inline fa:fa-* tokens using a neutral geometric placeholder glyph without loading any external icon font or pack.',
+    source: `flowchart LR
+  I1@{ icon: "fa:user", form: "circle", label: "Circle Icon", pos: "b", h: 40 } --> I2@{ icon: "fa:server", form: "rounded", label: "Rounded Top", pos: "t", h: 40 }
+  I2 --> I3@{ icon: "fa:shield", form: "square", label: "Square Icon", pos: "b", h: 40 }
+  I3 --> I4["fa:fa-check Inline Icon Label"]`,
+  },
+  {
+    id: 'held-images',
+    title: 'Image Shapes (Safe Framed Placeholder, Zero Network/URLs)',
+    description:
+      'Accepts @{ img, label, w, h, pos, constraint } and draws a framed placeholder at the requested size; the image URL is discarded at parse time and never emitted.',
+    source: `flowchart LR
+  Img1@{ img: "https://example.invalid/diagram-thumb.png", label: "Preview (bottom)", w: 100, h: 64, pos: "b", constraint: "on" } --> Img2@{ img: "https://example.invalid/banner.png", label: "Label on top", w: 112, h: 56, pos: "t", constraint: "off" }`,
+  },
+  {
+    id: 'held-animation',
+    title: 'Edge Animation & Steps (Static Rendering + Step Number Pill)',
+    description:
+      'Accepts animate: true, animation: fast|slow, step: N, and flowchart.stepNumbers / stepDuration; edges render statically with no motion and step numbers appear on the label pill.',
+    source: `---
+config:
+  flowchart:
+    stepNumbers: true
+    stepDuration: 1200
+---
+flowchart LR
+  A[Trigger] e1@-->|fetch| B[Build]
+  B e2@-->|verify| C[Deploy]
+  C e3@--> D([Live])
+
+  e1@{ animate: true, step: 1 }
+  e2@{ animation: fast, step: 2 }
+  e3@{ animation: slow, step: 3 }`,
+  },
+];
