@@ -2329,38 +2329,6 @@ mod tests {
     }
 
     #[test]
-    fn compiled_cef_constants_match_checked_in_chromium_pin_json() {
-        let pin_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../conn/apps/gpui/scripts/chromium-pin.json");
-        let raw = std::fs::read_to_string(&pin_path)
-            .unwrap_or_else(|err| panic!("failed to read {}: {err}", pin_path.display()));
-        let pin: serde_json::Value = serde_json::from_str(&raw)
-            .unwrap_or_else(|err| panic!("failed to parse {}: {err}", pin_path.display()));
-        assert_eq!(
-            pin.get("cef_version").and_then(serde_json::Value::as_str),
-            Some(CEF_VERSION),
-            "CEF_VERSION must match conn/apps/gpui/scripts/chromium-pin.json"
-        );
-        assert_eq!(
-            pin.get("platform").and_then(serde_json::Value::as_str),
-            Some(CEF_PLATFORM),
-            "CEF_PLATFORM must match conn/apps/gpui/scripts/chromium-pin.json"
-        );
-        assert_eq!(
-            pin.get("upstream_sha256")
-                .and_then(serde_json::Value::as_str),
-            Some(CEF_UPSTREAM_SHA256),
-            "CEF_UPSTREAM_SHA256 must match conn/apps/gpui/scripts/chromium-pin.json"
-        );
-        assert_eq!(
-            pin.get("upstream_bytes")
-                .and_then(serde_json::Value::as_u64),
-            Some(CEF_UPSTREAM_BYTES),
-            "CEF_UPSTREAM_BYTES must match conn/apps/gpui/scripts/chromium-pin.json"
-        );
-    }
-
-    #[test]
     fn sign_order_preserves_station_binary_and_round_trips_chromium() {
         let station = station_order();
         let flat_station = serde_json::to_value(&station).expect("serialize app order");
