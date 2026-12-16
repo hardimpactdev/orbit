@@ -685,7 +685,7 @@ cases:
   - id: restricted-copy-replay-after-promotion
     batch: service-fleet
     exclusive: true
-    pending: "not run: instance:promote needs a staged nested default, so this needs the same host-level app-dev node as nested-default-staged-promoted-two-copies-retry-and-teardown (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all): 2,000,000-id host ranges and shifted mounts, settings.nested_fleet and settings.nested_memory_cap_gib=10 applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair made by the canonical fan-out tooling, GitHub read access to hardimpactdev/orbit for the Project, and an implementer provider the tasks extension can hand the first turn to. The pre-bind restart replay of the restricted create is not reachable through the public API and is proved only by the Gateway regression."
+    pending: "not run: instance:promote needs a staged nested default, so this needs the same host-level app-dev node as nested-default-staged-promoted-two-copies-retry-and-teardown (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all): 2,000,000-id host ranges and shifted mounts, settings.nested_fleet and settings.nested_memory_cap_gib=10 applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair made by the canonical fan-out tooling, GitHub read access to hardimpactdev/orbit for the Project. No implementer provider: AI Router's upstream is a stub that refuses model requests, which holds the task running. The pre-bind restart replay of the restricted create is not reachable through the public API and is proved only by the Gateway regression."
     covers: [restricted-copy, promotion, record-reuse, retry, conflict, teardown, rollback]
     timeout: 28800
     summary: >-
@@ -696,6 +696,31 @@ cases:
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      # The implementer's only model path is the AI Router bridge; this upstream refuses every model request, so no
+      # turn can write a receipt and the task stays `running` on its copy (task:start accepts a running task with its
+      # Instance) until it is cancelled. The other routes answer AI Router's own setup and snapshot reads.
+      - http_stub:
+          as: cliproxy
+          on: gateway
+          routes:
+            "POST /v1/messages": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages?beta=true": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages/count_tokens": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages/count_tokens?beta=true": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/responses": {status: 503, body: {error: {message: proof upstream refuses models}}}
+            "POST /v1/chat/completions": {status: 503, body: {error: {message: proof upstream refuses models}}}
+            "*": {status: 200, body: {}}
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${cliproxy.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect:
+            status: 200
+            json:
+              - {path: data.enabled, equals: true}
       - project_fixture:
           as: proj
           type: monorepo

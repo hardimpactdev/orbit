@@ -230,19 +230,45 @@ cases:
   - id: requested-start-retains-allocated-copy
     batch: enrolled-nodes
     exclusive: true
-    pending: "not run: instance:promote needs a staged nested default, so this needs the same host-level app-dev node as instance:create nested-default-staged-promoted-two-copies-retry-and-teardown (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all): 2,000,000-id host ranges and shifted mounts, settings.nested_fleet and settings.nested_memory_cap_gib=10 applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair made by the canonical fan-out tooling, GitHub read access to hardimpactdev/orbit for the Project, and an implementer provider the tasks extension can hand the first turn to. The pre-bind restart replay of the restricted create is not reachable through the public API and is proved only by the Gateway regression."
+    pending: "not run: instance:promote needs a staged nested default, so this needs the same host-level app-dev node as instance:create nested-default-staged-promoted-two-copies-retry-and-teardown (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all): 2,000,000-id host ranges and shifted mounts, settings.nested_fleet and settings.nested_memory_cap_gib=10 applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair made by the canonical fan-out tooling, GitHub read access to hardimpactdev/orbit for the Project. No implementer provider: AI Router's upstream is a stub that refuses model requests, which holds the task running. The pre-bind restart replay of the restricted create is not reachable through the public API and is proved only by the Gateway regression."
     timeout: 28800
     covers:
+      - "a task held running on its copy (its implementer's model upstream refuses every request, so no receipt advances it) is accepted by a repeated task:start"
       - "a task started before instance:promote keeps its restricted copy: a repeated task:start after the promotion answers the same instance_id and no instance.create starts"
       - "the kept copy keeps its name, node, branch, root and source (the replaced default, now default-<id>)"
       - "a start first requested after the promotion copies the new default, into an Instance of its own"
       - "cancelling both tasks destroys both copies, and promoting the replaced default rolls back"
     summary: >-
-      Start one task on the plain default, promote a staged nested default, start the same task again and see it keep its
-      copy with no new create, start a second task and see it copy the new default, then cancel both and roll back.
+      With AI Router's upstream refusing model requests so the task stays running, start one task on the plain default,
+      promote a staged nested default, start the same task again and see it keep its copy with no new create, start a second task and see it copy the new default, then cancel both and roll back.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      # The implementer's only model path is the AI Router bridge; this upstream refuses every model request, so no
+      # turn can write a receipt and the task stays `running` on its copy (task:start accepts a running task with its
+      # Instance) until it is cancelled. The other routes answer AI Router's own setup and snapshot reads.
+      - http_stub:
+          as: cliproxy
+          on: gateway
+          routes:
+            "POST /v1/messages": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages?beta=true": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages/count_tokens": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages/count_tokens?beta=true": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/responses": {status: 503, body: {error: {message: proof upstream refuses models}}}
+            "POST /v1/chat/completions": {status: 503, body: {error: {message: proof upstream refuses models}}}
+            "*": {status: 200, body: {}}
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${cliproxy.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect:
+            status: 200
+            json:
+              - {path: data.enabled, equals: true}
       - project_fixture:
           as: proj
           type: monorepo
@@ -302,7 +328,7 @@ cases:
                 status: 200
                 json:
                   - {path: data.instance_id, equals: "${copy}"}
-                  - {path: data.status, in: [running, reviewing]}
+                  - {path: data.status, equals: running}
       - act:
           - api:
               method: PATCH
@@ -334,6 +360,15 @@ cases:
                 status: 200
                 json:
                   - {path: data.name, equals: default}
+          # The repeat's precondition: still running on its copy, so task:start accepts it rather than 409 tasks.not_ready.
+          - api:
+              method: GET
+              path: "tasks/${early.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.instance_id, equals: "${copy}"}
+                  - {path: data.status, equals: running}
           # The retry: the task is bound, so it keeps its copy rather than copying the new default.
           - api:
               method: POST
