@@ -461,11 +461,8 @@ jobs:
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::missing numeric artifact-id"; exit 1; }
           [[ "$ARTIFACT_DIGEST" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || { echo "::error::missing sha256 artifact-digest: $ARTIFACT_DIGEST"; exit 1; }
           ARTIFACT_DIGEST="sha256:${ARTIFACT_DIGEST#sha256:}"
-          gh api "repos/hardimpactdev/orbit/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/artifact.json"
-          gh api --paginate "repos/hardimpactdev/orbit/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --slurp > "$RUNNER_TEMP/run-artifacts.json"
           python3 -I - <<'PY'
-          import json, os
-          from pathlib import Path
+          import json, os, re, subprocess
 
           artifact_id = int(os.environ["ARTIFACT_ID"])
           artifact_name = os.environ["ARTIFACT_NAME"]
@@ -473,26 +470,113 @@ jobs:
           run_id = int(os.environ["GITHUB_RUN_ID"])
           sha = os.environ["GITHUB_SHA"]
 
-          item = json.loads((Path(os.environ["RUNNER_TEMP"]) / "artifact.json").read_text())
-          wr = item.get("workflow_run") or {}
-          if (
-              item.get("id") != artifact_id
-              or item.get("name") != artifact_name
-              or item.get("expired") is not False
-              or item.get("digest") != artifact_digest
-              or wr.get("id") != run_id
-              or wr.get("head_sha") != sha
-              or wr.get("head_branch") != "main"
-          ):
-              raise SystemExit(f"Verified artifact record mismatch: {item}")
+          backoff_seconds = ("0.5", "1", "2", "4", "8")
+          max_attempts = len(backoff_seconds) + 1
+          retry_idx = 0
 
-          pages = json.loads((Path(os.environ["RUNNER_TEMP"]) / "run-artifacts.json").read_text())
-          matches = [
-              a for page in pages for a in (page.get("artifacts") or [])
-              if a.get("name") == artifact_name and a.get("expired") is False
-          ]
-          if len(matches) != 1 or matches[0].get("id") != artifact_id or matches[0].get("digest") != artifact_digest:
-              raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
+          def pause_for_visibility(reason: str) -> None:
+              global retry_idx
+              if retry_idx >= len(backoff_seconds):
+                  raise SystemExit(f"{reason} after {max_attempts} attempts")
+              delay = backoff_seconds[retry_idx]
+              retry_idx += 1
+              print(f"::notice::{reason} (attempt {retry_idx}/{max_attempts}); retrying in {delay}s")
+              subprocess.run(["sleep", delay], check=True)
+
+          # Confirm artifact metadata by ID; retry ONLY transient read-after-upload HTTP 404.
+          while True:
+              proc = subprocess.run(
+                  ["gh", "api", "-i", f"repos/hardimpactdev/orbit/actions/artifacts/{artifact_id}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              first_line = (proc.stdout.splitlines() or [""])[0]
+              status_match = re.match(r"^HTTP/[0-9.]+ ([0-9]{3})\b", first_line)
+              status = int(status_match.group(1)) if status_match else None
+              if proc.returncode != 0 and status == 404:
+                  pause_for_visibility(
+                      f"Artifact {artifact_id} ({artifact_name}) metadata transiently returned HTTP 404"
+                  )
+                  continue
+              if proc.returncode != 0 or status != 200:
+                  raise SystemExit(
+                      f"Failed to read artifact {artifact_id} metadata (exit={proc.returncode}, http={status}): "
+                      f"{proc.stderr.strip() or first_line}"
+                  )
+              sep = "\r\n\r\n" if "\r\n\r\n" in proc.stdout else "\n\n"
+              if sep not in proc.stdout:
+                  raise SystemExit(f"Malformed gh api response for artifact {artifact_id}: missing header/body separator")
+              body = proc.stdout.split(sep, 1)[1]
+              try:
+                  item = json.loads(body)
+              except json.JSONDecodeError as err:
+                  raise SystemExit(f"Malformed artifact {artifact_id} metadata JSON: {err}") from err
+              if not isinstance(item, dict):
+                  raise SystemExit(f"Malformed artifact {artifact_id} metadata JSON: expected object")
+              wr = item.get("workflow_run")
+              if (
+                  not isinstance(wr, dict)
+                  or item.get("id") != artifact_id
+                  or item.get("name") != artifact_name
+                  or item.get("expired") is not False
+                  or item.get("digest") != artifact_digest
+                  or wr.get("id") != run_id
+                  or wr.get("head_sha") != sha
+                  or wr.get("head_branch") != "main"
+              ):
+                  raise SystemExit(f"Verified artifact record mismatch: {item}")
+              break
+
+          # Confirm unique artifact visibility in the run's artifact list; retry ONLY transient
+          # read-after-upload absence or HTTP 404 (mismatches/duplicates fail immediately).
+          while True:
+              proc = subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      "--paginate",
+                      f"repos/hardimpactdev/orbit/actions/runs/{run_id}/artifacts?per_page=100",
+                      "--slurp",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  if "(HTTP 404)" in proc.stderr:
+                      pause_for_visibility(
+                          f"Run {run_id} artifacts list transiently returned HTTP 404 for {artifact_name}"
+                      )
+                      continue
+                  raise SystemExit(
+                      f"Failed to list run {run_id} artifacts (exit={proc.returncode}): {proc.stderr.strip()}"
+                  )
+              try:
+                  pages = json.loads(proc.stdout)
+              except json.JSONDecodeError as err:
+                  raise SystemExit(f"Malformed run {run_id} artifacts JSON: {err}") from err
+              if not isinstance(pages, list) or not all(
+                  isinstance(page, dict) and isinstance(page.get("artifacts"), list) for page in pages
+              ):
+                  raise SystemExit(f"Malformed run {run_id} artifacts JSON: expected list of artifact pages")
+              matches = [
+                  a for page in pages for a in page["artifacts"]
+                  if isinstance(a, dict) and a.get("name") == artifact_name
+              ]
+              if not matches:
+                  pause_for_visibility(
+                      f"Verified artifact {artifact_name} (id={artifact_id}) not yet visible in run {run_id} artifacts list"
+                  )
+                  continue
+              if (
+                  len(matches) != 1
+                  or matches[0].get("expired") is not False
+                  or matches[0].get("id") != artifact_id
+                  or matches[0].get("digest") != artifact_digest
+              ):
+                  raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
+              break
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"artifact_name={artifact_name}\n")
@@ -748,11 +832,8 @@ jobs:
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::missing numeric artifact-id"; exit 1; }
           [[ "$ARTIFACT_DIGEST" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || { echo "::error::missing sha256 artifact-digest: $ARTIFACT_DIGEST"; exit 1; }
           ARTIFACT_DIGEST="sha256:${ARTIFACT_DIGEST#sha256:}"
-          gh api "repos/hardimpactdev/orbit/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/artifact.json"
-          gh api --paginate "repos/hardimpactdev/orbit/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --slurp > "$RUNNER_TEMP/run-artifacts.json"
           python3 -I - <<'PY'
-          import json, os
-          from pathlib import Path
+          import json, os, re, subprocess
 
           artifact_id = int(os.environ["ARTIFACT_ID"])
           artifact_name = os.environ["ARTIFACT_NAME"]
@@ -760,26 +841,113 @@ jobs:
           run_id = int(os.environ["GITHUB_RUN_ID"])
           sha = os.environ["GITHUB_SHA"]
 
-          item = json.loads((Path(os.environ["RUNNER_TEMP"]) / "artifact.json").read_text())
-          wr = item.get("workflow_run") or {}
-          if (
-              item.get("id") != artifact_id
-              or item.get("name") != artifact_name
-              or item.get("expired") is not False
-              or item.get("digest") != artifact_digest
-              or wr.get("id") != run_id
-              or wr.get("head_sha") != sha
-              or wr.get("head_branch") != "main"
-          ):
-              raise SystemExit(f"Verified artifact record mismatch: {item}")
+          backoff_seconds = ("0.5", "1", "2", "4", "8")
+          max_attempts = len(backoff_seconds) + 1
+          retry_idx = 0
 
-          pages = json.loads((Path(os.environ["RUNNER_TEMP"]) / "run-artifacts.json").read_text())
-          matches = [
-              a for page in pages for a in (page.get("artifacts") or [])
-              if a.get("name") == artifact_name and a.get("expired") is False
-          ]
-          if len(matches) != 1 or matches[0].get("id") != artifact_id or matches[0].get("digest") != artifact_digest:
-              raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
+          def pause_for_visibility(reason: str) -> None:
+              global retry_idx
+              if retry_idx >= len(backoff_seconds):
+                  raise SystemExit(f"{reason} after {max_attempts} attempts")
+              delay = backoff_seconds[retry_idx]
+              retry_idx += 1
+              print(f"::notice::{reason} (attempt {retry_idx}/{max_attempts}); retrying in {delay}s")
+              subprocess.run(["sleep", delay], check=True)
+
+          # Confirm artifact metadata by ID; retry ONLY transient read-after-upload HTTP 404.
+          while True:
+              proc = subprocess.run(
+                  ["gh", "api", "-i", f"repos/hardimpactdev/orbit/actions/artifacts/{artifact_id}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              first_line = (proc.stdout.splitlines() or [""])[0]
+              status_match = re.match(r"^HTTP/[0-9.]+ ([0-9]{3})\b", first_line)
+              status = int(status_match.group(1)) if status_match else None
+              if proc.returncode != 0 and status == 404:
+                  pause_for_visibility(
+                      f"Artifact {artifact_id} ({artifact_name}) metadata transiently returned HTTP 404"
+                  )
+                  continue
+              if proc.returncode != 0 or status != 200:
+                  raise SystemExit(
+                      f"Failed to read artifact {artifact_id} metadata (exit={proc.returncode}, http={status}): "
+                      f"{proc.stderr.strip() or first_line}"
+                  )
+              sep = "\r\n\r\n" if "\r\n\r\n" in proc.stdout else "\n\n"
+              if sep not in proc.stdout:
+                  raise SystemExit(f"Malformed gh api response for artifact {artifact_id}: missing header/body separator")
+              body = proc.stdout.split(sep, 1)[1]
+              try:
+                  item = json.loads(body)
+              except json.JSONDecodeError as err:
+                  raise SystemExit(f"Malformed artifact {artifact_id} metadata JSON: {err}") from err
+              if not isinstance(item, dict):
+                  raise SystemExit(f"Malformed artifact {artifact_id} metadata JSON: expected object")
+              wr = item.get("workflow_run")
+              if (
+                  not isinstance(wr, dict)
+                  or item.get("id") != artifact_id
+                  or item.get("name") != artifact_name
+                  or item.get("expired") is not False
+                  or item.get("digest") != artifact_digest
+                  or wr.get("id") != run_id
+                  or wr.get("head_sha") != sha
+                  or wr.get("head_branch") != "main"
+              ):
+                  raise SystemExit(f"Verified artifact record mismatch: {item}")
+              break
+
+          # Confirm unique artifact visibility in the run's artifact list; retry ONLY transient
+          # read-after-upload absence or HTTP 404 (mismatches/duplicates fail immediately).
+          while True:
+              proc = subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      "--paginate",
+                      f"repos/hardimpactdev/orbit/actions/runs/{run_id}/artifacts?per_page=100",
+                      "--slurp",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  if "(HTTP 404)" in proc.stderr:
+                      pause_for_visibility(
+                          f"Run {run_id} artifacts list transiently returned HTTP 404 for {artifact_name}"
+                      )
+                      continue
+                  raise SystemExit(
+                      f"Failed to list run {run_id} artifacts (exit={proc.returncode}): {proc.stderr.strip()}"
+                  )
+              try:
+                  pages = json.loads(proc.stdout)
+              except json.JSONDecodeError as err:
+                  raise SystemExit(f"Malformed run {run_id} artifacts JSON: {err}") from err
+              if not isinstance(pages, list) or not all(
+                  isinstance(page, dict) and isinstance(page.get("artifacts"), list) for page in pages
+              ):
+                  raise SystemExit(f"Malformed run {run_id} artifacts JSON: expected list of artifact pages")
+              matches = [
+                  a for page in pages for a in page["artifacts"]
+                  if isinstance(a, dict) and a.get("name") == artifact_name
+              ]
+              if not matches:
+                  pause_for_visibility(
+                      f"Verified artifact {artifact_name} (id={artifact_id}) not yet visible in run {run_id} artifacts list"
+                  )
+                  continue
+              if (
+                  len(matches) != 1
+                  or matches[0].get("expired") is not False
+                  or matches[0].get("id") != artifact_id
+                  or matches[0].get("digest") != artifact_digest
+              ):
+                  raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
+              break
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"artifact_name={artifact_name}\n")
@@ -1343,11 +1511,8 @@ jobs:
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::missing numeric artifact-id"; exit 1; }
           [[ "$ARTIFACT_DIGEST" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || { echo "::error::missing sha256 artifact-digest: $ARTIFACT_DIGEST"; exit 1; }
           ARTIFACT_DIGEST="sha256:${ARTIFACT_DIGEST#sha256:}"
-          gh api "repos/hardimpactdev/orbit/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/artifact.json"
-          gh api --paginate "repos/hardimpactdev/orbit/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --slurp > "$RUNNER_TEMP/run-artifacts.json"
           python3 -I - <<'PY'
-          import json, os
-          from pathlib import Path
+          import json, os, re, subprocess
 
           artifact_id = int(os.environ["ARTIFACT_ID"])
           artifact_name = os.environ["ARTIFACT_NAME"]
@@ -1355,26 +1520,113 @@ jobs:
           run_id = int(os.environ["GITHUB_RUN_ID"])
           sha = os.environ["GITHUB_SHA"]
 
-          item = json.loads((Path(os.environ["RUNNER_TEMP"]) / "artifact.json").read_text())
-          wr = item.get("workflow_run") or {}
-          if (
-              item.get("id") != artifact_id
-              or item.get("name") != artifact_name
-              or item.get("expired") is not False
-              or item.get("digest") != artifact_digest
-              or wr.get("id") != run_id
-              or wr.get("head_sha") != sha
-              or wr.get("head_branch") != "main"
-          ):
-              raise SystemExit(f"Verified artifact record mismatch: {item}")
+          backoff_seconds = ("0.5", "1", "2", "4", "8")
+          max_attempts = len(backoff_seconds) + 1
+          retry_idx = 0
 
-          pages = json.loads((Path(os.environ["RUNNER_TEMP"]) / "run-artifacts.json").read_text())
-          matches = [
-              a for page in pages for a in (page.get("artifacts") or [])
-              if a.get("name") == artifact_name and a.get("expired") is False
-          ]
-          if len(matches) != 1 or matches[0].get("id") != artifact_id or matches[0].get("digest") != artifact_digest:
-              raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
+          def pause_for_visibility(reason: str) -> None:
+              global retry_idx
+              if retry_idx >= len(backoff_seconds):
+                  raise SystemExit(f"{reason} after {max_attempts} attempts")
+              delay = backoff_seconds[retry_idx]
+              retry_idx += 1
+              print(f"::notice::{reason} (attempt {retry_idx}/{max_attempts}); retrying in {delay}s")
+              subprocess.run(["sleep", delay], check=True)
+
+          # Confirm artifact metadata by ID; retry ONLY transient read-after-upload HTTP 404.
+          while True:
+              proc = subprocess.run(
+                  ["gh", "api", "-i", f"repos/hardimpactdev/orbit/actions/artifacts/{artifact_id}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              first_line = (proc.stdout.splitlines() or [""])[0]
+              status_match = re.match(r"^HTTP/[0-9.]+ ([0-9]{3})\b", first_line)
+              status = int(status_match.group(1)) if status_match else None
+              if proc.returncode != 0 and status == 404:
+                  pause_for_visibility(
+                      f"Artifact {artifact_id} ({artifact_name}) metadata transiently returned HTTP 404"
+                  )
+                  continue
+              if proc.returncode != 0 or status != 200:
+                  raise SystemExit(
+                      f"Failed to read artifact {artifact_id} metadata (exit={proc.returncode}, http={status}): "
+                      f"{proc.stderr.strip() or first_line}"
+                  )
+              sep = "\r\n\r\n" if "\r\n\r\n" in proc.stdout else "\n\n"
+              if sep not in proc.stdout:
+                  raise SystemExit(f"Malformed gh api response for artifact {artifact_id}: missing header/body separator")
+              body = proc.stdout.split(sep, 1)[1]
+              try:
+                  item = json.loads(body)
+              except json.JSONDecodeError as err:
+                  raise SystemExit(f"Malformed artifact {artifact_id} metadata JSON: {err}") from err
+              if not isinstance(item, dict):
+                  raise SystemExit(f"Malformed artifact {artifact_id} metadata JSON: expected object")
+              wr = item.get("workflow_run")
+              if (
+                  not isinstance(wr, dict)
+                  or item.get("id") != artifact_id
+                  or item.get("name") != artifact_name
+                  or item.get("expired") is not False
+                  or item.get("digest") != artifact_digest
+                  or wr.get("id") != run_id
+                  or wr.get("head_sha") != sha
+                  or wr.get("head_branch") != "main"
+              ):
+                  raise SystemExit(f"Verified artifact record mismatch: {item}")
+              break
+
+          # Confirm unique artifact visibility in the run's artifact list; retry ONLY transient
+          # read-after-upload absence or HTTP 404 (mismatches/duplicates fail immediately).
+          while True:
+              proc = subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      "--paginate",
+                      f"repos/hardimpactdev/orbit/actions/runs/{run_id}/artifacts?per_page=100",
+                      "--slurp",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  if "(HTTP 404)" in proc.stderr:
+                      pause_for_visibility(
+                          f"Run {run_id} artifacts list transiently returned HTTP 404 for {artifact_name}"
+                      )
+                      continue
+                  raise SystemExit(
+                      f"Failed to list run {run_id} artifacts (exit={proc.returncode}): {proc.stderr.strip()}"
+                  )
+              try:
+                  pages = json.loads(proc.stdout)
+              except json.JSONDecodeError as err:
+                  raise SystemExit(f"Malformed run {run_id} artifacts JSON: {err}") from err
+              if not isinstance(pages, list) or not all(
+                  isinstance(page, dict) and isinstance(page.get("artifacts"), list) for page in pages
+              ):
+                  raise SystemExit(f"Malformed run {run_id} artifacts JSON: expected list of artifact pages")
+              matches = [
+                  a for page in pages for a in page["artifacts"]
+                  if isinstance(a, dict) and a.get("name") == artifact_name
+              ]
+              if not matches:
+                  pause_for_visibility(
+                      f"Verified artifact {artifact_name} (id={artifact_id}) not yet visible in run {run_id} artifacts list"
+                  )
+                  continue
+              if (
+                  len(matches) != 1
+                  or matches[0].get("expired") is not False
+                  or matches[0].get("id") != artifact_id
+                  or matches[0].get("digest") != artifact_digest
+              ):
+                  raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
+              break
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"artifact_name={artifact_name}\n")
