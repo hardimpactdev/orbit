@@ -25,7 +25,7 @@ use orbit_gateway_core::operations::JobError;
 use reqwest::Url;
 use zeroize::Zeroizing;
 
-pub use correlate::{ApprovedJob, VerifiedJob};
+pub use correlate::{ApprovedJob, QueueJobIdentity, VerifiedJob};
 pub use orchestrator::{ProofConfig, ProofOutcome, resume_interrupted_proof, run_proof};
 
 /// Execution scope of a bounded single-job Scale Set proof.

@@ -4146,3 +4146,620 @@ async fn private_repo_cancellation_cleanup_failure_and_restart_recovery() {
         .await;
     }
 }
+
+const DIRECT_ASSIGNED_UUID: &str = "0b6f1c2e-6a1d-5c3e-9f4a-2d7e8b1c3a5f";
+const FOREIGN_DIRECT_UUID: &str = "99999999-8888-4777-8666-555555555555";
+
+fn raw_private_direct_job_assigned_entry(job_id: &str) -> Value {
+    json!({
+        "messageType": "JobAssigned",
+        "repositoryName": PRIVATE_PROOF_REPOSITORY_NAME,
+        "ownerName": PRIVATE_PROOF_ORGANIZATION,
+        "jobWorkflowRef": format!("{PRIVATE_PROOF_REPOSITORY}/{PRIVATE_PROOF_WORKFLOW_PATH}@{PRIVATE_PROOF_GIT_REF}"),
+        "requestLabels": [PRIVATE_PROOF_SCALE_SET_NAME],
+        "scaleSetAssignTime": "2026-12-15T22:55:00.179690906Z",
+        "jobId": job_id,
+        "runnerAssignTime": "0001-01-01T00:00:00Z",
+        "finishTime": "0001-01-01T00:00:00Z",
+        "jobDisplayName": PRIVATE_PROOF_JOB_NAME,
+        "workflowRunId": WORKFLOW_RUN_ID,
+        "eventName": PRIVATE_PROOF_EVENT,
+        "queueTime": "0001-01-01T00:00:00Z",
+        "runnerRequestId": 0
+    })
+}
+
+fn raw_private_direct_job_started_entry(job_id: &str, runner_id: i64, runner_name: &str) -> Value {
+    json!({
+        "runnerId": runner_id,
+        "runnerName": runner_name,
+        "messageType": "JobStarted",
+        "runnerRequestId": 0,
+        "repositoryName": PRIVATE_PROOF_REPOSITORY_NAME,
+        "ownerName": PRIVATE_PROOF_ORGANIZATION,
+        "jobId": job_id,
+        "jobWorkflowRef": format!("{PRIVATE_PROOF_REPOSITORY}/{PRIVATE_PROOF_WORKFLOW_PATH}@{PRIVATE_PROOF_GIT_REF}"),
+        "jobDisplayName": PRIVATE_PROOF_JOB_NAME,
+        "workflowRunId": WORKFLOW_RUN_ID,
+        "eventName": PRIVATE_PROOF_EVENT,
+        "requestLabels": [PRIVATE_PROOF_SCALE_SET_NAME],
+        "queueTime": "0001-01-01T00:00:00Z",
+        "scaleSetAssignTime": "2026-12-15T22:55:00.179690906Z",
+        "runnerAssignTime": "2026-12-15T22:55:05.329249246Z",
+        "finishTime": "0001-01-01T00:00:00Z"
+    })
+}
+
+fn raw_private_direct_job_completed_entry(
+    job_id: &str,
+    runner_id: i64,
+    runner_name: &str,
+    result: &str,
+) -> Value {
+    json!({
+        "result": result,
+        "runnerId": runner_id,
+        "runnerName": runner_name,
+        "messageType": "JobCompleted",
+        "runnerRequestId": 0,
+        "repositoryName": PRIVATE_PROOF_REPOSITORY_NAME,
+        "ownerName": PRIVATE_PROOF_ORGANIZATION,
+        "jobId": job_id,
+        "jobWorkflowRef": format!("{PRIVATE_PROOF_REPOSITORY}/{PRIVATE_PROOF_WORKFLOW_PATH}@{PRIVATE_PROOF_GIT_REF}"),
+        "jobDisplayName": PRIVATE_PROOF_JOB_NAME,
+        "workflowRunId": WORKFLOW_RUN_ID,
+        "eventName": PRIVATE_PROOF_EVENT,
+        "requestLabels": [PRIVATE_PROOF_SCALE_SET_NAME],
+        "queueTime": "0001-01-01T00:00:00Z",
+        "scaleSetAssignTime": "2026-12-15T22:55:00.179690906Z",
+        "runnerAssignTime": "2026-12-15T22:55:05.329249246Z",
+        "finishTime": "2026-12-15T22:55:14.310505275Z"
+    })
+}
+
+fn raw_scaleset_envelope(message_id: i64, assigned_jobs: i64, entries: Value) -> Value {
+    json!({
+        "messageId": message_id,
+        "messageType": "RunnerScaleSetJobMessages",
+        "statistics": {
+            "totalAssignedJobs": assigned_jobs,
+            "totalRunningJobs": 0,
+            "totalRegisteredRunners": 0,
+            "totalBusyRunners": 0,
+            "totalIdleRunners": 0,
+            "totalAvailableJobs": 0,
+            "totalAcquiredJobs": 0
+        },
+        "body": entries.to_string()
+    })
+}
+
+#[tokio::test]
+async fn private_repo_direct_job_assigned_zero_uuid_lifecycle_succeeds_without_acquire() {
+    let log_buf = logs();
+    let log_start = log_buf.lock().unwrap().len();
+
+    let gh = SyntheticGitHub::start();
+    configure_private_mock(&gh);
+    // Sanitized GitHub.com raw direct JobAssigned envelope with explicit numeric runnerRequestId: 0
+    // + valid non-nil jobId UUID (duplicated once in the same batch to prove UUID deduplication).
+    gh.state
+        .lock()
+        .unwrap()
+        .enqueue_message(raw_scaleset_envelope(
+            100_000_041,
+            1,
+            json!([
+                raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID),
+                raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID),
+            ]),
+        ));
+
+    let (_fake_incus, _tmp, target) = setup_fake_incus(0);
+    let app = build_private_app(&gh, target, |st, runner_id, runner_name| {
+        st.jobs_response = private_completed_rest_jobs(runner_id, runner_name, "success");
+        // GitHub Cloud lifecycle trace: redelivered JobAssigned + JobStarted + JobCompleted all
+        // carrying runnerRequestId: 0 and the same jobId UUID in one batch.
+        st.enqueue_message(raw_scaleset_envelope(
+            100_000_042,
+            0,
+            json!([
+                raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID),
+                raw_private_direct_job_started_entry(DIRECT_ASSIGNED_UUID, runner_id, runner_name),
+                raw_private_direct_job_completed_entry(
+                    DIRECT_ASSIGNED_UUID,
+                    runner_id,
+                    runner_name,
+                    "succeeded",
+                ),
+            ]),
+        ));
+    });
+
+    app.scope(async || {
+        let s = state(&app).await;
+        seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+
+        let (status, accepted_body) = call(
+            &s,
+            Method::POST,
+            "/api/v1/ci/scaleset/proof",
+            Some(valid_private_proof_body()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted_body}");
+        assert_no_canaries("POST accepted response", &accepted_body.to_string());
+        let op_id = accepted_body["data"]["id"].as_str().unwrap().to_owned();
+
+        let op = finished(&s, &op_id).await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+        assert_no_canaries("GET operation response", &op.to_string());
+        assert_eq!(op["result"]["node"], PRIVATE_PROOF_NODE);
+        assert_eq!(op["result"]["scale_set_name"], PRIVATE_PROOF_SCALE_SET_NAME);
+        assert!(
+            op["result"]["runner_request_id"].is_null(),
+            "direct 0+UUID assignment must not invent a runner_request_id: {op}"
+        );
+        assert_eq!(op["result"]["queue_job_id"], DIRECT_ASSIGNED_UUID);
+        assert_eq!(op["result"]["job_id"], JOB_ID);
+        assert_eq!(op["result"]["job_name"], PRIVATE_PROOF_JOB_NAME);
+        assert_eq!(op["result"]["job_result"], "succeeded");
+        assert_eq!(op["result"]["teardown_verified"], true);
+
+        let proof_row = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+        assert_eq!(proof_row.phase, Phase::Cleaned);
+        assert_eq!(
+            proof_row.runner_request_id, None,
+            "SQLite runner_request_id must stay NULL on direct 0+UUID assignment"
+        );
+        assert!(proof_row.hub_cleanup_verified);
+        assert!(proof_row.technician_cleanup_verified);
+
+        {
+            let st = gh.state.lock().unwrap();
+            assert!(
+                st.acquired_jobs.is_empty(),
+                "direct 0+UUID JobAssigned must NEVER call acquirejobs: {:?}",
+                st.acquired_jobs
+            );
+            assert_eq!(st.jit_configs_minted, 1);
+            assert!(st.deleted_messages.contains(&100_000_041));
+            assert!(st.deleted_messages.contains(&100_000_042));
+            assert_eq!(st.org_installation_calls, 0);
+            assert_eq!(st.registration_token_calls, 0);
+            assert_eq!(st.repo_metadata_calls, 2);
+            assert_eq!(st.removed_runners, vec![500]);
+            assert!(st.all_owned_sessions_deleted());
+            assert!(st.all_created_scale_sets_deleted());
+        }
+
+        let agent = s.bus.agent().unwrap();
+        let wire_orders = agent.wire_orders();
+        assert_eq!(wire_orders.len(), 1);
+        assert_eq!(wire_orders[0].node, PRIVATE_PROOF_NODE);
+        assert_no_canaries(
+            "wire order JSON",
+            &serde_json::to_string(&wire_orders[0].order).unwrap(),
+        );
+        assert_operations_hold_none_of(&all_canaries()).await;
+        assert_scaleset_table_holds_no_canaries().await;
+        let captured = {
+            let guard = log_buf.lock().unwrap();
+            String::from_utf8_lossy(&guard[log_start..]).into_owned()
+        };
+        assert_no_canaries("captured tracing logs", &captured);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn private_repo_direct_zero_id_negative_controls_and_teardown_failure() {
+    // 1. Pre-dispatch negative controls: missing/malformed runnerRequestId, negative ID, zero
+    //    JobAvailable, nil/non-UUID jobId, two unrelated zero-ID UUIDs, switched positive+zero in
+    //    same batch, and REST job ID mismatch. All must fail closed with 0 acquirejobs, 0 JIT
+    //    mints, 0 Technician runs, verified cleanup, and safe static diagnostics.
+    type Setup = Box<dyn Fn(&mut MockGitHubState)>;
+    let pre_dispatch_cases: Vec<(&str, Setup, &str, &str)> = vec![
+        (
+            "missing_runner_request_id",
+            Box::new(|st| {
+                let mut entry = raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID);
+                entry.as_object_mut().unwrap().remove("runnerRequestId");
+                st.enqueue_message(raw_scaleset_envelope(1, 1, json!([entry])));
+            }),
+            "scaleset.upstream_unavailable",
+            "runnerRequestId=missing",
+        ),
+        (
+            "null_runner_request_id",
+            Box::new(|st| {
+                let mut entry = raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID);
+                entry["runnerRequestId"] = Value::Null;
+                st.enqueue_message(raw_scaleset_envelope(1, 1, json!([entry])));
+            }),
+            "scaleset.upstream_unavailable",
+            "runnerRequestId=null",
+        ),
+        (
+            "string_runner_request_id",
+            Box::new(|st| {
+                let mut entry = raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID);
+                entry["runnerRequestId"] = json!("0");
+                st.enqueue_message(raw_scaleset_envelope(1, 1, json!([entry])));
+            }),
+            "scaleset.upstream_unavailable",
+            "runnerRequestId=non_numeric",
+        ),
+        (
+            "negative_runner_request_id",
+            Box::new(|st| {
+                let mut entry = raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID);
+                entry["runnerRequestId"] = json!(-7);
+                st.enqueue_message(raw_scaleset_envelope(1, 1, json!([entry])));
+            }),
+            "scaleset.correlation_mismatch",
+            "runnerRequestId=negative",
+        ),
+        (
+            "zero_job_available",
+            Box::new(|st| {
+                let mut entry = raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID);
+                entry["messageType"] = json!("JobAvailable");
+                st.enqueue_message(raw_scaleset_envelope(1, 1, json!([entry])));
+            }),
+            "scaleset.correlation_mismatch",
+            "messageType=JobAvailable, runnerRequestId=zero",
+        ),
+        (
+            "zero_job_assigned_nil_uuid",
+            Box::new(|st| {
+                let entry =
+                    raw_private_direct_job_assigned_entry("00000000-0000-0000-0000-000000000000");
+                st.enqueue_message(raw_scaleset_envelope(1, 1, json!([entry])));
+            }),
+            "scaleset.correlation_mismatch",
+            "jobId=nil_uuid",
+        ),
+        (
+            "zero_job_assigned_non_uuid",
+            Box::new(|st| {
+                let entry = raw_private_direct_job_assigned_entry("not-a-valid-uuid");
+                st.enqueue_message(raw_scaleset_envelope(1, 1, json!([entry])));
+            }),
+            "scaleset.correlation_mismatch",
+            "jobId=non_uuid",
+        ),
+        (
+            "two_unrelated_zero_uuids_in_batch",
+            Box::new(|st| {
+                st.enqueue_message(raw_scaleset_envelope(
+                    1,
+                    2,
+                    json!([
+                        raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID),
+                        raw_private_direct_job_assigned_entry(FOREIGN_DIRECT_UUID),
+                    ]),
+                ));
+            }),
+            "scaleset.unexpected_job",
+            "runnerRequestId=zero",
+        ),
+        (
+            "switched_zero_and_positive_same_uuid_in_batch",
+            Box::new(|st| {
+                let mut pos = raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID);
+                pos["messageType"] = json!("JobAvailable");
+                pos["runnerRequestId"] = json!(RUNNER_REQUEST_ID);
+                st.enqueue_message(raw_scaleset_envelope(
+                    1,
+                    1,
+                    json!([
+                        raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID),
+                        pos,
+                    ]),
+                ));
+            }),
+            "scaleset.correlation_mismatch",
+            "positive vs zero_uuid",
+        ),
+        (
+            "rest_job_id_mismatch_after_direct_zero_assigned",
+            Box::new(|st| {
+                st.jobs_response["jobs"][0]["id"] = json!(JOB_ID + 1);
+                st.enqueue_message(raw_scaleset_envelope(
+                    1,
+                    1,
+                    json!([raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID)]),
+                ));
+            }),
+            "scaleset.correlation_mismatch",
+            "approved job selector",
+        ),
+    ];
+
+    for (label, setup, expected_code, expected_diag) in pre_dispatch_cases {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        setup(&mut gh.state.lock().unwrap());
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{label}: {reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{label}: {op}");
+            assert_eq!(op["error_code"], expected_code, "{label}: {op}");
+            let err_msg = op["error"].as_str().unwrap_or_default();
+            assert!(
+                err_msg.contains(expected_diag),
+                "{label}: expected diagnostic {expected_diag:?} in {err_msg:?}"
+            );
+            assert_no_canaries(label, &op.to_string());
+
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned, "{label}");
+            assert_eq!(rec.runner_request_id, None, "{label}");
+            assert!(rec.hub_cleanup_verified, "{label}");
+            assert!(rec.technician_cleanup_verified, "{label}");
+
+            let st = gh.state.lock().unwrap();
+            assert!(st.acquired_jobs.is_empty(), "{label}: zero acquirejobs");
+            assert_eq!(st.jit_configs_minted, 0, "{label}: zero JIT mints");
+            assert!(
+                s.bus.agent().unwrap().runs().is_empty(),
+                "{label}: zero Technician runs"
+            );
+            assert!(st.all_owned_sessions_deleted(), "{label}");
+            assert!(st.all_created_scale_sets_deleted(), "{label}");
+        })
+        .await;
+    }
+
+    // 2. Public scope must STILL reject zero JobAssigned even with a valid non-nil UUID.
+    {
+        let gh = SyntheticGitHub::start();
+        let entry = json!({
+            "messageType": "JobAssigned",
+            "runnerRequestId": 0,
+            "ownerName": APPROVED_ORGANIZATION,
+            "repositoryName": "orbit",
+            "jobId": DIRECT_ASSIGNED_UUID,
+            "workflowRunId": WORKFLOW_RUN_ID,
+            "jobWorkflowRef": format!("{APPROVED_REPOSITORY}/{WORKFLOW_PATH}@{GIT_REF}"),
+            "jobDisplayName": JOB_NAME,
+            "requestLabels": [SCALE_SET_NAME]
+        });
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(raw_scaleset_envelope(1, 1, json!([entry])));
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_app(&gh, target, false);
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_fleet_and_app(&s, true).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.correlation_mismatch");
+            let st = gh.state.lock().unwrap();
+            assert!(st.acquired_jobs.is_empty());
+            assert_eq!(st.jit_configs_minted, 0);
+            assert!(st.all_owned_sessions_deleted());
+            assert!(st.all_created_scale_sets_deleted());
+        })
+        .await;
+    }
+
+    // 3. Post-dispatch completion negative controls on direct 0+UUID:
+    //    (a) foreign zero-ID UUID in same completion batch -> `scaleset.unexpected_job`
+    //    (b) switched positive runnerRequestId on JobCompleted -> `scaleset.correlation_mismatch`
+    //    (c) zero JobAvailable redelivered during completion -> `scaleset.correlation_mismatch`
+    type CompletionHook = Box<dyn Fn(&mut MockGitHubState, i64, &str) + Send + Sync>;
+    let post_dispatch_cases: Vec<(&str, CompletionHook, &str)> = vec![
+        (
+            "foreign_zero_uuid_in_completion_batch",
+            Box::new(|st, runner_id, runner_name| {
+                st.jobs_response = private_completed_rest_jobs(runner_id, runner_name, "success");
+                st.enqueue_message(raw_scaleset_envelope(
+                    2,
+                    0,
+                    json!([
+                        raw_private_direct_job_completed_entry(
+                            DIRECT_ASSIGNED_UUID,
+                            runner_id,
+                            runner_name,
+                            "succeeded",
+                        ),
+                        raw_private_direct_job_completed_entry(
+                            FOREIGN_DIRECT_UUID,
+                            runner_id,
+                            runner_name,
+                            "succeeded",
+                        ),
+                    ]),
+                ));
+            }),
+            "scaleset.unexpected_job",
+        ),
+        (
+            "switched_positive_request_id_on_completion",
+            Box::new(|st, runner_id, runner_name| {
+                st.jobs_response = private_completed_rest_jobs(runner_id, runner_name, "success");
+                let mut switched = raw_private_direct_job_completed_entry(
+                    DIRECT_ASSIGNED_UUID,
+                    runner_id,
+                    runner_name,
+                    "succeeded",
+                );
+                switched["runnerRequestId"] = json!(RUNNER_REQUEST_ID);
+                st.enqueue_message(raw_scaleset_envelope(2, 0, json!([switched])));
+            }),
+            "scaleset.correlation_mismatch",
+        ),
+        (
+            "zero_job_available_during_completion",
+            Box::new(|st, runner_id, runner_name| {
+                st.jobs_response = private_completed_rest_jobs(runner_id, runner_name, "success");
+                let mut zero_avail = raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID);
+                zero_avail["messageType"] = json!("JobAvailable");
+                st.enqueue_message(raw_scaleset_envelope(
+                    2,
+                    0,
+                    json!([
+                        zero_avail,
+                        raw_private_direct_job_completed_entry(
+                            DIRECT_ASSIGNED_UUID,
+                            runner_id,
+                            runner_name,
+                            "succeeded",
+                        ),
+                    ]),
+                ));
+            }),
+            "scaleset.correlation_mismatch",
+        ),
+    ];
+
+    for (label, hook, expected_code) in post_dispatch_cases {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        gh.state
+            .lock()
+            .unwrap()
+            .enqueue_message(raw_scaleset_envelope(
+                1,
+                1,
+                json!([raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID)]),
+            ));
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_private_app(&gh, target, move |st, rid, rname| hook(st, rid, rname));
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{label}: {reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{label}: {op}");
+            assert_eq!(op["error_code"], expected_code, "{label}: {op}");
+
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Cleaned, "{label}");
+            assert_eq!(rec.runner_request_id, None, "{label}");
+            let st = gh.state.lock().unwrap();
+            assert!(st.acquired_jobs.is_empty(), "{label}: zero acquirejobs");
+            assert_eq!(st.jit_configs_minted, 1, "{label}");
+            assert_eq!(st.removed_runners, vec![500], "{label}");
+            assert!(st.all_owned_sessions_deleted(), "{label}");
+            assert!(st.all_created_scale_sets_deleted(), "{label}");
+        })
+        .await;
+    }
+
+    // 4. Teardown failure path on direct 0+UUID lifecycle -> fails closed into quarantine and
+    //    blocks subsequent proofs with `409 ci.scaleset_quarantined`.
+    {
+        let gh = SyntheticGitHub::start();
+        configure_private_mock(&gh);
+        {
+            let mut st = gh.state.lock().unwrap();
+            st.fail_delete_scale_set = true;
+            st.enqueue_message(raw_scaleset_envelope(
+                1,
+                1,
+                json!([raw_private_direct_job_assigned_entry(DIRECT_ASSIGNED_UUID)]),
+            ));
+        }
+        let (_fake, _tmp, target) = setup_fake_incus(0);
+        let app = build_private_app(&gh, target, |st, runner_id, runner_name| {
+            st.jobs_response = private_completed_rest_jobs(runner_id, runner_name, "success");
+            st.enqueue_message(raw_scaleset_envelope(
+                2,
+                0,
+                json!([
+                    raw_private_direct_job_started_entry(
+                        DIRECT_ASSIGNED_UUID,
+                        runner_id,
+                        runner_name,
+                    ),
+                    raw_private_direct_job_completed_entry(
+                        DIRECT_ASSIGNED_UUID,
+                        runner_id,
+                        runner_name,
+                        "succeeded",
+                    ),
+                ]),
+            ));
+        });
+        app.scope(async || {
+            let s = state(&app).await;
+            seed_sabre_and_private_app(&s, PRIVATE_PROOF_APP_ID).await;
+
+            let (status, reply) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            let op_id = reply["data"]["id"].as_str().unwrap().to_owned();
+            let op = finished(&s, &op_id).await;
+            assert_eq!(op["status"], "failed", "{op}");
+            assert_eq!(op["error_code"], "scaleset.quarantined");
+
+            let rec = sdb::get(op_id.parse().unwrap()).await.unwrap().unwrap();
+            assert_eq!(rec.phase, Phase::Quarantined);
+            assert_eq!(rec.runner_request_id, None);
+            assert!(!rec.hub_cleanup_verified);
+            assert!(rec.technician_cleanup_verified);
+            {
+                let st = gh.state.lock().unwrap();
+                assert!(st.acquired_jobs.is_empty());
+                assert_eq!(st.jit_configs_minted, 1);
+                assert_eq!(st.removed_runners, vec![500]);
+            }
+
+            let (blocked_status, blocked_body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/proof",
+                Some(valid_private_proof_body()),
+            )
+            .await;
+            assert_eq!(blocked_status, StatusCode::CONFLICT, "{blocked_body}");
+            assert_eq!(blocked_body["error"]["code"], "ci.scaleset_quarantined");
+            assert_operations_hold_none_of(&all_canaries()).await;
+            assert_scaleset_table_holds_no_canaries().await;
+        })
+        .await;
+    }
+}

@@ -12,8 +12,12 @@ use laravel::http::client::reqwest::Method;
 use orbit_gateway_core::operations::cancel;
 use serde::Deserialize;
 use tokio::time::Instant;
+use uuid::Uuid;
 
-use super::client::JobMessageBase;
+use super::client::{
+    JobMessageBase, message_type_category, parse_non_nil_queue_uuid, queue_job_id_category,
+    runner_request_id_category,
+};
 use super::{
     PRIVATE_PROOF_ACTOR, PRIVATE_PROOF_EVENT, PRIVATE_PROOF_GIT_REF, PRIVATE_PROOF_HEAD_SHA,
     PRIVATE_PROOF_JOB_NAME, PRIVATE_PROOF_ORGANIZATION, PRIVATE_PROOF_ORGANIZATION_ID,
@@ -68,17 +72,199 @@ pub struct VerifiedJob {
     pub job_name: String,
 }
 
-/// Verifies a Scale Set `JobAvailable` / `JobAssigned` message against [`ApprovedJob`].
-/// Fails closed on any field mismatch.
+/// Authoritative queue correlation identity for a single Scale Set proof job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueJobIdentity {
+    /// Standard positive `runnerRequestId > 0` identity (all public proofs, plus private proofs
+    /// when GitHub delivers `JobAvailable` or positive-ID `JobAssigned`).
+    RequestId {
+        runner_request_id: i64,
+        queue_job_id: Option<String>,
+    },
+    /// Pinned private-only direct `JobAssigned` with explicit numeric `runnerRequestId == 0`,
+    /// identified solely by a valid non-nil hyphenated `jobId` UUID. Never acquirable via
+    /// `acquirejobs`.
+    DirectAssignedUuid(Uuid),
+}
+
+impl QueueJobIdentity {
+    /// Returns the positive `runnerRequestId` when present, or `None` for direct zero-ID
+    /// `JobAssigned` deliveries (matching nullable `ci_scaleset_proofs.runner_request_id`).
+    #[must_use]
+    pub const fn positive_request_id(&self) -> Option<i64> {
+        match self {
+            Self::RequestId {
+                runner_request_id, ..
+            } => Some(*runner_request_id),
+            Self::DirectAssignedUuid(_) => None,
+        }
+    }
+
+    /// Returns the correlated queue `jobId` string when present.
+    #[must_use]
+    pub fn queue_job_id_string(&self) -> Option<String> {
+        match self {
+            Self::RequestId { queue_job_id, .. } => queue_job_id.clone(),
+            Self::DirectAssignedUuid(uuid) => Some(uuid.to_string()),
+        }
+    }
+
+    /// Safe static diagnostic category for this identity.
+    #[must_use]
+    pub const fn id_category(&self) -> &'static str {
+        match self {
+            Self::RequestId { .. } => "positive",
+            Self::DirectAssignedUuid(_) => "zero_uuid",
+        }
+    }
+}
+
+/// Classification of a post-dispatch Scale Set queue message against the dispatched job identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CompletionIdentityMatch {
+    /// Message belongs to the exact dispatched job under the same identity mode.
+    SameJob,
+    /// Message switches identity modes (positive vs zero+UUID) or carries negative/missing/malformed IDs.
+    ConflictingIdentity(String),
+    /// Message belongs to a distinct foreign job (including an unrelated zero-ID UUID).
+    ForeignJob(String),
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Classifies a post-dispatch queue message (`JobAvailable`, `JobAssigned`, `JobStarted`,
+/// `JobCompleted`) against `dispatched` using safe static diagnostics only (never echoing raw
+/// upstream payloads or secrets).
+#[must_use]
+pub(crate) fn classify_completion_identity(
+    dispatched: &QueueJobIdentity,
+    message: &JobMessageBase,
+) -> CompletionIdentityMatch {
+    let msg_type = message_type_category(&message.message_type);
+    let req_cat = runner_request_id_category(message.runner_request_id);
+    let jid_cat = queue_job_id_category(&message.job_id);
+
+    match dispatched {
+        QueueJobIdentity::DirectAssignedUuid(expected_uuid) => {
+            if message.runner_request_id < 0 {
+                return CompletionIdentityMatch::ConflictingIdentity(format!(
+                    "Scale Set {msg_type} has negative runnerRequestId (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
+                ));
+            }
+            if message.runner_request_id > 0 {
+                if parse_non_nil_queue_uuid(&message.job_id) == Some(*expected_uuid) {
+                    return CompletionIdentityMatch::ConflictingIdentity(format!(
+                        "Scale Set {msg_type} switched identity from direct zero_uuid to positive runnerRequestId (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
+                    ));
+                }
+                return CompletionIdentityMatch::ForeignJob(format!(
+                    "unexpected foreign {msg_type} arrived while observing direct zero_uuid job (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
+                ));
+            }
+            match parse_non_nil_queue_uuid(&message.job_id) {
+                Some(incoming) if incoming == *expected_uuid => CompletionIdentityMatch::SameJob,
+                Some(_) => CompletionIdentityMatch::ForeignJob(format!(
+                    "unexpected foreign zero-ID {msg_type} with distinct jobId UUID arrived while observing direct zero_uuid job (messageType={msg_type}, runnerRequestId=zero, jobId=valid_uuid)"
+                )),
+                None => CompletionIdentityMatch::ConflictingIdentity(format!(
+                    "Scale Set {msg_type} with zero runnerRequestId lacks valid non-nil jobId UUID (messageType={msg_type}, runnerRequestId=zero, jobId={jid_cat})"
+                )),
+            }
+        }
+        QueueJobIdentity::RequestId {
+            runner_request_id: expected_id,
+            queue_job_id,
+        } => {
+            if message.runner_request_id < 0 {
+                return CompletionIdentityMatch::ConflictingIdentity(format!(
+                    "Scale Set {msg_type} has negative runnerRequestId (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
+                ));
+            }
+            if message.runner_request_id == 0 {
+                let same_queue_job = queue_job_id.as_deref().is_some_and(|expected_qid| {
+                    !message.job_id.trim().is_empty()
+                        && (message.job_id == expected_qid
+                            || parse_non_nil_queue_uuid(&message.job_id)
+                                .zip(parse_non_nil_queue_uuid(expected_qid))
+                                .is_some_and(|(a, b)| a == b))
+                });
+                if same_queue_job {
+                    return CompletionIdentityMatch::ConflictingIdentity(format!(
+                        "Scale Set {msg_type} switched identity from positive runnerRequestId to zero (messageType={msg_type}, runnerRequestId=zero, jobId={jid_cat})"
+                    ));
+                }
+                return CompletionIdentityMatch::ForeignJob(format!(
+                    "unexpected foreign zero-ID {msg_type} arrived while observing positive runnerRequestId (messageType={msg_type}, runnerRequestId=zero, jobId={jid_cat})"
+                ));
+            }
+            if message.runner_request_id == *expected_id {
+                CompletionIdentityMatch::SameJob
+            } else {
+                CompletionIdentityMatch::ForeignJob(format!(
+                    "unexpected foreign {msg_type} arrived while observing positive runnerRequestId (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
+                ))
+            }
+        }
+    }
+}
+
+/// Verifies a Scale Set `JobAvailable` / `JobAssigned` message against [`ApprovedJob`] and returns
+/// its authoritative [`QueueJobIdentity`]. Fails closed on any field mismatch, negative ID, zero
+/// `JobAvailable`, public zero ID, or private direct zero `JobAssigned` without a valid non-nil
+/// `jobId` UUID.
 pub fn verify_job_message(
     approved: &ApprovedJob,
     message: &JobMessageBase,
-) -> Result<(), ScaleSetError> {
-    if message.runner_request_id <= 0 {
-        return Err(ScaleSetError::CorrelationMismatch(
-            "Scale Set job message has non-positive runnerRequestId".into(),
-        ));
+) -> Result<QueueJobIdentity, ScaleSetError> {
+    let msg_type = message_type_category(&message.message_type);
+    let req_cat = runner_request_id_category(message.runner_request_id);
+    let jid_cat = queue_job_id_category(&message.job_id);
+
+    if !matches!(
+        message.message_type.as_str(),
+        "JobAvailable" | "JobAssigned"
+    ) {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "Scale Set job message has unsupported type for assignment correlation (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
+        )));
     }
+
+    let identity = if message.runner_request_id < 0 {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "Scale Set job message has negative runnerRequestId (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
+        )));
+    } else if message.runner_request_id == 0 {
+        if approved.scope != ScaleSetScope::PrivateRepository {
+            return Err(ScaleSetError::CorrelationMismatch(format!(
+                "Scale Set job message has non-positive runnerRequestId in public scope (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
+            )));
+        }
+        if message.message_type != "JobAssigned" {
+            return Err(ScaleSetError::CorrelationMismatch(format!(
+                "Scale Set zero runnerRequestId is only permitted for private direct JobAssigned (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
+            )));
+        }
+        verify_private_job_pins(approved)?;
+        let Some(job_uuid) = parse_non_nil_queue_uuid(&message.job_id) else {
+            return Err(ScaleSetError::CorrelationMismatch(format!(
+                "Scale Set private direct JobAssigned with zero runnerRequestId requires a valid non-nil jobId UUID (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
+            )));
+        };
+        QueueJobIdentity::DirectAssignedUuid(job_uuid)
+    } else {
+        QueueJobIdentity::RequestId {
+            runner_request_id: message.runner_request_id,
+            queue_job_id: non_empty_trimmed(&message.job_id),
+        }
+    };
+
     if !message
         .owner_name
         .eq_ignore_ascii_case(&approved.repository_owner)
@@ -87,7 +273,7 @@ pub fn verify_job_message(
             .eq_ignore_ascii_case(&approved.repository_name)
     {
         return Err(ScaleSetError::CorrelationMismatch(format!(
-            "Scale Set job repository {}/{} does not match approved {}",
+            "Scale Set job repository {}/{} does not match approved {} (messageType={msg_type}, runnerRequestId={req_cat})",
             message.owner_name,
             message.repository_name,
             approved.repository_full_name()
@@ -95,20 +281,20 @@ pub fn verify_job_message(
     }
     if message.workflow_run_id != approved.run_id {
         return Err(ScaleSetError::CorrelationMismatch(format!(
-            "Scale Set workflowRunId {} does not match approved {}",
+            "Scale Set workflowRunId {} does not match approved {} (messageType={msg_type}, runnerRequestId={req_cat})",
             message.workflow_run_id, approved.run_id
         )));
     }
     if !workflow_ref_matches(&message.job_workflow_ref, approved) {
         return Err(ScaleSetError::CorrelationMismatch(format!(
-            "Scale Set jobWorkflowRef {:?} does not match approved {:?}",
+            "Scale Set jobWorkflowRef {:?} does not match approved {:?} (messageType={msg_type}, runnerRequestId={req_cat})",
             message.job_workflow_ref,
             approved.expected_workflow_ref()
         )));
     }
     if message.job_display_name != approved.job_name {
         return Err(ScaleSetError::CorrelationMismatch(format!(
-            "Scale Set jobDisplayName {:?} does not match approved {:?}",
+            "Scale Set jobDisplayName {:?} does not match approved {:?} (messageType={msg_type}, runnerRequestId={req_cat})",
             message.job_display_name, approved.job_name
         )));
     }
@@ -116,20 +302,20 @@ pub fn verify_job_message(
         verify_private_job_pins(approved)?;
         if message.event_name != PRIVATE_PROOF_EVENT {
             return Err(ScaleSetError::CorrelationMismatch(format!(
-                "Scale Set job eventName {:?} does not match pinned {PRIVATE_PROOF_EVENT:?}",
+                "Scale Set job eventName {:?} does not match pinned {PRIVATE_PROOF_EVENT:?} (messageType={msg_type}, runnerRequestId={req_cat})",
                 message.event_name
             )));
         }
         if message.job_id.trim().is_empty() {
-            return Err(ScaleSetError::CorrelationMismatch(
-                "Scale Set job message missing queue jobId".into(),
-            ));
+            return Err(ScaleSetError::CorrelationMismatch(format!(
+                "Scale Set job message missing queue jobId (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
+            )));
         }
         if message.request_labels.len() != 1
             || message.request_labels[0] != approved.scale_set_label
         {
             return Err(ScaleSetError::CorrelationMismatch(format!(
-                "Scale Set job requestLabels {:?} must contain only the sole pinned label {:?}",
+                "Scale Set job requestLabels {:?} must contain only the sole pinned label {:?} (messageType={msg_type}, runnerRequestId={req_cat})",
                 message.request_labels, approved.scale_set_label
             )));
         }
@@ -138,11 +324,11 @@ pub fn verify_job_message(
         .iter()
         .any(|label| label == &approved.scale_set_label)
     {
-        return Err(ScaleSetError::CorrelationMismatch(
-            "Scale Set job requestLabels do not include this proof's unique Scale Set label".into(),
-        ));
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "Scale Set job requestLabels do not include this proof's unique Scale Set label (messageType={msg_type}, runnerRequestId={req_cat})"
+        )));
     }
-    Ok(())
+    Ok(identity)
 }
 
 fn verify_private_job_pins(approved: &ApprovedJob) -> Result<(), ScaleSetError> {
@@ -164,93 +350,129 @@ fn verify_private_job_pins(approved: &ApprovedJob) -> Result<(), ScaleSetError> 
     Ok(())
 }
 
+/// Verifies a `JobStarted` Scale Set message against the dispatched [`QueueJobIdentity`] and
+/// runner identity. Enforces strict runner, queue job ID/UUID, repository, workflow, and event
+/// checks in private scope while keeping existing public behavior intact.
+pub fn verify_job_started(
+    approved: &ApprovedJob,
+    dispatched: &QueueJobIdentity,
+    expected_runner_id: i64,
+    expected_runner_name: &str,
+    message: &JobMessageBase,
+) -> Result<(), ScaleSetError> {
+    let msg_type = message_type_category(&message.message_type);
+    let req_cat = runner_request_id_category(message.runner_request_id);
+    let jid_cat = queue_job_id_category(&message.job_id);
+
+    if message.message_type != "JobStarted" {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "expected JobStarted message (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
+        )));
+    }
+    match classify_completion_identity(dispatched, message) {
+        CompletionIdentityMatch::SameJob => {}
+        CompletionIdentityMatch::ConflictingIdentity(msg) => {
+            return Err(ScaleSetError::CorrelationMismatch(msg));
+        }
+        CompletionIdentityMatch::ForeignJob(msg) => {
+            return Err(ScaleSetError::UnexpectedJob(msg));
+        }
+    }
+
+    if approved.scope == ScaleSetScope::PrivateRepository {
+        verify_private_lifecycle_fields(
+            approved,
+            dispatched,
+            expected_runner_id,
+            expected_runner_name,
+            message,
+            "JobStarted",
+        )?;
+    } else {
+        if let Some(runner_id) = message.runner_id
+            && runner_id != expected_runner_id
+        {
+            return Err(ScaleSetError::CorrelationMismatch(format!(
+                "JobStarted runnerId {runner_id} does not match dispatched runner {expected_runner_id}"
+            )));
+        }
+        if let Some(runner_name) = message.runner_name.as_deref()
+            && !runner_name.is_empty()
+            && runner_name != expected_runner_name
+        {
+            return Err(ScaleSetError::CorrelationMismatch(format!(
+                "JobStarted runnerName {runner_name:?} does not match dispatched runner {expected_runner_name:?}"
+            )));
+        }
+        if let QueueJobIdentity::RequestId {
+            queue_job_id: Some(expected_qid),
+            ..
+        } = dispatched
+            && !message.job_id.trim().is_empty()
+            && message.job_id != *expected_qid
+        {
+            return Err(ScaleSetError::CorrelationMismatch(format!(
+                "JobStarted jobId {:?} does not match dispatched queue jobId {expected_qid:?}",
+                message.job_id
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 /// Verifies an authoritative `JobCompleted` Scale Set message for our dispatched
-/// `runner_request_id`, queue `job_id`, and runner identity.
+/// [`QueueJobIdentity`] and runner identity.
 ///
 /// Runner exit `0` alone never certifies GitHub job success: the completion event MUST match the
-/// dispatched `runner_request_id`, runner/job/repository identity fields, and carry an explicit
-/// `"succeeded"` conclusion. Missing conclusion, non-successful conclusion, or identity mismatch
-/// all fail closed.
+/// dispatched identity (positive `runnerRequestId` or private direct `0 + UUID`), runner/job/
+/// repository identity fields, and carry an explicit `"succeeded"` conclusion. Missing conclusion,
+/// non-successful conclusion, or identity mismatch all fail closed.
 pub fn verify_job_completed(
     approved: &ApprovedJob,
-    dispatched_request_id: i64,
-    dispatched_queue_job_id: Option<&str>,
+    dispatched: &QueueJobIdentity,
     expected_runner_id: i64,
     expected_runner_name: &str,
     message: &JobMessageBase,
 ) -> Result<String, ScaleSetError> {
-    if message.runner_request_id != dispatched_request_id {
+    let msg_type = message_type_category(&message.message_type);
+    let req_cat = runner_request_id_category(message.runner_request_id);
+    let jid_cat = queue_job_id_category(&message.job_id);
+
+    if message.message_type != "JobCompleted" {
         return Err(ScaleSetError::CorrelationMismatch(format!(
-            "JobCompleted runnerRequestId {} does not match dispatched {}",
-            message.runner_request_id, dispatched_request_id
+            "expected JobCompleted message (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
         )));
     }
+    match classify_completion_identity(dispatched, message) {
+        CompletionIdentityMatch::SameJob => {}
+        CompletionIdentityMatch::ConflictingIdentity(msg) => {
+            return Err(ScaleSetError::CorrelationMismatch(msg));
+        }
+        CompletionIdentityMatch::ForeignJob(msg) => {
+            return Err(ScaleSetError::UnexpectedJob(msg));
+        }
+    }
+
     if approved.scope == ScaleSetScope::PrivateRepository {
-        verify_private_job_pins(approved)?;
-        if message.runner_id != Some(expected_runner_id) {
-            return Err(ScaleSetError::CorrelationMismatch(format!(
-                "JobCompleted runnerId {:?} does not match dispatched runner {expected_runner_id}",
-                message.runner_id
-            )));
-        }
-        if message.runner_name.as_deref() != Some(expected_runner_name) {
-            return Err(ScaleSetError::CorrelationMismatch(format!(
-                "JobCompleted runnerName {:?} does not match dispatched runner {expected_runner_name:?}",
-                message.runner_name
-            )));
-        }
-        let Some(expected_queue_job_id) = dispatched_queue_job_id.filter(|s| !s.trim().is_empty())
-        else {
-            return Err(ScaleSetError::CorrelationMismatch(
-                "missing dispatched queue jobId for private completion verification".into(),
-            ));
-        };
-        if message.job_id.trim().is_empty() || message.job_id != expected_queue_job_id {
-            return Err(ScaleSetError::CorrelationMismatch(format!(
-                "JobCompleted jobId {:?} does not match dispatched queue jobId {:?}",
-                message.job_id, expected_queue_job_id
-            )));
-        }
-        if message.workflow_run_id != approved.run_id {
-            return Err(ScaleSetError::CorrelationMismatch(format!(
-                "JobCompleted workflowRunId {} does not match approved {}",
-                message.workflow_run_id, approved.run_id
-            )));
-        }
-        if !message
-            .owner_name
-            .eq_ignore_ascii_case(&approved.repository_owner)
-            || !message
-                .repository_name
-                .eq_ignore_ascii_case(&approved.repository_name)
-        {
-            return Err(ScaleSetError::CorrelationMismatch(format!(
-                "JobCompleted repository {}/{} does not match approved {}",
-                message.owner_name,
-                message.repository_name,
-                approved.repository_full_name()
-            )));
-        }
-        if message.job_display_name != approved.job_name {
-            return Err(ScaleSetError::CorrelationMismatch(format!(
-                "JobCompleted jobDisplayName {:?} does not match approved {:?}",
-                message.job_display_name, approved.job_name
-            )));
-        }
-        if !workflow_ref_matches(&message.job_workflow_ref, approved) {
-            return Err(ScaleSetError::CorrelationMismatch(format!(
-                "JobCompleted jobWorkflowRef {:?} does not match approved {:?}",
-                message.job_workflow_ref,
-                approved.expected_workflow_ref()
-            )));
-        }
-        if message.event_name != PRIVATE_PROOF_EVENT {
-            return Err(ScaleSetError::CorrelationMismatch(format!(
-                "JobCompleted eventName {:?} does not match pinned {PRIVATE_PROOF_EVENT:?}",
-                message.event_name
-            )));
-        }
+        verify_private_lifecycle_fields(
+            approved,
+            dispatched,
+            expected_runner_id,
+            expected_runner_name,
+            message,
+            "JobCompleted",
+        )?;
     } else {
+        let QueueJobIdentity::RequestId {
+            queue_job_id: dispatched_queue_job_id,
+            ..
+        } = dispatched
+        else {
+            return Err(ScaleSetError::CorrelationMismatch(format!(
+                "direct zero_uuid identity is not permitted in public scope (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
+            )));
+        };
         if let Some(runner_id) = message.runner_id
             && runner_id != expected_runner_id
         {
@@ -266,7 +488,7 @@ pub fn verify_job_completed(
                 "JobCompleted runnerName {runner_name:?} does not match dispatched runner {expected_runner_name:?}"
             )));
         }
-        if let Some(expected_queue_job_id) = dispatched_queue_job_id
+        if let Some(expected_queue_job_id) = dispatched_queue_job_id.as_deref()
             && !message.job_id.is_empty()
             && message.job_id != expected_queue_job_id
         {
@@ -334,6 +556,97 @@ pub fn verify_job_completed(
         )));
     }
     Ok(raw_result.to_owned())
+}
+
+fn verify_private_lifecycle_fields(
+    approved: &ApprovedJob,
+    dispatched: &QueueJobIdentity,
+    expected_runner_id: i64,
+    expected_runner_name: &str,
+    message: &JobMessageBase,
+    event_label: &'static str,
+) -> Result<(), ScaleSetError> {
+    let req_cat = runner_request_id_category(message.runner_request_id);
+    let jid_cat = queue_job_id_category(&message.job_id);
+
+    verify_private_job_pins(approved)?;
+    if message.runner_id != Some(expected_runner_id) {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "{event_label} runnerId {:?} does not match dispatched runner {expected_runner_id} (messageType={event_label}, runnerRequestId={req_cat})",
+            message.runner_id
+        )));
+    }
+    if message.runner_name.as_deref() != Some(expected_runner_name) {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "{event_label} runnerName {:?} does not match dispatched runner {expected_runner_name:?} (messageType={event_label}, runnerRequestId={req_cat})",
+            message.runner_name
+        )));
+    }
+    match dispatched {
+        QueueJobIdentity::DirectAssignedUuid(expected_uuid) => {
+            if message.runner_request_id != 0
+                || parse_non_nil_queue_uuid(&message.job_id) != Some(*expected_uuid)
+            {
+                return Err(ScaleSetError::CorrelationMismatch(format!(
+                    "{event_label} direct zero_uuid identity mismatch (messageType={event_label}, runnerRequestId={req_cat}, jobId={jid_cat})"
+                )));
+            }
+        }
+        QueueJobIdentity::RequestId { queue_job_id, .. } => {
+            let Some(expected_queue_job_id) =
+                queue_job_id.as_deref().filter(|s| !s.trim().is_empty())
+            else {
+                return Err(ScaleSetError::CorrelationMismatch(format!(
+                    "missing dispatched queue jobId for private {event_label} verification"
+                )));
+            };
+            if message.job_id.trim().is_empty() || message.job_id != expected_queue_job_id {
+                return Err(ScaleSetError::CorrelationMismatch(format!(
+                    "{event_label} jobId mismatch (messageType={event_label}, runnerRequestId={req_cat}, jobId={jid_cat})"
+                )));
+            }
+        }
+    }
+    if message.workflow_run_id != approved.run_id {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "{event_label} workflowRunId {} does not match approved {} (messageType={event_label}, runnerRequestId={req_cat})",
+            message.workflow_run_id, approved.run_id
+        )));
+    }
+    if !message
+        .owner_name
+        .eq_ignore_ascii_case(&approved.repository_owner)
+        || !message
+            .repository_name
+            .eq_ignore_ascii_case(&approved.repository_name)
+    {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "{event_label} repository {}/{} does not match approved {} (messageType={event_label}, runnerRequestId={req_cat})",
+            message.owner_name,
+            message.repository_name,
+            approved.repository_full_name()
+        )));
+    }
+    if message.job_display_name != approved.job_name {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "{event_label} jobDisplayName {:?} does not match approved {:?} (messageType={event_label}, runnerRequestId={req_cat})",
+            message.job_display_name, approved.job_name
+        )));
+    }
+    if !workflow_ref_matches(&message.job_workflow_ref, approved) {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "{event_label} jobWorkflowRef {:?} does not match approved {:?} (messageType={event_label}, runnerRequestId={req_cat})",
+            message.job_workflow_ref,
+            approved.expected_workflow_ref()
+        )));
+    }
+    if message.event_name != PRIVATE_PROOF_EVENT {
+        return Err(ScaleSetError::CorrelationMismatch(format!(
+            "{event_label} eventName {:?} does not match pinned {PRIVATE_PROOF_EVENT:?} (messageType={event_label}, runnerRequestId={req_cat})",
+            message.event_name
+        )));
+    }
+    Ok(())
 }
 
 fn workflow_ref_matches(actual: &str, approved: &ApprovedJob) -> bool {
@@ -1135,6 +1448,10 @@ mod tests {
         ));
 
         // Strict private JobCompleted requires matching queue jobId + runnerId + runnerName.
+        let dispatched_positive = QueueJobIdentity::RequestId {
+            runner_request_id: 601,
+            queue_job_id: Some("queue-job-guid-1".into()),
+        };
         let mut completed = good_private_msg();
         completed.message_type = "JobCompleted".into();
         completed.runner_id = Some(500);
@@ -1143,8 +1460,7 @@ mod tests {
         assert!(
             verify_job_completed(
                 &a,
-                601,
-                Some("queue-job-guid-1"),
+                &dispatched_positive,
                 500,
                 "orbit-ci-runner-abc",
                 &completed
@@ -1156,13 +1472,155 @@ mod tests {
         assert!(matches!(
             verify_job_completed(
                 &a,
-                601,
-                Some("queue-job-guid-1"),
+                &dispatched_positive,
                 500,
                 "orbit-ci-runner-abc",
                 &wrong_qid
             ),
             Err(ScaleSetError::CorrelationMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn direct_zero_runner_request_id_allowed_only_for_pinned_private_job_assigned_with_non_nil_uuid()
+     {
+        let public = approved();
+        let private = private_approved();
+        let valid_uuid = "0b6f1c2e-6a1d-5c3e-9f4a-2d7e8b1c3a5f";
+        let foreign_uuid = "99999999-8888-4777-8666-555555555555";
+
+        let private_direct = || JobMessageBase {
+            message_type: "JobAssigned".into(),
+            runner_request_id: 0,
+            repository_name: super::super::PRIVATE_PROOF_REPOSITORY_NAME.into(),
+            owner_name: PRIVATE_PROOF_ORGANIZATION.into(),
+            job_id: valid_uuid.into(),
+            job_display_name: PRIVATE_PROOF_JOB_NAME.into(),
+            workflow_run_id: private.run_id,
+            job_workflow_ref: private.expected_workflow_ref(),
+            event_name: PRIVATE_PROOF_EVENT.into(),
+            request_labels: vec![PRIVATE_PROOF_SCALE_SET_NAME.into()],
+            runner_id: None,
+            runner_name: None,
+            result: None,
+            acquire_job_url: None,
+        };
+
+        let expected_uuid = Uuid::parse_str(valid_uuid).unwrap();
+        let identity = verify_job_message(&private, &private_direct())
+            .expect("pinned private direct JobAssigned 0+UUID must pass");
+        assert_eq!(
+            identity,
+            QueueJobIdentity::DirectAssignedUuid(expected_uuid)
+        );
+        assert_eq!(identity.positive_request_id(), None);
+
+        // Public scope must NEVER accept zero JobAssigned, even with a valid UUID.
+        let mut public_zero = good_msg();
+        public_zero.message_type = "JobAssigned".into();
+        public_zero.runner_request_id = 0;
+        public_zero.job_id = valid_uuid.into();
+        assert!(matches!(
+            verify_job_message(&public, &public_zero),
+            Err(ScaleSetError::CorrelationMismatch(_))
+        ));
+
+        // Zero JobAvailable is ALWAYS rejected (even in private scope with valid UUID).
+        let mut zero_available = private_direct();
+        zero_available.message_type = "JobAvailable".into();
+        assert!(matches!(
+            verify_job_message(&private, &zero_available),
+            Err(ScaleSetError::CorrelationMismatch(_))
+        ));
+
+        // Negative runnerRequestId is ALWAYS rejected.
+        let mut negative_assigned = private_direct();
+        negative_assigned.runner_request_id = -1;
+        assert!(matches!(
+            verify_job_message(&private, &negative_assigned),
+            Err(ScaleSetError::CorrelationMismatch(_))
+        ));
+
+        // Missing, nil, malformed, or non-UUID jobId rejected on zero JobAssigned.
+        for bad_jid in [
+            "",
+            "   ",
+            "00000000-0000-0000-0000-000000000000",
+            "not-a-uuid",
+            "0b6f1c2e6a1d5c3e9f4a2d7e8b1c3a5f",
+            " 0b6f1c2e-6a1d-5c3e-9f4a-2d7e8b1c3a5f ",
+        ] {
+            let mut bad = private_direct();
+            bad.job_id = bad_jid.into();
+            assert!(
+                matches!(
+                    verify_job_message(&private, &bad),
+                    Err(ScaleSetError::CorrelationMismatch(_))
+                ),
+                "bad jobId {bad_jid:?} must be rejected"
+            );
+        }
+
+        // Start & completion use UUID identity; foreign zero UUID and switched positive ID fail closed.
+        let mut started = private_direct();
+        started.message_type = "JobStarted".into();
+        started.runner_id = Some(500);
+        started.runner_name = Some("orbit-ci-runner-abc".into());
+        assert!(
+            verify_job_started(&private, &identity, 500, "orbit-ci-runner-abc", &started).is_ok()
+        );
+
+        let mut completed = started.clone();
+        completed.message_type = "JobCompleted".into();
+        completed.result = Some("succeeded".into());
+        assert_eq!(
+            verify_job_completed(&private, &identity, 500, "orbit-ci-runner-abc", &completed)
+                .unwrap(),
+            "succeeded"
+        );
+
+        let mut foreign_zero_completed = completed.clone();
+        foreign_zero_completed.job_id = foreign_uuid.into();
+        assert!(matches!(
+            classify_completion_identity(&identity, &foreign_zero_completed),
+            CompletionIdentityMatch::ForeignJob(_)
+        ));
+        assert!(matches!(
+            verify_job_completed(
+                &private,
+                &identity,
+                500,
+                "orbit-ci-runner-abc",
+                &foreign_zero_completed
+            ),
+            Err(ScaleSetError::UnexpectedJob(_))
+        ));
+
+        let mut switched_positive = completed.clone();
+        switched_positive.runner_request_id = 501;
+        assert!(matches!(
+            classify_completion_identity(&identity, &switched_positive),
+            CompletionIdentityMatch::ConflictingIdentity(_)
+        ));
+        assert!(matches!(
+            verify_job_completed(
+                &private,
+                &identity,
+                500,
+                "orbit-ci-runner-abc",
+                &switched_positive
+            ),
+            Err(ScaleSetError::CorrelationMismatch(_))
+        ));
+
+        // Reverse switch: dispatched positive ID receiving zero with same queue jobId -> ConflictingIdentity.
+        let positive_dispatched = QueueJobIdentity::RequestId {
+            runner_request_id: 501,
+            queue_job_id: Some(valid_uuid.into()),
+        };
+        assert!(matches!(
+            classify_completion_identity(&positive_dispatched, &completed),
+            CompletionIdentityMatch::ConflictingIdentity(_)
         ));
     }
 }
