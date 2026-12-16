@@ -1480,3 +1480,37 @@ test('enforces flowchart input limits with plain-words errors and works from the
   assert.match(api.renderFlowchartSvg(utf8Src).svg, /<svg class="fc-svg"/);
   assert.throws(() => api.renderFlowchartSvg(nestedSubgraphs, { maxSubgraphDepth: 2 }), /2-level limit/);
 });
+
+test('renders dense random graphs at DEFAULT_FLOWCHART_LIMITS within 2 s', () => {
+  const { maxNodes, maxEdges } = DEFAULT_FLOWCHART_LIMITS;
+  const makeRng = (seed) => {
+    let s = seed;
+    return () => {
+      s = (s * 1103515245 + 12345) & 0x7fffffff;
+      return s / 0x7fffffff;
+    };
+  };
+
+  for (const [seed, labeled] of [
+    [7, false],
+    [2, true],
+  ]) {
+    const rnd = makeRng(seed);
+    const lines = ['flowchart TD'];
+    for (let i = 0; i < maxEdges; i++) {
+      const a = Math.floor(rnd() * maxNodes);
+      const b = Math.floor(rnd() * maxNodes);
+      lines.push(labeled ? `  n${a} -- "edge ${i}" --> n${b}` : `  n${a} --> n${b}`);
+    }
+    const src = lines.join('\n');
+    const start = performance.now();
+    const res = renderFlowchartSvg(src);
+    const elapsed = performance.now() - start;
+    assert.ok(res.svg.startsWith('<svg class="fc-svg"'));
+    assert.equal(res.edgeCount, maxEdges);
+    assert.ok(
+      elapsed < 2000,
+      `dense ${maxNodes}n/${maxEdges}e (labeled=${labeled}) took ${elapsed.toFixed(0)} ms (limit 2000 ms)`
+    );
+  }
+});

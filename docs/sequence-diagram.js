@@ -4356,23 +4356,76 @@ function layoutDag(
     upperNeighbors.get(se.to) .push(se.from);
   }
 
+  const idToIdx = new Map                ();
+  const idxToId           = [];
+  const itemOrder = new Int32Array(allItems.size);
+  const itemCrossDim = new Float64Array(allItems.size);
+  const itemIsDummy = new Uint8Array(allItems.size);
+  for (const [id, it] of allItems) {
+    const idx = idxToId.length;
+    idToIdx.set(id, idx);
+    idxToId.push(id);
+    itemOrder[idx] = it.order ?? 0;
+    itemCrossDim[idx] = crossDim(it);
+    itemIsDummy[idx] = it.isDummy ? 1 : 0;
+  }
+  const itemCount = idxToId.length;
+  const upperAdj             = Array.from({ length: itemCount }, () => []);
+  const lowerAdj             = Array.from({ length: itemCount }, () => []);
+  for (const [id, ns] of upperNeighbors) {
+    const ui = idToIdx.get(id) ;
+    const dst = upperAdj[ui] ;
+    for (const n of ns) dst.push(idToIdx.get(n) );
+  }
+  for (const [id, ns] of lowerNeighbors) {
+    const ui = idToIdx.get(id) ;
+    const dst = lowerAdj[ui] ;
+    for (const n of ns) dst.push(idToIdx.get(n) );
+  }
+
+  const idxLayers             = layers.map((layer) => layer.map((id) => idToIdx.get(id) ));
+  const nodePos = new Int32Array(itemCount);
+  const scores = new Float64Array(itemCount);
+  const EMPTY_NUMS           = [];
+
+  function syncLayerPos(layer          )       {
+    for (let i = 0; i < layer.length; i++) nodePos[layer[i] ] = i;
+  }
+  for (const layer of idxLayers) syncLayerPos(layer);
+
+  let maxLayerLen = 0;
+  for (const layer of idxLayers) {
+    if (layer.length > maxLayerLen) maxLayerLen = layer.length;
+  }
+  const bit = new Int32Array(maxLayerLen + 1);
+
   function countLayerCrossings(topLayer          , botLayer          )         {
-    const botPos = new Map                (botLayer.map((id, idx) => [id, idx]));
-    const pairs                          = [];
-    for (let i = 0; i < topLayer.length; i++) {
-      const u = topLayer[i] ;
-      for (const v of lowerNeighbors.get(u) ?? []) {
-        const bp = botPos.get(v);
-        if (bp !== undefined) pairs.push([i, bp]);
-      }
-    }
+    const m = botLayer.length;
+    if (m <= 1 || topLayer.length <= 1) return 0;
+    bit.fill(0, 0, m + 1);
+    let inserted = 0;
     let crossings = 0;
-    for (let i = 0; i < pairs.length; i++) {
-      const [u1, v1] = pairs[i] ;
-      for (let j = i + 1; j < pairs.length; j++) {
-        const [u2, v2] = pairs[j] ;
-        if ((u1 < u2 && v1 > v2) || (u1 > u2 && v1 < v2)) crossings++;
+    for (let i = 0; i < topLayer.length; i++) {
+      const adj = lowerAdj[topLayer[i] ] ;
+      const len = adj.length;
+      if (len === 0) continue;
+      for (let k = 0; k < len; k++) {
+        let idx = nodePos[adj[k] ]  + 1;
+        let le = 0;
+        while (idx > 0) {
+          le += bit[idx] ;
+          idx &= idx - 1;
+        }
+        crossings += inserted - le;
       }
+      for (let k = 0; k < len; k++) {
+        let idx = nodePos[adj[k] ]  + 1;
+        while (idx <= m) {
+          bit[idx] = bit[idx]  + 1;
+          idx += idx & -idx;
+        }
+      }
+      inserted += len;
     }
     return crossings;
   }
@@ -4385,78 +4438,170 @@ function layoutDag(
     return total;
   }
 
-  let bestLayers = layers.map((l) => [...l]);
-  let bestCross = totalCrossings(bestLayers);
-
-  for (let iter = 0; iter < 12 && bestCross > 0; iter++) {
-    for (let r = 1; r < layers.length; r++) {
-      const prevPos = new Map                (layers[r - 1] .map((id, idx) => [id, idx]));
-      const scores = new Map                ();
-      layers[r] .forEach((id, idx) => {
-        const ns = upperNeighbors.get(id) ?? [];
-        if (ns.length === 0) {
-          scores.set(id, idx);
+  function fillSortedPositions(layer          , adjList            , singles            , multis            )       {
+    for (let i = 0; i < layer.length; i++) {
+      const adj = adjList[layer[i] ] ;
+      const len = adj.length;
+      if (len === 0) {
+        singles[i] = -1;
+      } else if (len === 1) {
+        singles[i] = nodePos[adj[0] ] ;
+      } else {
+        singles[i] = -2;
+        if (len === 2) {
+          const a = nodePos[adj[0] ] ;
+          const b = nodePos[adj[1] ] ;
+          multis[i] = a <= b ? [a, b] : [b, a];
         } else {
-          const sum = ns.reduce((acc, n) => acc + (prevPos.get(n) ?? idx), 0);
-          scores.set(id, sum / ns.length);
-        }
-      });
-      layers[r] .sort((a, b) => {
-        const diff = (scores.get(a) ?? 0) - (scores.get(b) ?? 0);
-        if (Math.abs(diff) > 1e-6) return diff;
-        return (allItems.get(a) .order ?? 0) - (allItems.get(b) .order ?? 0);
-      });
-    }
-
-    for (let r = layers.length - 2; r >= 0; r--) {
-      const nextPos = new Map                (layers[r + 1] .map((id, idx) => [id, idx]));
-      const scores = new Map                ();
-      layers[r] .forEach((id, idx) => {
-        const ns = lowerNeighbors.get(id) ?? [];
-        if (ns.length === 0) {
-          scores.set(id, idx);
-        } else {
-          const sum = ns.reduce((acc, n) => acc + (nextPos.get(n) ?? idx), 0);
-          scores.set(id, sum / ns.length);
-        }
-      });
-      layers[r] .sort((a, b) => {
-        const diff = (scores.get(a) ?? 0) - (scores.get(b) ?? 0);
-        if (Math.abs(diff) > 1e-6) return diff;
-        return (allItems.get(a) .order ?? 0) - (allItems.get(b) .order ?? 0);
-      });
-    }
-
-    let improved = true;
-    while (improved) {
-      improved = false;
-      for (let r = 0; r < layers.length; r++) {
-        const layer = layers[r] ;
-        for (let i = 0; i < layer.length - 1; i++) {
-          const before =
-            (r > 0 ? countLayerCrossings(layers[r - 1] , layer) : 0) +
-            (r < layers.length - 1 ? countLayerCrossings(layer, layers[r + 1] ) : 0);
-          [layer[i], layer[i + 1]] = [layer[i + 1] , layer[i] ];
-          const after =
-            (r > 0 ? countLayerCrossings(layers[r - 1] , layer) : 0) +
-            (r < layers.length - 1 ? countLayerCrossings(layer, layers[r + 1] ) : 0);
-          if (after < before) {
-            improved = true;
-          } else {
-            [layer[i], layer[i + 1]] = [layer[i + 1] , layer[i] ];
-          }
+          const out = new Array        (len);
+          for (let k = 0; k < len; k++) out[k] = nodePos[adj[k] ] ;
+          out.sort((a, b) => a - b);
+          multis[i] = out;
         }
       }
     }
+  }
 
-    const c = totalCrossings(layers);
+  function pairCrossingDelta(sa        , sb        , a          , b          )         {
+    if (sa === -1 || sb === -1) return 0;
+    if (sa >= 0 && sb >= 0) return sa > sb ? 1 : sa < sb ? -1 : 0;
+    if (sa >= 0) {
+      let gt = 0;
+      let lt = 0;
+      for (let i = 0; i < b.length; i++) {
+        const y = b[i] ;
+        if (sa > y) gt++;
+        else if (sa < y) lt++;
+      }
+      return gt - lt;
+    }
+    if (sb >= 0) {
+      let gt = 0;
+      let lt = 0;
+      for (let i = 0; i < a.length; i++) {
+        const x = a[i] ;
+        if (x > sb) gt++;
+        else if (x < sb) lt++;
+      }
+      return gt - lt;
+    }
+    const lb = b.length;
+    let gt = 0;
+    let lt = 0;
+    let j = 0;
+    let k = 0;
+    for (let i = 0; i < a.length; i++) {
+      const x = a[i] ;
+      while (j < lb && b[j]  < x) j++;
+      while (k < lb && b[k]  <= x) k++;
+      gt += j;
+      lt += lb - k;
+    }
+    return gt - lt;
+  }
+
+  const upSingles = new Int32Array(maxLayerLen);
+  const downSingles = new Int32Array(maxLayerLen);
+  const upMultis             = new Array          (maxLayerLen).fill(EMPTY_NUMS);
+  const downMultis             = new Array          (maxLayerLen).fill(EMPTY_NUMS);
+
+  const MAX_SWAP_SWEEPS = 4;
+  let bestLayers = idxLayers.map((l) => [...l]);
+  let bestCross = totalCrossings(bestLayers);
+
+  const compareByScore = (a        , b        )         => {
+    const diff = scores[a]  - scores[b] ;
+    if (Math.abs(diff) > 1e-6) return diff;
+    return itemOrder[a]  - itemOrder[b] ;
+  };
+
+  for (let iter = 0; iter < 12 && bestCross > 0; iter++) {
+    for (let r = 1; r < idxLayers.length; r++) {
+      const layer = idxLayers[r] ;
+      for (let idx = 0; idx < layer.length; idx++) {
+        const id = layer[idx] ;
+        const ns = upperAdj[id] ;
+        if (ns.length === 0) {
+          scores[id] = idx;
+        } else {
+          let sum = 0;
+          for (let k = 0; k < ns.length; k++) sum += nodePos[ns[k] ] ;
+          scores[id] = sum / ns.length;
+        }
+      }
+      layer.sort(compareByScore);
+      syncLayerPos(layer);
+    }
+
+    for (let r = idxLayers.length - 2; r >= 0; r--) {
+      const layer = idxLayers[r] ;
+      for (let idx = 0; idx < layer.length; idx++) {
+        const id = layer[idx] ;
+        const ns = lowerAdj[id] ;
+        if (ns.length === 0) {
+          scores[id] = idx;
+        } else {
+          let sum = 0;
+          for (let k = 0; k < ns.length; k++) sum += nodePos[ns[k] ] ;
+          scores[id] = sum / ns.length;
+        }
+      }
+      layer.sort(compareByScore);
+      syncLayerPos(layer);
+    }
+
+    let c = totalCrossings(idxLayers);
+    for (let sweep = 0; sweep < MAX_SWAP_SWEEPS && c > 0; sweep++) {
+      let improved = false;
+      for (let r = 0; r < idxLayers.length; r++) {
+        const layer = idxLayers[r] ;
+        if (layer.length <= 1) continue;
+        const hasUp = r > 0;
+        const hasDown = r < idxLayers.length - 1;
+        if (hasUp) fillSortedPositions(layer, upperAdj, upSingles, upMultis);
+        if (hasDown) fillSortedPositions(layer, lowerAdj, downSingles, downMultis);
+        for (let i = 0; i < layer.length - 1; i++) {
+          let delta = 0;
+          if (hasUp) delta += pairCrossingDelta(upSingles[i] , upSingles[i + 1] , upMultis[i] , upMultis[i + 1] );
+          if (hasDown) delta += pairCrossingDelta(downSingles[i] , downSingles[i + 1] , downMultis[i] , downMultis[i + 1] );
+          if (delta > 0) {
+            const u = layer[i] ;
+            const v = layer[i + 1] ;
+            layer[i] = v;
+            layer[i + 1] = u;
+            nodePos[v] = i;
+            nodePos[u] = i + 1;
+            if (hasUp) {
+              const ts = upSingles[i] ;
+              upSingles[i] = upSingles[i + 1] ;
+              upSingles[i + 1] = ts;
+              const tm = upMultis[i] ;
+              upMultis[i] = upMultis[i + 1] ;
+              upMultis[i + 1] = tm;
+            }
+            if (hasDown) {
+              const ts = downSingles[i] ;
+              downSingles[i] = downSingles[i + 1] ;
+              downSingles[i + 1] = ts;
+              const tm = downMultis[i] ;
+              downMultis[i] = downMultis[i + 1] ;
+              downMultis[i + 1] = tm;
+            }
+            c -= delta;
+            improved = true;
+          }
+        }
+      }
+      if (!improved) break;
+    }
+
     if (c < bestCross) {
       bestCross = c;
-      bestLayers = layers.map((l) => [...l]);
+      bestLayers = idxLayers.map((l) => [...l]);
     }
   }
 
-  const finalLayers = bestLayers;
+  const finalLayers = bestLayers.map((layer) => layer.map((idx) => idxToId[idx] ));
 
   const layerThick           = finalLayers.map((layer) => {
     let maxT = 0;
@@ -4492,117 +4637,138 @@ function layoutDag(
   }
   const totalPrimary = cursorP;
 
-  const crossGap = (a         , b         )         => {
-    if (a.isDummy && b.isDummy) return DUMMY_GAP;
-    if (a.isDummy || b.isDummy) return isHoriz ? 24 : 28;
-    return isHoriz ? NODE_GAP_H : NODE_GAP_V;
+  const mixGap = isHoriz ? 24 : 28;
+  const nodeGap = isHoriz ? NODE_GAP_H : NODE_GAP_V;
+  const crossGapIdx = (aIdx        , bIdx        )         => {
+    const da = itemIsDummy[aIdx] ;
+    const db = itemIsDummy[bIdx] ;
+    if (da && db) return DUMMY_GAP;
+    if (da || db) return mixGap;
+    return nodeGap;
   };
 
-  const crossCenter = new Map                ();
+  const crossCenter = new Float64Array(itemCount);
+  const packTargets = new Float64Array(maxLayerLen);
+  const packStepDist = new Float64Array(maxLayerLen);
+  const blkStart = new Int32Array(maxLayerLen);
+  const blkEnd = new Int32Array(maxLayerLen);
+  const blkDesiredSum = new Float64Array(maxLayerLen);
+  const blkOffsetSum = new Float64Array(maxLayerLen);
+  const blkLastOffset = new Float64Array(maxLayerLen);
 
-  for (const layer of finalLayers) {
+  for (const layer of bestLayers) {
+    const n = layer.length;
+    if (n === 0) continue;
     let cur = 0;
-    const rawCenters           = [];
-    for (let i = 0; i < layer.length; i++) {
-      const it = allItems.get(layer[i] ) ;
-      const sz = crossDim(it);
-      if (i > 0) {
-        const prev = allItems.get(layer[i - 1] ) ;
-        cur += crossGap(prev, it);
-      }
-      rawCenters.push(cur + sz / 2);
+    for (let i = 0; i < n; i++) {
+      const idx = layer[i] ;
+      const sz = itemCrossDim[idx] ;
+      if (i > 0) cur += crossGapIdx(layer[i - 1] , idx);
+      packTargets[i] = cur + sz / 2;
       cur += sz;
     }
     const halfSpan = cur / 2;
-    layer.forEach((id, i) => {
-      crossCenter.set(id, rawCenters[i]  - halfSpan);
-    });
+    for (let i = 0; i < n; i++) {
+      crossCenter[layer[i] ] = packTargets[i]  - halfSpan;
+    }
   }
 
-  function packLayerTowardTargets(layer          , targets          )       {
-    const n = layer.length;
+  function packLayerTowardTargets(layer          , n        )       {
     if (n === 0) return;
 
-
-
-
-
-
-
-    const blocks          = [];
+    let top = 0;
     for (let i = 0; i < n; i++) {
-      blocks.push({
-        indices: [i],
-        desiredSum: targets[i] ,
-        offsets: [0],
-      });
+      if (i > 0) {
+        const prevIdx = layer[i - 1] ;
+        const curIdx = layer[i] ;
+        packStepDist[i] = itemCrossDim[prevIdx]  / 2 + crossGapIdx(prevIdx, curIdx) + itemCrossDim[curIdx]  / 2;
+      } else {
+        packStepDist[0] = 0;
+      }
+      blkStart[top] = i;
+      blkEnd[top] = i;
+      blkDesiredSum[top] = packTargets[i] ;
+      blkOffsetSum[top] = 0;
+      blkLastOffset[top] = 0;
+      top++;
 
-      while (blocks.length >= 2) {
-        const right = blocks[blocks.length - 1] ;
-        const left = blocks[blocks.length - 2] ;
-        const leftAnchor =
-          (left.desiredSum - left.offsets.reduce((a, b) => a + b, 0)) / left.indices.length;
-        const rightAnchor =
-          (right.desiredSum - right.offsets.reduce((a, b) => a + b, 0)) / right.indices.length;
+      while (top >= 2) {
+        const r = top - 1;
+        const l = top - 2;
+        const leftLen = blkEnd[l]  - blkStart[l]  + 1;
+        const rightLen = blkEnd[r]  - blkStart[r]  + 1;
+        const leftAnchor = (blkDesiredSum[l]  - blkOffsetSum[l] ) / leftLen;
+        const rightAnchor = (blkDesiredSum[r]  - blkOffsetSum[r] ) / rightLen;
+        const leftLastPos = leftAnchor + blkLastOffset[l] ;
+        const minDist = packStepDist[blkStart[r] ] ;
 
-        const leftLastIdx = left.indices[left.indices.length - 1] ;
-        const rightFirstIdx = right.indices[0] ;
-        const leftLastPos = leftAnchor + left.offsets[left.offsets.length - 1] ;
-        const rightFirstPos = rightAnchor;
-
-        const leftItem = allItems.get(layer[leftLastIdx] ) ;
-        const rightItem = allItems.get(layer[rightFirstIdx] ) ;
-        const minDist = crossDim(leftItem) / 2 + crossGap(leftItem, rightItem) + crossDim(rightItem) / 2;
-
-        if (rightFirstPos - leftLastPos < minDist) {
-          const shift = left.offsets[left.offsets.length - 1]  + minDist;
-          for (let k = 0; k < right.indices.length; k++) {
-            left.indices.push(right.indices[k] );
-            left.offsets.push(shift + right.offsets[k] );
-          }
-          left.desiredSum += right.desiredSum;
-          blocks.pop();
+        if (rightAnchor - leftLastPos < minDist) {
+          const shift = blkLastOffset[l]  + minDist;
+          blkEnd[l] = blkEnd[r] ;
+          blkDesiredSum[l] = blkDesiredSum[l]  + blkDesiredSum[r] ;
+          blkOffsetSum[l] = blkOffsetSum[l]  + rightLen * shift + blkOffsetSum[r] ;
+          blkLastOffset[l] = shift + blkLastOffset[r] ;
+          top--;
         } else {
           break;
         }
       }
     }
 
-    for (const blk of blocks) {
-      const anchor = (blk.desiredSum - blk.offsets.reduce((a, b) => a + b, 0)) / blk.indices.length;
-      for (let k = 0; k < blk.indices.length; k++) {
-        crossCenter.set(layer[blk.indices[k] ] , anchor + blk.offsets[k] );
+    for (let b = 0; b < top; b++) {
+      const s = blkStart[b] ;
+      const e = blkEnd[b] ;
+      const anchor = (blkDesiredSum[b]  - blkOffsetSum[b] ) / (e - s + 1);
+      let off = 0;
+      for (let k = s; k <= e; k++) {
+        if (k > s) off += packStepDist[k] ;
+        crossCenter[layer[k] ] = anchor + off;
       }
     }
   }
 
   for (let pass = 0; pass < 10; pass++) {
-    for (let r = 1; r < finalLayers.length; r++) {
-      const layer = finalLayers[r] ;
-      const targets = layer.map((id) => {
-        const ups = upperNeighbors.get(id) ?? [];
-        if (ups.length === 0) return crossCenter.get(id) ?? 0;
-        return ups.reduce((s, u) => s + (crossCenter.get(u) ?? 0), 0) / ups.length;
-      });
-      packLayerTowardTargets(layer, targets);
+    for (let r = 1; r < bestLayers.length; r++) {
+      const layer = bestLayers[r] ;
+      const n = layer.length;
+      for (let i = 0; i < n; i++) {
+        const id = layer[i] ;
+        const ups = upperAdj[id] ;
+        if (ups.length === 0) {
+          packTargets[i] = crossCenter[id] ;
+        } else {
+          let sum = 0;
+          for (let k = 0; k < ups.length; k++) sum += crossCenter[ups[k] ] ;
+          packTargets[i] = sum / ups.length;
+        }
+      }
+      packLayerTowardTargets(layer, n);
     }
-    for (let r = finalLayers.length - 2; r >= 0; r--) {
-      const layer = finalLayers[r] ;
-      const targets = layer.map((id) => {
-        const downs = lowerNeighbors.get(id) ?? [];
-        if (downs.length === 0) return crossCenter.get(id) ?? 0;
-        return downs.reduce((s, d) => s + (crossCenter.get(d) ?? 0), 0) / downs.length;
-      });
-      packLayerTowardTargets(layer, targets);
+    for (let r = bestLayers.length - 2; r >= 0; r--) {
+      const layer = bestLayers[r] ;
+      const n = layer.length;
+      for (let i = 0; i < n; i++) {
+        const id = layer[i] ;
+        const downs = lowerAdj[id] ;
+        if (downs.length === 0) {
+          packTargets[i] = crossCenter[id] ;
+        } else {
+          let sum = 0;
+          for (let k = 0; k < downs.length; k++) sum += crossCenter[downs[k] ] ;
+          packTargets[i] = sum / downs.length;
+        }
+      }
+      packLayerTowardTargets(layer, n);
     }
   }
 
   let minC = Infinity;
   let maxC = -Infinity;
-  for (const [id, c] of crossCenter) {
-    const sz = crossDim(allItems.get(id) );
-    minC = Math.min(minC, c - sz / 2);
-    maxC = Math.max(maxC, c + sz / 2);
+  for (let idx = 0; idx < itemCount; idx++) {
+    const c = crossCenter[idx] ;
+    const sz = itemCrossDim[idx] ;
+    if (c - sz / 2 < minC) minC = c - sz / 2;
+    if (c + sz / 2 > maxC) maxC = c + sz / 2;
   }
   if (!Number.isFinite(minC)) {
     minC = 0;
@@ -4616,7 +4782,7 @@ function layoutDag(
     const r = rankMap.get(id) ?? 0;
     let p = layerCenterPrimary[r] ;
     if (isRev) p = totalPrimary - p;
-    const c = (crossCenter.get(id) ?? 0) - minC;
+    const c = crossCenter[idToIdx.get(id) ]  - minC;
     const cx = isHoriz ? p : c;
     const cy = isHoriz ? c : p;
     allCoords.set(id, { x: cx, y: cy });
@@ -4871,34 +5037,46 @@ function segmentIntersectsRect(a       , b       , r         , pad = 2)         
   const maxX = r.x + r.width + pad;
   const minY = r.y - pad;
   const maxY = r.y + r.height + pad;
-  const segMinX = Math.min(a.x, b.x);
-  const segMaxX = Math.max(a.x, b.x);
-  const segMinY = Math.min(a.y, b.y);
-  const segMaxY = Math.max(a.y, b.y);
-  if (segMaxX < minX || segMinX > maxX || segMaxY < minY || segMinY > maxY) return false;
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
+  const ax = a.x;
+  const ay = a.y;
+  const bx = b.x;
+  const by = b.y;
+  if ((ax > bx ? ax : bx) < minX || (ax < bx ? ax : bx) > maxX || (ay > by ? ay : by) < minY || (ay < by ? ay : by) > maxY) {
+    return false;
+  }
+  const dx = bx - ax;
+  const dy = by - ay;
   let t0 = 0;
   let t1 = 1;
-  const checks                          = [
-    [-dx, a.x - minX],
-    [dx, maxX - a.x],
-    [-dy, a.y - minY],
-    [dy, maxY - a.y],
-  ];
-  for (const [p, q] of checks) {
-    if (Math.abs(p) < 1e-9) {
-      if (q < 0) return false;
-    } else {
-      const rVal = q / p;
-      if (p < 0) {
-        if (rVal > t1) return false;
-        if (rVal > t0) t0 = rVal;
-      } else {
-        if (rVal < t0) return false;
-        if (rVal < t1) t1 = rVal;
-      }
+  if (Math.abs(dx) < 1e-9) {
+    if (ax < minX || ax > maxX) return false;
+  } else {
+    const invDx = 1 / dx;
+    let r0 = (minX - ax) * invDx;
+    let r1 = (maxX - ax) * invDx;
+    if (r0 > r1) {
+      const tmp = r0;
+      r0 = r1;
+      r1 = tmp;
     }
+    if (r0 > t0) t0 = r0;
+    if (r1 < t1) t1 = r1;
+    if (t0 > t1) return false;
+  }
+  if (Math.abs(dy) < 1e-9) {
+    if (ay < minY || ay > maxY) return false;
+  } else {
+    const invDy = 1 / dy;
+    let r0 = (minY - ay) * invDy;
+    let r1 = (maxY - ay) * invDy;
+    if (r0 > r1) {
+      const tmp = r0;
+      r0 = r1;
+      r1 = tmp;
+    }
+    if (r0 > t0) t0 = r0;
+    if (r1 < t1) t1 = r1;
+    if (t0 > t1) return false;
   }
   return t0 <= t1;
 }
@@ -5405,8 +5583,18 @@ function layoutFlowchart(
     );
     const polylineHitsObstacle = (pts         )          => {
       for (let i = 0; i < pts.length - 1; i++) {
-        for (const obs of obstacles) {
-          if (segmentIntersectsRect(pts[i] , pts[i + 1] , obs.box, 2)) {
+        const a = pts[i] ;
+        const b = pts[i + 1] ;
+        const sMinX = a.x < b.x ? a.x : b.x;
+        const sMaxX = a.x > b.x ? a.x : b.x;
+        const sMinY = a.y < b.y ? a.y : b.y;
+        const sMaxY = a.y > b.y ? a.y : b.y;
+        for (let j = 0; j < obstacles.length; j++) {
+          const box = obstacles[j] .box;
+          if (sMaxX < box.x - 2 || sMinX > box.x + box.width + 2 || sMaxY < box.y - 2 || sMinY > box.y + box.height + 2) {
+            continue;
+          }
+          if (segmentIntersectsRect(a, b, box, 2)) {
             return true;
           }
         }
