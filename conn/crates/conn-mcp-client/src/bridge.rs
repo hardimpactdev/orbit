@@ -6,14 +6,15 @@
 //! serves the saved settings it connected with. A call runs once per action: nothing reruns a
 //! tool.
 //!
-//! Each action needs one manifest capability ([`McpBridgeAction::capability`]); an agent call
-//! that has to connect first also needs `mcp.connect`.
+//! The host exists only for a panel whose registration enables the bridge (`api.send`); such a
+//! panel may run every action. Which panel that is never matters here: the owner and project
+//! binding, the visibility check for edits, and the secret-safe answers are the safety checks.
 
 mod catalog;
 mod config;
 mod protocol_log;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -30,38 +31,6 @@ use super::store::{
     agent_connect_summary, find_agent_server, list_of, mcp_session_key,
 };
 use super::types::{McpConnectRequest, McpEvent, McpEventKind, McpMethod, McpRequest};
-
-/// Lists saved servers without their secret values.
-pub const CAPABILITY_MCP_CONFIGURE: &str = "mcp.configure";
-/// Lists the public server picker.
-pub const CAPABILITY_MCP_SERVERS: &str = "mcp.servers";
-/// Connects, lists tools, and disconnects.
-pub const CAPABILITY_MCP_CONNECT: &str = "mcp.connect";
-/// Calls a tool.
-pub const CAPABILITY_MCP_CALL: &str = "mcp.call";
-
-/// The bundled MCP Client panel (`apps/gpui/panels/mcp/conn-panel.json`), the only panel that
-/// may hold `mcp.*` grants.
-pub const MCP_PANEL_ID: &str = "mcp-addon";
-
-/// Whether a panel may keep `mcp.*` grants: only [`MCP_PANEL_ID`], served by the host from
-/// its own files (`served_root`, `None` at a loopback, dev or remote URL), and only when that
-/// folder sits directly inside the running app bundle's panels folder (`bundled_dir`). Both
-/// paths are resolved first, so a copy under `~/.conn/panels`, `CONN_PANELS_DIR` or a profile,
-/// or a link out of the bundle, gets none even with this id.
-pub fn mcp_capability_eligible(
-    panel_id: &str,
-    served_root: Option<&Path>,
-    bundled_dir: Option<&Path>,
-) -> bool {
-    let (Some(root), Some(bundled_dir)) = (served_root, bundled_dir) else {
-        return false;
-    };
-    let (Ok(root), Ok(bundled_dir)) = (root.canonicalize(), bundled_dir.canonicalize()) else {
-        return false;
-    };
-    panel_id == MCP_PANEL_ID && root.parent() == Some(bundled_dir.as_path())
-}
 
 /// The saved-server scope of a thread without a project (General), as the native panel keys
 /// it: MCP servers are the app's, not a project's.
@@ -197,26 +166,6 @@ impl McpBridgeAction {
             DEFAULT_PROJECT_KEY.clone_into(key);
         }
         self
-    }
-
-    /// The manifest capability this action needs.
-    pub fn capability(&self) -> &'static str {
-        match self {
-            Self::AssignLegacyServers { .. }
-            | Self::ServerConfig(_)
-            | Self::ConfigureServer { .. } => CAPABILITY_MCP_CONFIGURE,
-            Self::Servers { .. } => CAPABILITY_MCP_SERVERS,
-            Self::ProtocolLog(_)
-            | Self::ClearProtocolLog(_)
-            | Self::Resources(_)
-            | Self::Prompts(_) => CAPABILITY_MCP_CONNECT,
-            Self::ReadResource(_) | Self::GetPrompt(_) => CAPABILITY_MCP_CALL,
-            Self::Connect { .. }
-            | Self::Tools { .. }
-            | Self::Disconnect { .. }
-            | Self::AgentConnect { .. } => CAPABILITY_MCP_CONNECT,
-            Self::Call { .. } | Self::AgentCall { .. } => CAPABILITY_MCP_CALL,
-        }
     }
 }
 
@@ -450,16 +399,8 @@ impl McpBridge {
         }
     }
 
-    /// Runs `action` when `granted` holds its capability. Never fails: the reply carries it.
-    pub async fn dispatch(
-        &self,
-        action: McpBridgeAction,
-        granted: &HashSet<String>,
-    ) -> McpBridgeReply {
-        let capability = action.capability();
-        if !granted.contains(capability) {
-            return McpBridgeReply::failed(format!("Missing capability: {capability}"), 0.0);
-        }
+    /// Runs `action` for the bridged panel this host serves. Never fails: the reply carries it.
+    pub async fn dispatch(&self, action: McpBridgeAction) -> McpBridgeReply {
         let mut action = action.in_scope();
         match &mut action {
             McpBridgeAction::Servers { project_key }
@@ -762,15 +703,6 @@ impl McpBridge {
                 let live = match current {
                     Some(live) => live,
                     None => {
-                        if !granted.contains(CAPABILITY_MCP_CONNECT) {
-                            return McpBridgeReply::failed(
-                                format!(
-                                    "{} is not connected, and connecting needs the {CAPABILITY_MCP_CONNECT} capability.",
-                                    public_label(draft)
-                                ),
-                                0.0,
-                            );
-                        }
                         match self
                             .connect(
                                 &project_key,
@@ -2094,17 +2026,6 @@ mod tests {
         McpBridge::new(sessions, Arc::new(move || store.clone()))
     }
 
-    fn all_caps() -> HashSet<String> {
-        [
-            CAPABILITY_MCP_SERVERS,
-            CAPABILITY_MCP_CONNECT,
-            CAPABILITY_MCP_CALL,
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-    }
-
     fn secret_http_server() -> McpServerDraft {
         McpServerDraft {
             id: "s1".into(),
@@ -2118,32 +2039,18 @@ mod tests {
     }
 
     #[test]
-    fn actions_decode_from_the_page_and_need_their_capability() {
-        let cases = [
-            (
-                json!({"action":"servers","projectKey":"p"}),
-                CAPABILITY_MCP_SERVERS,
-            ),
-            (
-                json!({"action":"connect","projectKey":"p","serverId":"s"}),
-                CAPABILITY_MCP_CONNECT,
-            ),
-            (
-                json!({"action":"call","projectKey":"p","serverId":"s","tool":"t","arguments":{"a":1}}),
-                CAPABILITY_MCP_CALL,
-            ),
-            (
-                json!({"action":"agentCall","projectKey":"p","tool":"t"}),
-                CAPABILITY_MCP_CALL,
-            ),
-            (
-                json!({"action":"agentConnect","projectKey":"p","server":"Laravel"}),
-                CAPABILITY_MCP_CONNECT,
-            ),
-        ];
-        for (raw, capability) in cases {
-            let action: McpBridgeAction = serde_json::from_value(raw.clone()).expect("decodes");
-            assert_eq!(action.capability(), capability, "{raw}");
+    fn actions_decode_from_the_page() {
+        for raw in [
+            json!({"action":"servers","projectKey":"p"}),
+            json!({"action":"connect","projectKey":"p","serverId":"s"}),
+            json!({"action":"call","projectKey":"p","serverId":"s","tool":"t","arguments":{"a":1}}),
+            json!({"action":"agentCall","projectKey":"p","tool":"t"}),
+            json!({"action":"agentConnect","projectKey":"p","server":"Laravel"}),
+        ] {
+            assert!(
+                serde_json::from_value::<McpBridgeAction>(raw.clone()).is_ok(),
+                "{raw}"
+            );
         }
         assert!(
             serde_json::from_value::<McpBridgeAction>(json!({"action":"rawRpc"})).is_err(),
@@ -2208,12 +2115,9 @@ mod tests {
                 .is_err()
         );
         let listed = bridge
-            .dispatch(
-                McpBridgeAction::Servers {
-                    project_key: "p".into(),
-                },
-                &all_caps(),
-            )
+            .dispatch(McpBridgeAction::Servers {
+                project_key: "p".into(),
+            })
             .await;
         let servers = listed.result["servers"].as_array().expect("server list");
         for (id, field, expected) in [
@@ -2230,15 +2134,12 @@ mod tests {
             );
         }
         let missing = bridge
-            .dispatch(
-                McpBridgeAction::AgentConnect {
-                    project_key: "p".into(),
-                    server: Some("https://other.test/?private-marker".into()),
-                    server_id: None,
-                    workspace_root: None,
-                },
-                &all_caps(),
-            )
+            .dispatch(McpBridgeAction::AgentConnect {
+                project_key: "p".into(),
+                server: Some("https://other.test/?private-marker".into()),
+                server_id: None,
+                workspace_root: None,
+            })
             .await;
         let error = missing.error.expect("unknown server");
         assert!(
@@ -2262,14 +2163,11 @@ mod tests {
             ..McpServerDraft::default()
         }));
         let reply = bridge
-            .dispatch(
-                McpBridgeAction::Connect {
-                    project_key: "p".into(),
-                    server_id: "s".into(),
-                    workspace_root: None,
-                },
-                &all_caps(),
-            )
+            .dispatch(McpBridgeAction::Connect {
+                project_key: "p".into(),
+                server_id: "s".into(),
+                workspace_root: None,
+            })
             .await;
         assert!(
             reply.error.as_deref() == Some("Could not connect to sh."),
@@ -2278,48 +2176,32 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn missing_capability_is_refused_before_anything_runs() {
+    async fn a_bridged_host_lists_servers_without_secret_values() {
         let bridge = bridge(store_with(secret_http_server()));
-        let granted = HashSet::from([CAPABILITY_MCP_SERVERS.to_owned()]);
-        let reply = bridge
-            .dispatch(
-                McpBridgeAction::Call {
-                    project_key: "p".into(),
-                    server_id: "s1".into(),
-                    tool: "t".into(),
-                    arguments: Map::new(),
-                    generation: None,
-                },
-                &granted,
-            )
-            .await;
-        assert_eq!(reply.error.as_deref(), Some("Missing capability: mcp.call"));
         let listed = bridge
-            .dispatch(
-                McpBridgeAction::Servers {
-                    project_key: "p".into(),
-                },
-                &granted,
-            )
+            .dispatch(McpBridgeAction::Servers {
+                project_key: "p".into(),
+            })
             .await;
         assert_eq!(listed.result["servers"][0]["id"], json!("s1"));
         assert_eq!(listed.result["servers"][0]["connected"], json!(false));
+        let text = listed.result.to_string();
+        for secret in ["Bearer", "vault", "pw", "token=abc", "frag"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_without_a_session_fails_instead_of_reconnecting() {
         let bridge = bridge(store_with(secret_http_server()));
         let reply = bridge
-            .dispatch(
-                McpBridgeAction::Call {
-                    project_key: "p".into(),
-                    server_id: "s1".into(),
-                    tool: "t".into(),
-                    arguments: Map::new(),
-                    generation: None,
-                },
-                &all_caps(),
-            )
+            .dispatch(McpBridgeAction::Call {
+                project_key: "p".into(),
+                server_id: "s1".into(),
+                tool: "t".into(),
+                arguments: Map::new(),
+                generation: None,
+            })
             .await;
         assert_eq!(reply.error.as_deref(), Some("The server is not connected."));
     }
@@ -2328,29 +2210,23 @@ mod tests {
     async fn unknown_servers_name_the_saved_ones() {
         let bridge = bridge(store_with(secret_http_server()));
         let reply = bridge
-            .dispatch(
-                McpBridgeAction::AgentConnect {
-                    project_key: "p".into(),
-                    server: Some("nope".into()),
-                    server_id: None,
-                    workspace_root: None,
-                },
-                &all_caps(),
-            )
+            .dispatch(McpBridgeAction::AgentConnect {
+                project_key: "p".into(),
+                server: Some("nope".into()),
+                server_id: None,
+                workspace_root: None,
+            })
             .await;
         assert_eq!(
             reply.error.as_deref(),
             Some("No matching saved MCP server. Servers: Laravel (s1). Add one with mcp_connect.")
         );
         let reply = bridge
-            .dispatch(
-                McpBridgeAction::Connect {
-                    project_key: "p".into(),
-                    server_id: "missing".into(),
-                    workspace_root: None,
-                },
-                &all_caps(),
-            )
+            .dispatch(McpBridgeAction::Connect {
+                project_key: "p".into(),
+                server_id: "missing".into(),
+                workspace_root: None,
+            })
             .await;
         assert_eq!(
             reply.error.as_deref(),
@@ -2739,45 +2615,6 @@ mod tests {
             .agent_server(&store, "p", Some("beta"), None)
             .map(|d| d.id.clone());
         assert_eq!(by_name, Ok("alpha".into()));
-    }
-
-    #[test]
-    fn only_the_app_bundled_mcp_panel_is_eligible() {
-        let base = std::env::temp_dir().join(format!("conn-mcp-eligible-{}", std::process::id()));
-        let bundled = base.join("Conn.app/Contents/Resources/panels");
-        let official = bundled.join(MCP_PANEL_ID);
-        let user = base.join("home/.conn/panels").join(MCP_PANEL_ID);
-        let linked = bundled.join("linked");
-        for dir in [&official, &user] {
-            assert!(std::fs::create_dir_all(dir).is_ok(), "{}", dir.display());
-        }
-        #[cfg(unix)]
-        let _ = std::os::unix::fs::symlink(&user, &linked);
-        let eligible = |id: &str, root: Option<&Path>| {
-            mcp_capability_eligible(id, root, Some(bundled.as_path()))
-        };
-        assert!(
-            eligible(MCP_PANEL_ID, Some(&official)),
-            "the app's own copy"
-        );
-        assert!(
-            !eligible(MCP_PANEL_ID, Some(&user)),
-            "a user copy with the same id"
-        );
-        assert!(
-            !eligible(MCP_PANEL_ID, Some(&linked)),
-            "a link out of the bundle"
-        );
-        assert!(
-            !eligible(MCP_PANEL_ID, None),
-            "a loopback, dev or remote URL"
-        );
-        assert!(!eligible("api-addon", Some(&official)), "another id");
-        assert!(
-            !mcp_capability_eligible(MCP_PANEL_ID, Some(&official), None),
-            "no app bundle"
-        );
-        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

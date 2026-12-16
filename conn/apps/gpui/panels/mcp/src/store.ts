@@ -141,6 +141,16 @@ export const GENERAL_PROJECT_KEY = "default";
  * The host's project key for the current thread: its project, or the General scope for a
  * thread without one. `null` only while the host has supplied no thread context yet.
  */
+/**
+ * The context as this panel uses it: the host's MCP scope for the owner (`mcp`), when sent,
+ * replaces the thread's own project and folder, so the panel acts in the scope its host bound.
+ */
+export function mcpScoped(context: ConnPanelContext): ConnPanelContext {
+  const mcp = context.mcp;
+  if (!mcp) return context;
+  return { ...context, projectId: mcp.projectKey ?? null, workspaceRoot: mcp.workspaceRoot ?? null };
+}
+
 export function projectKeyOf(state: Pick<McpPanelState, "context">): string | null {
   if (!state.context) return null;
   const id = state.context.projectId;
@@ -1066,7 +1076,8 @@ export const createMcpPanelStore = () =>
       agentError: null,
       connectionNote: null,
 
-      setContext(context) {
+      setContext(raw) {
+        const context = mcpScoped(raw);
         const previous = get().context;
         if (projectKeyOf({ context }) !== projectKeyOf(get())) {
           if (ownerOf(previous) !== null && ownerOf(previous) !== ownerOf(context)) ownerEpoch += 1;

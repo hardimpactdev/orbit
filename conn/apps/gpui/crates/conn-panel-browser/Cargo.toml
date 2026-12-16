@@ -41,6 +41,7 @@ objc2 = "0.6"
 
 [dev-dependencies]
 conn-assets.workspace = true
+conn-ws.workspace = true
 conn-mcp-client = { workspace = true, features = ["test-support"] }
 conn-ui = { workspace = true, features = ["test-support"] }
 gpui-kit = { workspace = true, features = ["test-support"] }

@@ -32,6 +32,7 @@ use crate::theme::apply_kit_theme;
 
 pub(crate) mod annotation_queue;
 mod annotations_popover;
+mod bridge_switch;
 #[cfg(feature = "automation")]
 mod browser_commands;
 mod browser_history;
