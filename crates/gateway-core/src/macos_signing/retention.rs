@@ -832,10 +832,7 @@ fn open_existing_storage_root(storage_root: &Path, euid: u32) -> Result<OwnedFd,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(SignError::TransferFailed {
                 code: error_code::OUTPUT_UNAVAILABLE,
-                message: format!(
-                    "retained signing storage root {} does not exist",
-                    storage_root.display()
-                ),
+                message: "retained signing storage root does not exist".into(),
             });
         }
         Err(err)
@@ -844,19 +841,13 @@ fn open_existing_storage_root(storage_root: &Path, euid: u32) -> Result<OwnedFd,
         {
             return Err(SignError::TransferFailed {
                 code: error_code::OUTPUT_MISMATCH,
-                message: format!(
-                    "retained signing storage root {} failed security checks: {err}",
-                    storage_root.display()
-                ),
+                message: format!("retained signing storage root failed security checks: {err}"),
             });
         }
         Err(err) => {
             return Err(SignError::TransferFailed {
                 code: error_code::OUTPUT_UNAVAILABLE,
-                message: format!(
-                    "open retained signing storage root {}: {err}",
-                    storage_root.display()
-                ),
+                message: format!("open retained signing storage root: {err}"),
             });
         }
     };
@@ -867,10 +858,7 @@ fn open_existing_storage_root(storage_root: &Path, euid: u32) -> Result<OwnedFd,
     validate_owner_dir_stat(&st, euid, "storage_root").map_err(|err| {
         SignError::TransferFailed {
             code: error_code::OUTPUT_MISMATCH,
-            message: format!(
-                "retained signing storage root {} failed security checks: {err}",
-                storage_root.display()
-            ),
+            message: format!("retained signing storage root failed security checks: {err}"),
         }
     })?;
     Ok(fd)
