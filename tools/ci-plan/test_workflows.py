@@ -2209,10 +2209,11 @@ class WorkflowTests(unittest.TestCase):
         for forbidden in ("codesign", "xcrun", "xcodebuild", "gh ", "curl"):
             self.assertNotIn(forbidden, auth_step["run"])
 
-        # Truthful messaging: verified eligible pinned input while Hub signing activation remains gated pending proof.
+        # Truthful messaging: verified eligible pinned input with eligible-only Hub automatic signing enabled.
         self.assertNotIn("Signing Disabled / Gated on Chromium", confirm_step["run"])
+        self.assertNotIn("Hub signing activation remains gated", confirm_step["run"])
         self.assertIn("verified eligible pinned signing input", confirm_step["run"])
-        self.assertIn("Hub signing activation remains gated", confirm_step["run"])
+        self.assertIn("eligible for Hub automatic signing", confirm_step["run"])
         self.assertIn("never eligible for Hub signing", unpinned_step["run"])
         workflow_text = (ROOT / ".github/workflows/apple-signing-inputs.yml").read_text(encoding="utf-8")
         self.assertNotIn("apple-signing-activation", workflow_text)
