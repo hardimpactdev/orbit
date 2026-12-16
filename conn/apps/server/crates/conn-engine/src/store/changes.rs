@@ -424,9 +424,11 @@ pub(super) fn prune(conn: &Connection, high: u64) -> StoreResult<()> {
 
 /// Inspects at most `batch` primary-key-ordered events past `events_prune_cursor` up to `cutoff`,
 /// deleting superseded non-streaming row-events no longer referenced by `entities.seq`. Never
-/// deletes `run.created` (used by `created_runs_by_command`) or rowless events (`thread.deleted`,
-/// `thread.created`, etc.). Advances `events_pruned_through` whenever rows are removed so
-/// `afterSequence` replays safely fall back to a snapshot.
+/// deletes `run.created` (used by `created_runs_by_command`), checkpoint history events
+/// (`checkpoint-scope.created`, `checkpoint.captured`, used by `Tx::checkpoint_capture_folder` and
+/// `Tx::has_scope_event`), or rowless events (`thread.deleted`, `thread.created`, etc.). Advances
+/// `events_pruned_through` whenever rows are removed so `afterSequence` replays safely fall back
+/// to a snapshot.
 pub(super) fn prune_superseded_events(
     conn: &Connection,
     cutoff: u64,
@@ -473,7 +475,7 @@ pub(super) fn prune_superseded_events(
                AND type IN (",
             row_event_types!(),
             ")
-               AND type != 'run.created'
+               AND type NOT IN ('run.created', 'checkpoint-scope.created', 'checkpoint.captured')
                AND NOT EXISTS (
                  SELECT 1 FROM entities INDEXED BY entities_by_seq
                  WHERE entities.thread_id = events.thread_id

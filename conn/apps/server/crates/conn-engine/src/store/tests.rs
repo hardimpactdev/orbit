@@ -1300,6 +1300,160 @@ fn prune_superseded_events_advances_cursor_and_preserves_live_and_special_events
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn prune_superseded_events_preserves_checkpoint_history() {
+    let dir = std::env::temp_dir().join(format!(
+        "conn-engine-{}-prune-checkpoint-history",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = Store::open(&dir.join("engine.sqlite")).unwrap();
+
+    let (
+        scope_a_seq,
+        cp_a_seq,
+        cp_a_stale_seq,
+        scope_b_seq,
+        cp_b_seq,
+        old_item_seq,
+        latest_item_seq,
+    ) = {
+        let mut tx = store.tx().unwrap();
+        tx.append(Draft::new(
+            "t1",
+            "thread.created",
+            json!({"id": "t1", "projectId": "p1", "title": "T"}),
+        ))
+        .unwrap();
+        let scope_a = tx
+            .append(Draft::new(
+                "t1",
+                "checkpoint-scope.created",
+                json!({"id": "scope-root", "cwd": "/repo-a"}),
+            ))
+            .unwrap();
+        let cp_a = tx
+            .append(Draft::new(
+                "t1",
+                "checkpoint.captured",
+                json!({"id": "cp-a", "status": "ready"}),
+            ))
+            .unwrap();
+        let cp_a_stale = tx
+            .append(Draft::new(
+                "t1",
+                "checkpoint.captured",
+                json!({"id": "cp-a", "status": "stale"}),
+            ))
+            .unwrap();
+        let scope_b = tx
+            .append(Draft::new(
+                "t1",
+                "checkpoint-scope.created",
+                json!({"id": "scope-root", "cwd": "/repo-b"}),
+            ))
+            .unwrap();
+        let cp_b = tx
+            .append(Draft::new(
+                "t1",
+                "checkpoint.captured",
+                json!({"id": "cp-b", "status": "ready"}),
+            ))
+            .unwrap();
+        let old_item = tx
+            .append(Draft::new(
+                "t1",
+                "turn-item.updated",
+                json!({"id": "i1", "type": "command_execution", "status": "completed", "output": "v1"}),
+            ))
+            .unwrap();
+        let latest_item = tx
+            .append(Draft::new(
+                "t1",
+                "turn-item.updated",
+                json!({"id": "i1", "type": "command_execution", "status": "completed", "output": "v2"}),
+            ))
+            .unwrap();
+        tx.commit(None).unwrap();
+        (
+            scope_a,
+            cp_a,
+            cp_a_stale,
+            scope_b,
+            cp_b,
+            old_item,
+            latest_item,
+        )
+    };
+
+    let removed =
+        super::changes::prune_superseded_events(&store.conn, latest_item_seq, 1024).unwrap();
+    assert_eq!(
+        removed, 1,
+        "only the ordinary superseded turn-item event is pruned"
+    );
+    assert_eq!(
+        store.reader().events_pruned_through().unwrap(),
+        latest_item_seq,
+        "prune cursor advances past both scopes and captures"
+    );
+
+    let has_seq = |seq: u64| -> bool {
+        store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE seq = ?1)",
+                [seq as i64],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert!(!has_seq(old_item_seq), "superseded turn-item event pruned");
+    assert!(has_seq(latest_item_seq), "current entities.seq row kept");
+    assert!(
+        has_seq(scope_a_seq),
+        "superseded checkpoint-scope.created kept for historical folder lookup"
+    );
+    assert!(
+        has_seq(cp_a_seq),
+        "superseded checkpoint.captured kept for historical folder lookup"
+    );
+    assert!(
+        has_seq(cp_a_stale_seq),
+        "latest checkpoint.captured row kept"
+    );
+    assert!(
+        has_seq(scope_b_seq),
+        "latest checkpoint-scope.created row kept"
+    );
+    assert!(has_seq(cp_b_seq), "scope B checkpoint.captured row kept");
+
+    {
+        let tx = store.tx().unwrap();
+        let capture_folder = |checkpoint_id: &str| match tx
+            .checkpoint_capture_folder("t1", checkpoint_id)
+            .unwrap()
+        {
+            CaptureFolder::Known(folder) => Some(folder),
+            CaptureFolder::Imported | CaptureFolder::Unknown => None,
+        };
+        assert_eq!(
+            capture_folder("cp-a").as_deref(),
+            Some("/repo-a"),
+            "checkpoint captured in scope A still resolves to folder A after pruning"
+        );
+        assert_eq!(
+            capture_folder("cp-b").as_deref(),
+            Some("/repo-b"),
+            "checkpoint captured in scope B resolves to folder B after pruning"
+        );
+    }
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 mod bounded_messages;
 mod history_windows;
 mod thread_read;
