@@ -144,8 +144,15 @@ pub(crate) fn read_verified_chromium_metadata(
     policy: &ChromiumPinPolicy,
 ) -> Result<Option<VerifiedChromiumMetadata>, SignError> {
     let root = retention_storage_root(database_path)?;
-    if !root.exists() {
-        return Ok(None);
+    match fs::symlink_metadata(&root) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(SignError::TransferFailed {
+                code: error_code::OUTPUT_UNAVAILABLE,
+                message: format!("stat retention root {}: {err}", root.display()),
+            });
+        }
     }
     ensure_protected_private_dir(&root)?;
     let path = metadata_path(database_path, policy)?;
@@ -1784,6 +1791,9 @@ pub(crate) enum PublishedCefRuntime {
     /// Chromium signing Operation receipt all match and pass static `SignedCefRuntimeBinding`
     /// invariants.
     Verified(SignedCefRuntimeBinding),
+    /// Transient local filesystem or I/O error prevented reading the private metadata; retryable
+    /// with bounded pre-admission backoff without falsely marking the artifact failed.
+    Unavailable { code: &'static str, message: String },
     /// Stored metadata or Operation receipt is corrupted, tampered, or inconsistent; fail closed!
     Invalid { code: &'static str, message: String },
 }
@@ -1815,6 +1825,17 @@ pub(crate) async fn resolve_verified_published_cef_binding(
     let meta = match meta_result {
         Ok(Some(meta)) => meta,
         Ok(None) => return Ok(PublishedCefRuntime::Missing),
+        Err(SignError::TransferFailed {
+            code: code @ (error_code::OUTPUT_UNAVAILABLE | error_code::OUTPUT_FAILED),
+            message,
+        }) => {
+            return Ok(PublishedCefRuntime::Unavailable {
+                code,
+                message: format!(
+                    "private published Chromium metadata temporarily unavailable: {message}"
+                ),
+            });
+        }
         Err(err) => {
             return Ok(PublishedCefRuntime::Invalid {
                 code: error_code::OUTPUT_MISMATCH,

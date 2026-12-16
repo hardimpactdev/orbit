@@ -3480,3 +3480,612 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
     assert_eq!(wms.darwin_technician, None);
     assert_eq!(wms.commander.unwrap().source_commit, COMMIT_2);
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn commander_fleet_readiness_is_independent_of_app_commit_for_newer_gpui_and_older_proof_inputs(
+    app: Application,
+) {
+    const PROOF_OLD: &str = "0000000000000000000000000000000000000001";
+    const AGENT_PRE_ACTIVATION: &str = "1111111111111111111111111111111111111112";
+    const AGENT_COMPATIBLE: &str = "2222222222222222222222222222222222222223";
+    const GPUI_ONLY_NEW: &str = "3333333333333333333333333333333333333334";
+
+    record_serving().await;
+    let (_dir, db_path) = private_test_db_dir();
+    let mini_calls = Arc::new(AtomicUsize::new(0));
+    let signed_tarball = Arc::new(make_ustar_tarball(
+        "orbit-agent",
+        0o755,
+        b"signed-orbit-agent-macho",
+        false,
+        false,
+    ));
+    let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
+
+    let mut gateway = (*state(&app).await).clone();
+    gateway.bus = Arc::new(
+        Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(Arc::clone(&agent)),
+    );
+    seed_published_cef_runtime(
+        &gateway,
+        &db_path,
+        SeedCefOpts::valid(CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1),
+    )
+    .await;
+
+    // 1. Direction A — GPUI-only Commander commit AHEAD of the compatible deployed agent:
+    //    `mini` is converged on `AGENT_COMPATIBLE`, which is NOT even inside `main_commits`
+    //    (simulating >300 GPUI-only commits since the last agent release). Commander MUST sign
+    //    immediately without stalling or waiting for an unrelated future agent release!
+    register_mini(
+        &gateway,
+        true,
+        Some(AGENT_COMPATIBLE),
+        Some(BINARY_DIGEST_1),
+        Some(AGENT_COMPATIBLE),
+        Some(BINARY_DIGEST_1),
+    )
+    .await;
+
+    let gpui_new_inner = make_commander_inner_zip(
+        "0.9.5",
+        GPUI_ONLY_NEW,
+        Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+        CommanderBundleOpts::default(),
+    );
+    let gpui_new_outer = make_commander_outer_zip("0.9.5", &gpui_new_inner);
+    let gpui_new_insp = SigningInspection {
+        branch_head: GPUI_ONLY_NEW.into(),
+        // Deliberately omit `AGENT_COMPATIBLE` from `main_commits` to prove equality with the
+        // fleet-selected `target_agent_sha` works even after >300 GPUI-only commits.
+        main_commits: vec![GPUI_ONLY_NEW.into()],
+        agent_station: ProductDiscovery::None,
+        darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::Candidate(verified_candidate(
+            SigningProduct::Commander,
+            GPUI_ONLY_NEW,
+            8401,
+            1,
+            9841,
+            &gpui_new_outer,
+        )),
+    };
+
+    let outcome = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(AGENT_COMPATIBLE),
+        &gpui_new_insp,
+        &[SigningProduct::Commander],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |cand, dir| {
+            assert_eq!(cand.product, SigningProduct::Commander);
+            let bytes = gpui_new_outer.clone();
+            let dir = dir.to_path_buf();
+            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::Idle,
+        "GPUI-only build ahead of compatible deployed agent must sign without stalling"
+    );
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Direction B — Older first proof input `PROOF_OLD` predating worker rollout
+    //    (`PROOF_OLD < AGENT_PRE_ACTIVATION < AGENT_COMPATIBLE`):
+    //    MUST NOT dispatch to pre-activation `mini`, missing `target_agent_sha`, unconverged Tool,
+    //    digest mismatch, or offline/missing heartbeat; MUST sign cleanly once converged on
+    //    `AGENT_COMPATIBLE`!
+    let proof_old_inner = make_commander_inner_zip(
+        "0.9.0",
+        PROOF_OLD,
+        Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+        CommanderBundleOpts::default(),
+    );
+    let proof_old_outer = make_commander_outer_zip("0.9.0", &proof_old_inner);
+    let proof_old_insp = SigningInspection {
+        branch_head: GPUI_ONLY_NEW.into(),
+        main_commits: vec![
+            GPUI_ONLY_NEW.into(),
+            AGENT_COMPATIBLE.into(),
+            AGENT_PRE_ACTIVATION.into(),
+            PROOF_OLD.into(),
+        ],
+        agent_station: ProductDiscovery::None,
+        darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::Candidate(verified_candidate(
+            SigningProduct::Commander,
+            PROOF_OLD,
+            8402,
+            1,
+            9842,
+            &proof_old_outer,
+        )),
+    };
+    let hub = hub_caller(&gateway).await.unwrap();
+    let proof_old_key = idempotency_key(SigningProduct::Commander, PROOF_OLD);
+
+    // 2a. Pre-activation `mini` converged on `AGENT_PRE_ACTIVATION` (even though `AGENT_PRE_ACTIVATION`
+    //     is a descendant of `PROOF_OLD`!), while Hub fleet rollout selected `AGENT_COMPATIBLE`:
+    let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+        .await
+        .unwrap()
+        .unwrap();
+    let pre_release = tools::Release {
+        url: format!(
+            "https://gateway.orbit/api/v1/gateway/agent-assets/{AGENT_PRE_ACTIVATION}/download?platform=darwin-arm64"
+        ),
+        sha256: "c".repeat(64),
+        source: "orbit-agent".into(),
+        unit: None,
+    };
+    tools::set_intent(
+        tool.id,
+        Some(AGENT_PRE_ACTIVATION),
+        None,
+        Some(&pre_release),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tools::set_installed(
+        tool.id,
+        Some(AGENT_PRE_ACTIVATION),
+        Some(BINARY_DIGEST_1),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let mut beat = crate::presence::test_beat(SIGNING_HOST);
+    beat.version = "0.1.0".into();
+    beat.seal_key = agent.seal_key(SIGNING_HOST);
+    beat.runtime_version = Some(AGENT_PRE_ACTIVATION.into());
+    beat.sha256 = Some(BINARY_DIGEST_1.into());
+    gateway.presence.test_put(beat, Utc::now());
+
+    let pre_out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(AGENT_COMPATIBLE),
+        &proof_old_insp,
+        &[SigningProduct::Commander],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, _| async { panic!("must never download or dispatch to pre-activation mini") },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(pre_out, ReconcileOutcome::WaitForMiniPresence(_)),
+        "pre-activation mini must defer even for older proof input, got {pre_out:?}"
+    );
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+    // 2b. Missing `target_agent_sha` (`None`) fails closed without spending key:
+    let no_target_out = reconcile_products(
+        &gateway,
+        &db_path,
+        None,
+        &proof_old_insp,
+        &[SigningProduct::Commander],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, _| async { panic!("must never dispatch without fleet-selected target_agent_sha") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        no_target_out,
+        ReconcileOutcome::WaitForMiniPresence(_)
+    ));
+
+    // 2c. Unconverged Tool (`desired_version = AGENT_COMPATIBLE`, `installed_version = AGENT_PRE_ACTIVATION`,
+    //     heartbeat claiming `AGENT_COMPATIBLE`) MUST defer until Tool is converged:
+    let compat_release = tools::Release {
+        url: format!(
+            "https://gateway.orbit/api/v1/gateway/agent-assets/{AGENT_COMPATIBLE}/download?platform=darwin-arm64"
+        ),
+        sha256: "d".repeat(64),
+        source: "orbit-agent".into(),
+        unit: None,
+    };
+    tools::set_intent(
+        tool.id,
+        Some(AGENT_COMPATIBLE),
+        None,
+        Some(&compat_release),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let mut beat = crate::presence::test_beat(SIGNING_HOST);
+    beat.version = "0.1.0".into();
+    beat.seal_key = agent.seal_key(SIGNING_HOST);
+    beat.runtime_version = Some(AGENT_COMPATIBLE.into());
+    beat.sha256 = Some(BINARY_DIGEST_2.into());
+    gateway.presence.test_put(beat, Utc::now());
+
+    let unconverged_out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(AGENT_COMPATIBLE),
+        &proof_old_insp,
+        &[SigningProduct::Commander],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, _| async { panic!("must not dispatch while orbit-agent Tool is unconverged") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        unconverged_out,
+        ReconcileOutcome::WaitForMiniPresence(_)
+    ));
+
+    // 2d. Converged Tool with mismatched running binary digest MUST defer:
+    tools::set_installed(
+        tool.id,
+        Some(AGENT_COMPATIBLE),
+        Some(BINARY_DIGEST_2),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let mut bad_digest_beat = crate::presence::test_beat(SIGNING_HOST);
+    bad_digest_beat.version = "0.1.0".into();
+    bad_digest_beat.seal_key = agent.seal_key(SIGNING_HOST);
+    bad_digest_beat.runtime_version = Some(AGENT_COMPATIBLE.into());
+    bad_digest_beat.sha256 = Some(BINARY_DIGEST_WRONG.into());
+    gateway.presence.test_put(bad_digest_beat, Utc::now());
+
+    let bad_digest_out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(AGENT_COMPATIBLE),
+        &proof_old_insp,
+        &[SigningProduct::Commander],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, _| async { panic!("must not dispatch on confirmed binary digest mismatch") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        bad_digest_out,
+        ReconcileOutcome::WaitForMiniPresence(_)
+    ));
+    assert!(
+        idb::find(
+            &hub.idempotency_scope,
+            action::MACOS_APP_SIGN,
+            &proof_old_key
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "proof_old key must remain unspent across all readiness deferrals"
+    );
+
+    // 2e. Converged healthy `mini` on `AGENT_COMPATIBLE` with matching confirmed digest signs
+    //     the older first proof input `PROOF_OLD` cleanly!
+    let mut good_beat = crate::presence::test_beat(SIGNING_HOST);
+    good_beat.version = "0.1.0".into();
+    good_beat.seal_key = agent.seal_key(SIGNING_HOST);
+    good_beat.runtime_version = Some(AGENT_COMPATIBLE.into());
+    good_beat.sha256 = Some(BINARY_DIGEST_2.into());
+    gateway.presence.test_put(good_beat, Utc::now());
+
+    let ready_out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(AGENT_COMPATIBLE),
+        &proof_old_insp,
+        &[SigningProduct::Commander],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |cand, dir| {
+            assert_eq!(cand.product, SigningProduct::Commander);
+            let bytes = proof_old_outer.clone();
+            let dir = dir.to_path_buf();
+            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ready_out, ReconcileOutcome::Idle);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        idb::find(
+            &hub.idempotency_scope,
+            action::MACOS_APP_SIGN,
+            &proof_old_key
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tamper_terminal(
+    app: Application,
+) {
+    record_serving().await;
+    let (_dir, db_path) = private_test_db_dir();
+    let db_parent = db_path.parent().expect("db parent dir").to_path_buf();
+    let mini_calls = Arc::new(AtomicUsize::new(0));
+    let signed_tarball = Arc::new(make_ustar_tarball(
+        "orbit-agent",
+        0o755,
+        b"signed-orbit-agent-macho",
+        false,
+        false,
+    ));
+    let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
+
+    let mut gateway = (*state(&app).await).clone();
+    gateway.bus = Arc::new(
+        Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(Arc::clone(&agent)),
+    );
+    register_mini(
+        &gateway,
+        true,
+        Some(COMMIT_1),
+        Some(BINARY_DIGEST_1),
+        Some(COMMIT_1),
+        Some(BINARY_DIGEST_1),
+    )
+    .await;
+    seed_published_cef_runtime(
+        &gateway,
+        &db_path,
+        SeedCefOpts::valid(CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1),
+    )
+    .await;
+
+    let cmd_inner = make_commander_inner_zip(
+        "0.9.6",
+        COMMIT_1,
+        Some((CEF_VERSION, CEF_ARCHIVE_SHA256_1, CEF_ARCHIVE_BYTES_1)),
+        CommanderBundleOpts::default(),
+    );
+    let cmd_outer = make_commander_outer_zip("0.9.6", &cmd_inner);
+    let cand_1 = verified_candidate(
+        SigningProduct::Commander,
+        COMMIT_1,
+        8501,
+        1,
+        9851,
+        &cmd_outer,
+    );
+    let insp_1 = SigningInspection {
+        branch_head: COMMIT_1.into(),
+        main_commits: vec![COMMIT_1.into()],
+        agent_station: ProductDiscovery::None,
+        darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::Candidate(cand_1.clone()),
+    };
+
+    const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
+    let recovery = RecoveryPolicy {
+        max_recovery_attempts: 3,
+        schedule: TEST_SCHEDULE,
+        cap: Duration::from_secs(60),
+    };
+    let hub = hub_caller(&gateway).await.unwrap();
+    let chromium_policy = chromium::compiled_policy();
+
+    // 1. Transient filesystem I/O error (`chmod 0000` on parent -> `EACCES` -> `OUTPUT_UNAVAILABLE`):
+    //    MUST NOT be flattened to terminal `OUTPUT_MISMATCH`; MUST schedule pre-admission retry!
+    fs::set_permissions(&db_parent, Permissions::from_mode(0o000)).expect("chmod 0000 parent");
+    let resolved_io = chromium::resolve_verified_published_cef_binding(
+        &db_path,
+        &hub.idempotency_scope,
+        &chromium_policy,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            resolved_io,
+            chromium::PublishedCefRuntime::Unavailable {
+                code: error_code::OUTPUT_UNAVAILABLE,
+                ..
+            }
+        ),
+        "transient stat/read I/O error must resolve to Unavailable(OUTPUT_UNAVAILABLE), got {resolved_io:?}"
+    );
+
+    let out_io = reconcile_with_policy(
+        &gateway,
+        &db_path,
+        Some(COMMIT_1),
+        &insp_1,
+        fast_timeouts(),
+        recovery,
+        || async { Ok(true) },
+        |_, _| async { panic!("must not download while Chromium metadata is unavailable") },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(out_io, ReconcileOutcome::RetryAfter { .. }),
+        "transient OUTPUT_UNAVAILABLE must return RetryAfter, got {out_io:?}"
+    );
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        !already_handled_exact_artifact(&hub.idempotency_scope, &cand_1)
+            .await
+            .unwrap(),
+        "transient OUTPUT_UNAVAILABLE must NOT mark the artifact permanently handled"
+    );
+
+    // Immediate re-tick during cooldown honors RetryAfter without double-counting attempts.
+    let out_cooldown = reconcile_with_policy(
+        &gateway,
+        &db_path,
+        Some(COMMIT_1),
+        &insp_1,
+        fast_timeouts(),
+        recovery,
+        || async { Ok(true) },
+        |_, _| async { panic!("must not download during OUTPUT_UNAVAILABLE cooldown") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out_cooldown, ReconcileOutcome::RetryAfter { .. }));
+
+    // Restore parent permissions and backdate cooldown -> signs cleanly on IDENTICAL primary key!
+    fs::set_permissions(&db_parent, Permissions::from_mode(0o700)).expect("restore 0700 parent");
+    let past_retry = (Utc::now() - TimeDelta::seconds(120)).to_rfc3339();
+    db::sql(
+        "UPDATE activities
+         SET properties = json_set(properties, '$.next_retry_at', ?1)
+         WHERE command = ?2",
+    )
+    .unwrap()
+    .bind(&past_retry)
+    .bind(AUDIT_COMMAND)
+    .update()
+    .await
+    .unwrap();
+
+    let out_recovered = reconcile_with_policy(
+        &gateway,
+        &db_path,
+        Some(COMMIT_1),
+        &insp_1,
+        fast_timeouts(),
+        recovery,
+        || async { Ok(true) },
+        |_, dir| {
+            let bytes = cmd_outer.clone();
+            let dir = dir.to_path_buf();
+            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_recovered, ReconcileOutcome::Idle);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+    let primary_key = idempotency_key(SigningProduct::Commander, COMMIT_1);
+    assert!(
+        idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &primary_key)
+            .await
+            .unwrap()
+            .is_some(),
+        "recovery after transient OUTPUT_UNAVAILABLE must succeed on identical primary key"
+    );
+    let r1_key = slot_idempotency_key(SigningProduct::Commander, COMMIT_1, 1);
+    assert!(
+        idb::find(&hub.idempotency_scope, action::MACOS_APP_SIGN, &r1_key)
+            .await
+            .unwrap()
+            .is_none(),
+        "pre-admission OUTPUT_UNAVAILABLE recovery must never allocate :r1"
+    );
+
+    // 2. Actual tamper (loose 0644 permissions, symlinked file, corrupted JSON) MUST stay
+    //    strictly terminal `Invalid(OUTPUT_MISMATCH)` (`Idle`, never `RetryAfter`)!
+    let meta_path = chromium::metadata_path(&db_path, &chromium_policy).unwrap();
+    let original_meta_bytes = fs::read(&meta_path).unwrap();
+    let cand_2 = verified_candidate(
+        SigningProduct::Commander,
+        COMMIT_2,
+        8502,
+        1,
+        9852,
+        &cmd_outer,
+    );
+    let insp_2 = SigningInspection {
+        branch_head: COMMIT_2.into(),
+        main_commits: vec![COMMIT_2.into(), COMMIT_1.into()],
+        agent_station: ProductDiscovery::None,
+        darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::Candidate(cand_2.clone()),
+    };
+
+    // 2a. Loose permissions (0644) -> terminal OUTPUT_MISMATCH:
+    fs::set_permissions(&meta_path, Permissions::from_mode(0o644)).unwrap();
+    let resolved_loose = chromium::resolve_verified_published_cef_binding(
+        &db_path,
+        &hub.idempotency_scope,
+        &chromium_policy,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        resolved_loose,
+        chromium::PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            ..
+        }
+    ));
+    let out_loose = reconcile_with_policy(
+        &gateway,
+        &db_path,
+        Some(COMMIT_1),
+        &insp_2,
+        fast_timeouts(),
+        recovery,
+        || async { Ok(true) },
+        |_, _| async { panic!("tampered loose-perms metadata must fail closed before download") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_loose, ReconcileOutcome::Idle);
+    assert!(
+        already_handled_exact_artifact(&hub.idempotency_scope, &cand_2)
+            .await
+            .unwrap(),
+        "actual tamper OUTPUT_MISMATCH must stay strictly terminal"
+    );
+
+    // 2b. Symlinked metadata file -> Invalid(OUTPUT_MISMATCH):
+    let decoy = db_parent.join("decoy-chromium.json");
+    fs::write(&decoy, &original_meta_bytes).unwrap();
+    fs::set_permissions(&decoy, Permissions::from_mode(0o600)).unwrap();
+    fs::remove_file(&meta_path).unwrap();
+    symlink(&decoy, &meta_path).unwrap();
+    let resolved_sym = chromium::resolve_verified_published_cef_binding(
+        &db_path,
+        &hub.idempotency_scope,
+        &chromium_policy,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        resolved_sym,
+        chromium::PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            ..
+        }
+    ));
+
+    // 2c. Corrupted JSON -> Invalid(OUTPUT_MISMATCH):
+    fs::remove_file(&meta_path).unwrap();
+    fs::write(&meta_path, b"{not valid json").unwrap();
+    fs::set_permissions(&meta_path, Permissions::from_mode(0o600)).unwrap();
+    let resolved_corrupt = chromium::resolve_verified_published_cef_binding(
+        &db_path,
+        &hub.idempotency_scope,
+        &chromium_policy,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        resolved_corrupt,
+        chromium::PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            ..
+        }
+    ));
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+}
