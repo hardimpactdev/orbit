@@ -17,7 +17,7 @@ use axum::{
 use futures::StreamExt as _;
 use orbit_agent::conn_relay::{Access, Instances, Relay, Session};
 use orbit_proto::{
-    conn::{self, Event, Observation, ReceiptFile},
+    conn::{self, Event, Observation, ReceiptFile, RunReceipt},
     rpc::{self, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget},
 };
 use serde_json::{Value, json};
@@ -139,16 +139,15 @@ async fn events(
 }
 
 async fn mcp(
-    State(prompts): State<mpsc::UnboundedSender<String>>,
+    State((prompts, settle)): State<(
+        mpsc::UnboundedSender<String>,
+        tokio::sync::watch::Receiver<bool>,
+    )>,
     headers: HeaderMap,
     Json(input): Json<Value>,
 ) -> Response {
-    assert!(
-        headers["authorization"]
-            .to_str()
-            .unwrap()
-            .starts_with("Bearer prompt-")
-    );
+    let bearer = headers["authorization"].to_str().unwrap();
+    assert!(bearer.starts_with("Bearer prompt-") || bearer.starts_with("Bearer observe-"));
     if input["method"] == "initialize" {
         return Response::builder()
             .header("mcp-session-id", "test-session")
@@ -168,6 +167,17 @@ async fn mcp(
             assert_eq!(params["arguments"]["projectId"], "p");
             assert!(params["arguments"]["message"].is_null());
             json!({"threadId":THREAD,"runId":null})
+        }
+        // The relay's settle wait, on its read-only session: held until the test settles it.
+        "conn_thread_wait" => {
+            assert!(bearer.starts_with("Bearer observe-"));
+            let args = &params["arguments"];
+            assert_eq!(args["threadId"], THREAD);
+            assert_eq!(args["untilDelegatedWorkSettled"], true);
+            let mut settle = settle.clone();
+            settle.wait_for(|settled| *settled).await.unwrap();
+            json!({"threadId":THREAD,"timedOut":false,"status":"completed",
+                "resultRun":{"runId":RUN,"status":"completed"}})
         }
         "conn_thread_send" => {
             let args = &params["arguments"];
@@ -374,12 +384,13 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
 
         let (opened, mut streams) = mpsc::unbounded_channel();
         let (prompts, mut received) = mpsc::unbounded_channel();
+        let (settle, settled_rx) = tokio::sync::watch::channel(false);
         let sidecar = Arc::new(Metrics::default());
         sidecar.sample.store(1, Ordering::SeqCst);
         let router = Router::new()
             .route("/api/orbit/events", get(events).with_state(opened))
             .route("/api/orbit/threads/{thread}/{kind}", get(metrics).with_state(sidecar.clone()))
-            .route("/mcp", post(mcp).with_state(prompts));
+            .route("/mcp", post(mcp).with_state((prompts, settled_rx)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = Arc::new(Relay::new(MockGuest(format!("http://{}", listener.local_addr().unwrap())), "/srv/workspace").unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -490,7 +501,15 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
         let finished = observation!();
         assert_eq!(finished.instance_id, first as u64);
         assert_eq!(finished.thread_id, THREAD);
-        assert_eq!(finished.event, Event::TurnFinished {run_id:RUN.into(), receipt:ReceiptFile::Present(RECEIPT.into())});
+        assert_eq!(finished.event, Event::TurnFinished {run_id:RUN.into()});
+        // The relay asks Conn when the work settles; the receipt is read then, for each run that
+        // ended since the last settle.
+        settle.send(true).unwrap();
+        let settled = observation!();
+        assert_eq!(settled.event, Event::WorkSettled {
+            run_id: RUN.into(),
+            receipts: vec![RunReceipt { run_id: RUN.into(), receipt: ReceiptFile::Present(RECEIPT.into()) }],
+        });
 
         // Change the committed inventory without notifying the agent. Its NATS reconnect reads it again.
         db::instances::set_power(first, "asleep", chrono::Utc::now()).await.unwrap();

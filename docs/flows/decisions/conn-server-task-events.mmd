@@ -32,24 +32,36 @@ sequenceDiagram
   %% deviation: orbit-agent subscribes to Conn Server attention events (turn_finished, turn_failed, input, approval, cleared) and relays them with turn-end receipts over NATS instead of RPC question interception — ADR 0279
   Conn-->>Agent: Emit attention event<br/>turn_finished · turn_failed · input · approval · cleared
   %%> Events relayed:
-  %%> - `turn_finished`: agent completed its turn; `orbit-agent` reads `.git/orbit/receipts/<turn>.json` and attaches it
+  %%> - `turn_finished`: the turn's run ended; the agent may still be at work (a background build, a subagent), so no receipt is read yet
   %%> - `turn_failed`: turn ended in failure
   %%> - `input`: agent asked a question
   %%> - `approval`: agent requested approval
   %%> - `cleared`: pending question or approval resolved in Conn
-  Agent->>NATS: Publish observation<br/>event + optional receipt
+  Agent->>NATS: Publish observation<br/>event
   NATS->>GW: Consume observation<br/>Gateway task driver
-  alt turn_finished with valid receipt
+  %% deviation: after a run ends, orbit-agent asks Conn Server to report when the agent's work is settled instead of reading the receipt at turn end — ADR 0279
+  Agent->>Conn: Hold conn_thread_wait<br/>untilDelegatedWorkSettled · one per thread
+  %%> What it does:
+  %%> - after `turn_finished` or `turn_failed`, one held MCP call per thread on the read-only session; asked again at Conn's one-hour limit, opened again when the event stream reconnects; delegated threads get none
+  %%> - settled means no active or queued run, no pending request, no working or owing subagent, and no awaited background command or monitor
+  Conn-->>Agent: Work settled<br/>result run
+  %%> Result:
+  %%> - `orbit-agent` reads `.git/orbit/receipts/<run>.json` for each run that ended on the thread since the last settle
+  %%> - a permanent refusal is relayed instead, and the Gateway flags `turn_failed` with Conn's text
+  Agent->>NATS: Publish settled observation<br/>result run + receipts
+  NATS->>GW: Consume observation<br/>Gateway task driver
+  alt work settled with valid receipt
     Note over GW: Advance task flow<br/>check · review · publish
     %%> Result:
+    %%> - counts on the agent's own thread after `turn_finished` for the turn's run, once per result run; the receipt is the turn's run's
     %%> - delivery receipt triggers `tasks.check` (then reviewer turn on pass)
     %%> - `changes_requested` review receipt triggers the next implementer turn
     %%> - `approved` review receipt triggers `tasks.sync`, `tasks.publish`, and `tasks.pr_ready`
-  else turn_finished without valid receipt
+  else work settled without valid receipt
     Note over GW: Nudge once, then flag<br/>same thread · needs_attention
     %%> Result:
     %%> - sends one nudge in the same thread asking the agent to write a valid receipt
-    %%> - if the turn still ends without a valid receipt, marks the task `needs_attention` to flag the operator
+    %%> - if the nudge's work settles still without a valid receipt, marks the task `needs_attention` to flag the operator
   else turn_failed, input, or approval
     Note over GW: Flag the operator<br/>needs_attention + reason
     %%> Result:

@@ -40,9 +40,24 @@ pub struct Observation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    /// The run ended. The agent may still be at work: see [`Event::WorkSettled`].
     TurnFinished {
         run_id: String,
-        receipt: ReceiptFile,
+    },
+    /// The thread's work is settled after a run ended: the node asked Conn Server
+    /// (`conn_thread_wait` with `untilDelegatedWorkSettled`) and it answered. No run is active
+    /// or queued, no request is pending, no subagent works or owes its result, and no awaited
+    /// background command or monitor runs. `run_id` is the run Conn names as the result.
+    WorkSettled {
+        run_id: String,
+        /// The receipt file of each run whose `turn_finished` the node relayed for this thread
+        /// since its previous settle, and of `run_id`, read when the work settled.
+        receipts: Vec<RunReceipt>,
+    },
+    /// Conn Server refused, for good, to report when this thread's work settles (the session
+    /// or the tool was refused). `message` is Conn's refusal, without secrets.
+    WaitRefused {
+        message: String,
     },
     TurnFailed {
         run_id: String,
@@ -60,6 +75,13 @@ pub enum Event {
     Cleared {
         request_id: String,
     },
+}
+
+/// One run's receipt file, as the node read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunReceipt {
+    pub run_id: String,
+    pub receipt: ReceiptFile,
 }
 
 /// The host only reads the file. The Tasks extension owns receipt schema validation.

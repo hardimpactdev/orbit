@@ -8,7 +8,9 @@ description: Leave the delivery or review receipt for the current Orbit task tur
 From the task checkout, pass the Conn `runId` for your role prompt to
 `~/.orbit/orbit-receipt <turn-id>` and send one JSON object on standard input.
 Read the prompt's `runId` in the Conn thread named in the prompt.
-Write the receipt before finishing your turn. The helper resolves the Git
+Write the receipt before you finish. You may write it in a later run of the
+same thread, for example after a background build or subagent you waited on
+ends: name it after the role prompt's `runId` all the same. The helper resolves the Git
 directory and writes to `orbit/receipts/<turn-id>.json` inside it.
 
 Implementers include `candidate_commit` with the full commit SHA,
@@ -23,4 +25,7 @@ with the full reviewed SHA, and `blocking_findings`. Give each finding a
 `validation`, `outcome_missing`, `docs`, and `other`. An approved receipt
 has an empty findings list and includes the pull request `title` and `body`.
 
-Orbit reads the receipt at turn end and verifies the commit and checks itself.
+Orbit asks Conn Server to report when your work is settled: no run active or
+queued, no question or approval pending, no subagent still working or owing
+its result, and no background command or monitor you wait on still running.
+Then it reads the receipt and verifies the commit and checks itself.

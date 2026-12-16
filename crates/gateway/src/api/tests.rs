@@ -14,6 +14,48 @@ use crate::{bootstrap::testing::FakeBootstrap, db};
 // here, inside this test-only module, so it changes no release input of the Gateway.
 mod route_inventory_tests;
 
+/// An agent's run ending as the node reports it: `turn_finished` for `run`, then the settle
+/// Conn Server answered for it, with `run` as Conn's result run and `run`'s receipt file.
+/// `envelope` gives the other fields; the two event IDs are its own and its own with `:settled`.
+pub(crate) async fn finish_run(
+    node: &str,
+    envelope: &orbit_proto::conn::Observation,
+    run: &str,
+    receipt: orbit_proto::conn::ReceiptFile,
+) {
+    use orbit_proto::conn::{Event, Observation};
+    let finished = Observation {
+        event: Event::TurnFinished { run_id: run.into() },
+        ..envelope.clone()
+    };
+    crate::conn_relay::observed(node, &finished).await.unwrap();
+    settle_run(node, envelope, run, run, receipt).await;
+}
+
+/// The node's settle for `thread` with `result` as Conn's result run, carrying `run`'s receipt
+/// file. Its event ID is `envelope`'s with `:settled`.
+pub(crate) async fn settle_run(
+    node: &str,
+    envelope: &orbit_proto::conn::Observation,
+    run: &str,
+    result: &str,
+    receipt: orbit_proto::conn::ReceiptFile,
+) {
+    use orbit_proto::conn::{Event, Observation, RunReceipt};
+    let settled = Observation {
+        event_id: format!("{}:settled", envelope.event_id),
+        event: Event::WorkSettled {
+            run_id: result.into(),
+            receipts: vec![RunReceipt {
+                run_id: run.into(),
+                receipt,
+            }],
+        },
+        ..envelope.clone()
+    };
+    crate::conn_relay::observed(node, &settled).await.unwrap();
+}
+
 /// A test application whose node.add gives up at once.
 fn zero_timeout() -> Application {
     crate::app::testing_with(|s| s.node_add_timeout = TimeDelta::zero())

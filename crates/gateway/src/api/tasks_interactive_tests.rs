@@ -257,6 +257,29 @@ async fn observe(instance_id: u64, event_id: &str, thread_id: &str, event: Event
         .unwrap();
 }
 
+/// `run` ends on `thread_id` with `receipt`: `turn_finished`, then `work_settled`.
+async fn finish(
+    instance_id: u64,
+    event_id: &str,
+    thread_id: &str,
+    run: String,
+    receipt: ReceiptFile,
+) {
+    let envelope = Observation {
+        instance_id,
+        event_id: event_id.into(),
+        thread_id: thread_id.into(),
+        project_id: "proj-ws".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event: Event::TurnFinished {
+            run_id: run.clone(),
+        },
+    };
+    crate::api::tests::finish_run(MAC, &envelope, &run, receipt).await;
+}
+
 async fn interactive_todo(s: &TestState, project: i64, extra: Value) -> Value {
     let mut body = json!({
         "project_id": project,
@@ -561,14 +584,12 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
         );
 
         // 5. Turn 1 finishes with delivery receipt COMMIT_1 -> enters `idle`; NO check, NO reviewer, NO cleanup!
-        observe(
+        finish(
             instance_id as u64,
             "ev-t1-done",
             "thread-1",
-            Event::TurnFinished {
-                run_id: run_1,
-                receipt: delivery_receipt(COMMIT_1),
-            },
+            run_1,
+            delivery_receipt(COMMIT_1),
         )
         .await;
         let idle_1 = show(&s, &json!(task_id)).await;
@@ -674,14 +695,12 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
 
         // 8. Turn 2 ends without a delivery receipt -> idle, candidate null, Finish refused `tasks.candidate_missing`.
         let run_2 = op2_result["run_id"].as_str().unwrap().to_owned();
-        observe(
+        finish(
             instance_id as u64,
             "ev-t2-done",
             "thread-1",
-            Event::TurnFinished {
-                run_id: run_2,
-                receipt: ReceiptFile::Missing,
-            },
+            run_2,
+            ReceiptFile::Missing,
         )
         .await;
         let idle_2 = show(&s, &json!(task_id)).await;
@@ -726,14 +745,12 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
             .as_str()
             .unwrap()
             .to_owned();
-        observe(
+        finish(
             instance_id as u64,
             "ev-t3-done",
             "thread-1",
-            Event::TurnFinished {
-                run_id: run_3,
-                receipt: delivery_receipt(COMMIT_2),
-            },
+            run_3,
+            delivery_receipt(COMMIT_2),
         )
         .await;
         let idle_3 = show(&s, &json!(task_id)).await;
@@ -820,14 +837,12 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
             .unwrap()
             .1
             .clone();
-        observe(
+        finish(
             instance_id as u64,
             "ev-rev-ok",
             "thread-2",
-            Event::TurnFinished {
-                run_id: reviewer_run,
-                receipt: approval_receipt(COMMIT_2),
-            },
+            reviewer_run,
+            approval_receipt(COMMIT_2),
         )
         .await;
         let approved = show(&s, &json!(task_id)).await;
@@ -867,14 +882,12 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
         assert!(!is_err, "{auto_start}");
         lifecycle_done(&app, &auto_start["operation"], "tasks.provision").await;
         let (auto_thread, auto_run, _) = conn_state.sends.lock().unwrap().last().unwrap().clone();
-        observe(
+        finish(
             auto_instance as u64,
             "ev-auto-done",
             &auto_thread,
-            Event::TurnFinished {
-                run_id: auto_run,
-                receipt: delivery_receipt(COMMIT_1),
-            },
+            auto_run,
+            delivery_receipt(COMMIT_1),
         )
         .await;
         let auto_check = last_check().await;
@@ -1242,24 +1255,20 @@ async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early
         assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
 
         // 3. Before retry: an unrelated thread emits a completion AND `thread-1` completes `run_1` with COMMIT_1!
-        observe(
+        finish(
             instance_id as u64,
             "ev-unrelated-thread",
             "thread-unrelated",
-            Event::TurnFinished {
-                run_id: "run-unrelated".into(),
-                receipt: ReceiptFile::Missing,
-            },
+            "run-unrelated".into(),
+            ReceiptFile::Missing,
         )
         .await;
-        observe(
+        finish(
             instance_id as u64,
             "ev-t1-early-done",
             "thread-1",
-            Event::TurnFinished {
-                run_id: run_1.clone(),
-                receipt: delivery_receipt(COMMIT_1),
-            },
+            run_1.clone(),
+            delivery_receipt(COMMIT_1),
         )
         .await;
 
@@ -1388,14 +1397,12 @@ async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early
         );
 
         // 8. Before retry: stale Turn 1 event is ignored; early question for `run_2` buffers across restart!
-        observe(
+        finish(
             instance_id as u64,
             "ev-stale-run1",
             "thread-1",
-            Event::TurnFinished {
-                run_id: run_1.clone(),
-                receipt: ReceiptFile::Missing,
-            },
+            run_1.clone(),
+            ReceiptFile::Missing,
         )
         .await;
         observe(
@@ -1456,14 +1463,12 @@ async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early
             },
         )
         .await;
-        observe(
+        finish(
             instance_id as u64,
             "ev-t2-done",
             "thread-1",
-            Event::TurnFinished {
-                run_id: run_2.clone(),
-                receipt: delivery_receipt(COMMIT_2),
-            },
+            run_2.clone(),
+            delivery_receipt(COMMIT_2),
         )
         .await;
         let idle_2 = show(&s, &json!(task_id)).await;
@@ -1543,14 +1548,12 @@ async fn interactive_mac_task_lost_ack_first_and_followup_reconciles_dedup_early
             .as_str()
             .unwrap()
             .to_owned();
-        observe(
+        finish(
             instance_id as u64,
             "ev-t4-done",
             "thread-1",
-            Event::TurnFinished {
-                run_id: run_4,
-                receipt: delivery_receipt(COMMIT_2),
-            },
+            run_4,
+            delivery_receipt(COMMIT_2),
         )
         .await;
         assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
@@ -1624,14 +1627,12 @@ async fn automated_task_lost_ack_with_early_completion_replays_into_checking_aft
         let run_1 = conn_state.sends.lock().unwrap()[0].1.clone();
 
         // Early TurnFinished arrives while Turn::Pending (before ack) and across simulated restart.
-        observe(
+        finish(
             instance_id as u64,
             "ev-auto-early-done",
             "thread-1",
-            Event::TurnFinished {
-                run_id: run_1,
-                receipt: delivery_receipt(COMMIT_1),
-            },
+            run_1,
+            delivery_receipt(COMMIT_1),
         )
         .await;
         crate::extensions::reconcile_runtime("tasks").await;
