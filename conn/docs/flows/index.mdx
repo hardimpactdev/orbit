@@ -11,6 +11,9 @@ Click any step inside a diagram to inspect its exact payload, invariants, and fa
   <Card title="Thread Creation & Turn Lifecycle" icon="message-square" href="/flows/thread-lifecycle">
     `orchestration.dispatchCommand` → SQLite event store → provider streaming → `FromClient::Ack` → async `thread_push_outbox`.
   </Card>
+  <Card title="Live Streaming & vNext Fast Lane" icon="zap" href="/flows/live-streaming-and-vnext">
+    0 ms local `outbox.sqlite3` → `WorkspaceDirtyTracker` → `WarmPool` → `LivePreviewHub` deltas → incremental `syntect` → Track 2 binary/QUIC transport.
+  </Card>
   <Card title="Start a Thread on an Orbit Project" icon="rocket" href="/flows/orbit-project-thread">
     Preflight checks → branch search → ZFS/Btrfs container clone → held session handoff → `/ws` on `/srv/workspace`.
   </Card>

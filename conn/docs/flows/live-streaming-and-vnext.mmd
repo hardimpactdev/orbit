@@ -1,0 +1,51 @@
+sequenceDiagram
+  %% kind: thread.live_streaming
+  %% status: reviewed
+  autonumber
+  %% lane Client icon=desktop pill=client tone=gray
+  %% lane Outbox icon=database pill=local-db tone=green
+  %% lane Server icon=server pill=ws-quic tone=blue
+  %% lane Hub icon=zap pill=ram-hub tone=amber
+  %% lane Provider icon=terminal pill=cli-sdk tone=purple
+  participant Client as Desktop / iOS<br/>conn-app · conn-ffi
+  participant Outbox as Local Outbox<br/>outbox.sqlite3
+  participant Server as Conn Server<br/>conn-server · conn-engine
+  participant Hub as LivePreviewHub<br/>In-Memory Fast Lane
+  participant Provider as Official CLI / SDK<br/>WarmPool · Delta Pipe · UDS
+  Client->>Outbox: Persist outbound message<br/>0 ms optimistic render
+  %%> Local durability first:
+  %%> - Writes the user message to isolated `outbox.sqlite3` (`FULL` sync) before clearing the composer
+  %%> - Desktop GPUI renders the user bubble (and `launch_draft` timeline on new threads) in 0 ms without waiting for the network
+  Outbox->>Server: Dispatch turn command<br/>TCP_NODELAY · WS v2/v3 or QUIC Stream 0
+  %%> Transport priority:
+  %%> - Track 1 uses `TCP_NODELAY` WebSocket (`orchestrationProtocol=2`)
+  %%> - Track 2 upgrades to `conn-proto` (`postcard` + LZ4) over binary WS v3 or QUIC Stream 0 (Urgent) so bulk traffic never delays Send/Stop
+  Server->>Server: Dirty watcher & baseline check<br/>0.15 ms clean fast-path
+  %%> WorkspaceDirtyTracker (M1.2):
+  %%> - Checks OS `FSEvents`/`inotify` dirty bit + synchronous `.git/HEAD` fingerprint
+  %%> - Clean workspaces skip pre-turn `git` subprocesses completely (0.15 ms vs 22.35 ms)
+  Server->>Provider: Adopt WarmPool CLI & send prompt<br/>Claude SDK · Codex · ACP
+  %%> Strict vendor compliance (M1.1):
+  %%> - Adopts the presence-warmed `sdk-host` or lazy ACP process (0 standby CLIs when no client is connected)
+  %%> - Never bypasses official provider binaries (`@anthropic-ai/claude-agent-sdk`, `codex app-server`, `agy acp`, `grok`)
+  loop Streaming tokens & MCP tool calls
+    Provider-->>Server: Compact delta or UDS MCP call<br/>t:"d" pipe · multiplexed UDS
+    %%> Low-overhead internal IPC (M1.3 + M1.4):
+    %%> - Claude `sdk-host` emits compact root text/thinking deltas (~62 B vs 307 B, 19.7x faster decode); Linux scoped CLIs track stragglers via `cgroup.procs`
+    %%> - ACP agents call Conn tools over one persistent `0600` multiplexed UDS (`acp-mcp-bridge`) with zero head-of-line blocking
+    Server->>Hub: Update ephemeral preview<br/>before paragraph buffering
+    %%> Bounded in-memory hub:
+    %%> - Caps RAM at 16 threads, 8 items/thread, 256 KiB/item, 1 MiB total
+    %%> - Flushes first chunk immediately (0 ms after idle) and coalesces bursts at 16 ms
+    Hub-->>Client: Push UTF-8 offset delta<br/>livePreview · QUIC Stream 1
+    %%> Zero-alloc rendering (M1.5 + M0.1):
+    %%> - `ThreadState::displayed_entries()` overlays live previews ahead of durable rows on GPUI and iOS
+    %%> - `conn-markdown` highlights only appended code-fence lines via cached `syntect` `ParseState` (0.12 ms on 500-line fences)
+    %%> - Upward scroll stays pinned away without triggering `engine.seek` or `FollowMode::Tail` snap-back
+  end
+  Provider-->>Server: Turn settled<br/>final item · checkpoint
+  %%> Durable settlement:
+  %%> - Server commits the authoritative final turn to SQLite (Track 2B: immutable `postcard`+LZ4 turn blob) and retires the `LivePreviewHub` slot
+  Server-->>Client: Deliver settled turn<br/>clear preview · reconcile outbox
+  %%> Seamless handoff:
+  %%> - Client drops the ephemeral overlay and optimistic outbox entry atomically once the durable turn arrives, guaranteeing byte-identical parity with legacy clients
