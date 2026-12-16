@@ -1094,7 +1094,9 @@ function selfHostedMacRunsOn(flagVar, runnerLabel) {
  * the official `orbit-nckrtl[bot]` GitHub App user ID 331678173, human pushes to `main`, or
  * verified `github-merge-queue[bot]` (user ID 118344674) pushes to `main`, falling back to
  * `xcode-27` otherwise. Never treated as GitHub-hosted: `hostedRunsOn` stays false and
- * `selfHostedJobs` still reports them.
+ * `selfHostedJobs` still reports them. Each job also runs a guarded `Reset self-hosted workspace`
+ * step from `runner.temp` before `actions/checkout` when `runner.environment != 'github-hosted'`
+ * so persistent self-hosted runners never carry over `.git` sparse-checkout state across jobs.
  */
 export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
   Object.freeze({

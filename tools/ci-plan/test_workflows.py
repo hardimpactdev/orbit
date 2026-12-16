@@ -1609,6 +1609,125 @@ class WorkflowTests(unittest.TestCase):
             for p in fixtures:
                 p.unlink(missing_ok=True) if (p.is_symlink() or p.is_file()) else shutil.rmtree(p, ignore_errors=True)
 
+    def test_self_hosted_mac_jobs_reset_workspace_before_checkout(self):
+        """Every self-hosted macOS CI/build job empties $GITHUB_WORKSPACE (including .git) from
+        runner.temp before actions/checkout so persistent runners never leak sparse-checkout or
+        stale workspace state across jobs."""
+        scripts = {}
+        for wf_name, job_name in REVIEWED_SELF_HOSTED_RUNS_ON:
+            steps = load(wf_name)["jobs"][job_name]["steps"]
+            reset_idx = next(
+                (i for i, s in enumerate(steps) if s.get("name") == "Reset self-hosted workspace"),
+                None,
+            )
+            checkout_idx = next(
+                (i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/checkout@")),
+                None,
+            )
+            with self.subTest(workflow=wf_name, job=job_name):
+                self.assertIsNotNone(reset_idx, "missing Reset self-hosted workspace step")
+                self.assertIsNotNone(checkout_idx, "missing actions/checkout step")
+                self.assertLess(reset_idx, checkout_idx)
+                step = steps[reset_idx]
+                self.assertEqual(step.get("if"), "runner.environment != 'github-hosted'")
+                self.assertEqual(step.get("working-directory"), "${{ runner.temp }}")
+                for runner_env, expect in (("self-hosted", True), ("", True), ("github-hosted", False)):
+                    self.assertEqual(
+                        bool(eval_github_expression(step["if"], {"runner.environment": runner_env})),
+                        expect,
+                        runner_env,
+                    )
+                scripts[(wf_name, job_name)] = step["run"]
+
+        # All seven jobs share the exact same reset script.
+        self.assertEqual(len(set(scripts.values())), 1)
+        reset_script = next(iter(scripts.values()))
+
+        # Execute the real reset script against a simulated broken sparse-checkout workspace.
+        with tempfile.TemporaryDirectory() as sandbox:
+            root = Path(sandbox)
+            runner_temp = root / "runner/_work/_temp"
+            runner_ws = root / "runner/_work/orbit"
+            ws = runner_ws / "orbit"
+            outside = root / "outside-sentinel"
+            runner_temp.mkdir(parents=True)
+            ws.mkdir(parents=True)
+            outside.mkdir()
+            (outside / "keep.txt").write_text("do-not-delete")
+
+            # Populate sparse git repo state, dotfiles, read-only subdir, and symlink to outside.
+            subprocess.run(["git", "-C", str(ws), "init", "-q", "-b", "main"], check=True)
+            subprocess.run(["git", "-C", str(ws), "config", "core.sparseCheckout", "true"], check=True)
+            (ws / ".git/info/sparse-checkout").write_text("/conn/apps/server/\n")
+            (ws / ".git/config.worktree").write_text("[core]\n\tsparseCheckout = false\n")
+            (ws / ".env.stale").write_text("stale")
+            (ws / "tracked.txt").write_text("stale")
+            ro_dir = ws / "readonly-dir"
+            ro_dir.mkdir()
+            (ro_dir / "nested.txt").write_text("ro")
+            ro_dir.chmod(0o500)
+            (ws / "link-to-outside").symlink_to(outside)
+
+            base_env = {
+                "PATH": "/usr/bin:/bin",
+                "GITHUB_WORKSPACE": str(ws),
+                "RUNNER_WORKSPACE": str(runner_ws),
+                "RUNNER_TEMP": str(runner_temp),
+            }
+            res = subprocess.run(["bash", "-c", reset_script], cwd=runner_temp, env=base_env,
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
+            self.assertTrue(ws.is_dir())
+            self.assertEqual(os.listdir(ws), [])
+            self.assertTrue((outside / "keep.txt").is_file())
+
+            # Idempotent on an already-empty workspace.
+            res2 = subprocess.run(["bash", "-c", reset_script], cwd=runner_temp, env=base_env,
+                                  capture_output=True, text=True)
+            self.assertEqual(res2.returncode, 0, (res2.stdout, res2.stderr))
+
+            # Unsafe targets must all fail closed without deleting outside files.
+            sym_ws = runner_ws / "sym-orbit"
+            sym_ws.symlink_to(outside)
+            sym_rw = root / "runner/_work/sym-rw"
+            sym_rw.symlink_to(runner_ws)
+            file_ws = runner_ws / "not-a-dir"
+            file_ws.write_text("file")
+            other_ws = root / "runner/_work/other/other"
+            other_ws.mkdir(parents=True)
+            (other_ws / "keep.txt").write_text("other")
+            temp_sub = runner_temp / "sub"
+            temp_sub.mkdir()
+            (temp_sub / "keep.txt").write_text("temp")
+
+            bad_cases = [
+                ("empty workspace", {"GITHUB_WORKSPACE": ""}),
+                ("root slash", {"GITHUB_WORKSPACE": "/"}),
+                ("outside _work", {"GITHUB_WORKSPACE": str(outside), "RUNNER_WORKSPACE": ""}),
+                ("_work itself", {"GITHUB_WORKSPACE": str(root / "runner/_work"), "RUNNER_WORKSPACE": ""}),
+                ("_work/<repo> only", {"GITHUB_WORKSPACE": str(runner_ws), "RUNNER_WORKSPACE": ""}),
+                ("_work/_temp", {"GITHUB_WORKSPACE": str(runner_temp), "RUNNER_WORKSPACE": ""}),
+                ("_work/_temp/sub", {"GITHUB_WORKSPACE": str(temp_sub), "RUNNER_WORKSPACE": ""}),
+                ("parent traversal", {"GITHUB_WORKSPACE": f"{runner_ws}/orbit/../../outside-sentinel"}),
+                ("symlink workspace", {"GITHUB_WORKSPACE": str(sym_ws)}),
+                ("file workspace", {"GITHUB_WORKSPACE": str(file_ws)}),
+                ("outside RUNNER_WORKSPACE", {"GITHUB_WORKSPACE": str(other_ws), "RUNNER_WORKSPACE": str(runner_ws)}),
+                ("symlink RUNNER_WORKSPACE", {"GITHUB_WORKSPACE": str(ws), "RUNNER_WORKSPACE": str(sym_rw)}),
+            ]
+            for label, overrides in bad_cases:
+                with self.subTest(unsafe=label):
+                    proc = subprocess.run(
+                        ["bash", "-c", reset_script],
+                        cwd=runner_temp,
+                        env=base_env | overrides,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, (label, proc.stdout, proc.stderr))
+            self.assertTrue((outside / "keep.txt").is_file())
+            self.assertTrue((other_ws / "keep.txt").is_file())
+            self.assertTrue((temp_sub / "keep.txt").is_file())
+
     def test_apple_jobs_run_on_macos_27_and_target_27(self):
         """Only the latest Apple releases: every GitHub-hosted Apple job runs on xcode-27 (GitHub's GA
         macOS 27 arm64 image) — with the seven reviewed self-hosted macOS CI jobs opting into
