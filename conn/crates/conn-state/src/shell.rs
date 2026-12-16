@@ -659,13 +659,11 @@ impl ShellState {
                 match updated.location {
                     ThreadLocation::Active => {
                         self.archived_threads.retain(|t| t.id != thread_id);
-                        upsert_thread(&mut self.threads, updated.thread);
-                        sort_threads(&mut self.threads);
+                        upsert_sorted_thread(&mut self.threads, updated.thread);
                     }
                     ThreadLocation::Archive => {
                         self.threads.retain(|t| t.id != thread_id);
-                        upsert_thread(&mut self.archived_threads, updated.thread);
-                        sort_threads(&mut self.archived_threads);
+                        upsert_sorted_thread(&mut self.archived_threads, updated.thread);
                     }
                 }
                 if moves {
@@ -1712,11 +1710,22 @@ fn upsert_project(projects: &mut Vec<ProjectShell>, mut project: ProjectShell) {
     }
 }
 
-fn upsert_thread(threads: &mut Vec<ThreadShell>, thread: ThreadShell) {
-    if let Some(existing) = threads.iter_mut().find(|t| t.id == thread.id) {
-        *existing = thread;
+fn upsert_sorted_thread(threads: &mut Vec<ThreadShell>, thread: ThreadShell) {
+    if let Some(mut idx) = threads.iter().position(|t| t.id == thread.id) {
+        threads[idx] = thread;
+        while idx > 0 && compare_threads(&threads[idx - 1], &threads[idx]) == Ordering::Greater {
+            threads.swap(idx - 1, idx);
+            idx -= 1;
+        }
+        while idx + 1 < threads.len()
+            && compare_threads(&threads[idx], &threads[idx + 1]) == Ordering::Greater
+        {
+            threads.swap(idx, idx + 1);
+            idx += 1;
+        }
     } else {
-        threads.push(thread);
+        let pos = threads.partition_point(|t| compare_threads(t, &thread) == Ordering::Less);
+        threads.insert(pos, thread);
     }
 }
 
