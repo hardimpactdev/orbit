@@ -54,7 +54,7 @@ The core agent Tool accepts either install or update after a failed attempt.
 
 ### Updating the agent
 
-The agent cannot replace itself while it answers, so the update takes two steps. The agent builds the next version folder and answers with `status: "swapping"` and an `install_id`. A transient unit then flips `current` to the new version and cycles the agent, which must publish a heartbeat within 30 seconds and stay active 5 seconds more. Otherwise the swap flips back. [The agent Tool](/concepts/tools#the-agent-tool) has the full steps.
+The agent cannot replace itself while it answers, so the update takes two steps. The agent builds the next version folder and answers with `status: "swapping"` and an `install_id`. On Linux, a transient systemd unit flips `current` to the new version and cycles the agent; on macOS, a one-shot LaunchDaemon verifies the Developer ID Application signature, atomically stages `/opt/orbit-agent/live/bin/orbit-agent` with `current -> live`, and restarts the agent on a fresh PID. The new agent must publish a matching heartbeat within 30 seconds and stay active 5 seconds more; otherwise the swap restores the previous layout (`live` or versioned folder). [The agent Tool](/concepts/tools#the-agent-tool) has the full steps.
 
 The Gateway waits up to 80 seconds for the heartbeat that reports this swap. The update succeeds when the heartbeat reports `installed`, the desired runtime version, and the binary digest. When the swap rolls back, the Tool keeps the requested pin and reports the previous running version.
 
@@ -103,4 +103,7 @@ The Operation fails with the codes of [`tool:install`](/api/tool/install#error-c
 | `tool.agent_runtime_drift` | The agent reports an unexpected runtime version or binary digest. |
 | `tool.agent_version_conflict` | The desired version already runs with another digest. Pin a new version. |
 | `tool.agent_runtime_read_only` | The agent folder is a read-only mount; update the host that owns it. |
+| `tool.agent_signature_invalid` | On macOS, the candidate `orbit-agent` binary failed strict Developer ID Application signature verification before staging or activation. |
+| `tool.agent_replace_failed` | Staging or activating the agent binary or `live` directory failed; the previous layout is restored when possible. |
+| `tool.agent_migration_pending` | On macOS, a non-agent Tool update was deferred while `orbit-agent` awaits fixed-path activation in `/opt/orbit-agent/live/bin/orbit-agent`. |
 | `tool.agent_update_busy` | A swap already runs on this node. |

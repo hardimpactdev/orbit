@@ -44,8 +44,11 @@ pub struct MacContext {
     pub primary_user: Option<String>,
     pub started_at: DateTime<Utc>,
     pub sync: Arc<MacSync>,
-    /// The agent Tool's version: the `/opt/orbit-agent/<version>` folder this agent runs from.
+    /// The agent Tool's version: the active version under `/opt/orbit-agent` (`live` or legacy).
     pub runtime_version: Option<String>,
+    /// True only while running from a transient legacy `/opt/orbit-agent/<version>/bin/orbit-agent`
+    /// path awaiting second-step fixed-path activation into `/opt/orbit-agent/live/bin/orbit-agent`.
+    pub awaiting_fixed_path: bool,
     /// The private routes that publish the clones' Conn Servers on the node's Orbit address.
     pub(crate) routes: Arc<vmpal::Routes>,
     /// Host-wide native macOS CI Scale Set runner (disabled by default; explicit opt-in on `nick` only).
@@ -62,7 +65,11 @@ impl MacContext {
 impl MacContext {
     pub fn build_node_state(&self) -> NodeState {
         let user = self.primary_user.as_deref();
-        let scan = host::scan_all_tools(user, host::ScanMode::LocalOnly).unwrap_or_default();
+        let scan = if self.awaiting_fixed_path {
+            host::FullToolScan::default()
+        } else {
+            host::scan_all_tools(user, host::ScanMode::LocalOnly).unwrap_or_default()
+        };
         let mut tools: BTreeMap<String, BTreeMap<String, String>> = scan
             .observed_managers
             .into_iter()
@@ -157,6 +164,12 @@ impl rpc::Handler for MacRpcHandler {
     }
 
     fn tool_scan(&self, _: rpc::ToolScan) -> Result<ToolScanReply, String> {
+        if self.ctx.awaiting_fixed_path {
+            return Err(
+                "tool.agent_migration_pending: macOS tool scan is deferred until orbit-agent runs from /opt/orbit-agent/live/bin/orbit-agent"
+                    .into(),
+            );
+        }
         let user = self.ctx.primary_user.as_deref();
         let brew = host::scan_brew_tools(user, host::ScanMode::LocalOnly)
             .map_err(|err| format!("tool.scan_failed: {err}"))?;
@@ -605,10 +618,22 @@ fn dispatch_order_with(
             ),
         },
         action::TOOL_REMOVE => match serde_json::from_value::<ToolOrderParams>(params.clone()) {
-            Ok(p) => match remove_tool(ctx.primary_user.as_deref(), &p) {
-                Ok(out) => ActionResult::success(run_id, out),
-                Err(err) => ActionResult::failure(run_id, err),
-            },
+            Ok(p) => {
+                if p.manager != agent_install::MANAGER && ctx.awaiting_fixed_path {
+                    ActionResult::failure(
+                        run_id,
+                        ActionError::coded(
+                            "tool.agent_migration_pending",
+                            "non-agent macOS tool writes are deferred until orbit-agent runs from /opt/orbit-agent/live/bin/orbit-agent",
+                        ),
+                    )
+                } else {
+                    match remove_tool(ctx.primary_user.as_deref(), &p) {
+                        Ok(out) => ActionResult::success(run_id, out),
+                        Err(err) => ActionResult::failure(run_id, err),
+                    }
+                }
+            }
             Err(err) => ActionResult::failure(
                 run_id,
                 ActionError::coded("validation.failed", format!("invalid tool params: {err}")),
@@ -665,7 +690,14 @@ fn dispatch_order_with(
         },
         action::METRICS_EXPORTER_CONVERGE | action::METRICS_EXPORTER_REMOVE => {
             let result = if kind == action::METRICS_EXPORTER_CONVERGE {
-                metrics::converge(ctx, params)
+                if ctx.awaiting_fixed_path {
+                    Err(ActionError::coded(
+                        "tool.agent_migration_pending",
+                        "metrics exporter converge is deferred until orbit-agent runs from /opt/orbit-agent/live/bin/orbit-agent",
+                    ))
+                } else {
+                    metrics::converge(ctx, params)
+                }
             } else {
                 metrics::remove(params)
             };
@@ -803,6 +835,11 @@ fn dispatch_order_with(
 fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Value, ActionError> {
     if p.manager == agent_install::MANAGER {
         agent_write(ctx, p)
+    } else if ctx.awaiting_fixed_path {
+        Err(ActionError::coded(
+            "tool.agent_migration_pending",
+            "non-agent macOS tool writes are deferred until orbit-agent runs from /opt/orbit-agent/live/bin/orbit-agent",
+        ))
     } else {
         apply_tool_write(ctx.primary_user.as_deref(), p, update)
     }
@@ -1304,7 +1341,7 @@ impl OrderHandler for MacOrderHandler {
             return;
         }
         if fresh {
-            if is_tool_mutation(&order.kind) {
+            if is_tool_mutation(&order.kind) && !self.ctx.awaiting_fixed_path {
                 let sync = Arc::clone(&self.ctx.sync);
                 let primary_user = self.ctx.primary_user.clone();
                 let _ = tokio::task::spawn_blocking(move || {
@@ -1405,6 +1442,7 @@ mod tests {
             primary_user: None,
             started_at: Utc::now(),
             runtime_version: None,
+            awaiting_fixed_path: false,
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             scaleset,
         }
@@ -1614,6 +1652,85 @@ mod tests {
         assert_eq!(tools[2]["error_code"], "tool.invalid");
     }
 
+    #[test]
+    fn transient_legacy_path_defers_brew_observation_and_writes() {
+        let mut c = ctx();
+        c.runtime_version = Some("S1".into());
+        c.awaiting_fixed_path = true;
+
+        // NodeState reports the agent Tool version without invoking brew scans.
+        let state = c.build_node_state();
+        assert_eq!(
+            state
+                .tools
+                .get(agent_install::MANAGER)
+                .and_then(|pkgs| pkgs.get(agent_install::PACKAGE))
+                .map(String::as_str),
+            Some("S1")
+        );
+        assert!(!state.tools.contains_key("brew"));
+        assert!(!state.tools.contains_key("brew-cask"));
+
+        // Non-agent tool writes and removals are deferred while awaiting fixed-path activation.
+        let write_err = tool_write(
+            &c,
+            &params(json!({"manager": "brew", "package": "jq"})),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(write_err.code(), "tool.agent_migration_pending");
+
+        let remove = dispatch_order(
+            &c,
+            action::TOOL_REMOVE,
+            &json!({"manager": "brew", "package": "jq"}),
+        );
+        assert!(!remove.ok);
+        assert!(
+            remove
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("tool.agent_migration_pending:")
+        );
+    }
+
+    #[test]
+    fn transient_legacy_path_defers_metrics_exporter_converge_but_keeps_remove() {
+        let mut c = ctx();
+        c.runtime_version = Some("S1".into());
+        c.awaiting_fixed_path = true;
+
+        let converge = dispatch_order(&c, action::METRICS_EXPORTER_CONVERGE, &json!({}));
+        assert!(!converge.ok);
+        assert!(
+            converge
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("tool.agent_migration_pending:"),
+            "unexpected error: {:?}",
+            converge.error
+        );
+
+        // Removal still reaches `metrics::remove` without hitting the migration deferral guard.
+        let remove = dispatch_order(
+            &c,
+            action::METRICS_EXPORTER_REMOVE,
+            &json!({"unexpected": true}),
+        );
+        assert!(!remove.ok);
+        assert!(
+            remove
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("validation.failed:"),
+            "removal should reach metrics::remove validation, got {:?}",
+            remove.error
+        );
+    }
+
     /// A swap whose receipt was never stored is abandoned: its plan file goes and the record says why.
     #[test]
     fn an_unstarted_swap_is_abandoned_when_dropped() {
@@ -1626,6 +1743,11 @@ mod tests {
             previous: "v1".into(),
             unit: node.unit.clone(),
             state: node.state.clone(),
+            target_mode: agent_install::runtime::ActivationMode::FixedLive,
+            previous_mode: agent_install::runtime::ActivationMode::FixedLive,
+            target_binary_sha256: None,
+            previous_binary_sha256: None,
+            recovery_version: None,
         };
         let plan_file = agent_install::plan_path(&node.state, plan.id);
         agent_install::write_json(&plan_file, &plan).unwrap();

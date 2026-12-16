@@ -1293,8 +1293,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("rustup show active-toolchain", rust_step["run"])
         self.assertIn('rustc ${expected} ', rust_step["run"])
 
-        # Both locked commands are present and nonzero macos:: passing tests are enforced.
+        # Locked check and both macOS unit-test steps enforce nonzero passing tests.
         self.assertTrue(any(s.get("run") == "cargo check --locked --package orbit-agent" for s in steps))
+        install_step = by_name["macOS agent installer unit tests"]
+        self.assertIn("cargo test --locked --package orbit-agent-tools agent_install::", install_step["run"])
+        self.assertIn("(( passed > 0 ))", install_step["run"])
+        self.assertIsNotNone(re.search(r"passed=\"\$\((awk .*?)\)\"", install_step["run"]))
         test_step = by_name["macOS security unit tests"]
         self.assertIn("cargo test --locked --package orbit-agent --bin orbit-agent macos::", test_step["run"])
         self.assertIn("(( passed > 0 ))", test_step["run"])

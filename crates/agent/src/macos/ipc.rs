@@ -55,6 +55,8 @@ pub struct IpcState {
     pub activity: Mutex<Vec<ActivityEntry>>,
     pub wireguard: WireGuardManager,
     pub enroll_tx: watch::Sender<Option<SavedConfig>>,
+    /// True while running from a transient legacy version path awaiting fixed-path activation.
+    pub awaiting_fixed_path: bool,
 }
 
 impl IpcState {
@@ -441,7 +443,7 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
         "tools.scan" | "tools.check_updates" => {
             let manual = req.method == "tools.check_updates"
                 || req.params["manual"].as_bool().unwrap_or(false);
-            if !manual {
+            if !manual || state.awaiting_fixed_path {
                 let snap = state.sync.snapshot();
                 return Ok(json!({
                     "tools": snap.tools,
@@ -479,6 +481,12 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
             }))
         }
         "tools.upgrade" => {
+            if state.awaiting_fixed_path {
+                return Err(
+                    "orbit-agent fixed-path activation is pending; finish agent update before running tool upgrades"
+                        .into(),
+                );
+            }
             let names: Vec<String> = req.params["names"]
                 .as_array()
                 .map(|arr| {
@@ -523,6 +531,12 @@ async fn handle_inner(state: Arc<IpcState>, req: IpcRequest) -> Result<Value, St
             Ok(json!({ "upgraded": upgraded, "output": out.trim() }))
         }
         "process.start" | "process.stop" | "process.restart" => {
+            if state.awaiting_fixed_path {
+                return Err(
+                    "orbit-agent fixed-path activation is pending; finish agent update before controlling Homebrew services"
+                        .into(),
+                );
+            }
             let verb = req
                 .method
                 .strip_prefix("process.")
@@ -683,6 +697,7 @@ mod tests {
             activity: Mutex::new(Vec::new()),
             wireguard,
             enroll_tx,
+            awaiting_fixed_path: false,
         })
     }
 

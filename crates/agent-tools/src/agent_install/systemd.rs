@@ -41,6 +41,9 @@ pub(super) fn own_exe() -> io::Result<PathBuf> {
     std::fs::read_link("/proc/self/exe")
 }
 
+/// Linux activates versions by flipping `<root>/current -> <version>`.
+pub(super) const ACTIVATION_MODE: runtime::ActivationMode = runtime::ActivationMode::Versioned;
+
 /// Linux checks the tarball's digest only.
 pub(super) fn verify_binary(_binary: &Path) -> Result<(), ToolError> {
     Ok(())
