@@ -12,6 +12,7 @@ const targets = ['docs'];
 const modules = [
   'icons',
   'parser',
+  'arrows',
   'renderer',
   'panel',
   'flowchart-shapes',

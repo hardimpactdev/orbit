@@ -76,8 +76,9 @@ test('every supported arrow draws one step', () => {
   assert.equal(count(svg, '<g class="step"'), 6);
   assert.equal(count(svg, 'class="edge"'), 3);
   assert.equal(count(svg, 'class="edge ret"'), 3);
-  assert.equal(count(svg, 'class="x"'), 2);
-  assert.equal(count(svg, 'class="open"'), 2);
+  assert.equal(count(svg, 'class="fc-head-arrow"'), 2);
+  assert.equal(count(svg, 'class="fc-head-cross"'), 2);
+  assert.equal(count(svg, 'class="fc-head-open"'), 2);
   for (const label of ['call', 'reply', 'failed call', 'failed reply', 'async', 'async reply']) {
     assert.ok(svg.includes(`>${label}</text>`), label);
   }
@@ -90,7 +91,8 @@ test('an async arrow has an open head and keeps its number', () => {
   A-->>N: Publish receipt
 `);
   assert.equal(count(svg, '<g class="step"'), 4);
-  assert.equal(count(svg, 'class="open"'), 2);
+  assert.equal(count(svg, 'class="fc-head-arrow"'), 2);
+  assert.equal(count(svg, 'class="fc-head-open"'), 2);
   assert.ok(svg.includes('>Progress per phase</text>'));
   assert.ok(svg.includes('>orbit.agent.{node}.progress</text>'));
   // The receipt is step 4: the two progress steps before it were counted.

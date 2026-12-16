@@ -5,7 +5,26 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { checkTargets } from '../build.mjs';
+import {
+  CIRCLE_HEAD_OUTER_RADIUS,
+  CROSS_HEAD_HALF,
+  CROSS_HEAD_STROKE_WIDTH,
+  DEFAULT_ARROWHEAD_RADIUS,
+  DEFAULT_ARROWHEAD_SIDE,
+  OPEN_HEAD_STROKE_WIDTH,
+  buildCrossHeadPath,
+  buildOpenArrowheadPath,
+  buildRoundedArrowheadPath,
+  circleHeadCenter,
+  fmtArrow,
+} from '../src/arrows.ts';
+import { layoutFlowchart } from '../src/flowchart-layout.ts';
+import { parseFlowchart } from '../src/flowchart-parser.ts';
+import { renderFlowchartSvg } from '../src/flowchart-renderer.ts';
 import { renderSequenceDiagramSvg } from '../src/index.ts';
+import { layoutStateDiagram } from '../src/state-layout.ts';
+import { parseStateDiagram } from '../src/state-parser.ts';
+import { renderStateDiagramSvg } from '../src/state-renderer.ts';
 
 const root = new URL('../../../', import.meta.url);
 const read = (file) => readFileSync(new URL(file, root), 'utf8');
@@ -41,7 +60,9 @@ for (const site of ['docs', 'conn/docs']) {
       const rows = src.split(/\r?\n/).map((s) => s.trim()).filter((s) => /^(Note over |\w+\s*-)/.test(s));
       assert.equal(steps.length, rows.length, file);
       assert.equal(count(svg, '<g class="step"'), rows.length, file);
-      assert.equal(count(svg, 'class="open"'), rows.filter((s) => /^\w+\s*--?\)/.test(s)).length, file);
+      assert.equal(count(svg, 'class="fc-head-arrow"'), rows.filter((s) => /^\w+\s*--?>>/.test(s)).length, file);
+      assert.equal(count(svg, 'class="fc-head-cross"'), rows.filter((s) => /^\w+\s*--?x/.test(s)).length, file);
+      assert.equal(count(svg, 'class="fc-head-open"'), rows.filter((s) => /^\w+\s*--?\)/.test(s)).length, file);
       assert.equal(count(svg, ' ret"'), rows.filter((s) => /^\w+\s*--/.test(s)).length, file);
       for (const [i, row] of rows.entries()) {
         const label = row.slice(row.indexOf(':') + 1).trim().replaceAll('<br/>', '\n')
@@ -94,4 +115,76 @@ test('invalid input fails before drawing a partial chart', () => {
   assert.throws(() => api.renderSvg(src, { maxLines: 2 }), /line limit/);
   assert.throws(() => api.renderSvg(src, { maxParticipants: 0 }), /participant limit/);
   assert.throws(() => api.renderSvg(src, { maxSteps: 0 }), /step limit/);
+});
+
+test('sequence, flowchart, and state renderers emit exact shared head paths from src/arrows.ts', () => {
+  // Sequence: 2 lanes -> W=900, P=14, LW=436, cx(1)=668; bare lifeline tip = 662, bar tip = 662.5.
+  const seqBare = renderSequenceDiagramSvg('sequenceDiagram\nparticipant A\nparticipant B\nA->>B: c\nA-)B: a\nA-xB: f\n').svg;
+  const seqBar = renderSequenceDiagramSvg('sequenceDiagram\nparticipant A\nparticipant B\nA->>B: c\nB-->>A: r\n').svg;
+  const seqLaneB = [...seqBare.matchAll(/<line class="life" x1="([\d.-]+)"/g)].map((m) => Number(m[1]))[1];
+  assert.equal(
+    seqBare.match(/<path class="fc-head-arrow" d="([^"]+)"/)[1],
+    buildRoundedArrowheadPath({ x: seqLaneB - 6, y: 130 }, { x: 1, y: 0 }, DEFAULT_ARROWHEAD_SIDE, DEFAULT_ARROWHEAD_RADIUS)
+  );
+  assert.equal(
+    seqBar.match(/<path class="fc-head-arrow" d="([^"]+)"/)[1],
+    buildRoundedArrowheadPath({ x: seqLaneB - 5.5, y: 130 }, { x: 1, y: 0 }, DEFAULT_ARROWHEAD_SIDE, DEFAULT_ARROWHEAD_RADIUS)
+  );
+  assert.equal(
+    seqBare.match(/<path class="fc-head-open" d="([^"]+)"/)[1],
+    buildOpenArrowheadPath({ x: seqLaneB - 6, y: 170 }, { x: 1, y: 0 }, DEFAULT_ARROWHEAD_SIDE, OPEN_HEAD_STROKE_WIDTH)
+  );
+  assert.equal(
+    seqBare.match(/<path class="fc-head-cross" d="([^"]+)"/)[1],
+    buildCrossHeadPath({ x: seqLaneB - 6, y: 210 }, { x: 1, y: 0 }, CROSS_HEAD_HALF, CROSS_HEAD_STROKE_WIDTH)
+  );
+
+  // Flowchart: filled, cross, and circle heads match arrows.ts at exact outer border tip.
+  const fcSrc = 'flowchart LR\n  A[A] --> B[B]\n  C[C] --x D[D]\n  E[E] --o F[F]\n';
+  const fcLaid = layoutFlowchart(parseFlowchart(fcSrc));
+  const fcSvg = renderFlowchartSvg(fcSrc).svg;
+  const fcTip = (id) => {
+    const raw = fcLaid.edges.find((e) => e.edge.to === id).points.at(-1);
+    return { x: raw.x - 0.5, y: raw.y };
+  };
+  assert.equal(
+    fcSvg.match(/<path class="fc-head-arrow"[^>]* d="([^"]+)"/)[1],
+    buildRoundedArrowheadPath(fcTip('B'), { x: 1, y: 0 }, DEFAULT_ARROWHEAD_SIDE, DEFAULT_ARROWHEAD_RADIUS)
+  );
+  assert.equal(
+    fcSvg.match(/<path class="fc-head-cross"[^>]* d="([^"]+)"/)[1],
+    buildCrossHeadPath(fcTip('D'), { x: 1, y: 0 }, CROSS_HEAD_HALF, CROSS_HEAD_STROKE_WIDTH)
+  );
+  const circMatch = fcSvg.match(/<circle class="fc-head-circle"[^>]* cx="([\d.-]+)" cy="([\d.-]+)" r="([\d.-]+)"/);
+  assert.ok(circMatch);
+  const center = circleHeadCenter(fcTip('F'), { x: 1, y: 0 });
+  assert.equal(circMatch[1], fmtArrow(center.x));
+  assert.equal(circMatch[2], fmtArrow(center.y));
+  assert.equal(Number(circMatch[3]) + 0.8, CIRCLE_HEAD_OUTER_RADIUS);
+
+  // State: filled head matches arrows.ts at exact outer border tip.
+  const stSrc = 'stateDiagram-v2\n  direction LR\n  Idle --> Active\n';
+  const stLaid = layoutStateDiagram(parseStateDiagram(stSrc));
+  const stSvg = renderStateDiagramSvg(stSrc).svg;
+  const stRaw = stLaid.flowchart.edges[0].points.at(-1);
+  assert.equal(
+    stSvg.match(/<path class="fc-head-arrow"[^>]* d="([^"]+)"/)[1],
+    buildRoundedArrowheadPath({ x: stRaw.x - 0.5, y: stRaw.y }, { x: 1, y: 0 }, DEFAULT_ARROWHEAD_SIDE, DEFAULT_ARROWHEAD_RADIUS)
+  );
+});
+
+test('no renderer or helper outside src/arrows.ts constructs an arrowhead path or polygon', () => {
+  const srcDir = new URL('../src/', import.meta.url);
+  for (const file of readdirSync(srcDir).filter((f) => f.endsWith('.ts') && f !== 'arrows.ts')) {
+    const text = readFileSync(new URL(file, srcDir), 'utf8');
+    assert.doesNotMatch(text, /fc-head-(?:arrow|open|cross|circle)|class="(?:x|open)"|<marker\b/, file);
+    if (file !== 'flowchart-shapes.ts') {
+      assert.doesNotMatch(text, /<polygon\b/, file);
+    }
+    if (file.endsWith('renderer.ts')) {
+      for (const m of text.matchAll(/<path\b[^>]*>/g)) {
+        assert.match(m[0], /class="(?:edge loop|fc-edge|st-note-link|\$\{cls\})/, `${file}: unexpected path ${m[0]}`);
+      }
+    }
+  }
 });
