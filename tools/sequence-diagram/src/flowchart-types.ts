@@ -107,6 +107,7 @@ export interface FlowchartRenderOptions {
   canvasMode?: CanvasStyle | undefined;
   nodeStyle?: NodeElevationStyle | undefined;
   outcomeLabelStyle?: OutcomeLabelStyle | undefined;
+  arrowheadRadius?: number | undefined;
   maxBytes?: number | undefined;
   maxLines?: number | undefined;
   maxNodes?: number | undefined;

@@ -787,6 +787,115 @@
       background: color-mix(in srgb, #d29922 18%, transparent);
       color: #d29922;
     }
+
+    /* 6x arrowhead close-up block (pinned light & dark bands) */
+    .ah-themes {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .ah-band {
+      padding: 12px 16px 14px;
+      background: var(--ah-bg);
+      color: var(--ah-ink);
+    }
+
+    .ah-band + .ah-band {
+      border-top: 1px solid var(--line);
+    }
+
+    .ah-light,
+    html.dark .ah-light {
+      --ah-bg: #f6f8fa;
+      --ah-card: #ffffff;
+      --ah-line: #d0d7de;
+      --ah-ink: #1f2328;
+      --ah-muted: #59636e;
+    }
+
+    .ah-light .flow,
+    html.dark .ah-light .flow {
+      --canvas: #f6f8fa;
+      --dotc: rgba(31, 35, 40, .18);
+      --lane: #ffffff;
+      --shadow: rgba(31, 35, 40, .06);
+      --shadow2: rgba(31, 35, 40, .08);
+      --card: #ffffff;
+      --border: #b9c3cd;
+      --text: #1f2328;
+      --muted: #3d444d;
+      --faint: #59636e;
+    }
+
+    .ah-dark {
+      --ah-bg: #0d1117;
+      --ah-card: #151b23;
+      --ah-line: #30363d;
+      --ah-ink: #f0f6fc;
+      --ah-muted: #9ea7b3;
+    }
+
+    .ah-band-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ah-muted);
+      margin-bottom: 8px;
+    }
+
+    .ah-dir-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(308px, 1fr));
+      gap: 10px;
+    }
+
+    .ah-dir-cell {
+      border: 1px solid var(--ah-line);
+      border-radius: 10px;
+      background: var(--ah-card);
+      overflow: hidden;
+    }
+
+    .ah-dir-label {
+      padding: 4px 10px;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--ah-muted);
+      border-bottom: 1px solid var(--ah-line);
+    }
+
+    .ah-pair {
+      display: flex;
+      gap: 8px;
+      padding: 8px;
+      justify-content: center;
+      overflow-x: auto;
+    }
+
+    .ah-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .ah-item-label {
+      font-size: 10.5px;
+      font-family: var(--mono);
+      color: var(--ah-muted);
+    }
+
+    .ah-preview-wrap {
+      border: 1px solid var(--ah-line);
+      border-radius: 6px;
+      overflow: hidden;
+      line-height: 0;
+    }
+
+    .ah-preview-svg .fc-shape {
+      filter: none;
+    }
   </style>
 </head>
 <body>
@@ -850,6 +959,14 @@
             <button type="button" data-value="flat">Flat border</button>
           </div>
         </div>
+        <div class="control-group">
+          <span class="control-label">Arrowhead corners</span>
+          <div class="seg" data-control="arrowheadRadius">
+            <button type="button" data-value="1">1</button>
+            <button type="button" data-value="1.5">1.5</button>
+            <button type="button" data-value="2">2</button>
+          </div>
+        </div>
       </div>
     </div>
   </header>
@@ -862,6 +979,17 @@
           <p>Mermaid <code>stateDiagram-v2</code> and <code>stateDiagram</code> laid out and styled with the same flowchart tokens, tones, shapes, and frames. Respects the switches above.</p>
         </div>
       </div>
+
+      <article class="sample-card" id="arrowhead-compare-card" style="margin-bottom:18px;">
+        <div class="card-header">
+          <div>
+            <h3>Arrowheads</h3>
+            <p class="desc">Old sharp 9×10 vs. new rounded equilateral (side 10) at 6× zoom, on a 1.6px edge entering a node border, in light and dark.</p>
+          </div>
+          <span class="card-tag" id="arrowhead-compare-meta">6× zoom · r=1.5</span>
+        </div>
+        <div id="arrowhead-compare-body"></div>
+      </article>
 
       <article class="sample-card" id="state-hero-card">
         <div class="card-header">

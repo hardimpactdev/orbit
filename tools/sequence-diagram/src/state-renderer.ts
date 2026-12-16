@@ -1,4 +1,5 @@
 import { decode, esc } from './renderer.ts';
+import { DEFAULT_ARROWHEAD_RADIUS, DEFAULT_ARROWHEAD_SIDE, arrowOriginPoint, arrowheadTrim, buildRoundedArrowheadPath } from './flowchart-renderer.ts';
 import { fmt, renderNodeShape, toneVar } from './flowchart-shapes.ts';
 import { parseStateDiagram } from './state-parser.ts';
 import { layoutStateDiagram } from './state-layout.ts';
@@ -76,19 +77,14 @@ function stateBuildCurvedPath(pts: Point[]): string {
   return parts.join(' ');
 }
 
-function renderArrowHead(tip: Point, from: Point, color: string): string {
-  const dx = tip.x - from.x;
-  const dy = tip.y - from.y;
-  const len = Math.hypot(dx, dy);
-  const ux = len > 1e-4 ? dx / len : 0;
-  const uy = len > 1e-4 ? dy / len : 1;
-  const px = -uy;
-  const py = ux;
-  const back = 9;
-  const half = 5;
-  const p1 = { x: tip.x - ux * back + px * half, y: tip.y - uy * back + py * half };
-  const p2 = { x: tip.x - ux * back - px * half, y: tip.y - uy * back - py * half };
-  return `<polygon class="fc-head-arrow" points="${fmt(tip.x)},${fmt(tip.y)} ${fmt(p1.x)},${fmt(p1.y)} ${fmt(p2.x)},${fmt(p2.y)}" style="fill:${color}"/>`;
+function renderArrowHead(tip: Point, from: Point, color: string, arrowheadRadius: number): string {
+  const d = buildRoundedArrowheadPath(
+    tip,
+    { x: tip.x - from.x, y: tip.y - from.y },
+    DEFAULT_ARROWHEAD_SIDE,
+    arrowheadRadius
+  );
+  return `<path class="fc-head-arrow" d="${d}" style="fill:${color}"/>`;
 }
 
 function renderCompositeFrame(ls: LayoutSubgraph, visualDepth: number): string {
@@ -175,7 +171,8 @@ function renderTransition(
   re: LayoutEdge,
   edgeStyle: EdgeRoutingStyle,
   canvasMode: CanvasStyle,
-  outcomeLabelStyle: OutcomeLabelStyle
+  outcomeLabelStyle: OutcomeLabelStyle,
+  arrowheadRadius: number
 ): { pathSvg: string; labelSvg: string } {
   const { edge, points, tone } = re;
   if (edge.lineStyle === 'invisible' || points.length < 2) {
@@ -183,7 +180,8 @@ function renderTransition(
   }
 
   const strokeColor = tone ? toneVar(tone) : 'var(--muted)';
-  const headTrim = (h: EdgeHead): number => (h === 'arrow' ? 7 : 0);
+  const arrowTrim = arrowheadTrim(DEFAULT_ARROWHEAD_SIDE, arrowheadRadius);
+  const headTrim = (h: EdgeHead): number => (h === 'arrow' ? arrowTrim : 0);
   const drawPts = points.map((p) => ({ ...p }));
   const endTrim = headTrim(edge.endHead);
   if (endTrim > 0 && drawPts.length >= 2) {
@@ -198,7 +196,10 @@ function renderTransition(
     `<path class="fc-edge" d="${d}" style="stroke:${strokeColor}"/>`,
   ];
   if (edge.endHead === 'arrow') {
-    pathParts.push(renderArrowHead(points[points.length - 1]!, points[points.length - 2]!, strokeColor));
+    const lastIdx = points.length - 1;
+    pathParts.push(
+      renderArrowHead(points[lastIdx]!, arrowOriginPoint(points, lastIdx, -1), strokeColor, arrowheadRadius)
+    );
   }
   pathParts.push('</g>');
 
@@ -262,6 +263,7 @@ export function renderLaidOutStateDiagram(
   const canvasMode: CanvasStyle = options?.canvasMode ?? 'grid';
   const nodeStyle: NodeElevationStyle = options?.nodeStyle ?? 'elevated';
   const outcomeLabelStyle: OutcomeLabelStyle = options?.outcomeLabelStyle ?? 'solid';
+  const arrowheadRadius: number = options?.arrowheadRadius ?? DEFAULT_ARROWHEAD_RADIUS;
 
   const { flowchart: laid, nodeMeta, hiddenRegionIds, dividers, notes } = laidState;
   const patId = `st-dots-${++statePatternCounter}`;
@@ -317,7 +319,7 @@ export function renderLaidOutStateDiagram(
 
   const edgeLabels: string[] = [];
   for (const re of laid.edges) {
-    const { pathSvg, labelSvg } = renderTransition(re, edgeStyle, canvasMode, outcomeLabelStyle);
+    const { pathSvg, labelSvg } = renderTransition(re, edgeStyle, canvasMode, outcomeLabelStyle, arrowheadRadius);
     if (pathSvg) out.push(pathSvg);
     if (labelSvg) edgeLabels.push(labelSvg);
   }

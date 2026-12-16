@@ -11,7 +11,13 @@ import {
   resolveOrbitIcon,
 } from '../src/flowchart-parser.ts';
 import { layoutFlowchart } from '../src/flowchart-layout.ts';
-import { renderFlowchartSvg } from '../src/flowchart-renderer.ts';
+import {
+  DEFAULT_ARROWHEAD_RADIUS,
+  DEFAULT_ARROWHEAD_SIDE,
+  buildRoundedArrowheadPath,
+  renderFlowchartSvg,
+} from '../src/flowchart-renderer.ts';
+import { assertRenderedArrowheads, parseRoundedArrowhead } from './arrowhead-check.mjs';
 import { renderSequenceDiagramSvg } from '../src/index.ts';
 import { ICONS_IMAGES_ANIMATION_SAMPLES, NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from '../playground/samples.js';
 import {
@@ -1479,4 +1485,92 @@ test('enforces flowchart input limits with plain-words errors and works from the
   assert.equal(api.parseFlowchart(utf8Src).nodes.length, 2);
   assert.match(api.renderFlowchartSvg(utf8Src).svg, /<svg class="fc-svg"/);
   assert.throws(() => api.renderFlowchartSvg(nestedSubgraphs, { maxSubgraphDepth: 2 }), /2-level limit/);
+});
+
+test('buildRoundedArrowheadPath builds an exact equilateral triangle with equal arcs touching tip', () => {
+  const dirs = [
+    { name: 'right', x: 1, y: 0 },
+    { name: 'left', x: -1, y: 0 },
+    { name: 'down', x: 0, y: 1 },
+    { name: 'up', x: 0, y: -1 },
+    { name: '30deg', x: Math.cos(Math.PI / 6), y: Math.sin(Math.PI / 6) },
+    { name: 'unnormalized', x: 12, y: -5 },
+  ];
+  const tip = { x: 123.4, y: 56.7 };
+  assert.equal(DEFAULT_ARROWHEAD_SIDE, 10);
+  assert.equal(DEFAULT_ARROWHEAD_RADIUS, 1.5);
+
+  for (const radius of [1, 1.5, 2]) {
+    for (const dir of dirs) {
+      const len = Math.hypot(dir.x, dir.y);
+      const ux = dir.x / len;
+      const uy = dir.y / len;
+      const d = buildRoundedArrowheadPath(tip, dir, 10, radius);
+      const parsed = parseRoundedArrowhead(d);
+
+      for (let i = 0; i < 3; i++) {
+        assert.ok(
+          Math.abs(parsed.sideLengths[i] - 10) <= 0.01,
+          `${dir.name} r=${radius}: side ${i} = ${parsed.sideLengths[i]}`
+        );
+        assert.ok(
+          Math.abs(parsed.angles[i] - 60) <= 0.1,
+          `${dir.name} r=${radius}: angle ${i} = ${parsed.angles[i]}`
+        );
+        assert.ok(
+          Math.abs(parsed.arcs[i].r - radius) <= 1e-3,
+          `${dir.name} r=${radius}: arc ${i} radius = ${parsed.arcs[i].r}`
+        );
+      }
+
+      // Centre line lies on the tip's axis; tip arc center sits at tip - r*u, extreme point at tip.
+      const cx = (parsed.vertices[0].x + parsed.vertices[1].x + parsed.vertices[2].x) / 3;
+      const cy = (parsed.vertices[0].y + parsed.vertices[1].y + parsed.vertices[2].y) / 3;
+      assert.ok(Math.abs((cx - tip.x) * -uy + (cy - tip.y) * ux) <= 1e-3, `${dir.name} r=${radius}: centroid off axis`);
+
+      const tipArc = parsed.arcs[0];
+      const exactExtreme = { x: tipArc.center.x + ux * tipArc.r, y: tipArc.center.y + uy * tipArc.r };
+      assert.ok(
+        Math.hypot(exactExtreme.x - tip.x, exactExtreme.y - tip.y) <= 1e-3,
+        `${dir.name} r=${radius}: extreme (${exactExtreme.x},${exactExtreme.y}) != tip (${tip.x},${tip.y})`
+      );
+      for (const p of parsed.outline) {
+        assert.ok((p.x - tip.x) * ux + (p.y - tip.y) * uy <= 1e-3, `${dir.name} r=${radius}: outline overshoots tip`);
+      }
+    }
+  }
+});
+
+test('flowchart arrowheads meet target borders without overlap across all directions, two-headed edges, and self-loops', () => {
+  for (const dir of ALL_DIRECTIONS) {
+    const src = NICKS_CHART.replace(/^flowchart\s+\S+/m, `flowchart ${dir}`);
+    const laid = layoutFlowchart(parseFlowchart(src));
+    for (const radius of [1, 1.5, 2]) {
+      const rendered = renderFlowchartSvg(src, { arrowheadRadius: radius });
+      assert.equal(rendered.width, laid.width);
+      assert.equal(rendered.height, laid.height);
+      assertRenderedArrowheads(rendered.svg, laid, radius, `NICKS_CHART (${dir}, r=${radius})`);
+    }
+  }
+
+  // Two-headed, self-loop, curved, thick, dotted, and non-arrow heads (--o, --x, ---).
+  const mixed = [
+    'flowchart LR',
+    '  A[Alpha] <--> B[Beta]',
+    '  B --> B',
+    '  A ==> C[Thick]',
+    '  B -.-> D[Dotted]',
+    '  A --o E[Circle]',
+    '  A --x F[Cross]',
+    '  A --- G[Open]',
+  ].join('\n');
+  const laidMixed = layoutFlowchart(parseFlowchart(mixed));
+  for (const edgeStyle of ['orthogonal', 'curved']) {
+    for (const radius of [1, 1.5, 2]) {
+      const { svg } = renderFlowchartSvg(mixed, { edgeStyle, arrowheadRadius: radius });
+      assertRenderedArrowheads(svg, laidMixed, radius, `mixed (${edgeStyle}, r=${radius})`);
+      assert.ok(svg.includes('<circle class="fc-head-circle"'), 'circle head kept');
+      assert.ok(svg.includes('<path class="fc-head-cross"'), 'cross head kept');
+    }
+  }
 });

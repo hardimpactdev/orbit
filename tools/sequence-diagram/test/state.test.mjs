@@ -7,6 +7,7 @@ import { renderStateDiagramSvg } from '../src/state-renderer.ts';
 import { renderFlowchartSvg } from '../src/flowchart-renderer.ts';
 import { renderSequenceDiagramSvg } from '../src/index.ts';
 import { STATE_EXAMPLE, STATE_EXAMPLE_LR, STATE_GALLERY, detectDiagramType } from '../playground/state-samples.js';
+import { assertRenderedArrowheads } from './arrowhead-check.mjs';
 
 const ALL_DIRECTIONS = ['TD', 'TB', 'BT', 'LR', 'RL'];
 
@@ -639,4 +640,24 @@ test('playground header detector selects state, flowchart, and sequence renderer
   assert.ok(renderStateDiagramSvg('stateDiagram-v2\n  A --> B').svg.startsWith('<svg'));
   assert.ok(renderFlowchartSvg('flowchart TD\n  A --> B').svg.startsWith('<svg'));
   assert.ok(renderSequenceDiagramSvg('sequenceDiagram\n  participant A\n  participant B\n  A->>B: hi').svg.startsWith('<svg'));
+});
+
+test('task lifecycle state diagram arrowheads touch target borders and enclose edge ends in all five directions', () => {
+  for (const dir of ALL_DIRECTIONS) {
+    const src = withTopDirection(STATE_EXAMPLE, dir);
+    const laidState = layoutStateDiagram(parseStateDiagram(src));
+    const getShape = (ln) => {
+      const kind = laidState.nodeMeta.get(ln.node.id)?.kind;
+      if (kind === 'start') return 'f-circ';
+      if (kind === 'end') return 'fr-circ';
+      if (kind === 'choice') return 'diamond';
+      return 'rect';
+    };
+    for (const radius of [1, 1.5, 2]) {
+      const rendered = renderStateDiagramSvg(src, { arrowheadRadius: radius });
+      assert.equal(rendered.width, laidState.width);
+      assert.equal(rendered.height, laidState.height);
+      assertRenderedArrowheads(rendered.svg, laidState.flowchart, radius, `STATE_EXAMPLE (${dir}, r=${radius})`, getShape);
+    }
+  }
 });

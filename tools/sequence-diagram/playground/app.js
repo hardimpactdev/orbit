@@ -1,5 +1,11 @@
 import { renderSequenceDiagramSvg } from './src/index.ts';
-import { renderFlowchartSvg } from './src/flowchart-renderer.ts';
+import {
+  DEFAULT_ARROWHEAD_RADIUS,
+  DEFAULT_ARROWHEAD_SIDE,
+  arrowheadTrim,
+  buildRoundedArrowheadPath,
+  renderFlowchartSvg,
+} from './src/flowchart-renderer.ts';
 import { renderStateDiagramSvg } from './src/state-renderer.ts';
 import { ICONS_IMAGES_ANIMATION_SAMPLES, NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from './samples.js';
 import { STATE_EXAMPLE, STATE_EXAMPLE_LR, STATE_GALLERY, detectDiagramType } from './state-samples.js';
@@ -18,6 +24,7 @@ const DEFAULTS = {
   canvasMode: 'grid',
   nodeStyle: 'elevated',
   outcomeLabelStyle: 'solid',
+  arrowheadRadius: String(DEFAULT_ARROWHEAD_RADIUS),
   compareDim: 'decisionStyle',
 };
 
@@ -78,6 +85,11 @@ function saveState() {
   }
 }
 
+function parseArrowheadRadius(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_ARROWHEAD_RADIUS;
+}
+
 function renderOptions(overrides = {}) {
   return {
     edgeStyle: state.edgeStyle,
@@ -86,6 +98,7 @@ function renderOptions(overrides = {}) {
     canvasMode: state.canvasMode,
     nodeStyle: state.nodeStyle,
     outcomeLabelStyle: state.outcomeLabelStyle,
+    arrowheadRadius: parseArrowheadRadius(state.arrowheadRadius),
     ...overrides,
   };
 }
@@ -98,7 +111,7 @@ function syncControls() {
   applyTheme();
   document.querySelectorAll('.seg[data-control]').forEach((group) => {
     const key = group.dataset.control;
-    const current = state[key];
+    const current = String(state[key]);
     group.querySelectorAll('button[data-value]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.value === current);
     });
@@ -369,9 +382,110 @@ async function loadInstallSequence() {
   renderFamilySection();
 }
 
+function buildArrowheadPreviewSvg(spec, isNew, radius, flat) {
+  const vw = 24;
+  const vh = 22;
+  const zoom = 6;
+  const { tip, dir, start, node } = spec;
+  const trim = isNew ? arrowheadTrim(DEFAULT_ARROWHEAD_SIDE, radius) : 7;
+  const endX = tip.x - dir.x * trim;
+  const endY = tip.y - dir.y * trim;
+  let headSvg;
+  if (isNew) {
+    const d = buildRoundedArrowheadPath(tip, dir, DEFAULT_ARROWHEAD_SIDE, radius);
+    headSvg = `<path class="fc-head-arrow" d="${d}" style="fill:var(--muted)"/>`;
+  } else {
+    const px = -dir.y;
+    const py = dir.x;
+    const p1x = tip.x - dir.x * 9 + px * 5;
+    const p1y = tip.y - dir.y * 9 + py * 5;
+    const p2x = tip.x - dir.x * 9 - px * 5;
+    const p2y = tip.y - dir.y * 9 - py * 5;
+    headSvg = `<polygon class="fc-head-arrow" points="${tip.x},${tip.y} ${p1x},${p1y} ${p2x},${p2y}" style="fill:var(--muted)"/>`;
+  }
+  const cls = `fc-svg ah-preview-svg${flat ? ' fc-flat' : ''}`;
+  const label = `${isNew ? `New rounded r=${radius}` : 'Old sharp 9×10'} arrowhead pointing ${spec.name}`;
+  return (
+    `<svg class="${cls}" viewBox="0 0 ${vw} ${vh}" width="${vw * zoom}" height="${vh * zoom}" ` +
+    `style="width:${vw * zoom}px;height:${vh * zoom}px;max-width:none;" role="img" aria-label="${label}">` +
+    `<rect class="canvas" width="${vw}" height="${vh}"/>` +
+    `<path class="fc-edge" d="M${start.x},${start.y} L${endX},${endY}" style="stroke:var(--muted)"/>` +
+    headSvg +
+    `<rect class="fc-shape" x="${node.x}" y="${node.y}" width="${node.w}" height="${node.h}" rx="10"/>` +
+    `</svg>`
+  );
+}
+
+function renderArrowheadShowcase(opts) {
+  const body = document.getElementById('arrowhead-compare-body');
+  const meta = document.getElementById('arrowhead-compare-meta');
+  if (!body) return;
+  const radius = opts.arrowheadRadius;
+  const flat = opts.nodeStyle === 'flat';
+  if (meta) meta.textContent = `6× zoom · r=${radius}`;
+
+  const dirs = [
+    { name: 'right', label: 'Right →', tip: { x: 16, y: 11 }, dir: { x: 1, y: 0 }, start: { x: 2, y: 11 }, node: { x: 16, y: -6, w: 14, h: 34 } },
+    { name: 'left', label: 'Left ←', tip: { x: 8, y: 11 }, dir: { x: -1, y: 0 }, start: { x: 22, y: 11 }, node: { x: -6, y: -6, w: 14, h: 34 } },
+    { name: 'down', label: 'Down ↓', tip: { x: 12, y: 15 }, dir: { x: 0, y: 1 }, start: { x: 12, y: 2 }, node: { x: -6, y: 15, w: 36, h: 14 } },
+    { name: 'up', label: 'Up ↑', tip: { x: 12, y: 7 }, dir: { x: 0, y: -1 }, start: { x: 12, y: 20 }, node: { x: -6, y: -7, w: 36, h: 14 } },
+  ];
+  const themes = [
+    { label: 'Light', cls: 'ah-band ah-light' },
+    { label: 'Dark', cls: 'ah-band dark ah-dark' },
+  ];
+
+  const wrap = document.createElement('div');
+  wrap.className = 'ah-themes';
+  for (const theme of themes) {
+    const band = document.createElement('div');
+    band.className = theme.cls;
+    const title = document.createElement('div');
+    title.className = 'ah-band-title';
+    title.textContent = theme.label;
+    const grid = document.createElement('div');
+    grid.className = 'ah-dir-grid';
+
+    for (const spec of dirs) {
+      const cell = document.createElement('div');
+      cell.className = 'ah-dir-cell';
+      const lbl = document.createElement('div');
+      lbl.className = 'ah-dir-label';
+      lbl.textContent = spec.label;
+      const pair = document.createElement('div');
+      pair.className = 'ah-pair';
+
+      for (const variant of [
+        { isNew: false, caption: 'Old 9×10' },
+        { isNew: true, caption: `New r=${radius}` },
+      ]) {
+        const item = document.createElement('div');
+        item.className = 'ah-item';
+        const svgHost = document.createElement('div');
+        svgHost.className = 'flow ah-preview-wrap';
+        svgHost.innerHTML = buildArrowheadPreviewSvg(spec, variant.isNew, radius, flat);
+        const cap = document.createElement('span');
+        cap.className = 'ah-item-label';
+        cap.textContent = variant.caption;
+        item.append(svgHost, cap);
+        pair.append(item);
+      }
+
+      cell.append(lbl, pair);
+      grid.append(cell);
+    }
+
+    band.append(title, grid);
+    wrap.append(band);
+  }
+  body.replaceChildren(wrap);
+}
+
 function renderStateSection() {
   const opts = renderOptions();
   const transparent = opts.canvasMode === 'transparent';
+
+  renderArrowheadShowcase(opts);
 
   const heroStage = document.getElementById('state-hero-stage');
   const heroSource = document.getElementById('state-hero-source');

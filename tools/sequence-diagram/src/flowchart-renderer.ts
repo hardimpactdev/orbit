@@ -179,22 +179,105 @@ function buildCurvedPath(pts: Point[]): string {
   return parts.join(' ');
 }
 
-function renderEdgeHead(head: EdgeHead, tip: Point, from: Point, color: string): string {
+export const DEFAULT_ARROWHEAD_SIDE = 10;
+export const DEFAULT_ARROWHEAD_RADIUS = 1.5;
+
+const ARROWHEAD_SQRT3 = Math.sqrt(3);
+
+function fmtArrow(n: number): string {
+  const rounded = Math.round(n * 10000) / 10000;
+  return Object.is(rounded, -0) ? '0' : String(rounded);
+}
+
+function clampArrowRadius(side: number, radius: number): number {
+  const raw = Number.isFinite(radius) ? radius : DEFAULT_ARROWHEAD_RADIUS;
+  return Math.max(0, Math.min(raw, side / (2 * ARROWHEAD_SQRT3)));
+}
+
+/** Pull-back distance so an edge stroke ends strictly inside the arrowhead's base midpoint. */
+export function arrowheadTrim(
+  side: number = DEFAULT_ARROWHEAD_SIDE,
+  radius: number = DEFAULT_ARROWHEAD_RADIUS
+): number {
+  const s = Math.max(0, Number.isFinite(side) ? side : DEFAULT_ARROWHEAD_SIDE);
+  const r = clampArrowRadius(s, radius);
+  const depth = (s * ARROWHEAD_SQRT3) / 2 - r;
+  return Math.max(0, depth - Math.min(1, depth * 0.25));
+}
+
+/** Nearest point along `points` distinct from `points[tipIdx]`, for a stable tangent direction. */
+export function arrowOriginPoint(points: Point[], tipIdx: number, step: 1 | -1): Point {
+  const tip = points[tipIdx]!;
+  for (let i = tipIdx + step; i >= 0 && i < points.length; i += step) {
+    const p = points[i]!;
+    if (Math.hypot(tip.x - p.x, tip.y - p.y) > 1e-4) return p;
+  }
+  return points[tipIdx + step] ?? tip;
+}
+
+/**
+ * SVG path `d` for a filled equilateral triangle of `side` length with all three corners
+ * filleted to circular arcs of `radius`, pointing along `dir` with the rounded tip's extreme
+ * point placed exactly at `tip`.
+ */
+export function buildRoundedArrowheadPath(
+  tip: Point,
+  dir: Point,
+  side: number = DEFAULT_ARROWHEAD_SIDE,
+  radius: number = DEFAULT_ARROWHEAD_RADIUS
+): string {
+  const s = Math.max(0, Number.isFinite(side) ? side : DEFAULT_ARROWHEAD_SIDE);
+  if (s <= 1e-6) return '';
+  const len = Math.hypot(dir.x, dir.y);
+  const ux = len > 1e-6 ? dir.x / len : 0;
+  const uy = len > 1e-6 ? dir.y / len : 1;
+  const px = -uy;
+  const py = ux;
+
+  const h = (s * ARROWHEAD_SQRT3) / 2;
+  const half = s / 2;
+  const r = clampArrowRadius(s, radius);
+
+  // At 60° corners the fillet retreats by r/sin(30°) - r = r; push apex forward so the arc kisses `tip`.
+  const v0x = tip.x + ux * r;
+  const v0y = tip.y + uy * r;
+  const v1x = v0x - ux * h + px * half;
+  const v1y = v0y - uy * h + py * half;
+  const v2x = v0x - ux * h - px * half;
+  const v2y = v0y - uy * h - py * half;
+
+  if (r <= 1e-4) {
+    return `M${fmtArrow(v0x)},${fmtArrow(v0y)} L${fmtArrow(v1x)},${fmtArrow(v1y)} L${fmtArrow(v2x)},${fmtArrow(v2y)} Z`;
+  }
+
+  const f = (r * ARROWHEAD_SQRT3) / s;
+  const pt = (ax: number, ay: number, bx: number, by: number): string =>
+    `${fmtArrow(ax + (bx - ax) * f)},${fmtArrow(ay + (by - ay) * f)}`;
+  const rs = fmtArrow(r);
+  const seg = (ax: number, ay: number, bx: number, by: number): string =>
+    f < 0.5 - 1e-6 ? ` L${pt(ax, ay, bx, by)}` : '';
+
+  return (
+    `M${pt(v0x, v0y, v2x, v2y)} ` +
+    `A${rs},${rs} 0 0,1 ${pt(v0x, v0y, v1x, v1y)}` +
+    `${seg(v1x, v1y, v0x, v0y)} ` +
+    `A${rs},${rs} 0 0,1 ${pt(v1x, v1y, v2x, v2y)}` +
+    `${seg(v2x, v2y, v1x, v1y)} ` +
+    `A${rs},${rs} 0 0,1 ${pt(v2x, v2y, v0x, v0y)} Z`
+  );
+}
+
+function renderEdgeHead(head: EdgeHead, tip: Point, from: Point, color: string, arrowheadRadius: number): string {
   if (head === 'none') return '';
   const dx = tip.x - from.x;
   const dy = tip.y - from.y;
   const len = Math.hypot(dx, dy);
   const ux = len > 1e-4 ? dx / len : 0;
   const uy = len > 1e-4 ? dy / len : 1;
-  const px = -uy;
-  const py = ux;
 
   if (head === 'arrow') {
-    const back = 9;
-    const half = 5;
-    const p1 = { x: tip.x - ux * back + px * half, y: tip.y - uy * back + py * half };
-    const p2 = { x: tip.x - ux * back - px * half, y: tip.y - uy * back - py * half };
-    return `<polygon class="fc-head-arrow" points="${fmt(tip.x)},${fmt(tip.y)} ${fmt(p1.x)},${fmt(p1.y)} ${fmt(p2.x)},${fmt(p2.y)}" style="fill:${color}"/>`;
+    const d = buildRoundedArrowheadPath(tip, { x: ux, y: uy }, DEFAULT_ARROWHEAD_SIDE, arrowheadRadius);
+    return `<path class="fc-head-arrow" d="${d}" style="fill:${color}"/>`;
   }
 
   if (head === 'circle') {
@@ -214,7 +297,8 @@ function renderEdge(
   re: LayoutEdge,
   edgeStyle: EdgeRoutingStyle,
   canvasMode: CanvasStyle,
-  outcomeLabelStyle: OutcomeLabelStyle
+  outcomeLabelStyle: OutcomeLabelStyle,
+  arrowheadRadius: number
 ): { pathSvg: string; labelSvg: string } {
   const { edge, points, tone } = re;
   if (edge.lineStyle === 'invisible' || points.length < 2) {
@@ -222,7 +306,8 @@ function renderEdge(
   }
 
   const strokeColor = tone ? toneVar(tone) : 'var(--muted)';
-  const headTrim = (h: EdgeHead): number => (h === 'arrow' ? 7 : h === 'circle' ? 8 : h === 'cross' ? 6 : 0);
+  const arrowTrim = arrowheadTrim(DEFAULT_ARROWHEAD_SIDE, arrowheadRadius);
+  const headTrim = (h: EdgeHead): number => (h === 'arrow' ? arrowTrim : h === 'circle' ? 8 : h === 'cross' ? 6 : 0);
 
   const drawPts = points.map((p) => ({ ...p }));
   const startTrim = headTrim(edge.startHead);
@@ -249,11 +334,12 @@ function renderEdge(
   ];
 
   if (edge.startHead !== 'none') {
-    pathParts.push(renderEdgeHead(edge.startHead, points[0]!, points[1]!, strokeColor));
+    pathParts.push(renderEdgeHead(edge.startHead, points[0]!, arrowOriginPoint(points, 0, 1), strokeColor, arrowheadRadius));
   }
   if (edge.endHead !== 'none') {
+    const lastIdx = points.length - 1;
     pathParts.push(
-      renderEdgeHead(edge.endHead, points[points.length - 1]!, points[points.length - 2]!, strokeColor)
+      renderEdgeHead(edge.endHead, points[lastIdx]!, arrowOriginPoint(points, lastIdx, -1), strokeColor, arrowheadRadius)
     );
   }
   pathParts.push('</g>');
@@ -321,6 +407,7 @@ export function renderFlowchartSvg(
   const canvasMode: CanvasStyle = options?.canvasMode ?? 'grid';
   const nodeStyle: NodeElevationStyle = options?.nodeStyle ?? 'elevated';
   const outcomeLabelStyle: OutcomeLabelStyle = options?.outcomeLabelStyle ?? 'solid';
+  const arrowheadRadius: number = options?.arrowheadRadius ?? DEFAULT_ARROWHEAD_RADIUS;
 
   const limits: Partial<FlowchartLimits> = {};
   if (options?.maxBytes !== undefined) limits.maxBytes = options.maxBytes;
@@ -360,7 +447,7 @@ export function renderFlowchartSvg(
   // Layer 2: Edge paths & arrowheads (below nodes so arrowheads kiss node borders cleanly)
   const edgeLabels: string[] = [];
   for (const re of laid.edges) {
-    const { pathSvg, labelSvg } = renderEdge(re, edgeStyle, canvasMode, outcomeLabelStyle);
+    const { pathSvg, labelSvg } = renderEdge(re, edgeStyle, canvasMode, outcomeLabelStyle, arrowheadRadius);
     if (pathSvg) out.push(pathSvg);
     if (labelSvg) edgeLabels.push(labelSvg);
   }

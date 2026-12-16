@@ -49,7 +49,7 @@ export const CLOSEUP_DEFINITIONS = [
   {
     id: 'arrowheads',
     title: 'Arrowheads',
-    note: 'Filled (9x10) and cross (9x9, 1.8px) match; sequence has open async (-)), flowchart has circle (--o) (2x zoom)',
+    note: 'Cross (9x9, 1.8px) matches; filled differs (sequence 9x10 sharp vs flowchart equilateral side 10 rounded); sequence has open async (-)), flowchart has circle (--o) (2x zoom)',
     seqViewBox: [200, 116, 156, 108],
     fcSource: 'flowchart LR\n  A1[A] -->|filled| B1[B]\n  A2[A] --o|circle| B2[B]\n  A3[A] --x|cross| B3[B]',
     fcViewBox: [132, 32, 96, 176],
@@ -321,19 +321,13 @@ function rgbToHex(str) {
   return `#${r}${g}${b}`;
 }
 
-function measureArrowPolygon(el) {
-  if (!el) return null;
-  const pts = (el.getAttribute('points') || '')
-    .trim()
-    .split(/\s+/)
-    .map((p) => p.split(',').map(Number))
-    .filter((p) => p.length === 2 && !Number.isNaN(p[0]) && !Number.isNaN(p[1]));
-  if (pts.length < 3) return null;
-  const xs = pts.map((p) => p[0]);
-  const ys = pts.map((p) => p[1]);
-  const w = Number((Math.max(...xs) - Math.min(...xs)).toFixed(1));
-  const h = Number((Math.max(...ys) - Math.min(...ys)).toFixed(1));
-  return `${Math.min(w, h) === 9 || w === 9 ? w : h}×${Math.max(w, h) === 10 || h === 10 ? h : w}`;
+function describeRoundedArrowhead(el, fallbackRadius = 1.5) {
+  const d = el?.getAttribute('d') || '';
+  const arcMatch = d.match(/A([\d.]+),([\d.]+)/);
+  const r = arcMatch ? Number(arcMatch[1]) : fallbackRadius;
+  const depth = Number(((10 * Math.sqrt(3)) / 2 - r).toFixed(2));
+  const width = Number((10 - 2 * r * (Math.sqrt(3) - 1)).toFixed(2));
+  return `side 10 equilateral, r=${r} rounded (${depth}×${width})`;
 }
 
 function measurePathSpan(el) {
@@ -566,9 +560,9 @@ export function renderMatchTable(container, { seqWrap, fcWrap, closeupRefs, flow
       group: 'Edges & Arrowheads',
       property: 'Filled arrowhead',
       seq: `${measurePathSpan(seqFilledHead) || '9×10'} filled triangle`,
-      fc: `${measureArrowPolygon(fcArrowHead) || '9×10'} filled triangle`,
-      status: 'aligned',
-      note: 'Both use 9px depth × 10px base (back=9, half=5)',
+      fc: describeRoundedArrowhead(fcArrowHead, flowchartOptions?.arrowheadRadius ?? 1.5),
+      status: 'differs',
+      note: 'Nick asked for equilateral rounded arrowheads on flowcharts and state diagrams',
     },
     {
       group: 'Edges & Arrowheads',
