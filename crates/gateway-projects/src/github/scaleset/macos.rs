@@ -62,9 +62,10 @@ use super::auth::{
     verify_live_private_repository, verify_repo_installation,
 };
 use super::client::{
-    DEFAULT_RUNNER_GROUP_ID, JobMessage, JobMessageBase, PollMessageError, ScaleSetClient,
-    ScaleSetMessage, ScaleSetSession, message_type_category, parse_non_nil_queue_uuid,
-    queue_job_id_category, runner_request_id_category,
+    DEFAULT_RUNNER_GROUP_ID, JobMessage, JobMessageBase, PollMessageError, RunnerScaleSet,
+    ScaleSetByIdLookup, ScaleSetClient, ScaleSetLookupStage, ScaleSetMessage, ScaleSetSession,
+    message_type_category, parse_non_nil_queue_uuid, queue_job_id_category,
+    runner_request_id_category,
 };
 use super::correlate::{CompletionIdentityMatch, QueueJobIdentity, classify_completion_identity};
 use super::{PrivateRepoTarget, RedactedSecret, ScaleSetError};
@@ -2259,6 +2260,22 @@ async fn verify_and_remove_macos_runner_by_name(
     Ok(())
 }
 
+// Only the pinned Sabre proof can cross-check a 204 against its complete scope.
+// Native assignments retain their existing 404 / JSON null absence semantics.
+async fn lookup_native_scale_set(
+    client: &ScaleSetClient,
+    scale_set_id: i64,
+    stage: ScaleSetLookupStage,
+) -> Result<Option<RunnerScaleSet>, ScaleSetError> {
+    match client.get_scale_set_by_id(scale_set_id, stage).await? {
+        ScaleSetByIdLookup::Found(set) => Ok(Some(set)),
+        ScaleSetByIdLookup::NotFound | ScaleSetByIdLookup::NullBody => Ok(None),
+        ScaleSetByIdLookup::NoContent => Err(ScaleSetError::UpstreamUnavailable(format!(
+            "get runner scale set {scale_set_id} failed (HTTP 204)"
+        ))),
+    }
+}
+
 async fn verified_set_teardown(
     client: &ScaleSetClient,
     set_record_id: Uuid,
@@ -2306,7 +2323,13 @@ async fn verified_set_teardown(
         };
     };
 
-    let scale_set_present = match client.get_scale_set_by_id(scale_set_id).await {
+    let scale_set_present = match lookup_native_scale_set(
+        client,
+        scale_set_id,
+        ScaleSetLookupStage::Initial,
+    )
+    .await
+    {
         Ok(None) => false,
         Ok(Some(ss)) => {
             if ss.id != scale_set_id
@@ -2342,7 +2365,9 @@ async fn verified_set_teardown(
         if let Err(err) = client.delete_scale_set(scale_set_id).await {
             first_error.get_or_insert(err);
         } else {
-            match client.get_scale_set_by_id(scale_set_id).await {
+            match lookup_native_scale_set(client, scale_set_id, ScaleSetLookupStage::PostDelete)
+                .await
+            {
                 Ok(None) => {}
                 Ok(Some(_)) => {
                     first_error.get_or_insert_with(|| {

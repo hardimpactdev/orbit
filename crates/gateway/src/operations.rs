@@ -259,6 +259,10 @@ mod resume_tests {
                 json!({"instance_id": 4, "slug": "shop", "prefix": "DB"}),
             ),
             ("instance.setup", json!({"instance_id": 4})),
+            (
+                kinds::CI_SCALESET_PROOF_CLEANUP,
+                json!({"operation_id": Uuid::new_v4().to_string(), "node": "sabre"}),
+            ),
             (conn::HOLD, json!({"held_id": 1})),
         ] {
             assert!(!DURABLE.contains(&kind), "{kind}");

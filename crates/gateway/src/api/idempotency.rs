@@ -234,6 +234,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
     endpoint("POST", "/api/v1/ci/scaleset/proof", "ci.scaleset_proof"),
     endpoint(
         "POST",
+        "/api/v1/ci/scaleset/proof/cleanup",
+        "ci.scaleset_proof_cleanup",
+    ),
+    endpoint(
+        "POST",
         "/api/v1/ci/scaleset/macos-native",
         "ci.scaleset_macos_native",
     ),

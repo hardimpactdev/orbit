@@ -398,6 +398,86 @@ pub async fn mark_cleaned(operation_id: Uuid, now: DateTime<Utc>) -> Result<()> 
     Ok(())
 }
 
+/// Conditionally transitions an unchanged, quarantined, pre-JIT Scale Set proof row to `cleaned`
+/// after Hub teardown has positively proven absence of the persisted Scale Set and session.
+///
+/// Enforces every immutable identity field, NULL pre-JIT columns, `phase = 'quarantined'`,
+/// `hub_cleanup_verified = 0`, `technician_cleanup_verified = 1`, and unchanged `quarantine_reason`
+/// directly in the SQL `WHERE` clause, returning `Ok(true)` ONLY when exactly one row matched.
+pub async fn release_quarantined_pre_jit(
+    expected: &ProofRecord,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let (Some(scale_set_id), Some(session_id), Some(quarantine_reason)) = (
+        expected.scale_set_id,
+        expected.session_id.as_deref(),
+        expected.quarantine_reason.as_deref(),
+    ) else {
+        return Ok(false);
+    };
+    if expected.phase != Phase::Quarantined
+        || expected.hub_cleanup_verified
+        || !expected.technician_cleanup_verified
+        || expected.runner_request_id.is_some()
+        || expected.runner_name.is_some()
+        || expected.container_name.is_some()
+        || expected.runner_id.is_some()
+        || expected.order_id.is_some()
+    {
+        return Ok(false);
+    }
+    let changed = sql("UPDATE ci_scaleset_proofs
+         SET phase = ?2,
+             hub_cleanup_verified = 1,
+             technician_cleanup_verified = 1,
+             quarantine_reason = NULL,
+             updated_at = ?3
+         WHERE operation_id = ?1
+           AND run_id = ?4
+           AND node = ?5
+           AND organization = ?6
+           AND installation_id = ?7
+           AND repository = ?8
+           AND repository_id = ?9
+           AND scale_set_name = ?10
+           AND runner_group_id = ?11
+           AND owner_name = ?12
+           AND scale_set_id = ?13
+           AND session_id = ?14
+           AND image_alias = ?15
+           AND image_fingerprint = ?16
+           AND runner_request_id IS NULL
+           AND runner_name IS NULL
+           AND container_name IS NULL
+           AND runner_id IS NULL
+           AND order_id IS NULL
+           AND phase = ?17
+           AND hub_cleanup_verified = 0
+           AND technician_cleanup_verified = 1
+           AND quarantine_reason = ?18")?
+    .bind(expected.operation_id.to_string())
+    .bind(Phase::Cleaned.as_str())
+    .bind(ts(now))
+    .bind(&expected.run_id)
+    .bind(&expected.node)
+    .bind(&expected.organization)
+    .bind(expected.installation_id)
+    .bind(&expected.repository)
+    .bind(expected.repository_id)
+    .bind(&expected.scale_set_name)
+    .bind(expected.runner_group_id)
+    .bind(&expected.owner_name)
+    .bind(scale_set_id)
+    .bind(session_id)
+    .bind(&expected.image_alias)
+    .bind(&expected.image_fingerprint)
+    .bind(Phase::Quarantined.as_str())
+    .bind(quarantine_reason)
+    .update()
+    .await?;
+    Ok(changed == 1)
+}
+
 /// Quarantines a proof whose outcome or cleanup verification is ambiguous or failed.
 /// Keeps single-proof admission blocked across Hub restarts.
 pub async fn mark_quarantined(

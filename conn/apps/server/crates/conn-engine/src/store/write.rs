@@ -12,6 +12,9 @@ use super::schema::collection_of;
 use super::search::index_message;
 use super::{StoreResult, Tx, err, parse};
 
+/// Claude's driver: its background commands can first appear during a later run.
+const CLAUDE: &str = "claudeAgent";
+
 // The next queued run can reserve a provider row before it owns a native conversation.
 fn is_queued_provider_thread_placeholder(row: &Value) -> bool {
     row["status"] == "not_loaded"
@@ -107,8 +110,10 @@ impl Tx<'_> {
 
     /// `attributePendingBackgroundTasks` (`ProjectionStore.ts:915`): adapters resend whole
     /// rosters without runs, so the projection's copy of a task keeps the run it first appeared
-    /// under: the event's run, else the thread's active run. `None` when nothing changes; the
-    /// event itself keeps the provider's roster.
+    /// under: the event's run, else the thread's active run. A Claude command whose launch the
+    /// store can prove belongs to the run that launched it ([`Self::claude_command_launch`]),
+    /// even when it first appears during a later run. A label from another session is not
+    /// carried over. `None` when nothing changes; the event itself keeps the provider's roster.
     fn attributed_background_tasks(
         &self,
         thread_id: &str,
@@ -123,11 +128,21 @@ impl Tx<'_> {
         }
         let id = payload["id"].as_str().unwrap_or_default();
         let previous = self.entity(thread_id, "providerThreads", id)?;
+        // A known session replacement: the stored row and the event name different sessions.
+        // Claude's commands end with its process, so an earlier session's label names another
+        // command.
+        let replaced = previous.as_ref().is_some_and(|thread| {
+            let (old, new) = (&thread["providerSessionId"], &payload["providerSessionId"]);
+            old.is_string() && new.is_string() && old != new
+        });
+        let claude_command =
+            |task: &Value| payload["driver"] == CLAUDE && task["kind"] == "command";
         let known: Vec<(Value, Value)> = previous
             .as_ref()
             .and_then(|thread| thread["pendingBackgroundTasks"].as_array().cloned())
             .unwrap_or_default()
             .into_iter()
+            .filter(|task| !(replaced && claude_command(task)))
             .map(|task| (task["taskId"].clone(), task["runId"].clone()))
             .collect();
         let current = match run_id {
@@ -137,9 +152,16 @@ impl Tx<'_> {
         let mut projected = payload.clone();
         if let Some(tasks) = projected["pendingBackgroundTasks"].as_array_mut() {
             for task in tasks.iter_mut().filter(|task| !task["runId"].is_string()) {
-                let owner = match known.iter().find(|(id, _)| *id == task["taskId"]) {
-                    Some((_, owner)) => Some(owner.clone()).filter(Value::is_string),
-                    None => current.clone(),
+                let launched = match &previous {
+                    Some(previous) => {
+                        self.claude_command_launch(thread_id, payload, previous, task)?
+                    }
+                    None => None,
+                };
+                let owner = match (launched, known.iter().find(|(id, _)| *id == task["taskId"])) {
+                    (Some(launched), _) => Some(Value::String(launched)),
+                    (None, Some((_, owner))) => Some(owner.clone()).filter(Value::is_string),
+                    (None, None) => current.clone(),
                 };
                 if let Some(owner) = owner {
                     task["runId"] = owner;
@@ -147,6 +169,100 @@ impl Tx<'_> {
             }
         }
         Ok(Some(projected))
+    }
+
+    /// The run that launched an ownerless Claude background command, proved by the stored
+    /// command row of the same live session: the canonical item of the task's `nativeItemId`
+    /// is a `command_execution` with the same strong Claude reference, on this local and
+    /// provider thread, first written after the session opened, under a run of this provider
+    /// thread and instance. Any `itemId` or `sourceThreadId` on the task must agree. `None` when any of it is missing, conflicting or ambiguous; the caller then
+    /// keeps its earlier rule.
+    fn claude_command_launch(
+        &self,
+        thread_id: &str,
+        payload: &Value,
+        previous: &Value,
+        task: &Value,
+    ) -> StoreResult<Option<String>> {
+        let text = |value: &Value| value.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let (Some(provider_thread), Some(session_id), Some(instance), Some(native)) = (
+            text(&payload["id"]),
+            text(&payload["providerSessionId"]),
+            text(&payload["providerInstanceId"]),
+            text(&task["nativeItemId"]),
+        ) else {
+            return Ok(None);
+        };
+        if payload["driver"] != CLAUDE
+            || task["kind"] != "command"
+            || previous["providerSessionId"] != session_id.as_str()
+            || previous["providerInstanceId"] != instance.as_str()
+        {
+            return Ok(None);
+        }
+        // One roster entry per launch: two entries naming one tool call prove nothing.
+        let naming = payload["pendingBackgroundTasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|other| other["nativeItemId"] == native.as_str())
+            .count();
+        let item_id = conn_provider_support::ids::turn_item_from_item(CLAUDE, &native);
+        let agrees = |field: &str, want: &str| task[field].is_null() || task[field] == want;
+        if naming != 1 || !agrees("itemId", &item_id) || !agrees("sourceThreadId", thread_id) {
+            return Ok(None);
+        }
+        let Some(session) = self.entity(thread_id, "providerSessions", &session_id)? else {
+            return Ok(None);
+        };
+        if matches!(session["status"].as_str(), Some("stopped" | "error") | None) {
+            return Ok(None);
+        }
+        let Some(item) = self.entity(thread_id, "turnItems", &item_id)? else {
+            return Ok(None);
+        };
+        let reference = &item["nativeItemRef"];
+        let Some(owner) = text(&item["runId"]) else {
+            return Ok(None);
+        };
+        if item["type"] != "command_execution"
+            || reference["driver"] != CLAUDE
+            || reference["nativeId"] != native.as_str()
+            || reference["strength"] != "strong"
+            || item["threadId"] != thread_id
+            || item["providerThreadId"] != provider_thread.as_str()
+        {
+            return Ok(None);
+        }
+        let Some(run) = self.entity(thread_id, "runs", &owner)? else {
+            return Ok(None);
+        };
+        if run["providerThreadId"] != provider_thread.as_str()
+            || run["providerInstanceId"] != instance.as_str()
+        {
+            return Ok(None);
+        }
+        // An item first written before this session opened may be an earlier session's call
+        // under a reused id, even when a later write replaced it.
+        let (Some(opened), Some(written)) = (
+            self.first_seq(thread_id, "providerSessions", &session_id)?,
+            self.first_seq(thread_id, "turnItems", &item_id)?,
+        ) else {
+            return Ok(None);
+        };
+        Ok((written > opened).then_some(owner))
+    }
+
+    /// The sequence that first wrote a stored row.
+    fn first_seq(&self, thread_id: &str, kind: &str, id: &str) -> StoreResult<Option<i64>> {
+        self.tx
+            .prepare_cached(
+                "SELECT first_seq FROM entities WHERE thread_id = ?1 AND kind = ?2 AND id = ?3",
+            )
+            .map_err(err)?
+            .query_row(params![thread_id, kind, id], |row| row.get(0))
+            .optional()
+            .map_err(err)
     }
 
     /// Appends one domain event and applies it to the projection. Returns its sequence.
