@@ -5,12 +5,14 @@ use super::{
     MAX_CONFLICT_ATTEMPTS, MAX_PROFILE_PANELS, OrbitProfileClient, OrbitProfileSettings,
     PANELS_SECTION, ProfileError, ProfileResult, SectionPatch, gateway_value, invalid,
 };
-use crate::panels::{OrbitPanelDescriptor, decode_panel, is_valid_panel_url, panel_to_wire};
+use crate::panels::{
+    OrbitPanelDescriptor, decode_panel, is_valid_panel_url, panel_to_wire, panel_url_origin,
+};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const SCHEMA: i64 = 2;
 
@@ -50,20 +52,37 @@ pub enum PanelDriver {
 }
 
 impl PanelDriver {
-    /// The route to load after clearing a preview override.
-    fn default_url(&self) -> Option<&str> {
-        let Self::Orbit { url, dev, .. } = self else {
-            return None;
+    /// The row's own valid `url` and `dev.url`, in that order. A `previewUrl` is never one.
+    fn registered_urls(&self) -> impl Iterator<Item = &str> {
+        let (url, dev_url) = match self {
+            Self::Orbit { url, dev, .. } => (
+                url.as_deref(),
+                dev.as_ref()
+                    .and_then(|dev| dev.get("url"))
+                    .and_then(Value::as_str),
+            ),
+            Self::Builtin => (None, None),
         };
-        let dev_url = dev
-            .as_ref()
-            .and_then(|dev| dev.get("url"))
-            .and_then(Value::as_str);
-        [url.as_deref(), dev_url]
+        [url, dev_url]
             .into_iter()
             .flatten()
             .map(str::trim)
-            .find(|url| is_valid_panel_url(url))
+            .filter(|url| is_valid_panel_url(url))
+    }
+
+    /// The route to load after clearing a preview override.
+    fn default_url(&self) -> Option<&str> {
+        self.registered_urls().next()
+    }
+
+    /// The origins this registration names: those of its own `url` and `dev.url`. A `previewUrl`
+    /// is a route an agent can set, so it never registers an origin; it is at a registered origin
+    /// only when its origin equals one of these. A row with only a `previewUrl` has none.
+    #[must_use]
+    pub fn registered_origins(&self) -> BTreeSet<String> {
+        self.registered_urls()
+            .filter_map(panel_url_origin)
+            .collect()
     }
 
     fn preview_url(&self) -> Option<&str> {
@@ -344,7 +363,9 @@ fn orbit_descriptor(raw: &RawValue, item: &PanelItem) -> Option<OrbitPanelDescri
     };
     let mut row: Map<String, Value> = serde_json::from_str(raw.get()).ok()?;
     let preview = item.driver.preview_url();
-    // With no loadable route, retain the raw URL so an upsert can still repair the row.
+    // With no loadable route, retain the raw URL so an upsert can still repair the row. A
+    // preview-only row loads its preview through `url`, but `url` then names a route, not a
+    // registration: bridge access follows `PanelDriver::registered_origins` only.
     if let Some(default) = item.driver.default_url().or(preview) {
         row.insert("url".into(), default.into());
     }

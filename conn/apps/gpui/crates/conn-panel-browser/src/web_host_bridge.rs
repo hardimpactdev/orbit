@@ -5,8 +5,9 @@
 //! - Only bundled panels served from their own canonical folder directly inside the app bundle's
 //!   `Contents/Resources/panels` (or dev/automation `CONN_BUNDLED_PANELS_DIR` fallback) may hold any
 //!   `conn.*` capability, and only for their own declared `(panel_id, capability)` pair.
-//! - Every `/conn/*` endpoint requires the session's 256-bit bearer token, enforces exact
-//!   same-origin matching against the bridge's own loopback origin, and checks fine-grained
+//! - Every `/conn/*` endpoint requires the session's 256-bit bearer token, serves only requests
+//!   without an `Origin` or from the panel's mounted registered origin (the bridge's own loopback
+//!   origin for bundled files), and checks fine-grained
 //!   per-method / per-command / per-action allowlists.
 //! - Server RPCs and streams route through the owning thread's live `conn_client::Connection`
 //!   (primary or linked environment automatically), so server bearer tokens never enter CEF.
@@ -214,22 +215,25 @@ impl fmt::Debug for HostBridgeRuntime {
 /// Shared state held inside `BridgeState` for `/conn/*` endpoints.
 #[derive(Debug)]
 pub struct HostBridgeState {
-    pub local_origin: String,
+    /// The registered origin the panel is mounted at (the bridge's own origin for bundled files);
+    /// `None` serves no page origin.
+    pub mounted_origin: Option<String>,
     pub runtime: HostBridgeRuntime,
     active_sse: Arc<AtomicUsize>,
 }
 
 impl HostBridgeState {
-    pub fn new(local_origin: String, runtime: HostBridgeRuntime) -> Self {
+    pub fn new(mounted_origin: Option<String>, runtime: HostBridgeRuntime) -> Self {
         Self {
-            local_origin,
+            mounted_origin,
             runtime,
             active_sse: Arc::new(AtomicUsize::new(0)),
         }
     }
 
+    /// The bridge-wide origin rule, re-checked here: no `Origin`, or the mounted origin.
     fn origin_allowed(&self, origin: Option<&str>) -> bool {
-        !origin.is_some_and(|o| o != self.local_origin)
+        origin.is_none_or(|origin| self.mounted_origin.as_deref() == Some(origin))
     }
 
     fn current_connection(&self) -> Option<Connection> {
