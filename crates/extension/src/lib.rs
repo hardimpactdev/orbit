@@ -42,11 +42,11 @@ pub mod task_merge;
 use serde_json::{Map, Value, json};
 
 pub use host::{
-    AcceptedTaskTurn, ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential,
-    DatabaseCredentialKind, DatabaseCredentialTarget, DockerPort, DockerProcess, DockerRestart,
-    DockerVolume, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner, Host, HostLock,
-    HostResult, InstanceFacts, MacRunner, NodeFacts, OperationFacts, OperationOutput,
-    OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, RestrictedClone,
+    AcceptedTaskTurn, AdmitOperation, ConnEnvironmentAccess, DatabaseConnection,
+    DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget, DockerPort,
+    DockerProcess, DockerRestart, DockerVolume, GitHubContentsAccess, GitHubQueueAccess,
+    GitHubRunner, Host, HostLock, HostResult, InstanceFacts, MacRunner, NodeFacts, OperationFacts,
+    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, RestrictedClone,
     ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret,
     StartProcess, TaskPullRequest, Transactions,
 };

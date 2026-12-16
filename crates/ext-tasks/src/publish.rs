@@ -146,6 +146,8 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     if already_published(task, &review.commit).await? {
         return Ok(());
     }
+    // Recorded before the first step, so a release that fails or ends without a known outcome still counts as started.
+    tasks::transaction(async { mark_release_started(task, Utc::now()).await }).await?;
     let result = publish(host, task, review).await;
     tasks::transaction(async {
         workflow::record_publish(task, None).await?;
@@ -168,6 +170,33 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     })
     .await?;
     result.map(|_| ())
+}
+
+async fn mark_release_started(task: i64, now: DateTime<Utc>) -> HostResult<()> {
+    store::sql(
+        "UPDATE tasks SET release_started_at = coalesce(release_started_at, ?2) WHERE id = ?1",
+    )?
+    .bind(task)
+    .bind(store::ts(now))
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// Whether Orbit ever began to publish the task: a recorded pull request, a release that started (even one that failed
+/// or never reported), or a recorded merge.
+pub(crate) async fn started(task: i64) -> HostResult<bool> {
+    Ok(store::sql(
+        "SELECT release_started_at IS NOT NULL OR merged_at IS NOT NULL
+             OR EXISTS (SELECT 1 FROM task_publications WHERE task_id = tasks.id)
+         FROM tasks WHERE id = ?1",
+    )?
+    .bind(task)
+    .scalar::<bool>()
+    .await
+    .map_err(crate::database_error)?
+    .unwrap_or(false))
 }
 
 /// Stores the published pull request. A new commit on the same pull request keeps the time it was first published.

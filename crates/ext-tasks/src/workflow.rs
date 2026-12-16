@@ -249,7 +249,25 @@ struct Workflow {
     publish_operation: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     interactive: Option<InteractiveWorkflow>,
+    /// The opaque identifier of the verified approval that `Step::Approved` holds, minted with each approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_approval_id: Option<String>,
+    /// The `task:request-changes` round this work belongs to. It pins the hold before publication for its round, and
+    /// stays after the round's approval until the task ends or another round replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    correction: Option<CorrectionRound>,
     step: Step,
+}
+
+/// The correction round a workflow runs, as recorded at admission. The feedback stays in `task_corrections`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CorrectionRound {
+    pub(crate) round: u32,
+    pub(crate) request_id: Uuid,
+    pub(crate) prior_candidate: Commit,
+    /// Whether this round's fresh reviewer conversation was already started.
+    #[serde(default)]
+    pub(crate) reviewer_started: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -609,6 +627,8 @@ async fn queue(
         feedback_base: None,
         publish_operation: None,
         interactive: None,
+        review_approval_id: None,
+        correction: None,
         step,
     })
 }
@@ -709,6 +729,13 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                         ),
                         None => format!("{previous} and implement the requested work."),
                     }
+                };
+                let instruction = match &workflow.correction {
+                    Some(round) => format!(
+                        "{instruction}\n\n{}",
+                        crate::correction::context(task, round).await?
+                    ),
+                    None => instruction,
                 };
                 active.nudged = false;
                 active.turn = Turn::Pending {
@@ -893,7 +920,7 @@ async fn dispatch(host: &dyn Host, task: i64) -> HostResult<()> {
     Ok(())
 }
 
-async fn dispatch_with_host(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
+pub(crate) async fn dispatch_with_host(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     let _ = dispatch_inner(&**host, Some(host), task, None).await?;
     Ok(())
 }
@@ -1416,6 +1443,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             next.merge_round = workflow.merge_round.take();
             next.feedback_base = workflow.feedback_base.take();
             next.interactive = workflow.interactive.take();
+            next.correction = workflow.correction.take();
             *workflow = next;
         }
         Verdict::Approved { .. } => {
@@ -1440,9 +1468,16 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 };
                 next.merge_round = workflow.merge_round.take();
                 next.interactive = workflow.interactive.take();
+                next.correction = workflow.correction.take();
                 *workflow = next;
             } else {
                 store::progress(task, task, TaskStatus::WaitingForReview).await?;
+                // Every verified approval gets its own identifier, even when it approves a commit approved before.
+                let approval = Uuid::new_v4().simple().to_string();
+                if let Some(round) = &workflow.correction {
+                    crate::correction::approved(task, round, &receipt.commit, &approval).await?;
+                }
+                workflow.review_approval_id = Some(approval);
                 workflow.step = Step::Approved(receipt.commit);
             }
         }
@@ -1459,6 +1494,8 @@ impl Workflow {
 
     fn publication_candidate(&self) -> Option<&Commit> {
         match &self.step {
+            // A correction pins the hold: its approval waits for an explicit task:complete.
+            Step::Approved(_) if self.correction.is_some() => None,
             Step::Approved(commit)
                 if self.merge_round.is_some()
                     || self.feedback_base.is_some()
@@ -1509,12 +1546,71 @@ pub(crate) async fn approved_review(task: i64) -> HostResult<Option<ReviewedPull
     }
 }
 
+/// The approval a top-level task's workflow holds, as `task:request-changes` and its read see it.
+#[derive(Debug)]
+pub(crate) struct HeldApproval {
+    pub commit: Commit,
+    /// Null only on an approval recorded before approvals had identifiers and not yet migrated.
+    pub approval_id: Option<String>,
+    /// Nothing publishes the approval on its own: no merge round, no GitHub feedback, no automatic publication and no
+    /// release in progress.
+    pub held: bool,
+    pub orchestration: TaskOrchestration,
+}
+
+/// The approval the task's workflow holds, or `None` when its step is not `Approved`.
+pub(crate) async fn held_approval(task: i64) -> HostResult<Option<HeldApproval>> {
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(None);
+    };
+    let Step::Approved(commit) = &workflow.step else {
+        return Ok(None);
+    };
+    let held = workflow.publication_candidate().is_none()
+        && workflow.publish_operation.is_none()
+        && workflow.merge_round.is_none()
+        && workflow.feedback_base.is_none()
+        && workflow.interactive.is_none();
+    Ok(Some(HeldApproval {
+        commit: commit.clone(),
+        approval_id: workflow.review_approval_id.clone(),
+        held,
+        orchestration: workflow.orchestration,
+    }))
+}
+
+/// Revokes the held approval and queues the parent correction turn on the task's own branch, under the task lock and
+/// inside the caller's transaction. The turn is recorded with its client request ID before it reaches Conn.
+pub(crate) async fn begin_correction(
+    task: i64,
+    orchestration: TaskOrchestration,
+    round: CorrectionRound,
+    instruction: &str,
+) -> HostResult<()> {
+    let group = tasks::find(task).await?;
+    let mut next = queue(
+        &group,
+        &group,
+        orchestration,
+        Role::Implementer,
+        None,
+        instruction,
+    )
+    .await?;
+    next.correction = Some(round);
+    tasks_store::clear(task, Utc::now()).await?;
+    store::save(task, &next).await?;
+    changed(task).await
+}
+
 pub(crate) struct PendingCheck {
     pub handoff_id: i64,
     pub commit: Commit,
     pub operation: Option<Uuid>,
     pub merge_round: Option<MergeRound>,
     pub feedback_base: Option<Commit>,
+    /// The prior approved candidate a correction round must change.
+    pub correction_base: Option<Commit>,
 }
 
 pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>> {
@@ -1528,6 +1624,7 @@ pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>>
                 },
             merge_round,
             feedback_base,
+            correction,
             ..
         }) => Some(PendingCheck {
             handoff_id: handoff,
@@ -1535,6 +1632,7 @@ pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>>
             operation,
             merge_round,
             feedback_base,
+            correction_base: correction.map(|round| round.prior_candidate),
         }),
         _ => None,
     })
@@ -1564,6 +1662,8 @@ enum Recovery {
     None,
     /// A prompt was saved but Conn never acknowledged it. Its request ID makes a resend idempotent.
     Dispatch,
+    /// A correction's delivery was checked into `Step::Checking` but its check Operation never started: start it once.
+    Check,
     /// Work stopped without a result. Flag it unless the Operation still runs.
     Flag {
         operation: Option<Uuid>,
@@ -1591,6 +1691,11 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
             AttentionReason::TurnFailed,
             "The interactive follow-up prompt was not acknowledged by Conn. Replay task:turn with the same request_id and prompt to reconcile it.",
         ),
+        Step::Checking {
+            operation: None, ..
+        } if workflow.correction.is_some() && attention != Some(AttentionReason::CheckFailed) => {
+            return Ok(Recovery::Check);
+        }
         Step::Checking { operation, .. } => (
             *operation,
             AttentionReason::CheckFailed,
@@ -1598,10 +1703,11 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
         ),
         Step::Approved(commit)
             if (workflow.publish_operation.is_some()
-                || workflow.merge_round.is_some()
-                || workflow.feedback_base.is_some()
-                || (workflow.checked_mode == Some(publish::Mode::PrWhenDone)
-                    && publish::mode(group).await? == publish::Mode::PrWhenDone))
+                || (workflow.correction.is_none()
+                    && (workflow.merge_round.is_some()
+                        || workflow.feedback_base.is_some()
+                        || (workflow.checked_mode == Some(publish::Mode::PrWhenDone)
+                            && publish::mode(group).await? == publish::Mode::PrWhenDone))))
                 && !publish::already_published(task, commit).await? =>
         {
             (
@@ -1639,6 +1745,12 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
             Recovery::Dispatch => {
                 tracing::info!(task, "Resending an unacknowledged task agent prompt");
                 dispatch_with_host(host, task).await?;
+            }
+            Recovery::Check => {
+                if let Some(pending) = pending_check(task).await? {
+                    tracing::info!(task, "Starting the check of a correction delivery");
+                    check::start(host, task, pending).await?;
+                }
             }
             Recovery::Flag {
                 operation,
@@ -1700,6 +1812,7 @@ pub(crate) async fn check_finished(
                     next.merge_round = workflow.merge_round;
                     next.feedback_base = workflow.feedback_base;
                     next.interactive = workflow.interactive;
+                    next.correction = workflow.correction;
                     store::save(task, &next).await?;
                 } else {
                     check_attention(task, &message).await?;
@@ -1746,10 +1859,33 @@ async fn checking(task: i64, handoff: i64, commit: &Commit) -> HostResult<Workfl
 async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> HostResult<()> {
     let group = tasks::find(task).await?;
     let work = tasks::find(workflow.work).await?;
-    let instruction = format!(
+    let mut instruction = format!(
         "Independently review checked commit {}. Use the review receipt to record your verdict.",
         commit.as_str()
     );
+    let mut correction = workflow.correction;
+    if let Some(round) = &mut correction {
+        let _ = write!(
+            instruction,
+            "\n\nThis is correction round {} of an approved task. Review the whole combined candidate on this branch, not only the latest change, against the requested correction and the prior approved candidate.\n\n{}",
+            round.round,
+            crate::correction::context(task, round).await?,
+        );
+        if !round.reviewer_started {
+            // A fresh, independent reviewer: a new conversation, never the one that approved the prior candidate.
+            let reviewer = store::agent_for(
+                group.id,
+                work.id,
+                Role::Reviewer,
+                Role::Reviewer.scope(workflow.orchestration),
+            )
+            .await?;
+            let prior = store::agent(reviewer).await?;
+            crate::correction::record_prior_reviewer(task, round, &prior.view(group.id)).await?;
+            store::new_conversation(reviewer).await?;
+            round.reviewer_started = true;
+        }
+    }
     let mut next = queue(
         &group,
         &work,
@@ -1759,10 +1895,16 @@ async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> Host
         &instruction,
     )
     .await?;
-    next.checked_mode = Some(publish::mode(&group).await?);
+    // A correction's approval stays held even if the Project or the task now publishes when done.
+    next.checked_mode = if correction.is_some() {
+        Some(publish::Mode::ReviewBeforePr)
+    } else {
+        Some(publish::mode(&group).await?)
+    };
     next.merge_round = workflow.merge_round;
     next.feedback_base = workflow.feedback_base;
     next.interactive = workflow.interactive;
+    next.correction = correction;
     store::save(task, &next).await
 }
 

@@ -606,7 +606,7 @@ jobs:
             apple-signing-verified-commander-darwin-arm64-*)
               {
                 echo "### Verified Commander Signing Input (Pinned CEF Release)"
-                echo "- Target: \`commander-darwin-arm64\` (verified eligible pinned signing input; Hub signing activation remains gated pending real same-team Mac end-to-end guest proof)"
+                echo "- Target: \`commander-darwin-arm64\` (verified eligible pinned signing input; eligible for Hub automatic signing)"
                 echo "- Chromium pin: \`$CEF_PIN_STATUS\` (fixed release tag \`$CEF_RELEASE_TAG\`)"
                 echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
                 echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
@@ -857,8 +857,7 @@ jobs:
         run: *confirm_verified_artifact
 
   # ----------------------------------------------------------------------------
-  # Commander Desktop (commander-darwin-arm64) — verified eligible pinned input
-  # (Hub signing activation remains gated pending real same-team Mac guest proof)
+  # Commander Desktop (commander-darwin-arm64) — eligible-only automatic signing
   # Official unsigned `Conn GPUI.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
   # the verified matching signed CEF release tuple (`cef_pin_status=pinned`)
   # authorizes and uploads `apple-signing-verified-commander-darwin-arm64-*`.

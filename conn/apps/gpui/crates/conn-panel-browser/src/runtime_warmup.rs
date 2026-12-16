@@ -92,7 +92,7 @@ pub fn prepare_after_launch() {
     let spawned = std::thread::Builder::new()
         .name("conn-web-prepare".into())
         .spawn(|| {
-            if let Err(err) = prepare_files() {
+            if let Err(err) = prepare_files(PrepareTrigger::Eager) {
                 log::debug!("Chromium preparation at launch did not finish: {err}");
             }
         });
@@ -163,14 +163,39 @@ fn begin_inner(cx: &mut App) {
     .detach();
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrepareTrigger {
+    Eager,
+    Demand,
+}
+
 /// Download (first run) and helper apps. One caller at a time.
-fn prepare_files() -> Result<(), WebError> {
-    let _preparing = PREPARING
+///
+/// Eager launch prep skips work inside `preparing` once demand warm-up has set `begun`, so a late
+/// launch thread cannot re-run `ensure_installed` after demand has begun. Demand always verifies.
+fn prepare_files_with<E>(
+    preparing: &Mutex<()>,
+    begun: &AtomicBool,
+    trigger: PrepareTrigger,
+    run: impl FnOnce() -> Result<(), E>,
+) -> Result<bool, E> {
+    let _preparing = preparing
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let runtime = WebRuntime::global();
-    runtime.ensure_installed(|_| {})?;
-    runtime.prepare()
+    if trigger == PrepareTrigger::Eager && begun.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+    run()?;
+    Ok(true)
+}
+
+fn prepare_files(trigger: PrepareTrigger) -> Result<(), WebError> {
+    prepare_files_with(&PREPARING, &BEGUN, trigger, || {
+        let runtime = WebRuntime::global();
+        runtime.ensure_installed(|_| {})?;
+        runtime.prepare()
+    })?;
+    Ok(())
 }
 
 /// Verifies that early macOS malloc-zone registration succeeded at `malloc_zones[0]` before
@@ -195,7 +220,7 @@ fn verify_background_dlopen_allowed(status: Option<EarlyZoneStatus>) -> Result<(
 
 /// Download (first run), helper apps and framework mapping: all file work, off the main thread.
 fn prepare_off_main_thread() -> Result<(), WebError> {
-    prepare_files()?;
+    prepare_files(PrepareTrigger::Demand)?;
     verify_background_dlopen_allowed(conn_web::early_malloc_zone_status())?;
     WebRuntime::global().preload_framework()
 }
@@ -260,5 +285,143 @@ mod tests {
                 "status {rejected:?} must refuse background CEF dlopen, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn demand_first_skips_late_eager_and_allows_retry() {
+        let preparing = Mutex::new(());
+        let begun = AtomicBool::new(false);
+        let mut demand_runs = 0;
+        let mut eager_runs = 0;
+
+        begun.store(true, Ordering::Release);
+        assert!(
+            matches!(
+                prepare_files_with(&preparing, &begun, PrepareTrigger::Demand, || {
+                    demand_runs += 1;
+                    Ok::<(), WebError>(())
+                }),
+                Ok(true)
+            ),
+            "demand must run full prep"
+        );
+        assert!(
+            matches!(
+                prepare_files_with(&preparing, &begun, PrepareTrigger::Eager, || {
+                    eager_runs += 1;
+                    Ok::<(), WebError>(())
+                }),
+                Ok(false)
+            ),
+            "late eager must skip inside PREPARING once BEGUN is set"
+        );
+
+        // Failure resets BEGUN; a later demand retry still verifies and blocks late eager.
+        begun.store(false, Ordering::Release);
+        begun.store(true, Ordering::Release);
+        assert!(
+            matches!(
+                prepare_files_with(&preparing, &begun, PrepareTrigger::Demand, || {
+                    demand_runs += 1;
+                    Ok::<(), WebError>(())
+                }),
+                Ok(true)
+            ),
+            "demand retry must run full prep"
+        );
+        assert!(
+            matches!(
+                prepare_files_with(&preparing, &begun, PrepareTrigger::Eager, || {
+                    eager_runs += 1;
+                    Ok::<(), WebError>(())
+                }),
+                Ok(false)
+            ),
+            "late eager after retry must skip"
+        );
+        assert_eq!(demand_runs, 2, "demand must verify on initial and retry");
+        assert_eq!(eager_runs, 0, "late eager must never run after BEGUN");
+    }
+
+    #[test]
+    fn eager_first_serializes_then_demand_verifies() {
+        use std::sync::Barrier;
+
+        let preparing = Mutex::new(());
+        let begun = AtomicBool::new(false);
+        let order = Mutex::new(Vec::<&'static str>::new());
+        let entered = Barrier::new(2);
+        let release = Barrier::new(2);
+
+        std::thread::scope(|s| {
+            let eager = s.spawn(|| {
+                prepare_files_with(&preparing, &begun, PrepareTrigger::Eager, || {
+                    if let Ok(mut log) = order.lock() {
+                        log.push("eager-start");
+                    }
+                    entered.wait();
+                    release.wait();
+                    if let Ok(mut log) = order.lock() {
+                        log.push("eager-end");
+                    }
+                    Ok::<(), WebError>(())
+                })
+            });
+
+            entered.wait();
+            begun.store(true, Ordering::Release);
+            let demand = s.spawn(|| {
+                prepare_files_with(&preparing, &begun, PrepareTrigger::Demand, || {
+                    if let Ok(mut log) = order.lock() {
+                        log.push("demand");
+                    }
+                    Ok::<(), WebError>(())
+                })
+            });
+            release.wait();
+
+            assert!(matches!(eager.join(), Ok(Ok(true))), "eager-first must run");
+            assert!(
+                matches!(demand.join(), Ok(Ok(true))),
+                "demand must still verify after eager"
+            );
+        });
+
+        let events = order.lock().map(|log| log.clone()).unwrap_or_default();
+        assert_eq!(
+            events,
+            vec!["eager-start", "eager-end", "demand"],
+            "eager must finish under PREPARING before demand verifies"
+        );
+    }
+
+    #[test]
+    fn failed_eager_then_demand_verifies() {
+        let preparing = Mutex::new(());
+        let begun = AtomicBool::new(false);
+        let mut demand_runs = 0;
+
+        let eager = prepare_files_with(&preparing, &begun, PrepareTrigger::Eager, || {
+            Err(WebError::Download("offline".into()))
+        });
+        assert!(
+            matches!(eager, Err(WebError::Download(_))),
+            "failed eager must return its error: {eager:?}"
+        );
+        assert!(
+            !begun.load(Ordering::Acquire),
+            "failed eager must not set BEGUN"
+        );
+
+        begun.store(true, Ordering::Release);
+        let demand = prepare_files_with(&preparing, &begun, PrepareTrigger::Demand, || {
+            demand_runs += 1;
+            Ok::<(), WebError>(())
+        });
+        assert!(
+            matches!(demand, Ok(true)),
+            "demand after failed eager must verify: {demand:?}"
+        );
+        assert_eq!(demand_runs, 1, "demand must run once after failed eager");
     }
 }

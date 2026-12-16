@@ -466,6 +466,10 @@ pub struct OperationFacts {
 #[derive(Debug, Default)]
 pub struct OperationOutput(serde_json::Value);
 
+/// The admission step of [`Host::start_admitted_operation`]: given the recorded Operation's ID, it commits the work
+/// that the Operation's job then carries out.
+pub type AdmitOperation = Box<dyn FnOnce(Uuid) -> BoxFuture<'static, HostResult<()>> + Send>;
+
 impl OperationOutput {
     /// Encodes the result for use in the Operation response.
     ///
@@ -798,6 +802,22 @@ pub trait Host: Transactions {
         lock: HostLock,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<axum::response::Response>>;
+    /// Records a Gateway-local Operation, lets `admit` commit the work that names it while the caller still holds `lock`,
+    /// then runs `job` and returns the standard HTTP 202 response. When `admit` refuses, the Operation settles failed
+    /// with that refusal, `job` never runs and the refusal is returned.
+    fn start_admitted_operation(
+        &self,
+        kind: &'static str,
+        lock: HostLock,
+        admit: AdmitOperation,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<axum::response::Response>>;
+    /// The standard HTTP 202 response for an Operation recorded earlier, as its start returned it, or `None` when no
+    /// Operation has that ID. For a request replayed with its own identity.
+    fn accepted_operation(
+        &self,
+        id: Uuid,
+    ) -> BoxFuture<'_, HostResult<Option<axum::response::Response>>>;
     /// Starts an in-flight internal Operation whose node orders can be cancelled.
     fn start_internal_operation(
         &self,

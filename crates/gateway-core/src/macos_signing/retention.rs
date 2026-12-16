@@ -22,14 +22,16 @@ use std::path::{Component, Path, PathBuf};
 
 use data_encoding::HEXLOWER;
 use orbit_proto::macos_signing::{
-    BINARY_RECEIPT_FIELDS, CHROMIUM_RECEIPT_FIELDS, Sha256Hex, SignReceipt,
+    APP_RECEIPT_FIELDS, ApprovedBundle, BINARY_RECEIPT_FIELDS, CHROMIUM_RECEIPT_FIELDS,
+    COMMANDER_APP_RECEIPT_FIELDS, SIGNED_CEF_RUNTIME_BINDING_FIELDS, Sha256Hex, SignReceipt,
+    SignedCefRuntimeBinding,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use super::{ALLOWED_APP_RECEIPT_KEYS, ArchiveFormat, SignError, error_code};
+use super::{ArchiveFormat, SignError, error_code};
 use crate::api::constant_time_eq;
 
 /// Current schema version for persisted [`RetainedBinding`] records.
@@ -87,6 +89,8 @@ pub(super) struct RetainedBinding {
     pub(super) cef_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) signed_cef_runtime: Option<SignedCefRuntimeBinding>,
     pub(super) source_commit: String,
     pub(super) input_sha256: Sha256Hex,
     pub(super) input_bytes: u64,
@@ -140,6 +144,10 @@ impl RetainedBinding {
                     && a.bundle_id == b.bundle_id
                     && a.team_id == b.team_id
                     && a.signed_helpers == b.signed_helpers
+                    && signed_cef_runtime_matches(
+                        a.signed_cef_runtime.as_ref(),
+                        b.signed_cef_runtime.as_ref(),
+                    )
                     && constant_time_eq(a.sha256.as_str().as_bytes(), b.sha256.as_str().as_bytes())
                     && a.bytes == b.bytes
                     && a.output == b.output
@@ -193,6 +201,10 @@ impl RetainedBinding {
             && self.release_version == other.release_version
             && self.cef_version == other.cef_version
             && self.platform == other.platform
+            && signed_cef_runtime_matches(
+                self.signed_cef_runtime.as_ref(),
+                other.signed_cef_runtime.as_ref(),
+            )
             && self.source_commit == other.source_commit
             && constant_time_eq(
                 self.input_sha256.as_str().as_bytes(),
@@ -201,6 +213,25 @@ impl RetainedBinding {
             && self.input_bytes == other.input_bytes
             && self.artifact_filename == other.artifact_filename
             && receipt_matches
+    }
+}
+
+fn signed_cef_runtime_matches(
+    a: Option<&SignedCefRuntimeBinding>,
+    b: Option<&SignedCefRuntimeBinding>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.cef_version == b.cef_version
+                && a.platform == b.platform
+                && constant_time_eq(
+                    a.archive_sha256.as_str().as_bytes(),
+                    b.archive_sha256.as_str().as_bytes(),
+                )
+                && a.archive_bytes == b.archive_bytes
+        }
+        _ => false,
     }
 }
 
@@ -563,7 +594,10 @@ fn validate_binding_receipt_keys(
         ));
     };
     let allowed = match expected_receipt {
-        SignReceipt::App(_) => ALLOWED_APP_RECEIPT_KEYS,
+        SignReceipt::App(receipt) => match receipt.bundle {
+            ApprovedBundle::Station => APP_RECEIPT_FIELDS,
+            ApprovedBundle::ConnGpui => COMMANDER_APP_RECEIPT_FIELDS,
+        },
         SignReceipt::Binary(_) => BINARY_RECEIPT_FIELDS,
         SignReceipt::Chromium(_) => CHROMIUM_RECEIPT_FIELDS,
     };
@@ -572,6 +606,29 @@ fn validate_binding_receipt_keys(
             return Err(VerifyError::Tampered(format!(
                 "retained binding.json receipt contains unexpected field {key:?}"
             )));
+        }
+    }
+    if let SignReceipt::App(receipt) = expected_receipt {
+        if receipt.bundle.requires_signed_cef_runtime() {
+            let Some(cef_map) = receipt_map
+                .get("signed_cef_runtime")
+                .and_then(Value::as_object)
+            else {
+                return Err(VerifyError::Tampered(
+                    "retained binding.json receipt.signed_cef_runtime must be a JSON object".into(),
+                ));
+            };
+            for key in cef_map.keys() {
+                if !SIGNED_CEF_RUNTIME_BINDING_FIELDS.contains(&key.as_str()) {
+                    return Err(VerifyError::Tampered(format!(
+                        "retained binding.json receipt.signed_cef_runtime contains unexpected field {key:?}"
+                    )));
+                }
+            }
+        } else if receipt_map.contains_key("signed_cef_runtime") {
+            return Err(VerifyError::Tampered(
+                "retained binding.json receipt contains disallowed signed_cef_runtime".into(),
+            ));
         }
     }
     let Some(output_map) = receipt_map.get("output").and_then(Value::as_object) else {

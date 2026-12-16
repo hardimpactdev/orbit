@@ -147,6 +147,17 @@ pub(super) async fn accept(agent: i64, accepted: &AcceptedTaskTurn) -> HostResul
     Ok(())
 }
 
+/// Starts the agent's next turn in a new Conn conversation. Its earlier conversation stays in the task's history.
+pub(super) async fn new_conversation(agent: i64) -> HostResult<()> {
+    sql("UPDATE task_agents SET environment_id = NULL, conversation_id = NULL, usage = NULL, line_diff = NULL
+         WHERE id = ?1")?
+    .bind(agent)
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(())
+}
+
 pub(super) async fn state(agent: i64, state: AgentState) -> HostResult<()> {
     sql("UPDATE task_agents SET state = ?2 WHERE id = ?1")?
         .bind(agent)
