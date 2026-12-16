@@ -22,6 +22,9 @@ sequenceDiagram
   %%> Facts kept per job attempt:
   %%> - workflow, head SHA, event, pull request number when known, runner labels, status, created, started and completed times, assigned runner ID and name, conclusion, and when the Hub read them
   %%> - never logs, step output, tokens or raw payloads
+  %%> When an attempt is finished:
+  %%> - only when GitHub reports the run attempt itself as `completed` (in the run listing, `GET /repositories/{id}/actions/runs/{run_id}`, or `GET /repositories/{id}/actions/runs/{run_id}/attempts/{attempt}`), stored with the attempt's completed time
+  %%> - never because every listed job has completed: while the run attempt runs, its jobs list can still lack jobs waiting on `needs` and matrix or reusable-workflow jobs that expand later, so such an attempt stays active and is read again
   alt task pull request published
     T-)G: Publication hint<br/>source · published head SHA
     %%> What it does:
@@ -68,12 +71,12 @@ sequenceDiagram
     %%> Reads (by repository ID, `per_page=100`):
     %%> - a hint: `GET /repositories/{id}/actions/runs?head_sha={sha}`
     %%> - recent discovery: `GET /repositories/{id}/actions/runs?created=>={since}` for runs created in the last 24 hours, at most 10 pages
-    %%> - an active attempt: `GET /repositories/{id}/actions/runs/{run_id}`, which also shows a newer attempt of the run
-    G->>GH: List the jobs of each unfinished attempt<br/>runs/{run_id}/attempts/{attempt}/jobs
+    %%> - an active attempt: `GET /repositories/{id}/actions/runs/{run_id}/attempts/{attempt}` for its own status, and `GET /repositories/{id}/actions/runs/{run_id}` for a newer attempt of the run
+    G->>GH: List the jobs of each attempt not stored as finished<br/>runs/{run_id}/attempts/{attempt}/jobs
     %%> Checks:
     %%> - every page is read until GitHub's `total_count` is reached, as for required checks; a count that changes between pages, a page over the size, or pages that run out early fail the read
     %%> - each run and job must name the source's repository ID
-    %%> - an attempt already stored as finished is not read again
+    %%> - an attempt already stored as finished (its run attempt `completed`) is not read again; an attempt whose run attempt is `completed` in this read gets its jobs listed once more in the same refresh, after that status, so its last jobs are stored before it counts as finished
     alt incomplete or failed answer
       %% path: incomplete
       GH--xG: Short page · changed count · 5xx · timeout
@@ -83,17 +86,18 @@ sequenceDiagram
       %%> - recent discovery that reaches its page limit before `total_count` is incomplete in the same way, and the summary says so
     else complete answer
       GH-->>G: Runs · attempts · jobs<br/>status · runner · conclusion
-      G->>D: Upsert job attempts<br/>one transaction per attempt · source current
+      G->>D: Upsert job attempts<br/>one transaction per attempt · finished only when the run attempt completed · source current
       %%> What it does:
       %%> - a job stored as `completed` stays completed with its conclusion and times: a later read that shows it unfinished is an out-of-order answer and is ignored, and a rerun is a new attempt with new job IDs, so a finished attempt never reopens
+      %%> - the attempt is marked finished only in the transaction that stores its run attempt as `completed` together with a complete jobs list read after that status; completed jobs alone never mark it finished
       %%> - an unfinished job takes the newest status, runner ID and name, and times
       %%> - a run GitHub answers `404` for while the source is readable was deleted: its attempts are removed
     end
   end
   opt periodic tick
-    G->>D: Remove expired records<br/>finished attempts after 30 days
+    G->>D: Remove expired records<br/>attempts finished over 30 days ago
     %%> What it does:
-    %%> - an attempt whose jobs all finished is removed 30 days after its last job completed; an active attempt is always kept, also while its source is `unknown`
+    %%> - an attempt is removed with its jobs 30 days after GitHub reported its run attempt `completed`; an attempt whose run attempt is not `completed` is active and always kept, whatever its listed jobs show, also while its source is `unknown`
   end
   Note over T,GH: Known gap · rerun of an old run<br/>started and finished between two scans
   %%> What it does:
