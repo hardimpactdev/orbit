@@ -307,34 +307,25 @@ impl PendingSends {
         };
         self.thread_entries(env, thread_id)
             .filter(|entry| {
-                entry.intent != SendIntent::Queue
+                // Messages with attachments carry temporary pre-claim upload ids; let the
+                // server's echo adopt `ChatView::sent_images` under the claimed server ids.
+                entry.files.is_empty()
+                    && entry.intent != SendIntent::Queue
                     && matches!(
                         entry.state,
                         OutboxState::Pending | OutboxState::Sending | OutboxState::Accepted
                     )
             })
-            .map(|entry| {
-                let attachments: Vec<ChatAttachment> = entry
-                    .files
-                    .iter()
-                    .filter_map(|file| match file {
-                        OutboxFile::Uploaded { attachment } => {
-                            conn_contract::from_json(attachment.clone()).ok()
-                        }
-                        OutboxFile::Local { .. } => None,
-                    })
-                    .collect();
-                conn_state::TimelineEntry::User {
-                    id: format!("turn-item:{}", entry.message_id),
-                    text: entry.text.clone(),
-                    created_by_agent: false,
-                    sender: None,
-                    created_at: None,
-                    attachments,
-                    is_steer: false,
-                    review_comments: Vec::new(),
-                    run_id: None,
-                }
+            .map(|entry| conn_state::TimelineEntry::User {
+                id: format!("turn-item:{}", entry.message_id),
+                text: entry.text.clone(),
+                created_by_agent: false,
+                sender: None,
+                created_at: None,
+                attachments: Vec::new(),
+                is_steer: false,
+                review_comments: Vec::new(),
+                run_id: None,
             })
             .collect()
     }
