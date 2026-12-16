@@ -7,9 +7,7 @@ import {
   type BoardLane,
   taskCardDetail,
   taskCardTimeLabel,
-  taskLabel,
   taskProjectMonogram,
-  taskStatusDot,
   tasksBoardLanes,
 } from "@/lib/board";
 import { INSIGHTS, INSIGHT_PERIODS, periodMenuLabel } from "@/lib/insights";
@@ -22,9 +20,10 @@ import type {
   TaskSummary,
 } from "@/types";
 import { InsightsStrip } from "./Insights";
-import { IconButton, ProjectMonogram, StatusDotBadge, Tooltip } from "./chrome";
+import { IconButton, ProjectMonogram, StatusIndicator, Tooltip } from "./chrome";
 import { Icon } from "./Icon";
 import { pullRequestPresentation } from "@/lib/presentation";
+import { taskDisplayStatus } from "@/lib/status";
 
 /** Lane minimum width (`min-w-48`). */
 const LANE_MIN_WIDTH_PX = 192;
@@ -312,14 +311,14 @@ function TaskCard({
   const detail = taskCardDetail(task);
   const time = taskCardTimeLabel(task, nowMs);
   const monogram = taskProjectMonogram(task.project);
-  const label = taskLabel(task.status, task.attention);
+  const status = taskDisplayStatus(task);
   const pr = task.pull_request ?? null;
   const prLook = pr ? pullRequestPresentation(pr.state) : null;
   const hasFooter = detail !== "" || pr !== null;
   return (
       <div
         role="listitem"
-        aria-label={`Task #${task.id}: ${task.title}${label ? ` (${label.label})` : ""}`}
+        aria-label={`Task #${task.id}: ${task.title} (${status.label})`}
         tabIndex={0}
         onClick={() => onOpen(task.id)}
         onKeyDown={(event) => {
@@ -331,11 +330,11 @@ function TaskCard({
         className="flex w-full shrink-0 cursor-pointer flex-col gap-[6px] rounded-[8px] bg-tasks-card px-[10px] py-[8px] hover:bg-tasks-card-hover"
       >
         <div className="flex w-full items-center gap-[6px] text-[12px] leading-[16px]">
-          <StatusDotBadge state={taskStatusDot(task)} ring="var(--tasks-card)">
+          <StatusIndicator status={status} ring="var(--tasks-card)">
             <ProjectMonogram text={monogram.letter} color={monogram.color} size={CARD_PROJECT_ICON_PX} />
-          </StatusDotBadge>
+          </StatusIndicator>
           <span className="min-w-0 flex-1 truncate text-muted-foreground">#{task.id}</span>
-          {label ? <span className="sr-only">{label.label}</span> : null}
+          <span className="sr-only">{status.label}</span>
           <span className="shrink-0" style={{ color: "color-mix(in srgb, var(--muted-foreground) 80%, transparent)" }}>
             {time}
           </span>

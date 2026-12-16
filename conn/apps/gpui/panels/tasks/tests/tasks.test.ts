@@ -10,7 +10,6 @@ import {
   taskCardDetail,
   taskCardTimeLabel,
   taskProjectMonogram,
-  taskStatusDot,
   tasksBoardLanes,
   tasksErrorNotice,
 } from "../src/lib/board";
@@ -33,6 +32,7 @@ import {
   stripHeight,
   xAxisIndices,
 } from "../src/lib/insights";
+import { taskDisplayStatus } from "../src/lib/status";
 import type { TaskAgent, TaskDetail, TaskSummary } from "../src/types";
 
 function makeTask(partial: Partial<TaskSummary> & { id: number; status: TaskSummary["status"] }): TaskSummary {
@@ -85,18 +85,18 @@ describe("board lanes and cards", () => {
     expect(normalizeHiddenLanes(["attention", "todo", "todo"])).toEqual(["todo"]);
   });
 
-  test("status dots and card time labels follow the native card", () => {
+  test("status indicators and card time labels follow the native card", () => {
     const now = Date.parse("2026-11-17T16:11:09Z");
     const working = makeTask({ id: 1, status: "running", created_at: "2026-11-17T15:30:00+00:00" });
     const question = makeTask({ id: 2, status: "running", attention: { kind: "question", question: "Continue?" } });
     const blocked = makeTask({ id: 3, status: "running", attention: { kind: "failure", reason: "CI" } });
     const done = makeTask({ id: 4, status: "completed", last_activity_at: "2026-11-15T16:11:09+00:00" });
-    expect(taskStatusDot(working)).toBe("working");
-    expect(taskStatusDot(question)).toBe("waiting");
-    expect(taskStatusDot(blocked)).toBe("failed");
-    expect(taskStatusDot(done)).toBe("done");
-    expect(taskStatusDot(makeTask({ id: 5, status: "cancelled" }))).toBeNull();
-    expect(taskStatusDot(makeTask({ id: 6, status: "todo" }))).toBeNull();
+    expect(taskDisplayStatus(working).state).toBe("working");
+    expect(taskDisplayStatus(question).state).toBe("question");
+    expect(taskDisplayStatus(blocked).state).toBe("attention");
+    expect(taskDisplayStatus(done).state).toBe("done");
+    expect(taskDisplayStatus(makeTask({ id: 5, status: "cancelled" })).state).toBe("cancelled");
+    expect(taskDisplayStatus(makeTask({ id: 6, status: "todo" })).state).toBe("idle");
     expect(taskCardTimeLabel(working, now)).toBe("41m");
     expect(taskCardTimeLabel(done, now)).toBe("2d ago");
   });
@@ -280,8 +280,8 @@ describe("task detail", () => {
   };
 
   test("subtask leads and status text", () => {
-    expect(subtaskLead(detail, detail.subtasks[1]!)).toMatchObject({ kind: "agent", tone: "info" });
-    expect(subtaskLead(detail, detail.subtasks[2]!)).toEqual({ kind: "not_started" });
+    expect(subtaskLead(detail, detail.subtasks[1]!)).toMatchObject({ kind: "agent", status: { state: "working" } });
+    expect(subtaskLead(detail, detail.subtasks[2]!)).toEqual({ kind: "state", status: { state: "idle", label: "Not started" } });
     expect(subtaskStatusText(detail.subtasks[1]!, detail)).toBe("In progress");
     expect(subtaskStatusText(detail.subtasks[2]!, detail)).toBe("Not started");
   });

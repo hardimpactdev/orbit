@@ -1502,6 +1502,7 @@ dependencies = [
  "conn-theme",
  "conn-ui",
  "conn-web",
+ "conn-ws",
  "core-graphics 0.24.0",
  "futures",
  "gpui-kit",

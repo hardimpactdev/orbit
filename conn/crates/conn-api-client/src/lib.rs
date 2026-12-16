@@ -19,7 +19,8 @@ pub mod store;
 mod send_tests;
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -141,6 +142,32 @@ pub enum ApiClientError {
     Build(#[source] reqwest::Error),
 }
 
+/// Decides whether a resolved host name may be reached: `Err` carries the message the request
+/// fails with. See [`ApiClient::without_redirects_guarded`].
+pub type AddressGuard = Arc<dyn Fn(&str, &[IpAddr]) -> Result<(), String> + Send + Sync>;
+
+/// The system resolver, with an [`AddressGuard`] between the answer and the connection.
+struct GuardedResolver {
+    guard: AddressGuard,
+}
+
+impl reqwest::dns::Resolve for GuardedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let guard = Arc::clone(&self.guard);
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+            guard(&host, &ips).map_err(|refusal| -> Box<dyn std::error::Error + Send + Sync> {
+                refusal.into()
+            })?;
+            let addrs: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 /// Sends API panel requests. Cheap to clone; keep one per app.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
@@ -158,11 +185,26 @@ impl ApiClient {
         Self::with_redirect_policy(reqwest::redirect::Policy::none())
     }
 
+    /// A client that never follows a redirect and asks `guard` about every host name it resolves.
+    ///
+    /// `guard` gets the name and every address it resolved to, right before the connection is
+    /// made, so a name that changes its answer between a caller's own check and the request is
+    /// still caught. A refusal fails the request with the guard's message; nothing is sent.
+    /// Literal IP addresses are not resolved, so callers check those themselves.
+    pub fn without_redirects_guarded(guard: AddressGuard) -> Result<Self, ApiClientError> {
+        Self::build(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::new(GuardedResolver { guard })),
+        )
+    }
+
     fn with_redirect_policy(policy: reqwest::redirect::Policy) -> Result<Self, ApiClientError> {
-        let http = reqwest::Client::builder()
-            .redirect(policy)
-            .build()
-            .map_err(ApiClientError::Build)?;
+        Self::build(reqwest::Client::builder().redirect(policy))
+    }
+
+    fn build(builder: reqwest::ClientBuilder) -> Result<Self, ApiClientError> {
+        let http = builder.build().map_err(ApiClientError::Build)?;
         Ok(Self {
             http,
             max_body_bytes: MAX_BODY_BYTES,

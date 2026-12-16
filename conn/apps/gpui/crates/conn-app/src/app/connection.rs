@@ -41,6 +41,7 @@ impl ConnApp {
         self.shell = ShellState::default();
         self.server_config = std::sync::Arc::default();
         self.ended_threads.clear();
+        self.reset_question_recovery();
         self.reset_child_approvals();
         self.reset_speculative();
         self.reset_annotations();

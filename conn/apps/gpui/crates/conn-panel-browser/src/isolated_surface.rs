@@ -456,6 +456,12 @@ impl IsolatedSurface {
     }
 
     /// Hidden surfaces stop painting and mute; showing one starts the runtime if it had not.
+    /// Whether the surface is shown.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.visible.get()
+    }
+
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
         if self.visible.get() == visible {
             return;

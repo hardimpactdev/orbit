@@ -3077,8 +3077,20 @@ impl ConnApp {
                 // Settings and the open thread's offline notice show the status; the same status
                 // again (a reconnect loop reporting Connecting each try) shows nothing new.
                 batch.shows |= self.linked.statuses.get(&environment_id) != Some(&status);
-                if !matches!(status, ConnectionStatus::Connected) {
+                if matches!(status, ConnectionStatus::Connected) {
+                    self.clear_stream_retries_for_env(Some(&environment_id));
+                } else {
                     self.linked_shell_synced(&environment_id, false);
+                    if matches!(
+                        status,
+                        ConnectionStatus::Reconnecting { .. } | ConnectionStatus::Failed(_)
+                    ) {
+                        self.fail_question_reconciles_for_env(
+                            Some(&environment_id),
+                            "Connection lost. Try again.",
+                            cx,
+                        );
+                    }
                 }
                 if let ConnectionStatus::Failed(message) = &status
                     && is_auth_failure(message)
@@ -3147,7 +3159,19 @@ impl ConnApp {
                 item,
                 generation,
             } => {
+                let synchronized = matches!(
+                    item,
+                    conn_contract::OrchestrationV2ThreadStreamItem::Synchronized(_)
+                );
                 self.apply_thread_item(Some(&environment_id), &thread_id, generation, item);
+                if synchronized {
+                    self.note_thread_stream_synchronized(
+                        Some(&environment_id),
+                        &thread_id,
+                        generation,
+                        cx,
+                    );
+                }
                 if self.task_agent_thread() == Some(thread_id.as_str()) {
                     self.sync_task_agent_chat(cx);
                 }
@@ -3157,7 +3181,7 @@ impl ConnApp {
                 generation,
             } => {
                 batch.shows |= self.thread_on_screen(&thread_id);
-                self.thread_stale(Some(&environment_id), &thread_id, generation);
+                self.thread_stale(Some(&environment_id), &thread_id, generation, cx);
             }
             ClientEvent::StreamEnded {
                 tag,
@@ -3175,14 +3199,22 @@ impl ConnApp {
                     {
                         // The thread may be the open one: what opens instead shows.
                         batch.shows = true;
+                        self.clear_thread_recovery(Some(&environment_id), &key, cx);
                         self.forget_missing_thread(Some(&environment_id), &key, generation);
                         return;
                     }
                     if self.keeps_stream(&key) {
-                        // A refused stream stays down until the next connection: asking again at once
-                        // loops against a server that refuses it.
+                        // A refused stream stays down unless it is an actively open thread, which
+                        // gets a narrow, bounded backoff retry so plain fallback recovers without
+                        // looping against a permanently refusing server.
                         if let Some(error) = error {
                             eprintln!("thread stream {key} ended: {error}");
+                            self.handle_thread_stream_error(
+                                Some(&environment_id),
+                                &key,
+                                generation,
+                                cx,
+                            );
                         } else {
                             self.ended_threads.insert(key);
                             self.resubscribe_ended_threads();

@@ -2787,6 +2787,7 @@ fn run_deliver(
     let mut transitioned_from_not_started = false;
     match &record.delivery {
         DeliveryState::Completed {
+            status: done_status,
             marketing_version,
             build_number: done_build,
             unsigned_sha256: done_unsigned,
@@ -2814,13 +2815,33 @@ fn run_deliver(
                     })
                 })
                 .transpose()?;
+            let replay_status = match done_status {
+                DeliveryStatus::Installed | DeliveryStatus::AlreadyInstalled => {
+                    if signed_parsed.is_none() {
+                        return Err(ActionError::coded(
+                            error_code::DELIVER_FAILED,
+                            "completed installed delivery record is missing signed_sha256",
+                        ));
+                    }
+                    DeliveryStatus::AlreadyInstalled
+                }
+                DeliveryStatus::SkippedEqual => {
+                    if signed_parsed.is_some() {
+                        return Err(ActionError::coded(
+                            error_code::DELIVER_FAILED,
+                            "completed skipped_equal delivery record must not carry signed_sha256",
+                        ));
+                    }
+                    DeliveryStatus::SkippedEqual
+                }
+            };
             let receipt = PolarReceipt::Delivered {
                 release_id,
                 source_commit,
                 marketing_version: marketing_version.clone(),
                 build_number: build_number_str,
                 unsigned_sha256,
-                status: DeliveryStatus::AlreadyInstalled,
+                status: replay_status,
                 signed_sha256: signed_parsed,
                 app_launched: false,
             };
@@ -3732,13 +3753,17 @@ mod tests {
         )
         .expect("completed deliver replay must succeed");
         let deliver_replay: PolarReceipt = serde_json::from_value(deliver_replay_val).unwrap();
+        deliver_replay
+            .validate_against(&deliver_order)
+            .expect("completed installed deliver replay receipt must pass proto validation");
         assert!(matches!(
             deliver_replay,
             PolarReceipt::Delivered {
                 status: DeliveryStatus::AlreadyInstalled,
+                signed_sha256: Some(ref sha),
                 app_launched: false,
                 ..
-            }
+            } if sha.as_str() == SAMPLE_SIGNED_SHA
         ));
         assert!(!tools.calls.borrow()[calls_before..].iter().any(|argv| {
             argv.iter().any(|a| a == PYTHON3_PATH) && argv.iter().any(|a| a == "release")
@@ -5001,5 +5026,279 @@ mod tests {
         let _guard3 = store
             .try_acquire_owner_lock()
             .expect("fresh owner lock must succeed after guard2 drop");
+    }
+
+    #[test]
+    fn completed_skipped_equal_delivery_replays_truthfully_and_preserves_fail_closed_guards() {
+        let _serial = serial_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let host = nick_root_host(home_dir);
+        let release_id = release_id_for_commit(SAMPLE_COMMIT).unwrap();
+
+        // 1. Prepare build 145 above Polar's installed build 144.
+        let unsigned_zip = build_unsigned_ios_zip("0.1.0", "145", 2);
+        let prep_tools = FakePolarTools::new(ToolFaults {
+            polar_installed_build: Some("144".into()),
+            ..ToolFaults::default()
+        });
+        let prep_vmpal = FakeVmpal::with_stopped_nick_vm(unsigned_zip);
+        let prep_order = PolarOrder::Prepare {
+            release_id: release_id.clone(),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 801,
+            ci_run_attempt: 1,
+        };
+        let prep_val = run_with_controls(
+            &host,
+            &state_dir,
+            &prep_tools,
+            &prep_vmpal,
+            &serde_json::to_value(&prep_order).unwrap(),
+            &RunControls::default(),
+        )
+        .expect("prepare must succeed");
+        let PolarReceipt::Prepared {
+            build_number,
+            unsigned_sha256,
+            evidence_sha256,
+            ..
+        } = serde_json::from_value::<PolarReceipt>(prep_val).unwrap()
+        else {
+            panic!("expected Prepared receipt");
+        };
+        assert_eq!(build_number, "145");
+
+        // 2. First deliver hits Polar equal-build Case C (`skipped_equal`, no signed_archive_sha256).
+        let deliver_order = PolarOrder::Deliver {
+            release_id: release_id.clone(),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 801,
+            ci_run_attempt: 1,
+            build_number: build_number.clone(),
+            unsigned_sha256: unsigned_sha256.clone(),
+            evidence_sha256: evidence_sha256.clone(),
+        };
+        let deliver_params = serde_json::to_value(&deliver_order).unwrap();
+        let first_deliver_tools = FakePolarTools::new(ToolFaults {
+            polar_installed_build: Some("145".into()),
+            release_override: Some(ToolOutput {
+                success: true,
+                code: Some(0),
+                stdout: json!({
+                    "schema": RESULT_SCHEMA,
+                    "status": "skipped_equal",
+                    "reason": "equal_build_already_installed",
+                    "installed": false,
+                    "skipped": true,
+                    "idempotent_replay": false,
+                    "app_launched": false,
+                    "bundle_id": POLAR_BUNDLE_ID,
+                    "device_name": "Polar",
+                    "version": "0.1.0",
+                    "build_number": "145",
+                    "previous_version": "0.1.0",
+                    "previous_build_number": "145",
+                    "release_id": release_id,
+                    "commit": SAMPLE_COMMIT,
+                    "designkit_commit": APPROVED_DESIGNKIT_COMMIT,
+                    "unsigned_archive_sha256": unsigned_sha256.as_str(),
+                })
+                .to_string(),
+                stderr: String::new(),
+            }),
+            ..ToolFaults::default()
+        });
+        let first_val = run_with_controls(
+            &host,
+            &state_dir,
+            &first_deliver_tools,
+            &FakeVmpal::with_stopped_nick_vm(Vec::new()),
+            &deliver_params,
+            &RunControls::default(),
+        )
+        .expect("initial skipped_equal deliver must succeed");
+        let first_receipt: PolarReceipt = serde_json::from_value(first_val).unwrap();
+        first_receipt
+            .validate_against(&deliver_order)
+            .expect("initial skipped_equal receipt must pass proto validation");
+        assert!(matches!(
+            first_receipt,
+            PolarReceipt::Delivered {
+                status: DeliveryStatus::SkippedEqual,
+                signed_sha256: None,
+                app_launched: false,
+                ..
+            }
+        ));
+
+        let store = PolarStore::open(&state_dir).unwrap();
+        let ledger_after_first = store.load_ledger(error_code::DELIVER_FAILED).unwrap();
+        assert_eq!(ledger_after_first.high_water_build, 145);
+
+        // 3. Replaying deliver repeatedly must stay truthful (`skipped_equal`, no signed digest),
+        //    pass `PolarReceipt::validate_against`, and perform zero signing/install/launch/claim
+        //    or build allocation.
+        for replay_attempt in 1..=2 {
+            let replay_tools = FakePolarTools::new(ToolFaults {
+                polar_installed_build: Some("145".into()),
+                ..ToolFaults::default()
+            });
+            let replay_vmpal = FakeVmpal::with_stopped_nick_vm(Vec::new());
+            let replay_val = run_with_controls(
+                &host,
+                &state_dir,
+                &replay_tools,
+                &replay_vmpal,
+                &deliver_params,
+                &RunControls::default(),
+            )
+            .unwrap_or_else(|err| panic!("skipped_equal replay #{replay_attempt} failed: {err}"));
+            let replay_receipt: PolarReceipt = serde_json::from_value(replay_val).unwrap();
+            replay_receipt
+                .validate_against(&deliver_order)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "skipped_equal replay #{replay_attempt} receipt rejected by proto: {err}"
+                    )
+                });
+            assert_eq!(
+                replay_receipt, first_receipt,
+                "replay #{replay_attempt} must preserve exact skipped_equal receipt"
+            );
+            assert!(
+                !replay_tools.calls.borrow().iter().any(|argv| {
+                    argv.iter().any(|a| {
+                        matches!(
+                            a.as_str(),
+                            PYTHON3_PATH | MKDIR_PATH | CP_PATH | CHMOD_PATH | GIT_PATH
+                        )
+                    })
+                }),
+                "replay #{replay_attempt} must not stage files or invoke ios_release.py"
+            );
+            assert!(
+                replay_vmpal.commands.borrow().is_empty(),
+                "replay #{replay_attempt} must not touch VMPal"
+            );
+            assert_eq!(
+                store.load_ledger(error_code::DELIVER_FAILED).unwrap(),
+                ledger_after_first,
+                "replay #{replay_attempt} must not mutate ledger or allocate builds"
+            );
+        }
+
+        // 4. Completed `skipped_equal` release still blocks `prepare` from overwriting or burning a build.
+        let reprep_vmpal = FakeVmpal::with_stopped_nick_vm(Vec::new());
+        let err = run_with_controls(
+            &host,
+            &state_dir,
+            &FakePolarTools::new(ToolFaults {
+                polar_installed_build: Some("145".into()),
+                ..ToolFaults::default()
+            }),
+            &reprep_vmpal,
+            &serde_json::to_value(&prep_order).unwrap(),
+            &RunControls::default(),
+        )
+        .expect_err("prepare must refuse to overwrite completed skipped_equal release");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert_eq!(
+            store
+                .load_ledger(error_code::DELIVER_FAILED)
+                .unwrap()
+                .high_water_build,
+            145
+        );
+
+        // 5. Fail closed on inconsistent completed ledger records (signed digest invariants).
+        for (bad_status, bad_signed, label) in [
+            (
+                DeliveryStatus::SkippedEqual,
+                Some(SAMPLE_SIGNED_SHA.to_owned()),
+                "skipped_equal with signed_sha256",
+            ),
+            (
+                DeliveryStatus::Installed,
+                None,
+                "installed without signed_sha256",
+            ),
+            (
+                DeliveryStatus::AlreadyInstalled,
+                None,
+                "already_installed without signed_sha256",
+            ),
+        ] {
+            let mut tampered = ledger_after_first.clone();
+            tampered.releases.get_mut(&release_id).unwrap().delivery = DeliveryState::Completed {
+                status: bad_status,
+                marketing_version: "0.1.0".into(),
+                build_number: 145,
+                unsigned_sha256: unsigned_sha256.as_str().to_owned(),
+                evidence_sha256: evidence_sha256.as_str().to_owned(),
+                signed_sha256: bad_signed,
+                completed_at: Utc::now(),
+            };
+            store
+                .save_ledger(&tampered, error_code::DELIVER_FAILED)
+                .unwrap();
+
+            let tools = FakePolarTools::new(ToolFaults::default());
+            let err = run_with_controls(
+                &host,
+                &state_dir,
+                &tools,
+                &FakeVmpal::with_stopped_nick_vm(Vec::new()),
+                &deliver_params,
+                &RunControls::default(),
+            )
+            .expect_err(&format!("must fail closed for {label}"));
+            assert_eq!(err.code(), error_code::DELIVER_FAILED, "{label}");
+            assert!(
+                !tools
+                    .calls
+                    .borrow()
+                    .iter()
+                    .any(|argv| argv.iter().any(|a| a == PYTHON3_PATH)),
+                "must not invoke ios_release.py for {label}"
+            );
+        }
+
+        // 6. Unverifiable equal build on Polar under `DeliveryState::InProgress` (no matching
+        //    retained artifact digest in status) must still fail closed without invoking release.
+        let mut ambiguous = ledger_after_first.clone();
+        ambiguous.releases.get_mut(&release_id).unwrap().delivery = DeliveryState::InProgress {
+            started_at: Utc::now(),
+            build_number: 145,
+            unsigned_sha256: unsigned_sha256.as_str().to_owned(),
+            evidence_sha256: evidence_sha256.as_str().to_owned(),
+        };
+        store
+            .save_ledger(&ambiguous, error_code::DELIVER_FAILED)
+            .unwrap();
+        let unverifiable_tools = FakePolarTools::new(ToolFaults {
+            polar_installed_build: Some("145".into()),
+            ..ToolFaults::default()
+        });
+        let err = run_with_controls(
+            &host,
+            &state_dir,
+            &unverifiable_tools,
+            &FakeVmpal::with_stopped_nick_vm(Vec::new()),
+            &deliver_params,
+            &RunControls::default(),
+        )
+        .expect_err("unverifiable equal install under InProgress must fail closed");
+        assert_eq!(err.code(), error_code::DELIVER_FAILED);
+        assert!(
+            !unverifiable_tools.calls.borrow().iter().any(|argv| {
+                argv.iter().any(|a| a == PYTHON3_PATH) && argv.iter().any(|a| a == "release")
+            }),
+            "unverifiable equal install must never invoke ios_release.py release"
+        );
     }
 }

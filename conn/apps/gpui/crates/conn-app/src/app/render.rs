@@ -297,6 +297,24 @@ impl ConnApp {
             .update(cx, |chat, cx| chat.on_question_key(event, window, cx, true))
     }
 
+    /// The web panel whose route controls the header shows on `surface`: the add-on of an
+    /// add-on tab, or the one a native surface shows (Tasks, Pull request, the Pull requests
+    /// inbox), when it loads from an address. A packaged panel loads its files and has none.
+    pub(crate) fn route_addon_for_surface(
+        &self,
+        surface: &conn_state::PanelSurface,
+    ) -> Option<(&crate::panels::addons::PanelAddon, String)> {
+        let conn_state::PanelSurface::Kind(tab) = surface else {
+            return None;
+        };
+        let id = crate::panels::surface_addon_id(tab)?;
+        let addon = self
+            .panel_addons
+            .iter()
+            .find(|addon| addon.manifest.id == id && addon.placeholder.is_none())?;
+        addon.external_url().map(|active_url| (addon, active_url))
+    }
+
     pub(super) fn render_right_panel_column(
         &self,
         viewport_w: f32,
@@ -318,14 +336,7 @@ impl ConnApp {
             .read(cx)
             .browser_titles(self.right_panel_tabs.browser_ids(), cx);
         let terminal_machine = self.right_panel.read(cx).terminal_machine(cx);
-        let active_route_addon = match &active_surface {
-            conn_state::PanelSurface::Kind(RightPanelTab::Addon(id)) => self
-                .panel_addons
-                .iter()
-                .find(|addon| addon.manifest.id == *id)
-                .and_then(|addon| addon.external_url().map(|active_url| (addon, active_url))),
-            _ => None,
-        };
+        let active_route_addon = self.route_addon_for_surface(&active_surface);
         let active_route_default = active_route_addon
             .as_ref()
             .and_then(|(addon, _)| addon.default_url());

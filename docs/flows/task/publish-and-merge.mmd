@@ -36,6 +36,9 @@ sequenceDiagram
     G->>D: Record the publication<br/>pull_request · published_at · attention cleared
     %%> What it does:
     %%> - a new commit on the same pull request keeps the time it was first published; `task:show` shows `pull_request`
+    %% not built yet: the publication hint to Actions observation (step 1.6); after the publication commits, for automatic scheduling and `task:complete` alike, the Gateway hints the published head SHA and pull request number to Actions observation (see `ci/actions-observe`)
+    %%> Actions observation (being built):
+    %%> - after this record commits, the published head and pull request number will hint Actions observation; the hint never delays or fails the publication (see `ci/actions-observe`)
     opt Project has auto_merge on
       G->>GH: Queue the merge when CI is green<br/>tasks.pr_merge · approved head
       %%> Checks:

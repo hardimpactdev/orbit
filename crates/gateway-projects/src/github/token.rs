@@ -131,7 +131,7 @@ fn wanted(access: Access, installation: &Value) -> BTreeMap<String, String> {
 
 /// The token of a mint answer, when it grants exactly the wanted permissions (and `metadata: read`) for at most an
 /// hour from `now`.
-fn checked(
+pub(super) fn checked(
     reply: &Value,
     wanted: &BTreeMap<String, String>,
     now: DateTime<Utc>,

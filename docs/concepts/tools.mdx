@@ -176,6 +176,12 @@ While a macOS agent runs from `/opt/orbit-agent/<version>/bin/orbit-agent` await
 
 Because Linux Swamp fan-out clones do not run macOS `launchd` or `/usr/bin/codesign`, macOS-only agent activation, Developer ID verification, rollback, and `tool.agent_migration_pending` protections are verified natively in the CI `macos-agent` job (`cargo test --locked --package orbit-agent-tools agent_install::` and `cargo test --locked --package orbit-agent --bin orbit-agent macos::`).
 
+### Orbit.app bundled agent delivery
+
+`Orbit.app` packages an existing Developer ID signed `orbit-agent` binary rather than compiling an ad-hoc agent or recursively re-signing nested code. `apps/macos/scripts/build-dmg.sh` accepts either an immutable verified release under `/opt/orbit-agent/<commit>/bin/orbit-agent` (`--agent-release <40-hex-commit>`) or an explicit regular file (`--signed-agent <path>`), together with the mandatory expected executable SHA-256 from the signing receipt (`--agent-sha256 <64-hex-sha256>`). It verifies the exact digest and full Darwin Technician Developer ID signature policy before packaging, signs only the outer `Orbit.app` bundle without `--deep`, verifies byte-for-byte identity and signature validity inside `Orbit.app`, and mounts the finished `Orbit.dmg` read-only to confirm it contains the identical valid `orbit-agent` before publishing outputs.
+
+Before registering a bundled `dev.hardimpact.orbit-agent` daemon through `SMAppService`, `Orbit.app` applies the same `/usr/bin/codesign` policy to its resolved `/Applications/Orbit.app/Contents/MacOS/orbit-agent` executable and refuses registration without touching Service Management on any missing, symlinked, ad-hoc, or non-matching signature. Live local IPC sockets and externally managed `/opt/orbit-agent` installations keep precedence and bypass bundled registration checks, and developer builds outside `/Applications/Orbit.app` continue to connect to a running socket without registering. Both the Swift registration gate and the DMG verification scripts run natively in CI under the `macos-ipc` job (`apps/macos/scripts/test-ipc.sh`).
+
 ## Agent actions
 
 The Gateway sends these actions to the node's agent. Each result reports the installed version, its source, and digests so a repeat with the same intent is `unchanged` and the Gateway can compare it with the observer.

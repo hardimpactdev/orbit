@@ -5,8 +5,9 @@
 //!   (and `GET /panels/<id>/` -> `entry`), with strict canonical path containment inside the
 //!   add-on's root directory.
 //! - Bridge API endpoints (`/health`, `/api/send`, `/api/requests`, `/conn/*`, `/mcp`, the Nodes
-//!   relay) require a per-session 256-bit hex bearer token (`Authorization: Bearer <token>`) and
-//!   enforce the panel's declared capabilities (e.g. `"api.send"`).
+//!   relay) require a per-session 256-bit hex bearer token (`Authorization: Bearer <token>`).
+//!   One switch, `api.send`, grants the whole bridge: `/api/send`, the allowed Conn calls and
+//!   streams under `/conn/*`, host actions and `/mcp`. Older capability names grant nothing.
 //! - Every bridge endpoint applies one origin rule: a request is served when it carries no
 //!   `Origin` (native callers and agent tools) or when its `Origin` is the panel's mounted origin,
 //!   the registered address the page runs at (the bridge's own origin for bundled files). Any
@@ -57,7 +58,7 @@ pub struct WebBridgeConfig {
     pub orbit_panel: bool,
     /// Registered add-on static roots keyed by add-on id.
     pub static_roots: HashMap<String, StaticAddonRoot>,
-    /// Capabilities granted to callers holding this bridge's bearer token.
+    /// The bridge switch (`{"api.send"}`) when granted, else empty.
     pub capabilities: HashSet<String>,
     /// The registered origin the panel is mounted at (e.g. `https://orbit-panel.test`), when it
     /// is not the bridge's own loopback origin. It is the only `Origin` the bridge serves; CORS
@@ -75,8 +76,12 @@ pub struct WebBridgeConfig {
     pub api_response_tx:
         Option<tokio::sync::mpsc::Sender<(String, String, conn_api_client::ApiResponse)>>,
     /// Live host handles (thread `Connection`, Orbit Tasks NATS runtime, host-action channel)
-    /// wired strictly for trusted bundled panels holding `conn.*` capabilities.
+    /// wired for every panel that holds the bridge switch.
     pub host_runtime: Option<super::web_host_bridge::HostBridgeRuntime>,
+    /// The Orbit Hub as this desktop knows it, for the `/api/send` refusals; the desktop's Hub
+    /// configuration by default.
+    #[cfg(feature = "panel-api")]
+    pub hub: Arc<super::api_send_guard::HubIdentity>,
 }
 
 /// A newly opened API page must read after pages already closing on the same store.
@@ -129,6 +134,11 @@ struct BridgeState {
     api_response_tx:
         Option<tokio::sync::mpsc::Sender<(String, String, conn_api_client::ApiResponse)>>,
     host: Option<super::web_host_bridge::HostBridgeState>,
+    #[cfg(feature = "panel-api")]
+    hub: Arc<super::api_send_guard::HubIdentity>,
+    /// The `/api/send` client: no redirects, and no host name that resolves to the Hub.
+    #[cfg(feature = "panel-api")]
+    relay: std::sync::OnceLock<Result<conn_api_client::ApiClient, String>>,
 }
 
 /// Authoritative MCP storage scope for the shown thread, distinguishing an explicit
@@ -236,6 +246,10 @@ impl WebBridge {
             #[cfg(feature = "panel-api")]
             api_response_tx: config.api_response_tx,
             host,
+            #[cfg(feature = "panel-api")]
+            hub: config.hub,
+            #[cfg(feature = "panel-api")]
+            relay: std::sync::OnceLock::new(),
         });
 
         conn_ui::RT.spawn(async move {
@@ -333,6 +347,7 @@ impl WebBridge {
                         return;
                     }
                     let root = context
+                        .mcp
                         .workspace_root
                         .as_deref()
                         .filter(|_| !linked && matches!(scope, McpEditorScope::Project(_)))
@@ -385,23 +400,12 @@ impl Drop for WebBridge {
     }
 }
 
-/// A host for the panel's MCP actions when it declares any `mcp.*` capability. Its sessions
-/// are its own; saved servers are persisted in the shared `mcp.json` store and read on each action.
+/// A host for the panel's MCP actions when it holds the bridge switch. Its sessions are its
+/// own; saved servers are persisted in the shared `mcp.json` store and read on each action.
 #[cfg(feature = "panel-mcp")]
 fn start_mcp_bridge(capabilities: &HashSet<String>) -> Option<conn_mcp_client::bridge::McpBridge> {
-    use conn_mcp_client::bridge::{
-        CAPABILITY_MCP_CALL, CAPABILITY_MCP_CONFIGURE, CAPABILITY_MCP_CONNECT,
-        CAPABILITY_MCP_SERVERS, McpBridge,
-    };
-    if ![
-        CAPABILITY_MCP_SERVERS,
-        CAPABILITY_MCP_CONFIGURE,
-        CAPABILITY_MCP_CONNECT,
-        CAPABILITY_MCP_CALL,
-    ]
-    .iter()
-    .any(|cap| capabilities.contains(*cap))
-    {
+    use conn_mcp_client::bridge::McpBridge;
+    if !super::web_host_bridge::bridge_enabled(capabilities) {
         return None;
     }
     let (sessions, mut events) = conn_mcp_client::McpSessions::new();
@@ -443,53 +447,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Returns `true` when `raw` targets the Orbit Gateway host (`gateway.orbit`).
+/// Relays one `/api/send` request without following a redirect. The request carries what the page
+/// wrote and nothing the desktop holds.
 #[cfg(feature = "panel-api")]
-fn targets_orbit_gateway_host(raw: &str) -> bool {
-    url::Url::parse(raw.trim()).ok().is_some_and(|parsed| {
-        parsed.host_str().is_some_and(|host| {
-            host.trim_end_matches('.')
-                .eq_ignore_ascii_case("gateway.orbit")
-        })
-    })
-}
-
-/// Redirect policy for a relayed `POST /api/send` request.
-#[cfg(feature = "panel-api")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ApiSendRedirectPolicy {
-    Follow,
-    NoFollow,
-}
-
-/// Prepares a relayed `POST /api/send` request for execution and selects its redirect policy.
-///
-/// Requests targeting `gateway.orbit` strip caller routing headers and never follow redirects so
-/// callers (such as Tasks) observe Gateway `3xx` responses directly. All other targets keep
-/// following redirects.
-#[cfg(feature = "panel-api")]
-fn prepare_api_send_request(
-    api_request: &mut conn_api_client::ApiRequest,
-) -> ApiSendRedirectPolicy {
-    if targets_orbit_gateway_host(&api_request.url) {
-        strip_orbit_gateway_routing_headers(&mut api_request.headers);
-        ApiSendRedirectPolicy::NoFollow
-    } else {
-        ApiSendRedirectPolicy::Follow
-    }
-}
-
-/// Drops caller headers that could change where a relayed `gateway.orbit` request is routed or
-/// what it claims to come from, so `Host` always comes from the request URL.
-#[cfg(feature = "panel-api")]
-fn strip_orbit_gateway_routing_headers(headers: &mut Vec<conn_api_client::ApiHeader>) {
-    headers.retain(|header| {
-        let name = header.name.trim().to_ascii_lowercase();
-        !matches!(
-            name.as_str(),
-            "host" | ":authority" | "origin" | "referer" | "forwarded"
-        ) && !name.starts_with("x-forwarded-")
+async fn relay_api_send(
+    state: &BridgeState,
+    request: &conn_api_client::ApiRequest,
+) -> conn_api_client::ApiResponse {
+    let client = state.relay.get_or_init(|| {
+        conn_api_client::ApiClient::without_redirects_guarded(state.hub.address_guard())
+            .map_err(|error| error.to_string())
     });
+    match client {
+        Ok(client) => client.send(request).await,
+        Err(error) => conn_api_client::ApiResponse::failure(&request.url, error.clone(), 0.0),
+    }
 }
 
 /// The one page origin a bridge serves: the registered origin the panel is mounted at, or the
@@ -895,7 +867,7 @@ async fn read_exact_body(
 }
 
 /// `POST /mcp`: one [`conn_mcp_client::bridge::McpBridgeAction`], answered with its
-/// [`conn_mcp_client::bridge::McpBridgeReply`]. 403 when the panel lacks the action's capability.
+/// [`conn_mcp_client::bridge::McpBridgeReply`]. 403 when the panel does not hold the bridge.
 #[cfg(feature = "panel-mcp")]
 async fn handle_mcp_action(
     stream: &mut TcpStream,
@@ -911,7 +883,7 @@ async fn handle_mcp_action(
             "Forbidden",
             json,
             cors,
-            &json_error_body("Missing capability: mcp.servers"),
+            &json_error_body("Missing capability: api.send"),
         );
     };
     if content_length > MAX_BODY_BYTES {
@@ -945,17 +917,7 @@ async fn handle_mcp_action(
             );
         }
     };
-    let capability = action.capability();
-    if !state.capabilities.contains(capability) {
-        return build_http_response(
-            403,
-            "Forbidden",
-            json,
-            cors,
-            &json_error_body(&format!("Missing capability: {capability}")),
-        );
-    }
-    let reply = mcp.dispatch(action, &state.capabilities).await;
+    let reply = mcp.dispatch(action).await;
     let body = serde_json::to_vec(&reply)
         .unwrap_or_else(|_| json_error_body("Failed to serialize response"));
     build_http_response(200, "OK", json, cors, &body)
@@ -1057,7 +1019,7 @@ async fn handle_connection(
             "Forbidden",
             Some("application/json; charset=utf-8"),
             &cors,
-            &json_error_body("Missing conn.events.* capability"),
+            &json_error_body("Missing capability: api.send"),
         );
         let _ = stream.write_all(&response).await;
         let _ = stream.shutdown().await;
@@ -1083,7 +1045,7 @@ async fn handle_connection(
                 "Forbidden",
                 Some("application/json; charset=utf-8"),
                 &cors,
-                &json_error_body("Missing conn.rpc.* capability"),
+                &json_error_body("Missing capability: api.send"),
             ),
         },
         ("POST", "/conn/pull-requests/diff") => match state.host.as_ref() {
@@ -1104,7 +1066,7 @@ async fn handle_connection(
                 "Forbidden",
                 Some("application/json; charset=utf-8"),
                 &cors,
-                &json_error_body("Missing capability: conn.rpc.pull_requests"),
+                &json_error_body("Missing capability: api.send"),
             ),
         },
         ("POST", "/conn/host-action") => match state.host.as_ref() {
@@ -1125,7 +1087,7 @@ async fn handle_connection(
                 "Forbidden",
                 Some("application/json; charset=utf-8"),
                 &cors,
-                &json_error_body("Missing capability: conn.host.actions"),
+                &json_error_body("Missing capability: api.send"),
             ),
         },
         #[cfg(feature = "panel-api")]
@@ -1224,19 +1186,20 @@ async fn handle_connection(
                                     &cors,
                                     &json_error_body(&format!("Invalid request payload: {err}")),
                                 ),
-                                Ok(mut api_request) => {
-                                    let api_response =
-                                        match prepare_api_send_request(&mut api_request) {
-                                            ApiSendRedirectPolicy::NoFollow => {
-                                                conn_api_client::send_without_redirects(
-                                                    &api_request,
-                                                )
-                                                .await
-                                            }
-                                            ApiSendRedirectPolicy::Follow => {
-                                                conn_api_client::send(&api_request).await
-                                            }
-                                        };
+                                Ok(mut api_request) => 'send: {
+                                    if let Err(refusal) =
+                                        super::api_send_guard::screen(&mut api_request, &state.hub)
+                                            .await
+                                    {
+                                        break 'send build_http_response(
+                                            403,
+                                            "Forbidden",
+                                            Some("application/json; charset=utf-8"),
+                                            &cors,
+                                            &json_error_body(&refusal.to_string()),
+                                        );
+                                    }
+                                    let api_response = relay_api_send(&state, &api_request).await;
                                     if let Some(access) = &state.requests
                                         && origin_ref.is_none_or(|o| o == access.origin)
                                         && let Some(tx) = &state.api_response_tx
@@ -1462,12 +1425,8 @@ mod tests {
 
     #[cfg(feature = "panel-mcp")]
     #[test]
-    fn mcp_settings_endpoint_requires_a_visible_owner_and_a_write_grant() {
-        use conn_mcp_client::{
-            McpSessions,
-            bridge::{CAPABILITY_MCP_CONFIGURE, McpBridge},
-            store::McpServerStore,
-        };
+    fn mcp_settings_endpoint_requires_the_bridge_a_visible_owner_and_its_project() {
+        use conn_mcp_client::{McpSessions, bridge::McpBridge, store::McpServerStore};
         use serde_json::json;
         let dir = tempfile::tempdir().expect("isolated native store");
         let path = dir.path().join("mcp.json");
@@ -1493,7 +1452,7 @@ mod tests {
             #[cfg(feature = "panel-api")]
             nodes: None,
             expected_token: random_token_hex().expect("test token").into(),
-            mcp: Some(mcp.clone()),
+            mcp: None,
             static_roots: HashMap::new(),
             allowed_origins: HashSet::new(),
             mounted_origin: None,
@@ -1502,6 +1461,10 @@ mod tests {
             #[cfg(feature = "panel-api")]
             api_response_tx: None,
             host: None,
+            #[cfg(feature = "panel-api")]
+            hub: Arc::default(),
+            #[cfg(feature = "panel-api")]
+            relay: std::sync::OnceLock::new(),
         };
         async fn post(state: &BridgeState, body: serde_json::Value) -> (u16, serde_json::Value) {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1526,6 +1489,10 @@ mod tests {
                         #[cfg(feature = "panel-api")]
                         api_response_tx: None,
                         host: None,
+                        #[cfg(feature = "panel-api")]
+                        hub: Arc::default(),
+                        #[cfg(feature = "panel-api")]
+                        relay: std::sync::OnceLock::new(),
                     }),
                     shutdown_rx,
                 )
@@ -1545,8 +1512,10 @@ mod tests {
         }
         let change = json!({"action":"configureServer","ownerKey":"local:A","projectKey":"p","change":{"op":"create"}});
         conn_ui::RT.block_on(async {
+            // A panel without the bridge has no MCP host at all.
             assert_eq!(post(&state, change.clone()).await.0, 403);
-            state.capabilities.insert(CAPABILITY_MCP_CONFIGURE.into());
+            state.mcp = Some(mcp.clone());
+            state.capabilities.insert(CAPABILITY_API_SEND.into());
             assert!(
                 post(&state, change.clone()).await.1["error"].is_string(),
                 "hidden editor denied"
@@ -1566,6 +1535,7 @@ mod tests {
                 #[cfg(feature = "panel-api")]
                 requests_scope: None,
                 workspace_root: Some(dir.path().to_str().expect("test path").into()),
+                mcp: Default::default(),
             };
             fs::write(dir.path().join(".mcp.json"), r#"{"mcpServers":{"local-only":{"command":"fixture"}}}"#).expect("local fixture");
             let config = |owner: &str, project: &str| json!({"action":"serverConfig","ownerKey":owner,"projectKey":project});
@@ -1597,6 +1567,7 @@ mod tests {
                 workspace_root: None,
                 #[cfg(feature = "panel-api")]
                 requests_scope: None,
+                mcp: Default::default(),
             };
             host.set_mcp_context(&linked_general, &McpEditorScope::General, true, Some("linked"));
             let gen_cfg = post(&state, config("linked:G", "default")).await.1;
@@ -1610,6 +1581,7 @@ mod tests {
                 workspace_root: None,
                 #[cfg(feature = "panel-api")]
                 requests_scope: None,
+                mcp: Default::default(),
             };
             host.set_mcp_context(&unresolved, &McpEditorScope::Unresolved, false, None);
             assert!(post(&state, config("local:U", "default")).await.1["error"].is_string());
@@ -1670,9 +1642,35 @@ mod tests {
         );
     }
 
+    /// Whether `raw` addresses the Hub by one of the names in the desktop's Hub configuration.
+    #[cfg(feature = "panel-api")]
+    fn targets_orbit_gateway_host(raw: &str) -> bool {
+        let hub = super::super::api_send_guard::HubIdentity::fixed(
+            &[conn_desktop::orbit::gateway::DEFAULT_ORBIT_GATEWAY_URL],
+            &[],
+        );
+        url::Url::parse(raw.trim())
+            .ok()
+            .and_then(|url| url.host_str().map(|host| hub.is_name(host)))
+            .unwrap_or(false)
+    }
+
+    /// Screens a relayed request against the desktop's Hub names, as `/api/send` does.
+    #[cfg(feature = "panel-api")]
+    fn prepare_api_send_request(api_request: &mut conn_api_client::ApiRequest) {
+        let hub = super::super::api_send_guard::HubIdentity::fixed(
+            &[conn_desktop::orbit::gateway::DEFAULT_ORBIT_GATEWAY_URL],
+            &[],
+        );
+        conn_ui::RT
+            .block_on(super::super::api_send_guard::screen(api_request, &hub))
+            .expect("not a Hub credential endpoint");
+    }
+
     #[cfg(feature = "panel-api")]
     #[test]
     fn orbit_gateway_requests_drop_routing_headers() {
+        use super::super::api_send_guard::strip_hub_routing_headers as strip_orbit_gateway_routing_headers;
         use conn_api_client::ApiHeader;
         let mut headers = vec![
             ApiHeader::new("Accept", "application/json"),
@@ -1745,11 +1743,8 @@ mod tests {
                 body: None,
                 timeout_ms: None,
             };
-            assert_eq!(
-                prepare_api_send_request(&mut req),
-                ApiSendRedirectPolicy::NoFollow,
-                "{url}: gateway.orbit requests must not follow redirects"
-            );
+            // No relayed request follows a redirect (`api_send_guard_tests` proves it per status).
+            prepare_api_send_request(&mut req);
             let names: Vec<&str> = req.headers.iter().map(|h| h.name.as_str()).collect();
             assert_eq!(
                 names,
@@ -1770,11 +1765,8 @@ mod tests {
                 body: None,
                 timeout_ms: None,
             };
-            assert_eq!(
-                prepare_api_send_request(&mut req),
-                ApiSendRedirectPolicy::Follow,
-                "{url}: non-gateway targets keep following redirects"
-            );
+            // Redirects are no longer followed for any target either; headers stay as written.
+            prepare_api_send_request(&mut req);
             let names: Vec<&str> = req.headers.iter().map(|h| h.name.as_str()).collect();
             assert_eq!(
                 names,
@@ -2254,6 +2246,7 @@ mod tests {
             platforms: Vec::new(),
             // During rollout, rows may declare both `api.send` and the retired `orbit.gateway`.
             capabilities: vec![CAPABILITY_API_SEND.to_owned(), "orbit.gateway".to_owned()],
+            webmcp: false,
             tools: Vec::new(),
         };
         let addon = addon_from_orbit_panel(&descriptor).expect("orbit profile panel");
@@ -2794,16 +2787,8 @@ mod tests {
     #[cfg(all(feature = "panel-api", feature = "panel-mcp"))]
     #[test]
     fn every_bridge_endpoint_serves_only_the_mounted_registered_origin_or_no_origin() {
-        use crate::web_host_bridge::{
-            CAPABILITY_CONN_EVENTS_PULL_REQUESTS, CAPABILITY_CONN_HOST_ACTIONS,
-            CAPABILITY_CONN_RPC_LINKED_ITEMS, CAPABILITY_CONN_RPC_PULL_REQUESTS, HostBridgeRuntime,
-            HostBridgeState,
-        };
-        use conn_mcp_client::{
-            McpSessions,
-            bridge::{CAPABILITY_MCP_SERVERS, McpBridge},
-            store::McpServerStore,
-        };
+        use crate::web_host_bridge::{HostBridgeRuntime, HostBridgeState};
+        use conn_mcp_client::{McpSessions, bridge::McpBridge, store::McpServerStore};
 
         const MOUNTED: &str = "https://panel.orbit.test";
         let dir = tempfile::tempdir().expect("isolated stores");
@@ -2816,17 +2801,7 @@ mod tests {
         let (_conn_tx, conn_rx) = watch::channel(None);
         let (action_tx, _action_rx) = tokio::sync::mpsc::channel(32);
         let token = random_token_hex().expect("test token");
-        let capabilities: HashSet<String> = [
-            CAPABILITY_API_SEND,
-            CAPABILITY_CONN_RPC_LINKED_ITEMS,
-            CAPABILITY_CONN_RPC_PULL_REQUESTS,
-            CAPABILITY_CONN_EVENTS_PULL_REQUESTS,
-            CAPABILITY_CONN_HOST_ACTIONS,
-            CAPABILITY_MCP_SERVERS,
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+        let capabilities = HashSet::from([CAPABILITY_API_SEND.to_owned()]);
         let allowed_origins = HashSet::from([MOUNTED.to_owned()]);
 
         conn_ui::RT.block_on(async {
@@ -2860,6 +2835,10 @@ mod tests {
                         host_action_tx: Some(action_tx),
                     },
                 )),
+                #[cfg(feature = "panel-api")]
+                hub: Arc::default(),
+                #[cfg(feature = "panel-api")]
+                relay: std::sync::OnceLock::new(),
             });
             let (_shutdown_tx, shutdown_rx) = watch::channel(false);
             let server = tokio::spawn(async move {

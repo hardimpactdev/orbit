@@ -2280,6 +2280,9 @@ mod project_conversion;
 #[path = "tasks_vm_queue_tests.rs"]
 mod vm_queue;
 
+#[path = "tasks_linux_placement_tests.rs"]
+mod linux_placement;
+
 #[path = "tasks_interactive_tests.rs"]
 mod interactive;
 
