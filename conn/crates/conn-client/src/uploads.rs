@@ -369,6 +369,31 @@ impl Uploads {
         self.notify(vec![(id.to_owned(), None)]);
     }
 
+    /// Claims a finished, non-stale upload for `id` without deleting it from the server, so a
+    /// caller such as the durable outbox can reuse the already-uploaded `ChatAttachment` directly
+    /// instead of copying and re-uploading the local file.
+    #[must_use]
+    pub fn take_ready(&self, id: &str) -> Option<ChatAttachment> {
+        let attachment = {
+            let mut state = self.state();
+            let ready = state
+                .entries
+                .get(id)
+                .and_then(|entry| match &*entry.done.borrow() {
+                    Some(Ok((ready, at))) if !is_stale(*at, SystemTime::now()) => {
+                        Some(ready.attachment.clone())
+                    }
+                    _ => None,
+                })?;
+            if let Some(entry) = state.entries.remove(id) {
+                entry.task.abort();
+            }
+            ready
+        };
+        self.notify(vec![(id.to_owned(), None)]);
+        Some(attachment)
+    }
+
     /// Starts a failed upload again.
     pub fn retry(&self, id: &str) {
         let change = {

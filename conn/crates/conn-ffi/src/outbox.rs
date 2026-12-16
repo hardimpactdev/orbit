@@ -199,8 +199,10 @@ pub(crate) fn iso_from_epoch_ms(ms: i64) -> String {
     )
 }
 
-/// Copies the picked files into the outbox's own folder for `message_id`, so they outlive the
-/// picker's temporary copies and a restart. The folder is inside the app's container.
+/// Prepares the picked files for durable outbox storage: reuses any attachment that the eager
+/// picker uploader already finished on the server as `OutboxFile::Uploaded`, and copies only the
+/// remaining local files into the outbox's private folder so they outlive the picker's temporary
+/// copies and app restarts.
 ///
 /// # Errors
 /// Returns the filesystem error; the caller then keeps the draft.
@@ -208,16 +210,26 @@ pub(crate) fn keep_files(
     files_dir: &Path,
     message_id: &str,
     files: &[crate::composer::FfiComposerFile],
+    uploads: Option<&conn_client::uploads::Uploads>,
 ) -> std::io::Result<Vec<OutboxFile>> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
     let dir = files_dir.join(message_id);
-    std::fs::create_dir_all(&dir)?;
+    let mut created_dir = false;
     files
         .iter()
         .enumerate()
         .map(|(index, file)| {
+            if let Some(attachment) = uploads.and_then(|u| u.take_ready(&file.id)) {
+                return Ok(OutboxFile::Uploaded {
+                    attachment: conn_contract::to_json(&attachment),
+                });
+            }
+            if !created_dir {
+                std::fs::create_dir_all(&dir)?;
+                created_dir = true;
+            }
             let kept = dir.join(index.to_string());
             std::fs::copy(&file.path, &kept)?;
             let size_bytes = std::fs::metadata(&kept)
@@ -663,6 +675,7 @@ mod tests {
                 name: "picked.png".to_owned(),
                 mime_type: "image/png".to_owned(),
             }],
+            None,
         )
         .unwrap_or_else(|e| panic!("{e}"));
         std::fs::remove_file(&picked).unwrap_or_else(|e| panic!("{e}"));

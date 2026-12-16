@@ -296,9 +296,11 @@ impl ConnCore {
         // Held from before its folder exists until its row is saved or the folder removed, so
         // the delivery task's sweep cannot delete the copies in between.
         let _saving = durable.saving.hold(&message_id);
-        // A copy that fails leaves its folder to the sweep: the same draft saved before may own it.
-        let kept = crate::outbox::keep_files(&durable.files_dir, &message_id, files)
-            .map_err(|err| saved(err.to_string()))?;
+        // Reuse already-completed eager uploads so Send does not copy and re-upload images from
+        // scratch; copy only still-pending files into the outbox's private folder.
+        let kept =
+            crate::outbox::keep_files(&durable.files_dir, &message_id, files, Some(&self.uploads))
+                .map_err(|err| saved(err.to_string()))?;
         let message = conn_cache::NewMessage {
             thread_id: thread_id.to_owned(),
             text: text.to_owned(),
@@ -330,7 +332,8 @@ impl ConnCore {
             let _ = std::fs::remove_dir_all(durable.files_dir.join(&message_id));
             return Err(saved(err));
         }
-        // The picker's uploads are not used: the outbox uploads its own copies when it sends.
+        // Forget any still-in-flight picker uploads that were copied locally for outbox delivery;
+        // finished uploads were already claimed by `keep_files` above.
         let ids: Vec<String> = files.iter().map(|file| file.id.clone()).collect();
         self.uploads.forget(&ids);
         durable.nudge.notify_one();
@@ -897,7 +900,10 @@ impl ConnCore {
                 ] {
                     let _ = tokio::fs::remove_file(dir.join(old)).await;
                 }
-                let settings = conn_cache::Settings::default();
+                let settings = conn_cache::Settings {
+                    cover_active: true,
+                    ..conn_cache::Settings::default()
+                };
                 match conn_cache::Engine::open(
                     &dir.join(LOCAL_DATABASE),
                     &identity,
