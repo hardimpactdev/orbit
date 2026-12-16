@@ -923,6 +923,14 @@ impl Connection {
             .send(Command::SubscribeThread(thread_id.to_owned()));
     }
 
+    /// Replaces `thread_id`'s subscription with a fresh `orchestration.subscribeThread` request
+    /// omitting `afterSequence` so the server returns an authoritative snapshot.
+    pub fn refresh_thread(&self, thread_id: &str) {
+        let _ = self
+            .cmd_tx
+            .send(Command::RefreshThread(thread_id.to_owned()));
+    }
+
     /// Subscribes `thread_id` for a local store that owns its cursor: the stream opens with the
     /// rows changed after `after` (`changesAfterSequence`), or a bounded snapshot when `after` is
     /// `None` or the server cannot patch. The cursor moves only through

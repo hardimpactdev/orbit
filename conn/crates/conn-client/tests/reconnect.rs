@@ -376,3 +376,434 @@ async fn fails_a_call_that_is_unsafe_to_repeat_when_the_session_drops()
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     Ok(())
 }
+
+/// Failure (6) end-to-end over WebSocket: malformed seq 21 followed by valid seq 24 on a plain
+/// thread stream does NOT advance the cursor to 24; reconnect requests a fresh authoritative
+/// snapshot and recovers the completion. Also verifies `refresh_thread` requests a fresh snapshot
+/// and an in-flight `runtime-request.respond` keeps the same-ID idempotent retry contract across
+/// session loss (retrying once with the exact same `commandId`, never a new ID).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test uses assert! for diffs while propagating setup errors with ?"
+)]
+async fn malformed_seq_reconnect_recovers_snapshot_and_keeps_same_id_retry()
+-> Result<(), Box<dyn std::error::Error>> {
+    use conn_state_testkit::{SyntheticThread, synthetic_thread_snapshot_json};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+
+    let snapshot_at = |seq: i64| -> Value {
+        let mut snap: Value =
+            serde_json::from_str(&synthetic_thread_snapshot_json(SyntheticThread {
+                turns: 1,
+                commands_per_turn: 0,
+                command_output_bytes: 0,
+                assistant_bytes: 20,
+            }))
+            .unwrap_or_else(|e| panic!("{e}"));
+        snap["snapshotSequence"] = json!(seq);
+        snap["projection"]["thread"]["id"] = json!("thread-malformed");
+        snap
+    };
+
+    let server = tokio::spawn(async move {
+        // Session 1: sends snapshot(20), malformed seq 21, valid seq 24, then drops on dispatch.
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+            return;
+        };
+        'session1: while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let Ok(frames) = conn_ws::decode_client_message(&text) else {
+                continue;
+            };
+            for frame in frames {
+                let FromClient::Request(req) = frame else {
+                    continue;
+                };
+                let _ = seen_tx.send(Seen::Request {
+                    session: 1,
+                    tag: req.tag.clone(),
+                    payload: req.payload.clone(),
+                });
+                match req.tag.as_str() {
+                    SUBSCRIBE_THREAD => {
+                        let chunk = FromServer::Chunk {
+                            request_id: req.id,
+                            values: vec![
+                                snapshot_at(20),
+                                json!({ "kind": "event", "sequence": "malformed-21" }),
+                                json!({
+                                    "kind": "event",
+                                    "sequence": 24,
+                                    "event": { "type": "custom.noop", "payload": null }
+                                }),
+                                json!({ "kind": "synchronized" }),
+                            ],
+                        };
+                        if !send(&mut ws, &chunk).await {
+                            return;
+                        }
+                    }
+                    DISPATCH => break 'session1,
+                    _ => {}
+                }
+            }
+        }
+        drop(ws);
+
+        // Session 2: answers fresh subscribeThread with snapshot(24) and refresh_thread with snapshot(25).
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+            return;
+        };
+        let mut sub_calls = 0_i64;
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let Ok(frames) = conn_ws::decode_client_message(&text) else {
+                continue;
+            };
+            for frame in frames {
+                let reply = match frame {
+                    FromClient::Ping => Some(FromServer::Pong),
+                    FromClient::Request(req) => {
+                        let _ = seen_tx.send(Seen::Request {
+                            session: 2,
+                            tag: req.tag.clone(),
+                            payload: req.payload.clone(),
+                        });
+                        match req.tag.as_str() {
+                            SUBSCRIBE_THREAD => {
+                                sub_calls += 1;
+                                Some(FromServer::Chunk {
+                                    request_id: req.id,
+                                    values: vec![
+                                        snapshot_at(23 + sub_calls),
+                                        json!({ "kind": "synchronized" }),
+                                    ],
+                                })
+                            }
+                            DISPATCH => Some(dispatch_reply(&req)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(reply) = reply
+                    && !send(&mut ws, &reply).await
+                {
+                    return;
+                }
+            }
+        }
+    });
+
+    let config = ServerConfig {
+        http_base_url: url::Url::parse(&format!("http://{addr}"))?,
+        credential: Credential::Bearer("test-bearer".to_owned()),
+    };
+    let (conn, mut events) = Connection::start(config, &tokio::runtime::Handle::current());
+    assert!(
+        wait_for_status(&mut events, |s| matches!(s, ConnectionStatus::Connected)).await,
+        "client connects on session 1"
+    );
+
+    conn.subscribe_thread("thread-malformed");
+    assert!(
+        wait_for_thread_sequence(&mut events, "thread-malformed", 24).await,
+        "valid seq 24 arrives after malformed seq 21"
+    );
+
+    // Send an answer command while session 1 drops -> retried on session 2 with the exact same
+    // commandId (idempotent server contract), never generating a new commandId.
+    let answer_res = tokio::time::timeout(
+        Duration::from_secs(10),
+        conn.call_json(
+            DISPATCH,
+            json!({
+                "type": "runtime-request.respond",
+                "commandId": "cmd-answer-same-id",
+                "threadId": "thread-malformed",
+                "requestId": "req-q-1",
+                "answers": { "q1": "choice-a" }
+            }),
+        ),
+    )
+    .await??;
+    assert_eq!(
+        answer_res["commandId"],
+        json!("cmd-answer-same-id"),
+        "in-flight question answer retries with the exact same commandId across session loss"
+    );
+
+    // Wait for the fresh authoritative snapshot (seq 24) on session 2.
+    let mut saw_snap_24 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ClientEvent::Thread {
+            thread_id,
+            item: Item::Snapshot(snap),
+            ..
+        })) = tokio::time::timeout(Duration::from_secs(1), events.recv()).await
+            && thread_id == "thread-malformed"
+            && snap.snapshot_sequence == 24
+        {
+            saw_snap_24 = true;
+            break;
+        }
+    }
+    assert!(
+        saw_snap_24,
+        "reconnect must deliver authoritative snapshot after malformed seq 21"
+    );
+
+    // Targeted `refresh_thread` also requests a fresh snapshot (seq 25) without `afterSequence`.
+    conn.refresh_thread("thread-malformed");
+    let mut saw_snap_25 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ClientEvent::Thread {
+            thread_id,
+            item: Item::Snapshot(snap),
+            ..
+        })) = tokio::time::timeout(Duration::from_secs(1), events.recv()).await
+            && thread_id == "thread-malformed"
+            && snap.snapshot_sequence == 25
+        {
+            saw_snap_25 = true;
+            break;
+        }
+    }
+    assert!(
+        saw_snap_25,
+        "refresh_thread must deliver fresh authoritative snapshot"
+    );
+
+    let mut session2 = Vec::new();
+    while let Ok(Seen::Request {
+        session,
+        tag,
+        payload,
+    }) = seen_rx.try_recv()
+    {
+        if session == 2 {
+            session2.push((tag, payload));
+        }
+    }
+    let subs: Vec<&Value> = session2
+        .iter()
+        .filter(|(tag, payload)| {
+            tag == SUBSCRIBE_THREAD && payload["threadId"] == "thread-malformed"
+        })
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(
+        subs.len(),
+        2,
+        "expected reconnect subscribe + explicit refresh subscribe, got {subs:?}"
+    );
+    assert!(
+        subs[0].get("afterSequence").is_none(),
+        "reconnect after malformed seq 21 must omit afterSequence instead of resuming at 24: {:?}",
+        subs[0]
+    );
+    assert!(
+        subs[1].get("afterSequence").is_none(),
+        "refresh_thread must omit afterSequence: {:?}",
+        subs[1]
+    );
+    let dispatches: Vec<&Value> = session2
+        .iter()
+        .filter(|(tag, _)| tag == DISPATCH)
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(
+        dispatches.len(),
+        1,
+        "expected exactly one same-ID retry dispatch on session 2, got {dispatches:?}"
+    );
+    assert_eq!(
+        dispatches[0]["commandId"],
+        json!("cmd-answer-same-id"),
+        "retried dispatch must reuse the original commandId, got {:?}",
+        dispatches[0]
+    );
+
+    conn.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    Ok(())
+}
+
+/// Store-owned streams preserve their last committed cursor (`changesAfterSequence`) across a
+/// generic decode error and reconnect, so shared client recovery does not defeat the store cursor
+/// or wipe older cached history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test uses assert! for diffs while propagating setup errors with ?"
+)]
+async fn store_owned_malformed_seq_preserves_committed_cursor_on_reconnect()
+-> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+
+    let server = tokio::spawn(async move {
+        // Session 1: sends malformed seq 21 + valid seq 24, then drops the socket.
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+            return;
+        };
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let Ok(frames) = conn_ws::decode_client_message(&text) else {
+                continue;
+            };
+            for frame in frames {
+                let FromClient::Request(req) = frame else {
+                    continue;
+                };
+                let _ = seen_tx.send(Seen::Request {
+                    session: 1,
+                    tag: req.tag.clone(),
+                    payload: req.payload.clone(),
+                });
+                if req.tag == SUBSCRIBE_THREAD {
+                    let chunk = FromServer::Chunk {
+                        request_id: req.id,
+                        values: vec![
+                            json!({ "kind": "event", "sequence": "malformed-21" }),
+                            json!({
+                                "kind": "event",
+                                "sequence": 24,
+                                "event": { "type": "custom.noop", "payload": null }
+                            }),
+                            json!({ "kind": "synchronized" }),
+                        ],
+                    };
+                    let _ = send(&mut ws, &chunk).await;
+                    break;
+                }
+            }
+            break;
+        }
+        drop(ws);
+
+        // Session 2: answers reconnect subscribeThread with synchronized.
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+            return;
+        };
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let Ok(frames) = conn_ws::decode_client_message(&text) else {
+                continue;
+            };
+            for frame in frames {
+                let reply = match frame {
+                    FromClient::Ping => Some(FromServer::Pong),
+                    FromClient::Request(req) => {
+                        let _ = seen_tx.send(Seen::Request {
+                            session: 2,
+                            tag: req.tag.clone(),
+                            payload: req.payload.clone(),
+                        });
+                        if req.tag == SUBSCRIBE_THREAD {
+                            Some(FromServer::Chunk {
+                                request_id: req.id,
+                                values: vec![json!({ "kind": "synchronized" })],
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(reply) = reply
+                    && !send(&mut ws, &reply).await
+                {
+                    return;
+                }
+            }
+        }
+    });
+
+    let config = ServerConfig {
+        http_base_url: url::Url::parse(&format!("http://{addr}"))?,
+        credential: Credential::Bearer("test-bearer".to_owned()),
+    };
+    let (conn, mut events) = Connection::start(config, &tokio::runtime::Handle::current());
+    assert!(
+        wait_for_status(&mut events, |s| matches!(s, ConnectionStatus::Connected)).await,
+        "client connects on session 1"
+    );
+
+    conn.subscribe_thread_from("thread-store", Some(20), 0, 1);
+
+    let mut saw_stale = false;
+    let mut saw_reconnect_sync = false;
+    let mut reconnected = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline && !(saw_stale && saw_reconnect_sync) {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(1), events.recv()).await {
+            match ev {
+                ClientEvent::ThreadStale {
+                    thread_id,
+                    generation: Some(1),
+                } if thread_id == "thread-store" => {
+                    saw_stale = true;
+                }
+                ClientEvent::Status(ConnectionStatus::Connected) => {
+                    reconnected = true;
+                }
+                ClientEvent::Thread {
+                    thread_id,
+                    item: Item::Synchronized(_),
+                    generation: Some(1),
+                } if thread_id == "thread-store" && reconnected => {
+                    saw_reconnect_sync = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_stale, "ThreadStale emitted on decode error");
+    assert!(
+        saw_reconnect_sync,
+        "store-owned stream reconnected and synchronized"
+    );
+
+    let mut session2_subs = Vec::new();
+    while let Ok(Seen::Request {
+        session,
+        tag,
+        payload,
+    }) = seen_rx.try_recv()
+    {
+        if session == 2 && tag == SUBSCRIBE_THREAD && payload["threadId"] == "thread-store" {
+            session2_subs.push(payload);
+        }
+    }
+    assert_eq!(
+        session2_subs.len(),
+        1,
+        "expected one store-owned reconnect subscribe, got {session2_subs:?}"
+    );
+    assert_eq!(
+        session2_subs[0].get("changesAfterSequence"),
+        Some(&json!(20)),
+        "store-owned reconnect must keep committed cursor 20 instead of forcing snapshot wipe: {:?}",
+        session2_subs[0]
+    );
+
+    conn.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    Ok(())
+}

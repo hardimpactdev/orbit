@@ -43,6 +43,9 @@ mod offline;
 mod orbit;
 mod popovers;
 mod preview;
+mod question_recovery;
+#[cfg(test)]
+mod question_recovery_tests;
 mod rail_workspaces;
 #[cfg(test)]
 mod reconnect_tests;
@@ -348,6 +351,8 @@ pub(crate) struct ConnApp {
     saved_drafts_json: Option<String>,
     /// Approval requests with a `runtime-request.respond` in flight (`respondingRequestIds`).
     responding_approvals: HashSet<String>,
+    /// Scoped authoritative question reconciliations and bounded stream-error retries.
+    question_recovery: question_recovery::QuestionRecovery,
     /// Right panel tabs the user has open, in order, and the active one (Conn's
     /// `rightPanelStore`). Any number of browser tabs; one of every other kind.
     right_panel_tabs: RightPanelTabs,
@@ -629,6 +634,22 @@ impl ConnApp {
                     decision,
                 } => {
                     app.respond_child_approval(thread_id, request_id, decision, cx);
+                }
+                crate::chat::ChatEvent::ReconcileUserInput {
+                    environment_key,
+                    thread_id,
+                    entry_id,
+                    request_id,
+                    attempt,
+                } => {
+                    app.reconcile_user_input(
+                        environment_key.clone(),
+                        thread_id.clone(),
+                        entry_id.clone(),
+                        request_id.clone(),
+                        *attempt,
+                        cx,
+                    );
                 }
                 crate::chat::ChatEvent::ModelSelected {
                     instance_id,
@@ -912,6 +933,7 @@ impl ConnApp {
             drafts_path: crate::drafts::drafts_file_path(),
             saved_drafts_json: None,
             responding_approvals: HashSet::new(),
+            question_recovery: question_recovery::QuestionRecovery::default(),
             // No tab until one is picked: opening the panel shows the surface launcher.
             right_panel_tabs: RightPanelTabs::default(),
             panel_addons,
