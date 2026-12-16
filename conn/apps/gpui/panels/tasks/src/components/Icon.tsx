@@ -7,10 +7,10 @@ import checklist from "@/assets/superhero/checklist.svg?raw";
 import chevronLeft from "@/assets/superhero/chevron-left.svg?raw";
 import chevronRight from "@/assets/superhero/chevron-right.svg?raw";
 import circle from "@/assets/superhero/circle.svg?raw";
-import circleDot from "@/assets/superhero/circle-dot.svg?raw";
 import clearCircle from "@/assets/superhero/clear-circle.svg?raw";
 import clock from "@/assets/superhero/clock.svg?raw";
 import circleDashed from "@/assets/superhero/circle-dashed.svg?raw";
+import circleDashedDot from "@/assets/superhero/circle-dashed-dot.svg?raw";
 import close from "@/assets/superhero/close.svg?raw";
 import errorCircle from "@/assets/superhero/error-circle.svg?raw";
 import fileDiff from "@/assets/superhero/file-diff.svg?raw";
@@ -46,7 +46,7 @@ const ICONS = {
   "chevron-right": chevronRight,
   circle,
   "circle-dashed": circleDashed,
-  "circle-dot": circleDot,
+  "circle-dashed-dot": circleDashedDot,
   "clear-circle": clearCircle,
   clock,
   close,

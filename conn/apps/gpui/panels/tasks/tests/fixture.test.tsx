@@ -12,14 +12,17 @@ async function render(search: string): Promise<string> {
 }
 
 describe("status fixture", () => {
-  test("shows every display state, named, and nothing animates", async () => {
+  test("shows every display state, named; only Working turns", async () => {
     const html = await render("?fixture=status");
     const shown = new Set([...html.matchAll(/data-status="([a-z_]+)"/g)].map((m) => m[1]));
     for (const state of DISPLAY_STATES) expect([state, shown.has(state)]).toEqual([state, true]);
-    for (const label of ["Waiting for merge", "Needs answer", "Needs approval", "Needs attention: checks failed", "Waiting to start", "Cancelled"]) {
+    for (const label of ["Pull request open", "Needs answer", "Needs approval", "Needs attention: checks failed", "Waiting to start", "Cancelled"]) {
       expect(html).toContain(`aria-label="${label}"`);
     }
-    expect(html).toContain(DISPLAY_STYLE.waiting_for_merge.color);
+    expect(html).toContain(DISPLAY_STYLE.pr_open.color);
     expect(html).not.toMatch(/tasks-spin|animate-/);
+    const turning = [...html.matchAll(/data-status="([a-z_]+)"[^>]*>(?:(?!data-status).)*?tasks-turn/gs)].map((m) => m[1]);
+    expect(turning.length).toBeGreaterThan(0);
+    expect(new Set(turning)).toEqual(new Set(["working"]));
   });
 });

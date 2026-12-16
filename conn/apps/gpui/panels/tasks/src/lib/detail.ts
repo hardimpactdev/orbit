@@ -4,7 +4,7 @@
 import type { Subtask, TaskAgent, TaskDetail, TaskMetrics } from "@/types";
 import { DASH, formatDuration, formatTokens, localeNumber } from "./format";
 import { decodeTaskDetail } from "./omega";
-import { type DisplayStatus, hasOpenPullRequest, subtaskDisplayStatus } from "./status";
+import { type DisplayStatus, pullRequestDisplayStatus, subtaskDisplayStatus } from "./status";
 
 export type ImplementerMode = "per_subtask" | "shared" | "task";
 
@@ -60,7 +60,7 @@ export function subtaskStatusText(subtask: Subtask, task: TaskDetail): string {
     implementerMode(task) === "shared" ? sharedImplementer(task) : currentImplementer(task, subtask);
   if (waitsForInput(subtask, implementer)) return "Needs input";
   if (task.status === "waiting_for_review" && subtask.status === "reviewing") {
-    return hasOpenPullRequest(task) ? "Waiting for merge" : "Waiting for review";
+    return pullRequestDisplayStatus(task.pull_request)?.label ?? "Waiting for review";
   }
   switch (subtask.status) {
     case "todo":

@@ -81,7 +81,7 @@ const RAW_TASKS: Record<string, unknown>[] = [
     attention: { reason: "approval", message: "rm -rf build", since: ago(2) },
   },
   { id: 108, title: "Waiting for review, PR not published yet", status: "waiting_for_review" },
-  { id: 109, title: "Waiting for merge: PR open, CI running", status: "waiting_for_review", pull_request: pr(4242) },
+  { id: 109, title: "Pull request open, checks running", status: "waiting_for_review", pull_request: pr(4242) },
   {
     id: 110,
     title: "CI failed three rounds",

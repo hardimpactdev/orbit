@@ -1,10 +1,10 @@
 // What a task, subtask or agent shows as its status indicator: one display state, mapped once
 // here and drawn by `StatusIndicator`. The glyphs and colours are Conn Desktop's thread-list
 // badges (`conn-app/src/sidebar/row_status.rs`, `status_badge`), shared by threads, subagents and
-// tasks (Nick, 2026-12-03), plus purple "Waiting for merge" for tasks (Nick, 2026-12-16).
-// Nothing animates.
+// tasks (Nick, 2026-12-03), plus the green open pull request for tasks (Nick, 2026-12-16).
+// Working turns, as native's (`RowStatus::turns`); nothing else moves.
 
-import type { Subtask, TaskAgent, TaskAttention, TaskDetail, TaskSummary } from "@/types";
+import type { Subtask, TaskAgent, TaskAttention, TaskDetail, TaskPullRequest, TaskSummary } from "@/types";
 import type { IconName } from "@/components/Icon";
 
 export type DisplayState =
@@ -16,8 +16,8 @@ export type DisplayState =
   | "question"
   /** Something broke and needs a person. */
   | "attention"
-  /** Work done and approved, its pull request open, waiting for CI and the merge. */
-  | "waiting_for_merge"
+  /** Work done and approved, its pull request open: checks run, then it merges. */
+  | "pr_open"
   | "done"
   | "cancelled"
   /** Not started: backlog, to do, or a state this version does not know. */
@@ -28,7 +28,7 @@ export const DISPLAY_STATES: readonly DisplayState[] = [
   "waiting",
   "question",
   "attention",
-  "waiting_for_merge",
+  "pr_open",
   "done",
   "cancelled",
   "idle",
@@ -44,20 +44,27 @@ export interface DisplayStyle {
   /** The badge glyph; `null` draws no badge (Done and not started, as the native list). */
   glyph: IconName | null;
   color: string;
+  /** The glyph turns once every 8s (native `RowStatus::turns`: Working). */
+  turns: boolean;
   /** The state's default plain-words name. */
   label: string;
 }
 
-/** Glyph and colour per state; tokens follow `status_badge` (info, muted, warning, destructive). */
+/**
+ * Glyph, colour and motion per state, as `status_badge` (`row_status.rs:92`) draws them: Working
+ * the dashed dot in info, turning; Waiting the clock in muted; Question the help mark in warning;
+ * Failed the error circle in destructive; Done no badge. Open pull request is the open-PR green of
+ * native's PR chips (`tokens.success`, `link_preview.rs` `tone_color`, `hover_card.rs`).
+ */
 export const DISPLAY_STYLE: Record<DisplayState, DisplayStyle> = {
-  working: { glyph: "circle-dot", color: "var(--info)", label: "Working" },
-  waiting: { glyph: "clock", color: "var(--muted-foreground)", label: "Waiting" },
-  question: { glyph: "help", color: "var(--warning)", label: "Needs answer" },
-  attention: { glyph: "error-circle", color: "var(--destructive)", label: "Needs attention" },
-  waiting_for_merge: { glyph: "merge", color: "var(--tasks-purple)", label: "Waiting for merge" },
-  done: { glyph: null, color: "var(--muted-foreground)", label: "Done" },
-  cancelled: { glyph: "clear-circle", color: "var(--muted-foreground)", label: "Cancelled" },
-  idle: { glyph: null, color: "var(--muted-foreground)", label: "Not started" },
+  working: { glyph: "circle-dashed-dot", color: "var(--info)", turns: true, label: "Working" },
+  waiting: { glyph: "clock", color: "var(--muted-foreground)", turns: false, label: "Waiting" },
+  question: { glyph: "help", color: "var(--warning)", turns: false, label: "Needs answer" },
+  attention: { glyph: "error-circle", color: "var(--destructive)", turns: false, label: "Needs attention" },
+  pr_open: { glyph: "merge", color: "var(--success)", turns: false, label: "Pull request open" },
+  done: { glyph: null, color: "var(--muted-foreground)", turns: false, label: "Done" },
+  cancelled: { glyph: "clear-circle", color: "var(--muted-foreground)", turns: false, label: "Cancelled" },
+  idle: { glyph: null, color: "var(--muted-foreground)", turns: false, label: "Not started" },
 };
 
 /** Plain words for each attention reason Orbit sets (`ext-tasks` `AttentionReason`). */
@@ -92,17 +99,29 @@ function attentionLabel(attention: TaskAttention): string {
 }
 
 /**
- * Whether the task's pull request may still merge: one is linked and not closed. Orbit's Hub
- * read sends `{ number, url, commit }` without a state, so an unstated state counts as open.
+ * What a reviewed task's pull request shows, or `null` when it has none that is open (the task
+ * then reads "Waiting for review"). The only place that reads the pull request's state.
+ *
+ * Orbit's Hub read sends `{ number, url, commit }` today: no state, so a linked pull request
+ * counts as open, and no check status, so the label says only "Pull request open". Failed checks
+ * reach the panel as the `check_failed` attention, which wins before this runs. Once the read
+ * carries them, this reads the pull request's `state` (`open` | `merged` | `closed`, already
+ * decoded) and its checks' status (pending / passing / failing).
  */
-export function hasOpenPullRequest(task: TaskSummary): boolean {
-  const pr = task.pull_request;
-  return pr != null && pr.state !== "closed";
+export function pullRequestDisplayStatus(pr: TaskPullRequest | null | undefined): DisplayStatus | null {
+  if (pr == null) return null;
+  // Merged moves the task to Done; closed leaves it waiting for review.
+  if (pr.state === "merged" || pr.state === "closed") return null;
+  // No check status in the read yet: once it carries one, running checks read
+  // "Pull request open, checks running" and failing ones the `attention` badge.
+  return { state: "pr_open", label: "Pull request open" };
 }
+
+const WAITING_FOR_REVIEW: DisplayStatus = { state: "waiting", label: "Waiting for review" };
 
 /**
  * The display state of a task. Order: what the user owes, a failure, the end states, then the
- * lifecycle. A finished task waiting on its open pull request is "Waiting for merge".
+ * lifecycle. A finished task with an open pull request shows the pull request.
  */
 export function taskDisplayStatus(task: TaskSummary): DisplayStatus {
   const attention = task.attention ?? null;
@@ -114,9 +133,7 @@ export function taskDisplayStatus(task: TaskSummary): DisplayStatus {
     case "completed":
       return { state: "done", label: "Done" };
     case "waiting_for_review":
-      return hasOpenPullRequest(task)
-        ? { state: "waiting_for_merge", label: "Waiting for merge" }
-        : { state: "waiting", label: "Waiting for review" };
+      return pullRequestDisplayStatus(task.pull_request) ?? WAITING_FOR_REVIEW;
     case "running":
       return { state: "working", label: "Working" };
     case "reviewing":
@@ -143,9 +160,7 @@ export function subtaskDisplayStatus(task: TaskDetail, subtask: Subtask, impleme
   if (attention && asksUser(attention)) return { state: "question", label: questionLabel(attention) };
   if (implementerAsks) return { state: "question", label: "Needs answer" };
   if (task.status === "waiting_for_review" && subtask.status === "reviewing") {
-    return hasOpenPullRequest(task)
-      ? { state: "waiting_for_merge", label: "Waiting for merge" }
-      : { state: "waiting", label: "Waiting for review" };
+    return pullRequestDisplayStatus(task.pull_request) ?? WAITING_FOR_REVIEW;
   }
   if (subtask.status === "failed") return { state: "attention", label: "Failed" };
   if (attention && broke(attention)) return { state: "attention", label: attentionLabel(attention) };

@@ -45,14 +45,15 @@ describe("task display state", () => {
     }
   });
 
-  test("waiting for merge: waiting for review with an open pull request", () => {
-    // Hub sends no PR state; an unstated state counts as open.
+  test("pull request open: waiting for review with an open pull request", () => {
+    // Hub sends no PR state and no check status; an unstated state counts as open.
     expect(taskDisplayStatus(hubTask("waiting_for_review", { pull_request: pr }))).toEqual({
-      state: "waiting_for_merge",
-      label: "Waiting for merge",
+      state: "pr_open",
+      label: "Pull request open",
     });
-    expect(state(hubTask("waiting_for_review", { pull_request: { ...pr, state: "open" } }))).toBe("waiting_for_merge");
-    expect(state(hubTask("waiting_for_review", { pull_request: { ...pr, state: "merged" } }))).toBe("waiting_for_merge");
+    expect(state(hubTask("waiting_for_review", { pull_request: { ...pr, state: "open" } }))).toBe("pr_open");
+    // No merged state: a merged pull request is no open one; the task goes to Done.
+    expect(state(hubTask("waiting_for_review", { pull_request: { ...pr, state: "merged" } }))).toBe("waiting");
     expect(taskDisplayStatus(hubTask("waiting_for_review", { pull_request: { ...pr, state: "closed" } }))).toEqual({
       state: "waiting",
       label: "Waiting for review",
@@ -120,7 +121,7 @@ describe("task display state", () => {
 
   test("states that had their own colour keep a distinct look", () => {
     // Working, question, failure and done each had a dot; cancelled had none.
-    const looks = (["working", "question", "attention", "waiting_for_merge", "waiting", "cancelled"] as const).map(
+    const looks = (["working", "question", "attention", "pr_open", "waiting", "cancelled"] as const).map(
       (s) => `${DISPLAY_STYLE[s].glyph}|${DISPLAY_STYLE[s].color}`,
     );
     expect(new Set(looks).size).toBe(looks.length);
@@ -165,9 +166,10 @@ describe("subtask display state", () => {
   });
 
   test("a reviewed subtask shares its task's wait", () => {
-    expect(subtaskDisplayStatus(task("waiting_for_review", { pull_request: pr }), sub("reviewing"), false).state).toBe(
-      "waiting_for_merge",
-    );
+    expect(subtaskDisplayStatus(task("waiting_for_review", { pull_request: pr }), sub("reviewing"), false)).toEqual({
+      state: "pr_open",
+      label: "Pull request open",
+    });
     expect(subtaskDisplayStatus(task("waiting_for_review"), sub("reviewing"), false)).toEqual({
       state: "waiting",
       label: "Waiting for review",
@@ -199,14 +201,31 @@ describe("agent display state", () => {
 });
 
 describe("StatusIndicator", () => {
-  test("names each state in plain words with the native glyph and colour, and never animates", () => {
+  test("each state draws native's thread-list badge (row_status.rs status_badge)", () => {
+    const native: Record<DisplayState, [string | null, string, boolean]> = {
+      working: ["circle-dashed-dot", "var(--info)", true],
+      waiting: ["clock", "var(--muted-foreground)", false],
+      question: ["help", "var(--warning)", false],
+      attention: ["error-circle", "var(--destructive)", false],
+      pr_open: ["merge", "var(--success)", false],
+      done: [null, "var(--muted-foreground)", false],
+      cancelled: ["clear-circle", "var(--muted-foreground)", false],
+      idle: [null, "var(--muted-foreground)", false],
+    };
+    for (const s of DISPLAY_STATES) {
+      const { glyph, color, turns } = DISPLAY_STYLE[s];
+      expect([s, glyph, color, turns]).toEqual([s, ...native[s]]);
+    }
+  });
+
+  test("names each state in plain words with the native glyph and colour; only Working turns", () => {
     for (const state of DISPLAY_STATES) {
       const label = DISPLAY_STYLE[state].label;
       const inline = renderToStaticMarkup(<StatusIndicator status={{ state, label }} />);
       expect(inline).toContain(`aria-label="${label}"`);
       expect(inline).toContain(`data-status="${state}"`);
+      expect(inline.includes("tasks-turn")).toBe(state === "working");
       expect(inline).not.toContain("tasks-spin");
-      expect(inline).not.toContain("animate");
       const badge = renderToStaticMarkup(
         <StatusIndicator status={{ state, label }} ring="var(--tasks-card)">
           <span>M</span>
@@ -215,6 +234,7 @@ describe("StatusIndicator", () => {
       if (DISPLAY_STYLE[state].glyph) {
         expect(badge).toContain(`aria-label="${label}"`);
         expect(badge).toContain(DISPLAY_STYLE[state].color);
+        expect(badge.includes("tasks-turn")).toBe(state === "working");
       } else {
         // Done and not started draw no badge.
         expect(badge).not.toContain("aria-label");
@@ -222,13 +242,20 @@ describe("StatusIndicator", () => {
     }
   });
 
-  test("waiting for merge is purple and named", () => {
+  test("an open pull request is the open-PR green and named", () => {
     const html = renderToStaticMarkup(
-      <StatusIndicator status={{ state: "waiting_for_merge", label: "Waiting for merge" }} ring="red">
+      <StatusIndicator status={{ state: "pr_open", label: "Pull request open" }} ring="red">
         <span />
       </StatusIndicator>,
     );
-    expect(html).toContain('aria-label="Waiting for merge"');
-    expect(html).toContain("var(--tasks-purple)");
+    expect(html).toContain('aria-label="Pull request open"');
+    expect(html).toContain("var(--success)");
+  });
+
+  test("the turn is 8s linear and stops for reduced motion", async () => {
+    const css = await Bun.file(new URL("../src/index.css", import.meta.url)).text();
+    expect(css).toMatch(/\.tasks-turn\s*{\s*animation: tasks-spin 8s linear infinite;/);
+    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*{\s*\.tasks-turn\s*{\s*animation: none;/);
+    expect(css).not.toContain("tasks-purple");
   });
 });

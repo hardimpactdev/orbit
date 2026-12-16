@@ -49,7 +49,8 @@ const BADGE_CORNER_INSET_PX = 1;
  * words by its tooltip and accessible label. With `children` it sits as a badge over the mark's
  * top-right corner on a `ring` disc and draws nothing for Done or not started, as the native list.
  * Without, it stands inline at `size`; Done reads as a muted check and not started as a faint ring
- * so a row's lead never goes empty. Nothing animates.
+ * so a row's lead never goes empty. A turning state's glyph (Working) turns once every 8s inside
+ * a still disc, held by `prefers-reduced-motion` (`.tasks-turn`), as native's turning badges.
  */
 export function StatusIndicator({
   status,
@@ -82,7 +83,12 @@ export function StatusIndicator({
                 background: ring ?? "var(--background)",
               }}
             >
-              <Icon name={style.glyph} size={BADGE_GLYPH_PX} style={{ color: style.color }} />
+              <Icon
+                name={style.glyph}
+                size={BADGE_GLYPH_PX}
+                className={style.turns ? "tasks-turn" : undefined}
+                style={{ color: style.color }}
+              />
             </span>
           </Tooltip>
         ) : null}
@@ -100,7 +106,7 @@ export function StatusIndicator({
         data-status={status.state}
         className="inline-flex shrink-0 items-center justify-center"
       >
-        <Icon name={glyph} size={size} style={{ color }} />
+        <Icon name={glyph} size={size} className={style.turns ? "tasks-turn" : undefined} style={{ color }} />
       </span>
     </Tooltip>
   );
