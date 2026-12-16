@@ -847,7 +847,11 @@ impl Render for ChatView {
             c.sync_draft_key(draft_key.as_deref(), window, cx)
         });
 
-        if self.draft.is_some() {
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.has_optimistic_timeline)
+        {
             return div()
                 .flex()
                 .flex_col()

@@ -290,12 +290,13 @@ impl ChatView {
     }
 
     fn sync_cache_entries(&mut self, base: &[TimelineEntry]) -> super::cache::SyncStats {
+        let show_working = self.working && !self.has_newer_history;
         if self.optimistic_sends.is_empty() {
             return self.cache.sync(
                 base,
                 &self.entry_timings,
                 &self.turn_checkpoints,
-                self.working && !self.has_newer_history,
+                show_working,
                 self.has_more_history,
                 self.loading_earlier,
             );
@@ -312,7 +313,7 @@ impl ChatView {
             &combined,
             &self.entry_timings,
             &self.turn_checkpoints,
-            self.working && !self.has_newer_history,
+            show_working,
             self.has_more_history,
             self.loading_earlier,
         )

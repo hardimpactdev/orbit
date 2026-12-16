@@ -203,6 +203,9 @@ pub(crate) struct DraftViewInfo {
     /// The draft's id; its text and attachments are stored under it, whatever project it targets.
     pub(crate) draft_id: String,
     pub(crate) launching: bool,
+    /// True once the draft's first message has been submitted and an optimistic timeline is ready
+    /// to render immediately instead of the empty new-thread hero.
+    pub(crate) has_optimistic_timeline: bool,
 }
 
 /// What an agent message card shows for its sender: the title (empty when unknown) and whether
