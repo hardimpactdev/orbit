@@ -159,9 +159,9 @@ SCENARIOS = {
     "shared-operation-runtime": {
         "commits": [("operation:show definition", {
             "contracts/gateway-operations/src/operation_show.rs": appended("// preview\n")})],
-        # Compiled into the Gateway (ext-conn, extension) and, through conn-gateway-api, into Conn Server,
-        # conn-ffi (iPhone) and the desktop app; the agent does not link it.
-        "today": [HUB, *STATIONS, *COMMANDERS],
+        # Compiled into the Gateway (ext-conn, extension), the agent (through orbit-proto) and, through
+        # conn-gateway-api, into Conn Server, conn-ffi (iPhone) and the desktop app.
+        "today": [HUB, *TECHNICIANS, *STATIONS, *COMMANDERS],
     },
     "exporter-unchanged-output": {
         "commits": [("OpenAPI exporter helper", {
