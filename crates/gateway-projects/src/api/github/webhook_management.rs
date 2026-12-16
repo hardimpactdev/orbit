@@ -11,7 +11,7 @@ use laravel::container::Inject;
 use orbit_gateway_core::state::{GitHubWebhookCleanup, GitHubWebhookRoute};
 use serde::{Deserialize, Serialize};
 
-use super::{app_missing, stored_app, valid_webhook_secret, view};
+use super::{app_missing, app_view, stored_app, valid_webhook_secret};
 use crate::{
     AppState, access,
     api::{ApiError, ApiResult, data},
@@ -151,7 +151,9 @@ async fn set_webhook(state: &AppState, body: SetBody) -> ApiResult<Response> {
     }
     destroy_routes(state, GitHubWebhookCleanup::Except(route)).await?;
 
-    Ok(no_store(view(stored_app().await?.as_ref(), Utc::now())))
+    Ok(no_store(
+        app_view(stored_app().await?.as_ref(), Utc::now()).await?,
+    ))
 }
 
 fn no_store(value: serde_json::Value) -> Response {
@@ -299,7 +301,9 @@ pub(super) async fn delete(state: Inject<AppState>) -> ApiResult {
     let app = stored_app().await?.ok_or_else(app_missing)?;
     destroy_routes(&state, GitHubWebhookCleanup::All).await?;
     gdb::clear_webhook(app.identity.app_id).await?;
-    Ok(data(view(stored_app().await?.as_ref(), Utc::now())))
+    Ok(data(
+        app_view(stored_app().await?.as_ref(), Utc::now()).await?,
+    ))
 }
 
 #[derive(Debug, Default, Serialize)]
