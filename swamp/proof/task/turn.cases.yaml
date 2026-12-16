@@ -345,7 +345,7 @@ cases:
           - node_sh:
               on: gateway
               cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/requests'
-              contains: ['"edit-b": 1', '"edit-a": 1']
+              contains: ['"hits": {"edit-a": 1, "edit-b": 1}']
           # One copy and one Route: the default and the task's copy.
           - api:
               method: GET

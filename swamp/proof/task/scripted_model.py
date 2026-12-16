@@ -5,18 +5,27 @@ The proof step `model_stub` copies this file to an inner guest and runs it as th
 model is involved.
 
 Each rule is `{"id", "when", "run"}`. A request whose latest user prompt matches the regular expression `when` (the
-first matching rule wins) is answered with one call of the agent's shell tool running `run`; the tool's result is
-answered with a short closing text and `end_turn`. Every other request, such as a title or a receipt nudge, gets a
+first matching rule wins) is answered with one call of the agent's shell tool running `run` in its own strict Bash
+process (`bash -eu -o pipefail -c`), so a failed guard stops the script even though the agent's shell tool runs the
+call inside an AND-list, where `set -e` has no effect; the tool's result is answered with a short closing text and
+`end_turn`. Every other request, such as a title or a receipt nudge, gets a
 short text and `end_turn`, so a turn without a matching rule ends without a receipt and the proof sees it.
 
 `run` may use `{{RUN_ID}}`, the Conn run ID of the prompt (`run:{thread}:{ordinal}`: Conn numbers runs per thread and
-the Orbit relay names the thread in every prompt it sends), and `{{name}}` for a named group of `when`.
+the Orbit relay names the thread in every prompt it sends), and `{{name}}` for a named group of `when`. A value outside
+`SAFE_VALUE` gets a text answer instead of a call.
 
-`GET /__stub/requests` lists the rule hits and the count of model requests; it never returns prompt text.
+Contextual messages are not conversational turns: a `system` message and a user message whose every text block is a
+`<system-reminder>`, as the agent sends beside a first prompt, a reviewer prompt or a follow-up. A reminder block inside
+a prompt's own message is left out of its text too.
+
+`GET /__stub/requests` lists the rule hits (every rule, keys sorted, so `"hits": {...}` matches the whole map exactly)
+and the count of model requests; it never returns prompt text.
 """
 import http.server
 import json
 import re
+import shlex
 import socketserver
 import sys
 import threading
@@ -25,9 +34,12 @@ import uuid
 THREAD_LINE = re.compile(r'conn_thread_read on thread (\S+?)\.(?:\s|$)')
 TOOL_PREFIX = 'toolu_proof_'
 SHELL_TOOLS = ('Bash', 'bash', 'shell', 'shell_command')
+CONTEXT_BLOCK = re.compile(r'\s*<system-reminder>.*</system-reminder>\s*', re.S)
+SAFE_VALUE = re.compile(r'[A-Za-z0-9:._/-]*')
+STRICT_BASH = ('bash', '-eu', '-o', 'pipefail', '-c')
 
 
-def _texts(message):
+def _all_texts(message):
     content = message.get('content')
     if isinstance(content, str):
         return [content]
@@ -37,6 +49,11 @@ def _texts(message):
             if isinstance(block, dict) and block.get('type') == 'text' and isinstance(block.get('text'), str)]
 
 
+def _texts(message):
+    """The message's text blocks without the contextual reminder blocks."""
+    return [text for text in _all_texts(message) if not CONTEXT_BLOCK.fullmatch(text)]
+
+
 def _tool_results(message):
     content = message.get('content')
     if not isinstance(content, list):
@@ -44,10 +61,26 @@ def _tool_results(message):
     return [block for block in content if isinstance(block, dict) and block.get('type') == 'tool_result']
 
 
+def _contextual(message):
+    """A system message, or a user message that only carries reminder blocks: not a conversational turn."""
+    if message.get('role') == 'system':
+        return True
+    return (message.get('role') == 'user' and not _tool_results(message) and bool(_all_texts(message))
+            and not _texts(message))
+
+
+def _conversation(messages):
+    """The conversational messages in order, without contextual ones."""
+    return [m for m in messages if isinstance(m, dict) and not _contextual(m)]
+
+
+def _is_prompt(message):
+    return message.get('role') == 'user' and bool(_texts(message)) and not _tool_results(message)
+
+
 def _prompts(messages):
     """The user prompts of the conversation in order: user messages with text and no tool result."""
-    return ['\n'.join(_texts(m)) for m in messages
-            if isinstance(m, dict) and m.get('role') == 'user' and _texts(m) and not _tool_results(m)]
+    return ['\n'.join(_texts(m)) for m in _conversation(messages) if _is_prompt(m)]
 
 
 def run_id(messages):
@@ -71,8 +104,8 @@ def shell_tool(body):
 
 def decide(body, rules):
     """What to answer: `('text', text, None)` or `('tool', tool name, {'command': ..., 'rule': id})`."""
-    messages = body.get('messages') or []
-    last = messages[-1] if messages and isinstance(messages[-1], dict) else {}
+    messages = _conversation(body.get('messages') or [])
+    last = messages[-1] if messages else {}
     if last.get('role') == 'user' and any(str(r.get('tool_use_id', '')).startswith(TOOL_PREFIX)
                                           for r in _tool_results(last)):
         failed = any(r.get('is_error') for r in _tool_results(last))
@@ -80,23 +113,32 @@ def decide(body, rules):
     tool = shell_tool(body)
     prompts = _prompts(messages)
     # Only a prompt that is the newest message starts a scripted call, so a resumed conversation never replays one.
-    if tool is None or not prompts or last.get('role') != 'user' or _tool_results(last):
+    if tool is None or not prompts or not _is_prompt(last):
         return 'text', 'OK.', None
     prompt = prompts[-1]
     for rule in rules:
         found = re.search(rule['when'], prompt)
         if not found:
             continue
-        command = rule['run']
+        script = rule['run']
         turn = run_id(messages)
-        if '{{RUN_ID}}' in command:
+        if '{{RUN_ID}}' in script:
             if turn is None:
                 return 'text', 'No Conn thread named in the prompt.', None
-            command = command.replace('{{RUN_ID}}', turn)
+            if not SAFE_VALUE.fullmatch(turn):
+                return 'text', 'The Conn run ID is not a plain value.', None
+            script = script.replace('{{RUN_ID}}', turn)
         for name, value in found.groupdict().items():
-            command = command.replace('{{' + name + '}}', value or '')
-        return 'tool', tool, {'command': command, 'rule': rule['id']}
+            if not SAFE_VALUE.fullmatch(value or ''):
+                return 'text', f'The value of {name} is not a plain value.', None
+            script = script.replace('{{' + name + '}}', value or '')
+        return 'tool', tool, {'command': strict(script), 'rule': rule['id']}
     return 'text', 'OK.', None
+
+
+def strict(script):
+    """One shell command that runs `script` in its own strict Bash process, whatever list the caller wraps it in."""
+    return shlex.join(STRICT_BASH) + ' ' + shlex.quote(script)
 
 
 def message(body, kind, value, call):
@@ -148,8 +190,8 @@ def handler(state):
         def log_message(self, fmt, *args):
             pass
 
-        def _json(self, status, document):
-            data = json.dumps(document).encode()
+        def _json(self, status, document, sort_keys=False):
+            data = json.dumps(document, sort_keys=sort_keys).encode()
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(data)))
@@ -162,7 +204,7 @@ def handler(state):
                 return self._json(200, {'ok': True})
             if path == '/__stub/requests':
                 with state.lock:
-                    return self._json(200, {'requests': state.requests, 'hits': dict(state.hits)})
+                    return self._json(200, {'requests': state.requests, 'hits': dict(state.hits)}, sort_keys=True)
             if path == '/v1/models':
                 return self._json(200, {'object': 'list', 'data': [{'id': 'claude-opus-5-5', 'type': 'model'}]})
             return self._json(200, {})

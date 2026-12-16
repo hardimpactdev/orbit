@@ -126,8 +126,9 @@ cases:
               run: |
                 set -eu
                 cd /srv/workspace
-                git show '{{commit}}:public/orbit-proof.html' | grep -q orbit-proof-marker-A
-                git show '{{commit}}:public/orbit-proof.html' | grep -q orbit-proof-marker-B
+                page=$(git show '{{commit}}:public/orbit-proof.html')
+                grep -q orbit-proof-marker-A <<<"$page"
+                grep -q orbit-proof-marker-B <<<"$page"
                 printf '{"verdict":"approved","commit":"%s","blocking_findings":[],"title":"Add the proof markers","body":"Synthetic proof edit."}' '{{commit}}' | ~/.orbit/orbit-receipt '{{RUN_ID}}'
             - id: edit-b
               when: PROOF-EDIT-B
@@ -306,7 +307,7 @@ cases:
           - node_sh:
               on: gateway
               cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/requests'
-              contains: ['"review": 1', '"edit-b": 1', '"edit-a": 1']
+              contains: ['"hits": {"edit-a": 1, "edit-b": 1, "review": 1}']
           - api:
               method: GET
               path: routes
