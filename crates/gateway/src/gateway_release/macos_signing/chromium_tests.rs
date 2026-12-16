@@ -324,6 +324,42 @@ async fn end_to_end_chromium_sign_retain_publish_verify_and_zero_api_steady_stat
     assert_eq!(meta.signed_sha256, sha256_hex(SIGNED_CHROMIUM_ZIP).as_str());
     assert_eq!(meta.signed_bytes, SIGNED_CHROMIUM_ZIP.len() as u64);
 
+    // Verify the REAL SQLite Operation written by `sign_artifact_retained_with_timeouts` matches
+    // every persisted field checked by `resolve_verified_published_cef_binding` (only the final
+    // `SignedCefRuntimeBinding::new` byte-floor check rejects the tiny 41-byte synthetic ZIP).
+    let hub = hub_caller(&gateway).await.unwrap();
+    let op = db::get_operation(meta.operation_id)
+        .await
+        .unwrap()
+        .expect("real Chromium operation in SQLite");
+    assert_eq!(op.input["policy"], "chromium-cef-arm64");
+    assert_eq!(op.input["retained"], true);
+    assert_eq!(op.input["input"]["sha256"], policy.upstream_sha256);
+    assert_eq!(op.input["input"]["bytes"], policy.upstream_bytes);
+    let op_res = op.result.as_ref().expect("real Chromium operation result");
+    assert_eq!(op_res["policy"], "chromium-cef-arm64");
+    assert_eq!(op_res["retained"], true);
+    assert_eq!(op_res["input_sha256"], policy.upstream_sha256);
+    assert_eq!(op_res["input_bytes"], policy.upstream_bytes);
+    assert!(
+        op_res["receipt"].get("upstream_bytes").is_none(),
+        "ChromiumSignReceipt carries upstream_sha256 only; upstream bytes live on input.input.bytes and result.input_bytes"
+    );
+    let resolved =
+        resolve_verified_published_cef_binding(&db_path, &hub.idempotency_scope, &policy)
+            .await
+            .unwrap();
+    assert!(
+        matches!(
+            resolved,
+            PublishedCefRuntime::Invalid {
+                code: error_code::POLICY_VIOLATION,
+                ref message,
+            } if message.contains("archive_bytes")
+        ),
+        "real persisted SQLite record must pass all DB/activity/idempotency/input/result/receipt checks and reach only the synthetic ZIP byte floor, got {resolved:?}"
+    );
+
     // Steady-state tick (or subsequent Conn/Orbit app changes) MUST make ZERO GitHub API calls,
     // ZERO upstream downloads, ZERO mini calls, and ZERO publish calls!
     let outcome = reconcile_with_release_builder(

@@ -27,7 +27,7 @@ use serde_json::json;
 use sha2::Sha256;
 
 use super::*;
-use crate::api::tests::{SERVING_NODE, record_serving, state};
+use crate::api::tests::{GatewayRequests as _, SERVING_NODE, record_serving, state};
 use crate::bus::{Bus, fake::Agent};
 use crate::gateway_release::automation::{self, Change, change};
 use crate::gateway_release::macos_signing::{APPROVED_STATION_PROOF, chromium};
@@ -2489,6 +2489,16 @@ async fn seed_published_cef_runtime(
         status: Status::Succeeded,
         result: Some(json!({
             "policy": chromium_policy_id,
+            "chromium": ApprovedChromium::CefFrameworkArm64,
+            "cef_version": CEF_VERSION,
+            "platform": CEF_PLATFORM,
+            "package_root_name": CEF_PACKAGE_ROOT_NAME,
+            "framework_name": CEF_FRAMEWORK_NAME,
+            "identifier": CEF_FRAMEWORK_IDENTIFIER,
+            "repository": APPROVED_REPOSITORY,
+            "source_commit": COMMIT_1,
+            "input_sha256": CEF_UPSTREAM_SHA256,
+            "input_bytes": CEF_UPSTREAM_BYTES,
             "retained": opts.retained,
             "retained_artifact": "signed.zip",
             "receipt": receipt,
@@ -4088,4 +4098,292 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         }
     ));
     assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn commander_cef_resolver_verifies_real_228_persisted_sqlite_record_and_live_proof_shape(
+    app: Application,
+) {
+    // Exact live proof Chromium record produced by #228 (`fd68ada4`):
+    // - operation id: bbd7817b-9285-4605-8516-d30efbca1d9b
+    // - upstream input_bytes: 134_979_837 (matches CEF_UPSTREAM_BYTES)
+    // - signed CEF ZIP bytes: 147_057_589
+    // - signed CEF ZIP sha256: 72ed2fcecca1578caf470e0adf79e5e3e8154a4f72c89b5618faa7527e795724
+    const LIVE_OP_ID: &str = "bbd7817b-9285-4605-8516-d30efbca1d9b";
+    const LIVE_SIGNED_SHA256: &str =
+        "72ed2fcecca1578caf470e0adf79e5e3e8154a4f72c89b5618faa7527e795724";
+    const LIVE_SIGNED_BYTES: u64 = 147_057_589;
+
+    record_serving().await;
+    let (_dir, db_path) = private_test_db_dir();
+    let mini_calls = Arc::new(AtomicUsize::new(0));
+    let signed_tarball = Arc::new(make_ustar_tarball(
+        "orbit-agent",
+        0o755,
+        b"signed-orbit-agent-macho",
+        false,
+        false,
+    ));
+    let agent = make_signing_agent(Arc::clone(&mini_calls), Arc::clone(&signed_tarball));
+
+    let mut gateway = (*state(&app).await).clone();
+    gateway.bus = Arc::new(
+        Bus::new(gateway.nats.clone(), &gateway.subject_prefix).with_agent(Arc::clone(&agent)),
+    );
+    register_mini(
+        &gateway,
+        true,
+        Some(COMMIT_1),
+        Some(BINARY_DIGEST_1),
+        Some(COMMIT_1),
+        Some(BINARY_DIGEST_1),
+    )
+    .await;
+
+    let policy = chromium::compiled_policy();
+    assert_eq!(policy.upstream_bytes, 134_979_837);
+    let hub = hub_caller(&gateway).await.unwrap();
+    let op_id = Uuid::parse_str(LIVE_OP_ID).expect("live proof uuid");
+    let now = Utc::now();
+    let slot_key = chromium::slot_idempotency_key(&policy, 0);
+
+    // Exact #228 (`fd68ada4`) `operations.params` and `operations.result` JSON persisted by
+    // `build_operation_input` and `build_operation_summary` (note: `result.receipt` has NO
+    // `upstream_bytes` field, and `operation-show` strips nested `input.input` via `compact_input`).
+    let op_input = json!({
+        "policy": "chromium-cef-arm64",
+        "chromium": ApprovedChromium::CefFrameworkArm64,
+        "cef_version": CEF_VERSION,
+        "platform": CEF_PLATFORM,
+        "package_root_name": CEF_PACKAGE_ROOT_NAME,
+        "framework_name": CEF_FRAMEWORK_NAME,
+        "identifier": CEF_FRAMEWORK_IDENTIFIER,
+        "team_id": TRUSTED_TEAM_ID,
+        "repository": APPROVED_REPOSITORY,
+        "source_commit": COMMIT_1,
+        "input": {
+            "object": "chromium-in-228-live",
+            "sha256": CEF_UPSTREAM_SHA256,
+            "bytes": 134_979_837u64,
+        },
+        "output_object": "chromium-out-228-live",
+        "retained": true,
+    });
+    let op_result = json!({
+        "policy": "chromium-cef-arm64",
+        "chromium": ApprovedChromium::CefFrameworkArm64,
+        "cef_version": CEF_VERSION,
+        "platform": CEF_PLATFORM,
+        "package_root_name": CEF_PACKAGE_ROOT_NAME,
+        "framework_name": CEF_FRAMEWORK_NAME,
+        "identifier": CEF_FRAMEWORK_IDENTIFIER,
+        "repository": APPROVED_REPOSITORY,
+        "source_commit": COMMIT_1,
+        "input_sha256": CEF_UPSTREAM_SHA256,
+        "input_bytes": 134_979_837u64,
+        "retained": true,
+        "retained_artifact": "signed.zip",
+        "receipt": {
+            "chromium": ApprovedChromium::CefFrameworkArm64,
+            "cef_version": CEF_VERSION,
+            "platform": CEF_PLATFORM,
+            "package_root_name": CEF_PACKAGE_ROOT_NAME,
+            "framework_name": CEF_FRAMEWORK_NAME,
+            "identifier": CEF_FRAMEWORK_IDENTIFIER,
+            "team_id": TRUSTED_TEAM_ID,
+            "signed_identifiers": orbit_proto::macos_signing::CEF_FRAMEWORK_NATIVE_IDENTIFIERS,
+            "upstream_sha256": CEF_UPSTREAM_SHA256,
+            "sha256": LIVE_SIGNED_SHA256,
+            "bytes": LIVE_SIGNED_BYTES,
+            "output": {
+                "bucket": object::out_bucket("orbit", SIGNING_HOST),
+                "object": "chromium-out-228-live",
+            },
+        },
+    });
+    let op = db::Operation {
+        id: op_id,
+        node: SIGNING_HOST.into(),
+        kind: action::MACOS_APP_SIGN.into(),
+        input: op_input,
+        status: Status::Succeeded,
+        result: Some(op_result),
+        error: None,
+        error_code: None,
+        created_at: now,
+        finished_at: Some(now),
+    };
+    db::insert_operation(&op).await.unwrap();
+    db::finish_operation(&op).await.unwrap();
+    idb::store(
+        &idb::NewRecord {
+            caller: &hub.idempotency_scope,
+            scope: action::MACOS_APP_SIGN,
+            key: &slot_key,
+            fingerprint: "live-228-chromium-fingerprint",
+            secret_verifier: None,
+            operation_id: op_id,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let pin_key = policy.idempotency_key();
+    activities::insert(&activities::NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: chromium::AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: "/api/v1/gateway/release-automation".into(),
+        status: "succeeded",
+        http_status: Some(200),
+        error_code: None,
+        message: None,
+        caller_node: None,
+        caller_ip: None,
+        target_node: Some(SIGNING_HOST.into()),
+        target_type: Some("macos_signing".into()),
+        target_id: Some(pin_key.clone()),
+        operation_id: Some(op_id.to_string()),
+        duration_ms: 0,
+        properties: json!({
+            "product": "chromium-runtime",
+            "cef_version": CEF_VERSION,
+            "platform": CEF_PLATFORM,
+            "pin_key": pin_key,
+            "idempotency_key": slot_key,
+            "upstream_sha256": CEF_UPSTREAM_SHA256,
+            "upstream_bytes": 134_979_837u64,
+            "release_tag": CEF_RELEASE_TAG,
+            "asset_name": CEF_ASSET_NAME,
+            "public_url": policy.public_download_url(),
+            "source_commit": COMMIT_1,
+            "signed_sha256": LIVE_SIGNED_SHA256,
+            "signed_bytes": LIVE_SIGNED_BYTES,
+            "outcome": "published",
+        }),
+        created_at: now,
+    })
+    .await
+    .unwrap();
+    let root = retention_storage_root(&db_path).unwrap();
+    ensure_protected_private_dir(&root).unwrap();
+    let meta_path = chromium::metadata_path(&db_path, &policy).unwrap();
+    let meta_doc = chromium::VerifiedChromiumMetadata {
+        schema: 1,
+        cef_version: CEF_VERSION.into(),
+        platform: CEF_PLATFORM.into(),
+        pin_key,
+        upstream_sha256: CEF_UPSTREAM_SHA256.into(),
+        upstream_bytes: 134_979_837,
+        release_tag: CEF_RELEASE_TAG.into(),
+        asset_name: CEF_ASSET_NAME.into(),
+        public_url: policy.public_download_url(),
+        signed_sha256: LIVE_SIGNED_SHA256.into(),
+        signed_bytes: LIVE_SIGNED_BYTES,
+        operation_id: op_id,
+        source_commit: COMMIT_1.into(),
+        verified_at: now,
+    };
+    fs::write(&meta_path, serde_json::to_vec_pretty(&meta_doc).unwrap()).unwrap();
+    fs::set_permissions(&meta_path, Permissions::from_mode(0o600)).unwrap();
+
+    // 1. Confirm public `operation-show` projection strips nested `input.input` via `compact_input`,
+    //    while keeping `result.input_bytes == 134979837`, `result.input_sha256`, and `result.receipt`
+    //    without `upstream_bytes`.
+    let shown = app
+        .get(format!("/api/v1/operations/{LIVE_OP_ID}"))
+        .with_ip(crate::api::tests::SERVING_IP)
+        .await;
+    shown.assert_ok();
+    let shown_json: serde_json::Value = serde_json::from_str(&shown.text()).unwrap();
+    assert!(
+        shown_json["data"]["input"].get("input").is_none(),
+        "operation-show compact_input omits nested input.input"
+    );
+    assert_eq!(shown_json["data"]["result"]["input_bytes"], 134_979_837);
+    assert_eq!(
+        shown_json["data"]["result"]["input_sha256"],
+        CEF_UPSTREAM_SHA256
+    );
+    assert!(
+        shown_json["data"]["result"]["receipt"]
+            .get("upstream_bytes")
+            .is_none()
+    );
+
+    // 2. Resolver reads raw SQLite `db::get_operation` directly and verifies the exact #228 live
+    //    proof record!
+    let resolved =
+        chromium::resolve_verified_published_cef_binding(&db_path, &hub.idempotency_scope, &policy)
+            .await
+            .unwrap();
+    let expected_binding = SignedCefRuntimeBinding::for_pinned(
+        Sha256Hex::parse(LIVE_SIGNED_SHA256).unwrap(),
+        LIVE_SIGNED_BYTES,
+    )
+    .unwrap();
+    assert_eq!(
+        resolved,
+        chromium::PublishedCefRuntime::Verified(expected_binding.clone())
+    );
+
+    // 3. Commander signing consumes the resolved #228 live proof binding with ZERO CEF network calls.
+    let cmd_inner = make_commander_inner_zip(
+        "0.9.7",
+        COMMIT_1,
+        Some((CEF_VERSION, LIVE_SIGNED_SHA256, LIVE_SIGNED_BYTES)),
+        CommanderBundleOpts::default(),
+    );
+    let cmd_outer = make_commander_outer_zip("0.9.7", &cmd_inner);
+    let insp = SigningInspection {
+        branch_head: COMMIT_1.into(),
+        main_commits: vec![COMMIT_1.into()],
+        agent_station: ProductDiscovery::None,
+        darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::Candidate(verified_candidate(
+            SigningProduct::Commander,
+            COMMIT_1,
+            8601,
+            1,
+            9861,
+            &cmd_outer,
+        )),
+    };
+    let out = reconcile_products(
+        &gateway,
+        &db_path,
+        Some(COMMIT_1),
+        &insp,
+        &[SigningProduct::Commander],
+        fast_timeouts(),
+        || async { Ok(true) },
+        |_, dir| {
+            let bytes = cmd_outer.clone();
+            let dir = dir.to_path_buf();
+            async move { Ok(write_downloaded_zip(&dir, &bytes)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, ReconcileOutcome::Idle);
+    assert_eq!(mini_calls.load(Ordering::SeqCst), 1);
+
+    // 4. Tampering `result.input_bytes` on the persisted SQLite Operation fails closed!
+    db::sql("UPDATE operations SET result = json_set(result, '$.input_bytes', 999) WHERE id = ?1")
+        .unwrap()
+        .bind(LIVE_OP_ID)
+        .update()
+        .await
+        .unwrap();
+    let tampered =
+        chromium::resolve_verified_published_cef_binding(&db_path, &hub.idempotency_scope, &policy)
+            .await
+            .unwrap();
+    assert!(matches!(
+        tampered,
+        chromium::PublishedCefRuntime::Invalid {
+            code: error_code::OUTPUT_MISMATCH,
+            ..
+        }
+    ));
 }
