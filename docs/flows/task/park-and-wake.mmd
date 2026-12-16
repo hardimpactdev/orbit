@@ -68,14 +68,17 @@ sequenceDiagram
     %%> What it does:
     %%> - every step that talks to the task instance wakes it first, through one helper: each agent turn (a fix-up round from trusted feedback, a merge round, a correction from `task:request-changes`, a turn resent by `task:start`), a merge round's fetch of the base, the Project check, and the export that starts a publication or republication, also the one `task:complete` runs for a held approval today
     %%> - the step holds the task lock, so no park starts while it runs; a step that arrives during a park waits for the lock, then wakes the task instance the park just put to sleep
+    %%> - no wake runs inside a request a caller can abandon: a trusted GitHub review or `/fix` comment records its fix-up round in the webhook, which then answers, and the round's turn goes out in its own internal Operation, `tasks.feedback_dispatch`, which holds the task lock; merge rounds already run in `tasks.pr_merge`, and `task:start`, `task:complete` and `task:request-changes` in their own Operations
     %%> - opening a parked task in Station does not wake it: `task:show` reports the power without waking
-    G->>D: Read the task instance's power<br/>awake · asleep
-    alt task instance awake
+    G->>D: Read the task instance's power<br/>awake · asleep · held by an Operation
+    alt task instance awake and no Operation holds it
+      G->>D: Clear a wake_failed flag<br/>also after an operator's own wake
       G->>T: Go on with the step<br/>no wake needed
-    else task instance asleep
+    else task instance asleep, or an Operation holds it
       G->>I: Wake the task instance for the step<br/>waits for any Operation that holds it · instance.wake
       %%> What it does:
-      %%> - an Operation that holds the task instance (a deploy, another wake, a sleep) ends first: the wake waits for it on the lock map, up to two hours, instead of refusing `instance.lifecycle_busy`
+      %%> - an Operation that holds the task instance (a deploy, another wake, a sleep) ends first: the wake waits for it on the lock map, up to two hours, instead of refusing `instance.lifecycle_busy`; then it wakes the task instance only if it sleeps, so a step that comes while an operator's `instance.sleep` still runs (the power reads awake until the sleep ends) waits for the sleep and then wakes it
+      %%> - while it waits, the step holds the task lock: `task:cancel` and `task:start` answer `409 extension.busy`, and the task shows nothing about the wait
       I->>T: Thaw or boot the container<br/>sites back · Conn Server started
       %%> Checks:
       %%> - ready means the wake Operation succeeded and the task instance's Conn Server answers: the node agent starts `conn-server.service`, whose start waits until the server answers, then reads its environment (`conn.unready` when it does not), so the step's first turn, check or export is not refused

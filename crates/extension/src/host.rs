@@ -215,6 +215,8 @@ pub struct InstanceFacts {
     pub status: String,
     /// Its power state.
     pub power: String,
+    /// Whether a lifecycle Operation (a sleep, a wake, a deploy) holds it now, so its power may be about to change.
+    pub busy: bool,
 }
 
 /// The Conn conversation and run that accepted an Orbit agent prompt.

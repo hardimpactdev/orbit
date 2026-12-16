@@ -607,7 +607,8 @@ cases:
     exclusive: true
     timeout: 7200
     covers:
-      - "a running task whose task instance an operator put to sleep is accepted by task:start, which wakes the task instance before it resumes the task's step"
+      - "once the first turn failed (the model upstream refuses) and the task is flagged, nothing automatic reaches the task instance, so the operator's sleep stays until task:start"
+      - "a running task whose task instance an operator put to sleep is accepted by task:start, which wakes the task instance before it resends the turn"
       - "the wake is an instance.wake Operation on the task instance, and the task instance is awake afterwards"
       - "the start's Operation succeeds and the task stays running: nothing failed against the sleeping task instance"
     summary: >-
@@ -664,6 +665,16 @@ cases:
                 status: 200
                 json:
                   - {path: data.status, equals: succeeded}
+          # Deterministic sleep: wait until the refused first turn flagged the task (turn_failed, or missing_receipt
+          # after its one nudge). A flagged task gets no automatic turn, so no nudge wakes the task instance early.
+          - api:
+              method: GET
+              path: "tasks/${sleeper.id}"
+              until_seconds: 1800
+              expect:
+                status: 200
+                json:
+                  - {path: data.needs_attention, equals: true}
           - api:
               method: POST
               path: "instances/${copy}/sleep"

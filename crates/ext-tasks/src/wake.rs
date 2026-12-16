@@ -15,7 +15,8 @@ use crate::{
 pub(crate) const WAKE_FAILED: &str = "tasks.instance_wake_failed";
 
 /// Wakes task `task`'s task instance when it sleeps, and waits until it is ready: the wake succeeded and its Conn Server
-/// answers. A task instance that is awake gets no wake. The outer result is a Gateway error; the inner one is a wake
+/// answers. A task instance that is awake and that no Operation holds gets no wake; one that an Operation holds waits
+/// for it, then wakes when it sleeps. The outer result is a Gateway error; the inner one is a wake
 /// that failed, after which the task is flagged `wake_failed` with the wake's error. The caller keeps its step, and
 /// `task:start` wakes the task instance again and resumes it.
 pub(crate) async fn ensure(host: &dyn Host, task: i64) -> HostResult<Result<(), Refusal>> {
@@ -35,15 +36,21 @@ pub(crate) async fn ensure_instance(
     task: i64,
     instance: i64,
 ) -> HostResult<Result<(), Refusal>> {
-    let asleep = host
-        .instance(instance)
-        .await?
-        .is_some_and(|facts| facts.power == "asleep");
-    if !asleep {
+    let Some(facts) = host.instance(instance).await? else {
+        // The step refuses a task instance that is gone as before.
         return Ok(Ok(()));
-    }
-    match host.instance_wake(instance).await {
+    };
+    // An awake task instance that no Operation holds is ready. One that sleeps, or that an Operation holds (a sleep
+    // still running records `asleep` only when it ends), goes through the wake, which waits for that Operation first.
+    let ready = facts.power == "awake" && !facts.busy;
+    let woken = if ready {
+        Ok(())
+    } else {
+        host.instance_wake(instance).await
+    };
+    match woken {
         Ok(()) => {
+            // A ready task instance clears an earlier `wake_failed`, also one an operator woke by hand.
             tasks::transaction(async {
                 if flagged(&tasks::find(task).await?) {
                     store::clear(task, Utc::now()).await?;

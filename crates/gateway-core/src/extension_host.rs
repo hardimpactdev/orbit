@@ -568,6 +568,9 @@ impl<S: Resources> Host for GatewayHost<S> {
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
         Box::pin(async move {
             let restricted = instances::restricted_guest(id).await.map_err(db_error)?;
+            let busy =
+                crate::operations::instances::busy(id, &crate::operations::instances::busy_kinds())
+                    .await;
             Ok(instances::get(id).await.map_err(db_error)?.map(|i| {
                 let production = i.is_production();
                 InstanceFacts {
@@ -581,6 +584,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                     restricted,
                     status: i.status,
                     power: i.power,
+                    busy,
                 }
             }))
         })

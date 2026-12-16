@@ -36,6 +36,8 @@ const INSTANCE: i64 = 41;
 #[derive(Default)]
 struct Fake {
     power: Mutex<&'static str>,
+    /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
+    sleeping: Mutex<bool>,
     /// The error the next wake fails with; `None` wakes the task instance.
     wake_error: Mutex<Option<String>>,
     calls: Mutex<Vec<&'static str>>,
@@ -54,7 +56,7 @@ impl Fake {
     }
 
     fn awake(&self, code: &'static str) -> HostResult<()> {
-        if *self.power.lock().unwrap() == "awake" {
+        if *self.power.lock().unwrap() == "awake" && !*self.sleeping.lock().unwrap() {
             Ok(())
         } else {
             Err(Refusal::conflict(code, "The task instance sleeps."))
@@ -249,6 +251,7 @@ impl Host for Fake {
 
     fn instance(&self, id: i64) -> BoxFuture<'_, HostResult<Option<InstanceFacts>>> {
         let power = self.power();
+        let busy = *self.sleeping.lock().unwrap();
         Box::pin(async move {
             Ok(Some(InstanceFacts {
                 id,
@@ -261,6 +264,7 @@ impl Host for Fake {
                 restricted: true,
                 status: "active".into(),
                 power,
+                busy,
             }))
         })
     }
@@ -394,6 +398,10 @@ impl Host for Fake {
     fn instance_wake(&self, _id: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             self.called("instance_wake");
+            // The wake waits for a running sleep to end: then the task instance sleeps.
+            if std::mem::take(&mut *self.sleeping.lock().unwrap()) {
+                *self.power.lock().unwrap() = "asleep";
+            }
             if let Some(error) = self.wake_error.lock().unwrap().clone() {
                 return Err(Refusal::new(503, "instance.wake_failed", error));
             }
@@ -875,10 +883,19 @@ async fn the_project_check_wakes_first(_app: Application) {
     )
     .await
     .unwrap();
-    let check = pending_check(group.id).await.unwrap().unwrap();
-    fake.settle(check.operation.unwrap()).await.unwrap();
+    let started: Vec<Uuid> = fake
+        .operations
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|run| run.facts.id)
+        .collect();
+    for id in started {
+        fake.settle(id).await.unwrap();
+    }
 
-    assert_eq!(fake.calls(), ["instance_wake", "instance_check"]);
+    // The wake comes first; what follows a passed check (the reviewer's turn) depends on the job's timing.
+    assert_eq!(fake.calls()[..2], ["instance_wake", "instance_check"]);
 }
 
 #[laravel::test(app = app)]
@@ -977,4 +994,40 @@ async fn republication_after_a_failed_wake_wakes_then_publishes(_app: Applicatio
             .unwrap()
     );
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+#[laravel::test(app = app)]
+async fn a_ready_task_instance_clears_a_stale_wake_failed(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    tasks_store::flag(
+        group.id,
+        AttentionReason::WakeFailed,
+        Some("The wake failed."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    // An operator woke the task instance by hand; no step is left.
+    let fake = fake("awake").await;
+    start(&fake.host(), group.id).await.unwrap();
+
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+#[laravel::test(app = app)]
+async fn a_step_during_a_running_sleep_waits_for_it_then_wakes(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    // An operator's instance.sleep still runs: the power still reads awake.
+    let fake = fake("awake").await;
+    *fake.sleeping.lock().unwrap() = true;
+    feedback_round(&fake.host(), &group).await;
+
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
 }

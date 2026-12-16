@@ -2054,3 +2054,39 @@ async fn a_task_wake_that_fails_answers_the_wakes_error(app: Application) {
     assert_eq!(error.code, "instance.wake_failed");
     assert_eq!(idb::get(id).await.unwrap().unwrap().power, "asleep");
 }
+
+#[laravel::test(app = sleeping_lifecycle_app)]
+async fn a_task_wake_during_a_running_sleep_waits_for_it_then_wakes(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    let id = instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await;
+    // An operator's sleep holds the Instance; its power reads awake until the sleep ends.
+    let sleep = uuid::Uuid::new_v4();
+    s.locks.hold(
+        sleep,
+        operations::power::SLEEP,
+        &[operations::instances::instance_key(id)],
+    );
+    let waiting = {
+        let s = s.clone();
+        laravel::task::spawn(async move { super::wake_for_task(&s, id).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished());
+    idb::set_power(id, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    s.locks.release(sleep);
+    waiting.await.unwrap().unwrap();
+    assert!(
+        agent
+            .runs()
+            .iter()
+            .any(|run| run.kind == action::INSTANCE_WAKE)
+    );
+    assert_eq!(idb::get(id).await.unwrap().unwrap().power, "awake");
+}

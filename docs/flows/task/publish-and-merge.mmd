@@ -68,6 +68,8 @@ sequenceDiagram
       %%> - each review or comment counts once: a redelivery of feedback already recorded changes nothing
       G->>D: Append a fixup subtask<br/>Address trusted GitHub feedback
       G->>GH: Withdraw the pull request from the merge queue<br/>only when it is queued
+      %%> What it does:
+      %%> - the webhook answers once the round is recorded and the pull request is withdrawn; the round's turn goes out in its own internal Operation, `tasks.feedback_dispatch`, under the task lock, so a wake that outlasts GitHub's webhook timeout still sends it or flags `wake_failed`
     else merge conflict with the default branch
       GH-)G: push to the default branch<br/>new base commit
       %%> What it does:
