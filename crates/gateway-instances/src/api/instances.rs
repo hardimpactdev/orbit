@@ -201,6 +201,7 @@ struct CreateBody {
     stage: Option<Value>,
 }
 
+#[derive(Clone)]
 struct Create {
     project: String,
     node: String,
@@ -519,6 +520,36 @@ fn assert_retry(existing: &Instance, p: &Project, node: &str, c: &Create) -> Api
         ));
     }
     Ok(())
+}
+
+/// The placement of a restricted Linux clone whose name already holds this Project's restricted Linux copy: that copy's
+/// recorded `node` and `root`, not the current default's, so a promotion between its create and a retry never moves
+/// it. Only a copy with the restricted marker matches, not a production Instance or a macOS VM; anything else under
+/// the name keeps the default's placement, and [`create_instance`] refuses it. Every other retry check still runs on the
+/// record (branch, `domain`, stage, nesting, restriction, template, source and seed).
+async fn recorded_placement(
+    p: &Project,
+    c: &Create,
+    restricted: bool,
+) -> ApiResult<Option<Create>> {
+    if !restricted || c.runner.is_some() {
+        return Ok(None);
+    }
+    let Some(existing) = idb::by_name(p.id, &resolve_name(p, &c.name)).await? else {
+        return Ok(None);
+    };
+    if existing.is_production()
+        || existing.source_instance_id.is_none()
+        || !idb::restricted_guest(existing.id).await?
+        || idb::vm_template(existing.id).await?.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(Create {
+        node: existing.node,
+        root: existing.root,
+        ..c.clone()
+    }))
 }
 
 /// Admits a macOS runner: its template name is valid, no Linux-only create field comes with it, its Project names the
@@ -900,6 +931,8 @@ async fn create_instance(
                 ),
             ));
         }
+        let recorded = recorded_placement(&p, &c, files.is_some()).await?;
+        let c = recorded.as_ref().unwrap_or(&c);
         if let Some(r) = &c.root {
             let mut e = Errors::default();
             rules::check_root(&mut e, r, kind);
@@ -909,7 +942,7 @@ async fn create_instance(
             .await?
             .ok_or_else(|| ApiError::validation("node", format!("node {} not found", c.node)))?;
         if let Some(runner) = &c.runner {
-            check_runner(state, &c, runner, &p, &node)?;
+            check_runner(state, c, runner, &p, &node)?;
         } else if !node
             .roles
             .iter()
@@ -997,7 +1030,7 @@ async fn create_instance(
             ));
         }
         if let Some(existing) = existing {
-            assert_retry(&existing, &p, &node.name, &c)?;
+            assert_retry(&existing, &p, &node.name, c)?;
             if idb::restricted_guest(existing.id).await? != files.is_some() {
                 return Err(ApiError::conflict(
                     "instance.placement_conflict",

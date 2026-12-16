@@ -2808,4 +2808,344 @@ async fn a_promotion_keeps_each_copys_recorded_source_and_hold(app: Application)
     assert!(!crate::operations::instances::seed_held(&s, staged));
 }
 
+// ---- a restricted copy across a promotion ----
+
+/// The name the tasks extension reserved for one start's copy.
+const TASK_COPY: &str = "task-7-0123456789abcdef0123456789abcdef";
+
+/// An agent that makes each create with the branch it was sent and a container and Conn environment of its own.
+fn branch_agent() -> Application {
+    crate::app::testing_with(|s| {
+        with_agent(s, |kind, params| {
+            Ok(if kind == orbit_proto::action::INSTANCE_CREATE {
+                let id = params["instance_id"].as_i64().unwrap();
+                json!({"container": format!("instance-{id}"), "address": "10.253.0.31",
+                    "branch": params["branch"], "commit": SEED_A,
+                    "conn": {"environment_id": format!("env-{id}")}, "started": [], "phases": {}})
+            } else {
+                json!({"steps": []})
+            })
+        });
+    })
+}
+
+/// The tasks extension's restricted clone of `name` in Project `project`, as each Linux start sends it.
+fn restricted(project: i64, name: &str) -> orbit_extension::RestrictedClone {
+    orbit_extension::RestrictedClone {
+        project,
+        name: name.into(),
+        files: vec![orbit_proto::instance::AgentHomeFile {
+            path: ".orbit/receipt/SKILL.md".into(),
+            content: "receipt".into(),
+            executable: false,
+        }],
+        runner: None,
+    }
+}
+
+async fn instances() -> i64 {
+    db::sql("SELECT COUNT(*) FROM instances")
+        .unwrap()
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// The `instance.create` orders the agent carried out for Instance `id`.
+fn create_orders(s: &TestState, id: i64) -> usize {
+    s.bus
+        .agent()
+        .unwrap()
+        .runs()
+        .iter()
+        .filter(|r| r.kind == orbit_proto::action::INSTANCE_CREATE && r.params["instance_id"] == id)
+        .count()
+}
+
+/// Project `shop`'s default on node `dev` with seed `SEED_A` and no `root`, and an active, seeded Instance `name` of
+/// the Project on `node` with `root: "public"`, staged to become the default. Answers the Project, the default and the
+/// staged default.
+async fn default_and_staged(s: &TestState, name: &str, node: &str) -> (i64, i64, i64) {
+    online_dev(s).await;
+    let old = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    idb::set_seed(old, &format!("seed-{SEED_A}"), SEED_A, Utc::now())
+        .await
+        .unwrap();
+    let project = idb::get(old).await.unwrap().unwrap().project_id;
+    let staged = idb::insert(
+        &idb::NewInstance {
+            project_id: project,
+            node: node.into(),
+            worker_node: None,
+            name: name.into(),
+            branch: Some("main".into()),
+            root: Some("public".into()),
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::new(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .id;
+    idb::set_status(staged, status::ACTIVE, Utc::now())
+        .await
+        .unwrap();
+    idb::set_seed(staged, &format!("seed-{SEED_B}"), SEED_B, Utc::now())
+        .await
+        .unwrap();
+    db::nested_fleets::mark(staged, true).await.unwrap();
+    (project, old, staged)
+}
+
+/// A restricted copy that core created before a promotion keeps its recorded placement when its start is sent again
+/// (Hub restarted before the task recorded the copy): the retry replays the succeeded create of the same Instance on
+/// its node, from its source, with its `root`, and sends no second create order.
+#[laravel::test(app = branch_agent)]
+async fn restricted_clone_replays_after_default_promotion(app: Application) {
+    let s = state(&app).await;
+    let (project, old, staged) = default_and_staged(&s, "shop-base", "dev").await;
+
+    let (id, created) = super::clone_restricted(&s, restricted(project, TASK_COPY))
+        .await
+        .unwrap();
+    settle(&s, &json!({"id": created.id.to_string()})).await;
+    let created = db::get_operation(created.id).await.unwrap().unwrap();
+    assert_eq!(created.status, db::Status::Succeeded, "{created:?}");
+    let copy = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(copy.status, status::ACTIVE);
+    assert_eq!(copy.root, None, "the copy records its default's root");
+    assert_eq!(copy.source_instance_id, Some(old));
+    assert_eq!(copy.branch.as_deref(), Some(TASK_COPY));
+    assert_eq!(create_orders(&s, id), 1);
+
+    let (st, body) = promote(&s, staged).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let default = idb::by_name(project, "default").await.unwrap().unwrap();
+    assert_eq!(default.id, staged);
+    assert_eq!(default.node, copy.node, "a same-node promotion");
+    assert_eq!(default.root.as_deref(), Some("public"));
+    assert_ne!(
+        default.root, copy.root,
+        "the promotion changed the default's root"
+    );
+
+    let (again, replayed) = super::clone_restricted(&s, restricted(project, TASK_COPY))
+        .await
+        .unwrap_or_else(|e| panic!("the retry was refused: {}: {}", e.code, e.message));
+    assert_eq!(again, id);
+    assert_eq!(replayed.id, created.id, "the succeeded create replays");
+    assert_eq!(replayed.status, db::Status::Succeeded);
+    assert_eq!(
+        replayed.input, created.input,
+        "its receipt files and source stay"
+    );
+    assert_eq!(create_orders(&s, id), 1, "no second create order");
+    let kept = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            kept.node.as_str(),
+            kept.root.as_deref(),
+            kept.source_instance_id
+        ),
+        ("dev", None, Some(old))
+    );
+    assert_eq!(kept.branch.as_deref(), Some(TASK_COPY));
+    assert_eq!(
+        kept.container.as_deref(),
+        Some(format!("instance-{id}").as_str())
+    );
+    assert_eq!(
+        crate::db::conn::get(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .environment_id,
+        Some(format!("env-{id}"))
+    );
+    assert!(idb::restricted_guest(id).await.unwrap());
+    assert_eq!(
+        db::latest_instance_operation(id, crate::operations::instances::CREATE)
+            .await
+            .unwrap()
+            .map(|op| op.id),
+        Some(created.id)
+    );
+}
+
+/// Across a promotion to another node a restricted retry still follows only its own record: an unrestricted Instance,
+/// another branch or a destroying copy under the name stays refused, another Project's copy is never found, ordinary
+/// retries keep their placement checks, running and failed creates follow the usual retry rules on their recorded
+/// placement, and a start first requested after the promotion copies the new default.
+#[laravel::test(app = branch_agent)]
+async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: Application) {
+    let s = state(&app).await;
+    db::insert_node("dev2", "10.44.0.7", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("dev2", "app-dev", "active", Utc::now())
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    db::record_seal_key("dev2", &agent.seal_key("dev2"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("dev2", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    // The promoted default is nested, so its new copies need a node that hosts them.
+    let settings = orbit_proto::RoleSettings {
+        nested_fleet: Some(true),
+        ..orbit_proto::RoleSettings::default()
+    };
+    db::node_settings::set_settings("dev2", &settings)
+        .await
+        .unwrap();
+    s.node_states
+        .record(applied_report("dev2", &settings, true), Utc::now());
+    let (pid, old, staged) = default_and_staged(&s, "shop-base", "dev2").await;
+    let mut copies = Vec::new();
+    for name in [
+        "task-1-public",
+        "task-2-branch",
+        "task-3-gone",
+        "task-4-running",
+        "task-5-failed",
+    ] {
+        let (id, op) = if name == "task-1-public" {
+            let (st, body) =
+                create(&s, json!({"project": "shop", "node": "dev", "name": name})).await;
+            assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+            (
+                body["data"]["input"]["instance_id"].as_i64().unwrap(),
+                op_id(&body),
+            )
+        } else {
+            let (id, op) = super::clone_restricted(&s, restricted(pid, name))
+                .await
+                .unwrap();
+            (id, op.id)
+        };
+        settle(&s, &json!({"id": op.to_string()})).await;
+        assert_eq!(op_status(op).await, db::Status::Succeeded);
+        assert_eq!(idb::get(id).await.unwrap().unwrap().root, None);
+        copies.push(id);
+    }
+    let [public, branch, gone, running, failed] = copies[..] else {
+        unreachable!()
+    };
+    let (st, body) = promote(&s, staged).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let default = idb::by_name(pid, "default").await.unwrap().unwrap();
+    assert_eq!(
+        (default.node.as_str(), default.root.as_deref()),
+        ("dev2", Some("public"))
+    );
+    let before = instances().await;
+
+    // An ordinary retry keeps its placement checks: another root is refused, its own replays.
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "task-1-public", "root": "public"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(code(&body), "instance.placement_conflict");
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "task-1-public"}),
+    )
+    .await;
+    assert!(st.is_success(), "{body}");
+    assert_eq!(body["data"]["input"]["instance_id"], public);
+    // A restricted clone never takes an unrestricted Instance over, and never moves to the new default.
+    let refused = super::clone_restricted(&s, restricted(pid, "task-1-public"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "instance.placement_conflict");
+
+    // A copy whose recorded branch is not its name keeps its refusal.
+    db::sql("UPDATE instances SET branch = 'other' WHERE id = ?1")
+        .unwrap()
+        .bind(branch)
+        .statement()
+        .await
+        .unwrap();
+    let refused = super::clone_restricted(&s, restricted(pid, "task-2-branch"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "instance.placement_conflict");
+
+    idb::set_status(gone, status::DESTROYING, Utc::now())
+        .await
+        .unwrap();
+    let refused = super::clone_restricted(&s, restricted(pid, "task-3-gone"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "instance.removal_conflict");
+
+    // Another Project's start under the same name finds nothing of this Project.
+    project(&s, "other", "laravel-app").await;
+    let other = crate::db::projects::get_project("other")
+        .await
+        .unwrap()
+        .unwrap();
+    let refused = super::clone_restricted(&s, restricted(other.id, "task-4-running"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "instance.default_missing");
+    assert!(
+        !refused.message.contains("task-4-running"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(instances().await, before);
+
+    // A running create replays; a failed create runs again on the same Instance, from its recorded source and node.
+    idb::set_status(running, status::CREATING, Utc::now())
+        .await
+        .unwrap();
+    let in_flight = running_copy(old, running).await;
+    let (id, op) = super::clone_restricted(&s, restricted(pid, "task-4-running"))
+        .await
+        .unwrap();
+    assert_eq!((id, op.id), (running, in_flight.id));
+    finish(&in_flight).await;
+    idb::set_status(failed, status::FAILED, Utc::now())
+        .await
+        .unwrap();
+    let (id, op) = super::clone_restricted(&s, restricted(pid, "task-5-failed"))
+        .await
+        .unwrap();
+    assert_eq!(id, failed);
+    assert_eq!(
+        (op.node.as_str(), &op.input["seed_instance_id"]),
+        ("dev", &json!(old))
+    );
+    settle(&s, &json!({"id": op.id.to_string()})).await;
+    assert_eq!(op_status(op.id).await, db::Status::Succeeded);
+    assert_eq!(create_orders(&s, failed), 2, "the failed create ran again");
+    assert_eq!(instances().await, before);
+
+    // A start first requested after the promotion copies the new default.
+    let (id, op) = super::clone_restricted(&s, restricted(pid, "task-6-fresh"))
+        .await
+        .unwrap();
+    let fresh = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            fresh.node.as_str(),
+            fresh.root.as_deref(),
+            fresh.source_instance_id
+        ),
+        ("dev2", Some("public"), Some(staged))
+    );
+    assert_eq!(op.input["seed_instance_id"], staged);
+    assert_eq!(db::nested_fleets::instance(id).await.unwrap(), Some(false));
+    settle(&s, &json!({"id": op.id.to_string()})).await;
+    assert_eq!(op_status(op.id).await, db::Status::Succeeded);
+}
+
 mod replication;

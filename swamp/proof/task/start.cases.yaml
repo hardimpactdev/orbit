@@ -222,3 +222,259 @@ cases:
                   # `running` is recorded with the copy, before the implementer's turn: a turn that fails cannot pass
                   # as a failed start, and a failed start never reaches it.
                   - {path: data.status, in: [running, reviewing, waiting_for_review]}
+
+  # A task's allocated copy stays put across instance:promote, and only a start first requested afterwards uses the new
+  # default. The start that a Gateway restart cuts off between core's succeeded create and the task's binding cannot be
+  # driven through the public API; the Gateway regression in crates/gateway/src/api/tasks_extension_tests.rs holds that
+  # replay. The waiting-start cases above stay the control for a requested start with no created copy.
+  - id: requested-start-retains-allocated-copy
+    batch: enrolled-nodes
+    exclusive: true
+    pending: "not run: instance:promote needs a staged nested default, so this needs the same host-level app-dev node as instance:create nested-default-staged-promoted-two-copies-retry-and-teardown (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all): 2,000,000-id host ranges and shifted mounts, settings.nested_fleet and settings.nested_memory_cap_gib=10 applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair made by the canonical fan-out tooling, GitHub read access to hardimpactdev/orbit for the Project. No implementer provider: AI Router's upstream is a stub that refuses model requests, which holds the task running. The pre-bind restart replay of the restricted create is not reachable through the public API and is proved only by the Gateway regression."
+    timeout: 28800
+    covers:
+      - "a task held running on its copy (its implementer's model upstream refuses every request, so no receipt advances it) is accepted by a repeated task:start"
+      - "a task started before instance:promote keeps its restricted copy: a repeated task:start after the promotion answers the same instance_id and no instance.create starts"
+      - "the kept copy keeps its name, node, branch, root and source (the replaced default, now default-<id>)"
+      - "a start first requested after the promotion copies the new default, into an Instance of its own"
+      - "cancelling both tasks destroys both copies, and promoting the replaced default rolls back"
+    summary: >-
+      With AI Router's upstream refusing model requests so the task stays running, start one task on the plain default,
+      promote a staged nested default, start the same task again and see it keep its copy with no new create, start a second task and see it copy the new default, then cancel both and roll back.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      # The implementer's only model path is the AI Router bridge; this upstream refuses every model request, so no
+      # turn can write a receipt and the task stays `running` on its copy (task:start accepts a running task with its
+      # Instance) until it is cancelled. The other routes answer AI Router's own setup and snapshot reads.
+      - http_stub:
+          as: cliproxy
+          on: gateway
+          routes:
+            "POST /v1/messages": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages?beta=true": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages/count_tokens": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/messages/count_tokens?beta=true": {status: 503, body: {error: {type: overloaded_error, message: proof upstream refuses models}}}
+            "POST /v1/responses": {status: 503, body: {error: {message: proof upstream refuses models}}}
+            "POST /v1/chat/completions": {status: 503, body: {error: {message: proof upstream refuses models}}}
+            "*": {status: 200, body: {}}
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${cliproxy.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect:
+            status: 200
+            json:
+              - {path: data.enabled, equals: true}
+      - project_fixture:
+          as: proj
+          type: monorepo
+          repository_url: "https://github.com/hardimpactdev/orbit.git"
+          default_branch: main
+          root: docs
+      - task_fixture: {as: early, project_id: "${proj.id}", title: Proof start before promotion}
+      - task_fixture: {as: fresh, project_id: "${proj.id}", title: Proof start after promotion}
+    stages:
+      # Reads in this case carry no `request: none`: a running task's workflow may start Operations of its own.
+      - act:
+          - api:
+              method: POST
+              path: instances
+              body: {project: "${proj.slug}", node: app-dev, name: default}
+              operation_seconds: 5400
+              save: {data.input.instance_id: plain}
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: POST
+              path: "tasks/${early.id}/start"
+              operation_seconds: 5400
+              save: {data.id: early_start}
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.task_id, equals: "${early.id}"}
+                  - {path: result.instance_id, not_null: true}
+          - api:
+              method: GET
+              path: "operations/${early_start}"
+              save: {data.result.instance_id: copy}
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: succeeded}
+          - api:
+              method: GET
+              path: "instances/${copy}"
+              save: {data.name: copy_name, data.branch: copy_branch, data.effective_root: copy_root}
+              expect:
+                status: 200
+                json:
+                  - {path: data.name, contains: "task-${early.id}-"}
+                  - {path: data.node, equals: app-dev}
+                  - {path: data.source_instance_id, equals: "${plain}"}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${early.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.instance_id, equals: "${copy}"}
+                  - {path: data.status, equals: running}
+      - act:
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {nested_fleet: {api: "http://10.232.2.11:8080", nodes: [app-dev, app-prod], memory: 32GiB}}
+              expect: {status: 200}
+          - api:
+              method: POST
+              path: instances
+              body: {project: "${proj.slug}", node: app-dev, name: orbit-default, stage: default}
+              operation_seconds: 14400
+              save: {data.input.instance_id: staged}
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: GET
+              path: operations
+              query: {kind: instance.create, limit: 1}
+              save: {data.0.id: staged_create}
+              expect:
+                status: 200
+                json:
+                  - {path: data.0.input.instance_id, equals: "${staged}"}
+          - api:
+              method: POST
+              path: "instances/${staged}/promote"
+              expect:
+                status: 200
+                json:
+                  - {path: data.name, equals: default}
+          # The repeat's precondition: still running on its copy, so task:start accepts it rather than 409 tasks.not_ready.
+          - api:
+              method: GET
+              path: "tasks/${early.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.instance_id, equals: "${copy}"}
+                  - {path: data.status, equals: running}
+          # The retry: the task is bound, so it keeps its copy rather than copying the new default.
+          - api:
+              method: POST
+              path: "tasks/${early.id}/start"
+              operation_seconds: 900
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.task_id, equals: "${early.id}"}
+                  - {path: result.instance_id, equals: "${copy}"}
+        expect:
+          - api:
+              method: GET
+              path: "instances/${copy}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.name, equals: "${copy_name}"}
+                  - {path: data.node, equals: app-dev}
+                  - {path: data.branch, equals: "${copy_branch}"}
+                  - {path: data.effective_root, equals: "${copy_root}"}
+                  - {path: data.source_instance_id, equals: "${plain}"}
+                  - {path: data.status, equals: active}
+          - api:
+              method: GET
+              path: operations
+              query: {kind: instance.create, limit: 1}
+              expect:
+                status: 200
+                json:
+                  - {path: data.0.id, equals: "${staged_create}"}
+          - api:
+              method: GET
+              path: "tasks/${early.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.instance_id, equals: "${copy}"}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${fresh.id}/start"
+              operation_seconds: 14400
+              save: {data.id: fresh_start}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.task_id, equals: "${fresh.id}"}
+                  - {path: result.instance_id, not_equals: "${copy}"}
+          - api:
+              method: GET
+              path: "operations/${fresh_start}"
+              save: {data.result.instance_id: fresh_copy}
+              expect:
+                status: 200
+                json:
+                  - {path: data.result.instance_id, not_null: true}
+        expect:
+          - api:
+              method: GET
+              path: "instances/${fresh_copy}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.name, contains: "task-${fresh.id}-"}
+                  - {path: data.source_instance_id, equals: "${staged}"}
+                  - {path: data.nested, equals: true}
+          - api:
+              method: GET
+              path: "instances/${copy}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.source_instance_id, equals: "${plain}"}
+      - act:
+          # tasks.cancel succeeds only once core's instance.destroy of the task's copy has.
+          - api:
+              method: POST
+              path: "tasks/${fresh.id}/cancel"
+              operation_seconds: 900
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: POST
+              path: "tasks/${early.id}/cancel"
+              operation_seconds: 900
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: POST
+              path: "instances/${plain}/promote"
+              expect:
+                status: 200
+                json:
+                  - {path: data.name, equals: default}
+        expect:
+          - api: {method: GET, path: "instances/${fresh_copy}", expect: {status: 404}}
+          - api: {method: GET, path: "instances/${copy}", expect: {status: 404}}
+          - api:
+              method: GET
+              path: "instances/${staged}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.previous_default, equals: true}
