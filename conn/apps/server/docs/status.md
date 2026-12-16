@@ -3265,8 +3265,11 @@ while the command still ran; its end then woke the agent in a second run. Now
 or item id, and the provider thread lists them as `{kind: "command", awaited: true}`. A
 command leaves the list right after its wake is requested, so the engine queues the wake run
 first and the thread reads settled only when that run ends. An unmarked command, such as a
-dev server, holds nothing. This differs from T3, whose Codex adapter has no
-`awaitBackgroundTasks`; nothing Codex receives changes. Proof: the mapper tests
+dev server, holds nothing. While an awaited command runs, the session counts as having
+pending background work, so the idle reaper keeps it open for the wake. Codex agents are
+told to call the tool with the command's session ID (`conn_orchestration_02`), and the tool's
+description names Codex. This differs from T3, whose Codex adapter has no
+`awaitBackgroundTasks` and whose Codex context does not name the tool. Proof: the mapper tests
 `an_awaited_command_stays_on_the_roster_until_its_wake_is_requested` and
 `only_a_marked_running_command_is_on_the_roster`, and
 `crates/conn-server/tests/codex_background_wait.rs` (real provider, engine and `/mcp` on a

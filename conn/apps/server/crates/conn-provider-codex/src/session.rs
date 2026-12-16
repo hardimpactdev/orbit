@@ -2864,6 +2864,12 @@ impl Session for CodexSession {
         true
     }
 
+    /// `hasPendingBackgroundWork`: a command the agent waits on still runs, so the idle
+    /// session stays open for its end and wake (the engine's idle pin).
+    fn has_pending_background_work(&self) -> bool {
+        self.inner.lock().mapper.has_awaited_background_work()
+    }
+
     /// `awaitBackgroundTasks`: marks the running commands of this thread's root turns that
     /// the agent waits on (by process id or item id), and publishes them on the provider
     /// thread, so the thread's work stays unsettled until each ends and its wake run ends.

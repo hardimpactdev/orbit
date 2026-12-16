@@ -13,7 +13,10 @@
 
 use serde_json::{Value, json};
 
-use super::{DRIVER, Env, Mapper, Out, RunningCommand, Turn, push_event};
+use super::{
+    AWAITED_SETTLED_TURNS_KEPT, DRIVER, Env, Mapper, Out, RunningCommand, SETTLED_TURNS_KEPT,
+    Settled, Turn, push_event,
+};
 use conn_provider_support::ids;
 
 /// The pending task an awaited command shows as. The agent knows a Codex background command
@@ -37,17 +40,69 @@ fn awaited_task(turn: &Turn, command: &RunningCommand) -> Value {
 
 impl<E: Env> Mapper<E> {
     /// The running commands of the root turns on `native`: completed turns kept for them
-    /// (oldest first), then the turn that runs.
+    /// (oldest first, with the awaited ones whose end has not come), then the turn that runs.
     fn root_commands<'a>(
         &'a self,
         native: &'a str,
     ) -> impl Iterator<Item = (&'a Turn, &'a RunningCommand)> + 'a {
-        self.settled
+        self.commands()
+            .filter(move |(turn, _)| turn.subagent.is_none() && turn.native_thread_id == native)
+    }
+
+    /// Whether a kept turn has a command the agent waits on.
+    fn holds_awaited(&self, settled: &Settled) -> bool {
+        settled
+            .turn
+            .running_commands
             .iter()
-            .map(|settled| &settled.turn)
-            .chain(self.turns.values())
-            .filter(move |turn| turn.subagent.is_none() && turn.native_thread_id == native)
-            .flat_map(|turn| turn.running_commands.iter().map(move |c| (turn, c)))
+            .chain(&settled.awaiting_end)
+            .any(|c| self.awaited.contains(&c.id))
+    }
+
+    /// Makes room for one more completed turn with running commands: the oldest kept turn
+    /// without an awaited command goes once [`SETTLED_TURNS_KEPT`] are kept, so a command
+    /// the agent waits on keeps its wake. Only past [`AWAITED_SETTLED_TURNS_KEPT`] does the
+    /// oldest go even so.
+    pub(super) fn make_settled_room(&mut self) {
+        if self.settled.len() < SETTLED_TURNS_KEPT {
+            return;
+        }
+        let unawaited = self.settled.iter().position(|s| !self.holds_awaited(s));
+        match unawaited {
+            Some(at) => {
+                self.settled.remove(at);
+            }
+            None if self.settled.len() >= AWAITED_SETTLED_TURNS_KEPT => {
+                self.settled.pop_front();
+            }
+            None => {}
+        }
+    }
+
+    /// `hasPendingBackgroundWork`: a command the agent waits on still runs, or its end has
+    /// not come yet. The idle session stays open for its wake.
+    pub fn has_awaited_background_work(&self) -> bool {
+        !self.awaited.is_empty()
+            && self
+                .commands()
+                .any(|(turn, c)| turn.subagent.is_none() && self.awaited.contains(&c.id))
+    }
+
+    /// Every kept command, of every turn: those of completed turns (with the awaited ones
+    /// whose end has not come), then those of running turns.
+    fn commands(&self) -> impl Iterator<Item = (&Turn, &RunningCommand)> {
+        let settled = self.settled.iter().flat_map(|s| {
+            s.turn
+                .running_commands
+                .iter()
+                .chain(&s.awaiting_end)
+                .map(move |c| (&s.turn, c))
+        });
+        let running = self
+            .turns
+            .values()
+            .flat_map(|turn| turn.running_commands.iter().map(move |c| (turn, c)));
+        settled.chain(running)
     }
 
     /// `awaitBackgroundTasks` on the native thread `native`: marks (or unmarks) the running
@@ -88,7 +143,7 @@ impl<E: Env> Mapper<E> {
 
     /// Shows each root thread's awaited running commands on its provider thread
     /// (`provider_thread.updated`) when they differ from the list it shows. Marks of commands
-    /// that no longer run are dropped.
+    /// that no longer run, and whose end is not awaited, are dropped.
     pub fn publish_background(&mut self, out: &mut Vec<Out>) {
         // Every frame comes here: with nothing marked and nothing shown, nothing changes.
         if self.awaited.is_empty()
@@ -100,13 +155,7 @@ impl<E: Env> Mapper<E> {
         {
             return;
         }
-        let running: Vec<String> = self
-            .settled
-            .iter()
-            .map(|settled| &settled.turn)
-            .chain(self.turns.values())
-            .flat_map(|turn| turn.running_commands.iter().map(|c| c.id.clone()))
-            .collect();
+        let running: Vec<String> = self.commands().map(|(_, c)| c.id.clone()).collect();
         self.awaited.retain(|id| running.contains(id));
         let lists: Vec<(String, Vec<Value>)> = self
             .root_threads_mut()

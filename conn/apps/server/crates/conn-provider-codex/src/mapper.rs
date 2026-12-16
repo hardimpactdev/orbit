@@ -11,8 +11,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// taken for a new one.
 const ENDED_TURNS_KEPT: usize = 64;
 /// Completed turns kept while their background commands run (`settledTurns`); past this the
-/// oldest is forgotten, and its commands' late ends show nothing.
+/// oldest without an awaited command is forgotten, and its commands' late ends show nothing.
 const SETTLED_TURNS_KEPT: usize = 16;
+/// The bound when every kept turn has a command the agent waits on: past it the oldest goes
+/// even so.
+const AWAITED_SETTLED_TURNS_KEPT: usize = 64;
 /// `BACKGROUND_COMMAND_DETAIL_COMMAND_MAX_LENGTH` and `…_OUTPUT_TAIL_MAX_LENGTH`, in UTF-16
 /// code units as JavaScript counts.
 const WAKE_COMMAND_MAX_UNITS: usize = 200;
@@ -357,6 +360,10 @@ struct Settled {
     offered: Vec<String>,
     // Keep the native context for a completion that races a terminal list response.
     unknown_outcome: HashSet<String>,
+    /// Awaited commands whose process left the terminal list before Codex reported their
+    /// end: they stay on the roster until that end asks for the wake. All are in
+    /// `unknown_outcome`.
+    awaiting_end: Vec<RunningCommand>,
 }
 
 impl<E: Env> std::fmt::Debug for Mapper<E> {
@@ -2461,13 +2468,12 @@ impl<E: Env> Mapper<E> {
         // `retainSettledContext`: a completed turn stays while its background commands run, so
         // their output and end still show, and a root turn's ending command wakes the agent.
         if status == "completed" && !turn.running_commands.is_empty() {
-            if self.settled.len() >= SETTLED_TURNS_KEPT {
-                self.settled.pop_front();
-            }
+            self.make_settled_room();
             self.settled.push_back(Settled {
                 turn,
                 offered: Vec::new(),
                 unknown_outcome: Default::default(),
+                awaiting_end: Vec::new(),
             });
         }
     }
@@ -2530,6 +2536,7 @@ impl<E: Env> Mapper<E> {
         };
         settled.unknown_outcome.remove(&id);
         settled.turn.running_commands.retain(|c| c.id != id);
+        settled.awaiting_end.retain(|c| c.id != id);
         command_artifacts(&mut self.env, &mut settled.turn, item, out);
         if settled.turn.subagent.is_none() && !interrupting && !settled.offered.contains(&id) {
             settled.offered.push(id);
@@ -2597,6 +2604,9 @@ impl<E: Env> Mapper<E> {
                 } else {
                     s.unknown_outcome.insert(cmd.id.clone());
                     terminal_command(&mut s.turn, &cmd, "cancelled", &now, &mut out);
+                    if self.awaited.contains(&cmd.id) {
+                        s.awaiting_end.push(cmd);
+                    }
                 }
             }
         }

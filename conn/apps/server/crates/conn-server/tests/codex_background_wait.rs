@@ -14,18 +14,27 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
-use conn_engine::{AgentSession, AgentTools, Engine, EngineConfig, ProjectConfig, SqliteEngine};
+use conn_engine::{
+    AgentSession, AgentTools, Engine, EngineConfig, IdleTimeout, ProjectConfig, SqliteEngine,
+};
 use conn_mcp::{Caller, ClientCaller, Features, McpConfig, McpService, ThreadCredentialRequest};
 use conn_provider_codex::{CodexConfig, CodexProvider};
 use serde_json::{Value, json};
 
+/// Issues the thread credentials and counts the sessions the engine closed.
 #[derive(Default)]
-struct CredentialHost(OnceLock<Arc<McpService>>);
+struct CredentialHost {
+    mcp: OnceLock<Arc<McpService>>,
+    closed: AtomicUsize,
+}
 
 fn request(session: &AgentSession) -> ThreadCredentialRequest {
     ThreadCredentialRequest {
@@ -39,7 +48,7 @@ fn request(session: &AgentSession) -> ThreadCredentialRequest {
 
 impl conn_engine::EngineHost for CredentialHost {
     fn agent_tools(&self, session: AgentSession) -> Option<AgentTools> {
-        let entry = self.0.get()?.issue_thread_credential(request(&session));
+        let entry = self.mcp.get()?.issue_thread_credential(request(&session));
         Some(AgentTools {
             servers: vec![conn_provider::McpServer {
                 desktop: conn_provider::DesktopAccess::Unavailable,
@@ -53,13 +62,14 @@ impl conn_engine::EngineHost for CredentialHost {
     }
 
     fn agent_tools_fit(&self, session: &AgentSession, key: &str) -> bool {
-        self.0
+        self.mcp
             .get()
             .is_some_and(|mcp| mcp.thread_credential_fits(key, &request(session)))
     }
 
     fn session_closed(&self, key: &str) {
-        if let Some(mcp) = self.0.get() {
+        self.closed.fetch_add(1, Ordering::SeqCst);
+        if let Some(mcp) = self.mcp.get() {
             mcp.revoke_provider_session(key);
         }
     }
@@ -220,6 +230,7 @@ impl Drop for DirGuard {
 struct Fixture {
     dir: PathBuf,
     engine: Arc<SqliteEngine>,
+    host: Arc<CredentialHost>,
     service: Arc<McpService>,
     project_id: String,
     _cleanup: DirGuard,
@@ -227,6 +238,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_idle(IdleTimeout::ProviderDefault)
+    }
+
+    /// With the idle session limit `idle`: the engine's reaper runs every half of it.
+    fn with_idle(idle: IdleTimeout) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "conn-codex-bg-wait-{}",
             conn_support::hex::random_hex(6)
@@ -256,6 +272,7 @@ impl Fixture {
         }];
         config.providers = vec![Arc::new(codex)];
         config.host = Some(host.clone());
+        config.idle_session = idle;
         let engine = Arc::new(SqliteEngine::open(config).unwrap());
         let service = McpService::new(McpConfig {
             listen_address: "0.0.0.0:4711".parse().unwrap(),
@@ -280,10 +297,11 @@ impl Fixture {
                 })]
             }),
         });
-        host.0.set(service.clone()).ok().unwrap();
+        host.mcp.set(service.clone()).ok().unwrap();
         Self {
             dir,
             engine,
+            host,
             service,
             project_id: SqliteEngine::project_id_for(&root),
             _cleanup: cleanup,
@@ -296,6 +314,11 @@ impl Fixture {
             max_runtime_mode: Some("full-access"),
             ..ClientCaller::default()
         })
+    }
+
+    /// How many sessions the engine closed.
+    fn closed_sessions(&self) -> usize {
+        self.host.closed.load(Ordering::SeqCst)
     }
 
     /// Lets the scripted app-server go on: `turn`, `command` or `wake`.
@@ -487,5 +510,85 @@ async fn codex_run_without_background_work_settles() {
     assert_eq!(done["timedOut"], false, "{done}");
     assert_eq!(done["resultRun"]["status"], "completed", "{done}");
     assert_eq!(done["resultRun"]["runId"], done["runId"], "{done}");
+    f.engine.shutdown().await;
+}
+
+/// The idle limit for the reaper tests; the reaper looks every half of it.
+const SHORT_IDLE: Duration = Duration::from_millis(300);
+
+/// The awaited command is quiet for several idle limits: the engine keeps the idle session
+/// open (its pending background work pins it), so the thread stays unsettled, and the
+/// command's end still wakes the agent.
+#[tokio::test(flavor = "current_thread")]
+async fn an_idle_codex_session_with_an_awaited_command_is_not_reaped() {
+    let f = Fixture::with_idle(IdleTimeout::After(SHORT_IDLE));
+    let mut c = Client::open(&f.service, f.operator()).await;
+    let thread = launch(&mut c, &f, "bg").await;
+    f.until(&thread, "the background command", command_running)
+        .await;
+    let token = tokens(&f.dir.join("codex.stdin")).pop().unwrap();
+    let caller = f.service.resolve_thread_token(&token).unwrap();
+    let mut agent = Client::open(&f.service, Caller::Thread(caller)).await;
+    agent
+        .ok("conn_background_wait", json!({"taskIds": ["4242"]}))
+        .await;
+    f.release("turn");
+    let first = c
+        .ok(
+            "conn_thread_wait",
+            json!({"threadId": thread, "timeoutMs": 10_000}),
+        )
+        .await;
+    assert_eq!(first["status"], "completed", "{first}");
+
+    tokio::time::sleep(SHORT_IDLE * 5).await;
+    assert_eq!(f.closed_sessions(), 0, "the idle session was reaped");
+    let held = settled(&mut c, &thread, 300).await;
+    assert_eq!(held["timedOut"], true, "the command still runs: {held}");
+    let projection = f.projection(&thread).await;
+    let awaited = projection["providerThreads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| {
+            row["pendingBackgroundTasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+        .any(|task| task["taskId"] == "4242" && task["awaited"] == true);
+    assert!(awaited, "{}", projection["providerThreads"]);
+
+    f.release("command");
+    f.release("wake");
+    let done = settled(&mut c, &thread, 10_000).await;
+    assert_eq!(done["timedOut"], false, "{done}");
+    assert_ne!(done["resultRun"]["runId"], first["runId"], "{done}");
+    f.engine.shutdown().await;
+}
+
+/// Control: with only an unawaited command running, the idle session is reaped as before.
+#[tokio::test(flavor = "current_thread")]
+async fn an_idle_codex_session_with_only_an_unawaited_command_is_reaped() {
+    let f = Fixture::with_idle(IdleTimeout::After(SHORT_IDLE));
+    let mut c = Client::open(&f.service, f.operator()).await;
+    let thread = launch(&mut c, &f, "bg").await;
+    f.until(&thread, "the background command", command_running)
+        .await;
+    f.release("turn");
+    c.ok(
+        "conn_thread_wait",
+        json!({"threadId": thread, "timeoutMs": 10_000}),
+    )
+    .await;
+    let reaped = tokio::time::timeout(Duration::from_secs(10), async {
+        while f.closed_sessions() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(reaped.is_ok(), "the idle session was not reaped");
+    f.release("command");
+    f.release("wake");
     f.engine.shutdown().await;
 }
