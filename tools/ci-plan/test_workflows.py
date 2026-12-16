@@ -1129,11 +1129,11 @@ class WorkflowTests(unittest.TestCase):
                 proc = subprocess.run(["bash", "-c", env_step["run"]], env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, expect_rc, (label, proc.stdout, proc.stderr))
 
-        # Self-hosted isolation caps Cargo parallelism via ORBIT_CI_BUILD_JOBS:-3, isolates target/tmp under /tmp, and cleans up.
+        # Self-hosted isolation isolates target/tmp under /tmp without capping Cargo parallelism, and cleans up.
         iso = by_name["Isolate self-hosted work and temp directories"]
         self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
-        self.assertIn('build_jobs="${ORBIT_CI_BUILD_JOBS:-3}"', iso["run"])
-        self.assertIn('CARGO_BUILD_JOBS=$build_jobs', iso["run"])
+        self.assertNotIn("CARGO_BUILD_JOBS", iso["run"])
+        self.assertNotIn("ORBIT_CI_BUILD_JOBS", iso["run"])
         self.assertIn("CARGO_TARGET_DIR=", iso["run"])
         self.assertIn("TMPDIR=", iso["run"])
         self.assertIn("ORBIT_RUNNER_WORK_DIR=", iso["run"])
@@ -1202,7 +1202,7 @@ class WorkflowTests(unittest.TestCase):
                 work_dir = Path(exported["ORBIT_RUNNER_WORK_DIR"])
                 fixtures.append(work_dir)
 
-                self.assertEqual(exported["CARGO_BUILD_JOBS"], "3")
+                self.assertNotIn("CARGO_BUILD_JOBS", exported)
                 self.assertEqual(exported["CARGO_TARGET_DIR"], str(work_dir / "target"))
                 self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
                 self.assertRegex(str(work_dir), r"^/tmp/on\.[A-Za-z0-9]{8}$")
@@ -1520,7 +1520,7 @@ class WorkflowTests(unittest.TestCase):
                 exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
                 work_dir = Path(exported["ORBIT_RUNNER_WORK_DIR"])
                 fixtures.append(work_dir)
-                self.assertEqual(exported["CARGO_BUILD_JOBS"], "3")
+                self.assertNotIn("CARGO_BUILD_JOBS", exported)
                 self.assertEqual(exported["CARGO_TARGET_DIR"], str(work_dir / "target"))
                 self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
                 self.assertEqual(exported["CONN_GPUI_CEF_DIR"], str(work_dir / "cef"))
@@ -1572,7 +1572,7 @@ class WorkflowTests(unittest.TestCase):
                 exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
                 work_dir = Path(exported["ORBIT_RUNNER_WORK_DIR"])
                 fixtures.append(work_dir)
-                self.assertEqual(exported["CARGO_BUILD_JOBS"], "3")
+                self.assertNotIn("CARGO_BUILD_JOBS", exported)
                 self.assertEqual(exported["CARGO_TARGET_DIR"], str(work_dir / "target"))
                 self.assertEqual(exported["TMPDIR"], str(work_dir / "tmp"))
                 self.assertRegex(str(work_dir), r"^/tmp/on\.[A-Za-z0-9]{8}$")
@@ -1725,10 +1725,9 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue((other_ws / "keep.txt").is_file())
             self.assertTrue((temp_sub / "keep.txt").is_file())
 
-    def test_self_hosted_build_jobs_cap_and_per_home_rustup_lock(self):
-        """Self-hosted macOS jobs cap parallelism to ORBIT_CI_BUILD_JOBS:-3 (validated 1..32),
-        cap SwiftPM via ORBIT_SWIFT_BUILD_JOBS in test-ipc.sh on self-hosted runs only, and use a
-        per-$HOME rustup lock with stale-lock recovery."""
+    def test_self_hosted_uncapped_build_jobs_and_per_home_rustup_lock(self):
+        """Self-hosted macOS jobs impose no Cargo or Swift build-parallelism cap (using all cores)
+        and use a per-$HOME rustup lock with stale-lock recovery."""
         cargo_jobs = (
             ("ci.yml", "macos-agent"),
             ("ci.yml", "release-agent-darwin"),
@@ -1737,159 +1736,77 @@ class WorkflowTests(unittest.TestCase):
             ("apple-signing-inputs.yml", "build-station"),
             ("apple-signing-inputs.yml", "build-commander"),
         )
-        fixtures = []
-        try:
-            for wf_name, job_name in cargo_jobs:
-                steps = {s.get("name"): s for s in load(wf_name)["jobs"][job_name]["steps"] if s.get("name")}
-                iso = steps["Isolate self-hosted work and temp directories"]
-                rust = steps["Verify pinned Rust toolchain"]
-                with self.subTest(cargo_job=(wf_name, job_name)):
-                    self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
-                    self.assertIn('build_jobs="${ORBIT_CI_BUILD_JOBS:-3}"', iso["run"])
-                    self.assertIn('echo "CARGO_BUILD_JOBS=$build_jobs"', iso["run"])
-                    self.assertNotIn("/tmp/orbit-nick-rustup.lock", rust["run"])
-                    self.assertIn('lock_dir="${HOME:?}/.orbit-ci-rustup.lock"', rust["run"])
-                    self.assertIn("kill -0", rust["run"])
-                    self.assertIn("-mmin +15", rust["run"])
+        for wf_name, job_name in cargo_jobs:
+            steps = {s.get("name"): s for s in load(wf_name)["jobs"][job_name]["steps"] if s.get("name")}
+            iso = steps["Isolate self-hosted work and temp directories"]
+            rust = steps["Verify pinned Rust toolchain"]
+            with self.subTest(cargo_job=(wf_name, job_name)):
+                self.assertEqual(iso["if"], "runner.environment != 'github-hosted'")
+                self.assertNotIn("CARGO_BUILD_JOBS", iso["run"])
+                self.assertNotIn("ORBIT_CI_BUILD_JOBS", iso["run"])
+                self.assertNotIn("/tmp/orbit-nick-rustup.lock", rust["run"])
+                self.assertIn('lock_dir="${HOME:?}/.orbit-ci-rustup.lock"', rust["run"])
+                self.assertIn("kill -0", rust["run"])
+                self.assertIn("-mmin +15", rust["run"])
 
-            # Run macos-agent isolation with default, valid override, and invalid values.
-            iso_run = {s.get("name"): s for s in load("ci.yml")["jobs"]["macos-agent"]["steps"] if s.get("name")}[
-                "Isolate self-hosted work and temp directories"
-            ]["run"]
-            with tempfile.TemporaryDirectory() as sandbox:
-                for override, expect in ((None, "3"), ("", "3"), ("1", "1"), ("2", "2"), ("6", "6"), ("32", "32")):
-                    gh_env = Path(sandbox) / f"env-{override}"
-                    gh_env.write_text("")
-                    env = {"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env)}
-                    if override is not None:
-                        env["ORBIT_CI_BUILD_JOBS"] = override
-                    proc = subprocess.run(["bash", "-c", iso_run], env=env, capture_output=True, text=True)
-                    self.assertEqual(proc.returncode, 0, (override, proc.stdout, proc.stderr))
-                    exported = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
-                    fixtures.append(Path(exported["ORBIT_RUNNER_WORK_DIR"]))
-                    self.assertEqual(exported["CARGO_BUILD_JOBS"], expect, override)
-                for bad in ("0", "03", "-1", "33", "999", "abc", "3;id", " 3"):
-                    gh_env = Path(sandbox) / "env-bad"
-                    gh_env.write_text("")
-                    proc = subprocess.run(
-                        ["bash", "-c", iso_run],
-                        env={"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env), "ORBIT_CI_BUILD_JOBS": bad},
-                        capture_output=True,
-                        text=True,
-                    )
-                    self.assertNotEqual(proc.returncode, 0, (bad, proc.stdout, proc.stderr))
+        # macos-ipc.yml and apps/macos/scripts/test-ipc.sh impose no SwiftPM --jobs cap.
+        ipc_steps = {s.get("name"): s for s in load("macos-ipc.yml")["jobs"]["swift"]["steps"] if s.get("name")}
+        self.assertNotIn("Cap self-hosted build parallelism", ipc_steps)
+        test_ipc = (ROOT / "apps/macos/scripts/test-ipc.sh").read_text()
+        self.assertNotIn("ORBIT_SWIFT_BUILD_JOBS", test_ipc)
+        self.assertNotIn("--jobs", test_ipc)
+        self.assertIn('swift test --package-path "$package"', test_ipc)
 
-            # macos-ipc.yml caps SwiftPM on self-hosted runs and test-ipc.sh forwards --jobs only when set.
-            ipc_steps = {s.get("name"): s for s in load("macos-ipc.yml")["jobs"]["swift"]["steps"] if s.get("name")}
-            cap_step = ipc_steps["Cap self-hosted build parallelism"]
-            self.assertEqual(cap_step["if"], "runner.environment != 'github-hosted'")
-            for runner_env, expect in (("self-hosted", True), ("", True), ("github-hosted", False)):
-                self.assertEqual(bool(eval_github_expression(cap_step["if"], {"runner.environment": runner_env})), expect)
-            with tempfile.TemporaryDirectory() as sandbox:
-                for override, expect in ((None, "3"), ("2", "2"), ("16", "16")):
-                    gh_env = Path(sandbox) / f"ipc-{override}"
-                    gh_env.write_text("")
-                    env = {"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env)}
-                    if override is not None:
-                        env["ORBIT_CI_BUILD_JOBS"] = override
-                    proc = subprocess.run(["bash", "-c", cap_step["run"]], env=env, capture_output=True, text=True)
-                    self.assertEqual(proc.returncode, 0, (override, proc.stdout, proc.stderr))
-                    self.assertEqual(gh_env.read_text().strip(), f"ORBIT_SWIFT_BUILD_JOBS={expect}")
-                for bad in ("0", "03", "-2", "33", "abc", "2;id"):
-                    gh_env = Path(sandbox) / "ipc-bad"
-                    gh_env.write_text("")
-                    proc = subprocess.run(
-                        ["bash", "-c", cap_step["run"]],
-                        env={"PATH": "/usr/bin:/bin", "GITHUB_ENV": str(gh_env), "ORBIT_CI_BUILD_JOBS": bad},
-                        capture_output=True,
-                        text=True,
-                    )
-                    self.assertNotEqual(proc.returncode, 0, (bad, proc.stdout, proc.stderr))
+        # Stale-lock recovery for per-$HOME rustup lock in ci.yml macos-agent.
+        rust_step = {s.get("name"): s for s in load("ci.yml")["jobs"]["macos-agent"]["steps"] if s.get("name")}[
+            "Verify pinned Rust toolchain"
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            cargo_bin = fake_home / ".cargo/bin"
+            cargo_bin.mkdir(parents=True)
+            state_dir = Path(tmp) / "state"
+            state_dir.mkdir()
+            gh_path = Path(tmp) / "github_path"
+            gh_path.write_text("")
+            # Spawn a short-lived process and wait for it to exit so we get a guaranteed dead PID.
+            dead = subprocess.Popen(["/bin/true"])
+            dead.wait()
+            stale_lock = fake_home / ".orbit-ci-rustup.lock"
+            stale_lock.mkdir()
+            (stale_lock / "pid").write_text(f"{dead.pid}\n")
 
-                # Exercise apps/macos/scripts/test-ipc.sh with a stub `swift`.
-                stub_bin = Path(sandbox) / "bin"
-                stub_bin.mkdir()
-                swift_log = Path(sandbox) / "swift.args"
-                swift_stub = stub_bin / "swift"
-                swift_stub.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "{swift_log}"\n')
-                swift_stub.chmod(0o755)
-                base_env = {"PATH": f"{stub_bin}:/usr/bin:/bin", "RUNNER_TEMP": sandbox}
-                # Unset (hosted/local): no --jobs flag.
-                proc = subprocess.run(["bash", str(ROOT / "apps/macos/scripts/test-ipc.sh")], env=base_env, capture_output=True, text=True)
-                self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
-                self.assertNotIn("--jobs", swift_log.read_text())
-                # Valid self-hosted cap: passes --jobs <N>.
-                proc = subprocess.run(
-                    ["bash", str(ROOT / "apps/macos/scripts/test-ipc.sh")],
-                    env=base_env | {"ORBIT_SWIFT_BUILD_JOBS": "3"},
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
-                self.assertRegex(swift_log.read_text().strip(), r"^test --package-path \S+ --jobs 3$")
-                # Invalid cap refused before invoking swift.
-                for bad in ("0", "03", "33", "3;id"):
-                    proc = subprocess.run(
-                        ["bash", str(ROOT / "apps/macos/scripts/test-ipc.sh")],
-                        env=base_env | {"ORBIT_SWIFT_BUILD_JOBS": bad},
-                        capture_output=True,
-                        text=True,
-                    )
-                    self.assertNotEqual(proc.returncode, 0, (bad, proc.stdout, proc.stderr))
+            rustup_stub = cargo_bin / "rustup"
+            rustup_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'STATE="{state_dir}"\n'
+                'case "$1" in\n'
+                '  toolchain) printf "rustc-aarch64-apple-darwin\\n" > "$STATE/components" ;;\n'
+                '  component) [[ -f "$STATE/components" ]] && cat "$STATE/components" || exit 1 ;;\n'
+                '  show) echo "1.100.1-aarch64-apple-darwin" ;;\n'
+                'esac\n'
+            )
+            rustup_stub.chmod(0o755)
+            rustc_stub = cargo_bin / "rustc"
+            rustc_stub.write_text("#!/usr/bin/env bash\necho 'rustc 1.100.1 (stub)'\n")
+            rustc_stub.chmod(0o755)
 
-            # Stale-lock recovery for per-$HOME rustup lock in ci.yml macos-agent.
-            rust_step = {s.get("name"): s for s in load("ci.yml")["jobs"]["macos-agent"]["steps"] if s.get("name")}[
-                "Verify pinned Rust toolchain"
-            ]
-            with tempfile.TemporaryDirectory() as tmp:
-                fake_home = Path(tmp) / "home"
-                cargo_bin = fake_home / ".cargo/bin"
-                cargo_bin.mkdir(parents=True)
-                state_dir = Path(tmp) / "state"
-                state_dir.mkdir()
-                gh_path = Path(tmp) / "github_path"
-                gh_path.write_text("")
-                # Spawn a short-lived process and wait for it to exit so we get a guaranteed dead PID.
-                dead = subprocess.Popen(["/bin/true"])
-                dead.wait()
-                stale_lock = fake_home / ".orbit-ci-rustup.lock"
-                stale_lock.mkdir()
-                (stale_lock / "pid").write_text(f"{dead.pid}\n")
-
-                rustup_stub = cargo_bin / "rustup"
-                rustup_stub.write_text(
-                    "#!/usr/bin/env bash\n"
-                    "set -euo pipefail\n"
-                    f'STATE="{state_dir}"\n'
-                    'case "$1" in\n'
-                    '  toolchain) printf "rustc-aarch64-apple-darwin\\n" > "$STATE/components" ;;\n'
-                    '  component) [[ -f "$STATE/components" ]] && cat "$STATE/components" || exit 1 ;;\n'
-                    '  show) echo "1.100.1-aarch64-apple-darwin" ;;\n'
-                    'esac\n'
-                )
-                rustup_stub.chmod(0o755)
-                rustc_stub = cargo_bin / "rustc"
-                rustc_stub.write_text("#!/usr/bin/env bash\necho 'rustc 1.100.1 (stub)'\n")
-                rustc_stub.chmod(0o755)
-
-                proc = subprocess.run(
-                    ["bash", "-c", rust_step["run"]],
-                    cwd=ROOT,
-                    env={
-                        "PATH": "/usr/bin:/bin",
-                        "HOME": str(fake_home),
-                        "GITHUB_PATH": str(gh_path),
-                        "RUNNER_ENV": "self-hosted",
-                    },
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
-                self.assertFalse(stale_lock.exists(), "stale lock should be recovered and cleaned up")
-                self.assertTrue((state_dir / "components").is_file(), "toolchain install should have run")
-        finally:
-            for p in fixtures:
-                shutil.rmtree(p, ignore_errors=True)
+            proc = subprocess.run(
+                ["bash", "-c", rust_step["run"]],
+                cwd=ROOT,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": str(fake_home),
+                    "GITHUB_PATH": str(gh_path),
+                    "RUNNER_ENV": "self-hosted",
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+            self.assertFalse(stale_lock.exists(), "stale lock should be recovered and cleaned up")
+            self.assertTrue((state_dir / "components").is_file(), "toolchain install should have run")
 
     def test_apple_jobs_run_on_macos_27_and_target_27(self):
         """Only the latest Apple releases: every GitHub-hosted Apple job runs on xcode-27 (GitHub's GA

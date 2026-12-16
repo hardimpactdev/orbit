@@ -24,10 +24,4 @@ let package = Package(
     ]
 )
 SWIFT
-swift_args=(test --package-path "$package")
-if [[ -n "${ORBIT_SWIFT_BUILD_JOBS:-}" ]]; then
-  [[ "$ORBIT_SWIFT_BUILD_JOBS" =~ ^[1-9][0-9]?$ && "$ORBIT_SWIFT_BUILD_JOBS" -ge 1 && "$ORBIT_SWIFT_BUILD_JOBS" -le 32 ]] \
-    || { echo "Invalid ORBIT_SWIFT_BUILD_JOBS: $ORBIT_SWIFT_BUILD_JOBS (expected integer 1..32)" >&2; exit 1; }
-  swift_args+=(--jobs "$ORBIT_SWIFT_BUILD_JOBS")
-fi
-swift "${swift_args[@]}"
+swift test --package-path "$package"
