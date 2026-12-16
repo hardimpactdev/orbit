@@ -67,6 +67,8 @@ pub(super) struct Threads {
     history: history::History,
     /// The device database every engine shares; `None` keeps no engine.
     db: Option<PathBuf>,
+    /// Whether legacy `offline-v1` cleanup has already been checked for `db`.
+    legacy_offline_checked: bool,
     engines: HashMap<String, Slot>,
     generation: u64,
     /// Threads no engine holds.
@@ -106,50 +108,75 @@ pub(super) struct Threads {
 }
 
 impl Threads {
-    /// Keeps the device database under the app's support folder, and deletes the folder the
-    /// previous offline layer kept there. Tests and the demo keep none.
-    pub(super) fn new(enabled: bool) -> Self {
-        if !enabled {
-            return Self::default();
-        }
-        let Some(db) = Self::device_db() else {
-            return Self::default();
-        };
-        if let Some(old) = db.parent().map(|dir| dir.join("offline-v1"))
-            && old.exists()
-        {
-            crate::live::RT.spawn_blocking(move || {
-                if let Err(err) = std::fs::remove_dir_all(&old) {
-                    eprintln!("old offline folder: {err}");
-                }
-            });
-        }
+    /// Keeps the device database path for primary and linked engines, independent of whether a
+    /// startup server is already connected. Disk I/O (including legacy `offline-v1` cleanup)
+    /// waits until an engine actually starts.
+    pub(super) fn new(db: Option<PathBuf>) -> Self {
         Self {
-            db: Some(db),
+            db,
             ..Self::default()
         }
     }
 
-    /// Where the device database lives under the app's support folder, whether or not this
-    /// session caches threads: the outbox keeps typed messages there from the first send, even
-    /// when the app started without a server. Tests keep none unless they set a config folder.
+    /// Resolves the device database path from the session store path unless demo mode disables
+    /// live disk caching.
+    pub(super) fn resolve_device_db_from(
+        demo_mode: bool,
+        session_path: Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        if demo_mode {
+            return None;
+        }
+        session_path.and_then(|p| p.parent().map(|dir| dir.join("threads.sqlite3")))
+    }
+
+    /// Where the device database lives under the app's support folder, whether or not a server
+    /// was configured at launch: both the thread cache and the outbox share this file. Demo runs
+    /// and unit tests without `CONN_GPUI_CONFIG_DIR` keep none so they never touch live data.
     pub(super) fn device_db() -> Option<PathBuf> {
         if cfg!(test) && std::env::var_os("CONN_GPUI_CONFIG_DIR").is_none() {
             return None;
         }
-        conn_desktop::orbit::OrbitSessionStore::default_path()
-            .and_then(|p| p.parent().map(|dir| dir.join("threads.sqlite3")))
+        Self::resolve_device_db_from(
+            crate::live::demo_mode_enabled(),
+            conn_desktop::orbit::OrbitSessionStore::default_path(),
+        )
+    }
+
+    /// Returns the device database path when caching is enabled and lazily removes any legacy
+    /// `offline-v1` folder once on first engine start.
+    fn prepare_db(&mut self) -> Option<PathBuf> {
+        let db = self.db.clone()?;
+        if !self.legacy_offline_checked {
+            self.legacy_offline_checked = true;
+            if let Some(old) = db.parent().map(|dir| dir.join("offline-v1"))
+                && old.exists()
+            {
+                crate::live::RT.spawn_blocking(move || {
+                    if let Err(err) = std::fs::remove_dir_all(&old) {
+                        eprintln!("old offline folder: {err}");
+                    }
+                });
+            }
+        }
+        Some(db)
     }
 
     /// Ends every engine and plain subscription, keeping where the database lives.
     pub(super) fn reset(&mut self) {
         *self = Self {
             db: self.db.take(),
+            legacy_offline_checked: self.legacy_offline_checked,
             generation: self.generation,
             // The next chat sync parks the old reading position under its original server.
             history: std::mem::take(&mut self.history),
             ..Self::default()
         };
+    }
+
+    #[cfg(test)]
+    pub(super) fn db_path_for_test(&self) -> Option<&std::path::Path> {
+        self.db.as_deref()
     }
 }
 
@@ -222,7 +249,7 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         self.stop_engine(env);
-        let Some(path) = self.threads.db.clone() else {
+        let Some(path) = self.threads.prepare_db() else {
             return;
         };
         self.threads.generation = self.threads.generation.wrapping_add(1);
@@ -231,25 +258,25 @@ impl ConnApp {
             let opened = crate::live::RT.block_on(open_engine(path, env.to_owned(), connection));
             if let Some(engine) = opened {
                 self.insert_engine(env, Slot { engine, generation }, cx);
-                self.sync_open_threads(cx);
             }
+            self.sync_open_threads(cx);
             return;
         }
         self.threads.opening.insert(env.to_owned(), generation);
         let env = env.to_owned();
         let task = crate::live::RT.spawn(open_engine(path, env.clone(), connection));
         cx.spawn(async move |this, cx| {
-            let Ok(Some(engine)) = task.await else {
-                return;
-            };
+            let opened = task.await.ok().flatten();
             let _ = this.update(cx, |app, cx| {
                 if app.threads.opening.get(&env) != Some(&generation) {
                     return;
                 }
                 app.threads.opening.remove(&env);
-                app.insert_engine(&env, Slot { engine, generation }, cx);
-                // Open threads of this environment move from their plain stream to the engine.
-                app.sync_open_threads(cx);
+                if let Some(engine) = opened {
+                    app.insert_engine(&env, Slot { engine, generation }, cx);
+                    // Open threads of this environment move from their plain stream to the engine.
+                    app.sync_open_threads(cx);
+                }
             });
         })
         .detach();
@@ -708,6 +735,36 @@ impl ConnApp {
         {
             crate::live::RT.block_on(slot.engine.flush());
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn flush_engine_for_test(&self, env: &str) {
+        if let Some(slot) = self.threads.engines.get(env) {
+            crate::live::RT.block_on(slot.engine.flush());
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_engine_for_test(&self, env: &str) -> bool {
+        self.threads.engines.contains_key(env)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_opening_engine_for_test(&self, env: &str) -> bool {
+        self.threads.opening.contains_key(env)
+    }
+
+    #[cfg(test)]
+    pub(super) fn engine_stored_for_test(&self, env: &str, id: &str) -> bool {
+        self.threads
+            .engines
+            .get(env)
+            .is_some_and(|slot| slot.engine.stored(id))
+    }
+
+    #[cfg(test)]
+    pub(super) fn device_db_for_test(&self) -> Option<&std::path::Path> {
+        self.threads.db.as_deref()
     }
 
     /// Whether the app keeps the stream the server ended, so it asks again once the shell

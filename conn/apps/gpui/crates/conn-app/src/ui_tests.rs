@@ -115,6 +115,43 @@ pub(crate) fn mount_app_with_server(
     })
 }
 
+/// [`mount_app`] with an explicit temporary device database path (or `None` for no disk cache)
+/// so isolated tests exercise production startup and late-connect cache activation without
+/// mutating environment variables or touching the live database.
+pub(crate) fn mount_app_with_device_db(
+    cx: &mut TestAppContext,
+    server: Option<crate::live::StartupServer>,
+    device_db: Option<std::path::PathBuf>,
+) -> (AnyWindowHandle, Entity<ConnApp>) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let Some(theme) = conn_theme::theme_by_id("dark-ocean") else {
+            panic!("dark-ocean must be a built-in theme");
+        };
+        let tokens = Tokens::derive(&theme);
+        apply_kit_theme(&tokens, cx);
+        register_keybindings(cx);
+
+        let bounds = Bounds::new(
+            Point::default(),
+            size(px(TEST_WINDOW_WIDTH), px(TEST_WINDOW_HEIGHT)),
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        let Ok(opened) = gpui_kit::open_window(options, cx, move |window, cx| {
+            window.activate_window();
+            cx.new(|cx| {
+                ConnApp::new_with_device_db(theme.id, tokens, server, device_db, window, cx)
+            })
+        }) else {
+            panic!("failed to open headless test window");
+        };
+        opened
+    })
+}
+
 fn center_by_label(window: &mut Window, cx: &mut gpui_kit::App, label: &str) -> Point<Pixels> {
     window.render_frame(cx);
     let snap = window.find_by_label(label);

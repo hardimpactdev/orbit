@@ -36,6 +36,8 @@ mod events;
 #[cfg(test)]
 mod held_session_tests;
 mod hover_prefetch;
+#[cfg(test)]
+mod late_connect_cache_tests;
 mod linked;
 mod messages;
 mod navigation;
@@ -506,6 +508,25 @@ impl ConnApp {
         Self::new_with_boot_theme(theme_id, tokens, boot_theme, server, window, cx)
     }
 
+    /// [`Self::new_with_boot_theme`] using an explicit temporary device database path (or `None`
+    /// for no disk cache) so isolated tests exercise the real startup and late-connect paths
+    /// without mutating environment variables or touching the live database.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_with_device_db(
+        theme_id: String,
+        tokens: Tokens,
+        server: Option<crate::live::StartupServer>,
+        device_db: Option<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let boot_theme = crate::theme_boot::BootTheme::load();
+        Self::new_with_boot_theme_and_db(
+            theme_id, tokens, boot_theme, server, device_db, window, cx,
+        )
+    }
+
     /// Creates the root shell. With a server config it connects and streams the live shell;
     /// without one it shows the built-in demo fixture (or awaits Orbit auto-connect).
     ///
@@ -517,6 +538,27 @@ impl ConnApp {
         tokens: Tokens,
         boot_theme: crate::theme_boot::BootTheme,
         server: Option<crate::live::StartupServer>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        Self::new_with_boot_theme_and_db(
+            theme_id,
+            tokens,
+            boot_theme,
+            server,
+            threads::Threads::device_db(),
+            window,
+            cx,
+        )
+    }
+
+    #[must_use]
+    fn new_with_boot_theme_and_db(
+        theme_id: String,
+        tokens: Tokens,
+        boot_theme: crate::theme_boot::BootTheme,
+        server: Option<crate::live::StartupServer>,
+        device_db: Option<std::path::PathBuf>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -862,7 +904,7 @@ impl ConnApp {
         let keystroke_interceptor = cx.intercept_keystrokes(move |event, window, cx| {
             let _ = this.update(cx, |app, cx| app.intercept_keystroke(event, window, cx));
         });
-        let threads = threads::Threads::new(connection.is_some());
+        let threads = threads::Threads::new(device_db.clone());
         let (preview_ui_tx, preview_ui_rx) = tokio::sync::mpsc::unbounded_channel();
         let regions = regions::ShellRegions::new(window, cx);
         let owner = cx.entity();
@@ -883,7 +925,7 @@ impl ConnApp {
             connection,
             status: None,
             connection_watch: offline::ConnectionWatch::default(),
-            sends: send_pending::PendingSends::with_path(threads::Threads::device_db()),
+            sends: send_pending::PendingSends::with_path(device_db),
             env_pinned_server,
             threads,
             chat,
