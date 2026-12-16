@@ -40,7 +40,7 @@ fn awaited_task(turn: &Turn, command: &RunningCommand) -> Value {
 
 impl<E: Env> Mapper<E> {
     /// The running commands of the root turns on `native`: completed turns kept for them
-    /// (oldest first, with the awaited ones whose end has not come), then the turn that runs.
+    /// (oldest first), then the turn that runs.
     fn root_commands<'a>(
         &'a self,
         native: &'a str,
@@ -55,7 +55,6 @@ impl<E: Env> Mapper<E> {
             .turn
             .running_commands
             .iter()
-            .chain(&settled.awaiting_end)
             .any(|c| self.awaited.contains(&c.id))
     }
 
@@ -79,8 +78,8 @@ impl<E: Env> Mapper<E> {
         }
     }
 
-    /// `hasPendingBackgroundWork`: a command the agent waits on still runs, or its end has
-    /// not come yet. The idle session stays open for its wake.
+    /// `hasPendingBackgroundWork`: a command the agent waits on still runs. The idle session
+    /// stays open for its end and wake.
     pub fn has_awaited_background_work(&self) -> bool {
         !self.awaited.is_empty()
             && self
@@ -88,16 +87,13 @@ impl<E: Env> Mapper<E> {
                 .any(|(turn, c)| turn.subagent.is_none() && self.awaited.contains(&c.id))
     }
 
-    /// Every kept command, of every turn: those of completed turns (with the awaited ones
-    /// whose end has not come), then those of running turns.
+    /// Every running command, of every turn: those of completed turns, then those of running
+    /// turns.
     fn commands(&self) -> impl Iterator<Item = (&Turn, &RunningCommand)> {
-        let settled = self.settled.iter().flat_map(|s| {
-            s.turn
-                .running_commands
-                .iter()
-                .chain(&s.awaiting_end)
-                .map(move |c| (&s.turn, c))
-        });
+        let settled = self
+            .settled
+            .iter()
+            .flat_map(|s| s.turn.running_commands.iter().map(move |c| (&s.turn, c)));
         let running = self
             .turns
             .values()
@@ -143,7 +139,7 @@ impl<E: Env> Mapper<E> {
 
     /// Shows each root thread's awaited running commands on its provider thread
     /// (`provider_thread.updated`) when they differ from the list it shows. Marks of commands
-    /// that no longer run, and whose end is not awaited, are dropped.
+    /// that no longer run are dropped.
     pub fn publish_background(&mut self, out: &mut Vec<Out>) {
         // Every frame comes here: with nothing marked and nothing shown, nothing changes.
         if self.awaited.is_empty()

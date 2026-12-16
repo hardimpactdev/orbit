@@ -284,9 +284,11 @@ ordinary `turn/start`.
   (`untilDelegatedWorkSettled`) waits for them, as for Claude's. The list goes out through
   the session's inbox, in order with Codex's frames. A command leaves it in the same batch
   as its wake, after `continuation.requested`, so the engine queues the wake run before the
-  thread can read settled. An awaited command whose process left the terminal list before
-  Codex reported its end stays on the list until that end asks for the wake. An interrupted
-  or failed turn, `thread/closed`, a Stop and the process's exit take their commands off it.
+  thread can read settled. A command whose process is missing from the terminal list after
+  its turn ends as cancelled and leaves the list at once, awaited or not, so an end Codex
+  never reports holds nothing. If that end comes later, its wake still runs, and the thread
+  can read settled briefly before it starts. An interrupted or failed turn, `thread/closed`,
+  a Stop and the process's exit take their commands off it.
   An unmarked command (a dev server) never goes on it, even with `completionWake: "always"`.
   While an awaited command runs, `has_pending_background_work` is true, so the engine's idle
   reaper keeps the session open for its end and wake (at most `idle_max_hold`). Past 16 kept
@@ -296,7 +298,7 @@ ordinary `turn/start`.
   `an_awaited_command_stays_on_the_roster_until_its_wake_is_requested`,
   `only_a_marked_running_command_is_on_the_roster`,
   `an_awaited_command_outlives_the_settled_turn_limit`,
-  `an_awaited_command_whose_process_left_the_list_stays_until_its_wake` and
+  `terminal_inventory_settles_missing_shells_and_keeps_late_results` and
   `codex_agents_learn_to_wait_on_their_background_commands`, and through the engine and
   `/mcp`, `conn-server/tests/codex_background_wait.rs` (with the idle reaper on a 300 ms
   limit).

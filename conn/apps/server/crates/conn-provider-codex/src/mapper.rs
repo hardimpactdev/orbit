@@ -360,10 +360,6 @@ struct Settled {
     offered: Vec<String>,
     // Keep the native context for a completion that races a terminal list response.
     unknown_outcome: HashSet<String>,
-    /// Awaited commands whose process left the terminal list before Codex reported their
-    /// end: they stay on the roster until that end asks for the wake. All are in
-    /// `unknown_outcome`.
-    awaiting_end: Vec<RunningCommand>,
 }
 
 impl<E: Env> std::fmt::Debug for Mapper<E> {
@@ -2473,7 +2469,6 @@ impl<E: Env> Mapper<E> {
                 turn,
                 offered: Vec::new(),
                 unknown_outcome: Default::default(),
-                awaiting_end: Vec::new(),
             });
         }
     }
@@ -2536,7 +2531,6 @@ impl<E: Env> Mapper<E> {
         };
         settled.unknown_outcome.remove(&id);
         settled.turn.running_commands.retain(|c| c.id != id);
-        settled.awaiting_end.retain(|c| c.id != id);
         command_artifacts(&mut self.env, &mut settled.turn, item, out);
         if settled.turn.subagent.is_none() && !interrupting && !settled.offered.contains(&id) {
             settled.offered.push(id);
@@ -2604,9 +2598,6 @@ impl<E: Env> Mapper<E> {
                 } else {
                     s.unknown_outcome.insert(cmd.id.clone());
                     terminal_command(&mut s.turn, &cmd, "cancelled", &now, &mut out);
-                    if self.awaited.contains(&cmd.id) {
-                        s.awaiting_end.push(cmd);
-                    }
                 }
             }
         }
