@@ -659,7 +659,12 @@ async fn serve(
     }));
 
     // Clones that outlive this process keep their placeholders; the forwarder binds once a clone runs.
-    nats::restore_ai_clones(&ctx).await;
+    nats::restore_ai_clones(&ctx, &shutdown).await;
+    if shutdown.is_cancelled() {
+        presence_loop.abort();
+        state_loop.abort();
+        return Ok(());
+    }
     let _ai_forwarder = AbortOnDrop(tokio::spawn(ai_forwarder::run(ai_forwarder::Settings {
         seed: zeroize::Zeroizing::new(credentials::nats_seed(&config::nats_key_path(&state_dir))?),
         node: node.clone(),
