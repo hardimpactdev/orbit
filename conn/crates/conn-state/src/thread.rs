@@ -1755,11 +1755,13 @@ impl ThreadState {
     /// [`Self::pending_requests`], or tracked provider metadata (such as context usage or
     /// [`Self::goal`]) changed.
     pub fn apply(&mut self, item: ThreadStreamItem) -> bool {
-        self.revision = next_revision();
-        match item {
+        let changed = match item {
             ThreadStreamItem::Synchronized(_) => {
-                self.synchronized = true;
-                false
+                if !self.synchronized {
+                    self.synchronized = true;
+                    self.revision = next_revision();
+                }
+                return false;
             }
             ThreadStreamItem::Snapshot(snapshot) => {
                 // The stream's snapshot is the server's thread now, as when it was created again.
@@ -1790,7 +1792,11 @@ impl ThreadState {
                 self.bound_live(before);
                 changed
             }
+        };
+        if changed {
+            self.revision = next_revision();
         }
+        changed
     }
 
     /// The thread was deleted: nothing of its cached projection stays to show or answer.
@@ -1934,6 +1940,17 @@ impl ThreadState {
     /// tracked `runs` and `messages`, matching Conn's `deriveThreadQueueWorkflowState`.
     fn reconcile_queued_runs(&mut self, allow_placeholder: bool) -> bool {
         if self.has_newer_history {
+            return false;
+        }
+        let has_queued_runs = self
+            .runs
+            .values()
+            .any(|run| run.status == RunStatus::Queued);
+        let has_queued_entries = self
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, TimelineEntry::QueuedUser { .. }));
+        if !has_queued_runs && !has_queued_entries {
             return false;
         }
         let mut queued_runs: Vec<&TrackedRun> = self

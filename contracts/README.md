@@ -53,7 +53,7 @@ whose derived slots are emptied it writes the same bytes on every run, and runni
 output changes nothing.
 
 The published digest of `docs/openapi.json` at this tree is
-`d6c9371850915cf61f30fabcb3cb2960194be8bce320d87a6c256e999090fd3f`. `openapi.source` and
+`99a912be7b1df72c10656bbbb499e3312c65a92a0eae35a4bf39b9f59b7905de`. `openapi.source` and
 `typescript/gateway-bridge.export.ts` pin it, and the Gateway serves it in
 `X-Orbit-OpenAPI-SHA256`. Any later change to the document changes all four together.
 
@@ -62,9 +62,9 @@ To change one of these operations:
 1. Edit the definition or the wire type in `gateway-operations`, and the Gateway's handler if
    the answer changes.
 2. From `contracts/`, run `cargo run --locked -p orbit-gateway-openapi -- --write`. Then repin
-   the consumers to the new sha256: `conn-gateway-api` (`cargo run --locked --features gen`
-   from that crate rewrites `src/` with the new digest after you update `openapi.source`) and the
-   TypeScript export (`node contracts/typescript/export.mjs`).
+   the consumers to the new sha256 with `dev/regenerate-gateway-api-pins.sh` (see
+   [Gateway API pins](../AGENTS.orbit.md#gateway-api-pins)): it updates `openapi.source` and
+   regenerates `conn-gateway-api`'s `src/`, the TypeScript export and the digest quoted here.
 3. Run `contracts/check-gateway-api.sh`. That one command runs the export check, the Gateway,
    both clients and every negative proof. `contracts/gateway-openapi/check-shape.sh` (step 5g)
    proves that a deliberate wire change reaches exactly its slots in the document.

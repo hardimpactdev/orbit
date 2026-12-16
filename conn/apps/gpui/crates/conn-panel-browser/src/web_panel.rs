@@ -1042,6 +1042,9 @@ pub struct WebPanelHost {
     invoked_tools_for_test: Vec<String>,
     #[cfg(any(test, feature = "test-support"))]
     reloads_for_test: usize,
+    /// What reached the page, in order: `"bridge"`, `"theme"`, `"context"`.
+    #[cfg(any(test, feature = "test-support"))]
+    deliveries_for_test: std::cell::RefCell<Vec<&'static str>>,
     _surface_sub: Subscription,
     bridge: Option<WebBridge>,
     attach_bridge_credentials: bool,
@@ -1050,6 +1053,15 @@ pub struct WebPanelHost {
     tokens: Tokens,
     context: WebPanelContext,
     page_loaded: bool,
+    /// The panel's id, for its error state's stable accessibility ids.
+    panel_id: String,
+    /// The panel's name, for its error state's label.
+    label: String,
+    /// Why the page did not load, while it has not. The page then gets no bridge credentials,
+    /// theme or context, and queued tool calls wait.
+    load_failure: Option<conn_web::PageFailure>,
+    /// The error state's Retry, a tab stop.
+    retry_focus: gpui_kit::FocusHandle,
     calls: usize,
     pub last_used: std::time::Instant,
     next_tool_call_id: u64,
@@ -1302,8 +1314,10 @@ impl WebPanelHost {
         let (target_url, attach_bridge_credentials) = config.resolve_target_url(bridge_parts);
         let config_bridge_origin = config.credential_origin(bridge_url_owned.as_deref());
         let ax_id = format!("web-panel-{}", config.id);
+        let panel_id = config.id.clone();
         let annotator_id = format!("web-panel.{}.{}", config.id, cx.entity_id().as_u64());
         let label = config.label;
+        let panel_label = label.clone();
         let preview_title = format!("{label} (panel)");
         let surface_url = target_url.clone();
         let surface_url_origin = target_url.clone();
@@ -1314,8 +1328,10 @@ impl WebPanelHost {
         let bootstrap_prefix = webmcp_console_prefix.clone();
         let bootstrap_invoke_key = webmcp_invoke_key.clone();
         let surface = cx.new(|cx| {
+            // Every host of this panel id shares the panel's own profile; no other page uses it.
             let mut surface = IsolatedSurface::new_url(
                 surface_url,
+                conn_web::BrowserProfile::panel(panel_id.clone()),
                 ax_id,
                 label.clone(),
                 card_clip,
@@ -1323,6 +1339,8 @@ impl WebPanelHost {
                 window,
                 cx,
             );
+            // A page that does not load shows why, and is never treated as loaded.
+            surface.report_load_failures();
             surface.set_annotator_surface(
                 annotator_id,
                 label,
@@ -1353,13 +1371,16 @@ impl WebPanelHost {
             if let Some(nodes) = this.bridge.as_ref().and_then(|b| b.nodes.as_ref()) {
                 match event {
                     SurfaceEvent::UserInput => nodes.user_input(),
-                    SurfaceEvent::PageLoaded { .. } => nodes.revoke("Panel navigated"),
+                    SurfaceEvent::PageLoaded { .. } | SurfaceEvent::LoadFailed(_) => {
+                        nodes.revoke("Panel navigated");
+                    }
                     _ => {}
                 }
             }
             match event {
                 SurfaceEvent::PageLoaded { url } => {
                     this.page_loaded = true;
+                    this.load_failure = None;
                     this.address = Some(url.clone());
                     let expected = super::addons::origin_of_url(&this.target_url);
                     if expected.is_some() && super::addons::origin_of_url(url) != expected {
@@ -1374,6 +1395,7 @@ impl WebPanelHost {
                     this.schedule_tools_waiter_flush(cx);
                     cx.emit(WebPanelEvent::PageChanged);
                 }
+                SurfaceEvent::LoadFailed(failure) => this.load_failed(failure.clone(), cx),
                 SurfaceEvent::AddressChanged { url } => this.address_changed(url, cx),
                 SurfaceEvent::OpenTab(request) => cx.emit(WebPanelEvent::OpenTab {
                     url: request.url.clone(),
@@ -1399,6 +1421,8 @@ impl WebPanelHost {
             invoked_tools_for_test: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
             reloads_for_test: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            deliveries_for_test: std::cell::RefCell::new(Vec::new()),
             surface,
             _surface_sub: surface_sub,
             bridge,
@@ -1408,6 +1432,10 @@ impl WebPanelHost {
             context,
             #[cfg(not(any(test, feature = "test-support")))]
             page_loaded: false,
+            panel_id,
+            label: panel_label,
+            load_failure: None,
+            retry_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             next_tool_call_id: 1,
             calls: 0,
             last_used: std::time::Instant::now(),
@@ -1608,6 +1636,75 @@ impl WebPanelHost {
         }
     }
 
+    /// The page did not load. It is not loaded until a later load succeeds: it gets no bridge
+    /// credentials, theme or context, queued tool calls stay queued, and live tools are gone.
+    fn load_failed(&mut self, failure: conn_web::PageFailure, cx: &mut Context<'_, Self>) {
+        self.page_loaded = false;
+        self.live_tools = None;
+        self.load_failure = Some(failure);
+        cx.notify();
+    }
+
+    /// Why the page did not load, while it has not.
+    #[must_use]
+    pub fn load_failure(&self) -> Option<&conn_web::PageFailure> {
+        self.load_failure.as_ref()
+    }
+
+    /// Delivers a stamped load report through the surface, as Chromium's callbacks do.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn load_report_for_test(&self, signal: conn_web::LoadSignal, cx: &mut Context<'_, Self>) {
+        self.surface.update(cx, |surface, cx| {
+            let report = surface.load_stamp_for_test().report(signal);
+            surface.load_report_for_test(report, cx);
+        });
+    }
+
+    /// A report stamped now, to deliver later as a late callback would arrive.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stamp_load_report_for_test(
+        &self,
+        signal: conn_web::LoadSignal,
+        cx: &gpui_kit::App,
+    ) -> conn_web::LoadReport {
+        self.surface.read(cx).load_stamp_for_test().report(signal)
+    }
+
+    /// Delivers a report stamped earlier, as a late callback arrives.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn deliver_load_report_for_test(
+        &self,
+        report: conn_web::LoadReport,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.surface
+            .update(cx, |surface, cx| surface.load_report_for_test(report, cx));
+    }
+
+    /// The error state shown while the page has not loaded, over the page area.
+    fn render_load_failure(&self, cx: &mut Context<'_, Self>) -> Option<gpui_kit::AnyElement> {
+        let failure = self.load_failure.as_ref()?;
+        let id = &self.panel_id;
+        Some(crate::load_error_view::render_load_error(
+            crate::load_error_view::LoadErrorIds {
+                view: format!("web-panel-load-error-{id}").into(),
+                view_ax: format!("web-panel.{id}.load-error").into(),
+                view_label: format!("{} failed to load", self.label).into(),
+                retry: format!("web-panel-load-error-retry-{id}").into(),
+                retry_ax: format!("web-panel.{id}.load-error.retry").into(),
+            },
+            crate::load_error_view::LoadErrorText {
+                message: failure.message(),
+                detail: failure.detail(),
+                // The configured address Retry loads, without the bridge credentials.
+                address: Some(self.resting_url()),
+            },
+            &self.retry_focus,
+            &self.tokens,
+            cx.listener(|host, _, _, cx| host.reload(cx)),
+        ))
+    }
+
     /// The main frame moved to `url`. Only the serving thread's tab takes it.
     fn address_changed(&mut self, url: &str, cx: &mut Context<'_, Self>) {
         if self.address.as_deref() == Some(url) {
@@ -1733,6 +1830,17 @@ impl WebPanelHost {
     #[cfg(any(test, feature = "test-support"))]
     pub fn webmcp_message_for_test(&mut self, value: &Value, cx: &mut Context<'_, Self>) {
         self.handle_surface_message(value, cx);
+    }
+
+    /// Takes what reached the page since the last call: `"bridge"`, `"theme"`, `"context"`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_deliveries_for_test(&self) -> Vec<&'static str> {
+        std::mem::take(&mut *self.deliveries_for_test.borrow_mut())
+    }
+
+    fn note_delivery(&self, _what: &'static str) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.deliveries_for_test.borrow_mut().push(_what);
     }
 
     /// How often [`Self::reload`] reloaded the page.
@@ -1921,7 +2029,9 @@ impl WebPanelHost {
             .update(cx, |surface, cx| surface.set_visible(visible, cx));
     }
 
-    /// Reloads the web panel's current page and re-pushes theme/context once it finishes loading.
+    /// Reloads the web panel's configured address and re-pushes theme/context once it finishes
+    /// loading. A load error stays shown until the page answers; callbacks of the load before
+    /// this one no longer count. This is also the error state's Retry.
     pub fn reload(&mut self, cx: &mut Context<'_, Self>) {
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -1929,7 +2039,7 @@ impl WebPanelHost {
         }
         self.page_loaded = false;
         self.live_tools = None;
-        self.surface.read(cx).reload_page();
+        self.surface.update(cx, |surface, _| surface.reload_page());
     }
 
     /// Invokes `window.__connPanel.handleToolCall(tool, args)` via CDP `Runtime.evaluate`
@@ -2172,6 +2282,7 @@ impl WebPanelHost {
         if let Some(code) =
             build_bridge_delivery_js(self.bridge_origin.as_deref(), loaded_url, &payload)
         {
+            self.note_delivery("bridge");
             self.surface.read(cx).run_js(&code);
         }
     }
@@ -2179,6 +2290,7 @@ impl WebPanelHost {
     fn push_theme(&self, cx: &Context<'_, Self>) {
         let payload = theme_payload(&self.tokens);
         if let Some(code) = build_panel_call_js("theme", "setTheme", &payload) {
+            self.note_delivery("theme");
             self.surface.read(cx).run_js(&code);
         }
     }
@@ -2187,6 +2299,7 @@ impl WebPanelHost {
         if let Ok(payload) = serde_json::to_value(&self.context)
             && let Some(code) = build_panel_call_js("context", "setContext", &payload)
         {
+            self.note_delivery("context");
             self.surface.read(cx).run_js(&code);
         }
     }
@@ -2205,6 +2318,7 @@ fn api_toolbar_tab_key(context: &WebPanelContext) -> String {
 
 impl Render for WebPanelHost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let load_failure = self.render_load_failure(cx);
         #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
         if let (Some(toolbar), Some(area)) = (&self.laravel_toolbar, &self.toolbar_area) {
             let bar = toolbar.read(cx).is_visible().then(|| toolbar.clone());
@@ -2214,10 +2328,12 @@ impl Render for WebPanelHost {
                 .size_full()
                 .child(
                     div()
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .child(self.surface.clone()),
+                        .child(self.surface.clone())
+                        .children(load_failure),
                 )
                 .children(bar)
                 .child(
@@ -2237,10 +2353,11 @@ impl Render for WebPanelHost {
                 )
                 .into_any_element();
         }
-        let _ = cx;
         div()
+            .relative()
             .size_full()
             .child(self.surface.clone())
+            .children(load_failure)
             .into_any_element()
     }
 }
@@ -2248,6 +2365,177 @@ impl Render for WebPanelHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panel whose own browser profile cannot be made shows why, and no view is asked for in
+    /// any other profile, the shared Browser profile included. Chromium is a stand-in here: it
+    /// fails each profile it is asked to open, as a profile folder that cannot be created does.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_panel_whose_profile_cannot_open_shows_the_failure_and_opens_no_shared_view() {
+        use crate::isolated_surface::TestViewOpener;
+        use conn_web::{BrowserProfile, WebError};
+        use gpui_kit::test::TestWindowExt as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let asked = Rc::new(RefCell::new(Vec::<BrowserProfile>::new()));
+        let recorder = asked.clone();
+        let mut ctx = crate::shots::context();
+        let tokens = crate::shots::tokens_for("dark-ocean");
+        ctx.update(|cx| {
+            cx.set_global(TestViewOpener(Rc::new(move |profile| {
+                recorder.borrow_mut().push(profile.clone());
+                Err(WebError::Profile("the disk is read-only".to_owned()))
+            })));
+        });
+        let host_tokens = tokens.clone();
+        let (window, host) = crate::shots::open(&mut ctx, &tokens, (480.0, 320.0), move |w, cx| {
+            let config = WebPanelConfig {
+                id: "probe".to_owned(),
+                label: "Probe".to_owned(),
+                external_url: Some("http://127.0.0.1:5199".to_owned()),
+                is_preview_route: false,
+                static_root: None,
+                capabilities: Vec::new(),
+                registered_origins: HashSet::new(),
+                requests_store: None,
+            };
+            let context = WebPanelContext {
+                #[cfg(feature = "panel-api")]
+                requests_scope: None,
+                owner_key: "env:thread".to_owned(),
+                thread_id: Some("thread".to_owned()),
+                project_id: None,
+                workspace_root: None,
+                settings: None,
+                mcp: Default::default(),
+            };
+            WebPanelHost::new(
+                config,
+                host_tokens,
+                context,
+                conn_ui::chrome::CardClip::default(),
+                w,
+                cx,
+            )
+        });
+        for _ in 0..3 {
+            ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+                .expect("render");
+        }
+
+        assert_eq!(
+            *asked.borrow(),
+            vec![BrowserProfile::panel("probe")],
+            "one view was asked for, in the panel's own profile only"
+        );
+        let (surface_reason, host_reason, has_view) = ctx.update(|cx| {
+            let host = host.read(cx);
+            let surface = host.surface.read(cx);
+            (
+                surface.unavailable_reason(),
+                host.page_unavailable_reason(cx),
+                surface.has_view(),
+            )
+        });
+        assert!(!has_view, "no view opened");
+        let reason = surface_reason.expect("the panel says why it is empty");
+        assert!(
+            reason.contains("private browser storage") && reason.contains("the disk is read-only"),
+            "{reason}"
+        );
+        assert_eq!(host_reason.as_deref(), Some(reason.as_str()));
+    }
+
+    /// The two failure states stay apart. A profile that cannot open keeps its own message: no
+    /// view exists, so there is no page load to fail and no load error or Retry shows. A page load
+    /// failure needs a view. Neither delivers bridge credentials, theme or context, and neither
+    /// releases a tool call into a page.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_profile_failure_keeps_its_message_and_shows_no_load_error_or_retry() {
+        use crate::isolated_surface::TestViewOpener;
+        use conn_web::WebError;
+        use gpui_kit::test::TestWindowExt as _;
+        use std::rc::Rc;
+
+        let mut ctx = crate::shots::context();
+        let tokens = crate::shots::tokens_for("dark-ocean");
+        ctx.update(|cx| {
+            cx.set_global(TestViewOpener(Rc::new(|_| {
+                Err(WebError::Profile("the disk is read-only".to_owned()))
+            })));
+        });
+        let host_tokens = tokens.clone();
+        let (window, host) = crate::shots::open(&mut ctx, &tokens, (480.0, 320.0), move |w, cx| {
+            let config = WebPanelConfig {
+                id: "probe".to_owned(),
+                label: "Probe".to_owned(),
+                external_url: Some("http://127.0.0.1:5199".to_owned()),
+                is_preview_route: false,
+                static_root: None,
+                capabilities: Vec::new(),
+                registered_origins: HashSet::new(),
+                requests_store: None,
+            };
+            WebPanelHost::new(
+                config,
+                host_tokens,
+                WebPanelContext::default(),
+                conn_ui::chrome::CardClip::default(),
+                w,
+                cx,
+            )
+        });
+        for _ in 0..3 {
+            ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+                .expect("render");
+        }
+        let shown = ctx
+            .update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                (
+                    w.try_find("web-panel-load-error-probe").is_some(),
+                    w.try_find("web-panel-load-error-retry-probe").is_some(),
+                )
+            })
+            .expect("render");
+        assert_eq!(
+            shown,
+            (false, false),
+            "no load error or Retry over a profile failure"
+        );
+        let mut reply = ctx.update(|cx| {
+            host.update(cx, |host, cx| {
+                assert!(host.load_failure().is_none());
+                assert!(
+                    host.surface
+                        .read(cx)
+                        .unavailable_reason()
+                        .is_some_and(|why| why.contains("private browser storage")),
+                    "the profile failure keeps its message"
+                );
+                host.invoke_tool_with(
+                    "ping",
+                    Value::Null,
+                    Duration::from_secs(30),
+                    ToolCallContextScope::Any,
+                    cx,
+                )
+            })
+        });
+        ctx.run_until_parked();
+        let answer = reply.try_recv().ok();
+        assert!(
+            matches!(&answer, Some(Err(why)) if why.contains("private browser storage")),
+            "the call is refused with the profile failure, never run: {answer:?}"
+        );
+        ctx.update(|cx| {
+            let host = host.read(cx);
+            assert_eq!(host.pending_tool_calls_for_test(), 0);
+            assert_eq!(host.take_deliveries_for_test(), Vec::<&str>::new());
+        });
+    }
 
     #[test]
     fn tool_error_notices_reach_only_the_local_panel_and_carry_no_details() {

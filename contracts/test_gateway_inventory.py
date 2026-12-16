@@ -417,8 +417,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
         self.assertEqual((c["documented"], c["paths"], c["extension"], c["defined_in_rust"], c["historical"]),
-                         (299, 215, 80, 4, 46))
-        self.assertEqual(c["swamp_exercised"], 299)
+                         (300, 216, 80, 5, 46))
+        self.assertEqual(c["swamp_exercised"], 300)
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
         self.assertIn("conn-thread-record", gaps)
         self.assertIn("conn-pairing-show", gaps)
@@ -430,8 +430,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual(problems, [])
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
-                          k["allowlist_arms"]), (30, 26, 4, 2, 0, 18))
-        self.assertEqual(k["unserved"], {"retirement-candidate": 8, "deferred": 2, "repair": 1, "test-only": 1})
+                          k["allowlist_arms"]), (31, 27, 4, 2, 0, 18))
+        self.assertEqual(k["unserved"], {"retirement-candidate": 8, "deferred": 2, "repair": 0, "test-only": 1})
         self.assertEqual(k["unserved_historical_gap"], 7)
         self.assertEqual(k["non_calls"].get("inactive"), 1)
         ops = {o["id"]: o for o in inventory["operations"]}

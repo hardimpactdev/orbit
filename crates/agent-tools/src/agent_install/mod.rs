@@ -626,10 +626,7 @@ fn run_bounded(command: &mut Command) -> io::Result<std::process::ExitStatus> {
 }
 
 fn busy() -> ToolError {
-    ToolError::new(
-        "tool.agent_update_busy",
-        "another agent install runs on this node",
-    )
+    ToolError::new(BUSY_CODE, "another agent install runs on this node")
 }
 
 /// Installs or updates the agent Tool on this node. The swap starts after the answer is sent.
@@ -735,6 +732,25 @@ fn start_with(
 /// Records that `plan`'s swap never started, so the running version stays, and removes its plan
 /// file. The heartbeat reports the record under the plan's install id.
 pub fn abandon(node: &Node, plan: &swap::Plan, code: &str, reason: &str) {
+    settle_abandoned(node, plan, code, None, reason);
+}
+
+/// Records that `busy` kept `plan`'s swap from starting (`tool.agent_update_busy`), so the running
+/// version stays, and removes its plan file. The Gateway reads `busy` from the record, never the text.
+pub fn abandon_busy(node: &Node, plan: &swap::Plan, busy: orbit_proto::BusyReason, reason: &str) {
+    settle_abandoned(node, plan, BUSY_CODE, Some(busy), reason);
+}
+
+/// The code of a swap that did not start because the node was busy.
+const BUSY_CODE: &str = "tool.agent_update_busy";
+
+fn settle_abandoned(
+    node: &Node,
+    plan: &swap::Plan,
+    code: &str,
+    busy_reason: Option<orbit_proto::BusyReason>,
+    reason: &str,
+) {
     swap::store(
         plan,
         &InstallRecord {
@@ -744,6 +760,7 @@ pub fn abandon(node: &Node, plan: &swap::Plan, code: &str, reason: &str) {
             outcome: InstallOutcome::RolledBack,
             error: Some(format!("{code}: {reason}")),
             error_code: Some(code.into()),
+            busy_reason,
             at: Utc::now(),
         },
     );
