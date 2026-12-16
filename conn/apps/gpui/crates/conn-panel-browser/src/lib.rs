@@ -5,6 +5,8 @@
 pub mod addons;
 mod address;
 pub mod annotator_surfaces;
+#[cfg(feature = "panel-api")]
+pub mod api_send_guard;
 pub mod browser;
 mod browser_context_menu;
 pub mod browser_inline_logins;

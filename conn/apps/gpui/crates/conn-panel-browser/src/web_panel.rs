@@ -276,6 +276,8 @@ impl WebPanelConfig {
             #[cfg(feature = "panel-api")]
             api_response_tx: None,
             host_runtime: None,
+            #[cfg(feature = "panel-api")]
+            hub: std::sync::Arc::default(),
         }
     }
 
