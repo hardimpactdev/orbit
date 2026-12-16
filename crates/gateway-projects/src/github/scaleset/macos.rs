@@ -66,6 +66,7 @@ use super::client::{
     ScaleSetMessage, ScaleSetSession, message_type_category, parse_non_nil_queue_uuid,
     queue_job_id_category, runner_request_id_category,
 };
+use super::correlate::{CompletionIdentityMatch, QueueJobIdentity, classify_completion_identity};
 use super::{PrivateRepoTarget, RedactedSecret, ScaleSetError};
 use crate::github::{Credentials, request, send};
 
@@ -122,51 +123,6 @@ impl MacosApprovedJob {
     #[must_use]
     pub fn repository_full_name(&self) -> String {
         self.target.full_name()
-    }
-}
-
-/// Authoritative queue correlation identity for a single private native macOS Scale Set job.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MacosQueueJobIdentity {
-    /// Standard positive `runnerRequestId > 0` identity (`JobAvailable` or positive `JobAssigned`).
-    RequestId {
-        runner_request_id: i64,
-        queue_job_id: String,
-    },
-    /// Private-only direct `JobAssigned` with explicit numeric `runnerRequestId == 0`, identified
-    /// solely by a valid non-nil hyphenated `jobId` UUID. Never acquirable via `acquirejobs`.
-    DirectAssignedUuid(Uuid),
-}
-
-impl MacosQueueJobIdentity {
-    /// Returns the positive `runnerRequestId` when present, or `None` for direct zero-ID
-    /// `JobAssigned` deliveries (matching nullable `ci_scaleset_macos_assignments.runner_request_id`).
-    #[must_use]
-    pub const fn positive_request_id(&self) -> Option<i64> {
-        match self {
-            Self::RequestId {
-                runner_request_id, ..
-            } => Some(*runner_request_id),
-            Self::DirectAssignedUuid(_) => None,
-        }
-    }
-
-    /// Returns the correlated queue `jobId` string.
-    #[must_use]
-    pub fn queue_job_id_string(&self) -> String {
-        match self {
-            Self::RequestId { queue_job_id, .. } => queue_job_id.clone(),
-            Self::DirectAssignedUuid(uuid) => uuid.to_string(),
-        }
-    }
-
-    /// Safe static diagnostic category for this identity.
-    #[must_use]
-    pub const fn id_category(&self) -> &'static str {
-        match self {
-            Self::RequestId { .. } => "positive",
-            Self::DirectAssignedUuid(_) => "zero_uuid",
-        }
     }
 }
 
@@ -256,15 +212,8 @@ enum AcquisitionMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MatchedQueueJob {
-    identity: MacosQueueJobIdentity,
+    identity: QueueJobIdentity,
     acquisition: AcquisitionMode,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CompletionIdentityMatch {
-    SameJob,
-    ConflictingIdentity(String),
-    ForeignJob(String),
 }
 
 struct OwnedSingleJob {
@@ -761,13 +710,13 @@ async fn execute_single_job_assignment(
     // 4. For positive-ID `JobAvailable`, persist `AcquiringJob` and call `acquirejobs`; for direct
     //    `JobAssigned` (including `0 + UUID`), persist nullable `runner_request_id` without
     //    calling `acquirejobs`. Only acknowledge and advance `last_message_id` after success.
-    let queue_job_id_str = queue_identity.queue_job_id_string();
+    let queue_job_id = queue_identity.queue_job_id_string();
     match acquisition {
         AcquisitionMode::Acquire(runner_request_id) => {
             mdb::record_acquiring_job(
                 operation_id,
                 runner_request_id,
-                Some(&queue_job_id_str),
+                queue_job_id.as_deref(),
                 Utc::now(),
             )
             .await
@@ -781,7 +730,7 @@ async fn execute_single_job_assignment(
             mdb::record_direct_assigned_job(
                 operation_id,
                 queue_identity.positive_request_id(),
-                Some(&queue_job_id_str),
+                queue_job_id.as_deref(),
                 Utc::now(),
             )
             .await
@@ -969,7 +918,7 @@ async fn execute_single_job_assignment(
         scale_set_name: scale_set.name,
         session_id: session.session_id,
         runner_request_id: queue_identity.positive_request_id(),
-        queue_job_id: Some(queue_job_id_str),
+        queue_job_id,
         job_id: cfg.approved_job.job_id,
         job_name: cfg.approved_job.job_name.clone(),
         runner_id: generated.runner.id,
@@ -1107,7 +1056,7 @@ async fn wait_for_approved_macos_job(
     last_message_id: &mut i64,
     seen_message_ids: &mut HashSet<i64>,
     deadline: Instant,
-) -> Result<(MacosQueueJobIdentity, AcquisitionMode, i64), JobError> {
+) -> Result<(QueueJobIdentity, AcquisitionMode, i64), JobError> {
     loop {
         let message = poll_next_message_with_retry(
             client,
@@ -1198,11 +1147,11 @@ fn select_or_reject_macos(
     let incoming_acquisition = match (kind, &incoming_identity) {
         (
             IncomingJobKind::Available,
-            MacosQueueJobIdentity::RequestId {
+            QueueJobIdentity::RequestId {
                 runner_request_id, ..
             },
         ) => AcquisitionMode::Acquire(*runner_request_id),
-        (IncomingJobKind::Available, MacosQueueJobIdentity::DirectAssignedUuid(_)) => {
+        (IncomingJobKind::Available, QueueJobIdentity::DirectAssignedUuid(_)) => {
             return Err(ScaleSetError::CorrelationMismatch(
                 "refusing JobAvailable without positive runnerRequestId (messageType=JobAvailable, runnerRequestId=zero)"
                     .into(),
@@ -1222,21 +1171,27 @@ fn select_or_reject_macos(
         }
         Some(existing) => match (&mut existing.identity, incoming_identity) {
             (
-                MacosQueueJobIdentity::RequestId {
+                QueueJobIdentity::RequestId {
                     runner_request_id: existing_id,
                     queue_job_id: existing_qid,
                 },
-                MacosQueueJobIdentity::RequestId {
+                QueueJobIdentity::RequestId {
                     runner_request_id: incoming_id,
                     queue_job_id: incoming_qid,
                 },
             ) if *existing_id == incoming_id => {
-                if *existing_qid != incoming_qid {
+                if let (Some(existing_s), Some(incoming_s)) =
+                    (existing_qid.as_deref(), incoming_qid.as_deref())
+                    && existing_s != incoming_s
+                {
                     return Err(ScaleSetError::CorrelationMismatch(
                         "duplicate job delivery for positive runnerRequestId had conflicting jobId (runnerRequestId=positive)"
                             .into(),
                     )
                     .into_job_error());
+                }
+                if existing_qid.is_none() {
+                    *existing_qid = incoming_qid;
                 }
                 if incoming_acquisition == AcquisitionMode::DirectAssigned {
                     existing.acquisition = AcquisitionMode::DirectAssigned;
@@ -1244,42 +1199,44 @@ fn select_or_reject_macos(
                 Ok(())
             }
             (
-                MacosQueueJobIdentity::RequestId { .. },
-                MacosQueueJobIdentity::RequestId { .. },
+                QueueJobIdentity::RequestId { .. },
+                QueueJobIdentity::RequestId { .. },
             ) => Err(ScaleSetError::UnexpectedJob(
                 "single-job Scale Set received multiple distinct jobs (runnerRequestId=positive)"
                     .into(),
             )
             .into_job_error()),
             (
-                MacosQueueJobIdentity::DirectAssignedUuid(existing_uuid),
-                MacosQueueJobIdentity::DirectAssignedUuid(incoming_uuid),
+                QueueJobIdentity::DirectAssignedUuid(existing_uuid),
+                QueueJobIdentity::DirectAssignedUuid(incoming_uuid),
             ) if *existing_uuid == incoming_uuid => {
                 existing.acquisition = AcquisitionMode::DirectAssigned;
                 Ok(())
             }
             (
-                MacosQueueJobIdentity::DirectAssignedUuid(_),
-                MacosQueueJobIdentity::DirectAssignedUuid(_),
+                QueueJobIdentity::DirectAssignedUuid(_),
+                QueueJobIdentity::DirectAssignedUuid(_),
             ) => Err(ScaleSetError::UnexpectedJob(
                 "single-job Scale Set received multiple distinct direct JobAssigned jobs (messageType=JobAssigned, runnerRequestId=zero, jobId=valid_uuid)"
                     .into(),
             )
             .into_job_error()),
             (
-                MacosQueueJobIdentity::RequestId { queue_job_id, .. },
-                MacosQueueJobIdentity::DirectAssignedUuid(uuid),
-            ) => mixed_identity_error(queue_job_id, uuid),
+                QueueJobIdentity::RequestId { queue_job_id, .. },
+                QueueJobIdentity::DirectAssignedUuid(uuid),
+            ) => mixed_identity_error(queue_job_id.as_deref(), uuid),
             (
-                MacosQueueJobIdentity::DirectAssignedUuid(uuid),
-                MacosQueueJobIdentity::RequestId { queue_job_id, .. },
-            ) => mixed_identity_error(&queue_job_id, *uuid),
+                QueueJobIdentity::DirectAssignedUuid(uuid),
+                QueueJobIdentity::RequestId { queue_job_id, .. },
+            ) => mixed_identity_error(queue_job_id.as_deref(), *uuid),
         },
     }
 }
 
-fn mixed_identity_error(queue_job_id: &str, uuid: Uuid) -> Result<(), JobError> {
-    let same_uuid = parse_non_nil_queue_uuid(queue_job_id).is_some_and(|existing| existing == uuid);
+fn mixed_identity_error(queue_job_id: Option<&str>, uuid: Uuid) -> Result<(), JobError> {
+    let same_uuid = queue_job_id
+        .and_then(parse_non_nil_queue_uuid)
+        .is_some_and(|existing| existing == uuid);
     if same_uuid {
         Err(ScaleSetError::CorrelationMismatch(
             "conflicting Scale Set job identity modes in same batch (positive vs zero_uuid)".into(),
@@ -1295,7 +1252,7 @@ fn mixed_identity_error(queue_job_id: &str, uuid: Uuid) -> Result<(), JobError> 
 }
 
 /// Observes an authoritative `JobCompleted("succeeded")` for our single dispatched
-/// [`MacosQueueJobIdentity`], inspecting EVERY entry in each batch before claiming success,
+/// [`QueueJobIdentity`], inspecting EVERY entry in each batch before claiming success,
 /// retrying only bounded transient poll failures without advancing `last_message_id`, and
 /// advancing the cursor only after acknowledging each verified batch.
 #[expect(
@@ -1307,7 +1264,7 @@ async fn observe_macos_job_completion(
     scale_set_id: i64,
     session: &mut ScaleSetSession,
     approved: &MacosApprovedJob,
-    dispatched: &MacosQueueJobIdentity,
+    dispatched: &QueueJobIdentity,
     expected_runner_id: i64,
     expected_runner_name: &str,
     last_message_id: &mut i64,
@@ -1343,7 +1300,7 @@ async fn observe_macos_job_completion(
         for job_msg in &message.jobs {
             match job_msg {
                 JobMessage::Completed(base) => {
-                    match classify_macos_completion_identity(dispatched, base) {
+                    match classify_completion_identity(dispatched, base) {
                         CompletionIdentityMatch::SameJob => {
                             let result = verify_macos_job_completed(
                                 approved,
@@ -1373,21 +1330,21 @@ async fn observe_macos_job_completion(
                     }
                 }
                 JobMessage::Available(base) | JobMessage::Assigned(base) => {
-                    match classify_macos_completion_identity(dispatched, base) {
+                    match classify_completion_identity(dispatched, base) {
                         CompletionIdentityMatch::SameJob => {
                             let redelivered = verify_macos_job_message(approved, base)
                                 .map_err(ScaleSetError::into_job_error)?;
                             match (dispatched, &redelivered) {
                                 (
-                                    MacosQueueJobIdentity::DirectAssignedUuid(expected_u),
-                                    MacosQueueJobIdentity::DirectAssignedUuid(incoming_u),
+                                    QueueJobIdentity::DirectAssignedUuid(expected_u),
+                                    QueueJobIdentity::DirectAssignedUuid(incoming_u),
                                 ) if expected_u == incoming_u => {}
                                 (
-                                    MacosQueueJobIdentity::RequestId {
+                                    QueueJobIdentity::RequestId {
                                         runner_request_id: expected_id,
                                         queue_job_id: expected_qid,
                                     },
-                                    MacosQueueJobIdentity::RequestId {
+                                    QueueJobIdentity::RequestId {
                                         runner_request_id: incoming_id,
                                         queue_job_id: incoming_qid,
                                     },
@@ -1417,26 +1374,24 @@ async fn observe_macos_job_completion(
                         }
                     }
                 }
-                JobMessage::Started(base) => {
-                    match classify_macos_completion_identity(dispatched, base) {
-                        CompletionIdentityMatch::SameJob => {
-                            verify_macos_job_started(
-                                approved,
-                                dispatched,
-                                expected_runner_id,
-                                expected_runner_name,
-                                base,
-                            )
-                            .map_err(ScaleSetError::into_job_error)?;
-                        }
-                        CompletionIdentityMatch::ConflictingIdentity(msg) => {
-                            return Err(ScaleSetError::CorrelationMismatch(msg).into_job_error());
-                        }
-                        CompletionIdentityMatch::ForeignJob(msg) => {
-                            return Err(ScaleSetError::UnexpectedJob(msg).into_job_error());
-                        }
+                JobMessage::Started(base) => match classify_completion_identity(dispatched, base) {
+                    CompletionIdentityMatch::SameJob => {
+                        verify_macos_job_started(
+                            approved,
+                            dispatched,
+                            expected_runner_id,
+                            expected_runner_name,
+                            base,
+                        )
+                        .map_err(ScaleSetError::into_job_error)?;
                     }
-                }
+                    CompletionIdentityMatch::ConflictingIdentity(msg) => {
+                        return Err(ScaleSetError::CorrelationMismatch(msg).into_job_error());
+                    }
+                    CompletionIdentityMatch::ForeignJob(msg) => {
+                        return Err(ScaleSetError::UnexpectedJob(msg).into_job_error());
+                    }
+                },
                 JobMessage::Unknown(_) => {
                     return Err(ScaleSetError::UpstreamUnavailable(
                         "unexpected Scale Set job message type while observing completion (messageType=unknown)"
@@ -2516,78 +2471,8 @@ impl PrivateRepoTarget {
     }
 }
 
-fn classify_macos_completion_identity(
-    dispatched: &MacosQueueJobIdentity,
-    message: &JobMessageBase,
-) -> CompletionIdentityMatch {
-    let msg_type = message_type_category(&message.message_type);
-    let req_cat = runner_request_id_category(message.runner_request_id);
-    let jid_cat = queue_job_id_category(&message.job_id);
-
-    match dispatched {
-        MacosQueueJobIdentity::DirectAssignedUuid(expected_uuid) => {
-            if message.runner_request_id < 0 {
-                return CompletionIdentityMatch::ConflictingIdentity(format!(
-                    "Scale Set {msg_type} has negative runnerRequestId (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
-                ));
-            }
-            if message.runner_request_id > 0 {
-                if parse_non_nil_queue_uuid(&message.job_id) == Some(*expected_uuid) {
-                    return CompletionIdentityMatch::ConflictingIdentity(format!(
-                        "Scale Set {msg_type} switched identity from direct zero_uuid to positive runnerRequestId (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
-                    ));
-                }
-                return CompletionIdentityMatch::ForeignJob(format!(
-                    "unexpected foreign {msg_type} arrived while observing direct zero_uuid job (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
-                ));
-            }
-            match parse_non_nil_queue_uuid(&message.job_id) {
-                Some(incoming) if incoming == *expected_uuid => CompletionIdentityMatch::SameJob,
-                Some(_) => CompletionIdentityMatch::ForeignJob(format!(
-                    "unexpected foreign zero-ID {msg_type} with distinct jobId UUID arrived while observing direct zero_uuid job (messageType={msg_type}, runnerRequestId=zero, jobId=valid_uuid)"
-                )),
-                None => CompletionIdentityMatch::ConflictingIdentity(format!(
-                    "Scale Set {msg_type} with zero runnerRequestId lacks valid non-nil jobId UUID (messageType={msg_type}, runnerRequestId=zero, jobId={jid_cat})"
-                )),
-            }
-        }
-        MacosQueueJobIdentity::RequestId {
-            runner_request_id: expected_id,
-            queue_job_id: expected_qid,
-        } => {
-            if message.runner_request_id < 0 {
-                return CompletionIdentityMatch::ConflictingIdentity(format!(
-                    "Scale Set {msg_type} has negative runnerRequestId (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
-                ));
-            }
-            if message.runner_request_id == 0 {
-                let same_queue_job = !message.job_id.trim().is_empty()
-                    && (message.job_id.trim() == expected_qid
-                        || parse_non_nil_queue_uuid(&message.job_id)
-                            .zip(parse_non_nil_queue_uuid(expected_qid))
-                            .is_some_and(|(a, b)| a == b));
-                if same_queue_job {
-                    return CompletionIdentityMatch::ConflictingIdentity(format!(
-                        "Scale Set {msg_type} switched identity from positive runnerRequestId to zero (messageType={msg_type}, runnerRequestId=zero, jobId={jid_cat})"
-                    ));
-                }
-                return CompletionIdentityMatch::ForeignJob(format!(
-                    "unexpected foreign zero-ID {msg_type} arrived while observing positive runnerRequestId (messageType={msg_type}, runnerRequestId=zero, jobId={jid_cat})"
-                ));
-            }
-            if message.runner_request_id == *expected_id {
-                CompletionIdentityMatch::SameJob
-            } else {
-                CompletionIdentityMatch::ForeignJob(format!(
-                    "unexpected foreign {msg_type} arrived while observing positive runnerRequestId (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
-                ))
-            }
-        }
-    }
-}
-
 /// Verifies a Scale Set `JobAvailable` / `JobAssigned` message against a native macOS approved
-/// private job tuple and returns its authoritative [`MacosQueueJobIdentity`].
+/// private job tuple and returns its authoritative [`QueueJobIdentity`].
 ///
 /// Permits `runnerRequestId == 0` ONLY on direct `JobAssigned` with a valid non-nil hyphenated
 /// `jobId` UUID and all private checks; rejects negative IDs, zero `JobAvailable`, and any
@@ -2595,7 +2480,7 @@ fn classify_macos_completion_identity(
 pub fn verify_macos_job_message(
     approved: &MacosApprovedJob,
     message: &JobMessageBase,
-) -> Result<MacosQueueJobIdentity, ScaleSetError> {
+) -> Result<QueueJobIdentity, ScaleSetError> {
     let msg_type = message_type_category(&message.message_type);
     let req_cat = runner_request_id_category(message.runner_request_id);
     let jid_cat = queue_job_id_category(&message.job_id);
@@ -2624,7 +2509,7 @@ pub fn verify_macos_job_message(
                 "Scale Set private direct JobAssigned with zero runnerRequestId requires a valid non-nil jobId UUID (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
             )));
         };
-        MacosQueueJobIdentity::DirectAssignedUuid(job_uuid)
+        QueueJobIdentity::DirectAssignedUuid(job_uuid)
     } else {
         let trimmed_qid = message.job_id.trim();
         if trimmed_qid.is_empty() {
@@ -2632,9 +2517,9 @@ pub fn verify_macos_job_message(
                 "Scale Set job message missing queue jobId (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
             )));
         }
-        MacosQueueJobIdentity::RequestId {
+        QueueJobIdentity::RequestId {
             runner_request_id: message.runner_request_id,
-            queue_job_id: trimmed_qid.to_owned(),
+            queue_job_id: Some(trimmed_qid.to_owned()),
         }
     };
 
@@ -2686,11 +2571,11 @@ pub fn verify_macos_job_message(
     Ok(identity)
 }
 
-/// Verifies a `JobStarted` Scale Set message against the dispatched [`MacosQueueJobIdentity`] and
+/// Verifies a `JobStarted` Scale Set message against the dispatched [`QueueJobIdentity`] and
 /// runner identity.
 pub fn verify_macos_job_started(
     approved: &MacosApprovedJob,
-    dispatched: &MacosQueueJobIdentity,
+    dispatched: &QueueJobIdentity,
     expected_runner_id: i64,
     expected_runner_name: &str,
     message: &JobMessageBase,
@@ -2704,7 +2589,7 @@ pub fn verify_macos_job_started(
             "expected JobStarted message (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
         )));
     }
-    match classify_macos_completion_identity(dispatched, message) {
+    match classify_completion_identity(dispatched, message) {
         CompletionIdentityMatch::SameJob => {}
         CompletionIdentityMatch::ConflictingIdentity(msg) => {
             return Err(ScaleSetError::CorrelationMismatch(msg));
@@ -2726,7 +2611,7 @@ pub fn verify_macos_job_started(
 /// Verifies an authoritative `JobCompleted` Scale Set message for a dispatched native macOS job.
 pub fn verify_macos_job_completed(
     approved: &MacosApprovedJob,
-    dispatched: &MacosQueueJobIdentity,
+    dispatched: &QueueJobIdentity,
     expected_runner_id: i64,
     expected_runner_name: &str,
     message: &JobMessageBase,
@@ -2740,7 +2625,7 @@ pub fn verify_macos_job_completed(
             "expected JobCompleted message (messageType={msg_type}, runnerRequestId={req_cat}, jobId={jid_cat})"
         )));
     }
-    match classify_macos_completion_identity(dispatched, message) {
+    match classify_completion_identity(dispatched, message) {
         CompletionIdentityMatch::SameJob => {}
         CompletionIdentityMatch::ConflictingIdentity(msg) => {
             return Err(ScaleSetError::CorrelationMismatch(msg));
@@ -2777,7 +2662,7 @@ pub fn verify_macos_job_completed(
 
 fn verify_macos_lifecycle_fields(
     approved: &MacosApprovedJob,
-    dispatched: &MacosQueueJobIdentity,
+    dispatched: &QueueJobIdentity,
     expected_runner_id: i64,
     expected_runner_name: &str,
     message: &JobMessageBase,
@@ -2799,7 +2684,7 @@ fn verify_macos_lifecycle_fields(
         )));
     }
     match dispatched {
-        MacosQueueJobIdentity::DirectAssignedUuid(expected_uuid) => {
+        QueueJobIdentity::DirectAssignedUuid(expected_uuid) => {
             if message.runner_request_id != 0
                 || parse_non_nil_queue_uuid(&message.job_id) != Some(*expected_uuid)
             {
@@ -2808,8 +2693,14 @@ fn verify_macos_lifecycle_fields(
                 )));
             }
         }
-        MacosQueueJobIdentity::RequestId { queue_job_id, .. } => {
-            if message.job_id.trim().is_empty() || message.job_id.trim() != queue_job_id {
+        QueueJobIdentity::RequestId { queue_job_id, .. } => {
+            let Some(expected_qid) = queue_job_id.as_deref().filter(|s| !s.trim().is_empty())
+            else {
+                return Err(ScaleSetError::CorrelationMismatch(format!(
+                    "missing dispatched queue jobId for {event_label} verification"
+                )));
+            };
+            if message.job_id.trim().is_empty() || message.job_id.trim() != expected_qid {
                 return Err(ScaleSetError::CorrelationMismatch(format!(
                     "{event_label} jobId mismatch (messageType={event_label}, runnerRequestId={req_cat}, jobId={jid_cat})"
                 )));
@@ -3408,7 +3299,7 @@ mod tests {
             .expect("direct zero JobAssigned with valid UUID must succeed");
         assert_eq!(
             identity,
-            MacosQueueJobIdentity::DirectAssignedUuid(Uuid::parse_str(valid_uuid).unwrap())
+            QueueJobIdentity::DirectAssignedUuid(Uuid::parse_str(valid_uuid).unwrap())
         );
         assert_eq!(identity.positive_request_id(), None);
 

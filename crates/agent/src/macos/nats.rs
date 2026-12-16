@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use super::ai_forwarder;
 use super::app_sign;
+use super::polar_release;
 use super::scaleset;
 use super::vmpal;
 use super::wireguard::WireGuardManager;
@@ -755,6 +756,29 @@ fn dispatch_order_with(
             ctx.scaleset
                 .execute_order_action_with_cancel(&order_id, run_id, &mut owned, None)
         }
+        action::MACOS_POLAR_RELEASE => match macos_polar_host_state(ctx) {
+            Ok((host_state, run_as_uid)) => {
+                let runner = app_sign::SystemToolRunner {
+                    cancel: signing_controls.cancel.clone(),
+                };
+                let vmpal_host = vmpal::SystemHost::with_cancel(
+                    Some(run_as_uid),
+                    signing_controls.cancel.clone(),
+                );
+                match polar_release::run_with_controls(
+                    &host_state,
+                    Path::new(&ctx.state_dir),
+                    &runner,
+                    &vmpal_host,
+                    params,
+                    &signing_controls,
+                ) {
+                    Ok(output) => ActionResult::success(run_id, output),
+                    Err(err) => ActionResult::failure(run_id, err),
+                }
+            }
+            Err(err) => ActionResult::failure(run_id, err),
+        },
         other => ActionResult::failure(
             run_id,
             ActionError::coded(
@@ -792,6 +816,33 @@ fn macos_signing_host_state(ctx: &MacContext) -> Result<app_sign::HostState, Act
             }
         });
     app_sign::HostState::from_live_host(ctx.node.clone(), host::console_uid(), primary_user)
+}
+
+/// Snapshots and validates physical `nick` host identity, root effective uid, active console uid,
+/// and distinct non-root `primary_user` for `macos.polar_release`.
+fn macos_polar_host_state(
+    ctx: &MacContext,
+) -> Result<(polar_release::HostState, u32), ActionError> {
+    let primary_user = ctx
+        .primary_user
+        .as_deref()
+        .and_then(|name| host::resolve_unprivileged_user(name).ok())
+        .map(|user| {
+            let home = PathBuf::from(user.home());
+            app_sign::SigningUser {
+                name: user.name,
+                uid: user.uid,
+                gid: user.gid,
+                home,
+            }
+        });
+    let uid = primary_user.as_ref().map(|u| u.uid).unwrap_or(0);
+    let host_state = polar_release::HostState::from_live_host(
+        ctx.node.clone(),
+        host::console_uid(),
+        primary_user,
+    )?;
+    Ok((host_state, uid))
 }
 
 /// The uid VMPal commands run as: the `primary_user` under the root daemon, none in a developer's own run.
@@ -1086,6 +1137,18 @@ impl OrderHandler for MacOrderHandler {
                     ActionError::coded(
                         "ci.scaleset_interrupted",
                         "the agent stopped while the ci.scaleset_run ran; the one-use JIT configuration cannot be replayed",
+                    ),
+                ),
+                None,
+            );
+        }
+        if resuming && request.kind == action::MACOS_POLAR_RELEASE {
+            return (
+                ActionResult::failure(
+                    request.id,
+                    ActionError::coded(
+                        "operation.interrupted",
+                        "macos.polar_release never resumes an interrupted order; inspect state or send a fresh order with a new id",
                     ),
                 ),
                 None,

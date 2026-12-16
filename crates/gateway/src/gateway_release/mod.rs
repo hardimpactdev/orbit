@@ -6,6 +6,7 @@ pub(crate) mod automation;
 mod backup;
 mod install;
 pub(crate) mod macos_signing;
+pub(crate) mod polar;
 pub(crate) mod records;
 mod swap;
 
@@ -87,6 +88,10 @@ impl Settings {
 
     pub fn version(&self, id: &str) -> Result<Version> {
         install::read_version(&self.root, id)
+    }
+
+    pub(crate) fn database_path(&self) -> &std::path::Path {
+        &self.database
     }
 }
 

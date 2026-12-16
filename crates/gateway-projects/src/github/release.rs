@@ -1,6 +1,20 @@
 mod assets;
+pub mod chromium;
+pub mod polar;
+pub mod signing;
 
 pub use assets::{Binary, Download, Platform};
+pub use chromium::{
+    ChromiumDiscovery, ChromiumInspection, ChromiumPinFile, ChromiumPinPolicy,
+    ChromiumPublishError, ChromiumVerificationError, DownloadedUpstreamTarball,
+    ExistingChromiumRelease, PublishedChromiumAsset, UpstreamDownloadError,
+    VerifiedChromiumRelease,
+};
+pub use signing::{
+    ArtifactDownloadError, DownloadedArtifactZip, ProductContract, ProductDiscovery,
+    SigningInspection, SigningProduct, SigningSettledWatermarks, SigningVerificationError,
+    SigningWatermark, VerifiedCiSigningInput,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;

@@ -246,6 +246,50 @@ class PlannerTests(unittest.TestCase):
         conn.overlay = True
         self.assertNotEqual(first["plan_digest"], outputs(orbit, conn)["plan_digest"])
 
+    def test_conn_scripts_included_by_orbit_agent_trigger_agent_tests_macos_and_release(self):
+        agent_macos = self.workspace.root / "crates/agent/src/macos"
+        agent_macos.mkdir(parents=True)
+        (agent_macos / "embed.rs").write_text(
+            'const IOS: &[u8] = include_bytes!("../../../../conn/apps/ios/scripts/ios_release.py");\n'
+            'const MINI: &[u8] = include_bytes!("../../../../conn/apps/gpui/scripts/mini_sign_chromium_runtime.py");\n'
+            '#[cfg(test)]\nmod tests {\n'
+            '    const FIX: &str = include_str!("../../../../conn/apps/ios/scripts/test_fixture.json");\n'
+            '}\n'
+        )
+        panels = self.workspace.root / "conn/apps/gpui/panels"
+        panels.mkdir(parents=True)
+        (panels / "bundled-panels.txt").write_text("")
+        surfaces._ORBIT_INCLUDES.clear()
+        self.addCleanup(surfaces._ORBIT_INCLUDES.clear)
+
+        for path in ("conn/apps/ios/scripts/ios_release.py", "conn/apps/gpui/scripts/mini_sign_chromium_runtime.py"):
+            with self.subTest(path=path):
+                sel = surfaces.select({path}, self.workspace.root)
+                self.assertEqual(sel.orbit_paths, {path})
+                result = plan(self.workspace, None, sel.orbit_paths, bool(sel.full))
+                out = outputs(result, sel)
+                self.assertIn("orbit-agent", result.packages)
+                self.assertEqual(result.releases, ["orbit-agent"])
+                self.assertTrue(out["agent_changed"])
+                self.assertTrue(out["macos_agent"])
+                self.assertIn("orbit-agent", out["nats_packages"])
+                self.assertFalse(out["gateway_changed"])
+                selected = set(out["selected"].strip("[]").replace('"', "").split(","))
+                self.assertTrue({"rust", "nats", "macos-agent"} <= selected)
+
+        # Test-only include under #[cfg(test)] runs orbit-agent tests without releasing.
+        sel_test = surfaces.select({"conn/apps/ios/scripts/test_fixture.json"}, self.workspace.root)
+        self.assertEqual(sel_test.orbit_paths, {"conn/apps/ios/scripts/test_fixture.json"})
+        res_test = plan(self.workspace, None, sel_test.orbit_paths, bool(sel_test.full))
+        self.assertIn("orbit-agent", res_test.packages)
+        self.assertEqual(res_test.releases, [])
+
+        # Unembedded conn script leaves Orbit completely unaffected.
+        sel_other = surfaces.select({"conn/apps/ios/scripts/check_project.py"}, self.workspace.root)
+        self.assertEqual(sel_other.orbit_paths, set())
+        res_other = plan(self.workspace, None, sel_other.orbit_paths, bool(sel_other.full))
+        self.assertEqual((res_other.packages, res_other.releases), ([], []))
+
     def test_diff_reports_both_rename_paths_and_deletions(self):
         repo = self.root / "repo"
         repo.mkdir()

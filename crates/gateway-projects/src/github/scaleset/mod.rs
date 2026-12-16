@@ -26,10 +26,10 @@ use orbit_gateway_core::operations::JobError;
 use reqwest::Url;
 use zeroize::Zeroizing;
 
-pub use correlate::{ApprovedJob, VerifiedJob};
+pub use correlate::{ApprovedJob, QueueJobIdentity, VerifiedJob};
 pub use macos::{
-    MacosApprovedJob, MacosAssignmentConfig, MacosAssignmentOutcome, MacosQueueJobIdentity,
-    MacosScaleSetHub, reconcile_quarantined_macos_on_startup, reconcile_quarantined_macos_state,
+    MacosApprovedJob, MacosAssignmentConfig, MacosAssignmentOutcome, MacosScaleSetHub,
+    reconcile_quarantined_macos_on_startup, reconcile_quarantined_macos_state,
     resume_interrupted_macos_assignment, run_macos_assignment,
 };
 pub use orchestrator::{ProofConfig, ProofOutcome, resume_interrupted_proof, run_proof};

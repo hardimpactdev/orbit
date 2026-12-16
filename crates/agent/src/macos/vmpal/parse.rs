@@ -14,6 +14,27 @@ use super::names::orbit_clone_instance;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct VmEntry {
     pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) state: Option<String>,
+}
+
+impl VmEntry {
+    /// Whether `vmpal list --json` reported this VM as stopped.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.state
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("stopped"))
+    }
+
+    /// Whether `vmpal list --json` reported this VM as actively running or transitioning into/out of running.
+    pub(crate) fn is_running(&self) -> bool {
+        self.state.as_deref().is_some_and(|s| {
+            s.eq_ignore_ascii_case("running")
+                || s.eq_ignore_ascii_case("starting")
+                || s.eq_ignore_ascii_case("pausing")
+                || s.eq_ignore_ascii_case("resuming")
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -159,7 +180,10 @@ mod tests {
 
     #[test]
     fn orphans_are_only_orbit_clones_missing_from_the_inventory() {
-        let vm = |name: &str| VmEntry { name: name.into() };
+        let vm = |name: &str| VmEntry {
+            name: name.into(),
+            state: None,
+        };
         let listed = [
             vm("mac-base"),
             vm("mac-vm"),

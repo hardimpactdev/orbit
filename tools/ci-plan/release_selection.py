@@ -113,6 +113,8 @@ RELEASE_WORKFLOWS = {
     ".github/workflows/ci.yml": {
         "release-binaries": (HUB, TECHNICIAN_LINUX), "release-agent-darwin": (TECHNICIAN_DARWIN,)},
     ".github/workflows/conn-server-release.yml": {"linux": (STATION_LINUX,), "macos": (STATION_DARWIN,)},
+    ".github/workflows/apple-signing-inputs.yml": {
+        "build-station": (STATION_DARWIN,), "build-commander": (COMMANDER_MACOS,)},
 }
 # The exporter that writes docs/openapi.json: in no product's Cargo graph.
 EXPORTER = "contracts/gateway-openapi/"
@@ -127,6 +129,8 @@ CONN_NONE = (
     (("conn/docs/**",), "Conn's docs site"),
     (("conn/tools/panel-starter/**",), "panel template tool, not shipped"),
     ((f"{SERVER}/tools/**",), "Conn Server development, check or release-verification tool"),
+    ((f"{GPUI}/scripts/chromium-pin.json",),
+     "independent Chromium runtime pin (separate GitHub release asset; not packed into Conn GPUI.app)"),
     ((f"{GPUI}/scripts/**",), "Conn Desktop development script, not run by bundle-app.sh"),
     ((f"{GPUI}/lints/**", f"{SERVER}/lints/**"), "lint configuration"),
     ((f"{GPUI}/references.pin",), "reference checkout pin, read by sync-refs.sh only"),
@@ -791,7 +795,7 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
     unknown = set(selection.unknown)
     older = Base(root, base) if base else None
     try:
-        orbit = _orbit(root, paths, result, current, base, unknown)
+        orbit = _orbit(root, sorted(selection.orbit_paths), result, current, base, unknown)
         _conn(root, paths, result, graph, older, generated_unchanged, unknown)
     finally:
         if older is not None:
@@ -869,7 +873,7 @@ def _orbit(root, paths, result, current, base, unknown):
     survives without core.yaml."""
     workspace = plan.metadata(root)
     folders = sorted(workspace.paths.values(), key=len, reverse=True)
-    orbit_paths = [p for p in paths if not surfaces.under(p, "conn")]
+    orbit_paths = list(paths)
     attributed = defaultdict(set)
     releases = set()
     per_path = len(orbit_paths) <= PER_PATH_LIMIT

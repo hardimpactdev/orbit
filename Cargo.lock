@@ -3225,6 +3225,7 @@ dependencies = [
  "base64 0.23.1",
  "boringtun",
  "chrono",
+ "flate2",
  "futures",
  "hmac 0.12.1",
  "http-body-util",
@@ -3259,6 +3260,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -3755,6 +3757,7 @@ dependencies = [
  "uuid",
  "x509-parser",
  "zeroize",
+ "zip",
 ]
 
 [[package]]

@@ -1,5 +1,7 @@
 //! The real [`Host`]: runs the bundled `vmpal` CLI with bounded time and output.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use super::cli::{VmpalCommand, argv};
@@ -15,14 +17,22 @@ const COPY_IN_TIMEOUT: Duration = Duration::from_secs(60);
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
 /// Runs `vmpal` as `run_as` (the `primary_user`'s uid under the root daemon) or as this user.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct SystemHost {
     run_as: Option<u32>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl SystemHost {
     pub(crate) fn new(run_as: Option<u32>) -> Self {
-        Self { run_as }
+        Self {
+            run_as,
+            cancel: None,
+        }
+    }
+
+    pub(crate) fn with_cancel(run_as: Option<u32>, cancel: Option<Arc<AtomicBool>>) -> Self {
+        Self { run_as, cancel }
     }
 }
 
@@ -86,6 +96,9 @@ impl Host for SystemHost {
             .ok_or("empty vmpal command")?;
         run.output_limit(OUTPUT_LIMIT)
             .on_overflow(orbit_command::Overflow::Truncate);
+        if let Some(cancel) = &self.cancel {
+            run.cancel_on(Arc::clone(cancel));
+        }
         match run.run() {
             Ok(out) => Ok(CmdOutput {
                 success: out.success(),
@@ -93,6 +106,7 @@ impl Host for SystemHost {
                 stdout: out.stdout_lossy(),
                 stderr: out.stderr_lossy(),
             }),
+            Err(orbit_command::Error::Cancelled(_)) => Err("cancelled".into()),
             Err(orbit_command::Error::TimedOut(_)) => Err("timed out".into()),
             Err(e) => Err(e.to_string()),
         }

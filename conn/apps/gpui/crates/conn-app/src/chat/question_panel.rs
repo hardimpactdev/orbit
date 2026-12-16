@@ -199,6 +199,13 @@ impl ChatView {
         }
     }
 
+    /// The question card's request entry and questions, for the automation hook.
+    #[cfg(feature = "automation")]
+    pub(crate) fn shown_question(&self) -> Option<(String, Vec<UserInputQuestion>)> {
+        self.pending_question()
+            .map(|(id, questions, _)| (id, questions))
+    }
+
     fn pending_question(&self) -> Option<(String, Vec<UserInputQuestion>, bool)> {
         let id = self.pending_question_id.as_deref()?;
         self.cache.rows().iter().find_map(|row| match &row.entry {

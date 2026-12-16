@@ -230,7 +230,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_every_check_job_runs_exactly_when_selected(self):
         self.assertEqual(set(self.jobs) - {"plan", "required", gate.VERDICT_JOB},
-                         set(surfaces.CHECK_JOBS) | set(gate.RELEASE_JOBS))
+                         set(surfaces.CHECK_JOBS) | set(gate.RELEASE_JOBS) | set(gate.APPLE_SIGNING_JOBS))
         for job in surfaces.CHECK_JOBS:
             with self.subTest(job):
                 condition = self.jobs[job]["if"]
@@ -409,7 +409,7 @@ class WorkflowTests(unittest.TestCase):
         # conn-ios-checks.yml apple).
         self.assertIsNone(HOSTED_RUNNER_RE.fullmatch("orbit-mini-vm"))
         for path in WORKFLOWS.glob("*.yml"):
-            if path.name not in {"ci.yml", "conn-gpui-checks.yml", "conn-server-checks.yml",
+            if path.name not in {"ci.yml", "apple-signing-inputs.yml", "conn-gpui-checks.yml", "conn-server-checks.yml",
                                  "conn-server-ci.yml", "conn-checks.yml", "conn-ios-checks.yml", "macos-ipc.yml"}:
                 continue
             text = path.read_text()
@@ -442,6 +442,7 @@ class WorkflowTests(unittest.TestCase):
             ("ci.yml", "publish"),
             ("macos-ipc.yml", "swift"),
             ("conn-gpui-checks.yml", "core"),
+            ("conn-gpui-checks.yml", "scripts"),
             ("conn-gpui-checks.yml", "checks"),
             ("conn-ios-checks.yml", "bindings"),
             ("conn-ios-checks.yml", "checks"),
@@ -1637,7 +1638,8 @@ class WorkflowTests(unittest.TestCase):
                             key, prefix = step["with"]["key"], step["with"]["restore-keys"]
                             self.assertRegex(key, r"-(macos|ios)27-")
                             self.assertTrue(key.startswith(prefix), (key, prefix))
-        self.assertEqual(apple, ["ci.yml macos-agent", "ci.yml release-agent-darwin", "conn-gpui-checks.yml macos",
+        self.assertEqual(apple, ["apple-signing-inputs.yml build-station", "apple-signing-inputs.yml build-commander",
+                                 "ci.yml macos-agent", "ci.yml release-agent-darwin", "conn-gpui-checks.yml macos",
                                  "conn-ios-checks.yml apple", "conn-server-release.yml macos",
                                  "conn-server-release.yml verify-signed", "macos-ipc.yml swift"])
         self.assertEqual(yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"],
@@ -1717,8 +1719,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(text.count("actions/checkout@"), 2)
 
     def test_conn_workflows_read_conn_paths(self):
-        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml", "conn-checks.yml",
-                     "conn-ios-checks.yml"):
+        for name in ("apple-signing-inputs.yml", "conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml",
+                     "conn-checks.yml", "conn-ios-checks.yml"):
             text = (WORKFLOWS / name).read_text()
             with self.subTest(name):
                 for folder in re.findall(r"(?:working-directory|manifest-path):\s*(\S+)", text):
@@ -1740,8 +1742,8 @@ class WorkflowTests(unittest.TestCase):
         # directory upward, not from --manifest-path. A Conn cargo call at the repository root
         # loses conn/.cargo/config.toml (LIBSQLITE3_FLAGS=-DSQLITE_WITHOUT_ZONEMALLOC, which
         # sqlite_across_cef needs) and builds with Orbit's toolchain.
-        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml", "conn-checks.yml",
-                     "conn-ios-checks.yml"):
+        for name in ("apple-signing-inputs.yml", "conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml",
+                     "conn-checks.yml", "conn-ios-checks.yml"):
             document = load(name)
             top = document.get("defaults", {}).get("run", {}).get("working-directory")
             for job_name, job in document["jobs"].items():
@@ -1850,8 +1852,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_toolchain_pins_match_check_sh(self):
         pin = re.search(r'channel = "([^"]+)"', (ROOT / "conn/apps/server/rust-toolchain.toml").read_text())[1]
-        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml", "conn-checks.yml",
-                     "conn-ios-checks.yml"):
+        for name in ("apple-signing-inputs.yml", "conn-server-checks.yml", "conn-server-ci.yml", "conn-gpui-checks.yml",
+                     "conn-checks.yml", "conn-ios-checks.yml"):
             with self.subTest(name):
                 self.assertEqual(load(name)["env"]["RUST_TOOLCHAIN"], pin)
         core = re.search(r'channel = "([^"]+)"', (ROOT / "conn/rust-toolchain.toml").read_text())[1]
@@ -1860,6 +1862,1006 @@ class WorkflowTests(unittest.TestCase):
         check = (ROOT / "conn/apps/server/tools/check.sh").read_text()
         self.assertIn('"$root"/.github/workflows/conn-server-{ci,checks,release}.yml', check)
         self.assertFalse((ROOT / "conn/.github/workflows").exists())
+
+    def test_apple_signing_inputs_workflow_contract_and_guards(self):
+        """apple-signing-inputs.yml is workflow_call-only, called solely by ci.yml on green
+        hardimpactdev/orbit main pushes after verdict, uses minimal per-job permissions with no
+        checkout on attest/verify, never writes to release-* or builds-main, never uses secrets
+        or self-hosted runners, and matches the Hub integration contract verbatim."""
+        import apple_signing_plan as asp
+        import release_selection as rs
+
+        wf = load("apple-signing-inputs.yml")
+        text = (WORKFLOWS / "apple-signing-inputs.yml").read_text()
+        self.assertEqual(set(wf["on"]), {"workflow_call"})
+        self.assertEqual(wf["permissions"], {})
+        self.assertIsNone(re.search(r"\$\{\{[^}]*secrets\.", text))
+        self.assertNotIn("overwrite: true", text)
+        self.assertIn(".github/workflows/apple-signing-inputs.yml", github.TRUSTED)
+        self.assertIn(".github/workflows/apple-signing-inputs.yml", surfaces.TRUSTED_PREFIXES)
+
+        # Caller wiring in ci.yml.
+        caller = self.jobs["apple-signing-inputs"]
+        self.assertEqual(caller["name"], asp.CALLER_JOB_NAME)
+        self.assertEqual(caller["uses"], "./.github/workflows/apple-signing-inputs.yml")
+        self.assertNotIn("secrets", caller)
+        self.assertEqual(set(caller["needs"]), {"plan", "verdict", "release-agent-darwin"})
+        self.assertIn("apple-signing-inputs", self.jobs["required"]["needs"])
+        self.assertNotIn("apple-signing-inputs", self.jobs["verdict"]["needs"])
+        declared = wf["on"]["workflow_call"]["inputs"]
+        self.assertEqual(set(caller["with"]) - set(declared), set())
+
+        # Every action uses a full 40-char commit SHA pin.
+        for job_name, job in wf["jobs"].items():
+            for step in job["steps"]:
+                uses = step.get("uses")
+                if uses:
+                    self.assertRegex(uses, r"^[^@]+@[0-9a-f]{40}$", (job_name, uses))
+
+        # Exact job names, runner isolation, permissions, no-checkout attest/verify, and artifact names.
+        jobs = wf["jobs"]
+        self.assertEqual(
+            set(jobs),
+            {
+                "build-station", "attest-station", "verify-station",
+                "attest-technician", "verify-technician",
+                "build-commander", "attest-commander", "verify-commander",
+            },
+        )
+        for job_name, job in jobs.items():
+            if job_name.startswith("build-"):
+                self.assertEqual(job["runs-on"], "xcode-27", job_name)
+                self.assertEqual(job["permissions"], {"contents": "read"}, job_name)
+            elif job_name.startswith("attest-"):
+                self.assertEqual(job["runs-on"], "ubuntu-24.04", job_name)
+                self.assertEqual(job["permissions"], {"id-token": "write", "attestations": "write"}, job_name)
+                self.assertFalse(any(str(s.get("uses", "")).startswith("actions/checkout@") for s in job["steps"]), job_name)
+            elif job_name.startswith("verify-"):
+                self.assertEqual(job["runs-on"], "ubuntu-24.04", job_name)
+                self.assertEqual(job["permissions"], {"attestations": "read", "actions": "read"}, job_name)
+                self.assertFalse(any(str(s.get("uses", "")).startswith("actions/checkout@") for s in job["steps"]), job_name)
+            # No job in apple-signing-inputs ever uploads a release-* artifact.
+            for step in job["steps"]:
+                if str(step.get("uses", "")).startswith("actions/upload-artifact@"):
+                    art_name = step["with"]["name"]
+                    self.assertFalse(art_name.startswith("release-"), (job_name, art_name))
+                    if job_name.startswith("verify-"):
+                        self.assertIn("${{ github.run_id }}-${{ github.run_attempt }}", art_name)
+                        self.assertTrue(art_name.startswith("apple-signing-verified-"), (job_name, art_name))
+                    else:
+                        self.assertTrue(art_name.startswith("apple-signing-stage-"), (job_name, art_name))
+
+        # Exact contract alignment with apple_signing_plan.TARGETS.
+        prefix = f"{asp.CALLER_JOB_NAME} / "
+        for target, (build_key, attest_key, verify_key) in (
+            (rs.STATION_DARWIN, ("build-station", "attest-station", "verify-station")),
+            (rs.TECHNICIAN_DARWIN, (None, "attest-technician", "verify-technician")),
+            (rs.COMMANDER_MACOS, ("build-commander", "attest-commander", "verify-commander")),
+        ):
+            spec = asp.TARGETS[target]
+            if build_key:
+                self.assertEqual(prefix + jobs[build_key]["name"], spec["build_job"])
+            else:
+                self.assertEqual(self.jobs["release-agent-darwin"]["name"], spec["build_job"])
+            self.assertEqual(prefix + jobs[attest_key]["name"], spec["attest_job"])
+            self.assertEqual(prefix + jobs[verify_key]["name"], spec["verify_job"])
+            verify_step_names = [s.get("name") for s in jobs[verify_key]["steps"]]
+            for expected_step in spec["verify_steps"]:
+                self.assertIn(expected_step, verify_step_names, (target, expected_step))
+            upload_step = next(
+                s for s in jobs[verify_key]["steps"]
+                if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+            )
+            self.assertEqual(
+                upload_step["with"]["name"],
+                f"{spec['verified_artifact_prefix']}-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}",
+            )
+
+        # Every job's `if:` refuses PRs, merge groups, dispatches, tags, non-main branches, and forks.
+        for job_name, job in jobs.items():
+            target_flag = "station" if "station" in job_name else ("technician" if "technician" in job_name else "commander")
+            good = {
+                "github.event_name": "push",
+                "github.ref": "refs/heads/main",
+                "github.repository": "hardimpactdev/orbit",
+                f"inputs.{target_flag}": True,
+            }
+            self.assertTrue(bool(eval_github_expression(job["if"], good)), job_name)
+            for label, override in (
+                ("flag false", {f"inputs.{target_flag}": False}),
+                ("PR", {"github.event_name": "pull_request"}),
+                ("merge_group", {"github.event_name": "merge_group", "github.ref": "refs/heads/gh-readonly-queue/main/pr-1"}),
+                ("workflow_dispatch", {"github.event_name": "workflow_dispatch"}),
+                ("feature branch", {"github.ref": "refs/heads/feature"}),
+                ("tag push", {"github.ref": "refs/tags/conn-server-v0.7.7"}),
+                ("fork repo", {"github.repository": "fork/orbit"}),
+            ):
+                self.assertFalse(bool(eval_github_expression(job["if"], good | override)), (job_name, label))
+
+        # Existing Conn Server publication gate stays off.
+        release_lib = (ROOT / "conn/apps/server/tools/release/release-lib.mjs").read_text()
+        self.assertIn("export const PUBLISH_APPROVED = false;", release_lib)
+
+    def test_polar_authorization_marker_in_required_checks(self):
+        """Polar (commander-ios-arm64) gets only a conditional positive marker step in Required
+        checks after Verify every stage, gated on green checks + canonical main push +
+        apple_deliver_polar == 'true', with no new iOS workflow and no iOS signing on CI."""
+        import apple_signing_plan as asp
+
+        # Plan output and non-main fallback emit apple_deliver_polar.
+        self.assertEqual(
+            self.jobs["plan"]["outputs"]["apple_deliver_polar"],
+            "${{ steps.apple_signing_plan.outputs.apple_deliver_polar }}",
+        )
+        plan_step = next(s for s in self.jobs["plan"]["steps"] if s.get("id") == "apple_signing_plan")
+        self.assertIn("apple_deliver_polar=false", plan_step["run"])
+
+        # Positive marker step in Required checks strictly after Verify every stage.
+        required = self.jobs["required"]
+        self.assertEqual(required["name"], asp.POLAR_AUTHORIZE_JOB_NAME)
+        step_names = [s.get("name") for s in required["steps"]]
+        self.assertIn("Verify every stage", step_names)
+        self.assertIn(asp.POLAR_AUTHORIZE_STEP_NAME, step_names)
+        self.assertGreater(
+            step_names.index(asp.POLAR_AUTHORIZE_STEP_NAME),
+            step_names.index("Verify every stage"),
+        )
+        marker = next(s for s in required["steps"] if s.get("name") == asp.POLAR_AUTHORIZE_STEP_NAME)
+        cond = marker["if"]
+        self.assertIn("success()", cond)
+        self.assertNotIn("always()", cond)
+        # No signing, upload, or network action in the marker step.
+        self.assertNotIn("uses", marker)
+        for forbidden in ("codesign", "xcrun", "xcodebuild", "gh ", "curl"):
+            self.assertNotIn(forbidden, marker["run"])
+
+        # Evaluate marker `if:` expression (including explicit success() state for Verify every stage).
+        def eval_marker(ctx, prior_steps_ok=True):
+            expr = cond.replace("success()", "('1' == '1')" if prior_steps_ok else "('1' == '0')")
+            return bool(eval_github_expression(expr, ctx))
+
+        good = {
+            "github.event_name": "push",
+            "github.ref": "refs/heads/main",
+            "github.repository": "hardimpactdev/orbit",
+            "github.run_attempt": "2",
+            "needs.plan.result": "success",
+            "needs.verdict.result": "success",
+            "needs.plan.outputs.run_attempt": "2",
+            "needs.verdict.outputs.run_attempt": "2",
+            "needs.plan.outputs.apple_deliver_polar": "true",
+        }
+        self.assertTrue(eval_marker(good, prior_steps_ok=True))
+        for label, prior_ok, override in (
+            ("Verify every stage failed", False, {}),
+            ("partial rerun plan from attempt 1", True, {"needs.plan.outputs.run_attempt": "1"}),
+            ("partial rerun verdict from attempt 1", True, {"needs.verdict.outputs.run_attempt": "1"}),
+            ("apple_deliver_polar false", True, {"needs.plan.outputs.apple_deliver_polar": "false"}),
+            ("apple_deliver_polar empty", True, {"needs.plan.outputs.apple_deliver_polar": ""}),
+            ("plan failed", True, {"needs.plan.result": "failure"}),
+            ("verdict failed", True, {"needs.verdict.result": "failure"}),
+            ("PR", True, {"github.event_name": "pull_request"}),
+            ("merge_group", True, {"github.event_name": "merge_group", "github.ref": "refs/heads/gh-readonly-queue/main/pr-1"}),
+            ("workflow_dispatch", True, {"github.event_name": "workflow_dispatch"}),
+            ("feature branch", True, {"github.ref": "refs/heads/feature"}),
+            ("tag push", True, {"github.ref": "refs/tags/conn-server-v0.7.7"}),
+            ("fork repo", True, {"github.repository": "fork/orbit"}),
+        ):
+            with self.subTest(label):
+                self.assertFalse(eval_marker(good | override, prior_steps_ok=prior_ok), label)
+
+        # No new iOS workflow added and apple_deliver_polar does not trigger apple-signing-inputs.
+        self.assertEqual(
+            sorted(p.name for p in WORKFLOWS.glob("*ios*.yml")),
+            ["conn-ios-checks.yml"],
+        )
+        self.assertNotIn("apple_deliver_polar", self.jobs["apple-signing-inputs"]["if"])
+
+    def test_chromium_runtime_authorization_marker_in_required_checks(self):
+        """Pinned Chromium runtime gets only a conditional positive marker step named
+        'Authorize pinned Chromium runtime' in Required checks strictly after Verify every stage,
+        parallel to Polar, driven solely by exact CEF pin changes in chromium-pin.json on green
+        canonical protected main pushes, with no per-build Chromium signing/upload."""
+        import apple_signing_plan as asp
+
+        self.assertEqual(
+            self.jobs["plan"]["outputs"]["apple_deliver_chromium"],
+            "${{ steps.apple_signing_plan.outputs.apple_deliver_chromium }}",
+        )
+        plan_step = next(s for s in self.jobs["plan"]["steps"] if s.get("id") == "apple_signing_plan")
+        self.assertIn("apple_deliver_chromium=false", plan_step["run"])
+
+        required = self.jobs["required"]
+        self.assertEqual(required["name"], asp.CHROMIUM_AUTHORIZE_JOB_NAME)
+        step_names = [s.get("name") for s in required["steps"]]
+        self.assertIn("Verify every stage", step_names)
+        self.assertIn(asp.CHROMIUM_AUTHORIZE_STEP_NAME, step_names)
+        self.assertGreater(
+            step_names.index(asp.CHROMIUM_AUTHORIZE_STEP_NAME),
+            step_names.index("Verify every stage"),
+        )
+        verify_env = next(s for s in required["steps"] if s.get("name") == "Verify every stage")["env"]
+        self.assertEqual(
+            verify_env["APPLE_DELIVER_CHROMIUM"],
+            "${{ needs.plan.outputs.apple_deliver_chromium }}",
+        )
+        marker = next(s for s in required["steps"] if s.get("name") == asp.CHROMIUM_AUTHORIZE_STEP_NAME)
+        cond = marker["if"]
+        self.assertIn("success()", cond)
+        self.assertNotIn("always()", cond)
+        self.assertNotIn("uses", marker)
+        for forbidden in ("codesign", "xcrun", "xcodebuild", "gh ", "curl", "builds-main"):
+            self.assertNotIn(forbidden, marker["run"])
+
+        def eval_marker(ctx, prior_steps_ok=True):
+            expr = cond.replace("success()", "('1' == '1')" if prior_steps_ok else "('1' == '0')")
+            return bool(eval_github_expression(expr, ctx))
+
+        good = {
+            "github.event_name": "push",
+            "github.ref": "refs/heads/main",
+            "github.repository": "hardimpactdev/orbit",
+            "github.run_attempt": "2",
+            "needs.plan.result": "success",
+            "needs.verdict.result": "success",
+            "needs.plan.outputs.run_attempt": "2",
+            "needs.verdict.outputs.run_attempt": "2",
+            "needs.plan.outputs.apple_deliver_chromium": "true",
+        }
+        self.assertTrue(eval_marker(good, prior_steps_ok=True))
+        for label, prior_ok, override in (
+            ("Verify every stage failed", False, {}),
+            ("partial rerun plan from attempt 1", True, {"needs.plan.outputs.run_attempt": "1"}),
+            ("partial rerun verdict from attempt 1", True, {"needs.verdict.outputs.run_attempt": "1"}),
+            ("apple_deliver_chromium false", True, {"needs.plan.outputs.apple_deliver_chromium": "false"}),
+            ("apple_deliver_chromium empty", True, {"needs.plan.outputs.apple_deliver_chromium": ""}),
+            ("plan failed", True, {"needs.plan.result": "failure"}),
+            ("verdict failed", True, {"needs.verdict.result": "failure"}),
+            ("PR", True, {"github.event_name": "pull_request"}),
+            ("merge_group", True, {"github.event_name": "merge_group", "github.ref": "refs/heads/gh-readonly-queue/main/pr-1"}),
+            ("workflow_dispatch", True, {"github.event_name": "workflow_dispatch"}),
+            ("feature branch", True, {"github.ref": "refs/heads/feature"}),
+            ("tag push", True, {"github.ref": "refs/tags/cef-156.0.26-g8ea0c73"}),
+            ("fork repo", True, {"github.repository": "fork/orbit"}),
+        ):
+            with self.subTest(label):
+                self.assertFalse(eval_marker(good | override, prior_steps_ok=prior_ok), label)
+
+        self.assertNotIn("apple_deliver_chromium", self.jobs["apple-signing-inputs"]["if"])
+        self.assertNotIn("apple_deliver_chromium", self.jobs["publish"]["if"])
+
+    def test_gpui_ci_runs_chromium_python_suites_and_bundle_app_offline_without_official_flag(self):
+        """GPUI CI runs both Chromium Python test suites and test-bundle-app.sh offline on Linux
+        whenever GPUI scripts or GPUI macOS checks run, and never sets CONN_WEB_OFFICIAL_RELEASE
+        (which is restricted to official unsigned release builds in apple-signing-inputs.yml and
+        bundle-app.sh --unsigned-release)."""
+        gpui_wf = load("conn-gpui-checks.yml")
+        gpui_text = (WORKFLOWS / "conn-gpui-checks.yml").read_text()
+        self.assertNotIn("CONN_WEB_OFFICIAL_RELEASE", gpui_text)
+        self.assertIn("scripts", gpui_wf["on"]["workflow_call"]["inputs"])
+        self.assertEqual(
+            self.jobs["plan"]["outputs"]["conn_gpui_scripts"],
+            "${{ steps.plan.outputs.conn_gpui_scripts }}",
+        )
+        self.assertEqual(
+            self.jobs["conn-gpui"]["with"]["scripts"],
+            "${{ needs.plan.outputs.conn_gpui_scripts == 'true' }}",
+        )
+
+        scripts_job = gpui_wf["jobs"]["scripts"]
+        self.assertEqual(scripts_job["runs-on"], "ubuntu-24.04")
+        self.assertEqual(
+            scripts_job["if"],
+            "github.event_name == 'workflow_dispatch' || inputs.scripts || inputs.macos",
+        )
+        steps = {s.get("name"): s for s in scripts_job["steps"]}
+        self.assertIn("Chromium runtime and Mini signing script tests", steps)
+        py_run = steps["Chromium runtime and Mini signing script tests"]["run"]
+        self.assertIn("python3 -I -m unittest discover -s conn/apps/gpui/scripts -p 'test_chromium_runtime.py'", py_run)
+        self.assertIn("python3 -I -m unittest discover -s conn/apps/gpui/scripts -p 'test_mini_sign_chromium_runtime.py'", py_run)
+        self.assertIn("Bundle assembly script tests", steps)
+        self.assertIn("conn/apps/gpui/scripts/test-bundle-app.sh", steps["Bundle assembly script tests"]["run"])
+        self.assertIn("scripts", gpui_wf["jobs"]["checks"]["needs"])
+        checks_env = gpui_wf["jobs"]["checks"]["steps"][0]["env"]
+        self.assertEqual(checks_env["SCRIPTS"], "${{ needs.scripts.result }}")
+        self.assertEqual(
+            checks_env["WANT_SCRIPTS"],
+            "${{ github.event_name == 'workflow_dispatch' || inputs.scripts || inputs.macos }}",
+        )
+
+        # Official unsigned release build in apple-signing-inputs.yml sets CONN_WEB_OFFICIAL_RELEASE=1.
+        asi_wf = load("apple-signing-inputs.yml")
+        build_step = next(
+            s for s in asi_wf["jobs"]["build-commander"]["steps"]
+            if s.get("name") == "Build release conn-app"
+        )
+        self.assertEqual((build_step.get("env") or {}).get("CONN_WEB_OFFICIAL_RELEASE"), "1")
+
+    def test_rerun_same_attempt_guards_and_full_rerun_artifact_immutability(self):
+        """Partial reruns fail closed with explicit actionable output ('Re-run all jobs') across
+        publish, attest-*, and verify-*, while full reruns succeed cleanly using immutable
+        per-attempt release-* and apple-signing-* artifact names without changing publication semantics."""
+        import hashlib
+        import io
+        import json
+        import tarfile
+        from unittest import mock
+
+        wf = load("apple-signing-inputs.yml")
+
+        # 1. Immutable per-attempt release-* artifact names avoid 409 Conflict on full rerun
+        #    without ever using overwrite: true, and publish downloads only the current attempt.
+        bin_upload = next(
+            s for s in self.jobs["release-binaries"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        )
+        darwin_upload = next(
+            s for s in self.jobs["release-agent-darwin"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        )
+        pub_download = next(
+            s for s in self.jobs["publish"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/download-artifact@")
+        )
+        self.assertEqual(bin_upload["with"]["name"], "release-${{ matrix.binary }}-attempt-${{ github.run_attempt }}")
+        self.assertNotIn("overwrite", bin_upload["with"])
+        self.assertEqual(darwin_upload["with"]["name"], "release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}")
+        self.assertNotIn("overwrite", darwin_upload["with"])
+        self.assertEqual(pub_download["with"]["pattern"], "release-*-attempt-${{ github.run_attempt }}")
+
+        for job_key in ("attest-technician", "verify-technician"):
+            dl = next(
+                s for s in wf["jobs"][job_key]["steps"]
+                if str(s.get("uses", "")).startswith("actions/download-artifact@")
+            )
+            self.assertEqual(dl["with"]["name"], "release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}", job_key)
+
+        # Reusable workflow exports per-target attempts and accepts technician_build_attempt.
+        self.assertIn("technician_build_attempt", wf["on"]["workflow_call"]["inputs"])
+        self.assertEqual(
+            self.jobs["apple-signing-inputs"]["with"]["technician_build_attempt"],
+            "${{ needs.release-agent-darwin.outputs.run_attempt || '' }}",
+        )
+        self.assertEqual(
+            set(wf["on"]["workflow_call"]["outputs"]),
+            {"station_attempt", "technician_attempt", "commander_attempt"},
+        )
+
+        # 2. Execute the real "Require same run attempt" step scripts across publish, attest-*, verify-*.
+        pub_guard = next(
+            s["run"] for s in self.jobs["publish"]["steps"]
+            if s.get("name") == "Require same run attempt for release artifacts"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            base_env = {"PATH": "/usr/bin:/bin", "GITHUB_STEP_SUMMARY": str(summary)}
+            # Full rerun attempt 2 passes (gateway-only and agent).
+            for env_extra in (
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
+            ):
+                p = subprocess.run(["bash", "-c", pub_guard], env=base_env | env_extra, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, (env_extra, p.stdout, p.stderr))
+            # Partial rerun fails closed with actionable message.
+            for env_extra in (
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "1", "DARWIN_ATTEMPT": "", "AGENT_CHANGED": "false"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "2", "DARWIN_ATTEMPT": "1", "AGENT_CHANGED": "true"},
+                {"GITHUB_RUN_ATTEMPT": "2", "BINARIES_ATTEMPT": "", "DARWIN_ATTEMPT": "2", "AGENT_CHANGED": "true"},
+            ):
+                summary.write_text("")
+                p = subprocess.run(["bash", "-c", pub_guard], env=base_env | env_extra, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 1, env_extra)
+                self.assertIn("::error::", p.stdout)
+                self.assertIn("Re-run all jobs", p.stdout)
+                self.assertIn("Partial Workflow Rerun Refused", summary.read_text())
+
+        for job_key in (
+            "attest-station", "verify-station",
+            "attest-technician", "verify-technician",
+            "attest-commander", "verify-commander",
+        ):
+            steps = wf["jobs"][job_key]["steps"]
+            self.assertEqual(steps[0]["name"], "Require same run attempt", job_key)
+            guard = steps[0]["run"]
+            is_verify = job_key.startswith("verify-")
+            with tempfile.TemporaryDirectory() as tmp:
+                gh_out = Path(tmp) / "out"
+                summary = Path(tmp) / "summary.md"
+                base_env = {
+                    "PATH": "/usr/bin:/bin",
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                }
+                # Same attempt (1 or full rerun 2) succeeds and records run_attempt.
+                for attempt in ("1", "2"):
+                    gh_out.write_text("")
+                    env = base_env | {"GITHUB_RUN_ATTEMPT": attempt, "BUILD_ATTEMPT": attempt}
+                    if is_verify:
+                        env["ATTEST_ATTEMPT"] = attempt
+                    p = subprocess.run(["bash", "-c", guard], env=env, capture_output=True, text=True)
+                    self.assertEqual(p.returncode, 0, (job_key, attempt, p.stdout, p.stderr))
+                    self.assertIn(f"run_attempt={attempt}", gh_out.read_text())
+                # Partial rerun (prior build or prior attest or missing) fails closed with actionable guidance.
+                bad_cases = [{"GITHUB_RUN_ATTEMPT": "2", "BUILD_ATTEMPT": "1"}]
+                if is_verify:
+                    bad_cases[0]["ATTEST_ATTEMPT"] = "2"
+                    bad_cases.append({"GITHUB_RUN_ATTEMPT": "2", "BUILD_ATTEMPT": "2", "ATTEST_ATTEMPT": "1"})
+                    bad_cases.append({"GITHUB_RUN_ATTEMPT": "2", "BUILD_ATTEMPT": "1", "ATTEST_ATTEMPT": "1"})
+                for bad_env in bad_cases:
+                    summary.write_text("")
+                    p = subprocess.run(["bash", "-c", guard], env=base_env | bad_env, capture_output=True, text=True)
+                    self.assertEqual(p.returncode, 1, (job_key, bad_env))
+                    self.assertIn("::error::", p.stdout)
+                    self.assertIn("Re-run all jobs", p.stdout)
+                    self.assertIn("Partial Workflow Rerun Refused", summary.read_text())
+
+        # 3. Verify full rerun publishing succeeds cleanly with immutable per-attempt directories
+        #    and already-published builds-main assets (preserving existing publication semantics).
+        sha = "c" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            assets_dir = Path(tmp) / "assets"
+            # Attempt 2 download pattern `release-*-attempt-2` yields only attempt-2 folders.
+            linux_dir = assets_dir / "release-orbit-agent-attempt-2"
+            darwin_dir = assets_dir / "release-orbit-agent-darwin-arm64-attempt-2"
+            linux_dir.mkdir(parents=True)
+            darwin_dir.mkdir(parents=True)
+
+            def make_ustar_gz(payload):
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
+                    info = tarfile.TarInfo("orbit-agent")
+                    info.size = len(payload)
+                    tf.addfile(info, io.BytesIO(payload))
+                return buf.getvalue()
+
+            linux_name = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
+            darwin_name = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+            linux_bytes_a2 = make_ustar_gz(b"linux-attempt-2")
+            darwin_bytes_a2 = make_ustar_gz(b"darwin-attempt-2")
+            (linux_dir / linux_name).write_bytes(linux_bytes_a2)
+            (linux_dir / f"{linux_name}.sha256").write_text(
+                f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
+            )
+            (darwin_dir / darwin_name).write_bytes(darwin_bytes_a2)
+            (darwin_dir / f"{darwin_name}.sha256").write_text(
+                f"{hashlib.sha256(darwin_bytes_a2).hexdigest()}  {darwin_name}\n"
+            )
+
+            # Simulate Attempt 1 already having published immutable assets to builds-main.
+            linux_a1_sha = hashlib.sha256(b"linux-attempt-1").hexdigest()
+            darwin_a1_sha = hashlib.sha256(b"darwin-attempt-1").hexdigest()
+            linux_a1_csum = f"{linux_a1_sha}  {linux_name}\n".encode()
+            darwin_a1_csum = f"{darwin_a1_sha}  {darwin_name}\n".encode()
+            existing = [
+                {"id": 1, "name": linux_name, "state": "uploaded", "digest": f"sha256:{linux_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
+                {"id": 2, "name": f"{linux_name}.sha256", "state": "uploaded", "digest": f"sha256:{hashlib.sha256(linux_a1_csum).hexdigest()}", "created_at": "2026-12-15T00:00:00Z"},
+                {"id": 3, "name": darwin_name, "state": "uploaded", "digest": f"sha256:{darwin_a1_sha}", "created_at": "2026-12-15T00:00:00Z"},
+                {"id": 4, "name": f"{darwin_name}.sha256", "state": "uploaded", "digest": f"sha256:{hashlib.sha256(darwin_a1_csum).hexdigest()}", "created_at": "2026-12-15T00:00:00Z"},
+            ]
+            uploaded = []
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
+                mock.patch.object(github, "rolling_release", return_value=77),
+                mock.patch.object(github, "assets", return_value=existing),
+                mock.patch.object(github, "upload", side_effect=lambda *a: uploaded.append(a)),
+            ):
+                github.publish(assets_dir, sha, ["orbit-agent"])
+            # Already-published Attempt 1 assets stay immutable; full rerun succeeds with zero overwrites.
+            self.assertEqual(uploaded, [])
+
+            # Negative control: if attempt-1 and attempt-2 were mixed (broken pattern), publish refuses.
+            dup_dir = assets_dir / "release-orbit-agent-attempt-1"
+            dup_dir.mkdir()
+            (dup_dir / linux_name).write_bytes(linux_bytes_a2)
+            (dup_dir / f"{linux_name}.sha256").write_text(
+                f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
+            )
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
+                self.assertRaises(ValueError),
+            ):
+                github.publish(assets_dir, sha, ["orbit-agent"])
+
+    def test_apple_signing_verify_scripts_offline_positive_and_negative(self):
+        """Execute the real inline verification and artifact-confirmation scripts from
+        apple-signing-inputs.yml offline with stubbed `gh` and synthetic artifacts, covering
+        positive flows and tampering/mismatch negatives for Station, Technician, and Commander."""
+        import hashlib
+        import io
+        import json
+        import plistlib
+        import tarfile
+        import zipfile
+
+        wf = load("apple-signing-inputs.yml")
+        sha = "a" * 40
+        run_id = "987654321"
+        run_attempt = "2"
+
+        def make_attestation(filename, digest, **overrides):
+            cert = {
+                "sourceRepositoryURI": "https://github.com/hardimpactdev/orbit",
+                "sourceRepositoryRef": "refs/heads/main",
+                "sourceRepositoryDigest": sha,
+                "runnerEnvironment": "github-hosted",
+                "buildSignerURI": "https://github.com/hardimpactdev/orbit/.github/workflows/apple-signing-inputs.yml@refs/heads/main",
+                "buildConfigURI": "https://github.com/hardimpactdev/orbit/.github/workflows/ci.yml@refs/heads/main",
+                "runInvocationURI": f"https://github.com/hardimpactdev/orbit/actions/runs/{run_id}/attempts/{run_attempt}",
+            }
+            workflow = {
+                "repository": "https://github.com/hardimpactdev/orbit",
+                "path": ".github/workflows/ci.yml",
+                "ref": "refs/heads/main",
+            }
+            subject = [{"name": filename, "digest": {"sha256": digest}}]
+            for key, value in overrides.items():
+                if key in cert:
+                    cert[key] = value
+                elif key.startswith("wf_"):
+                    workflow[key.removeprefix("wf_")] = value
+                elif key == "subject_digest":
+                    subject[0]["digest"]["sha256"] = value
+                elif key == "subject_name":
+                    subject[0]["name"] = value
+            return [{
+                "verificationResult": {
+                    "signature": {"certificate": cert},
+                    "statement": {
+                        "subject": subject,
+                        "predicate": {"buildDefinition": {"externalParameters": {"workflow": workflow}}},
+                    },
+                }
+            }]
+
+        def write_gh_stub(bin_dir, fixtures_dir):
+            stub = bin_dir / "gh"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'FIXTURES="{fixtures_dir}"\n'
+                'if [[ "$1" == "attestation" && "$2" == "verify" ]]; then\n'
+                '  file="$(basename "$3")"\n'
+                '  cat "$FIXTURES/att-$file.json"\n'
+                'elif [[ "$1" == "api" ]]; then\n'
+                '  if [[ "$*" == *"/actions/runs/"*"/artifacts"* ]]; then\n'
+                '    cat "$FIXTURES/run-artifacts.json"\n'
+                '  else\n'
+                '    cat "$FIXTURES/artifact.json"\n'
+                '  fi\n'
+                'else\n'
+                '  echo "unexpected gh invocation: $*" >&2; exit 99\n'
+                'fi\n'
+            )
+            stub.chmod(0o755)
+
+        def sha256_bytes(data):
+            return hashlib.sha256(data).hexdigest()
+
+        # ---- 1. Station verify + confirm ----
+        station_verify = next(
+            s["run"] for s in wf["jobs"]["verify-station"]["steps"]
+            if s.get("name") == "Verify Station provenance and manifest"
+        )
+        station_confirm = next(
+            s["run"] for s in wf["jobs"]["verify-station"]["steps"]
+            if s.get("name") == "Confirm verified Station artifact record"
+        )
+
+        def run_station(mutate=None):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                work = tmp_path / "work"
+                verified = work / "verified"
+                verified.mkdir(parents=True)
+                runner_temp = tmp_path / "temp"
+                runner_temp.mkdir()
+                fixtures = tmp_path / "fixtures"
+                fixtures.mkdir()
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                write_gh_stub(bin_dir, fixtures)
+
+                version = "0.7.7"
+                zip_name = f"conn-server-{version}-macos-arm64-unsigned.zip"
+                manifest_name = f"conn-server-{version}-macos-arm64-unsigned.json"
+                plist_bytes = plistlib.dumps({
+                    "CFBundleIdentifier": "com.nckrtl.conn-server",
+                    "CFBundleShortVersionString": version,
+                    "ConnServerCommit": sha,
+                })
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as zf:
+                    zf.writestr("Conn Server.app/Contents/Info.plist", plist_bytes)
+                    zf.writestr("Conn Server.app/Contents/MacOS/conn-server", b"macho")
+                    if mutate == "codesig":
+                        zf.writestr("Conn Server.app/Contents/_CodeSignature/CodeResources", b"sig")
+                zip_bytes = buf.getvalue()
+                (verified / zip_name).write_bytes(zip_bytes)
+                zip_sha = sha256_bytes(zip_bytes)
+
+                manifest = {
+                    "schema": 1,
+                    "kind": "conn-server-macos-arm64-unsigned",
+                    "version": version,
+                    "tag": "conn-server-v0.7.7" if mutate == "non_null_tag" else None,
+                    "commit": sha,
+                    "repository": "hardimpactdev/orbit",
+                    "run": {"id": run_id, "attempt": "1" if mutate == "wrong_manifest_attempt" else run_attempt},
+                    "zip": {"name": zip_name, "sha256": zip_sha, "bytes": len(zip_bytes)},
+                    "entries": [],
+                }
+                manifest_bytes = json.dumps(manifest).encode()
+                (verified / manifest_name).write_bytes(manifest_bytes)
+                manifest_sha = sha256_bytes(manifest_bytes)
+
+                att_overrides = {}
+                if mutate == "self_hosted":
+                    att_overrides["runnerEnvironment"] = "self-hosted"
+                elif mutate == "wrong_attempt":
+                    att_overrides["runInvocationURI"] = f"https://github.com/hardimpactdev/orbit/actions/runs/{run_id}/attempts/1"
+                elif mutate == "wrong_caller":
+                    att_overrides["buildConfigURI"] = "https://github.com/hardimpactdev/orbit/.github/workflows/other.yml@refs/heads/main"
+                elif mutate == "wrong_ref":
+                    att_overrides["sourceRepositoryRef"] = "refs/heads/feature"
+                elif mutate == "bad_digest":
+                    att_overrides["subject_digest"] = "0" * 64
+                if mutate == "extra_file":
+                    (verified / "extra.txt").write_text("nope")
+
+                (fixtures / f"att-{zip_name}.json").write_text(json.dumps(make_attestation(zip_name, zip_sha, **att_overrides)))
+                (fixtures / f"att-{manifest_name}.json").write_text(json.dumps(make_attestation(manifest_name, manifest_sha)))
+
+                gh_out = tmp_path / "github_output"
+                gh_out.write_text("")
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "GITHUB_SHA": sha,
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": run_attempt,
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "VERSION": version,
+                    "GH_TOKEN": "stub",
+                }
+                proc = subprocess.run(["bash", "-c", station_verify], cwd=work, env=env, capture_output=True, text=True)
+                return proc, gh_out.read_text()
+
+        proc, out = run_station()
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("zip_sha256=", out)
+        for bad in ("codesig", "non_null_tag", "wrong_manifest_attempt", "self_hosted",
+                    "wrong_attempt", "wrong_caller", "wrong_ref", "bad_digest", "extra_file"):
+            with self.subTest(station_negative=bad):
+                proc, _ = run_station(bad)
+                self.assertNotEqual(proc.returncode, 0, bad)
+
+        # ---- 2. Technician verify ----
+        tech_verify = next(
+            s["run"] for s in wf["jobs"]["verify-technician"]["steps"]
+            if s.get("name") == "Verify Darwin Technician provenance and archive"
+        )
+
+        def run_technician(mutate=None):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                work = tmp_path / "work"
+                stage = work / "stage"
+                stage.mkdir(parents=True)
+                runner_temp = tmp_path / "temp"
+                runner_temp.mkdir()
+                fixtures = tmp_path / "fixtures"
+                fixtures.mkdir()
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                write_gh_stub(bin_dir, fixtures)
+
+                archive_name = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                    payload = b"macho-agent"
+                    info = tarfile.TarInfo("orbit-agent")
+                    info.size = len(payload)
+                    tf.addfile(info, io.BytesIO(payload))
+                    if mutate == "extra_tar_entry":
+                        extra = tarfile.TarInfo("other")
+                        extra.size = 1
+                        tf.addfile(extra, io.BytesIO(b"x"))
+                archive_bytes = buf.getvalue()
+                (stage / archive_name).write_bytes(archive_bytes)
+                archive_sha = sha256_bytes(archive_bytes)
+                (stage / f"{archive_name}.sha256").write_text(
+                    f"{'0' * 64 if mutate == 'bad_sha256_file' else archive_sha}  {archive_name}\n"
+                )
+                att_overrides = {"wf_path": ".github/workflows/other.yml"} if mutate == "wrong_slsa_workflow" else {}
+                (fixtures / f"att-{archive_name}.json").write_text(
+                    json.dumps(make_attestation(archive_name, archive_sha, **att_overrides))
+                )
+                gh_out = tmp_path / "github_output"
+                gh_out.write_text("")
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "GITHUB_SHA": sha,
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": run_attempt,
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "GH_TOKEN": "stub",
+                }
+                proc = subprocess.run(["bash", "-c", tech_verify], cwd=work, env=env, capture_output=True, text=True)
+                verified_files = sorted(p.name for p in (work / "verified").iterdir()) if (work / "verified").exists() else []
+                return proc, verified_files
+
+        proc, verified_files = run_technician()
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertEqual(verified_files, [f"orbit-agent-{sha}-darwin-arm64.tar.gz"])
+        for bad in ("extra_tar_entry", "bad_sha256_file", "wrong_slsa_workflow"):
+            with self.subTest(technician_negative=bad):
+                proc, _ = run_technician(bad)
+                self.assertNotEqual(proc.returncode, 0, bad)
+
+        # ---- 3. Commander verify ----
+        cmd_verify = next(
+            s["run"] for s in wf["jobs"]["verify-commander"]["steps"]
+            if s.get("name") == "Verify Commander provenance and bundle"
+        )
+
+        sample_cef_version = "156.0.26+g8ea0c73+chromium-156.0.8078.88"
+        sample_cef_sha = "f" * 64
+        sample_cef_bytes = 142345678
+
+        def run_commander(mutate=None, *, pin_status="pinned"):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                work = tmp_path / "work"
+                verified = work / "verified"
+                verified.mkdir(parents=True)
+                runner_temp = tmp_path / "temp"
+                runner_temp.mkdir()
+                fixtures = tmp_path / "fixtures"
+                fixtures.mkdir()
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                write_gh_stub(bin_dir, fixtures)
+
+                version = "0.1.0"
+                zip_name = f"conn-gpui-{version}-macos-arm64-unsigned.zip"
+                plist_obj = {
+                    "CFBundleIdentifier": "com.nckrtl.conn",
+                    "CFBundleShortVersionString": version,
+                    "OrbitSourceCommit": sha,
+                }
+                if pin_status == "pinned" and mutate != "pinned_missing_cef_keys":
+                    plist_obj["OrbitCefVersion"] = sample_cef_version
+                    plist_obj["OrbitCefArchiveSha256"] = "0" * 64 if mutate == "pinned_wrong_cef_sha" else sample_cef_sha
+                    if mutate == "pinned_bytes_as_string":
+                        plist_obj["OrbitCefArchiveBytes"] = str(sample_cef_bytes)
+                    elif mutate == "pinned_bytes_below_min":
+                        plist_obj["OrbitCefArchiveBytes"] = 139_999_999
+                    else:
+                        plist_obj["OrbitCefArchiveBytes"] = sample_cef_bytes
+                elif pin_status == "unpinned-bootstrap" and mutate == "unpinned_stray_cef_key":
+                    plist_obj["OrbitCefVersion"] = sample_cef_version
+                plist_bytes = plistlib.dumps(plist_obj)
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as zf:
+                    zf.writestr("Conn GPUI.app/Contents/Info.plist", plist_bytes)
+                    zf.writestr("Conn GPUI.app/Contents/MacOS/conn-app", b"app")
+                    zf.writestr("Conn GPUI.app/Contents/MacOS/conn-browser-panel", b"browser")
+                    if mutate != "missing_cef_helper":
+                        zf.writestr("Conn GPUI.app/Contents/MacOS/conn-cef-helper", b"cef-bin")
+                    if mutate != "missing_cef_renderer":
+                        zf.writestr(
+                            "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                            b"cef-different" if mutate == "mismatched_cef_bytes" else b"cef-bin",
+                        )
+                    if mutate != "missing_helper":
+                        zf.writestr("Conn GPUI.app/Contents/MacOS/conn-database-helper", b"db")
+                    if mutate == "extra_macos_bin":
+                        zf.writestr("Conn GPUI.app/Contents/MacOS/rogue", b"rogue")
+                    if mutate == "codesig":
+                        zf.writestr("Conn GPUI.app/Contents/_CodeSignature/CodeResources", b"sig")
+                zip_bytes = buf.getvalue()
+                (verified / zip_name).write_bytes(zip_bytes)
+                zip_sha = sha256_bytes(zip_bytes)
+                (fixtures / f"att-{zip_name}.json").write_text(json.dumps(make_attestation(zip_name, zip_sha)))
+                gh_out = tmp_path / "github_output"
+                gh_out.write_text("")
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "GITHUB_SHA": sha,
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": run_attempt,
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "VERSION": version,
+                    "CEF_PIN_STATUS": "bogus" if mutate == "unknown_pin_status" else pin_status,
+                    "CEF_VERSION": sample_cef_version if pin_status == "pinned" else "",
+                    "CEF_ARCHIVE_SHA256": sample_cef_sha if pin_status == "pinned" else "",
+                    "CEF_ARCHIVE_BYTES": (
+                        "139999999" if mutate == "pinned_bytes_below_min"
+                        else (str(sample_cef_bytes) if pin_status == "pinned" else "")
+                    ),
+                    "GH_TOKEN": "stub",
+                }
+                proc = subprocess.run(["bash", "-c", cmd_verify], cwd=work, env=env, capture_output=True, text=True)
+                return proc, gh_out.read_text()
+
+        proc, out = run_commander(pin_status="pinned")
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("cef_pin_status=pinned", out)
+        proc, out = run_commander(pin_status="unpinned-bootstrap")
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("cef_pin_status=unpinned-bootstrap", out)
+        for bad, status in (
+            ("missing_helper", "pinned"),
+            ("missing_cef_helper", "pinned"),
+            ("missing_cef_renderer", "pinned"),
+            ("extra_macos_bin", "pinned"),
+            ("mismatched_cef_bytes", "pinned"),
+            ("codesig", "pinned"),
+            ("pinned_missing_cef_keys", "pinned"),
+            ("pinned_wrong_cef_sha", "pinned"),
+            ("pinned_bytes_as_string", "pinned"),
+            ("pinned_bytes_below_min", "pinned"),
+            ("unpinned_stray_cef_key", "unpinned-bootstrap"),
+            ("unknown_pin_status", "pinned"),
+        ):
+            with self.subTest(commander_negative=bad):
+                proc, _ = run_commander(bad, pin_status=status)
+                self.assertNotEqual(proc.returncode, 0, bad)
+
+        # ---- 3b. Commander pinned Chromium GitHub release metadata lookup (two-stage bootstrap) ----
+        cef_lookup = next(
+            s["run"] for s in wf["jobs"]["build-commander"]["steps"]
+            if s.get("name") == "Resolve pinned Chromium release metadata"
+        )
+        pin_file = ROOT / "conn/apps/gpui/scripts/chromium-pin.json"
+
+        def run_cef_lookup(http_status, body_obj, exit_code=0):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                work = tmp_path / "gpui"
+                (work / "scripts").mkdir(parents=True)
+                shutil.copy(pin_file, work / "scripts/chromium-pin.json")
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                resp_file = tmp_path / "resp.txt"
+                resp_text = f"HTTP/2.0 {http_status} Status\r\nContent-Type: application/json\r\n\r\n{json.dumps(body_obj)}"
+                resp_file.write_text(resp_text)
+                stub = bin_dir / "gh"
+                stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f'cat "{resp_file}"\n'
+                    f"exit {exit_code}\n"
+                )
+                stub.chmod(0o755)
+                gh_out = tmp_path / "github_output"
+                gh_out.write_text("")
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "GH_TOKEN": "stub",
+                }
+                proc = subprocess.run(["bash", "-c", cef_lookup], cwd=work, env=env, capture_output=True, text=True)
+                parsed = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
+                return proc, parsed
+
+        good_release = {
+            "tag_name": "cef-156.0.26-g8ea0c73",
+            "draft": False,
+            "prerelease": True,
+            "assets": [{
+                "name": "conn-cef-macos-arm64.zip",
+                "state": "uploaded",
+                "digest": f"sha256:{sample_cef_sha}",
+                "size": sample_cef_bytes,
+            }],
+        }
+        proc, parsed = run_cef_lookup(200, good_release, exit_code=0)
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertEqual(parsed, {
+            "cef_pin_status": "pinned",
+            "cef_release_tag": "cef-156.0.26-g8ea0c73",
+            "cef_version": sample_cef_version,
+            "cef_archive_sha256": sample_cef_sha,
+            "cef_archive_bytes": str(sample_cef_bytes),
+        })
+
+        # Bootstrap HTTP 404: succeeds cleanly as unpinned-bootstrap with empty pins.
+        proc, parsed = run_cef_lookup(404, {"message": "Not Found"}, exit_code=1)
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("::notice::", proc.stdout)
+        self.assertIn("never signable", proc.stdout)
+        self.assertEqual(parsed, {
+            "cef_pin_status": "unpinned-bootstrap",
+            "cef_release_tag": "cef-156.0.26-g8ea0c73",
+            "cef_version": "",
+            "cef_archive_sha256": "",
+            "cef_archive_bytes": "",
+        })
+
+        # Corrupt / non-404 API failures fail closed.
+        for label, status, body, rc in (
+            ("http 500", 500, {"message": "Internal Server Error"}, 1),
+            ("http 403", 403, {"message": "Forbidden"}, 1),
+            ("draft release", 200, good_release | {"draft": True}, 0),
+            ("non-prerelease", 200, good_release | {"prerelease": False}, 0),
+            ("wrong tag", 200, good_release | {"tag_name": "cef-other"}, 0),
+            ("missing asset", 200, good_release | {"assets": []}, 0),
+            ("un-uploaded asset", 200, good_release | {"assets": [good_release["assets"][0] | {"state": "starter"}]}, 0),
+            ("missing digest", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": None}]}, 0),
+            ("bad digest prefix", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": sample_cef_sha}]}, 0),
+            ("digest equals upstream tarball", 200, good_release | {"assets": [good_release["assets"][0] | {"digest": f"sha256:{json.loads(pin_file.read_text())['upstream_sha256']}"}]}, 0),
+            ("zero size", 200, good_release | {"assets": [good_release["assets"][0] | {"size": 0}]}, 0),
+            ("below min size", 200, good_release | {"assets": [good_release["assets"][0] | {"size": 139_999_999}]}, 0),
+            ("oversized asset", 200, good_release | {"assets": [good_release["assets"][0] | {"size": 256 * 1024 * 1024 + 1}]}, 0),
+        ):
+            with self.subTest(cef_lookup_negative=label):
+                proc, _ = run_cef_lookup(status, body, exit_code=rc)
+                self.assertNotEqual(proc.returncode, 0, label)
+
+        # ---- 4. Artifact confirmation step (normalizes bare hex vs sha256: prefix, rejects mismatch/duplicates) ----
+        def run_confirm(upload_digest, *, duplicate=False, expired=False, wrong_branch=False):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                runner_temp = tmp_path / "temp"
+                runner_temp.mkdir()
+                fixtures = tmp_path / "fixtures"
+                fixtures.mkdir()
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                write_gh_stub(bin_dir, fixtures)
+
+                art_name = f"apple-signing-verified-station-darwin-arm64-{run_id}-{run_attempt}"
+                art_id = 424242
+                canonical_digest = "sha256:" + "b" * 64
+                record = {
+                    "id": art_id,
+                    "name": art_name,
+                    "expired": expired,
+                    "digest": canonical_digest,
+                    "workflow_run": {
+                        "id": int(run_id),
+                        "head_sha": sha,
+                        "head_branch": "feature" if wrong_branch else "main",
+                    },
+                }
+                (fixtures / "artifact.json").write_text(json.dumps(record))
+                artifacts_list = [record, record] if duplicate else [record]
+                (fixtures / "run-artifacts.json").write_text(json.dumps([{"artifacts": artifacts_list}]))
+
+                gh_out = tmp_path / "github_output"
+                gh_out.write_text("")
+                gh_sum = tmp_path / "github_summary"
+                gh_sum.write_text("")
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "GITHUB_SHA": sha,
+                    "GITHUB_RUN_ID": run_id,
+                    "GITHUB_RUN_ATTEMPT": run_attempt,
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "GITHUB_STEP_SUMMARY": str(gh_sum),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "GH_TOKEN": "stub",
+                    "ARTIFACT_NAME": art_name,
+                    "ARTIFACT_ID": str(art_id),
+                    "ARTIFACT_DIGEST": upload_digest,
+                    "ZIP_NAME": "conn-server-0.7.7-macos-arm64-unsigned.zip",
+                    "ZIP_SHA256": "c" * 64,
+                    "ZIP_BYTES": "1234",
+                    "MANIFEST_NAME": "conn-server-0.7.7-macos-arm64-unsigned.json",
+                    "MANIFEST_SHA256": "d" * 64,
+                    "MANIFEST_BYTES": "567",
+                }
+                return subprocess.run(["bash", "-c", station_confirm], cwd=tmp_path, env=env, capture_output=True, text=True)
+
+        # Accepts both bare 64-hex (actions/upload-artifact output) and sha256:-prefixed digest.
+        self.assertEqual(run_confirm("b" * 64).returncode, 0)
+        self.assertEqual(run_confirm("sha256:" + "b" * 64).returncode, 0)
+        self.assertNotEqual(run_confirm("e" * 64).returncode, 0)
+        self.assertNotEqual(run_confirm("b" * 64, duplicate=True).returncode, 0)
+        self.assertNotEqual(run_confirm("b" * 64, expired=True).returncode, 0)
+        self.assertNotEqual(run_confirm("b" * 64, wrong_branch=True).returncode, 0)
 
 
 if __name__ == "__main__":

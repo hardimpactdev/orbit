@@ -1406,8 +1406,15 @@ async fn sent_before(cx: &Cx<'_>, command_id: &str) -> Result<bool, ToolError> {
     cx.engine().has_receipt(command_id).await.map_err(internal)
 }
 
+/// How a first send refused for a model that needs a newer Claude Code goes on: the launch's
+/// own retry sentence, which [`update_required_refusal`] ends with, does not apply to a send.
+const RETRY_UPDATE_REQUIRED_LAUNCH: &str = " Then retry this launch with the same clientRequestId.";
+const RETRY_UPDATE_REQUIRED_SEND: &str = " To choose an available model, change the thread's model with conn_thread_configure, then retry this send with the same clientRequestId.";
+
 /// Refuses the first queued send (see [`first_send_selection`]) of a Claude thread whose saved
-/// ranked effort its model no longer offers. A send this command identity already made replays
+/// model the instance now says needs a newer Claude Code ([`update_required_refusal`], as a
+/// launch checks it), whatever the effort, or whose saved ranked effort its model no longer
+/// offers. Both read one current listing. A send this command identity already made replays
 /// as before; another driver, an unlisted model, and an effort descriptor that is not a
 /// populated select are left alone. The refusal comes before dispatch, so it records nothing
 /// and the same request ID can retry.
@@ -1422,6 +1429,22 @@ async fn check_first_claude_effort(
     ) else {
         return Ok(());
     };
+    let providers = (cx.config().providers)();
+    let provider = providers
+        .iter()
+        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
+        .filter(|p| p["driver"] == "claudeAgent");
+    if let Some(refusal) = provider.and_then(|p| update_required_refusal(instance, p, model))
+        && !sent_before(cx, command_id).await?
+    {
+        let refusal = refusal
+            .strip_suffix(RETRY_UPDATE_REQUIRED_LAUNCH)
+            .unwrap_or(&refusal);
+        return Err(fail(
+            "invalid_request",
+            format!("{refusal}{RETRY_UPDATE_REQUIRED_SEND}"),
+        ));
+    }
     let saved = match &selection["options"] {
         Value::Array(options) => options
             .iter()
@@ -1436,11 +1459,7 @@ async fn check_first_claude_effort(
     else {
         return Ok(());
     };
-    let providers = (cx.config().providers)();
-    let choices = providers
-        .iter()
-        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
-        .filter(|p| p["driver"] == "claudeAgent")
+    let choices = provider
         .and_then(|p| p["models"].as_array())
         .and_then(|models| models.iter().find(|m| m["slug"] == model))
         .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())

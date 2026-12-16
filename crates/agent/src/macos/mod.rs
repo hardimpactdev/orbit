@@ -8,6 +8,7 @@ pub mod host;
 pub mod ipc;
 mod metrics;
 pub mod nats;
+pub(crate) mod polar_release;
 // Native macOS CI Scale Set runner (disabled by default; explicit opt-in on `nick` only).
 pub(crate) mod scaleset;
 pub mod sync;

@@ -375,6 +375,12 @@ impl fmt::Debug for Composer {
 impl EventEmitter<ComposerEvent> for Composer {}
 
 impl Composer {
+    /// What the composer holds now, for the automation hook.
+    #[cfg(feature = "automation")]
+    pub(crate) fn text_for_automation(&self, cx: &gpui_kit::App) -> String {
+        self.textarea.read(cx).value().to_string()
+    }
+
     /// Creates a new [`Composer`] entity styled with `tokens`.
     ///
     /// The provider/model catalog arrives from the app's `subscribeServerConfig` stream.

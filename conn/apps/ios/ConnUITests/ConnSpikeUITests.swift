@@ -1398,51 +1398,47 @@ final class ConnSpikeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--reset-session", "--manual-pairing"]
         app.launch()
-        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let field = app.textFields["pairing.urlField"]
         let paste = app.buttons["pairing.pasteButton"]
         XCTAssertTrue(field.waitForExistence(timeout: 10), "the pairing form shows")
-        func allowPaste() {
-            for alertApp in [springboard, app] {
-                let allow = alertApp.buttons["Allow Paste"].firstMatch
-                if allow.waitForExistence(timeout: 2) { allow.tap(); return }
-            }
+        // Use the system Paste action once per item. The simulator can deny a
+        // cross-app read before it presents an Allow Paste prompt.
+        func pasteFromMenu() {
+            field.tap()
+            field.press(forDuration: 1.2)
+            let menuPaste = app.menuItems["Paste"].firstMatch
+            XCTAssertTrue(menuPaste.waitForExistence(timeout: 5), "the field offers Paste")
+            menuPaste.tap()
         }
         func clearField() {
             let clear = app.buttons["Clear URL"]
-            if clear.exists { clear.tap() }
+            clear.tap()
+            XCTAssertFalse(clear.exists)
         }
 
         let link = "http://127.0.0.1:3899/pair#token=url-item"
         // "Copy Link" stores a `public.url` item. (UIKit may still offer it as a string here.)
         UIPasteboard.general.setItems([["public.url": URL(string: link)!]])
+        pasteFromMenu()
+        XCTAssertEqual(field.value as? String, link, "a long-press paste takes a URL item")
+        clearField()
         paste.tap()
-        allowPaste()
         XCTAssertEqual(field.value as? String, link, "a URL item fills the field")
         clearField()
 
         UIPasteboard.general.string = "  http://127.0.0.1:3899/pair#token=string-item \n"
+        pasteFromMenu()
+        clearField()
         paste.tap()
-        allowPaste()
         XCTAssertEqual(field.value as? String, "http://127.0.0.1:3899/pair#token=string-item",
                        "a string item fills the field, trimmed")
         clearField()
 
         UIPasteboard.general.items = []
         paste.tap()
-        allowPaste()
         let error = app.staticTexts["pairing.errorText"]
         XCTAssertTrue(error.waitForExistence(timeout: 5), "an empty clipboard says why nothing pasted")
         XCTAssertTrue(error.label.hasPrefix("The clipboard has no pairing URL"), "the empty-clipboard message")
-
-        UIPasteboard.general.setItems([["public.url": URL(string: link)!]])
-        field.tap()
-        field.press(forDuration: 1.2)
-        let menuPaste = app.menuItems["Paste"].firstMatch
-        XCTAssertTrue(menuPaste.waitForExistence(timeout: 5), "the field offers Paste")
-        menuPaste.tap()
-        allowPaste()
-        XCTAssertEqual(field.value as? String, link, "a long-press paste takes a URL item")
     }
 
     /// Writes the running app's accessibility tree to `CONN_DUMP_PATH` (layout debugging).

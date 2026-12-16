@@ -130,6 +130,13 @@ pub fn action_timeout(kind: &str) -> Duration {
                 + orbit_proto::macos_signing::TRANSFER_TIMEOUT * 2
                 + ACTION_TIMEOUT
         }
+        // nick builds unsigned Conn.app (prepare: 120m) or signs & installs on Polar (deliver: 15m),
+        // plus cleanup margin and Gateway delivery margin.
+        action::MACOS_POLAR_RELEASE => {
+            orbit_proto::polar_release::PREPARE_TIMEOUT
+                + orbit_proto::polar_release::CLEANUP_MARGIN
+                + ACTION_TIMEOUT
+        }
         action::PROJECT_SOURCE
         | action::PROCESS_INSTALL_INSTANCE_DEFINITIONS
         | action::INSTANCE_ROLLBACK
@@ -249,6 +256,7 @@ fn plain_order_timeout(kind: &str, params: &Value) -> Duration {
         action::INSTANCE_RELEASE_ENVIRONMENT => release_environment_timeout(params),
         action::ROUTE_INGRESS_WATCH => orbit_proto::INGRESS_CUTOVER_TIMEOUT + ACTION_TIMEOUT,
         action::CI_SCALESET_RUN => ci_scaleset_run_timeout(params),
+        action::MACOS_POLAR_RELEASE => polar_release_timeout(params),
         _ => action_timeout(kind),
     }
 }
@@ -283,6 +291,17 @@ fn ci_scaleset_run_timeout(params: &Value) -> Duration {
         exec.saturating_add(cleanup)
             .saturating_add(ss::ORDER_TIMEOUT_MARGIN_SECONDS),
     )
+}
+
+/// The budget of a `macos.polar_release` order: phase timeout (120m prepare / 15m deliver) plus
+/// cleanup margin and Gateway delivery margin.
+fn polar_release_timeout(params: &Value) -> Duration {
+    use orbit_proto::polar_release as pr;
+    let phase = match params.get("phase").and_then(Value::as_str) {
+        Some("deliver") => pr::DELIVER_TIMEOUT,
+        _ => pr::PREPARE_TIMEOUT,
+    };
+    phase + pr::CLEANUP_MARGIN + ACTION_TIMEOUT
 }
 
 /// Operation kinds.
@@ -774,7 +793,7 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Gateway restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Gateway release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 9] = [
+pub const DURABLE: [&str; 10] = [
     kind::NODE_ADD,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
@@ -784,6 +803,7 @@ pub const DURABLE: [&str; 9] = [
     kinds::GATEWAY_RELEASE,
     kinds::CI_SCALESET_PROOF,
     kinds::CI_SCALESET_MACOS_NATIVE,
+    kinds::MACOS_POLAR_RELEASE,
 ];
 
 /// After a Gateway restart: every running durable Operation runs again and waits for the orders it already sent;
@@ -1723,5 +1743,26 @@ mod order_id_tests {
                     + margin
             )
         );
+    }
+
+    #[test]
+    fn polar_release_timeouts_cover_prepare_and_deliver_plus_cleanup_margin() {
+        use orbit_proto::polar_release as pr;
+
+        let prepare = order_timeout(action::MACOS_POLAR_RELEASE, &json!({"phase": "prepare"}));
+        let deliver = order_timeout(action::MACOS_POLAR_RELEASE, &json!({"phase": "deliver"}));
+
+        assert_eq!(
+            prepare,
+            pr::PREPARE_TIMEOUT + pr::CLEANUP_MARGIN + ACTION_TIMEOUT
+        );
+        assert_eq!(
+            deliver,
+            pr::DELIVER_TIMEOUT + pr::CLEANUP_MARGIN + ACTION_TIMEOUT
+        );
+        assert!(prepare > pr::PREPARE_TIMEOUT + pr::CLEANUP_MARGIN);
+        assert!(deliver > pr::DELIVER_TIMEOUT + pr::CLEANUP_MARGIN);
+        assert_eq!(action_timeout(action::MACOS_POLAR_RELEASE), prepare);
+        assert!(DURABLE.contains(&kinds::MACOS_POLAR_RELEASE));
     }
 }

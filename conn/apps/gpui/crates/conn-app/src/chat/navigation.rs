@@ -322,4 +322,10 @@ impl ChatView {
             toc_open: self.toc_hovered_slot.is_some() || self.toc_pinned_slot.is_some(),
         }
     }
+
+    /// The composer's text, for the automation hook.
+    #[cfg(feature = "automation")]
+    pub(crate) fn composer_text(&self, cx: &gpui_kit::App) -> String {
+        self.composer.read(cx).text_for_automation(cx)
+    }
 }

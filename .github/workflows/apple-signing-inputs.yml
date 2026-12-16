@@ -1,0 +1,1342 @@
+name: Apple signing inputs
+
+# Builds, attests, and verifies unsigned macOS signing-input artifacts ONLY when called by
+# `.github/workflows/ci.yml` on a green `push` to protected `refs/heads/main` on
+# `hardimpactdev/orbit`, and ONLY for targets affected by that push:
+#
+# - Station (`station-darwin-arm64`, automatic signing enabled): builds the exact official
+#   unsigned `Conn Server.app` ZIP and JSON manifest (per `conn-server-release.yml`, with
+#   `tag: null` and `PUBLISH_APPROVED` unchanged at `false`).
+# - Darwin Technician (`technician-darwin-arm64`, automatic signing enabled): reuses the exact
+#   `orbit-agent-<sha>-darwin-arm64.tar.gz` bytes already built by `ci.yml`'s
+#   `release-agent-darwin` job (no duplicate build, no `.sha256` inside the verified artifact).
+# - Commander Desktop (`commander-darwin-arm64`, signing-readiness packaging only; automatic
+#   signing gated on Chromium/CEF): packages unsigned `Conn GPUI.app` via
+#   `conn/apps/gpui/scripts/bundle-app.sh --unsigned-release`.
+#
+# Trust and isolation boundaries:
+# - `workflow_call` only (no `push`, `pull_request`, `workflow_dispatch`, `schedule`, or tags).
+# - Every job independently requires `github.event_name == 'push' && github.ref == 'refs/heads/main'
+#   && github.repository == 'hardimpactdev/orbit'`.
+# - GitHub-hosted runners only (`xcode-27` for builds, `ubuntu-24.04` for attest/verify); no
+#   self-hosted runners, no Apple identities, no long-lived credentials, no secrets.
+# - Attestation jobs (`id-token: write`, `attestations: write`) and verification jobs
+#   (`attestations: read`, `actions: read`) run with NO repository checkout.
+# - Final verified artifacts (`apple-signing-verified-<target>-<run_id>-<run_attempt>`) are
+#   uploaded ONLY by their isolated, pinned, no-checkout `Verify ...` job AFTER
+#   `gh attestation verify` and archive/manifest invariants succeed (`overwrite: false`).
+#   Staging artifacts (`apple-signing-stage-*`) are internal handoff only and never consumed by Hub.
+
+on:
+  workflow_call:
+    inputs:
+      station:
+        description: Build, attest, and verify unsigned Station (Conn Server.app) input
+        type: boolean
+        default: false
+      technician:
+        description: Attest and verify Darwin Technician (orbit-agent) input from release-agent-darwin
+        type: boolean
+        default: false
+      commander:
+        description: Build, attest, and verify unsigned Commander Desktop (Conn GPUI.app) readiness input
+        type: boolean
+        default: false
+      technician_build_attempt:
+        description: Run attempt of ci.yml release-agent-darwin (must equal current attempt)
+        type: string
+        default: ""
+    outputs:
+      station_attempt:
+        description: Run attempt in which Verify Station unsigned provenance succeeded
+        value: ${{ jobs.verify-station.outputs.run_attempt }}
+      technician_attempt:
+        description: Run attempt in which Verify Darwin Technician provenance succeeded
+        value: ${{ jobs.verify-technician.outputs.run_attempt }}
+      commander_attempt:
+        description: Run attempt in which Verify Commander unsigned provenance succeeded
+        value: ${{ jobs.verify-commander.outputs.run_attempt }}
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CONN_SERVER: conn/apps/server
+  CONN_GPUI: conn/apps/gpui
+  # Same as `channel` in conn/apps/server/rust-toolchain.toml and conn/apps/gpui/rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.99.1"
+  NODE_VERSION: "26.12.1"
+
+jobs:
+  # ----------------------------------------------------------------------------
+  # Station (station-darwin-arm64) — production signing enabled
+  # ----------------------------------------------------------------------------
+  build-station:
+    name: Build Station unsigned (macos-arm64)
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/orbit' && inputs.station
+    runs-on: xcode-27
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: conn/apps/server
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      run_attempt: ${{ steps.version.outputs.run_attempt }}
+    steps:
+      - name: macOS 27 with its SDK
+        # Before checkout: the repository root exists, a job's default folder does not yet.
+        working-directory: .
+        run: |
+          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /conn/apps/server/
+            /contracts/gateway-operations/
+            /contracts/target-notices/
+            /conn/apps/gpui/icons/Conn.icns
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-darwin
+
+      - name: Setup Node
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Runner and version
+        id: version
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = arm64 ] || { echo "::error::not an arm64 runner"; exit 1; }
+          sw_vers; rustc --version; node --version
+          version="$(node --input-type=module -e 'import fs from "node:fs"; import * as R from "./tools/release/release-lib.mjs"; process.stdout.write(R.workspaceVersion(fs.readFileSync("Cargo.toml", "utf8")));')"
+          crate="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "conn-server") | .version')"
+          [ "$crate" = "$version" ] || { echo "::error::conn-server crate is $crate, Cargo.toml workspace version is $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      # Builds, checks --version and starts the SDK host (tools/release-tarball.mjs).
+      - name: Build the release folder
+        run: node tools/release-tarball.mjs --platform macos-arm64 --out dist
+
+      - name: Assemble the unsigned app
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
+          tools/macos-app.sh --from "dist/$n_macosFolder" --out dist/app --commit "$GITHUB_SHA" --unsigned
+
+      - name: Smoke the app
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          app="dist/app/Conn Server.app"
+          reported="$(env -i HOME="$RUNNER_TEMP/smoke-home" PATH=/usr/bin:/bin "$app/Contents/MacOS/conn-server" --version)"
+          [[ "$reported" == *" $VERSION"* ]] || { echo "::error::--version printed $reported"; exit 1; }
+          ready="$(printf '{"t":"shutdown"}\n' | env -i HOME="$RUNNER_TEMP/smoke-home" PATH="$(dirname "$(command -v node)"):/usr/bin:/bin" node "$app/Contents/Resources/sdk-host/index.mjs")"
+          [[ "$ready" == *'"t":"ready"'* ]] || { echo "::error::the SDK host did not start: $ready"; exit 1; }
+          echo "$reported; SDK host ready"
+
+      - name: Zip, manifest and check
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          eval "$(node tools/release/release.mjs names --version "$VERSION" | sed 's/^/n_/')"
+          mkdir -p dist/unsigned
+          ditto -c -k --keepParent --norsrc --noextattr --noacl "dist/app/Conn Server.app" "dist/unsigned/$n_unsignedZip"
+          node tools/release/release.mjs manifest --zip "dist/unsigned/$n_unsignedZip" --version "$VERSION" --tag "" \
+            --commit "$GITHUB_SHA" --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" --out "dist/unsigned/$n_unsignedManifest"
+          node tools/release/release.mjs check-archive "dist/unsigned/$n_unsignedZip" --kind macos-unsigned \
+            --version "$VERSION" --commit "$GITHUB_SHA"
+          node tools/release/release.mjs check-manifest --manifest "dist/unsigned/$n_unsignedManifest" \
+            --zip "dist/unsigned/$n_unsignedZip" --version "$VERSION" --tag "" --commit "$GITHUB_SHA" \
+            --repository "$GITHUB_REPOSITORY"
+          want="$(printf '%s\n' "$n_unsignedManifest" "$n_unsignedZip" | sort)"
+          actual="$(find dist/unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \; | sort)"
+          [ "$actual" = "$want" ] || { echo "::error::unexpected staged Station files: $actual"; exit 1; }
+          if find dist/unsigned -mindepth 1 \! -type f | grep -q .; then
+            echo "::error::non-regular entries in dist/unsigned"
+            exit 1
+          fi
+
+      - name: Upload staged Station unsigned app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-signing-stage-station-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.CONN_SERVER }}/dist/unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+  attest-station:
+    name: Attest Station unsigned provenance
+    needs: build-station
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/orbit' && inputs.station
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    outputs:
+      run_attempt: ${{ steps.same_attempt.outputs.run_attempt }}
+    steps:
+      - name: Require same run attempt
+        id: same_attempt
+        env:
+          BUILD_ATTEMPT: ${{ needs.build-station.outputs.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            msg="Partial workflow rerun refused in Attest Station unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            echo "::error::$msg"
+            {
+              echo "### Partial Workflow Rerun Refused"
+              echo "$msg"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Download staged Station unsigned app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apple-signing-stage-station-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: unsigned
+
+      - name: Assert exact Station unsigned files
+        env:
+          VERSION: ${{ needs.build-station.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
+            || { echo "::error::invalid Station version: $VERSION"; exit 1; }
+          zip="conn-server-$VERSION-macos-arm64-unsigned.zip"
+          manifest="conn-server-$VERSION-macos-arm64-unsigned.json"
+          want="$(printf '%s\n' "$manifest" "$zip" | sort)"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | sort)"
+          [ "$actual" = "$want" ] || { echo "::error::unexpected Station files: $actual"; exit 1; }
+          if find unsigned -mindepth 1 \! -type f | grep -q .; then
+            echo "::error::non-regular entries in unsigned/"
+            exit 1
+          fi
+
+      - name: Attest Station unsigned files
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            unsigned/conn-server-${{ needs.build-station.outputs.version }}-macos-arm64-unsigned.zip
+            unsigned/conn-server-${{ needs.build-station.outputs.version }}-macos-arm64-unsigned.json
+
+  verify-station:
+    name: Verify Station unsigned provenance
+    needs: [build-station, attest-station]
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/orbit' && inputs.station
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      attestations: read
+      actions: read
+    outputs:
+      run_attempt: ${{ steps.same_attempt.outputs.run_attempt }}
+      artifact_name: ${{ steps.confirm_artifact.outputs.artifact_name }}
+      artifact_id: ${{ steps.confirm_artifact.outputs.artifact_id }}
+      artifact_digest: ${{ steps.confirm_artifact.outputs.artifact_digest }}
+      zip_sha256: ${{ steps.verify.outputs.zip_sha256 }}
+      manifest_sha256: ${{ steps.verify.outputs.manifest_sha256 }}
+    steps:
+      - name: Require same run attempt
+        id: same_attempt
+        env:
+          BUILD_ATTEMPT: ${{ needs.build-station.outputs.run_attempt }}
+          ATTEST_ATTEMPT: ${{ needs.attest-station.outputs.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$ATTEST_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            msg="Partial workflow rerun refused in Verify Station unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', attest attempt '${ATTEST_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            echo "::error::$msg"
+            {
+              echo "### Partial Workflow Rerun Refused"
+              echo "$msg"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Download staged Station unsigned app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apple-signing-stage-station-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: verified
+
+      - name: Verify Station provenance and manifest
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build-station.outputs.version }}
+          TARGET: station-darwin-arm64
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
+            || { echo "::error::invalid Station version: $VERSION"; exit 1; }
+          zip_name="conn-server-$VERSION-macos-arm64-unsigned.zip"
+          manifest_name="conn-server-$VERSION-macos-arm64-unsigned.json"
+          want="$(printf '%s\n' "$manifest_name" "$zip_name" | sort)"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | sort)"
+          [ "$actual" = "$want" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
+          if find verified -mindepth 1 \! -type f | grep -q .; then
+            echo "::error::non-regular entries in verified/"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/attestations"
+          for file in "$zip_name" "$manifest_name"; do
+            gh attestation verify "verified/$file" \
+              --repo hardimpactdev/orbit \
+              --signer-workflow hardimpactdev/orbit/.github/workflows/apple-signing-inputs.yml \
+              --source-ref refs/heads/main \
+              --source-digest "$GITHUB_SHA" \
+              --deny-self-hosted-runners \
+              --format json > "$RUNNER_TEMP/attestations/$file.json"
+          done
+          python3 -I - "$zip_name" "$manifest_name" <<'PY'
+          import hashlib, json, os, plistlib, sys, zipfile
+          from pathlib import Path
+
+          zip_name, manifest_name = sys.argv[1], sys.argv[2]
+          repo = "hardimpactdev/orbit"
+          sha = os.environ["GITHUB_SHA"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          version = os.environ["VERSION"]
+          expected_invocation = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{run_attempt}"
+          expected_signer = f"https://github.com/{repo}/.github/workflows/apple-signing-inputs.yml@refs/heads/main"
+          expected_config = f"https://github.com/{repo}/.github/workflows/ci.yml@refs/heads/main"
+          att_dir = Path(os.environ["RUNNER_TEMP"]) / "attestations"
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def verify_attestation(filename: str, digest: str) -> None:
+              results = json.loads((att_dir / f"{filename}.json").read_text())
+              if not isinstance(results, list) or not results:
+                  raise SystemExit(f"{filename}: empty attestation verification output")
+              for entry in results:
+                  vr = entry.get("verificationResult") or {}
+                  cert = (vr.get("signature") or {}).get("certificate") or {}
+                  stmt = vr.get("statement") or {}
+                  wf = (((stmt.get("predicate") or {}).get("buildDefinition") or {}).get("externalParameters") or {}).get("workflow") or {}
+                  subjects = stmt.get("subject") or []
+                  cert_ok = (
+                      cert.get("sourceRepositoryURI") == f"https://github.com/{repo}"
+                      and cert.get("sourceRepositoryRef") == "refs/heads/main"
+                      and cert.get("sourceRepositoryDigest") == sha
+                      and cert.get("runnerEnvironment") == "github-hosted"
+                      and cert.get("buildSignerURI") == expected_signer
+                      and cert.get("buildConfigURI") == expected_config
+                      and cert.get("runInvocationURI") == expected_invocation
+                  )
+                  wf_ok = (
+                      wf.get("repository") == f"https://github.com/{repo}"
+                      and wf.get("path") == ".github/workflows/ci.yml"
+                      and wf.get("ref") == "refs/heads/main"
+                  )
+                  subj_ok = any(
+                      isinstance(s, dict)
+                      and s.get("name") == filename
+                      and (s.get("digest") or {}).get("sha256") == digest
+                      for s in subjects
+                  )
+                  if cert_ok and wf_ok and subj_ok:
+                      return
+              raise SystemExit(
+                  f"{filename}: no verified attestation matched exact repo/workflow/main/sha/run/attempt/subject "
+                  f"(expected {expected_invocation}; partial reruns fail closed—run a full workflow rerun 'Re-run all jobs')"
+              )
+
+          zip_path = Path("verified") / zip_name
+          manifest_path = Path("verified") / manifest_name
+          zip_digest = sha256_file(zip_path)
+          manifest_digest = sha256_file(manifest_path)
+          verify_attestation(zip_name, zip_digest)
+          verify_attestation(manifest_name, manifest_digest)
+
+          manifest = json.loads(manifest_path.read_text())
+          if (
+              manifest.get("schema") != 1
+              or manifest.get("kind") != "conn-server-macos-arm64-unsigned"
+              or manifest.get("version") != version
+              or manifest.get("tag") is not None
+              or manifest.get("commit") != sha
+              or manifest.get("repository") != repo
+              or (manifest.get("run") or {}).get("id") != run_id
+              or str((manifest.get("run") or {}).get("attempt")) != run_attempt
+              or (manifest.get("zip") or {}).get("name") != zip_name
+              or (manifest.get("zip") or {}).get("sha256") != zip_digest
+              or (manifest.get("zip") or {}).get("bytes") != zip_path.stat().st_size
+          ):
+              raise SystemExit("Station unsigned manifest failed consistency checks")
+
+          with zip_path.open("rb") as fh:
+              if fh.read(4) != b"PK\x03\x04":
+                  raise SystemExit(f"{zip_name}: missing ZIP local header magic")
+          with zipfile.ZipFile(zip_path) as zf:
+              names = zf.namelist()
+              if any("_CodeSignature" in name for name in names):
+                  raise SystemExit(f"{zip_name}: unsigned Station archive contains _CodeSignature")
+              for required in ("Conn Server.app/Contents/Info.plist", "Conn Server.app/Contents/MacOS/conn-server"):
+                  if required not in names:
+                      raise SystemExit(f"{zip_name}: missing {required}")
+              info = plistlib.loads(zf.read("Conn Server.app/Contents/Info.plist"))
+              if (
+                  info.get("CFBundleIdentifier") != "com.nckrtl.conn-server"
+                  or info.get("CFBundleShortVersionString") != version
+                  or info.get("ConnServerCommit") != sha
+              ):
+                  raise SystemExit(f"{zip_name}: Info.plist metadata mismatch")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"zip_name={zip_name}\n")
+              out.write(f"zip_sha256={zip_digest}\n")
+              out.write(f"zip_bytes={zip_path.stat().st_size}\n")
+              out.write(f"manifest_name={manifest_name}\n")
+              out.write(f"manifest_sha256={manifest_digest}\n")
+              out.write(f"manifest_bytes={manifest_path.stat().st_size}\n")
+          PY
+
+      - name: Upload verified Station signing input
+        id: upload_verified
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-signing-verified-station-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: verified/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Confirm verified Station artifact record
+        id: confirm_artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: apple-signing-verified-station-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          ARTIFACT_ID: ${{ steps.upload_verified.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload_verified.outputs.artifact-digest }}
+          ZIP_NAME: ${{ steps.verify.outputs.zip_name }}
+          ZIP_SHA256: ${{ steps.verify.outputs.zip_sha256 }}
+          ZIP_BYTES: ${{ steps.verify.outputs.zip_bytes }}
+          MANIFEST_NAME: ${{ steps.verify.outputs.manifest_name }}
+          MANIFEST_SHA256: ${{ steps.verify.outputs.manifest_sha256 }}
+          MANIFEST_BYTES: ${{ steps.verify.outputs.manifest_bytes }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::missing numeric artifact-id"; exit 1; }
+          [[ "$ARTIFACT_DIGEST" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || { echo "::error::missing sha256 artifact-digest: $ARTIFACT_DIGEST"; exit 1; }
+          ARTIFACT_DIGEST="sha256:${ARTIFACT_DIGEST#sha256:}"
+          gh api "repos/hardimpactdev/orbit/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/artifact.json"
+          gh api --paginate "repos/hardimpactdev/orbit/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --slurp > "$RUNNER_TEMP/run-artifacts.json"
+          python3 -I - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          artifact_id = int(os.environ["ARTIFACT_ID"])
+          artifact_name = os.environ["ARTIFACT_NAME"]
+          artifact_digest = os.environ["ARTIFACT_DIGEST"]
+          run_id = int(os.environ["GITHUB_RUN_ID"])
+          sha = os.environ["GITHUB_SHA"]
+
+          item = json.loads((Path(os.environ["RUNNER_TEMP"]) / "artifact.json").read_text())
+          wr = item.get("workflow_run") or {}
+          if (
+              item.get("id") != artifact_id
+              or item.get("name") != artifact_name
+              or item.get("expired") is not False
+              or item.get("digest") != artifact_digest
+              or wr.get("id") != run_id
+              or wr.get("head_sha") != sha
+              or wr.get("head_branch") != "main"
+          ):
+              raise SystemExit(f"Verified artifact record mismatch: {item}")
+
+          pages = json.loads((Path(os.environ["RUNNER_TEMP"]) / "run-artifacts.json").read_text())
+          matches = [
+              a for page in pages for a in (page.get("artifacts") or [])
+              if a.get("name") == artifact_name and a.get("expired") is False
+          ]
+          if len(matches) != 1 or matches[0].get("id") != artifact_id or matches[0].get("digest") != artifact_digest:
+              raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"artifact_name={artifact_name}\n")
+              out.write(f"artifact_id={artifact_id}\n")
+              out.write(f"artifact_digest={artifact_digest}\n")
+          PY
+          {
+            echo "### Verified Station Signing Input"
+            echo "- Target: \`station-darwin-arm64\`"
+            echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
+            echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
+            echo "- Manifest: \`$MANIFEST_NAME\` ($MANIFEST_BYTES bytes, sha256 \`$MANIFEST_SHA256\`)"
+            echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ----------------------------------------------------------------------------
+  # Darwin Technician (technician-darwin-arm64) — production signing enabled
+  # Reuses the exact `orbit-agent-<sha>-darwin-arm64.tar.gz` from ci.yml's
+  # `release-agent-darwin` job without rebuilding or altering bytes.
+  # ----------------------------------------------------------------------------
+  attest-technician:
+    name: Attest Darwin Technician provenance
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/orbit' && inputs.technician
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    outputs:
+      run_attempt: ${{ steps.same_attempt.outputs.run_attempt }}
+    steps:
+      - name: Require same run attempt
+        id: same_attempt
+        env:
+          BUILD_ATTEMPT: ${{ inputs.technician_build_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            msg="Partial workflow rerun refused in Attest Darwin Technician provenance (release-agent-darwin attempt '${BUILD_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            echo "::error::$msg"
+            {
+              echo "### Partial Workflow Rerun Refused"
+              echo "$msg"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Download Darwin Technician release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}
+          path: stage
+
+      - name: Isolate and verify Darwin Technician archive
+        run: |
+          set -euo pipefail
+          archive="orbit-agent-$GITHUB_SHA-darwin-arm64.tar.gz"
+          if [[ ! -f "stage/$archive" || -L "stage/$archive" ]]; then
+            echo "::error::missing $archive"
+            exit 1
+          fi
+          if [[ ! -f "stage/$archive.sha256" || -L "stage/$archive.sha256" ]]; then
+            echo "::error::missing $archive.sha256"
+            exit 1
+          fi
+          (cd stage && sha256sum --check --strict "$archive.sha256")
+          mkdir -p unsigned
+          cp "stage/$archive" "unsigned/$archive"
+          entries="$(tar -tzf "unsigned/$archive")"
+          [ "$entries" = "orbit-agent" ] || { echo "::error::unexpected tar entries: $entries"; exit 1; }
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          [ "$actual" = "$archive" ] || { echo "::error::unexpected unsigned files: $actual"; exit 1; }
+
+      - name: Attest Darwin Technician archive
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: unsigned/orbit-agent-${{ github.sha }}-darwin-arm64.tar.gz
+
+  verify-technician:
+    name: Verify Darwin Technician provenance
+    needs: attest-technician
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/orbit' && inputs.technician
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      attestations: read
+      actions: read
+    outputs:
+      run_attempt: ${{ steps.same_attempt.outputs.run_attempt }}
+      artifact_name: ${{ steps.confirm_artifact.outputs.artifact_name }}
+      artifact_id: ${{ steps.confirm_artifact.outputs.artifact_id }}
+      artifact_digest: ${{ steps.confirm_artifact.outputs.artifact_digest }}
+      archive_sha256: ${{ steps.verify.outputs.archive_sha256 }}
+    steps:
+      - name: Require same run attempt
+        id: same_attempt
+        env:
+          BUILD_ATTEMPT: ${{ inputs.technician_build_attempt }}
+          ATTEST_ATTEMPT: ${{ needs.attest-technician.outputs.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$ATTEST_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            msg="Partial workflow rerun refused in Verify Darwin Technician provenance (release-agent-darwin attempt '${BUILD_ATTEMPT:-missing}', attest attempt '${ATTEST_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            echo "::error::$msg"
+            {
+              echo "### Partial Workflow Rerun Refused"
+              echo "$msg"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Download Darwin Technician release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-orbit-agent-darwin-arm64-attempt-${{ github.run_attempt }}
+          path: stage
+
+      - name: Verify Darwin Technician provenance and archive
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: technician-darwin-arm64
+        run: |
+          set -euo pipefail
+          archive="orbit-agent-$GITHUB_SHA-darwin-arm64.tar.gz"
+          if [[ ! -f "stage/$archive" || -L "stage/$archive" ]]; then
+            echo "::error::missing $archive"
+            exit 1
+          fi
+          if [[ ! -f "stage/$archive.sha256" || -L "stage/$archive.sha256" ]]; then
+            echo "::error::missing $archive.sha256"
+            exit 1
+          fi
+          (cd stage && sha256sum --check --strict "$archive.sha256")
+          mkdir -p verified
+          cp "stage/$archive" "verified/$archive"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          [ "$actual" = "$archive" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
+          if find verified -mindepth 1 \! -type f | grep -q .; then
+            echo "::error::non-regular entries in verified/"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/attestations"
+          gh attestation verify "verified/$archive" \
+            --repo hardimpactdev/orbit \
+            --signer-workflow hardimpactdev/orbit/.github/workflows/apple-signing-inputs.yml \
+            --source-ref refs/heads/main \
+            --source-digest "$GITHUB_SHA" \
+            --deny-self-hosted-runners \
+            --format json > "$RUNNER_TEMP/attestations/$archive.json"
+          python3 -I - "$archive" <<'PY'
+          import hashlib, json, os, sys, tarfile
+          from pathlib import Path
+
+          archive_name = sys.argv[1]
+          repo = "hardimpactdev/orbit"
+          sha = os.environ["GITHUB_SHA"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          expected_invocation = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{run_attempt}"
+          expected_signer = f"https://github.com/{repo}/.github/workflows/apple-signing-inputs.yml@refs/heads/main"
+          expected_config = f"https://github.com/{repo}/.github/workflows/ci.yml@refs/heads/main"
+          att_dir = Path(os.environ["RUNNER_TEMP"]) / "attestations"
+
+          archive_path = Path("verified") / archive_name
+          h = hashlib.sha256()
+          with archive_path.open("rb") as fh:
+              magic = fh.read(2)
+              if magic != b"\x1f\x8b":
+                  raise SystemExit(f"{archive_name}: missing gzip header")
+              h.update(magic)
+              for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                  h.update(chunk)
+          archive_digest = h.hexdigest()
+
+          results = json.loads((att_dir / f"{archive_name}.json").read_text())
+          if not isinstance(results, list) or not results:
+              raise SystemExit(f"{archive_name}: empty attestation verification output")
+          matched = False
+          for entry in results:
+              vr = entry.get("verificationResult") or {}
+              cert = (vr.get("signature") or {}).get("certificate") or {}
+              stmt = vr.get("statement") or {}
+              wf = (((stmt.get("predicate") or {}).get("buildDefinition") or {}).get("externalParameters") or {}).get("workflow") or {}
+              subjects = stmt.get("subject") or []
+              cert_ok = (
+                  cert.get("sourceRepositoryURI") == f"https://github.com/{repo}"
+                  and cert.get("sourceRepositoryRef") == "refs/heads/main"
+                  and cert.get("sourceRepositoryDigest") == sha
+                  and cert.get("runnerEnvironment") == "github-hosted"
+                  and cert.get("buildSignerURI") == expected_signer
+                  and cert.get("buildConfigURI") == expected_config
+                  and cert.get("runInvocationURI") == expected_invocation
+              )
+              wf_ok = (
+                  wf.get("repository") == f"https://github.com/{repo}"
+                  and wf.get("path") == ".github/workflows/ci.yml"
+                  and wf.get("ref") == "refs/heads/main"
+              )
+              subj_ok = any(
+                  isinstance(s, dict)
+                  and s.get("name") == archive_name
+                  and (s.get("digest") or {}).get("sha256") == archive_digest
+                  for s in subjects
+              )
+              if cert_ok and wf_ok and subj_ok:
+                  matched = True
+                  break
+          if not matched:
+              raise SystemExit(
+                  f"{archive_name}: no verified attestation matched exact repo/workflow/main/sha/run/attempt/subject "
+                  f"(expected {expected_invocation}; partial reruns fail closed—run a full workflow rerun 'Re-run all jobs')"
+              )
+
+          with tarfile.open(archive_path, "r:gz") as tf:
+              members = tf.getmembers()
+              if len(members) != 1 or members[0].name != "orbit-agent" or not members[0].isreg() or members[0].size <= 0:
+                  raise SystemExit(f"{archive_name}: expected single non-empty regular file 'orbit-agent', got {[(m.name, m.type, m.size) for m in members]}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"archive_name={archive_name}\n")
+              out.write(f"archive_sha256={archive_digest}\n")
+              out.write(f"archive_bytes={archive_path.stat().st_size}\n")
+          PY
+
+      - name: Upload verified Darwin Technician signing input
+        id: upload_verified
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-signing-verified-technician-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: verified/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Confirm verified Darwin Technician artifact record
+        id: confirm_artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: apple-signing-verified-technician-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          ARTIFACT_ID: ${{ steps.upload_verified.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload_verified.outputs.artifact-digest }}
+          ARCHIVE_NAME: ${{ steps.verify.outputs.archive_name }}
+          ARCHIVE_SHA256: ${{ steps.verify.outputs.archive_sha256 }}
+          ARCHIVE_BYTES: ${{ steps.verify.outputs.archive_bytes }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::missing numeric artifact-id"; exit 1; }
+          [[ "$ARTIFACT_DIGEST" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || { echo "::error::missing sha256 artifact-digest: $ARTIFACT_DIGEST"; exit 1; }
+          ARTIFACT_DIGEST="sha256:${ARTIFACT_DIGEST#sha256:}"
+          gh api "repos/hardimpactdev/orbit/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/artifact.json"
+          gh api --paginate "repos/hardimpactdev/orbit/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --slurp > "$RUNNER_TEMP/run-artifacts.json"
+          python3 -I - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          artifact_id = int(os.environ["ARTIFACT_ID"])
+          artifact_name = os.environ["ARTIFACT_NAME"]
+          artifact_digest = os.environ["ARTIFACT_DIGEST"]
+          run_id = int(os.environ["GITHUB_RUN_ID"])
+          sha = os.environ["GITHUB_SHA"]
+
+          item = json.loads((Path(os.environ["RUNNER_TEMP"]) / "artifact.json").read_text())
+          wr = item.get("workflow_run") or {}
+          if (
+              item.get("id") != artifact_id
+              or item.get("name") != artifact_name
+              or item.get("expired") is not False
+              or item.get("digest") != artifact_digest
+              or wr.get("id") != run_id
+              or wr.get("head_sha") != sha
+              or wr.get("head_branch") != "main"
+          ):
+              raise SystemExit(f"Verified artifact record mismatch: {item}")
+
+          pages = json.loads((Path(os.environ["RUNNER_TEMP"]) / "run-artifacts.json").read_text())
+          matches = [
+              a for page in pages for a in (page.get("artifacts") or [])
+              if a.get("name") == artifact_name and a.get("expired") is False
+          ]
+          if len(matches) != 1 or matches[0].get("id") != artifact_id or matches[0].get("digest") != artifact_digest:
+              raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"artifact_name={artifact_name}\n")
+              out.write(f"artifact_id={artifact_id}\n")
+              out.write(f"artifact_digest={artifact_digest}\n")
+          PY
+          {
+            echo "### Verified Darwin Technician Signing Input"
+            echo "- Target: \`technician-darwin-arm64\`"
+            echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
+            echo "- Archive: \`$ARCHIVE_NAME\` ($ARCHIVE_BYTES bytes, sha256 \`$ARCHIVE_SHA256\`)"
+            echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ----------------------------------------------------------------------------
+  # Commander Desktop (commander-darwin-arm64) — signing-readiness packaging ONLY
+  # Automatic signing remains disabled/refused pending Chromium (CEF) hardened
+  # runtime resolution (`ApprovedBundle::ConnGpui.is_release_signing_enabled() == false`).
+  # ----------------------------------------------------------------------------
+  build-commander:
+    name: Build Commander unsigned (macos-arm64)
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/orbit' && inputs.commander
+    runs-on: xcode-27
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: conn/apps/gpui
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      run_attempt: ${{ steps.version.outputs.run_attempt }}
+      cef_pin_status: ${{ steps.cef_release.outputs.cef_pin_status }}
+      cef_release_tag: ${{ steps.cef_release.outputs.cef_release_tag }}
+      cef_version: ${{ steps.cef_release.outputs.cef_version }}
+      cef_archive_sha256: ${{ steps.cef_release.outputs.cef_archive_sha256 }}
+      cef_archive_bytes: ${{ steps.cef_release.outputs.cef_archive_bytes }}
+    steps:
+      - name: macOS 27 with its SDK
+        # Before checkout: the repository root exists, a job's default folder does not yet.
+        working-directory: .
+        run: |
+          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::xcode-27 should be macOS 27 with the macOS 27 SDK"; exit 1; }
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-darwin
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: conn/apps/gpui/panels/tasks/package.json
+
+      - name: Runner and version
+        id: version
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = arm64 ] || { echo "::error::not an arm64 runner"; exit 1; }
+          sw_vers; rustc --version; bun --version
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "conn-app") | .version')"
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
+            || { echo "::error::invalid Commander version: $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Build release conn-app
+        env:
+          CONN_WEB_OFFICIAL_RELEASE: "1"
+        run: cargo build --locked --release -p conn-app --bin conn-app
+
+      - name: Resolve pinned Chromium release metadata
+        id: cef_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+
+          repo = "hardimpactdev/orbit"
+          asset_name = "conn-cef-macos-arm64.zip"
+          pin_path = Path("scripts/chromium-pin.json")
+          pin = json.loads(pin_path.read_text(encoding="utf-8"))
+          if not isinstance(pin, dict) or set(pin) != {"cef_version", "platform", "upstream_sha256", "upstream_bytes"}:
+              raise SystemExit(f"{pin_path}: invalid chromium-pin.json keys: {sorted(pin) if isinstance(pin, dict) else type(pin).__name__}")
+          if pin["platform"] != "macosarm64":
+              raise SystemExit(f"{pin_path}: unexpected platform {pin['platform']!r}")
+          cef_version = pin["cef_version"]
+          m = re.fullmatch(
+              r"([0-9]+\.[0-9]+\.[0-9]+)\+(g[0-9a-f]{7,})\+chromium-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+",
+              cef_version if isinstance(cef_version, str) else "",
+          )
+          if not m:
+              raise SystemExit(f"{pin_path}: invalid cef_version {cef_version!r}")
+          if not isinstance(pin["upstream_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", pin["upstream_sha256"]):
+              raise SystemExit(f"{pin_path}: invalid upstream_sha256")
+          if isinstance(pin["upstream_bytes"], bool) or not isinstance(pin["upstream_bytes"], int) or pin["upstream_bytes"] <= 0:
+              raise SystemExit(f"{pin_path}: invalid upstream_bytes")
+
+          tag = f"cef-{m.group(1)}-{m.group(2)}"
+          proc = subprocess.run(
+              ["gh", "api", "-i", f"repos/{repo}/releases/tags/{tag}"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          first_line = (proc.stdout.splitlines() or [""])[0]
+          status_match = re.match(r"^HTTP/[0-9.]+ ([0-9]{3})\b", first_line)
+          status = int(status_match.group(1)) if status_match else None
+
+          def emit(status_name: str, version: str = "", sha256: str = "", size: str = "") -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"cef_pin_status={status_name}\n")
+                  out.write(f"cef_release_tag={tag}\n")
+                  out.write(f"cef_version={version}\n")
+                  out.write(f"cef_archive_sha256={sha256}\n")
+                  out.write(f"cef_archive_bytes={size}\n")
+
+          if status == 404:
+              print(
+                  f"::notice::Fixed Chromium release {tag} is not published yet (HTTP 404); "
+                  f"assembling bootstrap readiness-only Commander bundle without OrbitCef* Info.plist pins "
+                  f"(never signable until {tag} is published)."
+              )
+              emit("unpinned-bootstrap")
+              raise SystemExit(0)
+
+          if proc.returncode != 0 or status != 200:
+              raise SystemExit(
+                  f"Failed to read fixed Chromium release {tag} (exit={proc.returncode}, http={status}): "
+                  f"{proc.stderr.strip() or first_line}"
+              )
+
+          sep = "\r\n\r\n" if "\r\n\r\n" in proc.stdout else "\n\n"
+          if sep not in proc.stdout:
+              raise SystemExit(f"Malformed gh api response for {tag}: missing header/body separator")
+          body = proc.stdout.split(sep, 1)[1]
+          release = json.loads(body)
+          if (
+              not isinstance(release, dict)
+              or release.get("draft") is not False
+              or release.get("prerelease") is not True
+              or release.get("tag_name") != tag
+          ):
+              raise SystemExit(f"Fixed Chromium release {tag} failed release metadata invariants")
+
+          assets = [
+              a for a in (release.get("assets") or [])
+              if isinstance(a, dict) and a.get("name") == asset_name
+          ]
+          if len(assets) != 1:
+              raise SystemExit(f"Fixed Chromium release {tag}: expected unique asset {asset_name}, found {len(assets)}")
+          asset = assets[0]
+          if asset.get("state") != "uploaded":
+              raise SystemExit(f"Fixed Chromium release {tag}: asset {asset_name} state is {asset.get('state')!r}")
+          digest = asset.get("digest")
+          digest_match = re.fullmatch(r"sha256:([0-9a-f]{64})", digest if isinstance(digest, str) else "")
+          if not digest_match:
+              raise SystemExit(f"Fixed Chromium release {tag}: asset {asset_name} missing valid sha256 digest ({digest!r})")
+          if digest_match.group(1) == pin["upstream_sha256"]:
+              raise SystemExit(f"Fixed Chromium release {tag}: asset {asset_name} digest must not match unsigned upstream tarball sha256")
+          size = asset.get("size")
+          if isinstance(size, bool) or not isinstance(size, int) or size < 140_000_000 or size > 256 * 1024 * 1024:
+              raise SystemExit(
+                  f"Fixed Chromium release {tag}: asset {asset_name} byte size {size!r} "
+                  f"outside allowed range [140000000, {256 * 1024 * 1024}]"
+              )
+
+          emit("pinned", cef_version, digest_match.group(1), str(size))
+          PY
+
+      - name: Package unsigned Conn GPUI.app ZIP
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          CEF_PIN_STATUS: ${{ steps.cef_release.outputs.cef_pin_status }}
+          CEF_VERSION: ${{ steps.cef_release.outputs.cef_version }}
+          CEF_ARCHIVE_SHA256: ${{ steps.cef_release.outputs.cef_archive_sha256 }}
+          CEF_ARCHIVE_BYTES: ${{ steps.cef_release.outputs.cef_archive_bytes }}
+        run: |
+          set -euo pipefail
+          zip_name="conn-gpui-$VERSION-macos-arm64-unsigned.zip"
+          mkdir -p dist/unsigned
+          cef_args=()
+          if [[ "$CEF_PIN_STATUS" == "pinned" ]]; then
+            cef_args=(
+              --cef-version "$CEF_VERSION"
+              --cef-archive-sha256 "$CEF_ARCHIVE_SHA256"
+              --cef-archive-bytes "$CEF_ARCHIVE_BYTES"
+            )
+          elif [[ "$CEF_PIN_STATUS" != "unpinned-bootstrap" ]]; then
+            echo "::error::unexpected cef_pin_status: $CEF_PIN_STATUS"
+            exit 1
+          fi
+          CONN_BUN="$(command -v bun)" scripts/bundle-app.sh --unsigned-release \
+            --version "$VERSION" --commit "$GITHUB_SHA" ${cef_args[@]+"${cef_args[@]}"} \
+            --zip "dist/unsigned/$zip_name"
+          actual="$(find dist/unsigned -mindepth 1 -maxdepth 1 -type f -exec basename {} \;)"
+          [ "$actual" = "$zip_name" ] || { echo "::error::unexpected staged Commander files: $actual"; exit 1; }
+          if find dist/unsigned -mindepth 1 \! -type f | grep -q .; then
+            echo "::error::non-regular entries in dist/unsigned"
+            exit 1
+          fi
+
+      - name: Upload staged Commander unsigned app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-signing-stage-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.CONN_GPUI }}/dist/unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+  attest-commander:
+    name: Attest Commander unsigned provenance
+    needs: build-commander
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/orbit' && inputs.commander
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    outputs:
+      run_attempt: ${{ steps.same_attempt.outputs.run_attempt }}
+    steps:
+      - name: Require same run attempt
+        id: same_attempt
+        env:
+          BUILD_ATTEMPT: ${{ needs.build-commander.outputs.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            msg="Partial workflow rerun refused in Attest Commander unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            echo "::error::$msg"
+            {
+              echo "### Partial Workflow Rerun Refused"
+              echo "$msg"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Download staged Commander unsigned app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apple-signing-stage-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: unsigned
+
+      - name: Assert exact Commander unsigned file
+        env:
+          VERSION: ${{ needs.build-commander.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
+            || { echo "::error::invalid Commander version: $VERSION"; exit 1; }
+          zip_name="conn-gpui-$VERSION-macos-arm64-unsigned.zip"
+          actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          [ "$actual" = "$zip_name" ] || { echo "::error::unexpected Commander files: $actual"; exit 1; }
+          if find unsigned -mindepth 1 \! -type f | grep -q .; then
+            echo "::error::non-regular entries in unsigned/"
+            exit 1
+          fi
+
+      - name: Attest Commander unsigned archive
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: unsigned/conn-gpui-${{ needs.build-commander.outputs.version }}-macos-arm64-unsigned.zip
+
+  verify-commander:
+    name: Verify Commander unsigned provenance
+    needs: [build-commander, attest-commander]
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.repository == 'hardimpactdev/orbit' && inputs.commander
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      attestations: read
+      actions: read
+    outputs:
+      run_attempt: ${{ steps.same_attempt.outputs.run_attempt }}
+      artifact_name: ${{ steps.confirm_artifact.outputs.artifact_name }}
+      artifact_id: ${{ steps.confirm_artifact.outputs.artifact_id }}
+      artifact_digest: ${{ steps.confirm_artifact.outputs.artifact_digest }}
+      zip_sha256: ${{ steps.verify.outputs.zip_sha256 }}
+      cef_pin_status: ${{ steps.verify.outputs.cef_pin_status }}
+    steps:
+      - name: Require same run attempt
+        id: same_attempt
+        env:
+          BUILD_ATTEMPT: ${{ needs.build-commander.outputs.run_attempt }}
+          ATTEST_ATTEMPT: ${{ needs.attest-commander.outputs.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$ATTEST_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            msg="Partial workflow rerun refused in Verify Commander unsigned provenance (build attempt '${BUILD_ATTEMPT:-missing}', attest attempt '${ATTEST_ATTEMPT:-missing}', current attempt '$GITHUB_RUN_ATTEMPT'). Same-attempt provenance fails closed so no prior attempt can be promoted or redispatched. Run a full workflow rerun ('Re-run all jobs') to rebuild, re-attest, and re-verify in one attempt."
+            echo "::error::$msg"
+            {
+              echo "### Partial Workflow Rerun Refused"
+              echo "$msg"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Download staged Commander unsigned app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apple-signing-stage-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: verified
+
+      - name: Verify Commander provenance and bundle
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build-commander.outputs.version }}
+          CEF_PIN_STATUS: ${{ needs.build-commander.outputs.cef_pin_status }}
+          CEF_VERSION: ${{ needs.build-commander.outputs.cef_version }}
+          CEF_ARCHIVE_SHA256: ${{ needs.build-commander.outputs.cef_archive_sha256 }}
+          CEF_ARCHIVE_BYTES: ${{ needs.build-commander.outputs.cef_archive_bytes }}
+          TARGET: commander-darwin-arm64
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
+            || { echo "::error::invalid Commander version: $VERSION"; exit 1; }
+          zip_name="conn-gpui-$VERSION-macos-arm64-unsigned.zip"
+          actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
+          [ "$actual" = "$zip_name" ] || { echo "::error::unexpected files in verified/: $actual"; exit 1; }
+          if find verified -mindepth 1 \! -type f | grep -q .; then
+            echo "::error::non-regular entries in verified/"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/attestations"
+          gh attestation verify "verified/$zip_name" \
+            --repo hardimpactdev/orbit \
+            --signer-workflow hardimpactdev/orbit/.github/workflows/apple-signing-inputs.yml \
+            --source-ref refs/heads/main \
+            --source-digest "$GITHUB_SHA" \
+            --deny-self-hosted-runners \
+            --format json > "$RUNNER_TEMP/attestations/$zip_name.json"
+          python3 -I - "$zip_name" <<'PY'
+          import hashlib, json, os, plistlib, re, sys, zipfile
+          from pathlib import Path
+
+          zip_name = sys.argv[1]
+          repo = "hardimpactdev/orbit"
+          sha = os.environ["GITHUB_SHA"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          version = os.environ["VERSION"]
+          cef_pin_status = os.environ.get("CEF_PIN_STATUS", "")
+          cef_version = os.environ.get("CEF_VERSION", "")
+          cef_archive_sha256 = os.environ.get("CEF_ARCHIVE_SHA256", "")
+          cef_archive_bytes = os.environ.get("CEF_ARCHIVE_BYTES", "")
+          expected_invocation = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{run_attempt}"
+          expected_signer = f"https://github.com/{repo}/.github/workflows/apple-signing-inputs.yml@refs/heads/main"
+          expected_config = f"https://github.com/{repo}/.github/workflows/ci.yml@refs/heads/main"
+          att_dir = Path(os.environ["RUNNER_TEMP"]) / "attestations"
+
+          zip_path = Path("verified") / zip_name
+          h = hashlib.sha256()
+          with zip_path.open("rb") as fh:
+              magic = fh.read(4)
+              if magic != b"PK\x03\x04":
+                  raise SystemExit(f"{zip_name}: missing ZIP local header magic")
+              h.update(magic)
+              for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                  h.update(chunk)
+          zip_digest = h.hexdigest()
+
+          results = json.loads((att_dir / f"{zip_name}.json").read_text())
+          if not isinstance(results, list) or not results:
+              raise SystemExit(f"{zip_name}: empty attestation verification output")
+          matched = False
+          for entry in results:
+              vr = entry.get("verificationResult") or {}
+              cert = (vr.get("signature") or {}).get("certificate") or {}
+              stmt = vr.get("statement") or {}
+              wf = (((stmt.get("predicate") or {}).get("buildDefinition") or {}).get("externalParameters") or {}).get("workflow") or {}
+              subjects = stmt.get("subject") or []
+              cert_ok = (
+                  cert.get("sourceRepositoryURI") == f"https://github.com/{repo}"
+                  and cert.get("sourceRepositoryRef") == "refs/heads/main"
+                  and cert.get("sourceRepositoryDigest") == sha
+                  and cert.get("runnerEnvironment") == "github-hosted"
+                  and cert.get("buildSignerURI") == expected_signer
+                  and cert.get("buildConfigURI") == expected_config
+                  and cert.get("runInvocationURI") == expected_invocation
+              )
+              wf_ok = (
+                  wf.get("repository") == f"https://github.com/{repo}"
+                  and wf.get("path") == ".github/workflows/ci.yml"
+                  and wf.get("ref") == "refs/heads/main"
+              )
+              subj_ok = any(
+                  isinstance(s, dict)
+                  and s.get("name") == zip_name
+                  and (s.get("digest") or {}).get("sha256") == zip_digest
+                  for s in subjects
+              )
+              if cert_ok and wf_ok and subj_ok:
+                  matched = True
+                  break
+          if not matched:
+              raise SystemExit(
+                  f"{zip_name}: no verified attestation matched exact repo/workflow/main/sha/run/attempt/subject "
+                  f"(expected {expected_invocation}; partial reruns fail closed—run a full workflow rerun 'Re-run all jobs')"
+              )
+
+          with zipfile.ZipFile(zip_path) as zf:
+              names = zf.namelist()
+              if any("_CodeSignature" in name for name in names):
+                  raise SystemExit(f"{zip_name}: unsigned Commander archive contains _CodeSignature")
+              if "Conn GPUI.app/Contents/Info.plist" not in names:
+                  raise SystemExit(f"{zip_name}: missing Conn GPUI.app/Contents/Info.plist")
+              macos_prefix = "Conn GPUI.app/Contents/MacOS/"
+              macos_entries = {
+                  name[len(macos_prefix):]
+                  for name in names
+                  if name.startswith(macos_prefix) and not name.endswith("/")
+              }
+              expected_macos = {
+                  "conn-app",
+                  "conn-browser-panel",
+                  "conn-cef-helper",
+                  "conn-cef-renderer",
+                  "conn-database-helper",
+              }
+              if macos_entries != expected_macos:
+                  raise SystemExit(
+                      f"{zip_name}: expected exact Contents/MacOS entries {sorted(expected_macos)}, "
+                      f"got {sorted(macos_entries)}"
+                  )
+              cef_helper_bytes = zf.read("Conn GPUI.app/Contents/MacOS/conn-cef-helper")
+              cef_renderer_bytes = zf.read("Conn GPUI.app/Contents/MacOS/conn-cef-renderer")
+              if not cef_helper_bytes or cef_helper_bytes != cef_renderer_bytes:
+                  raise SystemExit(
+                      f"{zip_name}: conn-cef-helper and conn-cef-renderer must be non-empty and byte-identical pre-sign"
+                  )
+              info = plistlib.loads(zf.read("Conn GPUI.app/Contents/Info.plist"))
+              if (
+                  info.get("CFBundleIdentifier") != "com.nckrtl.conn"
+                  or info.get("CFBundleShortVersionString") != version
+                  or info.get("OrbitSourceCommit") != sha
+              ):
+                  raise SystemExit(f"{zip_name}: Info.plist metadata mismatch")
+              cef_keys = ("OrbitCefVersion", "OrbitCefArchiveSha256", "OrbitCefArchiveBytes")
+              if cef_pin_status == "pinned":
+                  if not re.fullmatch(
+                      r"[0-9]+\.[0-9]+\.[0-9]+\+g[0-9a-f]{7,}\+chromium-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+",
+                      cef_version,
+                  ) or not re.fullmatch(r"[0-9a-f]{64}", cef_archive_sha256) or not re.fullmatch(r"[1-9][0-9]*", cef_archive_bytes):
+                      raise SystemExit(f"{zip_name}: invalid pinned CEF metadata inputs")
+                  val_bytes = info.get("OrbitCefArchiveBytes")
+                  if (
+                      not isinstance(info.get("OrbitCefVersion"), str)
+                      or info.get("OrbitCefVersion") != cef_version
+                      or not isinstance(info.get("OrbitCefArchiveSha256"), str)
+                      or info.get("OrbitCefArchiveSha256") != cef_archive_sha256
+                      or isinstance(val_bytes, bool)
+                      or not isinstance(val_bytes, int)
+                      or val_bytes != int(cef_archive_bytes)
+                      or val_bytes < 140_000_000
+                      or val_bytes > 256 * 1024 * 1024
+                  ):
+                      raise SystemExit(f"{zip_name}: Info.plist OrbitCef* metadata mismatch")
+              elif cef_pin_status == "unpinned-bootstrap":
+                  present = [k for k in cef_keys if k in info]
+                  if present:
+                      raise SystemExit(f"{zip_name}: unpinned bootstrap bundle unexpectedly contains {present}")
+              else:
+                  raise SystemExit(f"{zip_name}: unexpected CEF_PIN_STATUS {cef_pin_status!r}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"zip_name={zip_name}\n")
+              out.write(f"zip_sha256={zip_digest}\n")
+              out.write(f"zip_bytes={zip_path.stat().st_size}\n")
+              out.write(f"cef_pin_status={cef_pin_status}\n")
+          PY
+
+      - name: Upload verified Commander signing input
+        id: upload_verified
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-signing-verified-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: verified/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Confirm verified Commander artifact record
+        id: confirm_artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: apple-signing-verified-commander-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          ARTIFACT_ID: ${{ steps.upload_verified.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload_verified.outputs.artifact-digest }}
+          ZIP_NAME: ${{ steps.verify.outputs.zip_name }}
+          ZIP_SHA256: ${{ steps.verify.outputs.zip_sha256 }}
+          ZIP_BYTES: ${{ steps.verify.outputs.zip_bytes }}
+          CEF_PIN_STATUS: ${{ steps.verify.outputs.cef_pin_status }}
+          CEF_RELEASE_TAG: ${{ needs.build-commander.outputs.cef_release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::missing numeric artifact-id"; exit 1; }
+          [[ "$ARTIFACT_DIGEST" =~ ^(sha256:)?[0-9a-f]{64}$ ]] || { echo "::error::missing sha256 artifact-digest: $ARTIFACT_DIGEST"; exit 1; }
+          ARTIFACT_DIGEST="sha256:${ARTIFACT_DIGEST#sha256:}"
+          gh api "repos/hardimpactdev/orbit/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/artifact.json"
+          gh api --paginate "repos/hardimpactdev/orbit/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --slurp > "$RUNNER_TEMP/run-artifacts.json"
+          python3 -I - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          artifact_id = int(os.environ["ARTIFACT_ID"])
+          artifact_name = os.environ["ARTIFACT_NAME"]
+          artifact_digest = os.environ["ARTIFACT_DIGEST"]
+          run_id = int(os.environ["GITHUB_RUN_ID"])
+          sha = os.environ["GITHUB_SHA"]
+
+          item = json.loads((Path(os.environ["RUNNER_TEMP"]) / "artifact.json").read_text())
+          wr = item.get("workflow_run") or {}
+          if (
+              item.get("id") != artifact_id
+              or item.get("name") != artifact_name
+              or item.get("expired") is not False
+              or item.get("digest") != artifact_digest
+              or wr.get("id") != run_id
+              or wr.get("head_sha") != sha
+              or wr.get("head_branch") != "main"
+          ):
+              raise SystemExit(f"Verified artifact record mismatch: {item}")
+
+          pages = json.loads((Path(os.environ["RUNNER_TEMP"]) / "run-artifacts.json").read_text())
+          matches = [
+              a for page in pages for a in (page.get("artifacts") or [])
+              if a.get("name") == artifact_name and a.get("expired") is False
+          ]
+          if len(matches) != 1 or matches[0].get("id") != artifact_id or matches[0].get("digest") != artifact_digest:
+              raise SystemExit(f"Expected unique verified artifact {artifact_name} id={artifact_id}, got {matches}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"artifact_name={artifact_name}\n")
+              out.write(f"artifact_id={artifact_id}\n")
+              out.write(f"artifact_digest={artifact_digest}\n")
+          PY
+          {
+            echo "### Verified Commander Signing-Readiness Input (Signing Disabled / Gated on Chromium)"
+            echo "- Target: \`commander-darwin-arm64\` (packaging readiness only; automatic signing refused pending CEF)"
+            echo "- Chromium pin: \`$CEF_PIN_STATUS\` (fixed release tag \`$CEF_RELEASE_TAG\`; unpinned-bootstrap artifacts are never signable)"
+            echo "- Artifact: \`$ARTIFACT_NAME\` (id \`$ARTIFACT_ID\`, digest \`$ARTIFACT_DIGEST\`)"
+            echo "- ZIP: \`$ZIP_NAME\` ($ZIP_BYTES bytes, sha256 \`$ZIP_SHA256\`)"
+            echo "- Run: \`$GITHUB_RUN_ID\` attempt \`$GITHUB_RUN_ATTEMPT\`, commit \`$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
