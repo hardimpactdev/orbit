@@ -168,9 +168,19 @@ fn check_operation(doc: &Value, op: &Operation) {
                 schema,
                 description: _,
                 example: _,
+            }
+            | Parameter::Query {
+                name,
+                schema,
+                description: _,
+                example: _,
             } => {
                 assert_eq!(published["name"], *name, "CONTRACT {id}: parameter name");
-                assert_eq!(published["in"], "path", "CONTRACT {id}: {name} location");
+                assert_eq!(
+                    published["in"],
+                    parameter.location().as_str(),
+                    "CONTRACT {id}: {name} location"
+                );
                 assert_eq!(
                     published["required"], true,
                     "CONTRACT {id}: {name} required"
@@ -198,10 +208,7 @@ fn check_operation(doc: &Value, op: &Operation) {
     let in_path: Vec<&str> = op
         .parameters
         .iter()
-        .filter(|parameter| match parameter {
-            Parameter::Path { .. } => true,
-            Parameter::Component { location, .. } => *location == Location::Path,
-        })
+        .filter(|parameter| parameter.location() == Location::Path)
         .map(Parameter::name)
         .collect();
     assert_eq!(placeholders, in_path, "CONTRACT {id}: path parameters");
