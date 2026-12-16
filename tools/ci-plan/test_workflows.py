@@ -56,7 +56,7 @@ SELF_HOSTED_TRUST_CONDITION = (
     " && github.event.pull_request.user.id == 331678173"
     " && github.actor == 'orbit-nckrtl[bot]'"
     " && github.actor_id == '331678173'"
-    " && github.triggering_actor == 'orbit-nckrtl[bot]'"
+    " && (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl')"
     " && github.event.sender.type == 'Bot'"
     " && github.event.sender.login == 'orbit-nckrtl[bot]'"
     " && github.event.sender.id == 331678173)"
@@ -563,7 +563,7 @@ class WorkflowTests(unittest.TestCase):
                 expected_expr.replace("&& github.event.pull_request.user.id == 331678173 ", ""),
                 expected_expr.replace("&& github.actor == 'orbit-nckrtl[bot]' ", ""),
                 expected_expr.replace("&& github.actor_id == '331678173' ", ""),
-                expected_expr.replace("&& github.triggering_actor == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace("&& (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl') ", ""),
                 expected_expr.replace("&& github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' ", "&& github.event.sender.login == 'orbit-nckrtl[bot]' "),
                 expected_expr.replace("&& github.event.sender.login == 'orbit-nckrtl[bot]' ", ""),
                 expected_expr.replace(" && github.event.sender.id == 331678173", ""),
@@ -727,6 +727,7 @@ class WorkflowTests(unittest.TestCase):
                 "github.event.pull_request.user.id": 331678173,
                 "github.event.pull_request.author_association": "CONTRIBUTOR",
             }
+            owner_bot_pr_rerun = official_app_bot_pr | {"github.triggering_actor": "nckrtl"}
             push_base = {
                 flag_key: "true",
                 "github.repository": "hardimpactdev/orbit",
@@ -789,6 +790,11 @@ class WorkflowTests(unittest.TestCase):
                             "github.event.pull_request.user.login": "Orbit-Nckrtl[bot]",
                         },
                     )),
+                    target_runner,
+                )
+                self.assertEqual(str(eval_github_expression(expr, owner_bot_pr_rerun)), target_runner)
+                self.assertEqual(
+                    str(eval_github_expression(expr, official_app_bot_pr | {"github.triggering_actor": "NCKRTL"})),
                     target_runner,
                 )
                 self.assertEqual(str(eval_github_expression(expr, push_base)), target_runner)
@@ -1087,8 +1093,18 @@ class WorkflowTests(unittest.TestCase):
                         "github.event.pull_request.user.login": "orbit-other[bot]",
                         "github.event.pull_request.user.id": 331678999,
                     }),
-                    ("mismatched trigger: human re-running official app bot PR", official_app_bot_pr | {
-                        "github.triggering_actor": "nckrtl",
+                    ("owner rerun of fork PR", owner_bot_pr_rerun | {
+                        "github.event.pull_request.head.repo.full_name": "outsider/orbit",
+                    }),
+                    ("owner rerun on alternate repo", owner_bot_pr_rerun | {"github.repository": "other-org/orbit"}),
+                    ("owner rerun of pull_request_target", owner_bot_pr_rerun | {"github.event_name": "pull_request_target"}),
+                    ("owner rerun with flag off", owner_bot_pr_rerun | {flag_key: "false"}),
+                    ("owner rerun with wrong author", owner_bot_pr_rerun | {"github.event.pull_request.user.id": 331678174}),
+                    ("owner rerun with wrong actor", owner_bot_pr_rerun | {"github.actor": "dependabot[bot]"}),
+                    ("owner rerun with wrong actor_id", owner_bot_pr_rerun | {"github.actor_id": "331678174"}),
+                    ("owner rerun with wrong sender", owner_bot_pr_rerun | {"github.event.sender.id": 331678174}),
+                    ("other human re-running official app bot PR", official_app_bot_pr | {
+                        "github.triggering_actor": "maintainer",
                     }),
                     ("mismatched trigger: other bot re-running official app bot PR", official_app_bot_pr | {
                         "github.triggering_actor": "github-actions[bot]",
@@ -1170,6 +1186,7 @@ class WorkflowTests(unittest.TestCase):
                     self.assertIs(eval_github_expression(account_match_expr, ctx), False, label)
 
                 self.assertIs(eval_github_expression(app_bot_match_expr, official_app_bot_pr), True)
+                self.assertIs(eval_github_expression(app_bot_match_expr, owner_bot_pr_rerun), True)
                 for label, ctx in (
                     ("human OWNER PR", pr_base),
                     ("verified human PR", verified_id_pr),
@@ -1190,7 +1207,7 @@ class WorkflowTests(unittest.TestCase):
                     ("wrong actor", official_app_bot_pr | {"github.actor": "dependabot[bot]"}),
                     ("wrong actor_id", official_app_bot_pr | {"github.actor_id": "331678174"}),
                     ("leading-zero actor_id", official_app_bot_pr | {"github.actor_id": "0331678173"}),
-                    ("mismatched triggering_actor", official_app_bot_pr | {"github.triggering_actor": "nckrtl"}),
+                    ("other human rerun", official_app_bot_pr | {"github.triggering_actor": "maintainer"}),
                     ("wrong sender.type", official_app_bot_pr | {"github.event.sender.type": "User"}),
                     ("wrong sender.login", official_app_bot_pr | {"github.event.sender.login": "dependabot[bot]"}),
                     ("wrong sender.id", official_app_bot_pr | {"github.event.sender.id": 331678174}),
