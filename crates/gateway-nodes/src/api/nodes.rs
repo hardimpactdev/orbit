@@ -1032,7 +1032,11 @@ async fn role_add(
     check_role_add_singleton(&node, &role).await?;
     check_role_add_conflict(&role, &n.roles)?;
     let merged_settings = match &body.settings {
-        Some(patch) => Some(super::node_settings::apply_settings_patch(&n, patch)?),
+        Some(patch) => Some(super::node_settings::apply_settings_patch(
+            &n,
+            &n.platform,
+            patch,
+        )?),
         None => None,
     };
     if n.roles
@@ -1057,7 +1061,11 @@ async fn role_add(
         check_role_add_singleton(&node, &role).await?;
         check_role_add_state(&node, &role, &current_node.roles)?;
         if let Some(patch) = &body.settings {
-            let next = super::node_settings::apply_settings_patch(&current_node, patch)?;
+            let next = super::node_settings::apply_settings_patch(
+                &current_node,
+                &current_node.platform,
+                patch,
+            )?;
             db::node_settings::set_settings(&node, &next).await?;
         } else if let Some(next) = &merged_settings {
             db::node_settings::set_settings(&node, next).await?;

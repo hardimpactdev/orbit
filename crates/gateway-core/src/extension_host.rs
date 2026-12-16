@@ -408,6 +408,8 @@ impl<S: Resources> Host for GatewayHost<S> {
                     wireguard_address: node.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok()),
                     serves_routes: crate::validation::domain::serves_routes(&node),
                     max_concurrent_vms: node.settings.concurrent_vms(),
+                    task_instances: node.settings.task_instances,
+                    task_slots: node.settings.task_slots,
                     name: node.name,
                     platform: node.platform,
                     roles: node

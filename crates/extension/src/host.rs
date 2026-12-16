@@ -60,6 +60,12 @@ pub struct NodeFacts {
     /// The most task VMs it runs at once, from its `max_concurrent_vms` setting (default `2`). Only a macOS node's cap
     /// is read.
     pub max_concurrent_vms: u8,
+    /// Whether this Linux `app-dev` node is opted into running Orbit task Instances (`true` = eligible, `false` =
+    /// disabled, `None` = unset).
+    pub task_instances: Option<bool>,
+    /// Maximum number of awake or creating non-default development Instances allowed before new Linux task Instances
+    /// stop admitting onto this node (`None` = unset).
+    pub task_slots: Option<u16>,
 }
 
 /// Credentials and network address for a managed database.

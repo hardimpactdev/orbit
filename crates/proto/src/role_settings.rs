@@ -40,6 +40,9 @@ pub const MAX_NESTED_MEMORY_CAP_GIB: u32 = 1024;
 /// Most VMs Apple's Virtualization.framework runs on one macOS host at once, and the default cap.
 pub const MAX_CONCURRENT_VMS_LIMIT: u8 = 2;
 
+/// Maximum per-node slot ceiling for Linux Orbit task instance admission.
+pub const MAX_TASK_SLOTS: u16 = 64;
+
 /// Conservative default list of non-auth tracking/CDN cookies Varnish ignores before deciding
 /// whether an incoming request is cookieless (cacheable) or carries app cookies (`pass`).
 /// Entries match exact cookie names or prefix wildcards ending in `*`.
@@ -143,6 +146,16 @@ pub struct RoleSettings {
     /// admits a task's VM, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_vms: Option<u8>,
+    /// Whether this Linux `app-dev` node is opted into running Orbit task Instances (`true` = eligible, `false` =
+    /// disabled, `None` = unset). The Gateway reads it when admitting Linux task Instances, so it takes effect without
+    /// `node:converge` and is not part of [`RoleSettings::digest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_instances: Option<bool>,
+    /// Maximum number of awake or creating non-default development Instances (shared across task Instances and feature
+    /// Instances) allowed before new Linux task Instances stop admitting onto this node (`1..=64`). The Gateway reads it
+    /// on admission, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_slots: Option<u16>,
 }
 
 impl RoleSettings {
@@ -278,6 +291,14 @@ impl RoleSettings {
                 format!("must be an integer from 1 to {MAX_CONCURRENT_VMS_LIMIT}"),
             ));
         }
+        if let Some(slots) = self.task_slots
+            && !(1..=MAX_TASK_SLOTS).contains(&slots)
+        {
+            return Err(err(
+                "task_slots",
+                format!("must be an integer from 1 to {MAX_TASK_SLOTS}"),
+            ));
+        }
         if let Some(cap) = self.nested_memory_cap_gib
             && !(1..=MAX_NESTED_MEMORY_CAP_GIB).contains(&cap)
         {
@@ -378,9 +399,12 @@ impl RoleSettings {
     /// Canonical SHA-256 hex digest of these non-secret settings, for converge drift comparison.
     #[must_use]
     pub fn digest(&self) -> String {
-        // The Gateway alone reads `max_concurrent_vms`: changing it is never converge drift.
+        // The Gateway alone reads `max_concurrent_vms`, `task_instances`, and `task_slots`:
+        // changing them is never converge drift.
         let held = Self {
             max_concurrent_vms: None,
+            task_instances: None,
+            task_slots: None,
             ..self.clone()
         };
         let bytes = serde_json::to_vec(&held).expect("RoleSettings serializes");
@@ -432,6 +456,63 @@ mod tests {
             .validate()
             .unwrap_err();
             assert_eq!(err.field, "max_concurrent_vms");
+        }
+    }
+
+    #[test]
+    fn task_instances_and_task_slots_validate_roundtrip_and_never_converge_drift() {
+        let base_digest = RoleSettings::default().digest();
+        let with_port = RoleSettings {
+            caddy_http_port: Some(8480),
+            ..Default::default()
+        };
+        let with_port_digest = with_port.digest();
+
+        for (task_instances, task_slots) in [
+            (Some(true), None),
+            (Some(false), None),
+            (None, Some(1)),
+            (None, Some(MAX_TASK_SLOTS)),
+            (Some(true), Some(8)),
+            (Some(false), Some(MAX_TASK_SLOTS)),
+        ] {
+            let s = RoleSettings {
+                task_instances,
+                task_slots,
+                ..Default::default()
+            };
+            assert_eq!(s.validate(), Ok(()), "{s:?}");
+            assert_eq!(s.digest(), base_digest, "no drift from default for {s:?}");
+
+            let json = serde_json::to_value(&s).unwrap();
+            let decoded: RoleSettings = serde_json::from_value(json).unwrap();
+            assert_eq!(decoded, s);
+
+            let combined = RoleSettings {
+                task_instances,
+                task_slots,
+                ..with_port.clone()
+            };
+            assert_eq!(combined.validate(), Ok(()));
+            assert_eq!(
+                combined.digest(),
+                with_port_digest,
+                "no drift from non-default settings for {combined:?}"
+            );
+        }
+
+        for bad in [0, MAX_TASK_SLOTS + 1, u16::MAX] {
+            let err = RoleSettings {
+                task_slots: Some(bad),
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err();
+            assert_eq!(err.field, "task_slots", "slots {bad}");
+            assert_eq!(
+                err.message,
+                format!("must be an integer from 1 to {MAX_TASK_SLOTS}")
+            );
         }
     }
 

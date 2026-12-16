@@ -351,6 +351,8 @@ mod tests {
             serves_routes: false,
             roles: roles.iter().map(|role| (*role).into()).collect(),
             max_concurrent_vms: 2,
+            task_instances: None,
+            task_slots: None,
         }
     }
 

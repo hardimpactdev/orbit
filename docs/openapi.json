@@ -1647,7 +1647,7 @@
                   },
                   "settings": {
                     "$ref": "#/components/schemas/NodeRoleSettings",
-                    "description": "Patch of per-node role settings; send `null` for a field to clear it back to its default. Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` returns `409 node.role_active`."
+                    "description": "Patch of per-node role settings; send `null` for a field to clear it back to its default. Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` returns `409 node.role_active`. `max_concurrent_vms` (macOS only), `task_instances`, and `task_slots` (Linux only) take effect in the Gateway at once without `node:converge`."
                   }
                 }
               }
@@ -1934,7 +1934,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Updates the same role settings as the `settings` field of `PATCH /api/v1/nodes/{node}`. Omitted fields keep their values. Send null for a field to clear its override. Run node converge to apply the settings, except `max_concurrent_vms`, which takes effect in the Gateway at once.",
+        "description": "Updates the same role settings as the `settings` field of `PATCH /api/v1/nodes/{node}`. Omitted fields keep their values. Send null for a field to clear its override. Run node converge to apply the settings, except `max_concurrent_vms`, `task_instances`, and `task_slots`, which take effect in the Gateway at once.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -2208,7 +2208,7 @@
                   },
                   "settings": {
                     "$ref": "#/components/schemas/NodeRoleSettings",
-                    "description": "Optional patch of per-node role settings persisted before the role runs; send `null` for a field to clear it back to its default. Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` returns `409 node.role_active`."
+                    "description": "Optional patch of per-node role settings persisted before the role runs; send `null` for a field to clear it back to its default. Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` returns `409 node.role_active`. Platform guards apply here as well (`max_concurrent_vms` is macOS-only; `task_instances` and `task_slots` are Linux-only, while `null` clears on any platform)."
                   }
                 },
                 "additionalProperties": false
@@ -29529,6 +29529,22 @@
             "maximum": 2,
             "default": 2,
             "description": "The most task VMs the Gateway runs at once on a macOS node (default `2`, the Apple Virtualization.framework limit on concurrent VMs); only a macOS node takes it (`422 validation.failed` otherwise). A task start that finds no free slot waits in the node's first-in, first-out queue. It takes effect in the Gateway at once, without `node:converge`: a lower cap stops no running VM and only limits later starts, and a higher cap starts queued tasks immediately."
+          },
+          "task_instances": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether this Linux `app-dev` node is opted into running Orbit task Instances (`true` enables admission, `false` disables it, `null` clears the override). Only a Linux node accepts non-null values (`422 validation.failed` on `macos` or `ipados`); `null` clears on any platform. Takes effect in the Gateway immediately without `node:converge` and never stops existing running Instances."
+          },
+          "task_slots": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 64,
+            "description": "Maximum number of awake or creating non-default development Instances (shared across task Instances and feature Instances) allowed before new Linux task Instances stop admitting onto this node (`1` to `64`, or `null` to clear). Only a Linux node accepts non-null values (`422 validation.failed` on `macos` or `ipados`); `null` clears on any platform. Takes effect in the Gateway immediately without `node:converge`; lowering the cap only governs future admissions and never stops existing running Instances."
           }
         }
       },
