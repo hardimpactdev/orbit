@@ -61,13 +61,26 @@ impl Roster {
         self.tasks.is_empty() && self.held_notifications.is_empty()
     }
 
+    /// Holds a finished task until its wake. It keeps the wait mark it had on the roster, which
+    /// `remove` clears next.
     pub(crate) fn hold_notification(&mut self, task: &Value) {
+        let mut task = task.clone();
+        self.mark_awaited(&mut task);
         self.held_notifications
             .retain(|old| old["taskId"] != task["taskId"]);
         if self.held_notifications.len() == LINK_CAP {
             self.held_notifications.pop_front();
         }
-        self.held_notifications.push_back(task.clone());
+        self.held_notifications.push_back(task);
+    }
+
+    fn mark_awaited(&self, task: &mut Value) {
+        if task["taskId"]
+            .as_str()
+            .is_some_and(|id| self.awaited.iter().any(|a| a == id))
+        {
+            task["awaited"] = json!(true);
+        }
     }
 
     pub(crate) fn release_notifications(&mut self) {
@@ -154,12 +167,7 @@ impl Roster {
             .iter()
             .map(|task| {
                 let mut task = task.clone();
-                if task["taskId"]
-                    .as_str()
-                    .is_some_and(|id| self.awaited.iter().any(|a| a == id))
-                {
-                    task["awaited"] = json!(true);
-                }
+                self.mark_awaited(&mut task);
                 task
             })
             .collect();

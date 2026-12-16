@@ -2382,3 +2382,265 @@ fn auto_fallback_is_once_per_matching_native_session_on_an_auto_user_turn() {
         ));
     }
 }
+
+// Background commands that finish while Claude is still replying. Station holds each result for
+// the later wake; the held entry is the same command the roster showed.
+
+fn launch(m: &mut Mapper<FixedEnv>, task_id: &str, tool: Option<&str>, description: &str) {
+    if let Some(tool) = tool {
+        m.handle(Inbound::from_value(json!({
+            "type": "assistant", "parent_tool_use_id": null, "uuid": format!("call-{task_id}"),
+            "message": {"id": format!("msg-{task_id}"), "content": [{"type": "tool_use",
+                "id": tool, "name": "Bash",
+                "input": {"command": format!("{description} --{task_id}"), "run_in_background": true}}]},
+        })));
+    }
+    let mut started = json!({
+        "type": "system", "subtype": "task_started", "session_id": "s", "task_id": task_id,
+        "task_type": "local_bash", "description": description, "is_backgrounded": true,
+    });
+    if let Some(tool) = tool {
+        started["tool_use_id"] = json!(tool);
+    }
+    m.handle(Inbound::from_value(started));
+    if let Some(tool) = tool {
+        m.handle(Inbound::from_value(json!({
+            "type": "user", "parent_tool_use_id": null, "uuid": format!("result-{task_id}"),
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool,
+                "content": format!("Command running in background with ID: {task_id}")}]},
+        })));
+    }
+}
+
+/// The roster entry of a command launched by [`launch`] with a tool call.
+fn launched(task_id: &str, tool: &str, description: &str) -> Value {
+    json!({
+        "taskId": task_id, "kind": "command", "description": description,
+        "nativeItemId": tool, "itemId": ids::turn_item_from_item(DRIVER, tool),
+        "sourceThreadId": THREAD, "command": format!("{description} --{task_id}"),
+    })
+}
+
+fn awaited(mut task: Value) -> Value {
+    task["awaited"] = json!(true);
+    task
+}
+
+fn reply_text(uuid: &str, text: &str) -> Value {
+    json!({"type": "assistant", "parent_tool_use_id": null, "uuid": uuid,
+        "message": {"id": format!("msg-{uuid}"), "content": [{"type": "text", "text": text}]}})
+}
+
+fn finished(task_id: &str, tool: Option<&str>, status: &str) -> Value {
+    let mut frame = json!({"type": "system", "subtype": "task_notification", "session_id": "s",
+        "task_id": task_id, "status": status, "summary": format!("{task_id} {status}")});
+    if let Some(tool) = tool {
+        frame["tool_use_id"] = json!(tool);
+    }
+    frame
+}
+
+fn final_result(text: &str) -> Value {
+    json!({"type": "result", "subtype": "success", "is_error": false,
+        "terminal_reason": "completed", "result": text, "duration_ms": 1,
+        "duration_api_ms": 1, "num_turns": 1, "usage": {}, "modelUsage": {}, "total_cost_usd": 0})
+}
+
+/// Claude's wake after the turn: a new turn of its own, with no turn of ours running.
+fn wake_turn(m: &mut Mapper<FixedEnv>) -> Vec<Value> {
+    let mut outs = m.handle(Inbound::from_value(
+        json!({"type": "system", "subtype": "init",
+        "session_id": "s", "cwd": "/workspace", "tools": [], "model": "claude-sonnet-4-6"}),
+    ));
+    outs.extend(m.handle(Inbound::from_value(reply_text("wake", "Back to it."))));
+    outs.iter()
+        .filter_map(|o| match o {
+            Out::Event(e @ ProviderEvent::ContinuationRequested(_)) => Some(to_json(e)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The roster as published right now, through the real marking call (it publishes on a match).
+fn roster_now(m: &mut Mapper<FixedEnv>, thread: &Value, live: &str) -> Value {
+    let (matched, outs) = m.await_background_tasks(thread, &[live.to_string()], true);
+    assert_eq!(matched, vec![live.to_string()]);
+    last_roster(&outs).unwrap()
+}
+
+fn task<'a>(roster: &'a Value, task_id: &str) -> Option<&'a Value> {
+    roster.as_array()?.iter().find(|t| t["taskId"] == task_id)
+}
+
+/// An awaited command that finishes while Claude writes its final reply stays listed with its
+/// wait mark and launch identity until its wake takes it in. A second awaited command, still
+/// running, and an unawaited one keep their own state.
+#[test]
+fn an_awaited_command_finishing_during_the_final_reply_keeps_its_identity() {
+    let mut m = Mapper::new(FixedEnv::default(), SESSION);
+    let thread = provider_thread("held-await");
+    let thread_json = serde_json::to_value(&thread).unwrap();
+    m.begin_turn(
+        &turn_input(1, &thread, "run the checks", "full-access"),
+        "default",
+    );
+    launch(&mut m, "bg-tests", Some("toolu-tests"), "Run tests");
+    launch(&mut m, "bg-lint", Some("toolu-lint"), "Run lint");
+    launch(&mut m, "bg-serve", Some("toolu-serve"), "Serve docs");
+    let tests = awaited(launched("bg-tests", "toolu-tests", "Run tests"));
+    let lint = awaited(launched("bg-lint", "toolu-lint", "Run lint"));
+    let serve = launched("bg-serve", "toolu-serve", "Serve docs");
+
+    let (matched, outs) =
+        m.await_background_tasks(&thread_json, &["bg-tests".into(), "bg-lint".into()], true);
+    assert_eq!(matched, vec!["bg-tests".to_string(), "bg-lint".to_string()]);
+    assert_eq!(
+        last_roster(&outs),
+        Some(json!([tests, lint, serve])),
+        "after the explicit wait"
+    );
+
+    // The final reply has started; the awaited test run finishes under it.
+    m.handle(Inbound::from_value(reply_text(
+        "final",
+        "Checks are running.",
+    )));
+    let outs = m.handle(Inbound::from_value(finished(
+        "bg-tests",
+        Some("toolu-tests"),
+        "completed",
+    )));
+    let roster = last_roster(&outs).expect("the finish publishes the roster");
+    assert_eq!(
+        task(&roster, "bg-tests"),
+        Some(&tests),
+        "held after notification"
+    );
+    assert_eq!(task(&roster, "bg-lint"), Some(&lint));
+    assert_eq!(task(&roster, "bg-serve"), Some(&serve));
+    assert_eq!(roster.as_array().map(Vec::len), Some(3));
+
+    // A duplicate notification with another outcome changes nothing.
+    let outs = m.handle(Inbound::from_value(finished(
+        "bg-tests",
+        Some("toolu-tests"),
+        "failed",
+    )));
+    assert_eq!(last_roster(&outs), None);
+
+    let outs = m.handle(Inbound::from_value(final_result("Checks are running.")));
+    let roster = last_roster(&outs).expect("the result publishes the roster");
+    assert_eq!(
+        task(&roster, "bg-tests"),
+        Some(&tests),
+        "held after the final result"
+    );
+    assert_eq!(task(&roster, "bg-lint"), Some(&lint));
+    assert_eq!(task(&roster, "bg-serve"), Some(&serve));
+    assert!(m.has_pending_background_work());
+
+    // One wake, with the original outcome.
+    let wakes = wake_turn(&mut m);
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert_eq!(
+        wakes[0]["notification"],
+        json!({"outcome": "completed", "source": {"kind": "command"},
+            "summary": "Command \"Run tests\" finished"})
+    );
+    m.begin_continuation(
+        &turn_input(2, &thread, "continue", "full-access"),
+        "default",
+    );
+    let roster = roster_now(&mut m, &thread_json, "bg-lint");
+    assert_eq!(
+        roster,
+        json!([lint, serve]),
+        "the held entry and its mark leave together"
+    );
+}
+
+/// Unawaited and explicitly unmarked commands that finish during the final reply are held
+/// unmarked, with only the identity they had. A task with no launch tool call gets none.
+/// Failed and stopped results keep their outcomes.
+#[test]
+fn unmarked_commands_finishing_during_the_final_reply_stay_unmarked() {
+    let mut m = Mapper::new(FixedEnv::default(), SESSION);
+    let thread = provider_thread("held-plain");
+    let thread_json = serde_json::to_value(&thread).unwrap();
+    m.begin_turn(&turn_input(1, &thread, "build", "full-access"), "default");
+    launch(&mut m, "bg-build", None, "Build");
+    launch(&mut m, "bg-watch", Some("toolu-watch"), "Watch");
+    launch(&mut m, "bg-keep", Some("toolu-keep"), "Keep");
+    let (matched, _) = m.await_background_tasks(&thread_json, &["bg-watch".into()], true);
+    assert_eq!(matched, vec!["bg-watch".to_string()]);
+    let (matched, outs) = m.await_background_tasks(&thread_json, &["bg-watch".into()], false);
+    assert_eq!(matched, vec!["bg-watch".to_string()]);
+    let build = json!({"taskId": "bg-build", "kind": "command", "description": "Build"});
+    let watch = launched("bg-watch", "toolu-watch", "Watch");
+    let keep = launched("bg-keep", "toolu-keep", "Keep");
+    assert_eq!(last_roster(&outs), Some(json!([build, watch, keep])));
+
+    m.handle(Inbound::from_value(reply_text("final", "Started.")));
+    m.handle(Inbound::from_value(finished("bg-build", None, "failed")));
+    m.handle(Inbound::from_value(finished(
+        "bg-watch",
+        Some("toolu-watch"),
+        "stopped",
+    )));
+    let outs = m.handle(Inbound::from_value(final_result("Started.")));
+    assert_eq!(last_roster(&outs), Some(json!([keep, build, watch])));
+
+    let wakes = wake_turn(&mut m);
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    // The existing notice folds a failure and a stop into one failed notice.
+    assert_eq!(
+        wakes[0]["notification"],
+        json!({"outcome": "failed", "source": {"kind": "command"},
+            "summary": "Command \"Build\" and command \"Watch\" failed"})
+    );
+    m.begin_continuation(
+        &turn_input(2, &thread, "continue", "full-access"),
+        "default",
+    );
+    let (_, outs) = m.await_background_tasks(&thread_json, &["bg-keep".into()], false);
+    assert_eq!(last_roster(&outs), Some(json!([keep])));
+}
+
+/// An awaited command that finishes with no turn running is owed to its wake with its mark,
+/// and leaves with the continuation.
+#[test]
+fn an_awaited_command_finishing_while_idle_keeps_its_identity_until_its_wake() {
+    let mut m = Mapper::new(FixedEnv::default(), SESSION);
+    let thread = provider_thread("idle-await");
+    let thread_json = serde_json::to_value(&thread).unwrap();
+    m.begin_turn(&turn_input(1, &thread, "run", "full-access"), "default");
+    launch(&mut m, "bg-tests", Some("toolu-tests"), "Run tests");
+    launch(&mut m, "bg-lint", Some("toolu-lint"), "Run lint");
+    m.await_background_tasks(&thread_json, &["bg-tests".into(), "bg-lint".into()], true);
+    m.handle(Inbound::from_value(reply_text("final", "Waiting.")));
+    m.handle(Inbound::from_value(final_result("Waiting.")));
+    let tests = awaited(launched("bg-tests", "toolu-tests", "Run tests"));
+    let lint = awaited(launched("bg-lint", "toolu-lint", "Run lint"));
+
+    let outs = m.handle(Inbound::from_value(finished(
+        "bg-tests",
+        Some("toolu-tests"),
+        "completed",
+    )));
+    assert_eq!(last_roster(&outs), Some(json!([lint, tests])));
+    let outs = m.handle(Inbound::from_value(finished(
+        "bg-tests",
+        Some("toolu-tests"),
+        "failed",
+    )));
+    assert_eq!(last_roster(&outs), None, "a duplicate changes nothing");
+
+    let wakes = wake_turn(&mut m);
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert_eq!(wakes[0]["notification"]["outcome"], "completed");
+    m.begin_continuation(
+        &turn_input(2, &thread, "continue", "full-access"),
+        "default",
+    );
+    assert_eq!(roster_now(&mut m, &thread_json, "bg-lint"), json!([lint]));
+}
