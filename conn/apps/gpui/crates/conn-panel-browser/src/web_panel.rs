@@ -1040,6 +1040,8 @@ pub struct WebPanelHost {
     test_page: Option<Arc<dyn Cdp>>,
     #[cfg(any(test, feature = "test-support"))]
     invoked_tools_for_test: Vec<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    reloads_for_test: usize,
     _surface_sub: Subscription,
     bridge: Option<WebBridge>,
     attach_bridge_credentials: bool,
@@ -1395,6 +1397,8 @@ impl WebPanelHost {
             test_page,
             #[cfg(any(test, feature = "test-support"))]
             invoked_tools_for_test: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            reloads_for_test: 0,
             surface,
             _surface_sub: surface_sub,
             bridge,
@@ -1725,6 +1729,18 @@ impl WebPanelHost {
         &self.invoked_tools_for_test
     }
 
+    /// Stands in for the page posting a WebMCP message (`webmcp:tools_changed`, `webmcp:reset`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn webmcp_message_for_test(&mut self, value: &Value, cx: &mut Context<'_, Self>) {
+        self.handle_surface_message(value, cx);
+    }
+
+    /// How often [`Self::reload`] reloaded the page.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reloads_for_test(&self) -> usize {
+        self.reloads_for_test
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn page_loaded_for_test(&self, cx: &mut Context<'_, Self>) {
         let url = self.target_url.clone();
@@ -1887,6 +1903,12 @@ impl WebPanelHost {
         }
     }
 
+    /// Whether the panel's page is shown.
+    #[must_use]
+    pub fn is_visible(&self, cx: &gpui_kit::App) -> bool {
+        self.surface.read(cx).is_visible()
+    }
+
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
         #[cfg(feature = "panel-mcp")]
         if let Some(bridge) = &self.bridge {
@@ -1901,6 +1923,10 @@ impl WebPanelHost {
 
     /// Reloads the web panel's current page and re-pushes theme/context once it finishes loading.
     pub fn reload(&mut self, cx: &mut Context<'_, Self>) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.reloads_for_test += 1;
+        }
         self.page_loaded = false;
         self.live_tools = None;
         self.surface.read(cx).reload_page();
@@ -2686,6 +2712,7 @@ mc.registerTool({{
             entry_rel_path: None,
             synced: false,
             bundled: false,
+            placeholder: None,
         };
         let config = WebPanelConfig::for_addon(&orbit_addon);
         assert!(
@@ -2752,6 +2779,7 @@ mc.registerTool({{
             entry_rel_path: None,
             synced: true,
             bundled: false,
+            placeholder: None,
         };
         let config = WebPanelConfig::for_addon(&orbit_addon);
         assert!(
@@ -3047,6 +3075,7 @@ mc.registerTool({{
             entry_rel_path: Some("dist/index.html".to_owned()),
             synced: false,
             bundled: false,
+            placeholder: None,
         };
         let static_cfg = WebPanelConfig::for_addon(&local_static);
         assert!(!static_cfg.is_preview_route);
@@ -3576,6 +3605,7 @@ mc.registerTool({{
                 entry_rel_path: Some("dist/index.html".to_owned()),
                 synced: false,
                 bundled,
+                placeholder: None,
             }
         };
         for (why, addon) in [

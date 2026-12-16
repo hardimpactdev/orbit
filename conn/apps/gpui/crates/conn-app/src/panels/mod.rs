@@ -134,25 +134,53 @@ pub(crate) const fn is_tab_enabled(tab: &RightPanelTab) -> bool {
 /// agents' `api` id).
 #[must_use]
 pub(crate) fn api_client_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {
+    offered_addon(addons, addons::API_CLIENT_ADDON_ID)
+}
+
+/// Add-on `id` unless the profile hides it.
+fn offered_addon<'a>(addons: &'a [addons::PanelAddon], id: &str) -> Option<&'a addons::PanelAddon> {
     addons
         .iter()
-        .find(|addon| addon.manifest.id == addons::API_CLIENT_ADDON_ID)
+        .find(|addon| addon.manifest.id == id && !addon.is_hidden())
+}
+
+/// The web panel a native surface shows: Tasks shows `tasks-addon`, Pull request and the
+/// Pull requests inbox show `pull-request-addon`, and the retired native API, MCP and Linked
+/// items surfaces their add-ons.
+#[must_use]
+pub(crate) fn surface_addon_id(tab: &RightPanelTab) -> Option<&str> {
+    Some(match tab {
+        RightPanelTab::Tasks => addons::TASKS_ADDON_ID,
+        RightPanelTab::PullRequest | RightPanelTab::PullRequests => addons::PULL_REQUEST_ADDON_ID,
+        RightPanelTab::Api => addons::API_CLIENT_ADDON_ID,
+        RightPanelTab::Mcp => addons::MCP_ADDON_ID,
+        RightPanelTab::LinkedItems => addons::LINKED_ITEMS_ADDON_ID,
+        RightPanelTab::Addon(id) => id.as_str(),
+        _ => return None,
+    })
+}
+
+/// True when the profile hides the web panel `tab` shows: the tab leaves the menu, its shortcut
+/// and the offered tabs.
+#[must_use]
+pub(crate) fn tab_hidden_by_profile(tab: &RightPanelTab, addons: &[addons::PanelAddon]) -> bool {
+    surface_addon_id(tab).is_some_and(|id| {
+        addons
+            .iter()
+            .any(|addon| addon.manifest.id == id && addon.is_hidden())
+    })
 }
 
 /// The MCP add-on that stands in for the retired native MCP panel (menu row and `I` shortcut).
 #[must_use]
 pub(crate) fn mcp_client_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {
-    addons
-        .iter()
-        .find(|addon| addon.manifest.id == addons::MCP_ADDON_ID)
+    offered_addon(addons, addons::MCP_ADDON_ID)
 }
 
 /// The Linked items add-on that stands in for the retired native Linked items panel (menu row and `L` shortcut).
 #[must_use]
 pub(crate) fn linked_items_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {
-    addons
-        .iter()
-        .find(|addon| addon.manifest.id == addons::LINKED_ITEMS_ADDON_ID)
+    offered_addon(addons, addons::LINKED_ITEMS_ADDON_ID)
 }
 
 /// What the right panel asks of the shell.
@@ -1718,7 +1746,11 @@ impl RightPanel {
         if let Some(host) = self.addon_hosts.get(id) {
             return Some(host.clone());
         }
-        let addon = self.addons.iter().find(|a| a.manifest.id == id)?.clone();
+        let addon = self
+            .addons
+            .iter()
+            .find(|a| a.manifest.id == id && a.placeholder.is_none())?
+            .clone();
         let tokens = self.tokens.clone();
         let context = self.web_panel_context_for_addon(id);
         let config = web_panel::WebPanelConfig::for_addon(&addon);
@@ -1942,7 +1974,16 @@ impl RightPanel {
         let shown = self.owner.as_ref() == Some(owner);
         let config = match tab {
             RightPanelTab::Addon(id) => {
-                let missing = || format!("Add-on panel '{id}' is not installed.");
+                let unavailable = self
+                    .addons
+                    .iter()
+                    .find(|a| a.manifest.id == *id)
+                    .and_then(addons::PanelAddon::unavailable_reason);
+                let missing = || {
+                    unavailable
+                        .clone()
+                        .unwrap_or_else(|| format!("Add-on panel '{id}' is not installed."))
+                };
                 if shown {
                     return self.ensure_addon_host(id, window, cx).ok_or_else(missing);
                 }
@@ -1951,6 +1992,9 @@ impl RightPanel {
                     .iter()
                     .find(|a| a.manifest.id == *id)
                     .ok_or_else(missing)?;
+                if let Some(reason) = addon.unavailable_reason() {
+                    return Err(reason);
+                }
                 web_panel::WebPanelConfig::for_addon(addon)
             }
             _ => return Err("Expected a web-based panel.".into()),
@@ -3375,10 +3419,10 @@ impl Render for RightPanel {
             RightPanelTab::Api => {
                 match self.ensure_addon_host(addons::API_CLIENT_ADDON_ID, window, cx) {
                     Some(host) => host.into_any_element(),
-                    None => {
-                        chrome::empty_state(&self.tokens, "The API panel add-on is not installed.")
-                            .into_any_element()
-                    }
+                    None => self.missing_addon_state(
+                        addons::API_CLIENT_ADDON_ID,
+                        "The API panel add-on is not installed.",
+                    ),
                 }
             }
             #[cfg(feature = "panel-database")]
@@ -3391,8 +3435,10 @@ impl Render for RightPanel {
             .into_any_element(),
             RightPanelTab::Mcp => match self.ensure_addon_host(addons::MCP_ADDON_ID, window, cx) {
                 Some(host) => host.into_any_element(),
-                None => chrome::empty_state(&self.tokens, "The MCP panel add-on is not installed.")
-                    .into_any_element(),
+                None => self.missing_addon_state(
+                    addons::MCP_ADDON_ID,
+                    "The MCP panel add-on is not installed.",
+                ),
             },
             RightPanelTab::Tasks => self.render_tasks_surface(window, cx),
             RightPanelTab::PullRequests => self.render_pull_request_surface(true, window, cx),
@@ -3400,11 +3446,10 @@ impl Render for RightPanel {
             RightPanelTab::LinkedItems => {
                 match self.ensure_addon_host(addons::LINKED_ITEMS_ADDON_ID, window, cx) {
                     Some(host) => host.into_any_element(),
-                    None => chrome::empty_state(
-                        &self.tokens,
+                    None => self.missing_addon_state(
+                        addons::LINKED_ITEMS_ADDON_ID,
                         "The Linked items panel add-on is not installed.",
-                    )
-                    .into_any_element(),
+                    ),
                 }
             }
             RightPanelTab::Device => self.ensure_device(window, cx).into_any_element(),
@@ -3417,11 +3462,10 @@ impl Render for RightPanel {
                 } else {
                     match self.ensure_addon_host(&id, window, cx) {
                         Some(host) => host.into_any_element(),
-                        None => chrome::empty_state(
-                            &self.tokens,
+                        None => self.missing_addon_state(
+                            &id,
                             format!("Add-on panel \"{id}\" is not installed."),
-                        )
-                        .into_any_element(),
+                        ),
                     }
                 }
             }
@@ -3788,8 +3832,10 @@ impl RightPanel {
                 }
                 host.into_any_element()
             }
-            None => chrome::empty_state(&self.tokens, "The Tasks panel add-on is not installed.")
-                .into_any_element(),
+            None => self.missing_addon_state(
+                addons::TASKS_ADDON_ID,
+                "The Tasks panel add-on is not installed.",
+            ),
         }
     }
 
@@ -3807,16 +3853,50 @@ impl RightPanel {
                 self.flush_pending_pr_command(&host, cx);
                 host.into_any_element()
             }
-            None => chrome::empty_state(
-                &self.tokens,
+            None => self.missing_addon_state(
+                addons::PULL_REQUEST_ADDON_ID,
                 if inbox {
                     "The Pull requests panel add-on is not installed."
                 } else {
                     "The Pull request panel add-on is not installed."
                 },
-            )
-            .into_any_element(),
+            ),
         }
+    }
+
+    /// What a web panel's place shows without a page: why the profile left it without one
+    /// (not loaded yet, a configuration error, turned off), else `missing`.
+    fn missing_addon_state(
+        &self,
+        id: &str,
+        missing: impl Into<gpui_kit::SharedString>,
+    ) -> AnyElement {
+        let reason = self
+            .addons
+            .iter()
+            .find(|addon| addon.manifest.id == id)
+            .and_then(addons::PanelAddon::unavailable_reason);
+        let message: gpui_kit::SharedString = match reason {
+            Some(reason) => reason.into(),
+            None => missing.into(),
+        };
+        div()
+            .id(gpui_kit::SharedString::from(format!(
+                "panel.unavailable.{id}"
+            )))
+            .a11y_group(format!("panel.unavailable.{id}"), message.clone())
+            .size_full()
+            .child(chrome::empty_state(&self.tokens, message))
+            .into_any_element()
+    }
+
+    /// The message a web panel's place shows instead of a page, if any.
+    #[cfg(test)]
+    pub(crate) fn addon_unavailable_for_test(&self, id: &str) -> Option<String> {
+        self.addons
+            .iter()
+            .find(|addon| addon.manifest.id == id)
+            .and_then(addons::PanelAddon::unavailable_reason)
     }
 }
 

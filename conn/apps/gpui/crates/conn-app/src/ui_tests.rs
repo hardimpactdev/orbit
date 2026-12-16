@@ -59,6 +59,7 @@ mod linked_environments;
 mod memory_bench;
 mod panel_state;
 mod panels;
+mod panels_takeover;
 mod preview_host;
 mod queue_tray;
 #[cfg(target_os = "macos")]
