@@ -75,6 +75,10 @@ pub struct Context {
     /// The orders running now; background host changes hold it so the agent's own restart waits
     /// for them ([`bus::Running::hold`]).
     pub running: bus::Running,
+    /// Node hibernation settings (`ORBIT_HIBERNATION_*`) honored by automatic default sleep and idle sweeps.
+    pub hibernation: crate::wake::idle::Settings,
+    /// Shared recent active-use tracker (visit wakes, explicit wakes, and observed Caddy HTTP growth).
+    pub recent_use: std::sync::Arc<crate::wake::idle::RecentUse>,
 }
 
 /// Runs one action by its kind, taking ownership of `req` so secret-bearing JSON params (such as
@@ -347,6 +351,8 @@ pub(crate) mod tests {
             logs: logs::Hub::detached(),
             dns: orbit_agent_vpn::dns::Dns::detached(&state),
             running: bus::Running::default(),
+            hibernation: crate::wake::idle::Settings::default(),
+            recent_use: std::sync::Arc::new(crate::wake::idle::RecentUse::default()),
         }
     }
 

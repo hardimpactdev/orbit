@@ -70,7 +70,7 @@ sequenceDiagram
     N->>A: Deliver order<br/>journal check first
     Note over A: Run container phases in Incus<br/>container · access · checkout · environment · attach · steps · processes · start · fleet · seed
     %%> What it does:
-    %%> - `container`: creates `instance-{id}` from the Instance image (for `default`) or copies the default's `seed-{commit}` snapshot (with its own NIC; before its first start, it removes the boot links of the seed's `orbit-*` services and `orbit-schedule-*` timers so none of the default's units start, removes the default's Conn Server state, writes its own machine ID, and unshifts ID maps), then starts it and reserves the address it gets on its network interface (`ipv4.address` on `eth0`; a copy reserves its own, never its default's), so it keeps that address on every boot
+    %%> - `container`: creates `instance-{id}` from the Instance image (for `default`) or copies the default's `seed-{commit}` snapshot directly without waking a frozen or stopped default (with its own NIC; before its first start, it removes the boot links of the seed's `orbit-*` services and `orbit-schedule-*` timers so none of the default's units start, clears any inherited `boot.autostart` override so copies keep normal last-power-state behavior, removes the default's Conn Server state, writes its own machine ID, and unshifts ID maps), then starts it and reserves the address it gets on its network interface (`ipv4.address` on `eth0`; a copy reserves its own, never its default's), so it keeps that address on every boot
     %%> - For a nested feature copy, use the smaller of the Project memory request and the node's applied `nested_memory_cap_gib` (unset uses the request). Require applied settings (`instance.nested_fleet_unavailable`). Recheck replica memory against host RAM even for a ready seed (`instance.replica_capacity`). Set the limit on the writable copy and before boot, retaining a tighter limit on retry. Refuse an unreadable limit or a running retry above the limit (`instance.replica_capacity`). The Project, default, seed and swap setting stay unchanged.
     %%> - `container` with `nested`: the container is made in the node's nested project `<prefix>-nested`, which admits nesting, the interceptions and low-level limits (the shared Instance project never does); a staged default (`adopt`) copies the newest `base-*` snapshot both halves of the node's `nested_fleet_source` pair hold (`instance.nested_source_unpaired` when none): the volume half into its own `inner-{id}`, then the container with its own NIC and `inner-pool` device, never changing the source; a copy copies its default's `inner-{default}/seed-{commit}` into its own `inner-{id}` and refuses a seed without that half (`instance.default_seed_unpaired`); before the first start the container gets nesting, mknod and setxattr interception, a 2,000,000-id isolated map and the applicable memory and Project swap limits; a first start that fails brings the container to a confirmed stop before it detaches the volume and deletes the container, and leaves both for the destroy (`instance.nested_detach_unsafe`) when it cannot
   %%> - `access`: gives the container its own network ACL, allowing nothing, on its NIC and removes Orbit's `/etc/hosts` lines and trusted CAs, so a copy never reaches the servers its `default` attached
@@ -155,9 +155,21 @@ sequenceDiagram
       N->>A: Install Schedule timers
       A-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
       N-->>G: Deliver receipt
-      G->>D: Mark active and succeed<br/>status: active · Operation succeeded
+      G->>D: Mark active<br/>status: active
+      opt Authoritative development default without never_sleep
+        G->>N: Publish automatic instance.sleep order<br/>&lt;op&gt;.instance.sleep.create-sleep · automatic · boot.autostart=false
+        N->>A: Disable autostart, swap routes to wake.sock, freeze or stop
+        A-->>N: Receipt (slept or node-exempt)
+        N-->>G: Deliver receipt
+        G->>D: Record power: asleep and checkpoint create.sleep<br/>incomplete sleep rolls back via wake without failing create
+        %%> What it does:
+        %%> - puts a newly prepared authoritative Linux development `default` (including nested and headless defaults) to sleep inside the `instance.create` Operation while holding the Instance lock, avoiding operation races (only when the node's `instance.create` receipt positively indicated `automatic_sleep: true`, so mixed-version upgrades with older agents stay fail-safe)
+        %%> - sets `boot.autostart=false` on the default container so a host reboot leaves it stopped until needed; skips cleanly when `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP` exempts the Instance on its node (and clears `boot.autostart=false` if a running default is exempt)
+        %%> - on `instance.container_sleep_incomplete`, rolls back via `instance.wake` so the container is not left unavailable; keeps the active seeded default and records the sleep outcome in the Operation result
+      end
+      G->>D: Finish Operation<br/>Operation succeeded
       %%> Result:
-      %%> - sets Instance `status` to `active` and finishes `instance.create` as `succeeded` with phase timings (including `attach`, `schedules`, and `route`)
+      %%> - finishes `instance.create` as `succeeded` with phase timings (including `attach`, `schedules`, and `route`) and the resulting `power`/`sleep` state for an authoritative default
       %%> - a copy's end (succeeded or failed) releases its hold on the default's seed and wakes the default's automatic deployment worker, which starts a manual deploy queued behind the copies once no copy holds the seed, and retries an automatic deploy whose last tick was `busy`
       %%> - for a Project's `default`, once the Operation's holds are released, sends enabled extensions the typed signal that copy admission may have reopened (the tasks extension rechecks waiting task starts); a failed create sends it too
     else order, schedule, or Route fails

@@ -388,6 +388,7 @@ async fn database_add_change(
         set: values,
         forget: Vec::new(),
         access,
+        restore_autostart: false,
     };
     Ok((
         change,
@@ -484,6 +485,7 @@ async fn database_remove_change(
         set: Default::default(),
         forget: keys,
         access,
+        restore_autostart: false,
     };
     Ok((change, database_summary(i, d, prefix, None)))
 }
@@ -608,6 +610,7 @@ async fn websocket_add_change(
         set: values,
         forget: Vec::new(),
         access,
+        restore_autostart: false,
     };
     Ok((change, websocket_summary(i, a, "attach")))
 }
@@ -679,6 +682,7 @@ async fn websocket_remove_change(
         set: Default::default(),
         forget,
         access,
+        restore_autostart: false,
     };
     Ok((change, websocket_summary(i, a, "detach")))
 }

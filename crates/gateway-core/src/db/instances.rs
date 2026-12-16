@@ -366,6 +366,52 @@ pub async fn allows_idle_sleep(id: i64, node: &str) -> Result<bool> {
         == Some(1))
 }
 
+/// Reads the explicit `never_sleep` override column (`None` inherits the Node service default).
+pub async fn never_sleep_override(id: i64) -> Result<Option<bool>> {
+    let raw = sql("SELECT never_sleep FROM instances WHERE id = ?1")?
+        .bind(id)
+        .scalar::<Option<i64>>()
+        .await?
+        .flatten();
+    Ok(raw.map(|v| v != 0))
+}
+
+/// Classifies an Instance for authoritative Linux development `default` automatic sleep on `node`.
+/// Returns `Ineligible` for non-defaults, inactive rows, wrong node, production, or macOS VMs;
+/// `Exempt` when `never_sleep` is effectively true (explicit override or attached Node service);
+/// `Eligible` otherwise.
+pub async fn default_auto_sleep_policy(
+    id: i64,
+    node: &str,
+) -> Result<orbit_proto::DefaultSleepPolicy> {
+    let never_sleep = sql(concat!(
+        "SELECT ",
+        never_sleep!(),
+        " FROM instances
+         WHERE id = ?1
+           AND node = ?2
+           AND status = 'active'
+           AND kind = 'development'
+           AND name = 'default'
+           AND NOT EXISTS (SELECT 1 FROM instance_vm_templates WHERE instance_id = instances.id)"
+    ))?
+    .bind(id)
+    .bind(node)
+    .scalar::<i64>()
+    .await?;
+    Ok(match never_sleep {
+        Some(0) => orbit_proto::DefaultSleepPolicy::Eligible,
+        Some(_) => orbit_proto::DefaultSleepPolicy::Exempt,
+        None => orbit_proto::DefaultSleepPolicy::Ineligible,
+    })
+}
+
+/// Reads whether an Instance is an active authoritative Linux development `default` on `node`
+/// that allows automatic sleep (honoring explicit `never_sleep` overrides and attached Node services).
+pub async fn allows_default_auto_sleep(id: i64, node: &str) -> Result<bool> {
+    Ok(default_auto_sleep_policy(id, node).await? == orbit_proto::DefaultSleepPolicy::Eligible)
+}
+
 /// The Instance with its `.env` values.
 async fn load(r: &Row) -> Result<Instance> {
     let mut i = row(r)?;

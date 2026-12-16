@@ -101,6 +101,15 @@ struct SleepParams {
     /// container that sleep stops boots with it again.
     #[serde(default)]
     address: Option<String>,
+    /// Automatic post-lifecycle sleep for an authoritative development default.
+    #[serde(default)]
+    automatic: bool,
+    /// Disables Incus `boot.autostart` on the development default container so host reboots keep it stopped.
+    #[serde(default)]
+    disable_autostart: bool,
+    /// When `automatic` is true and the default was already awake, skips sleep if it has recent HTTP or wake activity.
+    #[serde(default)]
+    respect_recent_activity: bool,
 }
 
 /// Params [`SleepParams`]. Answers the sleep receipt: `{sleep: "frozen"|"stopped", plan, reason, processes, ...}`.
@@ -117,6 +126,37 @@ fn sleep_instance(
     if p.production {
         return sleep_live(ctx, p.instance_id);
     }
+    let agent_exempt = ctx.hibernation.never_sleep.contains(&p.instance_id);
+    if p.automatic {
+        if agent_exempt {
+            // If a previously auto-slept default is running and now exempted by Agent's never_sleep list,
+            // clear boot.autostart=false without ever waking a stopped container.
+            if let Ok(project) = project_of(&ctx.roles, p.instance_id)
+                && let Ok(Some(present)) =
+                    super::incus::instance(&project, &container_name(p.instance_id))
+                && present.status == "Running"
+                && present.config.get("boot.autostart").map(String::as_str) == Some("false")
+                && let Err(err) =
+                    super::incus::set_boot_autostart(&project, &container_name(p.instance_id), None)
+            {
+                tracing::warn!(
+                    instance_id = p.instance_id,
+                    %err,
+                    "clear boot.autostart on agent-exempt running default failed"
+                );
+            }
+            return Ok(json!({"skipped": true, "reason": "never_sleep"}));
+        }
+        if p.respect_recent_activity
+            && ctx.recent_use.has_recent_activity(
+                &ctx.roles,
+                p.instance_id,
+                Duration::from_secs(ctx.hibernation.idle_seconds.unsigned_abs()),
+            )
+        {
+            return Ok(json!({"skipped": true, "reason": "active_use"}));
+        }
+    }
     let id = checked_id(p.instance_id)?;
     let power = power(&ctx.roles)?;
     locked(power, &id, || {
@@ -129,12 +169,13 @@ fn sleep_instance(
         if !power.target_exists(&id) {
             return Err(format!("container {} not found", container_name(p.instance_id)).into());
         }
+        let project = project_of(&ctx.roles, p.instance_id)?;
+        let container = container_name(p.instance_id);
+        if p.disable_autostart && !agent_exempt {
+            let _ = super::incus::set_boot_autostart(&project, &container, Some(false))?;
+        }
         if let Some(ip) = &p.address {
-            super::pin_address(
-                &project_of(&ctx.roles, p.instance_id)?,
-                &container_name(p.instance_id),
-                ip,
-            )?;
+            super::pin_address(&project, &container, ip)?;
         }
         sleep_with(
             || swap(&ctx.roles, p.instance_id, true),
@@ -333,6 +374,7 @@ pub fn sleep_idle(
     idle: Duration,
     ip: String,
     production: bool,
+    disable_autostart: bool,
 ) -> Result<Option<DateTime<Utc>>, String> {
     let Some(mut order) = crate::executor::instance_lock::try_hold_idle(instance_id, idle) else {
         return Ok(None);
@@ -358,6 +400,9 @@ pub fn sleep_idle(
         instance_id,
         production,
         address: Some(ip),
+        automatic: false,
+        disable_autostart: !production && disable_autostart,
+        respect_recent_activity: false,
     };
     match sleep_instance(ctx, &params, true) {
         Ok(_) => {
@@ -388,6 +433,206 @@ pub fn sleep_idle(
             Err(error.to_string())
         }
     }
+}
+
+/// Sleeps an unrouted (headless) authoritative development default locally if it is still running, unrouted, and idle.
+pub fn sleep_idle_headless(
+    ctx: &Context,
+    instance_id: u64,
+    idle: Duration,
+) -> Result<Option<DateTime<Utc>>, String> {
+    let Some(_order) = crate::executor::instance_lock::try_hold_idle(instance_id, idle) else {
+        return Ok(None);
+    };
+    let still_headless = caddy::block_on(async {
+        let held = crate::executor::roles::caddy::node(&ctx.roles)
+            .hold()
+            .await?;
+        Ok::<_, String>(
+            !held.state().sleeping.contains_key(&instance_id)
+                && !held
+                    .state()
+                    .sites
+                    .values()
+                    .any(|site| site.instance() == Some(instance_id)),
+        )
+    })??;
+    if !still_headless {
+        return Ok(None);
+    }
+    let params = SleepParams {
+        instance_id,
+        production: false,
+        address: None,
+        automatic: true,
+        disable_autostart: true,
+        respect_recent_activity: false,
+    };
+    match sleep_instance(ctx, &params, true) {
+        Ok(out) if out["skipped"].as_bool() == Some(true) => Ok(None),
+        Ok(_) => Ok(Some(chrono::Utc::now())),
+        Err(error)
+            if matches!(
+                error.code(),
+                "instance.container_inactive" | "instance.schedule_running"
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => {
+            if swapped(&ctx.roles, instance_id)? {
+                let wake = Wake::headless(Visitors::Release);
+                if let Err(restore) = wake_selected(ctx, instance_id, false, wake) {
+                    tracing::warn!(instance_id, %error, %restore, "headless idle sleep failed and the Instance still needs a wake");
+                    return Ok(Some(chrono::Utc::now()));
+                }
+            }
+            Err(error.to_string())
+        }
+    }
+}
+
+/// Parses an Orbit development container name `instance-<id>` into its canonical numeric Instance ID.
+pub(crate) fn parse_dev_instance_id(name: &str) -> Option<u64> {
+    let id: u64 = name.strip_prefix("instance-")?.parse().ok()?;
+    (id > 0 && name == container_name(id)).then_some(id)
+}
+
+/// Summary of one running local development container for idle sweep and exempt-autostart convergence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningDevContainer {
+    pub project: String,
+    pub id: u64,
+    pub autostart_disabled: bool,
+}
+
+/// Lists currently `Running` local development containers across the node's dev Incus projects.
+pub fn running_dev_containers(settings: &Settings) -> Result<Vec<RunningDevContainer>, String> {
+    let mut running = Vec::new();
+    for project in super::dev_projects(settings) {
+        for container in super::incus::list_containers(&project)? {
+            if container.status == "Running"
+                && let Some(id) = parse_dev_instance_id(&container.name)
+            {
+                running.push(RunningDevContainer {
+                    project: project.clone(),
+                    id,
+                    autostart_disabled: container.boot_autostart.as_deref() == Some("false"),
+                });
+            }
+        }
+    }
+    Ok(running)
+}
+
+/// Clears `boot.autostart=false` on a currently `Running` container so a newly exempt previously awake default
+/// preserves normal last-power-state startup semantics across host reboots. Never wakes or modifies stopped/frozen
+/// containers.
+pub fn restore_autostart_if_running(
+    ctx: &Context,
+    project: &str,
+    instance_id: u64,
+) -> Result<bool, String> {
+    let Some(mut order) = crate::executor::instance_lock::try_hold(instance_id) else {
+        return Ok(false);
+    };
+    order.preserve_activity();
+    let key = checked_id(instance_id)?;
+    let power = power(&ctx.roles)?;
+    let name = container_name(instance_id);
+    locked(power, &key, || {
+        let Some(present) = super::incus::instance(project, &name)? else {
+            return Ok(false);
+        };
+        if present.status != "Running"
+            || present.config.get("boot.autostart").map(String::as_str) != Some("false")
+        {
+            return Ok(false);
+        }
+        let changed = super::incus::set_boot_autostart(project, &name, None)?;
+        if changed {
+            tracing::info!(
+                instance_id,
+                %project,
+                "cleared boot.autostart=false on newly exempt running default"
+            );
+        }
+        Ok(changed)
+    })
+}
+
+/// Pure selection rule for startup/boot recovery: stopped development containers configured with `boot.autostart=false`
+/// that are not yet recorded in Caddy's `sleeping` map and not exempted by the Agent's `never_sleep` list need their
+/// routes moved to `wake.sock` and Gateway notified `asleep`.
+fn stopped_defaults_needing_recovery(
+    containers: &[super::incus::ListedContainer],
+    sleeping: &std::collections::BTreeMap<u64, Dial>,
+    agent_never_sleep: &[u64],
+) -> Vec<(u64, String)> {
+    containers
+        .iter()
+        .filter(|c| c.status == "Stopped" && c.boot_autostart.as_deref() == Some("false"))
+        .filter_map(|c| {
+            let id = parse_dev_instance_id(&c.name)?;
+            (!sleeping.contains_key(&id) && !agent_never_sleep.contains(&id))
+                .then(|| (id, c.name.clone()))
+        })
+        .collect()
+}
+
+/// After a host reboot (or agent start), ensures any stopped non-exempt development default container with
+/// `boot.autostart=false` has its Caddy routes pointed at `wake.sock` (and recorded in `state.sleeping` for headless
+/// defaults too) and any stale freeze plan discarded, returning the recovered Instance IDs so the caller notifies the
+/// Gateway `asleep`.
+pub fn reconcile_stopped_defaults(ctx: &Context) -> Result<Vec<u64>, String> {
+    let sleeping = caddy::block_on(async {
+        Ok::<_, String>(
+            crate::executor::roles::caddy::node(&ctx.roles)
+                .hold()
+                .await?
+                .state()
+                .sleeping
+                .clone(),
+        )
+    })??;
+    let power = power(&ctx.roles)?;
+    let mut recovered = Vec::new();
+    for project in super::dev_projects(&ctx.roles) {
+        let containers = super::incus::list_containers(&project)?;
+        for (id, name) in
+            stopped_defaults_needing_recovery(&containers, &sleeping, &ctx.hibernation.never_sleep)
+        {
+            let Some(mut order) = crate::executor::instance_lock::try_hold(id) else {
+                continue;
+            };
+            order.preserve_activity();
+            let key = checked_id(id)?;
+            let done = locked(power, &key, || -> Result<bool, String> {
+                let Some(present) = super::incus::instance(&project, &name)? else {
+                    return Ok(false);
+                };
+                if present.status != "Stopped"
+                    || present.config.get("boot.autostart").map(String::as_str) != Some("false")
+                {
+                    return Ok(false);
+                }
+                if let Err(err) = power.discard_stopped(&key) {
+                    tracing::debug!(instance_id = id, %err, "discard stale sleep state on stopped default");
+                }
+                swap(&ctx.roles, id, true)?;
+                Ok(true)
+            })?;
+            if done {
+                tracing::info!(
+                    instance_id = id,
+                    project = %project,
+                    "recovered stopped development default onto wake.sock"
+                );
+                recovered.push(id);
+            }
+        }
+    }
+    Ok(recovered)
 }
 
 /// The sleep's order: `to_wake` (visits go to `wake.sock`), then `freeze`. When the freeze fails and the container
@@ -446,6 +691,13 @@ struct WakeParams {
     dev_env: Option<DevEnv>,
     /// Current websocket projection for an explicit wake; local wakes use the staged one.
     websocket_env: Option<InstanceEnv>,
+    /// True for internal Gateway lifecycle wakes (`deploy`, `setup`, `clone`, `destroy`), which should not count as
+    /// explicit user activity.
+    #[serde(default)]
+    internal: bool,
+    /// When true, clears `boot.autostart=false` so a `never_sleep` default restores normal Incus autostart behavior.
+    #[serde(default)]
+    restore_autostart: bool,
 }
 
 impl WakeParams {
@@ -799,8 +1051,16 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
         visitors: Visitors::Release,
     };
     let (how, receipt) = wake_selected(ctx, p.instance_id, p.production, wake)?;
+    if !p.production && p.restore_autostart {
+        let project = project_of(&ctx.roles, p.instance_id)?;
+        let _ = super::incus::set_boot_autostart(&project, &container_name(p.instance_id), None)?;
+    }
+    if !p.production && !p.internal {
+        ctx.recent_use.record_use(p.instance_id);
+    }
     let mut answer = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
     answer["wake"] = json!(how);
+    answer["automatic_sleep"] = json!(true);
     Ok(answer)
 }
 
@@ -876,6 +1136,9 @@ pub fn wake_on_visit<G>(
     let upstream = upstream.ok_or_else(|| {
         format!("instance.not_routed: Instance {instance_id} has no site on this node")
     })?;
+    if !production {
+        ctx.recent_use.record_use(instance_id);
+    }
     if !sleeping {
         _ready_guard = Some(on_ready(upstream));
         return Ok(None);
@@ -1363,5 +1626,61 @@ mod tests {
         )
         .unwrap_err();
         assert!(bad_pin.starts_with("instance.address_changed"), "{bad_pin}");
+    }
+
+    #[test]
+    fn automatic_sleep_skips_node_never_sleep_and_active_use_without_touching_incus() {
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.hibernation.never_sleep = vec![106];
+        let skipped = sleep(
+            &ctx,
+            &json!({
+                "instance_id": 106,
+                "automatic": true,
+                "disable_autostart": true,
+                "respect_recent_activity": false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(skipped, json!({"skipped": true, "reason": "never_sleep"}));
+
+        ctx.recent_use.record_use(200);
+        let active = sleep(
+            &ctx,
+            &json!({
+                "instance_id": 200,
+                "automatic": true,
+                "disable_autostart": true,
+                "respect_recent_activity": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(active, json!({"skipped": true, "reason": "active_use"}));
+    }
+
+    #[test]
+    fn stopped_defaults_needing_recovery_selects_only_stopped_autostart_false_not_sleeping() {
+        use super::super::incus::ListedContainer;
+        let container = |name: &str, status: &str, autostart: Option<&str>| ListedContainer {
+            name: name.into(),
+            status: status.into(),
+            boot_autostart: autostart.map(str::to_owned),
+        };
+        let containers = vec![
+            container("instance-10", "Stopped", Some("false")),
+            container("instance-11", "Stopped", Some("false")),
+            container("instance-12", "Running", Some("false")),
+            container("instance-13", "Frozen", Some("false")),
+            container("instance-14", "Stopped", None),
+            container("instance-15", "Stopped", Some("true")),
+            container("prepare-16", "Stopped", Some("false")),
+            container("instance-017", "Stopped", Some("false")),
+            container("instance-18", "Stopped", Some("false")),
+        ];
+        let sleeping =
+            std::collections::BTreeMap::from([(11_u64, Dial::unix("/run/orbit/wake.sock"))]);
+        // Instance 18 is in Agent's own never_sleep list: recovery skips it and never wakes it.
+        let recover = stopped_defaults_needing_recovery(&containers, &sleeping, &[18]);
+        assert_eq!(recover, vec![(10, "instance-10".to_owned())]);
     }
 }

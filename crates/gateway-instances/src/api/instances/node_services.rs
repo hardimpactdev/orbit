@@ -326,6 +326,9 @@ async fn access_change(
         return Ok(None);
     }
     let access = attach::current_access_with_services(i, &state.domain_suffix, targets).await?;
+    let restore_autostart = i.is_default()
+        && !targets.is_empty()
+        && db::instances::never_sleep_override(i.id).await? != Some(false);
     Ok(Some(Change {
         instance_id: i.id,
         node: i.node.clone(),
@@ -334,6 +337,7 @@ async fn access_change(
         set: Map::new(),
         forget: Vec::new(),
         access,
+        restore_autostart,
     }))
 }
 
@@ -467,6 +471,7 @@ mod tests {
         let attached = agent.runs().pop().expect("attach sent an ACL update");
         assert_eq!(attached.kind, action::INSTANCE_CONNECTION_ENVIRONMENT);
         assert_eq!(attached.params["access"]["endpoints"], expected);
+        assert_eq!(attached.params["restore_autostart"], true);
 
         let (status, operation) = call(
             &s,
@@ -499,6 +504,18 @@ mod tests {
             !crate::power_notices::idle_eligibility("apps", request)
                 .await
                 .eligible
+        );
+        let default_reply = crate::power_notices::default_idle_eligibility(
+            "apps",
+            orbit_proto::DefaultIdleSleepRequest {
+                idle_default_instance_id: id.unsigned_abs(),
+            },
+        )
+        .await;
+        assert!(!default_reply.eligible);
+        assert_eq!(
+            default_reply.default_policy,
+            Some(orbit_proto::DefaultSleepPolicy::Exempt)
         );
 
         let process_path = format!("/api/v1/processes/{process}");

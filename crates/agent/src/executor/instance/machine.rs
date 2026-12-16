@@ -173,6 +173,12 @@ struct DeployParams {
     /// A nested-fleet Project's fleet: the deploy checks it before the seed and retakes the seed as a pair.
     #[serde(default)]
     nested: Option<NestedFleet>,
+    /// Recorded container IPv4 address used if a deploy has to wake a locally stopped container.
+    #[serde(default)]
+    address: Option<String>,
+    /// Optional `boot.autostart` policy for a development default (`"disable"` sets `"false"`, `"default"` clears it).
+    #[serde(default)]
+    boot_autostart: Option<String>,
 }
 
 fn check_nested(fleet: &NestedFleet) -> Result<(), ActionError> {
@@ -353,6 +359,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.attachments = p.attachments;
     let mut out = phases::create(&mut m, &plan)?;
     out["container"] = json!(m.name);
+    out["automatic_sleep"] = json!(true);
     Ok(out)
 }
 
@@ -394,8 +401,35 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.application = p.application;
     m.web = p.web;
     m.processes = p.processes;
-    if !incus::exists(&m.project, &m.name)? {
+    let Some(present) = incus::instance(&m.project, &m.name)? else {
         return Err(format!("container {} not found", m.name).into());
+    };
+    let woke = if present.status != "Running" {
+        super::power::ensure_awake(ctx, p.instance_id, p.address.as_deref())?;
+        true
+    } else {
+        false
+    };
+    let effective_autostart = if ctx.hibernation.never_sleep.contains(&p.instance_id) {
+        // Honor Agent's own never_sleep exemption at deploy: restore normal startup semantics.
+        Some("default")
+    } else {
+        p.boot_autostart.as_deref()
+    };
+    match effective_autostart {
+        Some("disable") => {
+            let _ = incus::set_boot_autostart(&m.project, &m.name, Some(false))?;
+        }
+        Some("default") => {
+            let _ = incus::set_boot_autostart(&m.project, &m.name, None)?;
+        }
+        Some(other) => {
+            return Err(ActionError::coded(
+                "params.boot_autostart",
+                format_args!("unsupported boot_autostart policy: {other}"),
+            ));
+        }
+        None => {}
     }
     // A new selection takes effect before the deploy renders and restarts the units.
     if let Some(selection) = &p.runtime {
@@ -413,6 +447,10 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.attachments = p.attachments;
     let mut out = phases::deploy(&mut m, &plan)?;
     out["container"] = json!(m.name);
+    out["automatic_sleep"] = json!(true);
+    if woke {
+        out["woke"] = json!(true);
+    }
     Ok(out)
 }
 
@@ -1054,6 +1092,10 @@ impl Machine for Container<'_> {
                             .as_ref()
                             .map(|inner| (inner.pool.as_str(), self.id)),
                     )?;
+                } else {
+                    // Never inherit `boot.autostart=false` from a default's seed snapshot onto a copy or staged
+                    // default: keep Incus's normal last-power-state behavior.
+                    let _ = incus::set_boot_autostart(&self.project, &self.name, None)?;
                 }
                 own_machine_id(&self.project, &self.name)?;
                 // The seed holds its default's unit and proxy port; the copy starts with its own.

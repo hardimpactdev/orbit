@@ -67,6 +67,9 @@ pub async fn wake_params(
     if let Some(address) = address {
         params["address"] = json!(address);
     }
+    if i.is_default() && i.never_sleep {
+        params["restore_autostart"] = json!(true);
+    }
     Ok(params)
 }
 
@@ -118,7 +121,157 @@ pub fn sleep_params(i: &Instance) -> Value {
     if let Some(address) = i.address.as_deref() {
         params["address"] = json!(address);
     }
+    if i.is_default() && !i.never_sleep {
+        params["disable_autostart"] = json!(true);
+    }
     params
+}
+
+/// The agent's automatic `instance.sleep` params for an active authoritative development `default`.
+pub fn auto_sleep_params(i: &Instance, respect_recent_activity: bool) -> Value {
+    let mut params = sleep_params(i);
+    params["automatic"] = json!(true);
+    params["disable_autostart"] = json!(true);
+    params["respect_recent_activity"] = json!(respect_recent_activity);
+    params
+}
+
+/// Puts an active authoritative Linux development `default` to sleep automatically inside its lifecycle Operation
+/// (`instance.create` or `instance.deploy`), honoring `never_sleep`, node-side `ORBIT_HIBERNATION_CONTAINER_NEVER_SLEEP`,
+/// and (when `respect_recent_activity` is true) recent website or explicit-wake activity.
+///
+/// Never fails the caller's already-committed seed or masks a deploy failure: returns `Ok(None)` when the Instance is
+/// not an active Linux development `default`, or `Ok(Some({"power": ..., "sleep": ...}))` describing the outcome. On
+/// `instance.container_sleep_incomplete`, runs a rollback wake so the container is not left unavailable.
+pub async fn auto_sleep_default(
+    state: &AppState,
+    id: i64,
+    step: &str,
+    respect_recent_activity: bool,
+) -> Result<Option<Value>, String> {
+    let Some(i) = idb::get(id).await.map_err(db_err)? else {
+        return Ok(None);
+    };
+    if !i.is_default() || i.status != idb::status::ACTIVE {
+        return Ok(None);
+    }
+    if idb::vm_template(id).await.map_err(db_err)?.is_some() {
+        return Ok(None);
+    }
+    if !idb::allows_default_auto_sleep(i.id, &i.node)
+        .await
+        .map_err(db_err)?
+    {
+        return Ok(Some(json!({
+            "power": i.power,
+            "sleep": {"skipped": true, "reason": "never_sleep"},
+        })));
+    }
+    if super::online(state, &i.node).await.ok().flatten() != Some(true) {
+        tracing::warn!(instance_id = i.id, node = %i.node, step, "skip automatic default sleep: node is offline");
+        return Ok(Some(json!({
+            "power": i.power,
+            "sleep": {"error": format!("node {} is offline", i.node)},
+        })));
+    }
+    let res = send_step(
+        state,
+        &i.node,
+        action::INSTANCE_SLEEP,
+        step,
+        auto_sleep_params(&i, respect_recent_activity),
+    )
+    .await;
+    match res {
+        Ok(out) if out["skipped"].as_bool() == Some(true) => Ok(Some(json!({
+            "power": i.power,
+            "sleep": out,
+        }))),
+        Ok(out) => {
+            idb::set_power(i.id, power::ASLEEP, Utc::now())
+                .await
+                .map_err(db_err)?;
+            Ok(Some(json!({
+                "power": power::ASLEEP,
+                "sleep": out,
+            })))
+        }
+        Err(e) if e.code() == "instance.container_sleep_incomplete" => {
+            let reason = orbit_redact::redact_credentials(&e.to_string());
+            tracing::warn!(
+                instance_id = i.id,
+                node = %i.node,
+                step,
+                error = %reason,
+                "automatic default sleep was incomplete; waking container to recover"
+            );
+            let rollback_step = format!("{step}-rollback-wake");
+            let rolled_back = match wake_params(
+                &i,
+                &state.domain_suffix,
+                READY_SECONDS,
+                i.address.as_deref(),
+            )
+            .await
+            {
+                Ok(params) => match send_step(
+                    state,
+                    &i.node,
+                    action::INSTANCE_WAKE,
+                    &rollback_step,
+                    params,
+                )
+                .await
+                {
+                    Ok(_) => match super::conn::revoke_pending(state, &i).await {
+                        Ok(()) => true,
+                        Err(revoke) => {
+                            tracing::warn!(
+                                instance_id = i.id,
+                                error = %revoke,
+                                "Conn revocation after automatic sleep rollback failed"
+                            );
+                            false
+                        }
+                    },
+                    Err(w) => {
+                        tracing::warn!(
+                            instance_id = i.id,
+                            error = %w,
+                            "rollback wake after incomplete automatic default sleep failed"
+                        );
+                        false
+                    }
+                },
+                Err(p) => {
+                    tracing::warn!(
+                        instance_id = i.id,
+                        error = %p,
+                        "build rollback wake params after incomplete automatic default sleep failed"
+                    );
+                    false
+                }
+            };
+            Ok(Some(json!({
+                "power": power::AWAKE,
+                "sleep": {"error": reason, "rolled_back": rolled_back},
+            })))
+        }
+        Err(e) => {
+            let reason = orbit_redact::redact_credentials(&e.to_string());
+            tracing::warn!(
+                instance_id = i.id,
+                node = %i.node,
+                step,
+                error = %reason,
+                "automatic default sleep failed"
+            );
+            Ok(Some(json!({
+                "power": power::AWAKE,
+                "sleep": {"error": reason},
+            })))
+        }
+    }
 }
 
 const STEP_ROLLBACK_START: &str = "rollback.start";
@@ -222,18 +375,22 @@ pub async fn wake(state: AppState, id: i64) -> JobResult {
 /// `awake`. Sends `web: false` because the caller needs the container awake rather than an HTTP app readiness probe.
 /// When `step` is named, the wake uses that step id within the current Operation. As [`wake`], it writes the
 /// container's `instance.env` before it records the Instance `awake`.
+///
+/// Answers `Ok(true)` when a wake ran and the running agent positively signaled `automatic_sleep: true` in its receipt,
+/// or `Ok(false)` when no wake was needed or an older agent answered without `automatic_sleep`.
 pub async fn ensure_awake(
     state: &AppState,
     i: &Instance,
     step: Option<&str>,
-) -> Result<(), super::JobError> {
+) -> Result<bool, super::JobError> {
     if i.is_production() || i.power != power::ASLEEP {
-        return Ok(());
+        return Ok(false);
     }
     require_online(state, &i.node).await?;
     let mut params = json!({
         "instance_id": i.id,
         "web": false,
+        "internal": true,
         "dev_env": super::instances::dev_env(i).await?,
     });
     if let Some(env) = attached_websocket_environment(i, &state.domain_suffix).await? {
@@ -242,11 +399,15 @@ pub async fn ensure_awake(
     if let Some(address) = i.address.as_deref() {
         params["address"] = json!(address);
     }
-    match step {
+    if i.is_default() && i.never_sleep {
+        params["restore_autostart"] = json!(true);
+    }
+    let out = match step {
         Some(step) => send_step(state, &i.node, action::INSTANCE_WAKE, step, params).await?,
         None => send_action(state, &i.node, action::INSTANCE_WAKE, params).await?,
     };
-    record_awake(state, i).await.map_err(Into::into)
+    record_awake(state, i).await?;
+    Ok(out["automatic_sleep"].as_bool() == Some(true))
 }
 
 /// Publish the awake state only once the node confirms every pending Conn revoke.
