@@ -262,7 +262,7 @@ pub(crate) fn panel_menu_items(
                     available,
                 });
             }
-            if !super::is_tab_enabled(&tab) {
+            if !super::is_tab_enabled(&tab) || super::tab_hidden_by_profile(&tab, addons) {
                 return None;
             }
             let label = panel_tab_label(&tab, addons).to_owned();
@@ -279,7 +279,7 @@ pub(crate) fn panel_menu_items(
         .collect();
 
     for addon in addons {
-        if !has_project && addon.manifest.needs_project {
+        if addon.is_hidden() || (!has_project && addon.manifest.needs_project) {
             continue;
         }
         let is_api = api_client.is_some_and(|client| client.manifest.id == addon.manifest.id);

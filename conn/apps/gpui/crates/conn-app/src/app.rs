@@ -1031,9 +1031,8 @@ impl ConnApp {
         .detach();
         app.sync_chat(cx);
         app.start_sidebar_clock(cx);
-        if app.orbit.snapshot.panels_base.is_some() || !app.orbit.profile_panels.is_empty() {
-            app.reload_panel_addons(cx);
-        }
+        // The catalogue depends on the cached profile, or its absence.
+        app.reload_panel_addons(cx);
         if crate::orbit_sync::orbit_sync_enabled_by_env() {
             app.sync_orbit_profile(crate::orbit_sync::allow_startup_theme_adopt(), cx);
             if let Some(rx) = app.orbit_tasks.subscribe_orbit_events() {

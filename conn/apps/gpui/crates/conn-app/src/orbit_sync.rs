@@ -56,6 +56,9 @@ pub(crate) struct OrbitSyncState {
     /// desktop and mobile devices, cached locally in [`OrbitSyncSnapshot`] for instant cold boot).
     pub(crate) profile_panels: Vec<OrbitPanelDescriptor>,
     pub(crate) snapshot: OrbitSyncSnapshot,
+    /// Conn reads its panels from the Orbit profile, so a packaged panel's place waits for a
+    /// live or cached profile. Off when Orbit sync is off: then no profile ever arrives.
+    pub(crate) awaits_profile: bool,
     /// Active light and dark theme ids last synced with the profile.
     pub(crate) light_theme_id: String,
     pub(crate) dark_theme_id: String,
@@ -104,6 +107,7 @@ impl Default for OrbitSyncState {
             binding_generation: 0,
             profile_panels,
             snapshot,
+            awaits_profile: orbit_sync_enabled_by_env(),
             light_theme_id,
             dark_theme_id,
         }
@@ -116,6 +120,13 @@ impl OrbitSyncState {
             .panels_base
             .as_ref()
             .and_then(|raw| parse_profile_panels(&Value::Object(raw.clone())))
+    }
+
+    /// What the panel catalogue knows of the profile: the live one, the last cached one, an
+    /// unbound Node's (no panel rows) or, before any of those, nothing yet.
+    #[must_use]
+    pub(crate) fn panel_profile_known(&self) -> bool {
+        !self.awaits_profile || self.node.is_some() || self.snapshot.profile_id.is_some()
     }
 
     /// Builds the summary passed into Settings → Connections.
