@@ -57,7 +57,7 @@ cases:
       read; after it sleeps it still resolves and stays asleep; after its Route is renamed only the new name resolves; a
       custom upstream Route serves no Instance and answers 404. Activity keeps the literal path and never the host.
     setup:
-      - project_fixture: {as: proj, type: generic}
+      - project_fixture: {as: proj, type: laravel-app, root: public}
     stages:
       - act:
           - api:
