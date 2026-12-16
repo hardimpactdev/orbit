@@ -437,6 +437,17 @@ jobs:
           prefix-key: v0-rust-macos27
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --locked --package orbit-agent
+      # Exercises macOS Developer ID signature verification, two-pass fixed-path migration, and rollback tests natively.
+      - name: macOS agent installer unit tests
+        run: |
+          set -euo pipefail
+          tmp_root="${TMPDIR:-${RUNNER_TEMP:?}}"
+          log="$(mktemp "${tmp_root%/}/macos-agent-install-tests.XXXXXX")"
+          trap 'rm -f "$log"' EXIT
+          cargo test --locked --package orbit-agent-tools agent_install:: | tee "$log"
+          passed="$(awk '{ gsub(/\033\[[0-9;]*m/, ""); if ($1 == "test" && $2 == "result:" && $3 == "ok.") sum += $4 } END { print sum + 0 }' "$log")"
+          echo "Passed agent_install:: tests: $passed"
+          (( passed > 0 )) || { echo "::error::Expected at least one passing agent_install:: unit test, got $passed"; exit 1; }
       # The macOS daemon lives in the binary, not the library, so `--lib` would filter every test out.
       - name: macOS security unit tests
         run: |
