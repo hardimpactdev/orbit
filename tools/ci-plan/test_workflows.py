@@ -73,18 +73,24 @@ SELF_HOSTED_TRUST_CONDITION = (
 
 RELEASE_SELF_HOSTED_TRUST_CONDITION = (
     "github.repository == 'hardimpactdev/orbit'"
-    " && github.actor != ''"
+    " && (github.event_name == 'workflow_dispatch'"
+    " || (github.event_name == 'push'"
+    " && github.ref_type == 'tag'"
+    " && startsWith(github.ref, 'refs/tags/conn-server-v')))"
+    " && ((github.actor != ''"
     " && !endsWith(github.actor, '[bot]')"
     " && github.actor_id == '18613261'"
     " && github.triggering_actor != ''"
     " && !endsWith(github.triggering_actor, '[bot]')"
     " && github.triggering_actor == github.actor"
     " && github.event.sender.type == 'User'"
-    " && github.event.sender.id == 18613261"
-    " && (github.event_name == 'workflow_dispatch'"
-    " || (github.event_name == 'push'"
-    " && github.ref_type == 'tag'"
-    " && startsWith(github.ref, 'refs/tags/conn-server-v')))"
+    " && github.event.sender.id == 18613261)"
+    " || (github.actor == 'orbit-nckrtl[bot]'"
+    " && github.actor_id == '331678173'"
+    " && github.triggering_actor == 'orbit-nckrtl[bot]'"
+    " && github.event.sender.type == 'Bot'"
+    " && github.event.sender.login == 'orbit-nckrtl[bot]'"
+    " && github.event.sender.id == 331678173))"
 )
 
 
@@ -612,8 +618,16 @@ class WorkflowTests(unittest.TestCase):
                 expected_expr.replace("&& github.actor_id == '18613261' ", ""),
                 expected_expr.replace("&& github.triggering_actor == github.actor ", ""),
                 expected_expr.replace("&& github.event.sender.type == 'User' ", ""),
-                expected_expr.replace("&& github.event.sender.id == 18613261 ", ""),
+                expected_expr.replace(" && github.event.sender.id == 18613261", ""),
                 expected_expr.replace("18613261", "99999999"),
+                expected_expr.replace("&& github.actor_id == '331678173' ", ""),
+                expected_expr.replace("&& github.triggering_actor == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace("&& github.event.sender.type == 'Bot' ", ""),
+                expected_expr.replace("&& github.event.sender.login == 'orbit-nckrtl[bot]' ", ""),
+                expected_expr.replace(" && github.event.sender.id == 331678173", ""),
+                expected_expr.replace("331678173", "5011494"),
+                expected_expr.replace("331678173", "164772419"),
+                expected_expr.replace("orbit-nckrtl[bot]", "dependabot[bot]"),
                 expected_expr.replace("&& github.ref_type == 'tag' ", ""),
                 expected_expr.replace("&& startsWith(github.ref, 'refs/tags/conn-server-v')", ""),
                 expected_expr.replace("'orbit-nick'", "'self-hosted'"),
@@ -1888,9 +1902,9 @@ class WorkflowTests(unittest.TestCase):
 
     def test_conn_server_release_self_hosted_routing_and_isolation(self):
         """conn-server-release.yml macos and verify-signed route to orbit-nick only for trusted
-        owner (nckrtl, id 18613261) workflow_dispatch or conn-server-v* tag pushes on
-        hardimpactdev/orbit behind ORBIT_NICK_CI_ENABLED, isolate work under /tmp/on.XXXXXXXX,
-        and clean up on always()."""
+        owner (nckrtl, id 18613261) or official orbit-nckrtl[bot] (id 331678173) workflow_dispatch
+        or conn-server-v* tag pushes on hardimpactdev/orbit behind ORBIT_NICK_CI_ENABLED, isolate
+        work under /tmp/on.XXXXXXXX, and clean up on always()."""
         wf = load("conn-server-release.yml")
         dispatch_base = {
             "vars.ORBIT_NICK_CI_ENABLED": "true",
@@ -1909,18 +1923,43 @@ class WorkflowTests(unittest.TestCase):
             "github.ref": "refs/tags/conn-server-v0.8.0",
             "github.ref_type": "tag",
         }
+        bot_dispatch_base = dispatch_base | {
+            "github.actor": "orbit-nckrtl[bot]",
+            "github.actor_id": "331678173",
+            "github.triggering_actor": "orbit-nckrtl[bot]",
+            "github.event.sender.type": "Bot",
+            "github.event.sender.login": "orbit-nckrtl[bot]",
+            "github.event.sender.id": 331678173,
+        }
+        bot_tag_push_base = bot_dispatch_base | {
+            "github.event_name": "push",
+            "github.ref": "refs/tags/conn-server-v0.8.0",
+            "github.ref_type": "tag",
+        }
         negatives = [
             ("flag missing", {k: v for k, v in dispatch_base.items() if k != "vars.ORBIT_NICK_CI_ENABLED"}),
             ("flag false", dispatch_base | {"vars.ORBIT_NICK_CI_ENABLED": "false"}),
+            ("bot flag false", bot_dispatch_base | {"vars.ORBIT_NICK_CI_ENABLED": "false"}),
             ("fork repo", dispatch_base | {"github.repository": "outsider/orbit"}),
             ("fork tag push", tag_push_base | {"github.repository": "outsider/orbit"}),
+            ("bot fork dispatch", bot_dispatch_base | {"github.repository": "outsider/orbit"}),
+            ("bot fork tag push", bot_tag_push_base | {"github.repository": "outsider/orbit"}),
             ("other human actor", dispatch_base | {"github.actor": "other", "github.actor_id": "42424242", "github.triggering_actor": "other", "github.event.sender.id": 42424242}),
             ("mismatched triggering_actor", dispatch_base | {"github.triggering_actor": "other"}),
             ("wrong sender.id", dispatch_base | {"github.event.sender.id": 42424242}),
-            ("bot sender.type", dispatch_base | {"github.event.sender.type": "Bot"}),
-            ("orbit-nckrtl[bot] dispatch", dispatch_base | {"github.actor": "orbit-nckrtl[bot]", "github.actor_id": "331678173", "github.triggering_actor": "orbit-nckrtl[bot]", "github.event.sender.type": "Bot", "github.event.sender.id": 331678173}),
-            ("github-merge-queue[bot] tag", tag_push_base | {"github.actor": "github-merge-queue[bot]", "github.actor_id": "118344674", "github.triggering_actor": "github-merge-queue[bot]", "github.event.sender.type": "Bot", "github.event.sender.id": 118344674}),
-            ("dependabot tag", tag_push_base | {"github.actor": "dependabot[bot]", "github.actor_id": "49699333", "github.triggering_actor": "dependabot[bot]", "github.event.sender.type": "Bot", "github.event.sender.id": 49699333}),
+            ("bot sender.type on human", dispatch_base | {"github.event.sender.type": "Bot"}),
+            ("bot mismatched human triggering_actor", bot_dispatch_base | {"github.triggering_actor": "nckrtl"}),
+            ("bot wrong actor_id", bot_dispatch_base | {"github.actor_id": "331678174"}),
+            ("bot App ID 5011494", bot_dispatch_base | {"github.actor_id": "5011494", "github.event.sender.id": 5011494}),
+            ("bot installation ID 164772419", bot_dispatch_base | {"github.actor_id": "164772419", "github.event.sender.id": 164772419}),
+            ("bot User sender.type", bot_dispatch_base | {"github.event.sender.type": "User"}),
+            ("bot wrong sender.login", bot_dispatch_base | {"github.event.sender.login": "dependabot[bot]"}),
+            ("bot wrong sender.id", bot_dispatch_base | {"github.event.sender.id": 331678174}),
+            ("bot branch push to main", bot_tag_push_base | {"github.ref": "refs/heads/main", "github.ref_type": "branch"}),
+            ("bot unrelated tag push", bot_tag_push_base | {"github.ref": "refs/tags/v1.0.0"}),
+            ("bot pull_request", bot_dispatch_base | {"github.event_name": "pull_request"}),
+            ("github-merge-queue[bot] tag", tag_push_base | {"github.actor": "github-merge-queue[bot]", "github.actor_id": "118344674", "github.triggering_actor": "github-merge-queue[bot]", "github.event.sender.type": "Bot", "github.event.sender.login": "github-merge-queue[bot]", "github.event.sender.id": 118344674}),
+            ("dependabot tag", tag_push_base | {"github.actor": "dependabot[bot]", "github.actor_id": "49699333", "github.triggering_actor": "dependabot[bot]", "github.event.sender.type": "Bot", "github.event.sender.login": "dependabot[bot]", "github.event.sender.id": 49699333}),
             ("branch push to main", tag_push_base | {"github.ref": "refs/heads/main", "github.ref_type": "branch"}),
             ("unrelated tag push", tag_push_base | {"github.ref": "refs/tags/v1.0.0"}),
             ("branch ref_type on tag ref", tag_push_base | {"github.ref_type": "branch"}),
@@ -1938,6 +1977,20 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(expr, ORBIT_NICK_RELEASE_RUNS_ON, job_name)
                 self.assertEqual(str(eval_github_expression(expr, dispatch_base)), "orbit-nick", job_name)
                 self.assertEqual(str(eval_github_expression(expr, tag_push_base)), "orbit-nick", job_name)
+                self.assertEqual(str(eval_github_expression(expr, bot_dispatch_base)), "orbit-nick", job_name)
+                self.assertEqual(str(eval_github_expression(expr, bot_tag_push_base)), "orbit-nick", job_name)
+                self.assertEqual(
+                    str(eval_github_expression(
+                        expr,
+                        bot_tag_push_base | {
+                            "github.actor": "ORBIT-NCKRTL[BOT]",
+                            "github.triggering_actor": "Orbit-Nckrtl[bot]",
+                            "github.event.sender.login": "ORBIT-NCKRTL[BOT]",
+                        },
+                    )),
+                    "orbit-nick",
+                    job_name,
+                )
                 for label, ctx in negatives:
                     with self.subTest(job=job_name, label=label):
                         self.assertEqual(str(eval_github_expression(expr, ctx)), "xcode-27", label)

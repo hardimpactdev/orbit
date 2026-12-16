@@ -1100,10 +1100,12 @@ const SELF_HOSTED_TRUST_CONDITION =
 
 const RELEASE_SELF_HOSTED_TRUST_CONDITION =
   "github.repository == 'hardimpactdev/orbit' && " +
-  "github.actor != '' && !endsWith(github.actor, '[bot]') && github.actor_id == '18613261' && " +
+  "(github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/conn-server-v'))) && " +
+  "((github.actor != '' && !endsWith(github.actor, '[bot]') && github.actor_id == '18613261' && " +
   "github.triggering_actor != '' && !endsWith(github.triggering_actor, '[bot]') && github.triggering_actor == github.actor && " +
-  "github.event.sender.type == 'User' && github.event.sender.id == 18613261 && " +
-  "(github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/conn-server-v')))";
+  "github.event.sender.type == 'User' && github.event.sender.id == 18613261) || " +
+  "(github.actor == 'orbit-nckrtl[bot]' && github.actor_id == '331678173' && github.triggering_actor == 'orbit-nckrtl[bot]' && " +
+  "github.event.sender.type == 'Bot' && github.event.sender.login == 'orbit-nckrtl[bot]' && github.event.sender.id == 331678173))";
 
 function selfHostedMacRunsOn(flagVar, runnerLabel) {
   return `\${{ vars.${flagVar} == 'true' && ${SELF_HOSTED_TRUST_CONDITION} && '${runnerLabel}' || 'xcode-27' }}`;
@@ -1180,9 +1182,11 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
 /**
  * The two reviewed non-hosted `runs-on` exceptions for `conn-server-release.yml` macOS jobs
  * (`macos` unsigned build and `verify-signed` verification, gated on `ORBIT_NICK_CI_ENABLED` ->
- * `orbit-nick`): routed only on canonical `hardimpactdev/orbit` for direct owner (`nckrtl`,
- * immutable actor/sender ID `18613261`, `User`, non-bot, `triggering_actor == actor`) triggers via
- * `workflow_dispatch` or a `conn-server-v*` tag push; falling back to GitHub-hosted `xcode-27`
+ * `orbit-nick`): routed only on canonical `hardimpactdev/orbit` for direct triggers by the owner
+ * (`nckrtl`, immutable actor/sender ID `18613261`, `User`, non-bot, `triggering_actor == actor`)
+ * or the owner's official `orbit-nckrtl[bot]` GitHub App (immutable bot user ID `331678173`,
+ * `type: Bot`, matching `actor`, `actor_id`, `triggering_actor`, `sender.login` and `sender.id`)
+ * via `workflow_dispatch` or a `conn-server-v*` tag push; falling back to GitHub-hosted `xcode-27`
  * otherwise. Never allowed on `pull_request`, `pull_request_target`, or `workflow_call` workflows.
  */
 export const REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON = Object.freeze([

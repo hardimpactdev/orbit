@@ -1,7 +1,7 @@
 // Pull request jobs run on GitHub-hosted runners (with seven reviewed self-hosted macOS CI
 // opt-in exceptions, all on orbit-nick behind ORBIT_NICK_CI_ENABLED: ci.yml macos-agent and
 // release-agent-darwin, macos-ipc.yml swift, conn-gpui-checks.yml macos, conn-ios-checks.yml
-// apple, and apple-signing-inputs.yml build-station/build-commander; plus the two owner-only
+// apple, and apple-signing-inputs.yml build-station/build-commander; plus the two reviewed
 // conn-server-release.yml macOS jobs macos and verify-signed on orbit-nick):
 // node --test tools/release/workflows.test.mjs
 // Reads every workflow of the repository that holds this folder (Orbit's .github and the Conn
@@ -257,7 +257,7 @@ const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../..")
  *   - `.github/workflows/conn-ios-checks.yml` `apple`,
  *   - `.github/workflows/apple-signing-inputs.yml` `build-station`,
  *   - `.github/workflows/apple-signing-inputs.yml` `build-commander`;
- * - The two reviewed owner-only `conn-server-release.yml` macOS jobs under
+ * - The two reviewed `conn-server-release.yml` macOS jobs under
  *   `REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON` (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`):
  *   - `.github/workflows/conn-server-release.yml` `macos`,
  *   - `.github/workflows/conn-server-release.yml` `verify-signed`.

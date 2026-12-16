@@ -27,13 +27,13 @@ on `hardimpactdev/orbit` only. The rolling `builds-main` release of `ci.yml` is 
 | --- | --- | --- |
 | Gate | GitHub-hosted ubuntu | read-only token |
 | Linux build | GitHub-hosted ubuntu | read-only token |
-| Unsigned app build | GitHub-hosted `xcode-27` or repo-level `orbit-nick` (macOS 27, arm64; owner-only opt-in behind `ORBIT_NICK_CI_ENABLED`) | read-only token, no identity |
+| Unsigned app build | GitHub-hosted `xcode-27` or repo-level `orbit-nick` (macOS 27, arm64; owner + `orbit-nckrtl[bot]` opt-in behind `ORBIT_NICK_CI_ENABLED`) | read-only token, no identity |
 | Attest the unsigned zip and manifest | GitHub-hosted ubuntu, tag run before draft approval | `id-token`, `attestations: write`; no checkout |
 | Draft, signed intake | GitHub-hosted ubuntu, environment `conn-server-release` (a person approves each job) | `contents: write`; intake: a sparse checkout of the release tools, no credentials persisted |
 | Preflight | a repository admin's own machine, `preflight.sh`, never the signing account | the admin's own `gh` login, GET requests only; the admin's SSH key signs the record |
 | Signing | the signing Mac, by hand, `sign-macos.sh` from a root-owned install, only once "Signing prerequisites" hold | the Developer ID identity in the keychain; a short-lived fine-grained **read-only** `GH_TOKEN` for that run; no stored `gh` login; GET requests only |
 | Upload of the signed zip to the draft | the release maintainer's own machine, not the signing Mac | their own `gh` login |
-| Verify signed app | GitHub-hosted `xcode-27` or repo-level `orbit-nick` (macOS 27; owner-only opt-in behind `ORBIT_NICK_CI_ENABLED`) | read-only token |
+| Verify signed app | GitHub-hosted `xcode-27` or repo-level `orbit-nick` (macOS 27; owner + `orbit-nckrtl[bot]` opt-in behind `ORBIT_NICK_CI_ENABLED`) | read-only token |
 | Attest the four files | GitHub-hosted ubuntu | `id-token`, `attestations: write`; no checkout |
 | Publish and check | GitHub-hosted ubuntu | `contents: write`, `attestations: read`; a sparse checkout of the release tools, no credentials persisted |
 
@@ -66,11 +66,13 @@ needs the Developer ID identity.
   `.github/workflows/macos-ipc.yml` `swift`, `.github/workflows/conn-gpui-checks.yml` `macos`,
   `.github/workflows/conn-ios-checks.yml` `apple`, and `.github/workflows/apple-signing-inputs.yml`
   `build-station` and `build-commander` (all gated by `ORBIT_NICK_CI_ENABLED` -> `orbit-nick`),
-  plus **two** owner-only release macOS jobs under `REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON`
+  plus **two** release macOS jobs under `REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON`
   (`.github/workflows/conn-server-release.yml` `macos` and `verify-signed`, gated by
   `ORBIT_NICK_CI_ENABLED` -> `orbit-nick` only for `workflow_dispatch` or `conn-server-v*` tag
-  pushes triggered directly by the repository owner `nckrtl`, immutable actor/sender ID `18613261`,
-  on `hardimpactdev/orbit`, with zero fork or bot paths and fallback to `xcode-27`). Each read-only,
+  pushes triggered directly by the repository owner `nckrtl` (immutable actor/sender ID `18613261`)
+  or the owner's official `orbit-nckrtl[bot]` GitHub App (immutable bot user ID `331678173`,
+  matching `actor`, `actor_id`, `triggering_actor`, `sender.login` and `sender.id`) on
+  `hardimpactdev/orbit`, with forks and every other actor falling back to `xcode-27`). Each read-only,
   unsigned CI/build job routes to its fixed repo-level self-hosted label only under its exact reviewed
   routing expression on `hardimpactdev/orbit` for trusted human same-repo pull requests (`OWNER`,
   `MEMBER`, `COLLABORATOR`, or the verified human account ID `18613261` matching PR author, actor

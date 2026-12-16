@@ -15,7 +15,8 @@ name: Conn Server Release
 #   `verify-signed` verification) run on GitHub-hosted `xcode-27` (macOS 27, arm64), or on the
 #   dedicated repo-level `orbit-nick` Mac runner pool when `vars.ORBIT_NICK_CI_ENABLED == 'true'`
 #   on `hardimpactdev/orbit` for runs triggered directly by the owner (`nckrtl`, actor id `18613261`)
-#   via `workflow_dispatch` or a `conn-server-v*` tag push. No workflow job holds a signing identity.
+#   or the owner's official GitHub App (`orbit-nckrtl[bot]`, user id `331678173`) via
+#   `workflow_dispatch` or a `conn-server-v*` tag push. No workflow job holds a signing identity.
 # - Publishing waits for the release-only signer on the signing Mac (tools/release/sign-macos.sh,
 #   from a reviewed, root-owned install). It refuses to run until its prerequisites hold (no
 #   Actions runner as its user, root or an admin; no stored GitHub login; a fine-grained
@@ -185,24 +186,31 @@ jobs:
     needs: gate
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
     # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted owner runs
-    # (`nckrtl`, immutable actor/sender id `18613261`) via `workflow_dispatch` or a
-    # `conn-server-v*` tag push; GitHub-hosted `xcode-27` otherwise. No fork or bot path.
+    # (`nckrtl`, immutable actor/sender id `18613261`) or the owner's official GitHub App
+    # (`orbit-nckrtl[bot]`, immutable user id `331678173`) via `workflow_dispatch` or a
+    # `conn-server-v*` tag push; GitHub-hosted `xcode-27` otherwise. No fork or other actor path.
     runs-on: >-
       ${{
       vars.ORBIT_NICK_CI_ENABLED == 'true'
       && github.repository == 'hardimpactdev/orbit'
-      && github.actor != ''
+      && (github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push'
+      && github.ref_type == 'tag'
+      && startsWith(github.ref, 'refs/tags/conn-server-v')))
+      && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')
       && github.actor_id == '18613261'
       && github.triggering_actor != ''
       && !endsWith(github.triggering_actor, '[bot]')
       && github.triggering_actor == github.actor
       && github.event.sender.type == 'User'
-      && github.event.sender.id == 18613261
-      && (github.event_name == 'workflow_dispatch'
-      || (github.event_name == 'push'
-      && github.ref_type == 'tag'
-      && startsWith(github.ref, 'refs/tags/conn-server-v')))
+      && github.event.sender.id == 18613261)
+      || (github.actor == 'orbit-nckrtl[bot]'
+      && github.actor_id == '331678173'
+      && github.triggering_actor == 'orbit-nckrtl[bot]'
+      && github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'orbit-nckrtl[bot]'
+      && github.event.sender.id == 331678173))
       && 'orbit-nick' || 'xcode-27'
       }}
     timeout-minutes: 60
@@ -611,24 +619,31 @@ jobs:
     if: needs.gate.outputs.mode == 'publish'
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
     # `ORBIT_NICK_CI_ENABLED == 'true'` on hardimpactdev/orbit for trusted owner runs
-    # (`nckrtl`, immutable actor/sender id `18613261`) via `workflow_dispatch` or a
-    # `conn-server-v*` tag push; GitHub-hosted `xcode-27` otherwise. No fork or bot path.
+    # (`nckrtl`, immutable actor/sender id `18613261`) or the owner's official GitHub App
+    # (`orbit-nckrtl[bot]`, immutable user id `331678173`) via `workflow_dispatch` or a
+    # `conn-server-v*` tag push; GitHub-hosted `xcode-27` otherwise. No fork or other actor path.
     runs-on: >-
       ${{
       vars.ORBIT_NICK_CI_ENABLED == 'true'
       && github.repository == 'hardimpactdev/orbit'
-      && github.actor != ''
+      && (github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push'
+      && github.ref_type == 'tag'
+      && startsWith(github.ref, 'refs/tags/conn-server-v')))
+      && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')
       && github.actor_id == '18613261'
       && github.triggering_actor != ''
       && !endsWith(github.triggering_actor, '[bot]')
       && github.triggering_actor == github.actor
       && github.event.sender.type == 'User'
-      && github.event.sender.id == 18613261
-      && (github.event_name == 'workflow_dispatch'
-      || (github.event_name == 'push'
-      && github.ref_type == 'tag'
-      && startsWith(github.ref, 'refs/tags/conn-server-v')))
+      && github.event.sender.id == 18613261)
+      || (github.actor == 'orbit-nckrtl[bot]'
+      && github.actor_id == '331678173'
+      && github.triggering_actor == 'orbit-nckrtl[bot]'
+      && github.event.sender.type == 'Bot'
+      && github.event.sender.login == 'orbit-nckrtl[bot]'
+      && github.event.sender.id == 331678173))
       && 'orbit-nick' || 'xcode-27'
       }}
     timeout-minutes: 15
