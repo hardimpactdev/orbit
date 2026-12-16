@@ -28,6 +28,7 @@ nix.workspace = true
 regex-automata.workspace = true
 
 [dev-dependencies]
+conn-support = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
