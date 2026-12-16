@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import vm from 'node:vm';
 import { ICON_NAMES, icon } from '../src/icons.ts';
-import { NAMED_SHAPE_SHORT_NAMES, ORBIT_ICON_MAP, parseFlowchart, resolveOrbitIcon } from '../src/flowchart-parser.ts';
+import {
+  DEFAULT_FLOWCHART_LIMITS,
+  NAMED_SHAPE_SHORT_NAMES,
+  ORBIT_ICON_MAP,
+  parseFlowchart,
+  resolveOrbitIcon,
+} from '../src/flowchart-parser.ts';
 import { layoutFlowchart } from '../src/flowchart-layout.ts';
 import { renderFlowchartSvg } from '../src/flowchart-renderer.ts';
 import { renderSequenceDiagramSvg } from '../src/index.ts';
@@ -1413,4 +1420,63 @@ flowchart LR
   ]) {
     assert.ok(!/<animate/i.test(renderFlowchartSvg(src).svg), 'no flowchart output may contain <animate');
   }
+});
+
+test('enforces flowchart input limits with plain-words errors and works from the shared bundle', () => {
+  assert.ok(Object.isFrozen(DEFAULT_FLOWCHART_LIMITS));
+  assert.ok(DEFAULT_FLOWCHART_LIMITS.maxBytes > 0);
+  assert.ok(DEFAULT_FLOWCHART_LIMITS.maxNodes > 0);
+  assert.ok(DEFAULT_FLOWCHART_LIMITS.maxEdges > 0);
+  assert.ok(DEFAULT_FLOWCHART_LIMITS.maxSubgraphDepth > 0);
+
+  const utf8Src = 'flowchart TD\n  A[Café] --> B[Done]\n';
+  assert.throws(() => parseFlowchart(utf8Src, { maxBytes: utf8Src.length }), /byte limit/);
+  assert.throws(() => renderFlowchartSvg(utf8Src, { maxBytes: 10 }), /byte limit/);
+  assert.throws(() => parseFlowchart(utf8Src, { maxLines: 2 }), /line limit/);
+  assert.throws(() => parseFlowchart('flowchart TD\n  A --> B --> C\n', { maxNodes: 2 }), /2-node limit/);
+  assert.throws(() => renderFlowchartSvg('flowchart TD\n  A --> B --> C\n', { maxEdges: 1 }), /1-edge limit/);
+
+  const siblingSubgraphs = [
+    'flowchart TD',
+    '  subgraph s1 [First]',
+    '    A[One]',
+    '  end',
+    '  subgraph s2 [Second]',
+    '    B[Two]',
+    '  end',
+  ].join('\n');
+  assert.equal(parseFlowchart(siblingSubgraphs, { maxSubgraphDepth: 1 }).subgraphs.length, 2);
+  assert.throws(() => parseFlowchart(siblingSubgraphs, { maxSubgraphs: 1 }), /1-subgraph limit/);
+
+  const nestedSubgraphs = [
+    'flowchart TD',
+    '  subgraph outer [Outer]',
+    '    subgraph mid [Middle]',
+    '      subgraph inner [Inner]',
+    '        A[Deep]',
+    '      end',
+    '    end',
+    '  end',
+  ].join('\n');
+  assert.equal(parseFlowchart(nestedSubgraphs, { maxSubgraphDepth: 3 }).subgraphs.length, 3);
+  assert.throws(
+    () => parseFlowchart(nestedSubgraphs, { maxSubgraphDepth: 2 }),
+    /Line 4: Subgraph nesting exceeds the 2-level limit\./
+  );
+  assert.throws(
+    () => renderFlowchartSvg(nestedSubgraphs, { maxSubgraphDepth: 2 }),
+    /Subgraph nesting exceeds the 2-level limit\./
+  );
+
+  // Shared browser bundle exposes parseFlowchart, renderFlowchartSvg, and FLOWCHART_LIMITS
+  const bundle = readFileSync(new URL('../../../docs/sequence-diagram.js', import.meta.url), 'utf8');
+  const sandbox = { TextEncoder };
+  vm.runInNewContext(bundle, sandbox);
+  const api = sandbox.OrbitSequenceDiagram;
+  assert.equal(typeof api.parseFlowchart, 'function');
+  assert.equal(typeof api.renderFlowchartSvg, 'function');
+  assert.deepEqual({ ...api.FLOWCHART_LIMITS }, DEFAULT_FLOWCHART_LIMITS);
+  assert.equal(api.parseFlowchart(utf8Src).nodes.length, 2);
+  assert.match(api.renderFlowchartSvg(utf8Src).svg, /<svg class="fc-svg"/);
+  assert.throws(() => api.renderFlowchartSvg(nestedSubgraphs, { maxSubgraphDepth: 2 }), /2-level limit/);
 });

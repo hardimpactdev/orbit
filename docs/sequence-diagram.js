@@ -1304,6 +1304,7 @@ const DEFAULT_FLOWCHART_LIMITS                            = Object.freeze({
   maxNodes: 200,
   maxEdges: 500,
   maxSubgraphs: 64,
+  maxSubgraphDepth: 16,
 });
 
 const DIRECTIONS = new Set                    (['TD', 'TB', 'BT', 'LR', 'RL']);
@@ -2863,6 +2864,7 @@ function parseFlowchart(src        , limits                           )         
   const maxNodes = limits?.maxNodes ?? DEFAULT_FLOWCHART_LIMITS.maxNodes;
   const maxEdges = limits?.maxEdges ?? DEFAULT_FLOWCHART_LIMITS.maxEdges;
   const maxSubgraphs = limits?.maxSubgraphs ?? DEFAULT_FLOWCHART_LIMITS.maxSubgraphs;
+  const maxSubgraphDepth = limits?.maxSubgraphDepth ?? DEFAULT_FLOWCHART_LIMITS.maxSubgraphDepth;
 
   if (src.length > maxBytes || utf8ByteLength(src) > maxBytes) {
     throw new Error(`Flowchart source exceeds the ${maxBytes}-byte limit.`);
@@ -3042,6 +3044,9 @@ function parseFlowchart(src        , limits                           )         
       if (sgMatch) {
         if (subgraphs.length >= maxSubgraphs) {
           fail(`Flowchart exceeds the ${maxSubgraphs}-subgraph limit.`);
+        }
+        if (subgraphStack.length >= maxSubgraphDepth) {
+          fail(`Subgraph nesting exceeds the ${maxSubgraphDepth}-level limit.`);
         }
         const arg = (sgMatch[1] ?? '').trim();
         let sgId = '';
@@ -6284,6 +6289,7 @@ function renderFlowchartSvg(
   if (options?.maxNodes !== undefined) limits.maxNodes = options.maxNodes;
   if (options?.maxEdges !== undefined) limits.maxEdges = options.maxEdges;
   if (options?.maxSubgraphs !== undefined) limits.maxSubgraphs = options.maxSubgraphs;
+  if (options?.maxSubgraphDepth !== undefined) limits.maxSubgraphDepth = options.maxSubgraphDepth;
 
   const parsed = parseFlowchart(source, limits);
   const laid = layoutFlowchart(parsed, options);

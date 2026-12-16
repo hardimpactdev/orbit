@@ -7,6 +7,7 @@ export const DEFAULT_FLOWCHART_LIMITS: Readonly<FlowchartLimits> = Object.freeze
   maxNodes: 200,
   maxEdges: 500,
   maxSubgraphs: 64,
+  maxSubgraphDepth: 16,
 });
 
 const DIRECTIONS = new Set<FlowchartDirection>(['TD', 'TB', 'BT', 'LR', 'RL']);
@@ -1566,6 +1567,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
   const maxNodes = limits?.maxNodes ?? DEFAULT_FLOWCHART_LIMITS.maxNodes;
   const maxEdges = limits?.maxEdges ?? DEFAULT_FLOWCHART_LIMITS.maxEdges;
   const maxSubgraphs = limits?.maxSubgraphs ?? DEFAULT_FLOWCHART_LIMITS.maxSubgraphs;
+  const maxSubgraphDepth = limits?.maxSubgraphDepth ?? DEFAULT_FLOWCHART_LIMITS.maxSubgraphDepth;
 
   if (src.length > maxBytes || utf8ByteLength(src) > maxBytes) {
     throw new Error(`Flowchart source exceeds the ${maxBytes}-byte limit.`);
@@ -1745,6 +1747,9 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       if (sgMatch) {
         if (subgraphs.length >= maxSubgraphs) {
           fail(`Flowchart exceeds the ${maxSubgraphs}-subgraph limit.`);
+        }
+        if (subgraphStack.length >= maxSubgraphDepth) {
+          fail(`Subgraph nesting exceeds the ${maxSubgraphDepth}-level limit.`);
         }
         const arg = (sgMatch[1] ?? '').trim();
         let sgId = '';

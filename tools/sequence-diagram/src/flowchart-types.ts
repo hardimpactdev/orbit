@@ -112,6 +112,7 @@ export interface FlowchartRenderOptions {
   maxNodes?: number | undefined;
   maxEdges?: number | undefined;
   maxSubgraphs?: number | undefined;
+  maxSubgraphDepth?: number | undefined;
 }
 
 export interface FlowchartLimits {
@@ -120,6 +121,7 @@ export interface FlowchartLimits {
   maxNodes: number;
   maxEdges: number;
   maxSubgraphs: number;
+  maxSubgraphDepth: number;
 }
 
 export interface FlowchartConfig {
