@@ -1123,3 +1123,551 @@ fn verify_remote_child_wait(cx: &mut TestAppContext, active: bool) {
         assert!(!rows.iter().any(|id| id == "grandchild"));
     }
 }
+
+fn background_subagent_event(
+    seq: i64,
+    parent: &str,
+    task_id: &str,
+    child: Option<&str>,
+    remote: Option<(&str, &str)>,
+    status: &str,
+) -> conn_state::ThreadStreamItem {
+    let remote_child = remote
+        .map(|(env, tid)| json!({ "environmentId": env, "threadId": tid, "label": "remote" }))
+        .unwrap_or(serde_json::Value::Null);
+    from_json(json!({
+        "kind": "event",
+        "sequence": seq,
+        "event": {
+            "type": "subagent.updated",
+            "id": format!("event-{parent}-{seq}"),
+            "threadId": parent,
+            "occurredAt": "2026-12-16T12:00:00Z",
+            "payload": {
+                "id": task_id,
+                "threadId": parent,
+                "runId": "run-1",
+                "parentNodeId": "node-1",
+                "origin": "provider_native",
+                "createdBy": "agent",
+                "driver": "codex",
+                "providerInstanceId": "codex",
+                "childThreadId": child,
+                "remoteChild": remote_child,
+                "prompt": task_id,
+                "status": status,
+                "updatedAt": "2026-12-16T12:00:00Z"
+            }
+        }
+    }))
+    .unwrap_or_else(|e| panic!("subagent.updated item: {e}"))
+}
+
+fn empty_thread_snapshot_item(id: &str, seq: i64) -> conn_state::ThreadStreamItem {
+    use conn_state_testkit::{SyntheticThread, synthetic_thread_snapshot_json};
+
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(&synthetic_thread_snapshot_json(SyntheticThread {
+            turns: 1,
+            commands_per_turn: 0,
+            command_output_bytes: 0,
+            assistant_bytes: 32,
+        }))
+        .unwrap_or_else(|e| panic!("synthetic snapshot: {e}"));
+    snapshot["snapshotSequence"] = json!(seq);
+    snapshot["projection"]["thread"]["id"] = json!(id);
+    from_json(snapshot).unwrap_or_else(|e| panic!("thread snapshot item: {e}"))
+}
+
+fn minimal_native_sidebar_shell(include_bench: bool, parent_running: bool) -> ShellState {
+    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
+
+    let mut shell = agent_sidebar_shell();
+    shell.threads.retain(|t| {
+        matches!(t.id.as_str(), "idle" | "cache") || (include_bench && t.id == "bench")
+    });
+    for thread in &mut shell.threads {
+        match thread.id.as_str() {
+            "cache" => {
+                thread.status = if parent_running {
+                    Status::Running
+                } else {
+                    Status::Completed
+                };
+                thread.active_run_id = parent_running.then(|| "run-parent".into());
+                thread.subagent_count = None;
+                thread.pending_background_tasks = None;
+            }
+            "bench" => {
+                thread.provider_instance_id = "codex".into();
+                thread.status = Status::Idle;
+                thread.active_run_id = None;
+                thread.latest_run_id = None;
+            }
+            _ => {}
+        }
+    }
+    shell
+}
+
+#[gpui_kit::test]
+fn background_cold_parent_idle_before_child_arrives_updates_visible_sidebar_and_cleans_up(
+    cx: &mut TestAppContext,
+) {
+    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
+
+    cx.executor().allow_parking();
+    let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
+    let (window, app) = super::mount_app_with_server(cx, Some(server));
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+
+    // Start with cold idle parent `cache` and historical cold parent `ios-cache`, before `bench` arrives.
+    let mut shell = minimal_native_sidebar_shell(false, false);
+    let mut extra = agent_sidebar_shell();
+    extra
+        .threads
+        .retain(|t| matches!(t.id.as_str(), "ios-cache" | "sync"));
+    for thread in &mut extra.threads {
+        thread.status = Status::Idle;
+        thread.active_run_id = None;
+        if thread.id == "sync" {
+            thread.provider_instance_id = "codex".into();
+            thread.latest_run_id = None;
+        }
+    }
+    shell.threads.extend(extra.threads);
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.use_engine_for_test(&dir.path().join("threads.sqlite3"), cx);
+            app.set_shell(shell.clone(), cx);
+            app.select_thread("idle", cx);
+        });
+    });
+    render_twice(cx, window);
+
+    // Event order 2 (Mac proof failure 1): native Codex child arrives while parent is already idle.
+    let bench = minimal_native_sidebar_shell(true, false)
+        .threads
+        .into_iter()
+        .find(|t| t.id == "bench")
+        .unwrap_or_else(|| panic!("bench thread"));
+    shell.threads.push(bench);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+            assert!(
+                app.thread_subscribed_for_test("cache"),
+                "cold unsettled parent with an idle native child must be probed"
+            );
+            assert!(
+                app.thread("cache").is_none(),
+                "background probe must not hold the parent transcript in memory"
+            );
+            assert!(
+                app.thread_subscribed_for_test("ios-cache"),
+                "historical cold parent is initially probed once"
+            );
+        });
+    });
+
+    // Authoritative subagent.updated(running) arrives for background parent `cache` while `idle` stays selected.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "cache".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        1,
+                        "cache",
+                        "task-bench",
+                        Some("bench"),
+                        None,
+                        "running",
+                    ),
+                }],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert_eq!(
+        open_thread(cx, &app).as_deref(),
+        Some("idle"),
+        "unrelated thread must stay selected"
+    );
+    assert!(
+        labelled(cx, window, "Working: Benchmark cold start"),
+        "visible sidebar must show native child without focusing parent"
+    );
+    assert!(
+        labelled(cx, window, "Waiting: Build Conn Server thread cache"),
+        "visible sidebar must mark idle parent waiting on live child"
+    );
+    assert!(
+        cx.read(|cx| app.read(cx).thread("cache").is_none()),
+        "parent transcript stays unheld in memory"
+    );
+
+    // Historical cold parent `ios-cache` synchronizes with zero live subagents: no invented status, no retained transcript.
+    let sync_item: conn_state::ThreadStreamItem =
+        from_json(json!({ "kind": "synchronized" })).unwrap_or_else(|e| panic!("sync item: {e}"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "ios-cache".into(),
+                        generation: None,
+                        item: empty_thread_snapshot_item("ios-cache", 1),
+                    },
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "ios-cache".into(),
+                        generation: None,
+                        item: sync_item.clone(),
+                    },
+                ],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert!(
+        !sidebar_rows(cx, &app).iter().any(|id| id == "sync"),
+        "historical idle child must stay hidden without invented status"
+    );
+    assert!(
+        cx.read(|cx| app.read(cx).thread("ios-cache").is_none()),
+        "historical cold parent must not retain a full transcript"
+    );
+
+    // Terminal cleanup removes child and parent waiting badge while keeping `idle` selected.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "cache".into(),
+                        generation: None,
+                        item: background_subagent_event(
+                            2,
+                            "cache",
+                            "task-bench",
+                            Some("bench"),
+                            None,
+                            "completed",
+                        ),
+                    },
+                    conn_client::ClientEvent::Thread {
+                        thread_id: "cache".into(),
+                        generation: None,
+                        item: sync_item,
+                    },
+                ],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert_eq!(
+        open_thread(cx, &app).as_deref(),
+        Some("idle"),
+        "unrelated thread remains selected after terminal cleanup"
+    );
+    assert!(
+        !labelled(cx, window, "Working: Benchmark cold start"),
+        "completed child must leave visible sidebar"
+    );
+    assert!(
+        !labelled(cx, window, "Waiting: Build Conn Server thread cache"),
+        "parent waiting badge must clear after terminal cleanup"
+    );
+    assert!(
+        !sidebar_rows(cx, &app).iter().any(|id| id == "bench"),
+        "completed child row must be removed"
+    );
+}
+
+#[gpui_kit::test]
+fn background_parent_busy_to_idle_before_child_shell_arrives_updates_visible_sidebar(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
+    let (window, app) = super::mount_app_with_server(cx, Some(server));
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+
+    // Event order 1 + busy->idle (Mac proof failure 2):
+    // 1. Parent is working, child shell has NOT arrived yet.
+    let working_without_child = minimal_native_sidebar_shell(false, true);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.use_engine_for_test(&dir.path().join("threads.sqlite3"), cx);
+            app.set_shell(working_without_child, cx);
+            app.select_thread("idle", cx);
+        });
+    });
+
+    // 2. Running subagent event arrives on the background parent before the parent goes idle.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "cache".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        1,
+                        "cache",
+                        "task-bench",
+                        Some("bench"),
+                        None,
+                        "running",
+                    ),
+                }],
+                cx,
+            );
+        });
+    });
+
+    // 3. Parent goes idle BEFORE the child shell arrives.
+    let idle_without_child = minimal_native_sidebar_shell(false, false);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(idle_without_child, cx);
+            assert!(
+                app.thread_subscribed_for_test("cache"),
+                "idle parent with a running background subagent must remain subscribed before child shell arrives"
+            );
+            assert!(
+                app.thread("cache").is_none(),
+                "parent transcript stays unheld in memory"
+            );
+        });
+    });
+
+    // 4. Native Codex child shell arrives AFTER parent is already idle.
+    let idle_with_child = minimal_native_sidebar_shell(true, false);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(idle_with_child, cx);
+        });
+    });
+    render_twice(cx, window);
+    assert_eq!(
+        open_thread(cx, &app).as_deref(),
+        Some("idle"),
+        "unrelated thread must stay selected"
+    );
+    assert!(
+        labelled(cx, window, "Working: Benchmark cold start"),
+        "late-arriving idle child shell must immediately show Working from parent live_subagents"
+    );
+    assert!(
+        labelled(cx, window, "Waiting: Build Conn Server thread cache"),
+        "idle parent must show Waiting once its live subagent child appears"
+    );
+
+    // 5. Terminal subagent event clears the visible sidebar.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "cache".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        2,
+                        "cache",
+                        "task-bench",
+                        Some("bench"),
+                        None,
+                        "completed",
+                    ),
+                }],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert!(
+        !sidebar_rows(cx, &app).iter().any(|id| id == "bench"),
+        "terminal subagent clears child row"
+    );
+    assert!(
+        !labelled(cx, window, "Waiting: Build Conn Server thread cache"),
+        "terminal subagent clears parent Waiting badge"
+    );
+}
+
+#[gpui_kit::test]
+fn background_working_parent_with_known_child_and_own_run_precedence(cx: &mut TestAppContext) {
+    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
+
+    cx.executor().allow_parking();
+    let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
+    let (window, app) = super::mount_app_with_server(cx, Some(server));
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+
+    // Normal working parent with known native child (never focused).
+    let mut shell = minimal_native_sidebar_shell(true, true);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.use_engine_for_test(&dir.path().join("threads.sqlite3"), cx);
+            app.set_shell(shell.clone(), cx);
+            app.select_thread("idle", cx);
+            assert!(
+                app.thread_subscribed_for_test("cache"),
+                "working parent with known native child must be subscribed"
+            );
+            assert!(
+                app.thread("cache").is_none(),
+                "engine watch must not load full transcript into held"
+            );
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "cache".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        1,
+                        "cache",
+                        "task-bench",
+                        Some("bench"),
+                        None,
+                        "running",
+                    ),
+                }],
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert_eq!(
+        open_thread(cx, &app).as_deref(),
+        Some("idle"),
+        "unrelated thread stays selected"
+    );
+    assert!(
+        labelled(cx, window, "Working: Benchmark cold start"),
+        "working parent updates known native child in visible sidebar"
+    );
+
+    // Own-run precedence: once the child has its own completed run, it ignores the parent's running record.
+    let bench = shell
+        .threads
+        .iter_mut()
+        .find(|t| t.id == "bench")
+        .unwrap_or_else(|| panic!("bench thread"));
+    bench.latest_run_id = Some("run-own".into());
+    bench.status = Status::Completed;
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(shell, cx);
+        });
+    });
+    render_twice(cx, window);
+    assert!(
+        !sidebar_rows(cx, &app).iter().any(|id| id == "bench"),
+        "child with its own completed run must override parent running subagent record"
+    );
+}
+
+#[gpui_kit::test]
+fn background_subagents_discover_linked_delegates_without_sqlite_race_and_isolate_environments(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let (server, _requests) = super::hover_prefetch::thread_subscribe_server();
+    let (window, app) = super::mount_app_with_server(cx, Some(server));
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+
+    let shell = minimal_native_sidebar_shell(true, false);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.use_engine_for_test(&dir.path().join("primary.sqlite3"), cx);
+            app.start_linked_engine_for_test("env-other", &dir.path().join("other.sqlite3"), cx);
+            app.set_shell(shell, cx);
+            app.select_thread("idle", cx);
+
+            // Another environment emits a running subagent for the SAME thread id `cache` -> must be isolated.
+            app.apply_env_thread_item_for_test(
+                "env-other",
+                "cache",
+                background_subagent_event(1, "cache", "task-bench", Some("bench"), None, "running"),
+                cx,
+            );
+        });
+    });
+    render_twice(cx, window);
+    assert!(
+        !labelled(cx, window, "Working: Benchmark cold start"),
+        "foreign environment subagent must not affect primary parent's visible sidebar"
+    );
+    assert!(
+        !labelled(cx, window, "Waiting: Build Conn Server thread cache"),
+        "foreign environment subagent must not mark primary parent waiting"
+    );
+
+    // Primary non-held background parent receives a remote delegate -> discovered synchronously without SQLite flush.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "cache".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        2,
+                        "cache",
+                        "task-remote",
+                        None,
+                        Some(("env-remote", "remote-child-1")),
+                        "running",
+                    ),
+                }],
+                cx,
+            );
+            assert!(
+                app.thread("cache").is_none(),
+                "parent transcript remains unheld in memory"
+            );
+            let remotes = app.held_remote_children_for_test();
+            assert!(
+                remotes.iter().any(|work| {
+                    work.parent_thread_id == "cache"
+                        && work.environment_id == "env-remote"
+                        && work.thread_id == "remote-child-1"
+                }),
+                "remote delegate must be discovered synchronously without waiting for SQLite commit: {remotes:?}"
+            );
+        });
+    });
+    assert_eq!(
+        open_thread(cx, &app).as_deref(),
+        Some("idle"),
+        "unrelated thread stays selected"
+    );
+
+    // Terminal cleanup clears synchronous remote delegate discovery too.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_batch_for_test(
+                vec![conn_client::ClientEvent::Thread {
+                    thread_id: "cache".into(),
+                    generation: None,
+                    item: background_subagent_event(
+                        3,
+                        "cache",
+                        "task-remote",
+                        None,
+                        Some(("env-remote", "remote-child-1")),
+                        "completed",
+                    ),
+                }],
+                cx,
+            );
+            assert!(
+                app.held_remote_children_for_test().is_empty(),
+                "terminal remote subagent must clear synchronous delegate discovery"
+            );
+        });
+    });
+}

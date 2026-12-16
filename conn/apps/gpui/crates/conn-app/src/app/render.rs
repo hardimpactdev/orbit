@@ -606,9 +606,9 @@ impl ConnApp {
             ))
             .child(render_thread_sidebar(
                 &self.shell,
-                &crate::sidebar::thread_list::SidebarAgents::new(
+                &crate::sidebar::thread_list::SidebarAgents::from_subagents(
                     &self.shell,
-                    |id| self.thread(id),
+                    |id| self.thread_subagents(id),
                     super::offline::offline_environments(
                         &self.linked,
                         &self.orbit.fleet,

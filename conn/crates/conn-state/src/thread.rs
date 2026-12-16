@@ -774,7 +774,9 @@ pub struct SubagentRecord {
 }
 
 impl SubagentRecord {
-    fn from_subagent(subagent: &conn_contract::OrchestrationV2Subagent) -> Self {
+    /// Builds a lightweight [`SubagentRecord`] from a wire subagent payload.
+    #[must_use]
+    pub fn from_subagent(subagent: &conn_contract::OrchestrationV2Subagent) -> Self {
         Self {
             id: subagent.id.clone(),
             run_id: subagent.run_id.clone(),

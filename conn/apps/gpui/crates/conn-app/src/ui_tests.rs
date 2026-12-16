@@ -731,7 +731,7 @@ fn press(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &str) {
     });
 }
 
-fn sidebar_rows(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Vec<String> {
+pub(crate) fn sidebar_rows(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Vec<String> {
     cx.read(|cx| app.read(cx).sidebar_row_keys_for_test())
 }
 
@@ -765,7 +765,7 @@ fn mount_kitchen_sink(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnA
     (window, app)
 }
 
-fn render_twice(cx: &mut TestAppContext, window: AnyWindowHandle) {
+pub(crate) fn render_twice(cx: &mut TestAppContext, window: AnyWindowHandle) {
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.render_frame(cx);
@@ -788,7 +788,7 @@ fn open_thread(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<String>
     cx.read(|cx| app.read(cx).selected_thread_for_test().map(str::to_owned))
 }
 
-fn labelled(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str) -> bool {
+pub(crate) fn labelled(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str) -> bool {
     cx.update_window(window, |_, window, cx| has_label(window, cx, label))
         .unwrap_or(false)
 }

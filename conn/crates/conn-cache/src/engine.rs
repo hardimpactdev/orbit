@@ -269,6 +269,13 @@ pub struct Engine {
     filling: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
     /// With [`Settings::ready_turns`]: bounds the passes running at once.
     fill_gate: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Currently live subagent records per thread in this environment, seeded from SQLite at
+    /// [`Self::open`] and reduced synchronously in [`Self::handle_for_subagents`] even when the
+    /// parent thread's transcript is not held in memory. Terminal records are removed immediately.
+    live_subagents: HashMap<String, HashMap<String, conn_state::SubagentRecord>>,
+    /// Background-only parent subscriptions requested by the UI (e.g. cold or active parents of
+    /// native Codex subagents), subscribed without opening full transcripts or touching `opened_at`.
+    watched_parents: HashSet<String>,
 }
 
 /// Bookkeeping for the `sync.open_current` and `sync.kept_current` lines (`conn_client::perf`).
@@ -311,6 +318,7 @@ impl Engine {
     ) -> Result<Self, sqlx::Error> {
         let pool = db::open(path).await?;
         let index = db::read_index(&pool, env).await?;
+        let live_subagents = db::read_live_subagents(&pool, env).await?;
         let saved_shell = db::read_shell(&pool, env)
             .await?
             .and_then(|bytes| saved_shell(&bytes, env));
@@ -361,6 +369,8 @@ impl Engine {
             perf: Perf::default(),
             filling: std::sync::Arc::default(),
             fill_gate: std::sync::Arc::new(tokio::sync::Semaphore::new(READY_FILLS_AT_ONCE)),
+            live_subagents,
+            watched_parents: HashSet::new(),
         })
     }
 
@@ -449,6 +459,108 @@ impl Engine {
         self.loading.contains_key(id)
     }
 
+    /// Whether `id` currently has an active stream subscription in this engine.
+    #[must_use]
+    pub fn is_subscribed(&self, id: &str) -> bool {
+        self.subscribed.contains_key(id)
+    }
+
+    /// Whether `id` has an active stream subscription that has already received `synchronized`.
+    #[must_use]
+    pub fn is_synchronized(&self, id: &str) -> bool {
+        self.subscribed.contains_key(id) && !self.catching_up.contains(id)
+    }
+
+    /// Live subagent records of `id` tracked from its stream or seeded from SQLite at open,
+    /// whether or not `id`'s full transcript is held in memory.
+    pub fn live_subagents(&self, id: &str) -> impl Iterator<Item = &conn_state::SubagentRecord> {
+        self.live_subagents
+            .get(id)
+            .into_iter()
+            .flat_map(HashMap::values)
+    }
+
+    /// Whether `id` currently has any live subagent record tracked by this engine.
+    #[must_use]
+    pub fn has_live_subagents(&self, id: &str) -> bool {
+        self.live_subagents.contains_key(id)
+    }
+
+    /// Whether any thread in this engine currently has a live subagent record.
+    #[must_use]
+    pub fn has_any_live_subagents(&self) -> bool {
+        !self.live_subagents.is_empty()
+    }
+
+    /// Live remote subagents tracked synchronously across all threads of this engine (held or
+    /// background), without waiting for the async SQLite write window to commit.
+    #[must_use]
+    pub fn live_remote_children(&self) -> Vec<crate::RemoteChildWork> {
+        let mut found = Vec::new();
+        for (parent, records) in &self.live_subagents {
+            for record in records.values() {
+                if record.live()
+                    && let Some((environment, thread)) = &record.remote_child
+                {
+                    found.push(crate::RemoteChildWork {
+                        parent_thread_id: parent.clone(),
+                        environment_id: environment.clone(),
+                        thread_id: thread.clone(),
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    /// Sets the background-only parent streams the UI needs for sidebar agent rows (without
+    /// opening full transcripts into memory or marking `opened_at`). Returns whether the set
+    /// changed.
+    pub fn set_watched_parents(&mut self, parents: HashSet<String>) -> bool {
+        if self.watched_parents == parents {
+            return false;
+        }
+        let removed: Vec<String> = self.watched_parents.difference(&parents).cloned().collect();
+        self.watched_parents = parents;
+        let to_subscribe: Vec<String> = self
+            .watched_parents
+            .iter()
+            .filter(|id| !self.missing.contains(*id) && !self.subscribed.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in to_subscribe {
+            let after = if self.resetting.contains(&id) {
+                None
+            } else {
+                self.cursor(&id)
+            };
+            let generation = self.allocate_sub_generation(&id);
+            self.catching_up.insert(id.clone());
+            // Rank 1 keeps watched sidebar parents ahead of idle backfill while staying behind
+            // the open thread (rank 0).
+            self.connection
+                .subscribe_thread_from(&id, after, 1, generation);
+            self.subscribed.insert(id, 1);
+        }
+        for id in removed {
+            if self.open.iter().any(|open| open == &id)
+                || self.live_subagents.contains_key(&id)
+                || self
+                    .live_kept
+                    .as_ref()
+                    .is_none_or(|live| live.contains(&id))
+            {
+                continue;
+            }
+            if self.is_kept(&id) || self.held.contains_key(&id) {
+                self.unsubscribe_only(&id);
+            } else {
+                self.forget(&id, false);
+            }
+        }
+        true
+    }
+
     fn write(&self, thread: &str, write: ThreadWrite) {
         let _ = self.jobs.send(Job::Write(thread.to_owned(), write));
     }
@@ -476,9 +588,22 @@ impl Engine {
     /// Stale items from a superseded stream are ignored and cannot clear `resetting`, `stale`,
     /// or `catching_up`. Returns whether the thread in memory changed.
     pub fn handle_for(&mut self, thread: &str, generation: Option<u64>, item: Item) -> bool {
+        self.handle_for_subagents(thread, generation, item).0
+    }
+
+    /// Like [`Self::handle_for`], returning `(held_changed, live_subagents_changed)` so callers
+    /// can redraw sidebar agent rows and refresh linked delegate demand synchronously when a
+    /// non-held background parent's live subagents change.
+    pub fn handle_for_subagents(
+        &mut self,
+        thread: &str,
+        generation: Option<u64>,
+        item: Item,
+    ) -> (bool, bool) {
         if !self.is_current_generation(thread, generation) {
-            return false;
+            return (false, false);
         }
+        let mut live_subagents_changed = self.update_live_subagents(thread, &item);
         let mut write = ThreadWrite::default();
         let mut forget = false;
         let mut snapshot_floor: Option<f64> = None;
@@ -543,6 +668,7 @@ impl Engine {
             self.stale.remove(thread);
         }
         if forget {
+            live_subagents_changed |= self.live_subagents.remove(thread).is_some();
             self.forget(thread, true);
         } else if !matches!(item, Item::Synchronized(_)) {
             if self.stale.contains(thread) {
@@ -582,13 +708,13 @@ impl Engine {
                 snapshot_floor,
                 own_row,
             });
-            return false;
+            return (false, live_subagents_changed);
         }
         if let Some(page) = self.in_flight.get_mut(thread) {
             page.observe(&item, own_row.as_ref());
         }
         let Some(held) = self.held.get_mut(thread) else {
-            return false;
+            return (false, live_subagents_changed);
         };
         if matches!(item, Item::Snapshot(_)) {
             held.floor = snapshot_floor;
@@ -600,13 +726,110 @@ impl Engine {
             && ord.is_some_and(|ord| ord < floor)
             && !held.state.entries.iter().any(|entry| entry.id() == id)
         {
-            return false;
+            return (false, live_subagents_changed);
         }
         let changed = held.state.apply(item);
         if self.perf.current_on_load.remove(thread) {
             conn_client::perf::open_current(thread);
         }
-        changed
+        (changed, live_subagents_changed)
+    }
+
+    fn update_live_subagents(&mut self, thread: &str, item: &Item) -> bool {
+        use conn_contract::{
+            OrchestrationV2DomainEvent as DomainEvent, OrchestrationV2RunStatus as RunStatus,
+            OrchestrationV2Subagent,
+        };
+
+        match item {
+            Item::Synchronized(_) => false,
+            Item::Snapshot(snapshot) => {
+                let rolled_back: HashSet<&str> = snapshot
+                    .projection
+                    .runs
+                    .iter()
+                    .filter(|run| run.status == RunStatus::RolledBack)
+                    .map(|run| run.id.as_str())
+                    .collect();
+                let mut next = HashMap::new();
+                for sub in &snapshot.projection.subagents {
+                    if sub
+                        .run_id
+                        .as_deref()
+                        .is_some_and(|run_id| rolled_back.contains(run_id))
+                    {
+                        continue;
+                    }
+                    let record = conn_state::SubagentRecord::from_subagent(sub);
+                    if record.live() {
+                        next.insert(record.id.clone(), record);
+                    }
+                }
+                if next.is_empty() {
+                    self.live_subagents.remove(thread).is_some()
+                } else if self.live_subagents.get(thread) == Some(&next) {
+                    false
+                } else {
+                    self.live_subagents.insert(thread.to_owned(), next);
+                    true
+                }
+            }
+            Item::Event(event) => match &event.event {
+                DomainEvent::SubagentUpdated(ev) => {
+                    let record = conn_state::SubagentRecord::from_subagent(&ev.payload);
+                    self.apply_live_subagent_record(thread, record)
+                }
+                DomainEvent::RunUpdated(ev) if ev.payload.status == RunStatus::RolledBack => {
+                    let Some(map) = self.live_subagents.get_mut(thread) else {
+                        return false;
+                    };
+                    let before = map.len();
+                    map.retain(|_, record| {
+                        record.run_id.as_deref() != Some(ev.payload.id.as_str())
+                    });
+                    let changed = map.len() != before;
+                    if map.is_empty() {
+                        self.live_subagents.remove(thread);
+                    }
+                    changed
+                }
+                _ => false,
+            },
+            Item::Event2(event) if event.event.r#type == "subagent.updated" => {
+                let Some(Some(payload)) = &event.event.payload else {
+                    return false;
+                };
+                let Ok(sub) = from_json::<OrchestrationV2Subagent>(payload.clone()) else {
+                    return false;
+                };
+                let record = conn_state::SubagentRecord::from_subagent(&sub);
+                self.apply_live_subagent_record(thread, record)
+            }
+            Item::Event2(_) => false,
+        }
+    }
+
+    fn apply_live_subagent_record(
+        &mut self,
+        thread: &str,
+        record: conn_state::SubagentRecord,
+    ) -> bool {
+        if record.live() {
+            let map = self.live_subagents.entry(thread.to_owned()).or_default();
+            if map.get(&record.id) == Some(&record) {
+                return false;
+            }
+            map.insert(record.id.clone(), record);
+            true
+        } else if let Some(map) = self.live_subagents.get_mut(thread) {
+            let removed = map.remove(&record.id).is_some();
+            if map.is_empty() {
+                self.live_subagents.remove(thread);
+            }
+            removed
+        } else {
+            false
+        }
     }
 
     /// Notes a thread's `synchronized` for the `sync.*` lines. An open thread whose catch-up it
@@ -845,6 +1068,18 @@ impl Engine {
         if self.subscribed.contains_key(id) && !self.catching_up.contains(id) {
             held.state.synchronized = true;
         }
+        // Keep the lightweight live-subagent index in step with what the opened window holds.
+        let live: HashMap<String, conn_state::SubagentRecord> = held
+            .state
+            .current_subagents()
+            .filter(|record| record.live())
+            .map(|record| (record.id.clone(), record.clone()))
+            .collect();
+        if live.is_empty() {
+            self.live_subagents.remove(id);
+        } else {
+            self.live_subagents.insert(id.to_owned(), live);
+        }
         self.held.insert(id.to_owned(), held);
         if self.perf.current_on_load.remove(id) {
             conn_client::perf::open_current(id);
@@ -858,7 +1093,10 @@ impl Engine {
     pub fn close_thread(&mut self, id: &str) {
         self.cancel_page(id);
         self.open.retain(|open| open != id);
-        if !self.is_live_kept(id) {
+        if !self.is_live_kept(id)
+            && !self.watched_parents.contains(id)
+            && !self.live_subagents.contains_key(id)
+        {
             self.unsubscribe_only(id);
             if !self.is_kept(id) && !self.held.contains_key(id) {
                 self.forget(id, false);
@@ -1212,6 +1450,25 @@ impl Engine {
         if self.settings.cover_active {
             self.want_active(shell, &own, &mut want);
         }
+        for id in self
+            .watched_parents
+            .iter()
+            .chain(self.live_subagents.keys())
+        {
+            if self.missing.contains(id) {
+                continue;
+            }
+            let Some(thread) = shell
+                .find_thread(id)
+                .filter(|t| t.deleted_at.is_none() && own(&t.id))
+            else {
+                continue;
+            };
+            let updated = parse_iso8601_epoch_ms(&thread.updated_at).unwrap_or(0);
+            want.entry(id.clone())
+                .and_modify(|(tier, _)| *tier = (*tier).min(2))
+                .or_insert((2, updated));
+        }
         let kept_disk: HashSet<String> = want.keys().cloned().collect();
         self.kept = Some(kept_disk.clone());
 
@@ -1340,6 +1597,11 @@ impl Engine {
             let tier = match shell.activity(&thread.id) {
                 ThreadActivity::NeedsAttention => 1,
                 ThreadActivity::Working => 2,
+                ThreadActivity::Idle | ThreadActivity::Failed
+                    if self.live_subagents.contains_key(&thread.id) =>
+                {
+                    2
+                }
                 ThreadActivity::Idle | ThreadActivity::Failed => continue,
             };
             let updated = parse_iso8601_epoch_ms(&thread.updated_at).unwrap_or(0);
@@ -1449,6 +1711,8 @@ impl Engine {
         );
         self.held.remove(id);
         self.recent.retain(|recent| recent != id);
+        self.live_subagents.remove(id);
+        self.watched_parents.remove(id);
         true
     }
 
@@ -1466,6 +1730,10 @@ impl Engine {
         self.perf.current_on_load.remove(id);
         self.perf.synchronized.remove(id);
         self.index.remove(id);
+        self.live_subagents.remove(id);
+        if deleted {
+            self.watched_parents.remove(id);
+        }
         self.committed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4456,5 +4724,223 @@ mod tests {
                 Some("Gamma")
             );
         }
+    }
+
+    /// Background `subagent.updated` / `Snapshot` updates reduce live subagents synchronously
+    /// without holding full transcripts, survive cold restart from SQLite (`opened_at == 0`),
+    /// expose remote children without waiting on async SQLite commit, clean up on terminal
+    /// status or rollback, and stay isolated per environment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn background_subagents_reduce_without_held_seed_across_restart_and_isolate_environments()
+    {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let path = dir.path().join("subagents.sqlite3");
+        let rt = tokio::runtime::Handle::current();
+
+        let subagent_event = |seq: i64,
+                              parent: &str,
+                              task_id: &str,
+                              child: Option<&str>,
+                              remote: Option<(&str, &str)>,
+                              status: &str|
+         -> Item {
+            let remote_child = remote
+                .map(|(env, tid)| json!({ "environmentId": env, "threadId": tid, "label": "remote" }))
+                .unwrap_or(Value::Null);
+            from_json(json!({
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "type": "subagent.updated",
+                    "id": format!("ev-{seq}"),
+                    "threadId": parent,
+                    "occurredAt": "2026-12-16T12:00:00Z",
+                    "payload": {
+                        "id": task_id,
+                        "threadId": parent,
+                        "runId": "run-1",
+                        "parentNodeId": "node-1",
+                        "origin": "provider_native",
+                        "createdBy": "agent",
+                        "driver": "codex",
+                        "providerInstanceId": "codex",
+                        "childThreadId": child,
+                        "remoteChild": remote_child,
+                        "prompt": "work",
+                        "status": status,
+                        "updatedAt": "2026-12-16T12:00:00Z"
+                    }
+                }
+            }))
+            .unwrap_or_else(|e| panic!("subagent event: {e}"))
+        };
+
+        let mut env_a = Engine::open(&path, "env-a", connection(&rt), Settings::default())
+            .await
+            .unwrap_or_else(|e| panic!("open env-a: {e}"));
+        let mut env_b = Engine::open(&path, "env-b", connection(&rt), Settings::default())
+            .await
+            .unwrap_or_else(|e| panic!("open env-b: {e}"));
+
+        // Background parent is NOT held (`thread("parent-1")` is None, `opened_at == 0`).
+        let (held_changed, live_changed) = env_a.handle_for_subagents(
+            "parent-1",
+            None,
+            subagent_event(
+                1,
+                "parent-1",
+                "task-local",
+                Some("child-1"),
+                None,
+                "running",
+            ),
+        );
+        assert!(!held_changed, "background parent is not held in memory");
+        assert!(live_changed, "new live local subagent must signal change");
+        assert!(
+            env_a.thread("parent-1").is_none(),
+            "full transcript must not be loaded into held"
+        );
+        assert!(
+            env_a.has_live_subagents("parent-1"),
+            "env-a tracks live subagent synchronously"
+        );
+        assert!(
+            !env_b.has_live_subagents("parent-1"),
+            "env-b must be isolated from env-a even for the same thread id"
+        );
+
+        // Remote delegate is discoverable synchronously without calling flush() on SQLite.
+        let (_, remote_changed) = env_a.handle_for_subagents(
+            "parent-1",
+            None,
+            subagent_event(
+                2,
+                "parent-1",
+                "task-remote",
+                None,
+                Some(("env-remote", "remote-child-1")),
+                "running",
+            ),
+        );
+        assert!(remote_changed, "live remote subagent must signal change");
+        let remotes = env_a.live_remote_children();
+        assert_eq!(
+            remotes.len(),
+            1,
+            "remote child discovered immediately without racing SQLite commit"
+        );
+        assert_eq!(
+            remotes[0].thread_id, "remote-child-1",
+            "remote child id matches"
+        );
+        assert!(
+            env_b.live_remote_children().is_empty(),
+            "env-b sees no remote children from env-a"
+        );
+
+        // Environment B writes its own different subagent under the same thread id.
+        let (_, b_changed) = env_b.handle_for_subagents(
+            "parent-1",
+            None,
+            subagent_event(1, "parent-1", "task-b", Some("child-b"), None, "running"),
+        );
+        assert!(b_changed, "env-b tracks its own subagent");
+
+        // Flush and simulate a cold restart on the same SQLite file with opened_at == 0.
+        settle(&env_a, "parent-1").await;
+        settle(&env_b, "parent-1").await;
+        drop(env_a);
+        drop(env_b);
+
+        let mut cold_a = Engine::open(&path, "env-a", connection(&rt), Settings::default())
+            .await
+            .unwrap_or_else(|e| panic!("reopen env-a: {e}"));
+        assert!(
+            cold_a.thread("parent-1").is_none(),
+            "cold restart does not retain transcript in memory"
+        );
+        assert_eq!(
+            cold_a.index.get("parent-1").map(|ix| ix.opened_at),
+            Some(0),
+            "background parent stays opened_at == 0"
+        );
+        let seeded_ids: HashSet<&str> = cold_a
+            .live_subagents("parent-1")
+            .map(|r| r.id.as_str())
+            .collect();
+        assert!(
+            seeded_ids.contains("task-local")
+                && seeded_ids.contains("task-remote")
+                && !seeded_ids.contains("task-b"),
+            "cold restart seeds only env-a's live subagents from SQLite: {seeded_ids:?}"
+        );
+
+        // Watched parent subscribes in background without touching opened_at or held.
+        assert!(
+            cold_a.set_watched_parents(HashSet::from(["parent-1".to_owned()])),
+            "watched_parents records cold parent"
+        );
+        assert!(
+            cold_a.is_subscribed("parent-1"),
+            "watched parent is subscribed in background"
+        );
+        assert!(
+            cold_a.thread("parent-1").is_none(),
+            "watching parent does not load full transcript"
+        );
+
+        // Terminal cleanup removes both subagents and frees the parent entry completely.
+        let (_, term_local) = cold_a.handle_for_subagents(
+            "parent-1",
+            None,
+            subagent_event(
+                3,
+                "parent-1",
+                "task-local",
+                Some("child-1"),
+                None,
+                "completed",
+            ),
+        );
+        assert!(term_local, "completing live local subagent signals change");
+        let (_, term_remote) = cold_a.handle_for_subagents(
+            "parent-1",
+            None,
+            subagent_event(
+                4,
+                "parent-1",
+                "task-remote",
+                None,
+                Some(("env-remote", "remote-child-1")),
+                "completed",
+            ),
+        );
+        assert!(
+            term_remote,
+            "completing live remote subagent signals change"
+        );
+        assert!(
+            !cold_a.has_live_subagents("parent-1"),
+            "terminal cleanup removes parent from live_subagents"
+        );
+        assert!(
+            cold_a.live_remote_children().is_empty(),
+            "terminal cleanup clears remote delegate demand"
+        );
+        // Repeating a terminal event must not signal a spurious change.
+        let (_, repeat_term) = cold_a.handle_for_subagents(
+            "parent-1",
+            None,
+            subagent_event(
+                5,
+                "parent-1",
+                "task-local",
+                Some("child-1"),
+                None,
+                "completed",
+            ),
+        );
+        assert!(!repeat_term, "repeated terminal event is a no-op");
     }
 }
