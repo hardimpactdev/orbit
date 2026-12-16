@@ -71,6 +71,7 @@ TRUSTED_PREFIXES = (
     ".github/workflows/conn-checks.yml",
     ".github/workflows/conn-ios-checks.yml",
     ".github/workflows/macos-ipc.yml",
+    ".github/workflows/station-linux-build.yml",
     "tools/ci-plan/",
     "monorepo/",
 )
@@ -293,8 +294,11 @@ def is_prose(path: str) -> bool:
     return path in TRUSTED_PROSE or any(match(path, pattern) for pattern in IOS_DOCS)
 
 
+# `station-linux` (the Linux Station archive) is added by station.py for pull requests, merge groups
+# and manual runs only; a main push builds and publishes it in station-linux.yml instead.
 CHECK_JOBS = ("rust", "nats", "macos-agent", "macos-ipc", "docs", "swamp", "tooling",
-              "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios")
+              "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-checks", "conn-ios",
+              "station-linux")
 
 
 def match(path: str, pattern: str) -> bool:

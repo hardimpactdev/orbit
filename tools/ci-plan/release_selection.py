@@ -4,8 +4,9 @@
 
 `select()` answers, for a list of changed paths, three separate things:
 
-- `current_releases`: what the existing planner (plan.py) would build and publish on a main push
-  today, unchanged. Only Orbit binaries have a main-push publisher; Conn Server is tag-gated
+- `current_releases`: what a main push would build and publish today: plan.py's Orbit binaries
+  (ci.yml), unchanged, and the Linux Agent Station when `station_linux` selects it
+  (station-linux.yml, while builds-main is on). Versioned Conn Server releases stay tag-gated
   (conn-server-release.yml) and Conn's clients have none.
 - `artifacts`: the dry-run target. Each shipped artifact (COMPONENTS) whose bytes the change can
   reach through its real build: today's planner for Orbit's binaries, the resolved Cargo graphs
@@ -102,6 +103,12 @@ PACKAGING = {
     f"{IOS}/project.yml": ((COMMANDER_IOS,), "the iPhone app's XcodeGen spec"),
     f"{IOS}/scripts/build-core.sh": ((COMMANDER_IOS,), "builds ConnCore.xcframework from conn-ffi"),
     f"{IOS}/scripts/ios-bindings.sh": ((COMMANDER_IOS,), "generates the committed Swift bindings"),
+    **{path: ((STATION_LINUX,), why) for path, why in (
+        (".github/workflows/station-linux.yml", "builds, publishes and verifies the Linux Station on main"),
+        (".github/workflows/station-linux-build.yml",
+         "the Linux Station build and archive checks that pull requests and main both run"),
+        (f"{SERVER}/tools/release/station-verify.sh", "verifies the Linux Station archive before and after upload"),
+    )},
 }
 PACKAGING_TREES = {
     f"{IOS}/Conn/": ((COMMANDER_IOS,), "iPhone app source or resource"),
@@ -796,10 +803,14 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
     older = Base(root, base) if base else None
     try:
         orbit = _orbit(root, sorted(selection.orbit_paths), result, current, base, unknown)
+        before = list(result.uncertainties)
         _conn(root, paths, result, graph, older, generated_unchanged, unknown)
     finally:
         if older is not None:
             older.close()
+    station = _station_verdict(result, before, selection)
+    if station["selected"] and publishing.enabled("builds-main"):
+        current_releases.append(STATION_LINUX)
 
     # The simulation removes only the recipe's own cause. Orbit's binaries are what plan.py releases for
     # the same diff without core.yaml: a cause that belongs to no single path (a manifest or lockfile
@@ -861,7 +872,69 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
             "note": SIMULATION_NOTE,
         },
         "uncertainties": result.uncertainties,
+        "station_linux": station,
     }
+
+
+# The workflows whose Linux jobs build the Linux Station (RELEASE_WORKFLOWS).
+STATION_WORKFLOWS = tuple(path for path, jobs in RELEASE_WORKFLOWS.items()
+                          if any(STATION_LINUX in ids for ids in jobs.values()))
+
+
+def _station_verdict(result, before, selection):
+    """Whether a change selects the Linux Station, and why. `before` is the uncertainty list before
+    the Conn rules ran. Conservative: a cold run of every check (a CI definition or the selector
+    changed, an import-sized diff, no base), an unknown path outside conn/, or any doubt the Conn
+    rules or the Station's release workflows raised selects it. The Conn rules place unknown Conn
+    paths themselves, and a check-coverage fallback (surfaces.py running every check for a file no
+    check reads) is no release input. Orbit-only doubts (Orbit.app, a crates/ path in no member)
+    never reach its build."""
+    reasons = list(result.artifacts.get(STATION_LINUX, []))
+    if selection.clean:
+        reasons += [f"every check runs cold: {why}" for why in selection.full]
+    reasons += [f"{path}: unknown path, selected conservatively" for path in sorted(selection.unknown)
+                if not surfaces.under(path, "conn")]
+    doubts = [line for line in result.uncertainties if line not in before]
+    doubts += [line for line in before if line.startswith(tuple(f"{path}:" for path in STATION_WORKFLOWS))]
+    reasons += [f"uncertain, selected conservatively: {line}" for line in doubts]
+    return {"selected": bool(reasons), "reasons": list(dict.fromkeys(reasons))}
+
+
+def station_linux(root: Path, paths: list[str], *, base: str | None = None, graph=None,
+                  selection=None, generated_unchanged: bool = False) -> dict:
+    """The Linux Station part of `select()` alone: {"selected": bool, "reasons": [...]}.
+
+    The one decision both ci.yml's pull request and merge group check (station.py plan) and
+    station-linux.yml's main push (station.py select) use. It runs only the Conn rules and the
+    Station's release workflows, not plan.py's per-path Orbit attribution. `graph` is a callable
+    that returns a ConnGraph and `selection` a surfaces.Selection of the same paths, so a caller
+    that already loaded Conn's Cargo graphs for its plan reads them once per run."""
+    root = Path(root).resolve()
+    if base is not None:
+        base = verified_base(root, base)
+    paths = sorted({p for p in paths if p})
+    loaded = None
+
+    def conn():
+        nonlocal loaded
+        if loaded is None:
+            loaded = graph() if callable(graph) else load_conn(root)
+        return loaded
+
+    if selection is None:
+        selection = surfaces.select(set(paths), root, lambda: conn().graphs)
+    result = Result()
+    for path in paths:
+        if path in STATION_WORKFLOWS:
+            _workflow(root, path, base, result)
+    before = list(result.uncertainties)
+    older = Base(root, base) if base else None
+    try:
+        _conn(root, paths, result, conn, older, generated_unchanged, set(selection.unknown))
+    finally:
+        if older is not None:
+            older.close()
+    return _station_verdict(result, before, selection)
 
 
 def _orbit(root, paths, result, current, base, unknown):

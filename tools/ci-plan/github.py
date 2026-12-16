@@ -1,6 +1,7 @@
 """Look up successful tree proofs and publish immutable main build assets."""
 
 import argparse
+import calendar
 from collections import defaultdict
 import hashlib
 import json
@@ -9,7 +10,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from urllib.parse import quote
+import time
+from urllib.parse import quote, urlencode
 
 import publishing
 
@@ -30,6 +32,7 @@ TRUSTED = (
     ".github/workflows/conn-checks.yml",
     ".github/workflows/conn-ios-checks.yml",
     ".github/workflows/macos-ipc.yml",
+    ".github/workflows/station-linux-build.yml",
     "tools/ci-plan",
     "monorepo",
     "conn/apps/gpui/panels/bundled-panels.txt",
@@ -48,8 +51,8 @@ PUBLIC_PLATFORMS = frozenset({"linux-x86_64"})
 KEEP_BUILDS = 20
 
 
-def gh(*args):
-    return subprocess.run(["gh", *args], check=True, text=True, capture_output=True).stdout
+def gh(*args, input_text=None):
+    return subprocess.run(["gh", *args], check=True, text=True, capture_output=True, input=input_text).stdout
 
 
 def api(path, *args):
@@ -277,6 +280,10 @@ def prunable_builds(rows, published_commit):
                 yield pair
 
 
+NOTES = ("Commit-keyed Orbit Gateway and agent builds, and Linux Agent Station archives, from main. "
+         "Not versioned releases.")
+
+
 def rolling_release(repo, sha):
     try:
         return api(f"releases/tags/{TAG}")["id"]
@@ -288,7 +295,7 @@ def rolling_release(repo, sha):
     try:
         gh("release", "create", TAG, "--repo", repo, "--target", sha, "--prerelease",
            "--latest=false", "--title", "Main builds",
-           "--notes", "Commit-keyed Orbit Gateway and agent builds from main.")
+           "--notes", NOTES)
     except subprocess.CalledProcessError as error:
         try:
             return api(f"releases/tags/{TAG}")["id"]
@@ -368,6 +375,272 @@ def publish(directory, sha, packages):
                     raise
 
 
+# ---------------------------------------------------------------- the Linux Agent Station
+#
+# station-linux.yml publishes the Linux Agent Station to the same rolling release, through its own
+# path: its own allowlist, pair validation, lock and retention. Nothing here touches a Gateway or
+# Agent asset, and publish()/prunable_builds() above never match a Station name.
+
+STATION_REPOSITORY = "hardimpactdev/orbit"
+STATION_WORKFLOW = ".github/workflows/station-linux.yml"
+STATION_PLATFORM = "linux-x86_64"
+STATION_ASSET = re.compile(
+    rf"orbit-station-(?P<commit>[0-9a-f]{{40}})-{STATION_PLATFORM}\.tar\.gz(?P<sidecar>\.sha256)?")
+# One Station mutation (upload or retention) at a time across main runs. GitHub keeps asset names
+# unique within a release, so creating this asset is the lock and deleting it the release. A job
+# waits for it rather than being dropped the way a pending concurrency group would drop it.
+STATION_LOCK = "orbit-station-publish.lock"
+LOCK_WAIT_SECONDS = 25 * 60
+LOCK_POLL_SECONDS = 15
+# Longer than every Station mutation job's timeout: a lock this old was left by a dead job.
+LOCK_STALE_SECONDS = 60 * 60
+# An upload GitHub never finished (state `starter`) frees its name after this long.
+STARTER_STALE_SECONDS = 120
+HOLDER = re.compile(r"[0-9]+-[1-9][0-9]*-[a-z-]+")
+
+
+class StationError(ValueError):
+    """The Station publication refused, before any write or leaving every existing file unchanged."""
+
+
+def station_names(sha):
+    archive = f"orbit-station-{sha}-{STATION_PLATFORM}.tar.gz"
+    return archive, f"{archive}.sha256"
+
+
+def station_sidecar(digest, name):
+    """The sidecar's only accepted bytes: lowercase SHA-256, two spaces, the final basename, one LF."""
+    return f"{digest}  {name}\n".encode()
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def station_trusted_run(sha, environ=None):
+    """Refuse anything but a push to main of the canonical repository, from station-linux.yml, for `sha`."""
+    environ = os.environ if environ is None else environ
+    if not COMMIT.fullmatch(sha or ""):
+        raise StationError(f"not a full lowercase commit: {sha!r}")
+    wanted = {
+        "GITHUB_REPOSITORY": STATION_REPOSITORY,
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": f"refs/heads/{BRANCH}",
+        "GITHUB_SHA": sha,
+    }
+    for key, value in wanted.items():
+        if environ.get(key) != value:
+            raise StationError(f"{key} is {environ.get(key)!r}, not {value!r}: only a main push publishes the Station")
+    workflow = f"{STATION_REPOSITORY}/{STATION_WORKFLOW}@refs/heads/{BRANCH}"
+    if environ.get("GITHUB_WORKFLOW_REF") != workflow:
+        raise StationError(f"GITHUB_WORKFLOW_REF is {environ.get('GITHUB_WORKFLOW_REF')!r}, not {workflow!r}")
+
+
+def station_files(directory, sha):
+    """The archive, sidecar and digest in a staging folder that holds exactly this commit's pair.
+
+    Any other name (another commit, platform or product, a duplicate, a nested or hidden file), a
+    link, a missing member or a sidecar that is not exactly the archive's line is refused."""
+    if not COMMIT.fullmatch(sha or ""):
+        raise StationError(f"not a full lowercase commit: {sha!r}")
+    directory = Path(directory)
+    if directory.is_symlink() or not directory.is_dir():
+        raise StationError(f"{directory}: not a folder")
+    archive, sidecar = station_names(sha)
+    found = sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*"))
+    if found != sorted([archive, sidecar]):
+        raise StationError(f"the staging folder must hold exactly {archive} and {sidecar}, not {found}")
+    for name in (archive, sidecar):
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise StationError(f"{name}: not a regular file")
+    digest = file_sha256(directory / archive)
+    if (directory / sidecar).read_bytes() != station_sidecar(digest, archive):
+        raise StationError(f"{sidecar} is not exactly '<sha256>  {archive}' and one LF for the archive's bytes")
+    return directory / archive, directory / sidecar, digest
+
+
+def published_digest(asset):
+    digest = asset.get("digest") or ""
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise StationError(f"GitHub has no SHA-256 for the published asset {asset.get('name')}")
+    return digest.removeprefix("sha256:")
+
+
+def station_actions(rows, sha, digests):
+    """What to write for this commit's pair, given the release's assets: [("delete", asset) |
+    ("upload", name)], archive before sidecar. `digests` maps each name to its verified SHA-256.
+
+    A published (uploaded) member must equal the verified rebuild byte for byte, so verified bytes
+    stay immutable: a mismatch refuses everything before any write. A member GitHub never finished
+    (`starter`) is deleted and uploaded again; a missing one is uploaded. A complete matching pair
+    needs nothing."""
+    archive, sidecar = station_names(sha)
+    existing = {}
+    for asset in rows:
+        if asset.get("name") in (archive, sidecar):
+            if asset["name"] in existing:
+                raise StationError(f"{asset['name']} is listed twice on {TAG}")
+            existing[asset["name"]] = asset
+    actions = []
+    for name in (archive, sidecar):
+        old = existing.get(name)
+        if old is None:
+            actions.append(("upload", name))
+        elif old.get("state") == "uploaded":
+            if published_digest(old) != digests[name]:
+                raise StationError(f"{name} is already published with other bytes; verified bytes are immutable, "
+                                   "so nothing was changed. Investigate the non-reproducible rebuild.")
+        elif old.get("state") == "starter":
+            actions += [("delete", old), ("upload", name)]
+        else:
+            raise StationError(f"{name} is in state {old.get('state')!r} on {TAG}")
+    return actions
+
+
+def gh_delete_asset(repo, asset):
+    try:
+        gh("api", "--method", "DELETE", f"repos/{repo}/releases/assets/{asset['id']}")
+    except subprocess.CalledProcessError as error:
+        if "(HTTP 404)" not in error.stderr:
+            raise
+
+
+def upload_url(release_id, name, label):
+    release = api(f"releases/{release_id}")
+    base = text(release, "upload_url").split("{", 1)[0]
+    if not base.startswith("https://uploads.github.com/"):
+        raise StationError("GitHub gave no upload URL for the release")
+    return f"{base}?{urlencode({'name': name, 'label': label})}"
+
+
+def lock_age(asset, now):
+    created = text(asset, "created_at")
+    try:
+        stamp = calendar.timegm(time.strptime(created, "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return float("inf")
+    return now - stamp
+
+
+def acquire_station_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sleep=None, now=None):
+    """Hold the Station mutation lock, waiting for another run's job to release it."""
+    sleep, now = sleep or time.sleep, now or time.time
+    if not HOLDER.fullmatch(holder):
+        raise StationError(f"invalid lock holder {holder!r}")
+    deadline = now() + wait
+    while True:
+        lock = next((a for a in assets(release_id) if a.get("name") == STATION_LOCK), None)
+        if lock is None:
+            try:
+                gh("api", "--method", "POST", "-H", "Content-Type: text/plain",
+                   upload_url(release_id, STATION_LOCK, holder), "--input", "-", input_text=f"{holder}\n")
+                return
+            except subprocess.CalledProcessError as error:
+                if "(HTTP 422)" not in error.stderr:
+                    raise
+                continue  # another job created it first
+        age = lock_age(lock, now())
+        stale = age > LOCK_STALE_SECONDS or (lock.get("state") == "starter" and age > STARTER_STALE_SECONDS)
+        if lock.get("label") == holder or stale:
+            # Our own leftover (a retried step) or a dead job's: free it and try again.
+            gh_delete_asset(repo, lock)
+            continue
+        if now() >= deadline:
+            raise StationError(f"another Station publication ({lock.get('label')}) held the lock for {wait} seconds")
+        sleep(LOCK_POLL_SECONDS)
+
+
+def release_station_lock(repo, release_id, holder):
+    for asset in assets(release_id):
+        if asset.get("name") == STATION_LOCK and asset.get("label") == holder:
+            gh_delete_asset(repo, asset)
+
+
+def lock_holder(job, environ=None):
+    environ = os.environ if environ is None else environ
+    return f"{environ.get('GITHUB_RUN_ID', '')}-{environ.get('GITHUB_RUN_ATTEMPT', '')}-{job}"
+
+
+def station_publish(directory, sha, *, expected=None, environ=None):
+    """Upload this commit's verified Station pair to builds-main; return the accepted SHA-256."""
+    # Reviewed opt-in before any write (publishing.py): refuses while builds-main is off.
+    publishing.require("builds-main")
+    station_trusted_run(sha, environ)
+    archive, sidecar, digest = station_files(directory, sha)
+    if expected is not None and expected != digest:
+        raise StationError(f"{archive.name}: the staged archive is not the one the build verified "
+                           f"({digest} against {expected})")
+    digests = {archive.name: digest, sidecar.name: file_sha256(sidecar)}
+    files = {archive.name: archive, sidecar.name: sidecar}
+    repo = os.environ["GITHUB_REPOSITORY"]
+    release_id = rolling_release(repo, sha)
+    holder = lock_holder("publish", environ)
+    acquire_station_lock(repo, release_id, holder)
+    try:
+        for action, target in station_actions(assets(release_id), sha, digests):
+            if action == "delete":
+                gh_delete_asset(repo, target)
+            else:
+                gh("release", "upload", TAG, "--repo", repo, str(files[target]))
+        # Read back: both members uploaded with exactly the verified digests.
+        if station_actions(assets(release_id), sha, digests):
+            raise StationError(f"{archive.name}: the pair is still incomplete on {TAG} after the upload")
+    finally:
+        release_station_lock(repo, release_id, holder)
+    return digest
+
+
+def station_prunable(rows, history, protected):
+    """The Station pairs past the newest KEEP_BUILDS complete ones by main's first-parent history,
+    sidecar first. `history` is newest first. A commit not in it (a later push, or history this run
+    cannot see) and every `protected` commit is never pruned; neither is an incomplete pair."""
+    pairs = defaultdict(dict)
+    for asset in rows:
+        match = STATION_ASSET.fullmatch(asset.get("name", ""))
+        if match and asset.get("state") == "uploaded":
+            pairs[match["commit"]][asset["name"]] = asset
+    rank = {commit: index for index, commit in enumerate(history)}
+    complete = sorted((commit for commit, pair in pairs.items()
+                       if set(pair) == set(station_names(commit)) and commit in rank), key=rank.get)
+    for commit in complete[KEEP_BUILDS:]:
+        if commit not in protected:
+            archive, sidecar = station_names(commit)
+            yield [pairs[commit][sidecar], pairs[commit][archive]]
+
+
+def first_parent_history(sha):
+    out = subprocess.run(["git", "rev-list", "--first-parent", sha], check=True, text=True,
+                         capture_output=True).stdout.split()
+    if not out or out[0] != sha:
+        raise StationError(f"no first-parent history for {sha}; fetch the whole history first")
+    return out
+
+
+def station_prune(sha, *, environ=None):
+    """Retention after the verified download: keep KEEP_BUILDS complete Station pairs."""
+    publishing.require("builds-main")
+    station_trusted_run(sha, environ)
+    history = first_parent_history(sha)
+    repo = os.environ["GITHUB_REPOSITORY"]
+    release_id = rolling_release(repo, sha)
+    holder = lock_holder("prune", environ)
+    acquire_station_lock(repo, release_id, holder)
+    removed = []
+    try:
+        for pair in station_prunable(assets(release_id), history, {sha}):
+            for asset in pair:  # sidecar first, so the pair stops looking deployable
+                gh_delete_asset(repo, asset)
+                removed.append(asset["name"])
+    finally:
+        release_station_lock(repo, release_id, holder)
+    return removed
+
+
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
@@ -379,7 +652,28 @@ def main():
     delivery.add_argument("directory", type=Path)
     delivery.add_argument("sha")
     delivery.add_argument("packages", type=json.loads)
+    station = commands.add_parser("station-publish")
+    station.add_argument("directory", type=Path)
+    station.add_argument("sha")
+    station.add_argument("--sha256")
+    retention = commands.add_parser("station-prune")
+    retention.add_argument("sha")
     args = parser.parse_args()
+    if args.command.startswith("station-"):
+        try:
+            if args.command == "station-publish":
+                digest = station_publish(args.directory.resolve(), args.sha, expected=args.sha256)
+                print(f"sha256={digest}")
+            else:
+                for name in station_prune(args.sha):
+                    print(f"pruned {name}", file=sys.stderr)
+        except (publishing.PublishingError, StationError) as error:
+            print(f"::error::{error}", file=sys.stderr)
+            sys.exit(1)
+        except subprocess.CalledProcessError as error:
+            print(error.stderr, file=sys.stderr)
+            raise
+        return
     if args.command == "proof":
         try:
             result = proved(args.tree, args.base_tree, args.plan_digest)

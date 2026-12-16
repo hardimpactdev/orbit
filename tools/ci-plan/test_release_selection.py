@@ -80,7 +80,7 @@ class InterfaceTests(unittest.TestCase):
     def test_the_result_is_json_safe_and_complete(self):
         result = select("docs/concepts/vpn.mdx")
         self.assertEqual(json.loads(json.dumps(result)), result)
-        self.assertLessEqual({"checks", "artifacts", "current_releases", "uncertainties",
+        self.assertLessEqual({"checks", "artifacts", "current_releases", "uncertainties", "station_linux",
                               "manifest_simulation"}, set(result))
         self.assertEqual(set(result["manifest_simulation"]), {"artifacts", "recipes", "uncertainties", "note"})
 
@@ -367,7 +367,9 @@ class ScenarioTests(unittest.TestCase):
     def assertSelects(self, result, artifacts, current=()):
         self.assertEqual(result["uncertainties"], [], result)
         self.assertEqual(set(result["artifacts"]), set(artifacts), result["artifacts"])
-        self.assertEqual(set(result["current_releases"]), set(current))
+        # station-linux.yml releases the Linux Station on main whenever it is selected (builds-main on).
+        current = set(current) | ({STATION_LINUX} & set(artifacts))
+        self.assertEqual(set(result["current_releases"]), current)
         for reasons in result["artifacts"].values():
             self.assertTrue(reasons and all(isinstance(r, str) for r in reasons))
 
@@ -522,9 +524,11 @@ class ScenarioTests(unittest.TestCase):
 
     def test_shared_runtime_selects_its_real_dependents(self):
         self.assertSelects(select("crates/proto/src/lib.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
-        # The wire types both products build: the Hub, Station and both Commanders, not the agent.
+        # The wire types both products build: the Hub, the agent (through orbit-proto), Station and both
+        # Commanders.
         result = select("contracts/gateway-operations/src/wire.rs")
-        self.assertSelects(result, {HUB, *STATIONS, COMMANDER_MACOS, COMMANDER_IOS}, {HUB})
+        self.assertSelects(result, {*HUB_AND_TECHNICIANS, *STATIONS, COMMANDER_MACOS, COMMANDER_IOS},
+                           HUB_AND_TECHNICIANS)
         # A Conn core crate reaches both clients through the graph; conn-ws reaches the server too.
         self.assertSelects(select("conn/crates/conn-orbit/src/fleet.rs"), {COMMANDER_MACOS, COMMANDER_IOS})
         graph = rs.load_conn(ROOT)
@@ -532,9 +536,10 @@ class ScenarioTests(unittest.TestCase):
 
     def test_schema_only_exporter_helper_with_identical_output_releases_nothing(self):
         result = select("contracts/gateway-operations/src/schema.rs", generated_unchanged=True)
-        self.assertSelects(result, set(), {HUB})  # today's control still names the Hub
+        self.assertSelects(result, set(), HUB_AND_TECHNICIANS)  # today's control still names both binaries
         self.assertIn("contracts/gateway-operations/src/schema.rs", result["excluded"])
         self.assertSelects(select("contracts/gateway-openapi/src/lib.rs", generated_unchanged=True), set())
+        self.assertIn("orbit-gateway-operations", (ROOT / "crates/proto/Cargo.toml").read_text())
 
     def test_exporter_inputs_without_proof_are_uncertain(self):
         for path in ("contracts/gateway-openapi/src/lib.rs", "contracts/gateway-operations/src/schema.rs"):
@@ -628,6 +633,8 @@ class ScenarioTests(unittest.TestCase):
             outputs = plan.outputs(orbit, selection)
             expected = [a for b in json.loads(outputs["releases"]) for a in rs.BINARY_ARTIFACTS[b]]
             result = select(*paths, generated_unchanged=True)
+            if result["station_linux"]["selected"]:  # station-linux.yml's main release, beside ci.yml's
+                expected.append(STATION_LINUX)
             self.assertEqual(set(result["current_releases"]), set(expected), paths)
             self.assertEqual(result["checks"], json.loads(outputs["selected"]), paths)
 
@@ -648,6 +655,143 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue())["artifacts"], {})
         with mock.patch.object(rs, "run", return_value=str(ROOT).encode()), redirect_stdout(io.StringIO()):
             self.assertEqual(rs.main(["brand-new/thing.txt"]), 1)
+
+
+def no_graph():
+    raise AssertionError("this case must place every path without Conn's Cargo graphs")
+
+
+class StationLinuxOfflineTests(unittest.TestCase):
+    """The Linux Station decision for paths placed without Cargo: always run, also in the plan job."""
+
+    def station(self, *paths, **options):
+        return rs.station_linux(ROOT, list(paths), graph=no_graph, **options)
+
+    def test_its_own_workflows_and_verifier_select_it(self):
+        for path in (".github/workflows/station-linux.yml", ".github/workflows/station-linux-build.yml"):
+            result = self.station(path)
+            self.assertTrue(result["selected"], path)
+            self.assertTrue(any(reason.startswith(f"{path}:") for reason in result["reasons"]), result)
+        self.assertEqual(rs.PACKAGING[f"{rs.SERVER}/tools/release/station-verify.sh"][0], (STATION_LINUX,))
+        for path in (".github/workflows/station-linux.yml", ".github/workflows/station-linux-build.yml",
+                     f"{rs.SERVER}/tools/release/station-verify.sh"):
+            self.assertTrue((ROOT / path).exists(), path)
+
+    def test_ci_definitions_the_selector_and_unknown_paths_select_it_conservatively(self):
+        for path in ("tools/ci-plan/github.py", "tools/ci-plan/release_selection.py", ".github/workflows/ci.yml",
+                     "brand-new/thing.txt"):
+            result = self.station(path)
+            self.assertTrue(result["selected"], path)
+            self.assertTrue(any("conservatively" in r or "every check runs cold" in r for r in result["reasons"]), result)
+
+    def test_the_release_workflow_selects_it_unless_its_linux_job_is_unchanged(self):
+        path = ".github/workflows/conn-server-release.yml"
+        without_base = self.station(path)
+        self.assertTrue(without_base["selected"])
+        self.assertTrue(any("uncertain" in r for r in without_base["reasons"]))
+        if subprocess.run(["git", "diff", "--quiet", "HEAD", "--", path], cwd=ROOT).returncode:
+            self.skipTest("working tree differs from HEAD in the release workflow")
+        self.assertEqual(self.station(path, base="HEAD"), {"selected": False, "reasons": []})
+
+    def test_orbit_only_docs_only_and_orbit_app_changes_do_not_select_it(self):
+        for paths in (["docs/concepts/vpn.mdx", "README.md"], ["crates/gateway/src/lib.rs"],
+                      ["apps/macos/Sources/OrbitApp/OrbitApp.swift"], ["monorepo/README.md"]):
+            self.assertEqual(self.station(*paths), {"selected": False, "reasons": []}, paths)
+
+    def test_only_doubts_of_the_conn_rules_or_its_release_workflows_count(self):
+        result = rs.Result()
+        result.uncertain("apps/macos/x.swift", "Orbit.app has no release job")
+        before = list(result.uncertainties)
+        selection = surfaces.Selection()
+        self.assertFalse(rs._station_verdict(result, before, selection)["selected"])
+        result.uncertain("conn/apps/server/new.file", "no rule places it")
+        self.assertTrue(rs._station_verdict(result, before, selection)["selected"])
+        workflow = rs.Result()
+        workflow.uncertain(".github/workflows/conn-server-release.yml", "give a base")
+        self.assertTrue(rs._station_verdict(workflow, list(workflow.uncertainties), selection)["selected"])
+        self.assertTrue(rs._station_verdict(rs.Result(), [], surfaces.Selection(unknown=["x"]))["selected"])
+        # Unknown Conn paths are the Conn rules' to place.
+        self.assertFalse(rs._station_verdict(rs.Result(), [], surfaces.Selection(unknown=["conn/x"]))["selected"])
+        self.assertTrue(rs._station_verdict(rs.Result(), [], surfaces.Selection(full=["CI"], clean=True))["selected"])
+        # A check-coverage fallback alone (every check, warm) is no release input.
+        self.assertFalse(rs._station_verdict(rs.Result(), [], surfaces.Selection(full=["no check"]))["selected"])
+        self.assertEqual(rs.STATION_WORKFLOWS, (".github/workflows/conn-server-release.yml",))
+
+
+@real_graph
+class StationLinuxGraphTests(unittest.TestCase):
+    """The Linux Station decision on this tree's real Cargo graphs, and its agreement with select()."""
+
+    STATION_ONLY = (
+        "conn/apps/server/crates/conn-server/src/main.rs",
+        "conn/apps/server/helpers/sdk-host/index.mjs",
+        "conn/apps/server/helpers/sdk-host/package-lock.json",  # the SDK pin
+        "conn/apps/server/crates/conn-preview/chrome.json",  # the Chrome pin
+        rs.TARBALL, f"{rs.SERVER}/tools/sealed-env.mjs", f"{rs.SERVER}/tools/release/release.mjs",
+        f"{rs.SERVER}/tools/release/release-lib.mjs", f"{rs.SERVER}/tools/release/station-verify.sh",
+        ".github/workflows/station-linux.yml",
+    )
+    NOT_SELECTED = (
+        ("docs/concepts/vpn.mdx",), ("conn/docs/index.mdx",), ("conn/apps/server/docs/status.md",),
+        ("conn/apps/gpui/crates/conn-app/src/main.rs",), (f"{rs.SERVER}/tools/macos-app.sh",),
+        (f"{rs.SERVER}/tools/release/sign-macos.sh",), ("conn/apps/gpui/icons/Conn.icns",),
+        ("conn/apps/ios/Conn/ConnApp.swift",), ("crates/gateway/src/api/gateway.rs",),
+        ("crates/gateway/src/api/conn_profiles_tests.rs", "conn/crates/conn-orbit/src/held_session/tests.rs"),
+        (f"{rs.SERVER}/tools/release/release.test.mjs",),
+    )
+
+    def agree(self, paths):
+        alone = rs.station_linux(ROOT, list(paths))
+        whole = select(*paths)
+        self.assertEqual(alone["selected"], whole["station_linux"]["selected"], paths)
+        return alone, whole
+
+    def test_station_only_changes_select_it_and_a_main_push_publishes_it(self):
+        for path in self.STATION_ONLY:
+            alone, whole = self.agree((path,))
+            self.assertTrue(alone["selected"], path)
+            # The original omission: a Station-only change released nothing on main.
+            self.assertIn(STATION_LINUX, whole["current_releases"], path)
+
+    def test_mixed_changes_select_it_beside_the_orbit_binaries(self):
+        alone, whole = self.agree(("conn/apps/server/crates/conn-server/src/main.rs", "crates/gateway/src/api/gateway.rs"))
+        self.assertTrue(alone["selected"])
+        self.assertLessEqual({HUB, STATION_LINUX}, set(whole["current_releases"]))
+        # Shared contract inputs that conn-server builds select it too.
+        alone, _ = self.agree(("contracts/target-notices/src/lib.rs",))
+        self.assertTrue(alone["selected"])
+
+    def test_mac_only_docs_only_test_only_and_orbit_only_controls_do_not(self):
+        for paths in self.NOT_SELECTED:
+            alone, whole = self.agree(paths)
+            self.assertFalse(alone["selected"], (paths, alone))
+            self.assertNotIn(STATION_LINUX, whole["current_releases"], paths)
+
+    def test_deleted_and_renamed_sources_select_it(self):
+        # git diff --no-renames gives both endpoints of a rename; a deleted source no longer exists.
+        gone = "conn/apps/server/crates/conn-server/src/removed_for_the_test.rs"
+        self.assertFalse((ROOT / gone).exists())
+        alone, _ = self.agree((gone, "conn/apps/server/crates/conn-server/src/main.rs"))
+        self.assertTrue(alone["selected"])
+        alone, _ = self.agree((gone,))
+        self.assertTrue(alone["selected"], alone)
+
+    def test_the_station_plan_shares_one_graph_load(self):
+        import station
+        loads = []
+        real = rs.load_conn
+
+        def counting(root):
+            loads.append(root)
+            return real(root)
+
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
+        with mock.patch.object(rs, "load_conn", counting), \
+                mock.patch.object(plan, "changed_paths", return_value={"conn/apps/server/crates/conn-server/src/main.rs"}):
+            orbit, selection, decision = station.decide(ROOT, head)
+        self.assertTrue(decision["selected"])
+        self.assertEqual(len(loads), 1)
+        self.assertIn("station-linux", json.loads(station.plan_outputs(orbit, selection, decision)["selected"]))
 
 
 if __name__ == "__main__":

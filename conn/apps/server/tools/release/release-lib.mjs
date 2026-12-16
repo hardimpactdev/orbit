@@ -369,6 +369,102 @@ export function checksumLine(text, name) {
   return match[1];
 }
 
+// ---- the Linux Agent Station on builds-main ---------------------------------------------------
+//
+// station-linux.yml publishes the linux tarball's bytes unchanged, keyed by the main commit, to
+// Orbit's rolling builds-main release (monorepo/README.md, "Linux Agent Station on builds-main").
+// The same checks run on the build's output and, after upload, on the anonymous download.
+
+export const STATION_PLATFORM = "linux-x86_64";
+/** The only package the SDK host ships (release-tarball.mjs). */
+export const STATION_SDK_PACKAGE = "@anthropic-ai/claude-agent-sdk";
+
+/** The archive and sidecar names for a full lowercase main commit. */
+export function stationNames(sha) {
+  if (!/^[0-9a-f]{40}$/.test(sha ?? "")) refuse(`not a full lowercase commit: ${JSON.stringify(sha)}`);
+  const archive = `orbit-station-${sha}-${STATION_PLATFORM}.tar.gz`;
+  return { archive, sidecar: `${archive}.sha256` };
+}
+
+/** The sidecar's only accepted text: lowercase SHA-256, two spaces, the final basename, one LF. */
+export function stationSidecar(digest, name) {
+  return `${digest}  ${name}\n`;
+}
+
+const PT_INTERP = 3;
+
+/** Problems of an executable that must be a static x86-64 Linux ELF (no program interpreter). */
+export function staticElfProblems(bytes) {
+  if (!bytes || bytes.length < 64 || bytes.readUInt32BE(0) !== 0x7f454c46) return ["not an ELF executable"];
+  if (bytes[4] !== 2 || bytes[5] !== 1) return ["not a 64-bit little-endian ELF"];
+  const problems = [];
+  const type = bytes.readUInt16LE(16);
+  if (type !== 2 && type !== 3) problems.push(`ELF type ${type} is not an executable`);
+  if (bytes.readUInt16LE(18) !== 62) problems.push(`ELF machine ${bytes.readUInt16LE(18)} is not x86-64`);
+  const phoff = Number(bytes.readBigUInt64LE(32));
+  const phentsize = bytes.readUInt16LE(54);
+  const phnum = bytes.readUInt16LE(56);
+  if (phnum === 0 || phentsize < 56 || phoff + phnum * phentsize > bytes.length) return [...problems, "ELF program headers are missing or truncated"];
+  for (let i = 0; i < phnum; i++) {
+    if (bytes.readUInt32LE(phoff + i * phentsize) === PT_INTERP) problems.push("dynamically linked: it names a program interpreter");
+  }
+  return problems;
+}
+
+/**
+ * Problems of a staged or downloaded Station pair. `files` maps each name in the folder to its
+ * bytes. It must hold exactly this commit's archive and sidecar. The sidecar must be exactly the
+ * archive's line, and the archive must match `expectSha256` when one is given. Its layout must be
+ * the versioned linux folder with a static x86-64 `conn-server`, `chrome.json` and an SDK host whose
+ * node_modules hold only the Claude Agent SDK. An empty list is a pass.
+ */
+export function stationProblems(files, { sha, version, expectSha256 }) {
+  const { archive, sidecar } = stationNames(sha);
+  const names = [...files.keys()].sort();
+  if (JSON.stringify(names) !== JSON.stringify([archive, sidecar].sort())) {
+    return [`the folder must hold exactly ${archive} and ${sidecar}, not ${JSON.stringify(names)}`];
+  }
+  const problems = [];
+  const bytes = files.get(archive);
+  const digest = sha256(bytes);
+  if (files.get(sidecar).toString("latin1") !== stationSidecar(digest, archive)) {
+    problems.push(`${sidecar}: not exactly '<sha256>  ${archive}' and one LF for the archive's bytes`);
+  }
+  if (expectSha256 !== undefined && expectSha256 !== digest) problems.push(`${archive}: sha256 ${digest}, expected ${expectSha256}`);
+  let members;
+  try {
+    members = tarMembers(bytes);
+  } catch (error) {
+    return [...problems, `${archive}: unreadable archive: ${error.message}`];
+  }
+  const policy = layout("linux", version);
+  problems.push(...archiveProblems(members, policy));
+  const at = (rel) => members.find((m) => m.path === `${policy.top}/${rel}` && m.type === "file");
+  const exe = at("conn-server");
+  if (exe) problems.push(...staticElfProblems(exe.data).map((p) => `${policy.top}/conn-server: ${p}`));
+  const chrome = at("chrome.json");
+  if (chrome) {
+    try {
+      const pin = JSON.parse(chrome.data.toString("utf8"));
+      if (pin === null || typeof pin !== "object" || Array.isArray(pin)) problems.push(`${policy.top}/chrome.json: not a JSON object`);
+    } catch {
+      problems.push(`${policy.top}/chrome.json: not JSON`);
+    }
+  }
+  const modules = `${policy.top}/sdk-host/node_modules/`;
+  const shipped = new Set();
+  for (const m of members) {
+    if (!m.path.startsWith(modules) || m.path === modules) continue;
+    const parts = m.path.slice(modules.length).split("/");
+    if (parts[0] === "") continue;
+    shipped.add(parts[0].startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]);
+  }
+  for (const name of shipped) {
+    if (name !== STATION_SDK_PACKAGE && name !== "@anthropic-ai") problems.push(`${modules}${name}: only ${STATION_SDK_PACKAGE} may ship`);
+  }
+  return problems;
+}
+
 // ---- bundle metadata ------------------------------------------------------------------------
 
 /** The `<key>`/value pairs of a flat XML property list (what tools/macos-app.sh writes). */
