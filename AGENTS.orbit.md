@@ -94,7 +94,7 @@ python3 -m unittest discover -s docs/flows && node --test docs/flows/render_test
 
 ### Gateway API pins
 
-A change to an API route, schema, error code or attention reason changes `docs/openapi.json`, and two generated files pin its sha256: Conn's `conn/apps/server/crates/conn-gateway-api/openapi.source` (with its generated `src/`) and `contracts/typescript/gateway-bridge.export.ts`. CI fails until both match. After every change to the document, and again after every rebase or merge of `main`, run from the repository root:
+A change to an API route, schema, error code or attention reason changes `docs/openapi.json`, and two generated files pin its sha256: Conn's `conn/apps/server/crates/conn-gateway-api/openapi.source` (with its generated `src/`) and `contracts/typescript/gateway-bridge.export.ts`. CI fails until both match. When a Rust API definition changed, including anything under `contracts/gateway-operations`, first export the document with `cargo run --locked -p orbit-gateway-openapi -- --write` from `contracts/`; the script does not. After every change to the document, and again after every rebase or merge of `main`, run from the repository root:
 
 ```sh
 dev/regenerate-gateway-api-pins.sh
