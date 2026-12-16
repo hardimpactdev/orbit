@@ -168,3 +168,82 @@ flowchart LR
   A[Start] --> B{unclosed`,
   },
 ];
+
+export const NAMED_SHAPES_SAMPLES = [
+  {
+    id: 'named-classic-14',
+    title: 'Classic 14 via Named Syntax (Reused Drawings)',
+    description:
+      'All 14 classic flowchart shapes written with @{ shape: ... } short names; each reuses its classic drawing.',
+    source: `flowchart LR
+  subgraph ns_core ["Core & Framed"]
+    direction LR
+    c1@{ shape: rect, label: "rect" } --> c2@{ shape: rounded, label: "rounded" } --> c3@{ shape: stadium, label: "stadium" } --> c4@{ shape: fr-rect, label: "fr-rect" } --> c5@{ shape: cyl, label: "cyl" }
+  end
+  subgraph ns_dec ["Circles, Decisions & Polygons"]
+    direction LR
+    c6@{ shape: circle, label: "circle" } --> c7@{ shape: dbl-circ, label: "dbl-circ" } --> c8@{ shape: diam, label: "diam" } --> c9@{ shape: hex, label: "hex" } --> c10@{ shape: odd, label: "odd" }
+  end
+  subgraph ns_io ["Slanted & Trapezoids"]
+    direction LR
+    c11@{ shape: lean-r, label: "lean-r" } --> c12@{ shape: lean-l, label: "lean-l" } --> c13@{ shape: trap-b, label: "trap-b" } --> c14@{ shape: trap-t, label: "trap-t" }
+  end
+  ns_core ~~~ ns_dec ~~~ ns_io`,
+  },
+  {
+    id: 'named-panels-cards',
+    title: 'Panels, Process Variants & Cards (11 shapes)',
+    description:
+      'Notched, divided, window-pane, lined, stacked, tagged, sloped, loop-limit, browser, console, and folder shapes.',
+    source: `flowchart LR
+  subgraph ns_proc ["Process & Card Shapes"]
+    direction LR
+    p1@{ shape: notch-rect, label: "notch-rect" } --> p2@{ shape: div-rect, label: "div-rect" } --> p3@{ shape: win-pane, label: "win-pane" } --> p4@{ shape: lin-rect, label: "lin-rect" } --> p5@{ shape: st-rect, label: "st-rect" } --> p6@{ shape: tag-rect, label: "tag-rect" }
+  end
+  subgraph ns_ui ["Input & Window Shapes"]
+    direction LR
+    p7@{ shape: sl-rect, label: "sl-rect" } --> p8@{ shape: notch-pent, label: "notch-pent" } --> p9@{ shape: browser, label: "browser" } --> p10@{ shape: console, label: "console" } --> p11@{ shape: folder, label: "folder" }
+  end
+  ns_proc ~~~ ns_ui`,
+  },
+  {
+    id: 'named-docs-data',
+    title: 'Documents, Storage & Timing (12 shapes)',
+    description:
+      'Documents, stacked documents, paper tape, data store, bucket, horizontal/lined cylinders, stored data, display, and delay.',
+    source: `flowchart LR
+  subgraph ns_doc ["Document & Tape Shapes"]
+    direction LR
+    d1@{ shape: doc, label: "doc" } --> d2@{ shape: lin-doc, label: "lin-doc" } --> d3@{ shape: tag-doc, label: "tag-doc" } --> d4@{ shape: docs, label: "docs" } --> d5@{ shape: flag, label: "flag" } --> d6@{ shape: delay, label: "delay" }
+  end
+  subgraph ns_store ["Storage & Display Shapes"]
+    direction LR
+    d7@{ shape: datastore, label: "datastore" } --> d8@{ shape: bucket, label: "bucket" } --> d9@{ shape: h-cyl, label: "h-cyl" } --> d10@{ shape: lin-cyl, label: "lin-cyl" } --> d11@{ shape: bow-rect, label: "bow-rect" } --> d12@{ shape: curv-trap, label: "curv-trap" }
+  end
+  ns_doc ~~~ ns_store`,
+  },
+  {
+    id: 'named-signals-callouts',
+    title: 'Signals, Geometry & Callouts (9 shapes)',
+    description:
+      'Bang starburst, cloud, upward/flipped triangles, person silhouette, curly brace callouts, and plain text block.',
+    source: `flowchart LR
+  subgraph ns_geo ["Signals & Figures"]
+    direction LR
+    g1@{ shape: bang, label: "bang" } --> g2@{ shape: cloud, label: "cloud" } --> g3@{ shape: tri, label: "tri" } --> g4@{ shape: flip-tri, label: "flip-tri" } --> g5@{ shape: person, label: "person" }
+  end
+  subgraph ns_note ["Braces & Text"]
+    direction LR
+    g6@{ shape: brace, label: "brace" } --> g7@{ shape: brace-r, label: "brace-r" } --> g8@{ shape: braces, label: "braces" } --> g9@{ shape: text, label: "text" }
+  end
+  ns_geo ~~~ ns_note`,
+  },
+  {
+    id: 'named-markers',
+    title: 'Symbolic Markers (7 shapes)',
+    description:
+      'Small circle, filled junction circle, framed stop circle, crossed summary circle, fork/join bar, collate hourglass, and lightning bolt.',
+    source: `flowchart LR
+  m1@{ shape: sm-circ, label: "sm-circ" } --> m2@{ shape: f-circ, label: "f-circ" } --> m3@{ shape: fr-circ, label: "fr-circ" } --> m4@{ shape: cross-circ, label: "cross-circ" } --> m5@{ shape: fork, label: "fork" } --> m6@{ shape: hourglass, label: "hourglass" } --> m7@{ shape: bolt, label: "bolt" }`,
+  },
+];

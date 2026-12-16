@@ -1,4 +1,4 @@
-import type { DecisionNodeStyle, FlowchartDirection, FlowchartRenderOptions, FlowEdge, FlowNode, FlowSubgraph, LaidOutFlowchart, LayoutEdge, LayoutEdgeLabel, LayoutNode, LayoutSubgraph, NodeColorMode, OrbitTone, ParsedFlowchart, Point } from './flowchart-types.ts';
+import type { DecisionNodeStyle, FlowchartDirection, FlowchartRenderOptions, FlowEdge, FlowNode, FlowSubgraph, FormattedLine, LaidOutFlowchart, LayoutEdge, LayoutNode, LayoutSubgraph, NodeColorMode, OrbitTone, ParsedFlowchart, Point, RectBox, TextSpan } from './flowchart-types.ts';
 
 const CANVAS_PAD = 28;
 const SG_PAD_X = 24;
@@ -11,6 +11,7 @@ const NODE_GAP_H = 32;
 const DUMMY_GAP = 22;
 const NODE_LINE_H = 17.5;
 const LABEL_LINE_H = 14.5;
+const TITLE_LINE_H = 21;
 
 export function measureTextWidth(text: string, fontSize: number, bold = false): number {
   let units = 0;
@@ -33,6 +34,165 @@ export function measureTextWidth(text: string, fontSize: number, bold = false): 
   return units * fontSize * weightFactor * 1.05;
 }
 
+export function parseMarkdownSpans(text: string, baseBold = false): TextSpan[] {
+  const spans: TextSpan[] = [];
+  let i = 0;
+  let plain = '';
+
+  const flushPlain = (): void => {
+    if (plain) {
+      spans.push({ text: plain, bold: baseBold, italic: false });
+      plain = '';
+    }
+  };
+
+  const isWordChar = (ch: string | undefined): boolean => Boolean(ch && /[A-Za-z0-9]/.test(ch));
+
+  while (i < text.length) {
+    // ***bold italic***
+    if (text.startsWith('***', i)) {
+      const end = text.indexOf('***', i + 3);
+      if (end > i + 3) {
+        flushPlain();
+        spans.push({ text: text.slice(i + 3, end), bold: true, italic: true });
+        i = end + 3;
+        continue;
+      }
+    }
+    // **bold**
+    if (text.startsWith('**', i)) {
+      const end = text.indexOf('**', i + 2);
+      if (end > i + 2) {
+        flushPlain();
+        spans.push({ text: text.slice(i + 2, end), bold: true, italic: false });
+        i = end + 2;
+        continue;
+      }
+    }
+    // __bold__ (only on non-intraword boundaries)
+    if (text.startsWith('__', i) && !isWordChar(text[i - 1])) {
+      const end = text.indexOf('__', i + 2);
+      if (end > i + 2 && !isWordChar(text[end + 2])) {
+        flushPlain();
+        spans.push({ text: text.slice(i + 2, end), bold: true, italic: false });
+        i = end + 2;
+        continue;
+      }
+    }
+    // *italic*
+    if (text[i] === '*' && text[i + 1] !== '*' && text[i + 1] !== ' ') {
+      const end = text.indexOf('*', i + 1);
+      if (end > i + 1 && text[end - 1] !== ' ') {
+        flushPlain();
+        spans.push({ text: text.slice(i + 1, end), bold: baseBold, italic: true });
+        i = end + 1;
+        continue;
+      }
+    }
+    // _italic_ (only on non-intraword boundaries so snake_case stays intact)
+    if (text[i] === '_' && text[i + 1] !== '_' && text[i + 1] !== ' ' && !isWordChar(text[i - 1])) {
+      const end = text.indexOf('_', i + 1);
+      if (end > i + 1 && text[end - 1] !== ' ' && !isWordChar(text[end + 1])) {
+        flushPlain();
+        spans.push({ text: text.slice(i + 1, end), bold: baseBold, italic: true });
+        i = end + 1;
+        continue;
+      }
+    }
+    plain += text[i]!;
+    i++;
+  }
+  flushPlain();
+  return spans.length ? spans : [{ text: '', bold: baseBold, italic: false }];
+}
+
+function measureFormattedLineWidth(line: FormattedLine, fontSize: number): number {
+  let w = 0;
+  for (const sp of line) w += measureTextWidth(sp.text, fontSize, sp.bold);
+  return w;
+}
+
+function mergeAdjacentSpans(spans: TextSpan[]): TextSpan[] {
+  const out: TextSpan[] = [];
+  for (const sp of spans) {
+    if (!sp.text) continue;
+    const prev = out.at(-1);
+    if (prev && prev.bold === sp.bold && prev.italic === sp.italic) {
+      prev.text += sp.text;
+    } else {
+      out.push({ ...sp });
+    }
+  }
+  return out;
+}
+
+function wrapFormattedParagraph(
+  spans: TextSpan[],
+  limit: number,
+  fontSize: number
+): FormattedLine[] {
+  // Tokenize into words keeping each token's bold/italic style.
+  const tokens: Array<{ text: string; bold: boolean; italic: boolean; spaceBefore: boolean }> = [];
+  let pendingSpace = false;
+  for (const sp of spans) {
+    const parts = sp.text.split(/(\s+)/);
+    for (const part of parts) {
+      if (!part) continue;
+      if (/^\s+$/.test(part)) {
+        pendingSpace = true;
+      } else {
+        tokens.push({ text: part, bold: sp.bold, italic: sp.italic, spaceBefore: pendingSpace && tokens.length > 0 });
+        pendingSpace = false;
+      }
+    }
+  }
+  if (!tokens.length) return [[{ text: '', bold: false, italic: false }]];
+
+  const lines: FormattedLine[] = [];
+  let cur: TextSpan[] = [];
+  let curW = 0;
+
+  for (const tok of tokens) {
+    const spaceW = tok.spaceBefore && cur.length > 0 ? measureTextWidth(' ', fontSize, tok.bold) : 0;
+    const tokW = measureTextWidth(tok.text, fontSize, tok.bold);
+    if (cur.length > 0 && curW + spaceW + tokW > limit) {
+      lines.push(mergeAdjacentSpans(cur));
+      cur = [];
+      curW = 0;
+    }
+    if (tokW <= limit) {
+      if (cur.length > 0 && tok.spaceBefore) {
+        cur.push({ text: ' ', bold: tok.bold, italic: tok.italic });
+        curW += spaceW;
+      }
+      cur.push({ text: tok.text, bold: tok.bold, italic: tok.italic });
+      curW += tokW;
+    } else {
+      // Break an extra-long single token across lines so it never overflows.
+      let chunk = '';
+      for (const ch of tok.text) {
+        if (chunk && measureTextWidth(chunk + ch, fontSize, tok.bold) > limit) {
+          if (cur.length > 0) {
+            lines.push(mergeAdjacentSpans(cur));
+            cur = [];
+            curW = 0;
+          }
+          lines.push([{ text: chunk, bold: tok.bold, italic: tok.italic }]);
+          chunk = ch;
+        } else {
+          chunk += ch;
+        }
+      }
+      if (chunk) {
+        cur.push({ text: chunk, bold: tok.bold, italic: tok.italic });
+        curW = measureTextWidth(chunk, fontSize, tok.bold);
+      }
+    }
+  }
+  if (cur.length > 0) lines.push(mergeAdjacentSpans(cur));
+  return lines.length ? lines : [[{ text: '', bold: false, italic: false }]];
+}
+
 function greedyWrapParagraph(words: string[], limit: number, fontSize: number, bold: boolean): string[] {
   const out: string[] = [];
   let current = '';
@@ -45,7 +205,6 @@ function greedyWrapParagraph(words: string[], limit: number, fontSize: number, b
       if (measureTextWidth(word, fontSize, bold) <= limit) {
         current = word;
       } else {
-        // Break an extra-long single token across lines so it never overflows the shape.
         let chunk = '';
         for (const ch of word) {
           if (chunk && measureTextWidth(chunk + ch, fontSize, bold) > limit) {
@@ -80,7 +239,6 @@ export function wrapText(text: string, maxWidth: number, fontSize: number, bold 
     }
     const words = trimmed.split(/\s+/);
     let wrapped = greedyWrapParagraph(words, maxWidth, fontSize, bold);
-    // Balance multi-line wraps to avoid leaving a single short orphan word on the last line.
     if (wrapped.length >= 2) {
       const target = Math.min(maxWidth, Math.max(totalW / wrapped.length + 22, maxWidth * 0.62));
       const balanced = greedyWrapParagraph(words, target, fontSize, bold);
@@ -92,6 +250,51 @@ export function wrapText(text: string, maxWidth: number, fontSize: number, bold 
   }
 
   return lines.length ? lines : [''];
+}
+
+function wrapStyledText(
+  text: string,
+  isMarkdown: boolean,
+  maxWidth: number,
+  fontSize: number,
+  baseBold: boolean,
+  autoWrap: boolean
+): { lines: string[]; formattedLines: FormattedLine[]; textWidth: number } {
+  if (!text) {
+    return { lines: [], formattedLines: [], textWidth: 0 };
+  }
+  if (!isMarkdown) {
+    const lines = wrapText(text, maxWidth, fontSize, baseBold);
+    const formattedLines: FormattedLine[] = lines.map((l) => [{ text: l, bold: baseBold, italic: false }]);
+    const textWidth = Math.max(...lines.map((l) => measureTextWidth(l, fontSize, baseBold)), 0);
+    return { lines, formattedLines, textWidth };
+  }
+
+  const paragraphs = text.split('\n');
+  const formattedLines: FormattedLine[] = [];
+  for (const para of paragraphs) {
+    const trimmed = para.trim();
+    if (!trimmed) {
+      formattedLines.push([{ text: '', bold: baseBold, italic: false }]);
+      continue;
+    }
+    const spans = parseMarkdownSpans(trimmed, baseBold);
+    const totalW = measureFormattedLineWidth(spans, fontSize);
+    if (!autoWrap || totalW <= maxWidth) {
+      formattedLines.push(spans);
+    } else {
+      let wrapped = wrapFormattedParagraph(spans, maxWidth, fontSize);
+      if (wrapped.length >= 2) {
+        const target = Math.min(maxWidth, Math.max(totalW / wrapped.length + 22, maxWidth * 0.62));
+        const balanced = wrapFormattedParagraph(spans, target, fontSize);
+        if (balanced.length === wrapped.length) wrapped = balanced;
+      }
+      formattedLines.push(...wrapped);
+    }
+  }
+  const lines = formattedLines.map((fl) => fl.map((s) => s.text).join(''));
+  const textWidth = Math.max(...formattedLines.map((fl) => measureFormattedLineWidth(fl, fontSize)), 0);
+  return { lines, formattedLines, textWidth };
 }
 
 function resolveNodeTone(
@@ -112,7 +315,9 @@ function resolveNodeTone(
 
   // colorMode === 'role': tone by shape role, with red/green reserved for explicit failure/success outcomes.
   const firstLine = (node.label.split('\n')[0] ?? '').trim().toLowerCase();
-  if (node.shape === 'diamond' || node.shape === 'hexagon') return 'amber';
+  if (node.shape === 'diamond' || node.shape === 'hexagon' || node.shape === 'notch-pent' || node.shape === 'bolt') {
+    return 'amber';
+  }
   if (
     incomingFailEdges.has(node.id) ||
     /^(operation fails|fails?|failed|failure|error|abort(?:ed)?|reject(?:ed)?|denied|crash|timeout|panic|invalid|dead letter)\b/i.test(
@@ -124,25 +329,79 @@ function resolveNodeTone(
   if (/^(succeed(?:ed)?|success|complete(?:d)?|done|passed)\b/i.test(firstLine)) {
     return 'green';
   }
-  if (node.shape === 'cylinder') return 'purple';
-  if (node.shape === 'subroutine') return 'indigo';
+  if (
+    node.shape === 'cylinder' ||
+    node.shape === 'h-cyl' ||
+    node.shape === 'lin-cyl' ||
+    node.shape === 'datastore' ||
+    node.shape === 'bucket' ||
+    node.shape === 'bow-rect' ||
+    node.shape === 'win-pane'
+  ) {
+    return 'purple';
+  }
+  if (
+    node.shape === 'subroutine' ||
+    node.shape === 'div-rect' ||
+    node.shape === 'lin-rect' ||
+    node.shape === 'st-rect' ||
+    node.shape === 'tag-rect' ||
+    node.shape === 'browser' ||
+    node.shape === 'console'
+  ) {
+    return 'indigo';
+  }
   if (
     node.shape === 'parallelogram' ||
     node.shape === 'parallelogram-alt' ||
     node.shape === 'trapezoid' ||
     node.shape === 'trapezoid-alt' ||
-    node.shape === 'asymmetric'
+    node.shape === 'asymmetric' ||
+    node.shape === 'curv-trap' ||
+    node.shape === 'sl-rect' ||
+    node.shape === 'doc' ||
+    node.shape === 'docs' ||
+    node.shape === 'lin-doc' ||
+    node.shape === 'tag-doc' ||
+    node.shape === 'flag' ||
+    node.shape === 'notch-rect' ||
+    node.shape === 'folder'
   ) {
     return 'teal';
   }
-  if (node.shape === 'stadium' || node.shape === 'circle' || node.shape === 'double-circle') {
+  if (
+    node.shape === 'stadium' ||
+    node.shape === 'circle' ||
+    node.shape === 'double-circle' ||
+    node.shape === 'ellipse' ||
+    node.shape === 'sm-circ' ||
+    node.shape === 'f-circ' ||
+    node.shape === 'fr-circ' ||
+    node.shape === 'cross-circ' ||
+    node.shape === 'cloud' ||
+    node.shape === 'person' ||
+    node.shape === 'delay' ||
+    node.shape === 'tri' ||
+    node.shape === 'flip-tri' ||
+    node.shape === 'hourglass' ||
+    node.shape === 'bang'
+  ) {
     return 'blue';
   }
   return 'gray';
 }
 
-function resolveEdgeTone(edge: FlowEdge, colorMode: NodeColorMode): OrbitTone | null {
-  if (colorMode !== 'role') return null;
+function resolveEdgeTone(edge: FlowEdge, parsed: ParsedFlowchart, colorMode: NodeColorMode): OrbitTone | null {
+  if (colorMode === 'neutral') return null;
+
+  if (colorMode === 'classDef') {
+    for (const cls of edge.classes) {
+      const def = parsed.classDefs.get(cls);
+      if (def?.tone) return def.tone;
+    }
+    return null;
+  }
+
   if (edge.endHead === 'cross' || edge.startHead === 'cross') return 'red';
   if (!edge.label) return null;
   const lbl = edge.label.toLowerCase().trim();
@@ -155,105 +414,314 @@ function resolveEdgeTone(edge: FlowEdge, colorMode: NodeColorMode): OrbitTone | 
   return null;
 }
 
+// Local text placement relative to the node's top-left (0, 0)
 interface NodeGeometry {
   width: number;
   height: number;
   lines: string[];
+  formattedLines: FormattedLine[];
+  textRelBox: RectBox | null;
   decisionKind: 'card' | 'diamond' | null;
 }
 
-function computeNodeGeometry(node: FlowNode, decisionStyle: DecisionNodeStyle): NodeGeometry {
+function makeCenteredTextRel(cx: number, cy: number, textW: number, textH: number): RectBox | null {
+  if (textW <= 0 || textH <= 0) return null;
+  return { x: cx - textW / 2, y: cy - textH / 2, width: textW, height: textH };
+}
+
+function computeNodeGeometry(
+  node: FlowNode,
+  decisionStyle: DecisionNodeStyle,
+  autoWrap: boolean
+): NodeGeometry {
   const isDecision = node.shape === 'diamond';
   const decisionKind = isDecision ? decisionStyle : null;
+  const baseBold = isDecision || node.shape === 'stadium';
 
   let maxTextW = 268;
   if (isDecision && decisionStyle === 'diamond') maxTextW = 165;
   else if (node.shape === 'circle' || node.shape === 'double-circle') maxTextW = 130;
+  else if (node.shape === 'tri' || node.shape === 'flip-tri') maxTextW = 128;
   else if (isDecision && decisionStyle === 'card') maxTextW = 225;
+  else if (node.shape === 'icon' || node.shape === 'img') maxTextW = 180;
 
-  const lines = wrapText(node.label, maxTextW, 13, isDecision);
-  const textW = Math.max(...lines.map((l) => measureTextWidth(l, 13, isDecision)), 24);
-  const textH = lines.length * NODE_LINE_H;
+  const styled = wrapStyledText(node.label, node.isMarkdown, maxTextW, 13, baseBold, autoWrap);
+  const { lines, formattedLines } = styled;
+  const inlineIconExtra = node.media?.inlineIcon ? (lines.length > 0 ? 20 : 18) : 0;
+  const textW = lines.length > 0 ? Math.max(styled.textWidth + inlineIconExtra, 16) : inlineIconExtra;
+  const textH = lines.length > 0 ? lines.length * NODE_LINE_H : inlineIconExtra > 0 ? 18 : 0;
 
+  // 1. Decision shapes
   if (isDecision && decisionStyle === 'diamond') {
-    const w = Math.max(118, Math.ceil(textW + textH * 1.12 + 44));
-    const h = Math.max(70, Math.ceil(textH + textW * 0.34 + 34));
-    return { width: w, height: h, lines, decisionKind };
+    const tw = Math.max(textW, 24);
+    const th = Math.max(textH, NODE_LINE_H);
+    const w = Math.max(118, Math.ceil(tw + th * 1.12 + 44));
+    const h = Math.max(70, Math.ceil(th + tw * 0.34 + 34));
+    return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2, textW, textH), decisionKind };
+  }
+  if (isDecision && decisionStyle === 'card') {
+    const tw = Math.max(textW, 24);
+    const th = Math.max(textH, NODE_LINE_H);
+    const w = Math.max(146, Math.ceil(tw + 40));
+    const h = Math.max(60, Math.ceil(th + 40));
+    return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2 + 8, textW, textH), decisionKind };
   }
 
-  if (isDecision && decisionStyle === 'card') {
-    const w = Math.max(146, Math.ceil(textW + 40));
-    const h = Math.max(60, Math.ceil(textH + 40));
-    return { width: w, height: h, lines, decisionKind };
+  // 2. Stand-in media shapes (icon & img)
+  if (node.shape === 'icon') {
+    const iconH = node.media?.height ?? 48;
+    const form = node.media?.form ?? 'none';
+    const boxSize = form === 'none' ? iconH : iconH + 16;
+    const padX = 16;
+    const padY = 10;
+    const gap = lines.length > 0 ? 8 : 0;
+    const w = Math.max(boxSize + padX * 2, Math.ceil(textW + padX * 2), 76);
+    const h = Math.ceil(padY * 2 + boxSize + gap + textH);
+    const pos = node.media?.pos ?? 'b';
+    const textCy = pos === 't' ? padY + textH / 2 : padY + boxSize + gap + textH / 2;
+    return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, textCy, textW, textH), decisionKind };
   }
+
+  if (node.shape === 'img') {
+    const imgW = node.media?.width ?? 80;
+    const imgH = node.media?.height ?? 60;
+    const padX = 12;
+    const padY = 10;
+    const gap = lines.length > 0 ? 8 : 0;
+    const w = Math.max(imgW + padX * 2, Math.ceil(textW + padX * 2), 84);
+    const h = Math.ceil(padY * 2 + imgH + gap + textH);
+    const pos = node.media?.pos ?? 'b';
+    const textCy = pos === 't' ? padY + textH / 2 : padY + imgH + gap + textH / 2;
+    return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, textCy, textW, textH), decisionKind };
+  }
+
+  // 3. Symbolic marker shapes (symbol on top + optional label neatly below inside bounding box)
+  if (
+    node.shape === 'sm-circ' ||
+    node.shape === 'f-circ' ||
+    node.shape === 'fr-circ' ||
+    node.shape === 'cross-circ' ||
+    node.shape === 'fork' ||
+    node.shape === 'bolt' ||
+    node.shape === 'hourglass'
+  ) {
+    const symW = node.shape === 'fork' ? Math.max(88, Math.ceil(textW + 24)) : node.shape === 'hourglass' ? 42 : node.shape === 'bolt' ? 32 : 30;
+    const symH = node.shape === 'fork' ? 12 : node.shape === 'hourglass' ? 34 : node.shape === 'bolt' ? 34 : 30;
+    if (lines.length === 0) {
+      return { width: symW + 8, height: symH + 8, lines, formattedLines, textRelBox: null, decisionKind };
+    }
+    const padX = 12;
+    const padY = 8;
+    const gap = 6;
+    const w = Math.max(symW + padX * 2, Math.ceil(textW + padX * 2), 72);
+    const h = Math.ceil(padY * 2 + symH + gap + textH);
+    const textCy = padY + symH + gap + textH / 2;
+    return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, textCy, textW, textH), decisionKind };
+  }
+
+  const tw = Math.max(textW, 24);
+  const th = Math.max(textH, NODE_LINE_H);
 
   switch (node.shape) {
-    case 'stadium':
-      return {
-        width: Math.max(100, Math.ceil(textW + 46)),
-        height: Math.max(40, Math.ceil(textH + 22)),
-        lines,
-        decisionKind,
-      };
-    case 'subroutine':
-      return {
-        width: Math.max(112, Math.ceil(textW + 52)),
-        height: Math.max(42, Math.ceil(textH + 22)),
-        lines,
-        decisionKind,
-      };
-    case 'cylinder':
-      return {
-        width: Math.max(104, Math.ceil(textW + 40)),
-        height: Math.max(56, Math.ceil(textH + 36)),
-        lines,
-        decisionKind,
-      };
+    case 'stadium': {
+      const w = Math.max(100, Math.ceil(tw + 46));
+      const h = Math.max(40, Math.ceil(th + 22));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2, textW, textH), decisionKind };
+    }
+    case 'ellipse': {
+      const w = Math.max(106, Math.ceil(tw * 1.44 + 30));
+      const h = Math.max(46, Math.ceil(th * 1.44 + 20));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2, textW, textH), decisionKind };
+    }
+    case 'subroutine': {
+      const w = Math.max(112, Math.ceil(tw + 52));
+      const h = Math.max(42, Math.ceil(th + 22));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2, textW, textH), decisionKind };
+    }
+    case 'cylinder': {
+      const w = Math.max(104, Math.ceil(tw + 40));
+      const h = Math.max(56, Math.ceil(th + 36));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2 + 4, textW, textH), decisionKind };
+    }
+    case 'lin-cyl': {
+      const w = Math.max(108, Math.ceil(tw + 40));
+      const h = Math.max(64, Math.ceil(th + 42));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2 + 7, textW, textH), decisionKind };
+    }
+    case 'h-cyl': {
+      const w = Math.max(122, Math.ceil(tw + 56));
+      const h = Math.max(44, Math.ceil(th + 24));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2 - 4, h / 2, textW, textH), decisionKind };
+    }
+    case 'bucket': {
+      const w = Math.max(116, Math.ceil(tw + 54));
+      const h = Math.max(58, Math.ceil(th + 38));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2 + 5, textW, textH), decisionKind };
+    }
     case 'circle': {
-      const r = Math.max(28, Math.ceil(Math.hypot(textW / 2, textH / 2) + 14));
-      return { width: r * 2, height: r * 2, lines, decisionKind };
+      const r = Math.max(28, Math.ceil(Math.hypot(tw / 2, th / 2) + 14));
+      return { width: r * 2, height: r * 2, lines, formattedLines, textRelBox: makeCenteredTextRel(r, r, textW, textH), decisionKind };
     }
     case 'double-circle': {
-      const r = Math.max(33, Math.ceil(Math.hypot(textW / 2, textH / 2) + 19));
-      return { width: r * 2, height: r * 2, lines, decisionKind };
+      const r = Math.max(33, Math.ceil(Math.hypot(tw / 2, th / 2) + 19));
+      return { width: r * 2, height: r * 2, lines, formattedLines, textRelBox: makeCenteredTextRel(r, r, textW, textH), decisionKind };
     }
-    case 'hexagon':
-      return {
-        width: Math.max(116, Math.ceil(textW + 54)),
-        height: Math.max(44, Math.ceil(textH + 24)),
-        lines,
-        decisionKind,
-      };
+    case 'hexagon': {
+      const w = Math.max(116, Math.ceil(tw + 54));
+      const h = Math.max(44, Math.ceil(th + 24));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2, textW, textH), decisionKind };
+    }
+    case 'tri': {
+      const w = Math.max(112, Math.ceil(tw * 2.25 + 36));
+      const h = Math.max(68, Math.ceil(th * 2.5 + 36));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h * 0.68, textW, textH), decisionKind };
+    }
+    case 'flip-tri': {
+      const w = Math.max(112, Math.ceil(tw * 2.25 + 36));
+      const h = Math.max(68, Math.ceil(th * 2.5 + 36));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h * 0.32, textW, textH), decisionKind };
+    }
+    case 'browser':
+    case 'console': {
+      const w = Math.max(126, Math.ceil(tw + 38));
+      const h = Math.max(58, Math.ceil(th + 40));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2 + 10, textW, textH), decisionKind };
+    }
+    case 'folder': {
+      const w = Math.max(118, Math.ceil(tw + 36));
+      const h = Math.max(54, Math.ceil(th + 34));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2 + 6, textW, textH), decisionKind };
+    }
+    case 'div-rect': {
+      const w = Math.max(108, Math.ceil(tw + 36));
+      const h = Math.max(52, Math.ceil(th + 34));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2 + 7, textW, textH), decisionKind };
+    }
+    case 'win-pane': {
+      const w = Math.max(118, Math.ceil(tw + 48));
+      const h = Math.max(52, Math.ceil(th + 34));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2 + 6, h / 2 + 7, textW, textH), decisionKind };
+    }
+    case 'lin-rect':
+    case 'datastore': {
+      const w = Math.max(112, Math.ceil(tw + 46));
+      const h = Math.max(42, Math.ceil(th + 22));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2 + 5, h / 2, textW, textH), decisionKind };
+    }
+    case 'st-rect': {
+      const w = Math.max(112, Math.ceil(tw + 44));
+      const h = Math.max(48, Math.ceil(th + 32));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel((w - 10) / 2, (h - 10) / 2, textW, textH), decisionKind };
+    }
+    case 'doc':
+    case 'tag-doc': {
+      const w = Math.max(110, Math.ceil(tw + 38));
+      const h = Math.max(50, Math.ceil(th + 32));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2 - 4, textW, textH), decisionKind };
+    }
+    case 'lin-doc': {
+      const w = Math.max(118, Math.ceil(tw + 48));
+      const h = Math.max(50, Math.ceil(th + 32));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2 + 5, h / 2 - 4, textW, textH), decisionKind };
+    }
+    case 'docs': {
+      const w = Math.max(120, Math.ceil(tw + 48));
+      const h = Math.max(58, Math.ceil(th + 40));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel((w - 10) / 2, (h - 10) / 2 - 3, textW, textH), decisionKind };
+    }
+    case 'flag': {
+      const w = Math.max(116, Math.ceil(tw + 40));
+      const h = Math.max(54, Math.ceil(th + 34));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2, textW, textH), decisionKind };
+    }
+    case 'delay': {
+      const h = Math.max(42, Math.ceil(th + 22));
+      const w = Math.max(114, Math.ceil(tw + h * 0.55 + 28));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2 - 5, h / 2, textW, textH), decisionKind };
+    }
+    case 'curv-trap':
+    case 'bow-rect': {
+      const w = Math.max(122, Math.ceil(tw + 56));
+      const h = Math.max(44, Math.ceil(th + 24));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2, textW, textH), decisionKind };
+    }
+    case 'cloud': {
+      const w = Math.max(132, Math.ceil(tw + 62));
+      const h = Math.max(64, Math.ceil(th + 42));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2 + 4, textW, textH), decisionKind };
+    }
+    case 'bang': {
+      const w = Math.max(134, Math.ceil(tw + 68));
+      const h = Math.max(66, Math.ceil(th + 44));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2, textW, textH), decisionKind };
+    }
+    case 'person': {
+      const w = Math.max(114, Math.ceil(tw + 40));
+      const h = Math.max(68, Math.ceil(th + 48));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, 28 + (h - 28) / 2, textW, textH), decisionKind };
+    }
+    case 'sl-rect': {
+      const w = Math.max(114, Math.ceil(tw + 38));
+      const h = Math.max(48, Math.ceil(th + 32));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2 + 5, textW, textH), decisionKind };
+    }
+    case 'notch-rect':
+    case 'notch-pent':
+    case 'tag-rect': {
+      const w = Math.max(114, Math.ceil(tw + 44));
+      const h = Math.max(44, Math.ceil(th + 24));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2, textW, textH), decisionKind };
+    }
+    case 'brace':
+    case 'brace-r':
+    case 'braces': {
+      const w = Math.max(100, Math.ceil(tw + 38));
+      const h = Math.max(40, Math.ceil(th + 20));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2, textW, textH), decisionKind };
+    }
+    case 'text': {
+      const w = Math.max(64, Math.ceil(tw + 20));
+      const h = Math.max(30, Math.ceil(th + 14));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2, textW, textH), decisionKind };
+    }
     case 'parallelogram':
     case 'parallelogram-alt':
     case 'trapezoid':
     case 'trapezoid-alt':
-    case 'asymmetric':
-      return {
-        width: Math.max(114, Math.ceil(textW + 52)),
-        height: Math.max(42, Math.ceil(textH + 24)),
-        lines,
-        decisionKind,
-      };
+    case 'asymmetric': {
+      const w = Math.max(114, Math.ceil(tw + 52));
+      const h = Math.max(42, Math.ceil(th + 24));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2, textW, textH), decisionKind };
+    }
     case 'rounded':
     case 'rect':
-    default:
-      return {
-        width: Math.max(92, Math.ceil(textW + 34)),
-        height: Math.max(40, Math.ceil(textH + 22)),
-        lines,
-        decisionKind,
-      };
+    default: {
+      const w = Math.max(92, Math.ceil(tw + 34));
+      const h = Math.max(40, Math.ceil(th + 22));
+      return { width: w, height: h, lines, formattedLines, textRelBox: makeCenteredTextRel(w / 2, h / 2, textW, textH), decisionKind };
+    }
   }
 }
 
-function measureEdgeLabel(label: string): { width: number; height: number; lines: string[] } {
-  const lines = wrapText(label, 172, 11, true);
-  const textW = Math.max(...lines.map((l) => measureTextWidth(l, 11, true)), 16);
+function measureEdgeLabel(
+  label: string | null,
+  isMarkdown: boolean,
+  step: number | null,
+  autoWrap: boolean
+): { width: number; height: number; lines: string[]; formattedLines: FormattedLine[]; step: number | null } | null {
+  if (!label && step === null) return null;
+  if (!label && step !== null) {
+    return { width: 22, height: 22, lines: [], formattedLines: [], step };
+  }
+  const styled = wrapStyledText(label!, isMarkdown, 172, 11, true, autoWrap);
+  const textW = Math.max(styled.textWidth, 16);
+  const stepPad = step !== null ? 16 : 0;
   return {
-    width: Math.ceil(textW + 18),
-    height: lines.length === 1 ? 20 : Math.ceil(lines.length * LABEL_LINE_H + 8),
-    lines,
+    width: Math.ceil(textW + 18 + stepPad),
+    height: styled.lines.length <= 1 ? 20 : Math.ceil(styled.lines.length * LABEL_LINE_H + 8),
+    lines: styled.lines,
+    formattedLines: styled.formattedLines,
+    step,
   };
 }
 
@@ -305,7 +773,6 @@ function layoutDag(
   const primaryDim = (it: DagItem): number => (isHoriz ? it.width : it.height);
   const crossDim = (it: DagItem): number => (isHoriz ? it.height : it.width);
 
-  // 1. Cycle breaking via DFS starting from sources (in-degree 0), then declaration order.
   const outAdj = new Map<string, DagEdge[]>();
   const inCount = new Map<string, number>();
   for (const it of items) {
@@ -351,7 +818,6 @@ function layoutDag(
     (e) => e.from !== e.to && itemMap.has(e.from) && itemMap.has(e.to) && !backEdgeIds.has(e.id)
   );
 
-  // 2. Longest-path rank assignment on DAG.
   const rank = new Map<string, number>();
   for (const it of items) rank.set(it.id, 0);
 
@@ -390,7 +856,6 @@ function layoutDag(
     }
   }
 
-  // Pull isolated-source nodes closer to their children so roots don't float far above.
   for (let i = topo.length - 1; i >= 0; i--) {
     const u = topo[i]!;
     if ((dagIn.get(u)?.length ?? 0) === 0 && (dagOut.get(u)?.length ?? 0) > 0) {
@@ -404,7 +869,6 @@ function layoutDag(
     }
   }
 
-  // Normalize min rank to 0.
   let minR = Infinity;
   let maxR = 0;
   for (const r of rank.values()) {
@@ -417,7 +881,6 @@ function layoutDag(
     maxR -= minR;
   }
 
-  // 3. Insert dummy nodes for long forward edges (span > 1) so they reserve corridors and never cross nodes.
   const allItems = new Map<string, DagItem>(itemMap);
   const segEdges: Array<{ from: string; to: string; origEdgeId: number }> = [];
   const edgeDummyIds = new Map<number, string[]>();
@@ -454,7 +917,6 @@ function layoutDag(
     }
   }
 
-  // Build layers
   const layers: string[][] = Array.from({ length: maxR + 1 }, () => []);
   for (const [id, r] of rankMap) {
     layers[r]!.push(id);
@@ -463,7 +925,6 @@ function layoutDag(
     layer.sort((a, b) => (allItems.get(a)!.order ?? 0) - (allItems.get(b)!.order ?? 0));
   }
 
-  // Build adjacent layer incidence maps
   const upperNeighbors = new Map<string, string[]>();
   const lowerNeighbors = new Map<string, string[]>();
   for (const id of allItems.keys()) {
@@ -475,7 +936,6 @@ function layoutDag(
     upperNeighbors.get(se.to)!.push(se.from);
   }
 
-  // 4. Crossing minimization (barycenter sweeps + adjacent swap refinement).
   function countLayerCrossings(topLayer: string[], botLayer: string[]): number {
     const botPos = new Map<string, number>(botLayer.map((id, idx) => [id, idx]));
     const pairs: Array<[number, number]> = [];
@@ -509,7 +969,6 @@ function layoutDag(
   let bestCross = totalCrossings(bestLayers);
 
   for (let iter = 0; iter < 12 && bestCross > 0; iter++) {
-    // Downward sweep
     for (let r = 1; r < layers.length; r++) {
       const prevPos = new Map<string, number>(layers[r - 1]!.map((id, idx) => [id, idx]));
       const scores = new Map<string, number>();
@@ -529,7 +988,6 @@ function layoutDag(
       });
     }
 
-    // Upward sweep
     for (let r = layers.length - 2; r >= 0; r--) {
       const nextPos = new Map<string, number>(layers[r + 1]!.map((id, idx) => [id, idx]));
       const scores = new Map<string, number>();
@@ -549,7 +1007,6 @@ function layoutDag(
       });
     }
 
-    // Local adjacent swap refinement
     let improved = true;
     while (improved) {
       improved = false;
@@ -581,8 +1038,6 @@ function layoutDag(
 
   const finalLayers = bestLayers;
 
-  // 5. Coordinate assignment
-  // 5a. Primary axis (layer positions)
   const layerThick: number[] = finalLayers.map((layer) => {
     let maxT = 0;
     for (const id of layer) {
@@ -592,7 +1047,6 @@ function layoutDag(
     return Math.max(maxT, 24);
   });
 
-  // Compute dynamic gap between layer r and layer r + 1 based on labels on edges crossing between them.
   const layerGaps: number[] = [];
   for (let r = 0; r < finalLayers.length - 1; r++) {
     let gap = isHoriz ? LAYER_GAP_BASE_H : LAYER_GAP_BASE_V;
@@ -618,7 +1072,6 @@ function layoutDag(
   }
   const totalPrimary = cursorP;
 
-  // 5b. Secondary axis (cross-layer alignment with strict non-overlap)
   const crossGap = (a: DagItem, b: DagItem): number => {
     if (a.isDummy && b.isDummy) return DUMMY_GAP;
     if (a.isDummy || b.isDummy) return isHoriz ? 24 : 28;
@@ -627,7 +1080,6 @@ function layoutDag(
 
   const crossCenter = new Map<string, number>();
 
-  // Initial centered placement per layer
   for (const layer of finalLayers) {
     let cur = 0;
     const rawCenters: number[] = [];
@@ -651,11 +1103,10 @@ function layoutDag(
     const n = layer.length;
     if (n === 0) return;
 
-    // Start from target positions, then resolve pairwise overlaps via isotonic block averaging.
     interface Block {
       indices: number[];
       desiredSum: number;
-      offsets: number[]; // offset of each member relative to first member of block
+      offsets: number[];
     }
 
     const blocks: Block[] = [];
@@ -705,33 +1156,27 @@ function layoutDag(
     }
   }
 
-  // Iterative downward & upward coordinate refinement
   for (let pass = 0; pass < 10; pass++) {
-    // Downward
     for (let r = 1; r < finalLayers.length; r++) {
       const layer = finalLayers[r]!;
       const targets = layer.map((id) => {
         const ups = upperNeighbors.get(id) ?? [];
         if (ups.length === 0) return crossCenter.get(id) ?? 0;
-        const avg = ups.reduce((s, u) => s + (crossCenter.get(u) ?? 0), 0) / ups.length;
-        return avg;
+        return ups.reduce((s, u) => s + (crossCenter.get(u) ?? 0), 0) / ups.length;
       });
       packLayerTowardTargets(layer, targets);
     }
-    // Upward
     for (let r = finalLayers.length - 2; r >= 0; r--) {
       const layer = finalLayers[r]!;
       const targets = layer.map((id) => {
         const downs = lowerNeighbors.get(id) ?? [];
         if (downs.length === 0) return crossCenter.get(id) ?? 0;
-        const avg = downs.reduce((s, d) => s + (crossCenter.get(d) ?? 0), 0) / downs.length;
-        return avg;
+        return downs.reduce((s, d) => s + (crossCenter.get(d) ?? 0), 0) / downs.length;
       });
       packLayerTowardTargets(layer, targets);
     }
   }
 
-  // Normalize cross coordinates so min edge is 0
   let minC = Infinity;
   let maxC = -Infinity;
   for (const [id, c] of crossCenter) {
@@ -782,13 +1227,6 @@ function layoutDag(
   };
 }
 
-interface RectBox {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
 function rectsOverlap(a: RectBox, b: RectBox, pad = 0): boolean {
   return (
     a.x - pad < b.x + b.width &&
@@ -796,6 +1234,27 @@ function rectsOverlap(a: RectBox, b: RectBox, pad = 0): boolean {
     a.y - pad < b.y + b.height &&
     a.y + a.height + pad > b.y
   );
+}
+
+function rayPolygonIntersection(origin: Point, dir: Point, poly: Point[]): Point {
+  let bestT = Infinity;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i]!;
+    const b = poly[(i + 1) % poly.length]!;
+    const ex = b.x - a.x;
+    const ey = b.y - a.y;
+    const denom = dir.x * ey - dir.y * ex;
+    if (Math.abs(denom) < 1e-9) continue;
+    const qpx = a.x - origin.x;
+    const qpy = a.y - origin.y;
+    const t = (qpx * ey - qpy * ex) / denom;
+    const u = (qpx * dir.y - qpy * dir.x) / denom;
+    if (t >= 0 && u >= -1e-6 && u <= 1 + 1e-6 && t < bestT) {
+      bestT = t;
+    }
+  }
+  if (!Number.isFinite(bestT)) return origin;
+  return { x: origin.x + dir.x * bestT, y: origin.y + dir.y * bestT };
 }
 
 function shapeBoundaryPoint(
@@ -812,10 +1271,23 @@ function shapeBoundaryPoint(
     return { x: cx, y: box.y + box.height };
   }
 
-  if (shape === 'circle' || shape === 'double-circle') {
+  if (
+    shape === 'circle' ||
+    shape === 'double-circle' ||
+    ((shape === 'sm-circ' || shape === 'f-circ' || shape === 'fr-circ' || shape === 'cross-circ') &&
+      Math.abs(box.width - box.height) < 1)
+  ) {
     const r = box.width / 2;
     const len = Math.hypot(dx, dy);
     return { x: cx + (dx / len) * r, y: cy + (dy / len) * r };
+  }
+
+  if (shape === 'ellipse') {
+    const rx = box.width / 2;
+    const ry = box.height / 2;
+    const denom = Math.hypot(dx / rx, dy / ry);
+    const t = denom > 1e-6 ? 1 / denom : 1;
+    return { x: cx + dx * t, y: cy + dy * t };
   }
 
   if (shape === 'diamond' && decisionStyle === 'diamond') {
@@ -824,6 +1296,24 @@ function shapeBoundaryPoint(
     const denom = Math.abs(dx) / hw + Math.abs(dy) / hh;
     const t = denom > 0 ? 1 / denom : 1;
     return { x: cx + dx * t, y: cy + dy * t };
+  }
+
+  if (shape === 'tri') {
+    const poly: Point[] = [
+      { x: cx, y: box.y },
+      { x: box.x + box.width, y: box.y + box.height },
+      { x: box.x, y: box.y + box.height },
+    ];
+    return rayPolygonIntersection({ x: cx, y: cy }, { x: dx, y: dy }, poly);
+  }
+
+  if (shape === 'flip-tri') {
+    const poly: Point[] = [
+      { x: box.x, y: box.y },
+      { x: box.x + box.width, y: box.y },
+      { x: cx, y: box.y + box.height },
+    ];
+    return rayPolygonIntersection({ x: cx, y: cy }, { x: dx, y: dy }, poly);
   }
 
   if (shape === 'hexagon') {
@@ -897,34 +1387,12 @@ function shapeBoundaryPoint(
     return rayPolygonIntersection({ x: cx, y: cy }, { x: dx, y: dy }, poly);
   }
 
-  // Default: bounding box intersection
   const hw = box.width / 2;
   const hh = box.height / 2;
   const tx = Math.abs(dx) > 1e-6 ? hw / Math.abs(dx) : Infinity;
   const ty = Math.abs(dy) > 1e-6 ? hh / Math.abs(dy) : Infinity;
   const t = Math.min(tx, ty);
   return { x: cx + dx * t, y: cy + dy * t };
-}
-
-function rayPolygonIntersection(origin: Point, dir: Point, poly: Point[]): Point {
-  let bestT = Infinity;
-  for (let i = 0; i < poly.length; i++) {
-    const a = poly[i]!;
-    const b = poly[(i + 1) % poly.length]!;
-    const ex = b.x - a.x;
-    const ey = b.y - a.y;
-    const denom = dir.x * ey - dir.y * ex;
-    if (Math.abs(denom) < 1e-9) continue;
-    const qpx = a.x - origin.x;
-    const qpy = a.y - origin.y;
-    const t = (qpx * ey - qpy * ex) / denom;
-    const u = (qpx * dir.y - qpy * dir.x) / denom;
-    if (t >= 0 && u >= -1e-6 && u <= 1 + 1e-6 && t < bestT) {
-      bestT = t;
-    }
-  }
-  if (!Number.isFinite(bestT)) return origin;
-  return { x: origin.x + dir.x * bestT, y: origin.y + dir.y * bestT };
 }
 
 function simplifyPolyline(pts: Point[]): Point[] {
@@ -988,7 +1456,6 @@ function segmentIntersectsRect(a: Point, b: Point, r: RectBox, pad = 2): boolean
   const segMinY = Math.min(a.y, b.y);
   const segMaxY = Math.max(a.y, b.y);
   if (segMaxX < minX || segMinX > maxX || segMaxY < minY || segMinY > maxY) return false;
-  // Orthogonal segment check is exact with AABB; for diagonal segments use Liang-Barsky.
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   let t0 = 0;
@@ -1022,23 +1489,80 @@ export function layoutFlowchart(
 ): LaidOutFlowchart {
   const decisionStyle: DecisionNodeStyle = options?.decisionStyle ?? 'card';
   const colorMode: NodeColorMode = options?.colorMode ?? 'role';
+  const autoWrap = parsed.config.markdownAutoWrap;
+
+  const subgraphMap = new Map<string, FlowSubgraph>(parsed.subgraphs.map((s) => [s.id, s]));
+  const nodeMap = new Map<string, FlowNode>(parsed.nodes.map((n) => [n.id, n]));
+
+  // Resolve collapsed subgraphs: any node/subgraph inside a collapsed ancestor redirects to the outermost collapsed ancestor.
+  function outermostCollapsedAncestor(id: string, isSg: boolean): string | null {
+    let cur: string | null = isSg ? id : (nodeMap.get(id)?.subgraphId ?? null);
+    let outermost: string | null = null;
+    while (cur) {
+      const sg = subgraphMap.get(cur);
+      if (!sg) break;
+      if (sg.collapsed) outermost = sg.id;
+      cur = sg.parentId;
+    }
+    return outermost;
+  }
+
+  function isHiddenByCollapse(id: string, isSg: boolean): boolean {
+    const collapsed = outermostCollapsedAncestor(id, isSg);
+    if (!collapsed) return false;
+    // The outermost collapsed subgraph itself stays visible as a compact closed box.
+    return !(isSg && collapsed === id);
+  }
+
+  const collapsedNodeCounts = new Map<string, number>();
+  for (const n of parsed.nodes) {
+    const col = outermostCollapsedAncestor(n.id, false);
+    if (col) {
+      collapsedNodeCounts.set(col, (collapsedNodeCounts.get(col) ?? 0) + 1);
+    }
+  }
+
+  const visibleNodes = parsed.nodes.filter((n) => !isHiddenByCollapse(n.id, false));
+  const visibleSubgraphs = parsed.subgraphs.filter((s) => !isHiddenByCollapse(s.id, true));
+
+  // Redirect edges that cross into/out of collapsed subgraphs and drop internal edges of collapsed subgraphs.
+  const activeEdges: FlowEdge[] = [];
+  for (const e of parsed.edges) {
+    const colFrom = outermostCollapsedAncestor(e.from, e.fromIsSubgraph);
+    const colTo = outermostCollapsedAncestor(e.to, e.toIsSubgraph);
+    const fromId = colFrom ?? e.from;
+    const fromIsSg = colFrom ? true : e.fromIsSubgraph;
+    const toId = colTo ?? e.to;
+    const toIsSg = colTo ? true : e.toIsSubgraph;
+    if (colFrom && colFrom === colTo) {
+      // Internal edge inside a collapsed subgraph is dropped.
+      continue;
+    }
+    if (fromId === e.from && fromIsSg === e.fromIsSubgraph && toId === e.to && toIsSg === e.toIsSubgraph) {
+      activeEdges.push(e);
+    } else {
+      activeEdges.push({
+        ...e,
+        from: fromId,
+        fromIsSubgraph: fromIsSg,
+        to: toId,
+        toIsSubgraph: toIsSg,
+      });
+    }
+  }
 
   const incomingFailEdges = new Set<string>();
-  for (const e of parsed.edges) {
+  for (const e of activeEdges) {
     if (e.endHead === 'cross') incomingFailEdges.add(e.to);
   }
 
   const nodeGeom = new Map<string, NodeGeometry>();
   const nodeTone = new Map<string, OrbitTone>();
-  for (const n of parsed.nodes) {
-    nodeGeom.set(n.id, computeNodeGeometry(n, decisionStyle));
+  for (const n of visibleNodes) {
+    nodeGeom.set(n.id, computeNodeGeometry(n, decisionStyle, autoWrap));
     nodeTone.set(n.id, resolveNodeTone(n, parsed, colorMode, incomingFailEdges));
   }
 
-  const subgraphMap = new Map<string, FlowSubgraph>(parsed.subgraphs.map((s) => [s.id, s]));
-  const nodeMap = new Map<string, FlowNode>(parsed.nodes.map((n) => [n.id, n]));
-
-  // Helper: map any entity id (node or subgraph) to its ancestor chain [self, parent, ..., root]
   function ownerChain(id: string, isSg: boolean): string[] {
     const chain: string[] = [id];
     let cur: string | null = isSg ? (subgraphMap.get(id)?.parentId ?? null) : (nodeMap.get(id)?.subgraphId ?? null);
@@ -1049,12 +1573,24 @@ export function layoutFlowchart(
     return chain;
   }
 
-  // Recursively lay out a container (`sgId === null` means the root chart).
   interface ContainerLayout {
     width: number;
     height: number;
     nodePos: Map<string, { x: number; y: number; rank: number }>;
-    sgRects: Map<string, { x: number; y: number; width: number; height: number; depth: number; titleLines: string[] }>;
+    sgRects: Map<
+      string,
+      {
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+        depth: number;
+        titleLines: string[];
+        titleFormattedLines: FormattedLine[];
+        collapsed: boolean;
+        collapsedCount: number;
+      }
+    >;
     waypoints: Map<number, Point[]>;
     backEdgeIds: Set<number>;
     direction: FlowchartDirection;
@@ -1065,33 +1601,54 @@ export function layoutFlowchart(
     const dir: FlowchartDirection = sg?.direction ?? inheritedDir;
 
     const childNodeIds = sg
-      ? sg.nodeIds
-      : parsed.nodes.filter((n) => n.subgraphId === null).map((n) => n.id);
+      ? sg.nodeIds.filter((nid) => !isHiddenByCollapse(nid, false))
+      : visibleNodes.filter((n) => n.subgraphId === null).map((n) => n.id);
     const childSgIds = sg
-      ? sg.childSubgraphIds
-      : parsed.subgraphs.filter((s) => s.parentId === null).map((s) => s.id);
+      ? sg.childSubgraphIds.filter((cid) => !isHiddenByCollapse(cid, true))
+      : visibleSubgraphs.filter((s) => s.parentId === null).map((s) => s.id);
 
-    // Lay out child subgraphs bottom-up first.
     const childSgLayouts = new Map<string, ContainerLayout>();
-    const childSgTitles = new Map<string, string[]>();
+    const childSgTitles = new Map<string, { lines: string[]; formattedLines: FormattedLine[] }>();
     const childSgHeaderH = new Map<string, number>();
 
     for (const csgId of childSgIds) {
       const csg = subgraphMap.get(csgId)!;
+      if (csg.collapsed) {
+        const displayTitle = csg.title || csg.id;
+        const styled = wrapStyledText(displayTitle, csg.titleIsMarkdown, 210, 13, true, autoWrap);
+        const count = collapsedNodeCounts.get(csgId) ?? 0;
+        const badgeText = count > 0 ? `+ ${count}` : '+';
+        const badgeW = measureTextWidth(badgeText, 10, true) + 18;
+        const boxW = Math.max(136, Math.ceil(styled.textWidth + badgeW + 44));
+        const boxH = Math.max(50, Math.ceil(Math.max(1, styled.lines.length) * NODE_LINE_H + 28));
+        childSgLayouts.set(csgId, {
+          width: boxW,
+          height: boxH,
+          nodePos: new Map(),
+          sgRects: new Map(),
+          waypoints: new Map(),
+          backEdgeIds: new Set(),
+          direction: dir,
+        });
+        childSgTitles.set(csgId, { lines: styled.lines, formattedLines: styled.formattedLines });
+        childSgHeaderH.set(csgId, boxH);
+        continue;
+      }
+
       const subLayout = layoutContainer(csgId, depth + 1, dir);
-      const titleLines = csg.title ? wrapText(csg.title, Math.max(160, subLayout.width + SG_PAD_X * 2 - 24), 11, true) : [];
-      const titleW = titleLines.length
-        ? Math.max(...titleLines.map((l) => measureTextWidth(l, 11, true))) + 28
-        : 0;
-      const headerH = titleLines.length ? Math.max(SG_HEADER_H, titleLines.length * 15 + 16) : 16;
+      const maxTitleW = Math.max(160, subLayout.width + SG_PAD_X * 2 - 24);
+      const styledTitle = csg.title
+        ? wrapStyledText(csg.title, csg.titleIsMarkdown, maxTitleW, 11, true, autoWrap)
+        : { lines: [], formattedLines: [], textWidth: 0 };
+      const titleW = styledTitle.lines.length ? styledTitle.textWidth + 28 : 0;
+      const headerH = styledTitle.lines.length ? Math.max(SG_HEADER_H, styledTitle.lines.length * 15 + 16) : 16;
       const boxW = Math.max(120, subLayout.width + SG_PAD_X * 2, titleW);
       const boxH = Math.max(64, subLayout.height + headerH + SG_PAD_BOTTOM);
       childSgLayouts.set(csgId, { ...subLayout, width: boxW, height: boxH });
-      childSgTitles.set(csgId, titleLines);
+      childSgTitles.set(csgId, { lines: styledTitle.lines, formattedLines: styledTitle.formattedLines });
       childSgHeaderH.set(csgId, headerH);
     }
 
-    // Build DAG items at this container level.
     const memberSet = new Set<string>([...childNodeIds, ...childSgIds]);
     const dagItems: DagItem[] = [];
     for (const nid of childNodeIds) {
@@ -1105,8 +1662,6 @@ export function layoutFlowchart(
       dagItems.push({ id: csgId, width: lay.width, height: lay.height, order: csg.order + 0.5, isDummy: false });
     }
 
-    // Project every edge whose both endpoints live inside this container (possibly inside different child subgraphs)
-    // onto the direct children of this container.
     function directChildFor(id: string, isSg: boolean): string | null {
       const chain = ownerChain(id, isSg);
       for (const candidate of chain) {
@@ -1118,12 +1673,11 @@ export function layoutFlowchart(
     const dagEdges: DagEdge[] = [];
     const directEdgeMap = new Set<number>();
 
-    for (const e of parsed.edges) {
+    for (const e of activeEdges) {
       const u = directChildFor(e.from, e.fromIsSubgraph);
       const v = directChildFor(e.to, e.toIsSubgraph);
       if (!u || !v || u === v) continue;
-      // Only direct edges (not already handled inside a single child subgraph) reach here because u !== v!
-      const lbl = e.label ? measureEdgeLabel(e.label) : null;
+      const lbl = measureEdgeLabel(e.label, e.isMarkdown, e.step, autoWrap);
       dagEdges.push({
         id: e.index,
         from: u,
@@ -1142,7 +1696,17 @@ export function layoutFlowchart(
     const nodePos = new Map<string, { x: number; y: number; rank: number }>();
     const sgRects = new Map<
       string,
-      { x: number; y: number; width: number; height: number; depth: number; titleLines: string[] }
+      {
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+        depth: number;
+        titleLines: string[];
+        titleFormattedLines: FormattedLine[];
+        collapsed: boolean;
+        collapsedCount: number;
+      }
     >();
     const waypoints = new Map<number, Point[]>();
     const backEdgeIds = new Set<number>(dag.backEdgeIds);
@@ -1159,12 +1723,26 @@ export function layoutFlowchart(
     }
 
     for (const csgId of childSgIds) {
+      const csg = subgraphMap.get(csgId)!;
       const p = dag.positions.get(csgId)!;
       const lay = childSgLayouts.get(csgId)!;
       const headerH = childSgHeaderH.get(csgId)!;
-      const titleLines = childSgTitles.get(csgId)!;
+      const titleInfo = childSgTitles.get(csgId)!;
 
-      // Center inner content horizontally if title stretched box wider than content
+      sgRects.set(csgId, {
+        x: p.x,
+        y: p.y,
+        width: lay.width,
+        height: lay.height,
+        depth: depth + 1,
+        titleLines: titleInfo.lines,
+        titleFormattedLines: titleInfo.formattedLines,
+        collapsed: csg.collapsed,
+        collapsedCount: collapsedNodeCounts.get(csgId) ?? 0,
+      });
+
+      if (csg.collapsed) continue;
+
       const innerContentW = lay.width - SG_PAD_X * 2;
       let maxInnerX = 0;
       for (const [nid, np] of lay.nodePos) {
@@ -1178,26 +1756,14 @@ export function layoutFlowchart(
       const ox = p.x + SG_PAD_X + extraX;
       const oy = p.y + headerH;
 
-      sgRects.set(csgId, {
-        x: p.x,
-        y: p.y,
-        width: lay.width,
-        height: lay.height,
-        depth: depth + 1,
-        titleLines,
-      });
-
       for (const [nid, np] of lay.nodePos) {
         nodePos.set(nid, { x: np.x + ox, y: np.y + oy, rank: np.rank });
       }
       for (const [subSgId, sr] of lay.sgRects) {
         sgRects.set(subSgId, {
+          ...sr,
           x: sr.x + ox,
           y: sr.y + oy,
-          width: sr.width,
-          height: sr.height,
-          depth: sr.depth,
-          titleLines: sr.titleLines,
         });
       }
       for (const [eid, pts] of lay.waypoints) {
@@ -1224,9 +1790,17 @@ export function layoutFlowchart(
 
   const rootLayout = layoutContainer(null, 0, parsed.direction);
 
-  const layoutNodes: LayoutNode[] = parsed.nodes.map((node) => {
+  const layoutNodes: LayoutNode[] = visibleNodes.map((node) => {
     const pos = rootLayout.nodePos.get(node.id) ?? { x: 0, y: 0, rank: 0 };
     const geom = nodeGeom.get(node.id)!;
+    const textBox: RectBox | null = geom.textRelBox
+      ? {
+          x: pos.x + geom.textRelBox.x,
+          y: pos.y + geom.textRelBox.y,
+          width: geom.textRelBox.width,
+          height: geom.textRelBox.height,
+        }
+      : null;
     return {
       node,
       x: pos.x,
@@ -1234,6 +1808,8 @@ export function layoutFlowchart(
       width: geom.width,
       height: geom.height,
       lines: geom.lines,
+      formattedLines: geom.formattedLines,
+      textBox,
       tone: nodeTone.get(node.id)!,
       decisionKind: geom.decisionKind,
       rank: pos.rank,
@@ -1242,7 +1818,7 @@ export function layoutFlowchart(
 
   const layoutNodeMap = new Map<string, LayoutNode>(layoutNodes.map((ln) => [ln.node.id, ln]));
 
-  const layoutSubgraphs: LayoutSubgraph[] = parsed.subgraphs.map((sg) => {
+  const layoutSubgraphs: LayoutSubgraph[] = visibleSubgraphs.map((sg) => {
     const r = rootLayout.sgRects.get(sg.id) ?? {
       x: 0,
       y: 0,
@@ -1250,6 +1826,9 @@ export function layoutFlowchart(
       height: 64,
       depth: 1,
       titleLines: sg.title ? [sg.title] : [],
+      titleFormattedLines: sg.title ? [[{ text: sg.title, bold: true, italic: false }]] : [],
+      collapsed: sg.collapsed,
+      collapsedCount: collapsedNodeCounts.get(sg.id) ?? 0,
     };
     return {
       subgraph: sg,
@@ -1259,15 +1838,17 @@ export function layoutFlowchart(
       height: r.height,
       depth: r.depth,
       titleLines: r.titleLines,
+      titleFormattedLines: r.titleFormattedLines,
+      collapsed: r.collapsed,
+      collapsedCount: r.collapsedCount,
     };
   });
-  // Sort subgraphs outer-to-inner for paint order
   layoutSubgraphs.sort((a, b) => a.depth - b.depth || a.subgraph.order - b.subgraph.order);
   const layoutSgMap = new Map<string, LayoutSubgraph>(layoutSubgraphs.map((ls) => [ls.subgraph.id, ls]));
 
   // Group parallel edges between the same unordered endpoint pair
   const pairGroups = new Map<string, FlowEdge[]>();
-  for (const e of parsed.edges) {
+  for (const e of activeEdges) {
     if (e.from === e.to && e.fromIsSubgraph === e.toIsSubgraph) continue;
     const ka = `${e.fromIsSubgraph ? 'sg:' : 'n:'}${e.from}`;
     const kb = `${e.toIsSubgraph ? 'sg:' : 'n:'}${e.to}`;
@@ -1289,7 +1870,6 @@ export function layoutFlowchart(
     });
   }
 
-  // Helper to fetch endpoint box & shape
   function getEndpoint(id: string, isSg: boolean): { box: RectBox; shape: FlowNode['shape'] | 'subgraph'; dir: FlowchartDirection } | null {
     if (isSg) {
       const ls = layoutSgMap.get(id);
@@ -1319,7 +1899,6 @@ export function layoutFlowchart(
     };
   }
 
-  // Effective flow direction between two endpoints: use the lowest common ancestor container's direction.
   function effectiveDir(e: FlowEdge): FlowchartDirection {
     const fromAncestors = ownerChain(e.from, e.fromIsSubgraph).slice(1);
     const toAncestorSet = new Set(ownerChain(e.to, e.toIsSubgraph).slice(1));
@@ -1338,10 +1917,9 @@ export function layoutFlowchart(
     return parsed.direction;
   }
 
-  // Pre-compute port distribution for edges leaving or entering rectangular faces
   const outPortSlots = new Map<string, FlowEdge[]>();
   const inPortSlots = new Map<string, FlowEdge[]>();
-  for (const e of parsed.edges) {
+  for (const e of activeEdges) {
     if (e.from === e.to && e.fromIsSubgraph === e.toIsSubgraph) continue;
     if (rootLayout.backEdgeIds.has(e.index)) continue;
     const fKey = `${e.fromIsSubgraph ? 'sg:' : 'n:'}${e.from}`;
@@ -1366,18 +1944,28 @@ export function layoutFlowchart(
     return sorted.length > 1 ? (idx - mid) / Math.max(1, sorted.length - 1) : 0;
   }
 
-  // Track back-edge channels so multiple back-edges never overlap
   let backChannelIdx = 0;
   const selfLoopCount = new Map<string, number>();
 
-  const allNodeBoxes = layoutNodes.map((ln) => ({
-    id: ln.node.id,
-    box: { x: ln.x, y: ln.y, width: ln.width, height: ln.height },
-  }));
+  // Obstacles include all visible nodes AND all collapsed subgraphs (which act like closed node boxes).
+  const allObstacleBoxes: Array<{ id: string; isSg: boolean; box: RectBox }> = [
+    ...layoutNodes.map((ln) => ({
+      id: ln.node.id,
+      isSg: false,
+      box: { x: ln.x, y: ln.y, width: ln.width, height: ln.height },
+    })),
+    ...layoutSubgraphs
+      .filter((ls) => ls.collapsed)
+      .map((ls) => ({
+        id: ls.subgraph.id,
+        isSg: true,
+        box: { x: ls.x, y: ls.y, width: ls.width, height: ls.height },
+      })),
+  ];
 
   const routedEdges: LayoutEdge[] = [];
 
-  for (const e of parsed.edges) {
+  for (const e of activeEdges) {
     const src = getEndpoint(e.from, e.fromIsSubgraph);
     const dst = getEndpoint(e.to, e.toIsSubgraph);
     if (!src || !dst) continue;
@@ -1385,15 +1973,15 @@ export function layoutFlowchart(
     const dir = effectiveDir(e);
     const isHoriz = dir === 'LR' || dir === 'RL';
     const isRev = dir === 'BT' || dir === 'RL';
-    const edgeTone = resolveEdgeTone(e, colorMode);
+    const edgeTone = resolveEdgeTone(e, parsed, colorMode);
     const isSelfLoop = e.from === e.to && e.fromIsSubgraph === e.toIsSubgraph;
     const isBack = !isSelfLoop && rootLayout.backEdgeIds.has(e.index);
     const pOff = parallelOffsetMap.get(e.index) ?? 0;
 
     let points: Point[] = [];
 
-    const obstacles = allNodeBoxes.filter(
-      (nb) => nb.id !== e.from && nb.id !== e.to
+    const obstacles = allObstacleBoxes.filter(
+      (nb) => !(nb.id === e.from && nb.isSg === e.fromIsSubgraph) && !(nb.id === e.to && nb.isSg === e.toIsSubgraph)
     );
     const polylineHitsObstacle = (pts: Point[]): boolean => {
       for (let i = 0; i < pts.length - 1; i++) {
@@ -1426,11 +2014,9 @@ export function layoutFlowchart(
           { x: x2, y: b.y - reach },
           { x: x2, y: b.y },
         ];
-        if (!polylineHitsObstacle(bottomLoop)) {
-          points = bottomLoop;
-        } else if (!polylineHitsObstacle(topLoop)) {
-          points = topLoop;
-        } else {
+        if (!polylineHitsObstacle(bottomLoop)) points = bottomLoop;
+        else if (!polylineHitsObstacle(topLoop)) points = topLoop;
+        else {
           const tight = Math.min(20, reach);
           points = [
             { x: x1, y: b.y + b.height },
@@ -1454,11 +2040,9 @@ export function layoutFlowchart(
           { x: b.x - reach, y: y2 },
           { x: b.x, y: y2 },
         ];
-        if (!polylineHitsObstacle(rightLoop)) {
-          points = rightLoop;
-        } else if (!polylineHitsObstacle(leftLoop)) {
-          points = leftLoop;
-        } else {
+        if (!polylineHitsObstacle(rightLoop)) points = rightLoop;
+        else if (!polylineHitsObstacle(leftLoop)) points = leftLoop;
+        else {
           const tight = Math.min(22, reach);
           points = [
             { x: b.x + b.width, y: y1 },
@@ -1469,7 +2053,6 @@ export function layoutFlowchart(
         }
       }
     } else if (isBack) {
-      // Route back-edges cleanly outside the outer perimeter of all spanned nodes
       const channel = backChannelIdx++;
       const sb = src.box;
       const db = dst.box;
@@ -1484,7 +2067,7 @@ export function layoutFlowchart(
         const spanMaxX = Math.max(sb.x + sb.width, db.x + db.width) + 10;
         let minY = Math.min(sb.y, db.y);
         let maxY = Math.max(sb.y + sb.height, db.y + db.height);
-        for (const nb of allNodeBoxes) {
+        for (const nb of allObstacleBoxes) {
           if (nb.box.x + nb.box.width >= spanMinX && nb.box.x <= spanMaxX) {
             minY = Math.min(minY, nb.box.y);
             maxY = Math.max(maxY, nb.box.y + nb.box.height);
@@ -1499,12 +2082,9 @@ export function layoutFlowchart(
         };
         const botDirect = makeDirect(botLaneY);
         const topDirect = makeDirect(topLaneY);
-        if (!polylineHitsObstacle(botDirect)) {
-          points = botDirect;
-        } else if (!polylineHitsObstacle(topDirect)) {
-          points = topDirect;
-        } else {
-          // Step into inter-rank gutters before heading to the perimeter lane so sibling nodes are never crossed.
+        if (!polylineHitsObstacle(botDirect)) points = botDirect;
+        else if (!polylineHitsObstacle(topDirect)) points = topDirect;
+        else {
           const sx = isRev ? sb.x : sb.x + sb.width;
           const dx = isRev ? db.x + db.width : db.x;
           const sGutter = sx + sign * 18;
@@ -1523,7 +2103,7 @@ export function layoutFlowchart(
         const spanMaxY = Math.max(sb.y + sb.height, db.y + db.height) + 10;
         let minX = Math.min(sb.x, db.x);
         let maxX = Math.max(sb.x + sb.width, db.x + db.width);
-        for (const nb of allNodeBoxes) {
+        for (const nb of allObstacleBoxes) {
           if (nb.box.y + nb.box.height >= spanMinY && nb.box.y <= spanMaxY) {
             minX = Math.min(minX, nb.box.x);
             maxX = Math.max(maxX, nb.box.x + nb.box.width);
@@ -1538,12 +2118,9 @@ export function layoutFlowchart(
         };
         const rightDirect = makeDirect(rightLaneX);
         const leftDirect = makeDirect(leftLaneX);
-        if (!polylineHitsObstacle(rightDirect)) {
-          points = rightDirect;
-        } else if (!polylineHitsObstacle(leftDirect)) {
-          points = leftDirect;
-        } else {
-          // Step into inter-rank gutters before heading to the perimeter lane so sibling nodes are never crossed.
+        if (!polylineHitsObstacle(rightDirect)) points = rightDirect;
+        else if (!polylineHitsObstacle(leftDirect)) points = leftDirect;
+        else {
           const sy = isRev ? sb.y : sb.y + sb.height;
           const dy = isRev ? db.y + db.height : db.y;
           const sGutter = sy + sign * 18;
@@ -1573,42 +2150,37 @@ export function layoutFlowchart(
       const outFrac = portFraction(outPortSlots.get(fKey), e, true, isHoriz);
       const inFrac = portFraction(inPortSlots.get(tKey), e, false, isHoriz);
 
-      // Compute start & end anchor points
       let startPt: Point;
       let endPt: Point;
       const sign = isRev ? -1 : 1;
 
+      const usesPolygonBoundary = (s: FlowNode['shape'] | 'subgraph'): boolean =>
+        s === 'circle' ||
+        s === 'double-circle' ||
+        s === 'ellipse' ||
+        s === 'hexagon' ||
+        s === 'tri' ||
+        s === 'flip-tri' ||
+        s === 'parallelogram' ||
+        s === 'parallelogram-alt' ||
+        s === 'trapezoid' ||
+        s === 'trapezoid-alt' ||
+        s === 'asymmetric';
+
       if (src.shape === 'diamond' && decisionStyle === 'diamond') {
         if (!isHoriz) {
-          if (firstTarget.x < scx - sb.width * 0.22) {
-            startPt = { x: sb.x, y: scy };
-          } else if (firstTarget.x > scx + sb.width * 0.22) {
-            startPt = { x: sb.x + sb.width, y: scy };
-          } else {
-            startPt = { x: scx, y: isRev ? sb.y : sb.y + sb.height };
-          }
+          if (firstTarget.x < scx - sb.width * 0.22) startPt = { x: sb.x, y: scy };
+          else if (firstTarget.x > scx + sb.width * 0.22) startPt = { x: sb.x + sb.width, y: scy };
+          else startPt = { x: scx, y: isRev ? sb.y : sb.y + sb.height };
         } else {
-          if (firstTarget.y < scy - sb.height * 0.22) {
-            startPt = { x: scx, y: sb.y };
-          } else if (firstTarget.y > scy + sb.height * 0.22) {
-            startPt = { x: scx, y: sb.y + sb.height };
-          } else {
-            startPt = { x: isRev ? sb.x : sb.x + sb.width, y: scy };
-          }
+          if (firstTarget.y < scy - sb.height * 0.22) startPt = { x: scx, y: sb.y };
+          else if (firstTarget.y > scy + sb.height * 0.22) startPt = { x: scx, y: sb.y + sb.height };
+          else startPt = { x: isRev ? sb.x : sb.x + sb.width, y: scy };
         }
-      } else if (
-        src.shape === 'circle' ||
-        src.shape === 'double-circle' ||
-        src.shape === 'hexagon' ||
-        src.shape === 'parallelogram' ||
-        src.shape === 'parallelogram-alt' ||
-        src.shape === 'trapezoid' ||
-        src.shape === 'trapezoid-alt' ||
-        src.shape === 'asymmetric'
-      ) {
+      } else if (usesPolygonBoundary(src.shape)) {
         const aim = isHoriz
-          ? { x: scx + sign * 80, y: scy + outFrac * sb.height * 0.45 + pOff * 16 }
-          : { x: scx + outFrac * sb.width * 0.45 + pOff * 16, y: scy + sign * 80 };
+          ? { x: scx + sign * 80, y: scy + outFrac * sb.height * 0.42 + pOff * 14 }
+          : { x: scx + outFrac * sb.width * 0.42 + pOff * 14, y: scy + sign * 80 };
         startPt = shapeBoundaryPoint(sb, src.shape, decisionStyle, aim);
       } else {
         if (isHoriz) {
@@ -1627,24 +2199,12 @@ export function layoutFlowchart(
       }
 
       if (dst.shape === 'diamond' && decisionStyle === 'diamond') {
-        if (!isHoriz) {
-          endPt = { x: dcx, y: isRev ? db.y + db.height : db.y };
-        } else {
-          endPt = { x: isRev ? db.x + db.width : db.x, y: dcy };
-        }
-      } else if (
-        dst.shape === 'circle' ||
-        dst.shape === 'double-circle' ||
-        dst.shape === 'hexagon' ||
-        dst.shape === 'parallelogram' ||
-        dst.shape === 'parallelogram-alt' ||
-        dst.shape === 'trapezoid' ||
-        dst.shape === 'trapezoid-alt' ||
-        dst.shape === 'asymmetric'
-      ) {
+        if (!isHoriz) endPt = { x: dcx, y: isRev ? db.y + db.height : db.y };
+        else endPt = { x: isRev ? db.x + db.width : db.x, y: dcy };
+      } else if (usesPolygonBoundary(dst.shape)) {
         const aim = isHoriz
-          ? { x: dcx - sign * 80, y: dcy + inFrac * db.height * 0.45 + pOff * 16 }
-          : { x: dcx + inFrac * db.width * 0.45 + pOff * 16, y: dcy - sign * 80 };
+          ? { x: dcx - sign * 80, y: dcy + inFrac * db.height * 0.42 + pOff * 14 }
+          : { x: dcx + inFrac * db.width * 0.42 + pOff * 14, y: dcy - sign * 80 };
         endPt = shapeBoundaryPoint(db, dst.shape, decisionStyle, aim);
       } else {
         if (isHoriz) {
@@ -1662,7 +2222,6 @@ export function layoutFlowchart(
         }
       }
 
-      // Build orthogonal polyline through waypoints (or clean elbow for direct edges)
       const pShift = pOff * 28;
       if (wps.length > 0) {
         const corridor: Point[] = [startPt];
@@ -1676,9 +2235,7 @@ export function layoutFlowchart(
             corridor.push({ x: startPt.x, y: bendY });
             corridor.push({ x: firstWp.x + pShift, y: bendY });
           }
-          for (const wp of wps) {
-            corridor.push({ x: wp.x + pShift, y: wp.y });
-          }
+          for (const wp of wps) corridor.push({ x: wp.x + pShift, y: wp.y });
           const lastWp = wps.at(-1)!;
           const endBendY = endPt.y - sign * 18;
           corridor.push({ x: lastWp.x + pShift, y: endBendY });
@@ -1692,9 +2249,7 @@ export function layoutFlowchart(
             corridor.push({ x: bendX, y: startPt.y });
             corridor.push({ x: bendX, y: firstWp.y + pShift });
           }
-          for (const wp of wps) {
-            corridor.push({ x: wp.x, y: wp.y + pShift });
-          }
+          for (const wp of wps) corridor.push({ x: wp.x, y: wp.y + pShift });
           const lastWp = wps.at(-1)!;
           const endBendX = endPt.x - sign * 18;
           corridor.push({ x: endBendX, y: lastWp.y + pShift });
@@ -1703,7 +2258,6 @@ export function layoutFlowchart(
         corridor.push(endPt);
         points = simplifyPolyline(corridor);
       } else {
-        // Direct edge (adjacent ranks or cross-subgraph)
         if (!isHoriz) {
           const exitedSide = Math.abs(startPt.y - scy) < 1 && Math.abs(startPt.x - scx) > 4;
           const forwardOk = isRev ? endPt.y < startPt.y - 6 : endPt.y > startPt.y + 6;
@@ -1714,28 +2268,14 @@ export function layoutFlowchart(
           } else if (forwardOk) {
             const midY = (startPt.y + endPt.y) / 2 + pOff * 8;
             if (Math.abs(pOff) > 0 && Math.abs(startPt.x - endPt.x) < 36) {
-              // Parallel edges between vertically aligned nodes bow horizontally
               const bowX = (startPt.x + endPt.x) / 2 + pOff * 54;
               const y1 = startPt.y + sign * 16;
               const y2 = endPt.y - sign * 16;
-              points = simplifyPolyline([
-                startPt,
-                { x: startPt.x, y: y1 },
-                { x: bowX, y: y1 },
-                { x: bowX, y: y2 },
-                { x: endPt.x, y: y2 },
-                endPt,
-              ]);
+              points = simplifyPolyline([startPt, { x: startPt.x, y: y1 }, { x: bowX, y: y1 }, { x: bowX, y: y2 }, { x: endPt.x, y: y2 }, endPt]);
             } else {
-              points = simplifyPolyline([
-                startPt,
-                { x: startPt.x, y: midY },
-                { x: endPt.x, y: midY },
-                endPt,
-              ]);
+              points = simplifyPolyline([startPt, { x: startPt.x, y: midY }, { x: endPt.x, y: midY }, endPt]);
             }
           } else {
-            // Non-forward direct edge (e.g. same-rank cross-subgraph edge)
             const laneX =
               startPt.x < endPt.x
                 ? Math.max(sb.x + sb.width, db.x + db.width) + 28
@@ -1757,21 +2297,9 @@ export function layoutFlowchart(
               const bowY = (startPt.y + endPt.y) / 2 + pOff * 42;
               const x1 = startPt.x + sign * 16;
               const x2 = endPt.x - sign * 16;
-              points = simplifyPolyline([
-                startPt,
-                { x: x1, y: startPt.y },
-                { x: x1, y: bowY },
-                { x: x2, y: bowY },
-                { x: x2, y: endPt.y },
-                endPt,
-              ]);
+              points = simplifyPolyline([startPt, { x: x1, y: startPt.y }, { x: x1, y: bowY }, { x: x2, y: bowY }, { x: x2, y: endPt.y }, endPt]);
             } else {
-              points = simplifyPolyline([
-                startPt,
-                { x: midX, y: startPt.y },
-                { x: midX, y: endPt.y },
-                endPt,
-              ]);
+              points = simplifyPolyline([startPt, { x: midX, y: startPt.y }, { x: midX, y: endPt.y }, endPt]);
             }
           } else {
             const laneY = Math.max(sb.y + sb.height, db.y + db.height) + 28;
@@ -1782,13 +2310,10 @@ export function layoutFlowchart(
         }
       }
 
-      // Check if any intermediate segment passes through an unrelated node (e.g. cross-subgraph edges)
-      const hitsObstacle = polylineHitsObstacle(points);
-      if (hitsObstacle && points.length >= 2) {
+      if (polylineHitsObstacle(points) && points.length >= 2) {
         const sPt = points[0]!;
         const ePt = points.at(-1)!;
         if (!isHoriz) {
-          // Detour around outer left or right of blocking nodes
           const minY = Math.min(sPt.y, ePt.y);
           const maxY = Math.max(sPt.y, ePt.y);
           let minObsX = Infinity;
@@ -1806,14 +2331,7 @@ export function layoutFlowchart(
             const detourX = Math.abs(avgX - leftDetour) < Math.abs(avgX - rightDetour) ? leftDetour : rightDetour;
             const y1 = sPt.y + sign * 16;
             const y2 = ePt.y - sign * 16;
-            points = simplifyPolyline([
-              sPt,
-              { x: sPt.x, y: y1 },
-              { x: detourX, y: y1 },
-              { x: detourX, y: y2 },
-              { x: ePt.x, y: y2 },
-              ePt,
-            ]);
+            points = simplifyPolyline([sPt, { x: sPt.x, y: y1 }, { x: detourX, y: y1 }, { x: detourX, y: y2 }, { x: ePt.x, y: y2 }, ePt]);
           }
         } else {
           const minX = Math.min(sPt.x, ePt.x);
@@ -1833,14 +2351,7 @@ export function layoutFlowchart(
             const detourY = Math.abs(avgY - topDetour) < Math.abs(avgY - botDetour) ? topDetour : botDetour;
             const x1 = sPt.x + sign * 16;
             const x2 = ePt.x - sign * 16;
-            points = simplifyPolyline([
-              sPt,
-              { x: x1, y: sPt.y },
-              { x: x1, y: detourY },
-              { x: x2, y: detourY },
-              { x: x2, y: ePt.y },
-              ePt,
-            ]);
+            points = simplifyPolyline([sPt, { x: x1, y: sPt.y }, { x: x1, y: detourY }, { x: x2, y: detourY }, { x: x2, y: ePt.y }, ePt]);
           }
         }
       }
@@ -1854,25 +2365,29 @@ export function layoutFlowchart(
       parallelOffset: pOff,
       label: null,
       tone: edgeTone,
+      routing: e.curve ?? parsed.config.curve ?? null,
     });
   }
 
-  // Place edge labels with explicit collision avoidance against all nodes, subgraph titles, and other labels.
+  // Place edge labels (and step-only badges) with collision avoidance.
   const occupied: RectBox[] = [];
   for (const ln of layoutNodes) {
     occupied.push({ x: ln.x, y: ln.y, width: ln.width, height: ln.height });
   }
   for (const ls of layoutSubgraphs) {
-    if (ls.titleLines.length > 0) {
+    if (ls.collapsed) {
+      occupied.push({ x: ls.x, y: ls.y, width: ls.width, height: ls.height });
+    } else if (ls.titleLines.length > 0) {
       const tw = Math.max(...ls.titleLines.map((l) => measureTextWidth(l, 11, true))) + 24;
       occupied.push({ x: ls.x + 8, y: ls.y + 4, width: tw, height: ls.titleLines.length * 15 + 10 });
     }
   }
 
   for (const re of routedEdges) {
-    if (!re.edge.label || re.edge.lineStyle === 'invisible' || re.points.length < 2) continue;
-    const measured = measureEdgeLabel(re.edge.label);
-    const { width: lw, height: lh, lines } = measured;
+    if (re.edge.lineStyle === 'invisible' || re.points.length < 2) continue;
+    const measured = measureEdgeLabel(re.edge.label, re.edge.isMarkdown, re.edge.step, autoWrap);
+    if (!measured) continue;
+    const { width: lw, height: lh, lines, formattedLines, step } = measured;
 
     const candidates: Point[] = [];
     if (re.isSelfLoop && re.points.length >= 4) {
@@ -1890,18 +2405,13 @@ export function layoutFlowchart(
       const p1 = re.points[1]!;
       const p2 = re.points[2]!;
       for (const f of [0.5, 0.35, 0.65, 0.25, 0.75]) {
-        candidates.push({
-          x: p1.x + (p2.x - p1.x) * f,
-          y: p1.y + (p2.y - p1.y) * f,
-        });
+        candidates.push({ x: p1.x + (p2.x - p1.x) * f, y: p1.y + (p2.y - p1.y) * f });
       }
     } else {
       const fracs = [0.5, 0.42, 0.58, 0.33, 0.67, 0.25, 0.75, 0.18, 0.82];
       for (const f of fracs) {
-        const sample = pointAtFraction(re.points, f);
-        candidates.push(sample.point);
+        candidates.push(pointAtFraction(re.points, f).point);
       }
-      // Also try perpendicular nudges around midpoint
       const mid = pointAtFraction(re.points, 0.5);
       const nx = -mid.tangent.y;
       const ny = mid.tangent.x;
@@ -1915,14 +2425,7 @@ export function layoutFlowchart(
 
     for (const c of candidates) {
       const rect: RectBox = { x: c.x - lw / 2, y: c.y - lh / 2, width: lw, height: lh };
-      let collides = false;
-      for (const occ of occupied) {
-        if (rectsOverlap(rect, occ, 6)) {
-          collides = true;
-          break;
-        }
-      }
-      if (!collides) {
+      if (!occupied.some((occ) => rectsOverlap(rect, occ, 6))) {
         chosen = c;
         placed = true;
         break;
@@ -1930,9 +2433,8 @@ export function layoutFlowchart(
     }
 
     if (!placed) {
-      // Spiral search outward around the midpoint until clear
       const base = candidates[0]!;
-      outer: for (let r = 14; r <= 140; r += 12) {
+      outer: for (let r = 14; r <= 160; r += 12) {
         const offsets: ReadonlyArray<readonly [number, number]> = [
           [0, -r],
           [0, r],
@@ -1944,12 +2446,7 @@ export function layoutFlowchart(
           [-r, r],
         ];
         for (const [dx, dy] of offsets) {
-          const rect: RectBox = {
-            x: base.x + dx - lw / 2,
-            y: base.y + dy - lh / 2,
-            width: lw,
-            height: lh,
-          };
+          const rect: RectBox = { x: base.x + dx - lw / 2, y: base.y + dy - lh / 2, width: lw, height: lh };
           if (!occupied.some((occ) => rectsOverlap(rect, occ, 5))) {
             chosen = { x: base.x + dx, y: base.y + dy };
             break outer;
@@ -1958,11 +2455,11 @@ export function layoutFlowchart(
       }
     }
 
-    re.label = { x: chosen.x, y: chosen.y, width: lw, height: lh, lines };
+    re.label = { x: chosen.x, y: chosen.y, width: lw, height: lh, lines, formattedLines, step };
     occupied.push({ x: chosen.x - lw / 2, y: chosen.y - lh / 2, width: lw, height: lh });
   }
 
-  // Final global bounding box normalization (includes every node, subgraph, edge point, and edge label!)
+  // Final global bounding box normalization (plus optional front-matter title above the chart)
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -1997,12 +2494,23 @@ export function layoutFlowchart(
     maxY = 100;
   }
 
-  const shiftX = CANVAS_PAD - minX;
-  const shiftY = CANVAS_PAD - minY;
+  const contentW = maxX - minX;
+  const titleLines = parsed.title ? wrapText(parsed.title, Math.max(320, contentW), 15, true) : [];
+  const titleW = titleLines.length ? Math.max(...titleLines.map((l) => measureTextWidth(l, 15, true))) : 0;
+  const titleBlockH = titleLines.length ? titleLines.length * TITLE_LINE_H + 16 : 0;
+
+  const finalInnerW = Math.max(contentW, titleW);
+  const centerExtraX = (finalInnerW - contentW) / 2;
+  const shiftX = CANVAS_PAD - minX + centerExtraX;
+  const shiftY = CANVAS_PAD + titleBlockH - minY;
 
   for (const ln of layoutNodes) {
     ln.x += shiftX;
     ln.y += shiftY;
+    if (ln.textBox) {
+      ln.textBox.x += shiftX;
+      ln.textBox.y += shiftY;
+    }
   }
   for (const ls of layoutSubgraphs) {
     ls.x += shiftX;
@@ -2019,11 +2527,15 @@ export function layoutFlowchart(
     }
   }
 
-  const totalWidth = Math.ceil(maxX - minX + CANVAS_PAD * 2);
-  const totalHeight = Math.ceil(maxY - minY + CANVAS_PAD * 2);
+  const totalWidth = Math.ceil(finalInnerW + CANVAS_PAD * 2);
+  const totalHeight = Math.ceil(maxY - minY + titleBlockH + CANVAS_PAD * 2);
 
   return {
     direction: parsed.direction,
+    title: parsed.title,
+    titleLines,
+    titleY: CANVAS_PAD + 14,
+    configCurve: parsed.config.curve,
     width: totalWidth,
     height: totalHeight,
     nodes: layoutNodes,

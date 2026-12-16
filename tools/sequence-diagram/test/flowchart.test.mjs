@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { parseFlowchart } from '../src/flowchart-parser.ts';
+import { NAMED_SHAPE_SHORT_NAMES, parseFlowchart } from '../src/flowchart-parser.ts';
 import { layoutFlowchart } from '../src/flowchart-layout.ts';
 import { renderFlowchartSvg } from '../src/flowchart-renderer.ts';
 import { renderSequenceDiagramSvg } from '../src/index.ts';
-import { NICKS_CHART, SAMPLES } from '../playground/samples.js';
+import { NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from '../playground/samples.js';
 import {
   CLOSEUP_DEFINITIONS,
   INSTALL_SEQUENCE_URL,
@@ -506,8 +506,7 @@ test('refuses unsupported or malformed syntax with line-numbered plain-English e
   assert.throws(() => renderFlowchartSvg('flowchart TD\n  A -->'), /Line 2:.*target node/i);
   assert.throws(() => renderFlowchartSvg('flowchart TD\n  subgraph S\n  A --> B'), /Line 2:.*missing its "end"/i);
   assert.throws(() => renderFlowchartSvg('flowchart TD\n  end'), /Line 2:.*Unexpected "end"/i);
-  assert.throws(() => renderFlowchartSvg('flowchart TD\n  A @{ shape: rect }'), /Line 2:.*Mermaid v11/i);
-  assert.throws(() => renderFlowchartSvg('flowchart TD\n  A e1@--> B'), /Line 2:.*Named edge IDs/i);
+  assert.throws(() => renderFlowchartSvg('flowchart TD\n  A@{ shape: banana }'), /Line 2:.*Unknown flowchart shape "banana"/i);
   assert.throws(() => renderFlowchartSvg('flowchart TD\n  A B'), /Line 2:/i);
   assert.throws(() => renderFlowchartSvg('flowchart TD'), /no nodes or subgraphs/i);
 });
@@ -595,5 +594,338 @@ test('playground comparison sequence side is unmodified renderSequenceDiagramSvg
     const fcCloseup = renderFlowchartSvg(def.fcSource);
     const [fx, fy, fw, fh] = def.fcViewBox;
     assert.ok(fx >= 0 && fy >= 0 && fx + fw <= fcCloseup.width && fy + fh <= fcCloseup.height, `fc crop ${def.id} out of bounds`);
+  }
+});
+
+function pointInPolygon(px, py, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0];
+    const yi = poly[i][1];
+    const xj = poly[j][0];
+    const yj = poly[j][1];
+    const intersect = yi > py !== yj > py && px <= ((xj - xi) * (py - yi)) / (yj - yi) + xi + 1e-6;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function assertTextInsideShape(ln, context) {
+  const tb = ln.textBox;
+  if (!tb) return;
+  const { x, y, width: w, height: h, node, decisionKind } = ln;
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const corners = [
+    [tb.x, tb.y],
+    [tb.x + tb.width, tb.y],
+    [tb.x + tb.width, tb.y + tb.height],
+    [tb.x, tb.y + tb.height],
+  ];
+
+  // Universal bounding-box containment
+  for (const [px, py] of corners) {
+    assert.ok(
+      px >= x - 0.1 && px <= x + w + 0.1 && py >= y - 0.1 && py <= y + h + 0.1,
+      `${context}: textBox corner (${px.toFixed(1)},${py.toFixed(1)}) outside node bbox`
+    );
+  }
+
+  // Exact inner contour containment per shape family
+  if (decisionKind === 'diamond') {
+    for (const [px, py] of corners) {
+      const d = Math.abs(px - cx) / (w / 2) + Math.abs(py - cy) / (h / 2);
+      assert.ok(d <= 1.001, `${context}: diamond textBox exceeds diamond border (${d.toFixed(3)})`);
+    }
+  } else if (node.shape === 'circle' || node.shape === 'double-circle') {
+    const r = node.shape === 'double-circle' ? Math.max(4, w / 2 - 5) : w / 2;
+    for (const [px, py] of corners) {
+      const dist = Math.hypot(px - cx, py - cy);
+      assert.ok(dist <= r + 0.1, `${context}: circle textBox corner dist ${dist.toFixed(1)} > r ${r.toFixed(1)}`);
+    }
+  } else if (node.shape === 'ellipse') {
+    const rx = w / 2;
+    const ry = h / 2;
+    for (const [px, py] of corners) {
+      const v = ((px - cx) / rx) ** 2 + ((py - cy) / ry) ** 2;
+      assert.ok(v <= 1.001, `${context}: ellipse textBox outside ellipse (${v.toFixed(3)})`);
+    }
+  } else if (node.shape === 'tri') {
+    const poly = [
+      [cx, y],
+      [x + w, y + h],
+      [x, y + h],
+    ];
+    for (const [px, py] of corners) {
+      assert.ok(pointInPolygon(px, py, poly), `${context}: tri textBox corner outside triangle`);
+    }
+  } else if (node.shape === 'flip-tri') {
+    const poly = [
+      [x, y],
+      [x + w, y],
+      [cx, y + h],
+    ];
+    for (const [px, py] of corners) {
+      assert.ok(pointInPolygon(px, py, poly), `${context}: flip-tri textBox corner outside triangle`);
+    }
+  } else if (node.shape === 'hexagon') {
+    const cut = Math.min(16, h * 0.36);
+    const poly = [
+      [x + cut, y],
+      [x + w - cut, y],
+      [x + w, cy],
+      [x + w - cut, y + h],
+      [x + cut, y + h],
+      [x, cy],
+    ];
+    for (const [px, py] of corners) {
+      assert.ok(pointInPolygon(px, py, poly), `${context}: hexagon textBox outside hexagon`);
+    }
+  } else if (node.shape === 'parallelogram') {
+    const sk = Math.min(15, w * 0.16);
+    const poly = [
+      [x + sk, y],
+      [x + w, y],
+      [x + w - sk, y + h],
+      [x, y + h],
+    ];
+    for (const [px, py] of corners) {
+      assert.ok(pointInPolygon(px, py, poly), `${context}: parallelogram textBox outside shape`);
+    }
+  } else if (node.shape === 'parallelogram-alt') {
+    const sk = Math.min(15, w * 0.16);
+    const poly = [
+      [x, y],
+      [x + w - sk, y],
+      [x + w, y + h],
+      [x + sk, y + h],
+    ];
+    for (const [px, py] of corners) {
+      assert.ok(pointInPolygon(px, py, poly), `${context}: parallelogram-alt textBox outside shape`);
+    }
+  } else if (node.shape === 'trapezoid') {
+    const sk = Math.min(15, w * 0.16);
+    const poly = [
+      [x + sk, y],
+      [x + w - sk, y],
+      [x + w, y + h],
+      [x, y + h],
+    ];
+    for (const [px, py] of corners) {
+      assert.ok(pointInPolygon(px, py, poly), `${context}: trapezoid textBox outside shape`);
+    }
+  } else if (node.shape === 'trapezoid-alt') {
+    const sk = Math.min(15, w * 0.16);
+    const poly = [
+      [x, y],
+      [x + w, y],
+      [x + w - sk, y + h],
+      [x + sk, y + h],
+    ];
+    for (const [px, py] of corners) {
+      assert.ok(pointInPolygon(px, py, poly), `${context}: trapezoid-alt textBox outside shape`);
+    }
+  } else if (node.shape === 'asymmetric') {
+    const notch = Math.min(14, w * 0.16);
+    const poly = [
+      [x, y],
+      [x + w, y],
+      [x + w, y + h],
+      [x, y + h],
+      [x + notch, cy],
+    ];
+    for (const [px, py] of corners) {
+      assert.ok(pointInPolygon(px, py, poly), `${context}: asymmetric textBox outside shape`);
+    }
+  } else if (node.shape === 'browser' || node.shape === 'console') {
+    assert.ok(tb.y >= y + 18, `${context}: text overlaps window title bar`);
+  } else if (node.shape === 'folder') {
+    assert.ok(tb.y >= y + 10, `${context}: text overlaps folder tab`);
+  } else if (node.shape === 'div-rect') {
+    assert.ok(tb.y >= y + 13, `${context}: text overlaps divided header`);
+  } else if (node.shape === 'win-pane') {
+    assert.ok(tb.x >= x + 12 && tb.y >= y + 13, `${context}: text overlaps window pane lines`);
+  } else if (node.shape === 'lin-rect' || node.shape === 'datastore' || node.shape === 'lin-doc') {
+    assert.ok(tb.x >= x + 11, `${context}: text overlaps left inner line`);
+  } else if (node.shape === 'subroutine') {
+    assert.ok(tb.x >= x + 10 && tb.x + tb.width <= x + w - 10, `${context}: text overlaps subroutine bars`);
+  } else if (node.shape === 'st-rect' || node.shape === 'docs') {
+    assert.ok(tb.x + tb.width <= x + w - 10 && tb.y + tb.height <= y + h - 10, `${context}: text leaves front stacked sheet`);
+  } else if (node.shape === 'doc' || node.shape === 'tag-doc') {
+    assert.ok(tb.y + tb.height <= y + h - 10, `${context}: text touches document bottom wave`);
+  } else if (node.shape === 'flag') {
+    assert.ok(tb.y >= y + 10 && tb.y + tb.height <= y + h - 10, `${context}: text touches flag waves`);
+  } else if (node.shape === 'sl-rect') {
+    assert.ok(tb.y >= y + 11, `${context}: text crosses sloped top edge`);
+  } else if (node.shape === 'person') {
+    assert.ok(tb.y >= y + 24, `${context}: text overlaps person head`);
+  } else if (node.shape === 'cylinder') {
+    const ry = Math.min(10, h * 0.17);
+    assert.ok(tb.y >= y + 2 * ry - 1 && tb.y + tb.height <= y + h - ry + 1, `${context}: text leaves cylinder body`);
+  } else if (node.shape === 'lin-cyl') {
+    const ry = Math.min(8, h * 0.13);
+    assert.ok(tb.y >= y + 2 * ry + 8 - 1 && tb.y + tb.height <= y + h - ry + 1, `${context}: text leaves lined cylinder body`);
+  } else if (node.shape === 'h-cyl') {
+    const rx = Math.min(10, w * 0.1);
+    assert.ok(tb.x >= x + rx && tb.x + tb.width <= x + w - 2 * rx, `${context}: text overlaps h-cyl caps`);
+  } else if (node.shape === 'bucket') {
+    const inset = Math.min(11, w * 0.1);
+    const ry = Math.min(9, h * 0.16);
+    assert.ok(tb.x >= x + inset && tb.x + tb.width <= x + w - inset && tb.y >= y + 2 * ry - 1, `${context}: text leaves bucket body`);
+  } else if (node.shape === 'bow-rect') {
+    const bow = Math.min(11, w * 0.1);
+    assert.ok(tb.x >= x + bow && tb.x + tb.width <= x + w - bow, `${context}: text overlaps bow-rect inward curves`);
+  } else if (node.shape === 'curv-trap') {
+    const cut = Math.min(16, w * 0.14);
+    assert.ok(tb.x >= x + cut && tb.x + tb.width <= x + w - 8, `${context}: text leaves curv-trap body`);
+  } else if (node.shape === 'delay') {
+    const r = h / 2;
+    const straight = Math.max(x + 8, x + w - r);
+    for (const [px, py] of corners) {
+      if (px > straight) {
+        const dist = Math.hypot(px - straight, py - cy);
+        assert.ok(dist <= r + 0.1, `${context}: delay textBox exceeds right semicircle`);
+      }
+    }
+  } else if (node.shape === 'bang') {
+    const sx = Math.min(11, w * 0.09);
+    const sy = Math.min(9, h * 0.14);
+    assert.ok(tb.x >= x + sx && tb.x + tb.width <= x + w - sx && tb.y >= y + sy && tb.y + tb.height <= y + h - sy, `${context}: bang textBox crosses inner valleys`);
+  } else if (node.shape === 'cloud') {
+    const sx = Math.min(14, w * 0.12);
+    const topDip = Math.min(13, h * 0.2);
+    const botDip = Math.min(7, h * 0.12);
+    assert.ok(tb.x >= x + sx && tb.x + tb.width <= x + w - sx && tb.y >= y + topDip && tb.y + tb.height <= y + h - botDip, `${context}: cloud textBox crosses cloud lobes`);
+  } else if (node.shape === 'brace') {
+    assert.ok(tb.x >= x + 10, `${context}: text overlaps left curly brace`);
+  } else if (node.shape === 'brace-r') {
+    assert.ok(tb.x + tb.width <= x + w - 10, `${context}: text overlaps right curly brace`);
+  } else if (node.shape === 'braces') {
+    assert.ok(tb.x >= x + 10 && tb.x + tb.width <= x + w - 10, `${context}: text overlaps curly braces`);
+  } else if (
+    node.shape === 'sm-circ' ||
+    node.shape === 'f-circ' ||
+    node.shape === 'fr-circ' ||
+    node.shape === 'cross-circ' ||
+    node.shape === 'fork' ||
+    node.shape === 'bolt' ||
+    node.shape === 'hourglass'
+  ) {
+    const symH = node.shape === 'fork' ? 12 : node.shape === 'hourglass' || node.shape === 'bolt' ? 34 : 30;
+    assert.ok(tb.y >= y + 8 + symH, `${context}: marker label overlaps top symbol`);
+  }
+}
+
+test('parses and renders all 53 Mermaid v11+ named shapes, aliases, classic reuse, and text-box containment', () => {
+  assert.equal(NAMED_SHAPE_SHORT_NAMES.length, 53);
+
+  // Verify gallery covers all 53 short names
+  const galleryJoined = NAMED_SHAPES_SAMPLES.map((s) => s.source).join('\n');
+  for (const name of NAMED_SHAPE_SHORT_NAMES) {
+    assert.ok(
+      galleryJoined.includes(`shape: ${name},`),
+      `Named shapes gallery missing short name "${name}"`
+    );
+  }
+
+  // Test every named shape with both short label and multi-line label, verifying textBox inside shape
+  for (const name of NAMED_SHAPE_SHORT_NAMES) {
+    for (const label of [name, `Line one for ${name}<br/>Second longer line`]) {
+      const src = `flowchart TD\n  N@{ shape: ${name}, label: "${label}" }`;
+      const parsed = parseFlowchart(src);
+      assert.equal(parsed.nodes.length, 1);
+      for (const decisionStyle of ['card', 'diamond']) {
+        const laid = layoutFlowchart(parsed, { decisionStyle });
+        assertLayoutInvariants(laid, `${name} (${decisionStyle})`);
+        assertTextInsideShape(laid.nodes[0], `${name} (${decisionStyle}, "${label}")`);
+        const out = renderFlowchartSvg(src, { decisionStyle });
+        assert.ok(out.svg.includes('<svg ') && out.svg.includes('</svg>'));
+      }
+    }
+  }
+
+  // Verify documented aliases map to the expected canonical shapes
+  const aliasPairs = [
+    ['diamond', 'diamond'],
+    ['decision', 'diamond'],
+    ['database', 'cylinder'],
+    ['db', 'cylinder'],
+    ['subproc', 'subroutine'],
+    ['subprocess', 'subroutine'],
+    ['processes', 'st-rect'],
+    ['procs', 'st-rect'],
+    ['manual-input', 'sl-rect'],
+    ['paper-tape', 'flag'],
+    ['das', 'h-cyl'],
+    ['disk', 'lin-cyl'],
+    ['display', 'curv-trap'],
+    ['comment', 'brace'],
+    ['framed-circle', 'fr-circ'],
+    ['stop', 'fr-circ'],
+    ['start', 'sm-circ'],
+    ['junction', 'f-circ'],
+    ['summary', 'cross-circ'],
+    ['card', 'notch-rect'],
+    ['collate', 'hourglass'],
+    ['com-link', 'bolt'],
+    ['extract', 'tri'],
+    ['manual-file', 'flip-tri'],
+    ['loop-limit', 'notch-pent'],
+    ['stored-data', 'bow-rect'],
+    ['internal-storage', 'win-pane'],
+    ['shaded-process', 'lin-rect'],
+    ['divided-process', 'div-rect'],
+    ['stacked-document', 'docs'],
+    ['tagged-document', 'tag-doc'],
+    ['tagged-process', 'tag-rect'],
+    ['directory', 'folder'],
+    ['join', 'fork'],
+    ['event', 'rounded'],
+    ['terminal', 'stadium'],
+    ['prepare', 'hexagon'],
+    ['priority', 'trapezoid'],
+    ['manual', 'trapezoid-alt'],
+    ['in-out', 'parallelogram'],
+    ['out-in', 'parallelogram-alt'],
+  ];
+  for (const [alias, expectedShape] of aliasPairs) {
+    const p = parseFlowchart(`flowchart TD\n  A@{ shape: ${alias}, label: "X" }`);
+    assert.equal(p.nodes[0].shape, expectedShape, `alias ${alias} -> ${expectedShape}`);
+  }
+
+  // Verify named shapes equal to classic ones emit the exact same node SVG markup
+  const classicPairs = [
+    ['A[Hello]', 'A@{ shape: rect, label: "Hello" }'],
+    ['A(Hello)', 'A@{ shape: rounded, label: "Hello" }'],
+    ['A([Hello])', 'A@{ shape: stadium, label: "Hello" }'],
+    ['A[[Hello]]', 'A@{ shape: fr-rect, label: "Hello" }'],
+    ['A[(Hello)]', 'A@{ shape: cyl, label: "Hello" }'],
+    ['A((Hello))', 'A@{ shape: circle, label: "Hello" }'],
+    ['A(((Hello)))', 'A@{ shape: dbl-circ, label: "Hello" }'],
+    ['A>Hello]', 'A@{ shape: odd, label: "Hello" }'],
+    ['A{Hello}', 'A@{ shape: diam, label: "Hello" }'],
+    ['A{{Hello}}', 'A@{ shape: hex, label: "Hello" }'],
+    ['A[/Hello/]', 'A@{ shape: lean-r, label: "Hello" }'],
+    ['A[\\Hello\\]', 'A@{ shape: lean-l, label: "Hello" }'],
+    ['A[/Hello\\]', 'A@{ shape: trap-b, label: "Hello" }'],
+    ['A[\\Hello/]', 'A@{ shape: trap-t, label: "Hello" }'],
+  ];
+  for (const [classicDecl, namedDecl] of classicPairs) {
+    const s1 = renderFlowchartSvg(`flowchart TD\n  ${classicDecl}`, { canvasMode: 'transparent' });
+    const s2 = renderFlowchartSvg(`flowchart TD\n  ${namedDecl}`, { canvasMode: 'transparent' });
+    assert.equal(s2.svg, s1.svg, `named shape ${namedDecl} should match classic ${classicDecl}`);
+  }
+
+  // Verify every Named shapes gallery sample passes geometric invariants in all 5 directions
+  for (const sample of NAMED_SHAPES_SAMPLES) {
+    for (const dir of ALL_DIRECTIONS) {
+      const redirected = sample.source.replace(/^(flowchart|graph)\s+\w+/m, `$1 ${dir}`);
+      const parsed = parseFlowchart(redirected);
+      const laid = layoutFlowchart(parsed);
+      assertLayoutInvariants(laid, `${sample.id} (${dir})`);
+      for (const ln of laid.nodes) {
+        assertTextInsideShape(ln, `${sample.id} (${dir}) node ${ln.node.id}`);
+      }
+    }
   }
 });

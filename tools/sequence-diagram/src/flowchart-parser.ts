@@ -1,4 +1,4 @@
-import type { ClassDefStyle, EdgeHead, EdgeLineStyle, FlowchartDirection, FlowchartLimits, FlowEdge, FlowNode, FlowSubgraph, NodeShape, OrbitTone, ParsedFlowchart } from './flowchart-types.ts';
+import type { ClassDefStyle, EdgeHead, EdgeLineStyle, EdgeRoutingStyle, FlowchartConfig, FlowchartDirection, FlowchartLimits, FlowEdge, FlowNode, FlowSubgraph, IconForm, MediaLabelPos, NodeMediaSpec, NodeShape, OrbitTone, ParsedFlowchart } from './flowchart-types.ts';
 
 export const DEFAULT_FLOWCHART_LIMITS: Readonly<FlowchartLimits> = Object.freeze({
   maxBytes: 512 * 1024,
@@ -20,6 +20,247 @@ const ORBIT_TONES = new Set<OrbitTone>([
   'teal',
   'red',
 ]);
+
+// All 53 Mermaid v11.3+ short shape names in canonical order.
+export const NAMED_SHAPE_SHORT_NAMES: readonly string[] = Object.freeze([
+  'bang',
+  'browser',
+  'bucket',
+  'notch-rect',
+  'cloud',
+  'hourglass',
+  'bolt',
+  'brace',
+  'brace-r',
+  'braces',
+  'console',
+  'lean-r',
+  'lean-l',
+  'datastore',
+  'cyl',
+  'diam',
+  'delay',
+  'h-cyl',
+  'lin-cyl',
+  'curv-trap',
+  'div-rect',
+  'doc',
+  'rounded',
+  'tri',
+  'folder',
+  'fork',
+  'win-pane',
+  'f-circ',
+  'lin-doc',
+  'lin-rect',
+  'notch-pent',
+  'flip-tri',
+  'sl-rect',
+  'trap-t',
+  'docs',
+  'st-rect',
+  'odd',
+  'flag',
+  'person',
+  'hex',
+  'trap-b',
+  'rect',
+  'circle',
+  'sm-circ',
+  'dbl-circ',
+  'fr-circ',
+  'bow-rect',
+  'fr-rect',
+  'cross-circ',
+  'tag-doc',
+  'tag-rect',
+  'stadium',
+  'text',
+]);
+
+// Maps every v11.3+ short name and documented Mermaid alias onto its canonical NodeShape.
+const NAMED_SHAPE_MAP: Record<string, NodeShape> = {
+  // 14 shared classic shapes
+  rect: 'rect',
+  proc: 'rect',
+  process: 'rect',
+  rectangle: 'rect',
+  rounded: 'rounded',
+  event: 'rounded',
+  stadium: 'stadium',
+  pill: 'stadium',
+  terminal: 'stadium',
+  'fr-rect': 'subroutine',
+  'framed-rectangle': 'subroutine',
+  subproc: 'subroutine',
+  subprocess: 'subroutine',
+  subroutine: 'subroutine',
+  cyl: 'cylinder',
+  cylinder: 'cylinder',
+  database: 'cylinder',
+  db: 'cylinder',
+  circle: 'circle',
+  circ: 'circle',
+  'dbl-circ': 'double-circle',
+  'double-circle': 'double-circle',
+  odd: 'asymmetric',
+  asymmetric: 'asymmetric',
+  diam: 'diamond',
+  decision: 'diamond',
+  diamond: 'diamond',
+  question: 'diamond',
+  hex: 'hexagon',
+  hexagon: 'hexagon',
+  prepare: 'hexagon',
+  'lean-r': 'parallelogram',
+  'in-out': 'parallelogram',
+  'lean-right': 'parallelogram',
+  'lean-l': 'parallelogram-alt',
+  'lean-left': 'parallelogram-alt',
+  'out-in': 'parallelogram-alt',
+  'trap-b': 'trapezoid',
+  priority: 'trapezoid',
+  trapezoid: 'trapezoid',
+  'trapezoid-bottom': 'trapezoid',
+  'trap-t': 'trapezoid-alt',
+  'inv-trapezoid': 'trapezoid-alt',
+  manual: 'trapezoid-alt',
+  'trapezoid-top': 'trapezoid-alt',
+  // Classic ellipse
+  ellipse: 'ellipse',
+  // Remaining 39 v11.3+ named shapes + documented aliases
+  bang: 'bang',
+  browser: 'browser',
+  bucket: 'bucket',
+  'notch-rect': 'notch-rect',
+  card: 'notch-rect',
+  'notched-rectangle': 'notch-rect',
+  cloud: 'cloud',
+  hourglass: 'hourglass',
+  collate: 'hourglass',
+  bolt: 'bolt',
+  'com-link': 'bolt',
+  'lightning-bolt': 'bolt',
+  brace: 'brace',
+  'brace-l': 'brace',
+  comment: 'brace',
+  'brace-r': 'brace-r',
+  braces: 'braces',
+  console: 'console',
+  datastore: 'datastore',
+  'data-store': 'datastore',
+  delay: 'delay',
+  'half-rounded-rectangle': 'delay',
+  'h-cyl': 'h-cyl',
+  das: 'h-cyl',
+  'horizontal-cylinder': 'h-cyl',
+  'lin-cyl': 'lin-cyl',
+  disk: 'lin-cyl',
+  'lined-cylinder': 'lin-cyl',
+  'curv-trap': 'curv-trap',
+  'curved-trapezoid': 'curv-trap',
+  display: 'curv-trap',
+  'div-rect': 'div-rect',
+  'div-proc': 'div-rect',
+  'divided-process': 'div-rect',
+  'divided-rectangle': 'div-rect',
+  doc: 'doc',
+  document: 'doc',
+  tri: 'tri',
+  extract: 'tri',
+  triangle: 'tri',
+  folder: 'folder',
+  directory: 'folder',
+  fork: 'fork',
+  join: 'fork',
+  'win-pane': 'win-pane',
+  'internal-storage': 'win-pane',
+  'window-pane': 'win-pane',
+  'f-circ': 'f-circ',
+  'filled-circle': 'f-circ',
+  junction: 'f-circ',
+  'lin-doc': 'lin-doc',
+  'lined-document': 'lin-doc',
+  'lin-rect': 'lin-rect',
+  'lin-proc': 'lin-rect',
+  'lined-process': 'lin-rect',
+  'lined-rectangle': 'lin-rect',
+  'shaded-process': 'lin-rect',
+  'notch-pent': 'notch-pent',
+  'loop-limit': 'notch-pent',
+  'notched-pentagon': 'notch-pent',
+  'flip-tri': 'flip-tri',
+  'flipped-triangle': 'flip-tri',
+  'manual-file': 'flip-tri',
+  'sl-rect': 'sl-rect',
+  'manual-input': 'sl-rect',
+  'sloped-rectangle': 'sl-rect',
+  docs: 'docs',
+  documents: 'docs',
+  'st-doc': 'docs',
+  'stacked-document': 'docs',
+  'st-rect': 'st-rect',
+  processes: 'st-rect',
+  procs: 'st-rect',
+  'stacked-rectangle': 'st-rect',
+  flag: 'flag',
+  'paper-tape': 'flag',
+  person: 'person',
+  'sm-circ': 'sm-circ',
+  'small-circle': 'sm-circ',
+  start: 'sm-circ',
+  'fr-circ': 'fr-circ',
+  'framed-circle': 'fr-circ',
+  stop: 'fr-circ',
+  'bow-rect': 'bow-rect',
+  'bow-tie-rectangle': 'bow-rect',
+  'stored-data': 'bow-rect',
+  'cross-circ': 'cross-circ',
+  'crossed-circle': 'cross-circ',
+  summary: 'cross-circ',
+  'tag-doc': 'tag-doc',
+  'tagged-document': 'tag-doc',
+  'tag-rect': 'tag-rect',
+  'tag-proc': 'tag-rect',
+  'tagged-process': 'tag-rect',
+  'tagged-rectangle': 'tag-rect',
+  text: 'text',
+};
+
+// Marker/media shapes that default to an empty label when no explicit label is given in @{ ... }.
+const EMPTY_DEFAULT_LABEL_SHAPES = new Set<NodeShape>([
+  'sm-circ',
+  'f-circ',
+  'fr-circ',
+  'cross-circ',
+  'fork',
+  'icon',
+  'img',
+]);
+
+export function resolveNamedShape(raw: string): NodeShape | null {
+  const key = raw.trim().toLowerCase();
+  return Object.hasOwn(NAMED_SHAPE_MAP, key) ? NAMED_SHAPE_MAP[key]! : null;
+}
+
+const ORTHOGONAL_CURVES = new Set(['linear', 'step', 'stepbefore', 'stepafter']);
+const CURVED_CURVES = new Set([
+  'basis',
+  'bumpx',
+  'bumpy',
+  'cardinal',
+  'catmullrom',
+  'monotonex',
+  'monotoney',
+  'natural',
+]);
+
+export function mapMermaidCurve(raw: string): EdgeRoutingStyle | null {
+  const key = raw.trim().toLowerCase();
+  if (ORTHOGONAL_CURVES.has(key)) return 'orthogonal';
+  if (CURVED_CURVES.has(key)) return 'curved';
+  return null;
+}
 
 const NAMED_COLORS: Record<string, [number, number, number]> = {
   red: [207, 34, 46],
@@ -154,7 +395,6 @@ export function mapRgbToOrbitTone(r: number, g: number, b: number): OrbitTone {
   const l = (max + min) / 2;
   const s = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
 
-  // Low-saturation neutrals map cleanly to gray.
   if (s < 0.14 || l > 0.96 || l < 0.08) return 'gray';
 
   let h = 0;
@@ -184,7 +424,6 @@ export function resolveClassDefTone(name: string, props: Record<string, string>)
     const rgb = parseCssColor(val);
     if (!rgb) continue;
     const tone = mapRgbToOrbitTone(rgb[0], rgb[1], rgb[2]);
-    // If fill is white/very light gray, check stroke next before settling on gray.
     const strokeVal = props['stroke'];
     if (key === 'fill' && tone === 'gray' && strokeVal) {
       const strokeRgb = parseCssColor(strokeVal);
@@ -198,15 +437,81 @@ export function resolveClassDefTone(name: string, props: Record<string, string>)
   return null;
 }
 
+const FA_TOKEN_RE = /\b(?:fa|fab|fas|far|fal|fad|fak):fa-[A-Za-z0-9_-]+\b/gi;
+
+interface NormalizedLabel {
+  text: string;
+  isMarkdown: boolean;
+  inlineIcon: boolean;
+}
+
+function normalizeLabelInfo(raw: string, alreadyUnquoted = false): NormalizedLabel {
+  let s = raw;
+  let isMarkdown = false;
+
+  if (!alreadyUnquoted) {
+    const t = s.trim();
+    if (t.startsWith('"`') && t.endsWith('`"') && t.length >= 4) {
+      s = t.slice(2, -2);
+      isMarkdown = true;
+    } else if (t.startsWith('"') && t.endsWith('"') && t.length >= 2) {
+      s = t.slice(1, -1);
+    }
+  } else if (s.startsWith('`') && s.endsWith('`') && s.length >= 2) {
+    s = s.slice(1, -1);
+    isMarkdown = true;
+  }
+
+  let inlineIcon = false;
+  if (FA_TOKEN_RE.test(s)) {
+    inlineIcon = true;
+    s = s.replace(FA_TOKEN_RE, '').replace(/[ \t]{2,}/g, ' ');
+  }
+
+  s = s
+    .replace(/\\"/g, '"')
+    .replace(/#quot;/g, '"')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/\\n/g, '\n');
+
+  if (isMarkdown) {
+    // Trim leading indentation from multi-line markdown strings while preserving explicit blank lines.
+    s = s
+      .split('\n')
+      .map((line) => line.trim())
+      .join('\n')
+      .trim();
+  } else {
+    s = s.trim();
+  }
+
+  return { text: s, isMarkdown, inlineIcon };
+}
+
 function stripLineComment(line: string): string {
   let inQuotes = false;
+  let inMd = false;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
+    if (inMd) {
+      if (ch === '`' && line[i + 1] === '"') {
+        inMd = false;
+        i++;
+      }
+      continue;
+    }
+    if (!inQuotes && ch === '"' && line[i + 1] === '`') {
+      inMd = true;
+      i++;
+      continue;
+    }
     if (ch === '"' && line[i - 1] !== '\\') {
       inQuotes = !inQuotes;
       continue;
     }
     if (!inQuotes && ch === '%' && line[i + 1] === '%') {
+      // Keep %%{...}%% directive blocks intact; strip ordinary %% comments.
+      if (line[i + 2] === '{') continue;
       return line.slice(0, i);
     }
   }
@@ -217,6 +522,7 @@ function splitStatements(line: string): string[] {
   const out: string[] = [];
   let start = 0;
   let inQuotes = false;
+  let inMd = false;
   let sq = 0;
   let paren = 0;
   let brace = 0;
@@ -224,6 +530,18 @@ function splitStatements(line: string): string[] {
 
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
+    if (inMd) {
+      if (ch === '`' && line[i + 1] === '"') {
+        inMd = false;
+        i++;
+      }
+      continue;
+    }
+    if (!inQuotes && ch === '"' && line[i + 1] === '`') {
+      inMd = true;
+      i++;
+      continue;
+    }
     if (ch === '"' && line[i - 1] !== '\\') {
       inQuotes = !inQuotes;
       continue;
@@ -249,13 +567,318 @@ function splitStatements(line: string): string[] {
   return out;
 }
 
-function normalizeLabel(raw: string): string {
-  return raw
-    .replace(/\\"/g, '"')
-    .replace(/#quot;/g, '"')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/\\n/g, '\n')
-    .trim();
+function parseYamlFrontMatter(
+  rawLines: string[],
+  config: FlowchartConfig
+): { startIdx: number; title: string | null } {
+  let first = 0;
+  while (first < rawLines.length && rawLines[first]!.trim() === '') first++;
+  if (first >= rawLines.length || rawLines[first]!.trim() !== '---') {
+    return { startIdx: 0, title: null };
+  }
+
+  let end = -1;
+  for (let i = first + 1; i < rawLines.length; i++) {
+    if (rawLines[i]!.trim() === '---') {
+      end = i;
+      break;
+    }
+  }
+  if (end === -1) {
+    throw new Error(`Line ${first + 1}: Unclosed YAML front matter block (expected closing "---").`);
+  }
+
+  let title: string | null = null;
+  const pathStack: Array<{ indent: number; key: string }> = [];
+
+  for (let i = first + 1; i < end; i++) {
+    const raw = rawLines[i]!;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indent = raw.search(/\S/);
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx <= 0) continue;
+
+    const key = trimmed.slice(0, colonIdx).trim();
+    let val = trimmed.slice(colonIdx + 1).trim();
+    // Strip trailing YAML inline comment when unquoted
+    if (val && !val.startsWith('"') && !val.startsWith("'")) {
+      const hashIdx = val.indexOf(' #');
+      if (hashIdx !== -1) val = val.slice(0, hashIdx).trim();
+    }
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+
+    while (pathStack.length > 0 && pathStack.at(-1)!.indent >= indent) {
+      pathStack.pop();
+    }
+    pathStack.push({ indent, key });
+    const fullPath = pathStack.map((p) => p.key).join('.');
+
+    if (fullPath === 'title' && val) {
+      title = val;
+    } else if (fullPath === 'config.flowchart.curve' && val) {
+      const mapped = mapMermaidCurve(val);
+      if (!mapped) {
+        throw new Error(`Line ${i + 1}: Unknown flowchart curve "${val}" in front matter config.`);
+      }
+      config.curve = mapped;
+    } else if (fullPath === 'config.flowchart.stepNumbers' && val) {
+      config.stepNumbers = val.toLowerCase() === 'true';
+    } else if (fullPath === 'config.flowchart.stepDuration' && val) {
+      const num = Number(val);
+      if (Number.isFinite(num) && num > 0) config.stepDuration = num;
+    } else if (fullPath === 'config.markdownAutoWrap' && val) {
+      config.markdownAutoWrap = val.toLowerCase() !== 'false';
+    }
+  }
+
+  return { startIdx: end + 1, title };
+}
+
+function parseInitDirective(body: string, lineNo: number, config: FlowchartConfig): string | null {
+  // Convert relaxed Mermaid JSON (single quotes / unquoted keys / trailing commas) to strict JSON.
+  let json = '';
+  let i = 0;
+  while (i < body.length) {
+    const ch = body[i]!;
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      json += '"';
+      i++;
+      while (i < body.length) {
+        const c = body[i]!;
+        if (c === '\\' && i + 1 < body.length) {
+          const next = body[i + 1]!;
+          json += next === "'" ? "'" : '\\' + next;
+          i += 2;
+          continue;
+        }
+        if (c === q) {
+          i++;
+          break;
+        }
+        if (c === '"') json += '\\"';
+        else json += c;
+        i++;
+      }
+      json += '"';
+      continue;
+    }
+    json += ch;
+    i++;
+  }
+  // Quote unquoted object keys and remove trailing commas.
+  json = json
+    .replace(/([{,]\s*)([A-Za-z_$][A-Za-z0-9_$-]*)(\s*:)/g, '$1"$2"$3')
+    .replace(/,(\s*[}\]])/g, '$1');
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch {
+    throw new Error(`Line ${lineNo}: Invalid %%{init: ...}%% directive JSON.`);
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  const obj = parsed as Record<string, unknown>;
+  let title: string | null = null;
+  if (typeof obj['title'] === 'string' && obj['title'].trim()) {
+    title = obj['title'].trim();
+  }
+  if (typeof obj['markdownAutoWrap'] === 'boolean') {
+    config.markdownAutoWrap = obj['markdownAutoWrap'];
+  }
+  const fc = obj['flowchart'];
+  if (fc && typeof fc === 'object') {
+    const fcObj = fc as Record<string, unknown>;
+    if (typeof fcObj['curve'] === 'string' && fcObj['curve'].trim()) {
+      const mapped = mapMermaidCurve(fcObj['curve']);
+      if (!mapped) {
+        throw new Error(`Line ${lineNo}: Unknown flowchart curve "${fcObj['curve']}" in init directive.`);
+      }
+      config.curve = mapped;
+    }
+    if (typeof fcObj['stepNumbers'] === 'boolean') {
+      config.stepNumbers = fcObj['stepNumbers'];
+    }
+    if (typeof fcObj['stepDuration'] === 'number' && fcObj['stepDuration'] > 0) {
+      config.stepDuration = fcObj['stepDuration'];
+    }
+  }
+  return title;
+}
+
+interface LogicalLine {
+  text: string;
+  lineNo: number;
+}
+
+function coalesceLogicalLines(rawLines: string[], startIdx: number): LogicalLine[] {
+  const result: LogicalLine[] = [];
+  let buf = '';
+  let bufLineNo = startIdx + 1;
+  let inMd = false;
+  let metaDepth = 0;
+  let inInit = false;
+
+  for (let idx = startIdx; idx < rawLines.length; idx++) {
+    const lineNo = idx + 1;
+    const raw = rawLines[idx]!;
+
+    if (buf === '') {
+      bufLineNo = lineNo;
+      buf = raw;
+    } else if (inMd) {
+      buf += '\n' + raw;
+    } else {
+      buf += ' ' + raw.trim();
+    }
+
+    // Scan the newly added raw fragment to update open-construct state.
+    let inQuotes = false;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i]!;
+      if (inInit) {
+        if (ch === '}' && raw[i + 1] === '%' && raw[i + 2] === '%') {
+          inInit = false;
+          i += 2;
+        }
+        continue;
+      }
+      if (inMd) {
+        if (ch === '`' && raw[i + 1] === '"') {
+          inMd = false;
+          i++;
+        }
+        continue;
+      }
+      if (!inQuotes && ch === '%' && raw[i + 1] === '%' && raw[i + 2] === '{') {
+        inInit = true;
+        i += 2;
+        continue;
+      }
+      if (!inQuotes && ch === '%' && raw[i + 1] === '%') {
+        // Rest of physical line is a comment
+        break;
+      }
+      if (!inQuotes && ch === '"' && raw[i + 1] === '`') {
+        inMd = true;
+        i++;
+        continue;
+      }
+      if (ch === '"' && raw[i - 1] !== '\\') {
+        if (metaDepth > 0 || raw.indexOf('"', i + 1) !== -1) {
+          inQuotes = !inQuotes;
+        }
+        continue;
+      }
+      if (inQuotes) continue;
+      if (ch === '@' && raw[i + 1] === '{') {
+        metaDepth++;
+        i++;
+        continue;
+      }
+      if (metaDepth > 0) {
+        if (ch === '{') metaDepth++;
+        else if (ch === '}') metaDepth--;
+      }
+    }
+
+    if (!inMd && metaDepth === 0 && !inInit) {
+      result.push({ text: buf, lineNo: bufLineNo });
+      buf = '';
+    }
+  }
+
+  if (inInit) {
+    throw new Error(`Line ${bufLineNo}: Unclosed %%{init: ...}%% directive (expected "}%%").`);
+  }
+  if (inMd) {
+    throw new Error(`Line ${bufLineNo}: Unclosed markdown string (expected \`").`);
+  }
+  if (metaDepth > 0) {
+    throw new Error(`Line ${bufLineNo}: Unclosed metadata block "@{ ... }" (expected "}").`);
+  }
+  if (buf) {
+    result.push({ text: buf, lineNo: bufLineNo });
+  }
+  return result;
+}
+
+function parseMetadataEntries(inner: string, lineNo: number): Record<string, { value: string; isMarkdown: boolean; quoted: boolean }> {
+  const entries: Record<string, { value: string; isMarkdown: boolean; quoted: boolean }> = {};
+  let pos = 0;
+  const len = inner.length;
+
+  const skipSep = (): void => {
+    while (pos < len && /[\s,]/.test(inner[pos]!)) pos++;
+  };
+
+  while (pos < len) {
+    skipSep();
+    if (pos >= len) break;
+
+    const keyStart = pos;
+    while (pos < len && /[A-Za-z0-9_-]/.test(inner[pos]!)) pos++;
+    const key = inner.slice(keyStart, pos).trim();
+    if (!key) {
+      throw new Error(`Line ${lineNo}: Expected a property name in "@{ ... }" near "${inner.slice(pos, pos + 20)}".`);
+    }
+
+    while (pos < len && /\s/.test(inner[pos]!)) pos++;
+    if (inner[pos] !== ':') {
+      throw new Error(`Line ${lineNo}: Expected ":" after property "${key}" in "@{ ... }".`);
+    }
+    pos++;
+    while (pos < len && /\s/.test(inner[pos]!)) pos++;
+
+    let value = '';
+    let isMarkdown = false;
+    let quoted = false;
+
+    if (inner.startsWith('"`', pos)) {
+      const close = inner.indexOf('`"', pos + 2);
+      if (close === -1) {
+        throw new Error(`Line ${lineNo}: Unclosed markdown string for "${key}" in "@{ ... }".`);
+      }
+      value = inner.slice(pos + 2, close);
+      isMarkdown = true;
+      quoted = true;
+      pos = close + 2;
+    } else if (inner[pos] === '"' || inner[pos] === "'") {
+      const q = inner[pos]!;
+      pos++;
+      const start = pos;
+      let closed = false;
+      while (pos < len) {
+        if (inner[pos] === '\\' && pos + 1 < len) {
+          pos += 2;
+          continue;
+        }
+        if (inner[pos] === q) {
+          value = inner.slice(start, pos);
+          pos++;
+          closed = true;
+          quoted = true;
+          break;
+        }
+        pos++;
+      }
+      if (!closed) {
+        throw new Error(`Line ${lineNo}: Unclosed quoted value for "${key}" in "@{ ... }".`);
+      }
+    } else {
+      const start = pos;
+      while (pos < len && inner[pos] !== ',' && inner[pos] !== '\n') pos++;
+      value = inner.slice(start, pos).trim();
+    }
+
+    entries[key.toLowerCase()] = { value, isMarkdown, quoted };
+  }
+
+  return entries;
 }
 
 function isIdStart(ch: string): boolean {
@@ -275,18 +898,30 @@ function isArrowStartAt(s: string, pos: number): boolean {
   return false;
 }
 
+interface ParsedMetaRaw {
+  entries: Record<string, { value: string; isMarkdown: boolean; quoted: boolean }>;
+  lineNo: number;
+}
+
 interface ParsedNodeExpr {
   id: string;
   shape: NodeShape | null;
   label: string | null;
+  isMarkdown: boolean;
+  inlineIcon: boolean;
+  hasExplicitLabel: boolean;
+  media?: NodeMediaSpec | undefined;
+  meta?: ParsedMetaRaw | undefined;
   classes: string[];
 }
 
 interface ParsedEdgeOp {
+  id: string | null;
   lineStyle: EdgeLineStyle;
   startHead: EdgeHead;
   endHead: EdgeHead;
   label: string | null;
+  isMarkdown: boolean;
   minLen: number;
 }
 
@@ -335,7 +970,6 @@ class LineScanner {
         this.pos++;
         continue;
       }
-      // Allow a single hyphen inside an ID (e.g. `step-1`) when it does not begin an edge operator.
       if (ch === '-' && !isArrowStartAt(this.src, this.pos) && isIdStart(this.src[this.pos + 1] ?? '')) {
         this.pos++;
         continue;
@@ -345,7 +979,22 @@ class LineScanner {
     return this.src.slice(start, this.pos);
   }
 
-  private tryReadQuotedBefore(closers: string[]): { text: string; closer: string } | null {
+  private tryReadQuotedBefore(closers: string[]): { text: string; closer: string; isMarkdown: boolean } | null {
+    if (this.src.startsWith('"`', this.pos)) {
+      const close = this.src.indexOf('`"', this.pos + 2);
+      if (close !== -1) {
+        let j = close + 2;
+        while (j < this.src.length && /\s/.test(this.src[j]!)) j++;
+        for (const closer of closers) {
+          if (this.src.startsWith(closer, j)) {
+            const inner = this.src.slice(this.pos + 2, close);
+            this.pos = j + closer.length;
+            return { text: inner, closer, isMarkdown: true };
+          }
+        }
+      }
+      return null;
+    }
     if (this.src[this.pos] !== '"') return null;
     let i = this.pos + 1;
     while (i < this.src.length) {
@@ -361,7 +1010,7 @@ class LineScanner {
           if (this.src.startsWith(closer, j)) {
             const inner = this.src.slice(this.pos + 1, i);
             this.pos = j + closer.length;
-            return { text: inner, closer };
+            return { text: inner, closer, isMarkdown: false };
           }
         }
         return null;
@@ -376,9 +1025,9 @@ class LineScanner {
     openChar: string,
     closers: string[],
     expectedClose: string
-  ): { text: string; closer: string } {
+  ): { text: string; closer: string; isMarkdown: boolean; quoted: boolean } {
     const quoted = this.tryReadQuotedBefore(closers);
-    if (quoted) return quoted;
+    if (quoted) return { ...quoted, quoted: true };
 
     const start = this.pos;
     let depth = 0;
@@ -390,7 +1039,7 @@ class LineScanner {
           if (this.src.startsWith(closer, i)) {
             const inner = this.src.slice(start, i);
             this.pos = i + closer.length;
-            return { text: inner, closer };
+            return { text: inner, closer, isMarkdown: false, quoted: false };
           }
         }
       }
@@ -406,81 +1055,194 @@ class LineScanner {
     this.fail(`Unclosed shape delimiter for node "${nodeId}" (expected "${expectedClose}").`);
   }
 
+  private readMetaBlock(): ParsedMetaRaw {
+    // Assumes `this.src.startsWith('@{', this.pos)`
+    this.pos += 2;
+    const start = this.pos;
+    let depth = 1;
+    let inQuotes = false;
+    let quoteChar = '';
+    let inMd = false;
+
+    while (this.pos < this.src.length) {
+      const ch = this.src[this.pos]!;
+      if (inMd) {
+        if (ch === '`' && this.src[this.pos + 1] === '"') {
+          inMd = false;
+          this.pos += 2;
+          continue;
+        }
+        this.pos++;
+        continue;
+      }
+      if (!inQuotes && ch === '"' && this.src[this.pos + 1] === '`') {
+        inMd = true;
+        this.pos += 2;
+        continue;
+      }
+      if (inQuotes) {
+        if (ch === '\\' && this.pos + 1 < this.src.length) {
+          this.pos += 2;
+          continue;
+        }
+        if (ch === quoteChar) inQuotes = false;
+        this.pos++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inQuotes = true;
+        quoteChar = ch;
+        this.pos++;
+        continue;
+      }
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          const inner = this.src.slice(start, this.pos);
+          this.pos++;
+          return { entries: parseMetadataEntries(inner, this.lineNo), lineNo: this.lineNo };
+        }
+      }
+      this.pos++;
+    }
+
+    this.fail('Unclosed metadata block "@{ ... }" (expected "}").');
+  }
+
   readNodeExpr(): ParsedNodeExpr {
     this.skipSpaces();
     const id = this.readId();
     let shape: NodeShape | null = null;
     let label: string | null = null;
+    let isMarkdown = false;
+    let inlineIcon = false;
+    let hasExplicitLabel = false;
+    let media: NodeMediaSpec | undefined;
+    let meta: ParsedMetaRaw | undefined;
 
-    // Detect unsupported Mermaid v11 `@{ ... }` node metadata syntax clearly.
+    // Check for Mermaid v11+ `@{ ... }` node/subgraph/edge metadata block.
     const savedBeforeMeta = this.pos;
     this.skipSpaces();
     if (this.src.startsWith('@{', this.pos)) {
-      this.fail('Mermaid v11 "@{ ... }" node syntax is not supported. Use standard bracket shapes.');
+      meta = this.readMetaBlock();
+    } else {
+      this.pos = savedBeforeMeta;
     }
-    this.pos = savedBeforeMeta;
 
-    const rem = this.rest();
-    if (rem.startsWith('(((')) {
-      this.pos += 3;
-      const body = this.readShapeBody(id, '(', [')))'], ')))');
-      shape = 'double-circle';
-      label = normalizeLabel(body.text);
-    } else if (rem.startsWith('((')) {
-      this.pos += 2;
-      const body = this.readShapeBody(id, '(', ['))'], '))');
-      shape = 'circle';
-      label = normalizeLabel(body.text);
-    } else if (rem.startsWith('([')) {
-      this.pos += 2;
-      const body = this.readShapeBody(id, '[', ['])'], '])');
-      shape = 'stadium';
-      label = normalizeLabel(body.text);
-    } else if (rem.startsWith('[[')) {
-      this.pos += 2;
-      const body = this.readShapeBody(id, '[', [']]'], ']]');
-      shape = 'subroutine';
-      label = normalizeLabel(body.text);
-    } else if (rem.startsWith('[(')) {
-      this.pos += 2;
-      const body = this.readShapeBody(id, '(', [')]'], ')]');
-      shape = 'cylinder';
-      label = normalizeLabel(body.text);
-    } else if (rem.startsWith('{{')) {
-      this.pos += 2;
-      const body = this.readShapeBody(id, '{', ['}}'], '}}');
-      shape = 'hexagon';
-      label = normalizeLabel(body.text);
-    } else if (rem.startsWith('[/')) {
-      this.pos += 2;
-      const body = this.readShapeBody(id, '[', ['/]','\\]'], '/] or \\]');
-      shape = body.closer === '/]' ? 'parallelogram' : 'trapezoid';
-      label = normalizeLabel(body.text);
-    } else if (rem.startsWith('[\\')) {
-      this.pos += 2;
-      const body = this.readShapeBody(id, '[', ['\\]', '/]'], '\\] or /]');
-      shape = body.closer === '\\]' ? 'parallelogram-alt' : 'trapezoid-alt';
-      label = normalizeLabel(body.text);
-    } else if (rem.startsWith('[')) {
-      this.pos += 1;
-      const body = this.readShapeBody(id, '[', [']'], ']');
-      shape = 'rect';
-      label = normalizeLabel(body.text);
-    } else if (rem.startsWith('(')) {
-      this.pos += 1;
-      const body = this.readShapeBody(id, '(', [')'], ')');
-      shape = 'rounded';
-      label = normalizeLabel(body.text);
-    } else if (rem.startsWith('{')) {
-      this.pos += 1;
-      const body = this.readShapeBody(id, '{', ['}'], '}');
-      shape = 'diamond';
-      label = normalizeLabel(body.text);
-    } else if (rem.startsWith('>')) {
-      this.pos += 1;
-      const body = this.readShapeBody(id, '[', [']'], ']');
-      shape = 'asymmetric';
-      label = normalizeLabel(body.text);
+    if (meta) {
+      const e = meta.entries;
+      if (e['shape']) {
+        const resolved = resolveNamedShape(e['shape'].value);
+        if (!resolved) {
+          this.fail(`Unknown flowchart shape "${e['shape'].value}" on node "${id}".`);
+        }
+        shape = resolved;
+      }
+      if (e['icon']) {
+        shape = 'icon';
+        const formRaw = e['form']?.value.toLowerCase();
+        const form: IconForm =
+          formRaw === 'square' || formRaw === 'circle' || formRaw === 'rounded' ? formRaw : 'none';
+        const posRaw = e['pos']?.value.toLowerCase();
+        const pos: MediaLabelPos = posRaw === 't' ? 't' : 'b';
+        const hNum = e['h'] ? Number(e['h'].value) : 48;
+        const height = Number.isFinite(hNum) && hNum > 0 ? Math.max(24, Math.min(160, hNum)) : 48;
+        media = { form, pos, height };
+      } else if (e['img']) {
+        // Security: discard img URL immediately; never retain or emit it anywhere.
+        shape = 'img';
+        const posRaw = e['pos']?.value.toLowerCase();
+        const pos: MediaLabelPos = posRaw === 't' ? 't' : 'b';
+        const wNum = e['w'] ? Number(e['w'].value) : NaN;
+        const hNum = e['h'] ? Number(e['h'].value) : NaN;
+        const constraint = e['constraint']?.value.toLowerCase() === 'on' ? 'on' : 'off';
+        const height = Number.isFinite(hNum) && hNum > 0 ? Math.max(28, Math.min(280, hNum)) : 60;
+        const width =
+          Number.isFinite(wNum) && wNum > 0
+            ? Math.max(28, Math.min(360, wNum))
+            : constraint === 'on'
+              ? Math.round(height * 1.33)
+              : 80;
+        media = { pos, width, height, constraint };
+      }
+
+      if (e['label']) {
+        const raw = e['label'];
+        const norm = raw.isMarkdown
+          ? normalizeLabelInfo('`' + raw.value + '`', true)
+          : normalizeLabelInfo(raw.value, raw.quoted);
+        label = norm.text;
+        isMarkdown = norm.isMarkdown;
+        inlineIcon = norm.inlineIcon;
+        hasExplicitLabel = true;
+      } else if (shape !== null) {
+        if (EMPTY_DEFAULT_LABEL_SHAPES.has(shape)) {
+          label = '';
+          hasExplicitLabel = false;
+        } else {
+          label = id;
+          hasExplicitLabel = false;
+        }
+      }
+    } else {
+      const rem = this.rest();
+      const applyBody = (
+        s: NodeShape,
+        body: { text: string; isMarkdown: boolean; quoted: boolean }
+      ): void => {
+        const norm = body.isMarkdown
+          ? normalizeLabelInfo('`' + body.text + '`', true)
+          : normalizeLabelInfo(body.text, body.quoted);
+        shape = s;
+        label = norm.text;
+        isMarkdown = norm.isMarkdown;
+        inlineIcon = norm.inlineIcon;
+        hasExplicitLabel = true;
+      };
+
+      if (rem.startsWith('(((')) {
+        this.pos += 3;
+        applyBody('double-circle', this.readShapeBody(id, '(', [')))'], ')))'));
+      } else if (rem.startsWith('((')) {
+        this.pos += 2;
+        applyBody('circle', this.readShapeBody(id, '(', ['))'], '))'));
+      } else if (rem.startsWith('([')) {
+        this.pos += 2;
+        applyBody('stadium', this.readShapeBody(id, '[', ['])'], '])'));
+      } else if (rem.startsWith('(-')) {
+        this.pos += 2;
+        applyBody('ellipse', this.readShapeBody(id, '(', ['-)'], '-)'));
+      } else if (rem.startsWith('[[')) {
+        this.pos += 2;
+        applyBody('subroutine', this.readShapeBody(id, '[', [']]'], ']]'));
+      } else if (rem.startsWith('[(')) {
+        this.pos += 2;
+        applyBody('cylinder', this.readShapeBody(id, '(', [')]'], ')]'));
+      } else if (rem.startsWith('{{')) {
+        this.pos += 2;
+        applyBody('hexagon', this.readShapeBody(id, '{', ['}}'], '}}'));
+      } else if (rem.startsWith('[/')) {
+        this.pos += 2;
+        const body = this.readShapeBody(id, '[', ['/]','\\]'], '/] or \\]');
+        applyBody(body.closer === '/]' ? 'parallelogram' : 'trapezoid', body);
+      } else if (rem.startsWith('[\\')) {
+        this.pos += 2;
+        const body = this.readShapeBody(id, '[', ['\\]', '/]'], '\\] or /]');
+        applyBody(body.closer === '\\]' ? 'parallelogram-alt' : 'trapezoid-alt', body);
+      } else if (rem.startsWith('[')) {
+        this.pos += 1;
+        applyBody('rect', this.readShapeBody(id, '[', [']'], ']'));
+      } else if (rem.startsWith('(')) {
+        this.pos += 1;
+        applyBody('rounded', this.readShapeBody(id, '(', [')'], ')'));
+      } else if (rem.startsWith('{')) {
+        this.pos += 1;
+        applyBody('diamond', this.readShapeBody(id, '{', ['}'], '}'));
+      } else if (rem.startsWith('>')) {
+        this.pos += 1;
+        applyBody('asymmetric', this.readShapeBody(id, '[', [']'], ']'));
+      }
     }
 
     const classes: string[] = [];
@@ -494,7 +1256,7 @@ class LineScanner {
       this.pos += clsMatch[1]!.length;
     }
 
-    return { id, shape, label, classes };
+    return { id, shape, label, isMarkdown, inlineIcon, hasExplicitLabel, media, meta, classes };
   }
 
   readNodeGroup(): ParsedNodeExpr[] {
@@ -512,14 +1274,25 @@ class LineScanner {
     return group;
   }
 
-  private readPipeLabel(): string | null {
+  private readPipeLabel(): { text: string; isMarkdown: boolean } | null {
     this.skipSpaces();
     if (this.peek() !== '|') return null;
     this.pos++;
     const start = this.pos;
 
-    // Support quoted pipe labels like `-->|"text with | or arrows"|`
     this.skipSpaces();
+    if (this.src.startsWith('"`', this.pos)) {
+      const close = this.src.indexOf('`"', this.pos + 2);
+      if (close !== -1) {
+        let j = close + 2;
+        while (j < this.src.length && /\s/.test(this.src[j]!)) j++;
+        if (this.src[j] === '|') {
+          const norm = normalizeLabelInfo('`' + this.src.slice(this.pos + 2, close) + '`', true);
+          this.pos = j + 1;
+          return { text: norm.text, isMarkdown: norm.isMarkdown };
+        }
+      }
+    }
     if (this.peek() === '"') {
       const qStart = this.pos + 1;
       let i = qStart;
@@ -532,9 +1305,9 @@ class LineScanner {
           let j = i + 1;
           while (j < this.src.length && /\s/.test(this.src[j]!)) j++;
           if (this.src[j] === '|') {
-            const text = normalizeLabel(this.src.slice(qStart, i));
+            const norm = normalizeLabelInfo(this.src.slice(qStart, i), true);
             this.pos = j + 1;
-            return text;
+            return { text: norm.text, isMarkdown: norm.isMarkdown };
           }
           break;
         }
@@ -546,9 +1319,9 @@ class LineScanner {
     if (closeIdx === -1) {
       this.fail('Unclosed edge label (expected "|").');
     }
-    const text = normalizeLabel(this.src.slice(start, closeIdx));
+    const norm = normalizeLabelInfo(this.src.slice(start, closeIdx));
     this.pos = closeIdx + 1;
-    return text;
+    return { text: norm.text, isMarkdown: norm.isMarkdown };
   }
 
   private parseHeadChar(ch: string | undefined): EdgeHead {
@@ -562,133 +1335,152 @@ class LineScanner {
     this.skipSpaces();
     if (this.pos >= this.src.length) return null;
 
-    const rem = this.rest();
-
-    // Detect unsupported Mermaid v11 named edge IDs (`e1@-->`).
-    if (/^[A-Za-z_][A-Za-z0-9_-]*@/.test(rem)) {
-      this.fail('Named edge IDs ("id@-->") are not supported.');
+    const savedPos = this.pos;
+    let edgeId: string | null = null;
+    const idPrefix = this.rest().match(/^([A-Za-z_][A-Za-z0-9_-]*)@(?=[-=.o<x~])/);
+    if (idPrefix) {
+      edgeId = idPrefix[1]!;
+      this.pos += idPrefix[0].length;
     }
 
-    // Detect invalid single-dash arrows like `->`, `-o`, `-x`.
+    const rem = this.rest();
+
     if (/^-(?:>|o|x)(?!-)/.test(rem)) {
       this.fail(`Single-dash arrow "${rem.slice(0, 2)}" is not supported in flowcharts. Use "-->", "--o", or "--x" instead.`);
     }
 
-    // 1. Invisible edge: `~~~` (3 or more tildes)
+    // 1. Invisible edge: `~~~`
     let m = rem.match(/^(~{3,})/);
     if (m) {
       this.pos += m[0].length;
-      const label = this.readPipeLabel();
+      const pipe = this.readPipeLabel();
       return {
+        id: edgeId,
         lineStyle: 'invisible',
         startHead: 'none',
         endHead: 'none',
-        label,
+        label: pipe ? pipe.text : null,
+        isMarkdown: pipe ? pipe.isMarkdown : false,
         minLen: Math.max(1, m[1]!.length - 2),
       };
     }
 
-    // 2. Dotted inline text edge: `([<ox])?-. <text> .-(>+|[ox])?`
-    m = rem.match(/^([<ox])?-\.\s+((?:"(?:\\.|[^"])*"|[^.\r\n])+?)\s+\.-([>ox])?(?=\s|[A-Za-z0-9_]|$)/);
+    // 2. Dotted inline text edge
+    m = rem.match(/^([<ox])?-\.\s+("`[\s\S]*?`"|"(?:\\.|[^"])*"|[^.\r\n]+?)\s+\.-([>ox])?(?=\s|[A-Za-z0-9_]|$)/);
     if (m) {
-      const rawText = m[2]!.trim();
-      const unwrapped = rawText.startsWith('"') && rawText.endsWith('"') ? rawText.slice(1, -1) : rawText;
+      const norm = normalizeLabelInfo(m[2]!.trim());
       this.pos += m[0].length;
       return {
+        id: edgeId,
         lineStyle: 'dotted',
         startHead: this.parseHeadChar(m[1]),
         endHead: this.parseHeadChar(m[3]),
-        label: normalizeLabel(unwrapped),
+        label: norm.text,
+        isMarkdown: norm.isMarkdown,
         minLen: 1,
       };
     }
 
-    // 3. Direct dotted edge: `([<ox])?-\.+-(>+|[ox])?`
+    // 3. Direct dotted edge
     m = rem.match(/^([<ox])?(-\.+-)([>ox])?/);
     if (m) {
       const dots = (m[2]!.match(/\./g) ?? []).length;
       this.pos += m[0].length;
-      const label = this.readPipeLabel();
+      const pipe = this.readPipeLabel();
       return {
+        id: edgeId,
         lineStyle: 'dotted',
         startHead: this.parseHeadChar(m[1]),
         endHead: this.parseHeadChar(m[3]),
-        label,
+        label: pipe ? pipe.text : null,
+        isMarkdown: pipe ? pipe.isMarkdown : false,
         minLen: Math.max(1, dots),
       };
     }
 
-    // 4. Thick inline text edge: `([<ox])?== <text> ==(>|[ox]|=)`
-    m = rem.match(/^([<ox])?==\s+((?:"(?:\\.|[^"])*"|.+?))\s+(={2,})([>ox])?(?=\s|[A-Za-z0-9_]|$)/);
+    // 4. Thick inline text edge
+    m = rem.match(/^([<ox])?==\s+("`[\s\S]*?`"|"(?:\\.|[^"])*"|.+?)\s+(={2,})([>ox])?(?=\s|[A-Za-z0-9_]|$)/);
     if (m && (m[4] || m[3]!.length >= 3)) {
-      const rawText = m[2]!.trim();
-      const unwrapped = rawText.startsWith('"') && rawText.endsWith('"') ? rawText.slice(1, -1) : rawText;
+      const norm = normalizeLabelInfo(m[2]!.trim());
       this.pos += m[0].length;
       return {
+        id: edgeId,
         lineStyle: 'thick',
         startHead: this.parseHeadChar(m[1]),
         endHead: this.parseHeadChar(m[4]),
-        label: normalizeLabel(unwrapped),
+        label: norm.text,
+        isMarkdown: norm.isMarkdown,
         minLen: Math.max(1, m[3]!.length - (m[4] ? 1 : 2)),
       };
     }
 
-    // 5. Direct thick edge: `([<ox])?={2,}([>ox])?` (must be >=3 `=` if headless)
+    // 5. Direct thick edge
     m = rem.match(/^([<ox])?(={2,})([>ox])?/);
     if (m && (m[1] || m[3] || m[2]!.length >= 3)) {
       this.pos += m[0].length;
-      const label = this.readPipeLabel();
+      const pipe = this.readPipeLabel();
       return {
+        id: edgeId,
         lineStyle: 'thick',
         startHead: this.parseHeadChar(m[1]),
         endHead: this.parseHeadChar(m[3]),
-        label,
+        label: pipe ? pipe.text : null,
+        isMarkdown: pipe ? pipe.isMarkdown : false,
         minLen: Math.max(1, m[2]!.length - (m[3] || m[1] ? 1 : 2)),
       };
     }
 
-    // 6. Solid inline text edge: `([<ox])?-- <text> --(>|[ox]|-)`
-    m = rem.match(/^([<ox])?--\s+((?:"(?:\\.|[^"])*"|.+?))\s+(-{2,})([>ox])?(?=\s|[A-Za-z0-9_]|$)/);
+    // 6. Solid inline text edge
+    m = rem.match(/^([<ox])?--\s+("`[\s\S]*?`"|"(?:\\.|[^"])*"|.+?)\s+(-{2,})([>ox])?(?=\s|[A-Za-z0-9_]|$)/);
     if (m && (m[4] || m[3]!.length >= 3)) {
-      const rawText = m[2]!.trim();
-      const unwrapped = rawText.startsWith('"') && rawText.endsWith('"') ? rawText.slice(1, -1) : rawText;
+      const norm = normalizeLabelInfo(m[2]!.trim());
       this.pos += m[0].length;
       return {
+        id: edgeId,
         lineStyle: 'solid',
         startHead: this.parseHeadChar(m[1]),
         endHead: this.parseHeadChar(m[4]),
-        label: normalizeLabel(unwrapped),
+        label: norm.text,
+        isMarkdown: norm.isMarkdown,
         minLen: Math.max(1, m[3]!.length - (m[4] ? 1 : 2)),
       };
     }
 
-    // 7. Direct solid edge: `([<ox])?-{2,}([>ox])?` (must be >=3 `-` if headless, or have a head)
+    // 7. Direct solid edge
     m = rem.match(/^([<ox])?(-{2,})([>ox])?/);
     if (m && (m[1] || m[3] || m[2]!.length >= 3)) {
       this.pos += m[0].length;
-      const label = this.readPipeLabel();
+      const pipe = this.readPipeLabel();
       return {
+        id: edgeId,
         lineStyle: 'solid',
         startHead: this.parseHeadChar(m[1]),
         endHead: this.parseHeadChar(m[3]),
-        label,
+        label: pipe ? pipe.text : null,
+        isMarkdown: pipe ? pipe.isMarkdown : false,
         minLen: Math.max(1, m[2]!.length - (m[3] || m[1] ? 1 : 2)),
       };
     }
 
+    if (edgeId !== null) {
+      this.fail(`Expected an edge operator after "${edgeId}@".`);
+    }
+    this.pos = savedPos;
     return null;
   }
 }
 
 function parseStyleProps(raw: string): Record<string, string> {
   const props: Record<string, string> = {};
-  for (const part of raw.split(',')) {
+  // Split on unescaped commas (Mermaid allows \, inside stroke-dasharray).
+  const parts = raw.split(/(?<!\\),/);
+  for (const part of parts) {
     const trimmed = part.trim();
     if (!trimmed) continue;
     const colon = trimmed.indexOf(':');
     if (colon <= 0) continue;
     const key = trimmed.slice(0, colon).trim().toLowerCase();
-    const val = trimmed.slice(colon + 1).trim();
+    const val = trimmed.slice(colon + 1).trim().replace(/\\,/g, ',');
     if (key && val) props[key] = val;
   }
   return props;
@@ -714,17 +1506,30 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
     throw new Error(`Flowchart source exceeds the ${maxLines}-line limit.`);
   }
 
+  const config: FlowchartConfig = {
+    curve: null,
+    stepNumbers: false,
+    stepDuration: null,
+    markdownAutoWrap: true,
+  };
+
+  const front = parseYamlFrontMatter(rawLines, config);
+  let title: string | null = front.title;
+  const logicalLines = coalesceLogicalLines(rawLines, front.startIdx);
+
   let keyword: 'flowchart' | 'graph' | null = null;
   let direction: FlowchartDirection = 'TD';
 
   const nodeMap = new Map<string, FlowNode>();
   const nodes: FlowNode[] = [];
   const edges: FlowEdge[] = [];
+  const edgeById = new Map<string, FlowEdge>();
   const subgraphs: FlowSubgraph[] = [];
   const subgraphMap = new Map<string, FlowSubgraph>();
   const subgraphStack: Array<{ sg: FlowSubgraph; lineNo: number }> = [];
   const classDefs = new Map<string, ClassDefStyle>();
-  const pendingClasses: Array<{ nodeIds: string[]; className: string }> = [];
+  const pendingClasses: Array<{ targetIds: string[]; className: string }> = [];
+  const pendingTargetMeta: Array<{ id: string; meta: ParsedMetaRaw }> = [];
   let autoSgSeq = 0;
 
   function ensureNode(expr: ParsedNodeExpr, lineNo: number, activeSubgraph: FlowSubgraph | null): FlowNode {
@@ -732,8 +1537,16 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
     if (existing) {
       if (expr.shape !== null && expr.label !== null) {
         existing.shape = expr.shape;
-        existing.label = expr.label || expr.id;
+        existing.label = expr.hasExplicitLabel || EMPTY_DEFAULT_LABEL_SHAPES.has(expr.shape) ? expr.label : expr.label || expr.id;
+        existing.isMarkdown = expr.isMarkdown;
+        existing.hasExplicitLabel = expr.hasExplicitLabel;
         existing.declared = true;
+      }
+      if (expr.media) {
+        existing.media = { ...existing.media, ...expr.media };
+      }
+      if (expr.inlineIcon) {
+        existing.media = { ...existing.media, inlineIcon: true };
       }
       for (const cls of expr.classes) {
         if (!existing.classes.includes(cls)) existing.classes.push(cls);
@@ -751,13 +1564,26 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       throw new Error(`Line ${lineNo}: Flowchart exceeds the ${maxNodes}-node limit.`);
     }
 
+    const shape: NodeShape = expr.shape ?? 'rect';
+    const label =
+      expr.label !== null
+        ? expr.hasExplicitLabel || EMPTY_DEFAULT_LABEL_SHAPES.has(shape)
+          ? expr.label
+          : expr.label || expr.id
+        : expr.id;
+    const media: NodeMediaSpec | undefined =
+      expr.media || expr.inlineIcon ? { ...expr.media, ...(expr.inlineIcon ? { inlineIcon: true } : {}) } : undefined;
+
     const node: FlowNode = {
       id: expr.id,
-      label: expr.label !== null ? (expr.label || expr.id) : expr.id,
-      shape: expr.shape ?? 'rect',
+      label,
+      isMarkdown: expr.isMarkdown,
+      hasExplicitLabel: expr.hasExplicitLabel,
+      shape,
       declared: expr.shape !== null,
       subgraphId: activeSubgraph ? activeSubgraph.id : null,
       classes: [...expr.classes],
+      media,
       order: nodes.length,
     };
     nodeMap.set(node.id, node);
@@ -768,10 +1594,26 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
     return node;
   }
 
-  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
-    const lineNo = lineIdx + 1;
-    const withoutComment = stripLineComment(rawLines[lineIdx]!);
-    const statements = splitStatements(withoutComment);
+  for (const logical of logicalLines) {
+    const lineNo = logical.lineNo;
+    let cleaned = stripLineComment(logical.text).trim();
+    if (!cleaned) continue;
+
+    // Extract any %%{init: ...}%% directives on this line.
+    const initRe = /%%\{\s*init\s*:([\s\S]*?)\}%%/gi;
+    let initMatch: RegExpExecArray | null;
+    let hadInit = false;
+    while ((initMatch = initRe.exec(cleaned)) !== null) {
+      hadInit = true;
+      const initTitle = parseInitDirective(initMatch[1]!.trim(), lineNo, config);
+      if (initTitle && !title) title = initTitle;
+    }
+    if (hadInit) {
+      cleaned = cleaned.replace(initRe, '').trim();
+      if (!cleaned) continue;
+    }
+
+    const statements = splitStatements(cleaned);
 
     for (const rawStmt of statements) {
       const stmt = rawStmt.trim();
@@ -815,7 +1657,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
       }
 
       // `subgraph ...`
-      const sgMatch = stmt.match(/^subgraph(?:\s+(.*))?$/);
+      const sgMatch = stmt.match(/^subgraph(?:\s+([\s\S]*))?$/);
       if (sgMatch) {
         if (subgraphs.length >= maxSubgraphs) {
           fail(`Flowchart exceeds the ${maxSubgraphs}-subgraph limit.`);
@@ -823,26 +1665,34 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
         const arg = (sgMatch[1] ?? '').trim();
         let sgId = '';
         let sgTitle = '';
+        let sgTitleMd = false;
 
         if (!arg) {
           autoSgSeq++;
           sgId = `__sg_${autoSgSeq}`;
           sgTitle = '';
         } else {
-          // Form 1: `subgraph id ["Title"]` or `subgraph id [Title]`
-          const idBracket = arg.match(/^([A-Za-z_][A-Za-z0-9_-]*)\s*\[(.*)\]$/);
+          // Form 1: `subgraph id ["Title"]` or `subgraph id ["`Markdown`"]` or `subgraph id [Title]`
+          const idBracket = arg.match(/^([A-Za-z_][A-Za-z0-9_-]*)\s*\[([\s\S]*)\]$/);
           if (idBracket) {
             sgId = idBracket[1]!;
-            let rawTitle = idBracket[2]!.trim();
-            if (rawTitle.startsWith('"') && rawTitle.endsWith('"') && rawTitle.length >= 2) {
-              rawTitle = rawTitle.slice(1, -1);
-            }
-            sgTitle = normalizeLabel(rawTitle);
-          } else if (arg.startsWith('"') && arg.endsWith('"') && arg.length >= 2) {
-            // Form 2: `subgraph "Title"`
+            const norm = normalizeLabelInfo(idBracket[2]!.trim());
+            sgTitle = norm.text;
+            sgTitleMd = norm.isMarkdown;
+          } else if (arg.startsWith('"`') && arg.endsWith('`"') && arg.length >= 4) {
+            // Form 2a: `subgraph "`Markdown`"`
             autoSgSeq++;
             sgId = `__sg_${autoSgSeq}`;
-            sgTitle = normalizeLabel(arg.slice(1, -1));
+            const norm = normalizeLabelInfo(arg);
+            sgTitle = norm.text;
+            sgTitleMd = norm.isMarkdown;
+          } else if (arg.startsWith('"') && arg.endsWith('"') && arg.length >= 2) {
+            // Form 2b: `subgraph "Title"`
+            autoSgSeq++;
+            sgId = `__sg_${autoSgSeq}`;
+            const norm = normalizeLabelInfo(arg);
+            sgTitle = norm.text;
+            sgTitleMd = norm.isMarkdown;
           } else if (/^[A-Za-z_][A-Za-z0-9_-]*$/.test(arg)) {
             // Form 3: `subgraph id`
             sgId = arg;
@@ -853,7 +1703,9 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
             // Form 4: `subgraph Plain Title Words`
             autoSgSeq++;
             sgId = `__sg_${autoSgSeq}`;
-            sgTitle = normalizeLabel(arg);
+            const norm = normalizeLabelInfo(arg);
+            sgTitle = norm.text;
+            sgTitleMd = norm.isMarkdown;
           }
         }
 
@@ -865,8 +1717,10 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
         const sg: FlowSubgraph = {
           id: sgId,
           title: sgTitle,
+          titleIsMarkdown: sgTitleMd,
           parentId: parent ? parent.id : null,
           direction: null,
+          collapsed: false,
           nodeIds: [],
           childSubgraphIds: [],
           order: subgraphs.length,
@@ -897,25 +1751,27 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
         continue;
       }
 
-      // `classDef <name> <styles>`
-      const classDefMatch = stmt.match(/^classDef\s+([A-Za-z_][A-Za-z0-9_-]*)\s+(.+)$/);
+      // `classDef <name1,name2> <styles>`
+      const classDefMatch = stmt.match(/^classDef\s+([A-Za-z_][A-Za-z0-9_-]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_-]*)*)\s+(.+)$/);
       if (classDefMatch) {
-        const name = classDefMatch[1]!;
+        const names = classDefMatch[1]!.split(',').map((s) => s.trim()).filter(Boolean);
         const props = parseStyleProps(classDefMatch[2]!);
-        const tone = resolveClassDefTone(name, props);
-        classDefs.set(name, { name, props, tone });
+        for (const name of names) {
+          const tone = resolveClassDefTone(name, props);
+          classDefs.set(name, { name, props, tone });
+        }
         continue;
       }
       if (/^classDef\b/.test(stmt)) {
         fail('Invalid classDef statement. Expected "classDef name prop:value".');
       }
 
-      // `class <id1,id2> <className>`
+      // `class <id1,id2> <className>` (applies to nodes and named edges)
       const classMatch = stmt.match(/^class\s+([A-Za-z0-9_-]+(?:\s*,\s*[A-Za-z0-9_-]+)*)\s+([A-Za-z_][A-Za-z0-9_-]*)$/);
       if (classMatch) {
         const ids = classMatch[1]!.split(',').map((s) => s.trim()).filter(Boolean);
-        if (!ids.length) fail('Expected at least one node id in class statement.');
-        pendingClasses.push({ nodeIds: ids, className: classMatch[2]! });
+        if (!ids.length) fail('Expected at least one id in class statement.');
+        pendingClasses.push({ targetIds: ids, className: classMatch[2]! });
         continue;
       }
       if (/^class\b/.test(stmt)) {
@@ -938,7 +1794,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
         fail('Invalid linkStyle statement. Expected "linkStyle default|0,1 prop:value".');
       }
 
-      // `click <id> ...` — accepted, completely inert (never executes or links)
+      // `click <id> ...` — accepted, completely inert
       if (/^click\s+[A-Za-z_][A-Za-z0-9_-]*\b/.test(stmt)) {
         continue;
       }
@@ -951,7 +1807,7 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
         continue;
       }
 
-      // Otherwise parse node(s) and edge chain
+      // Otherwise parse node(s), standalone metadata statement (`e1@{...}` / `sg1@{ view: collapsed }`), or edge chain
       const scanner = new LineScanner(stmt, lineNo);
       const activeSubgraph = subgraphStack.at(-1)?.sg ?? null;
 
@@ -979,18 +1835,29 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
             if (edges.length >= maxEdges) {
               fail(`Flowchart exceeds the ${maxEdges}-edge limit.`);
             }
-            edges.push({
+            const edge: FlowEdge = {
               index: edges.length,
+              id: op.id,
               from: left.id,
               to: right.id,
               lineStyle: op.lineStyle,
               startHead: op.startHead,
               endHead: op.endHead,
               label: op.label,
+              isMarkdown: op.isMarkdown,
               minLen: op.minLen,
               fromIsSubgraph: leftIsSg,
               toIsSubgraph: rightIsSg,
-            });
+              classes: [],
+              curve: null,
+              animate: false,
+              animation: null,
+              step: null,
+            };
+            edges.push(edge);
+            if (edge.id) {
+              edgeById.set(edge.id, edge);
+            }
           }
         }
 
@@ -999,6 +1866,11 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
 
       if (!hasEdge) {
         for (const expr of leftGroup) {
+          // Check if this standalone `id@{ ... }` targets an edge or a subgraph view rather than creating a node.
+          if (expr.meta && expr.shape === null && expr.label === null) {
+            pendingTargetMeta.push({ id: expr.id, meta: expr.meta });
+            continue;
+          }
           const isSg = expr.shape === null && subgraphMap.has(expr.id) && !nodeMap.has(expr.id);
           if (!isSg) ensureNode(expr, lineNo, activeSubgraph);
         }
@@ -1014,6 +1886,63 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
     const unclosed = subgraphStack.at(-1)!;
     const label = unclosed.sg.title || unclosed.sg.id;
     throw new Error(`Line ${unclosed.lineNo}: Subgraph "${label}" is missing its "end".`);
+  }
+
+  // Apply standalone `id@{ ... }` metadata to edges or subgraphs (e.g., `e1@{ curve: basis, step: 1 }`, `one@{ view: collapsed }`).
+  for (const item of pendingTargetMeta) {
+    const entries = item.meta.entries;
+    const metaLine = item.meta.lineNo;
+
+    const edge = edgeById.get(item.id);
+    if (edge) {
+      if (entries['curve']) {
+        const mapped = mapMermaidCurve(entries['curve'].value);
+        if (!mapped) {
+          throw new Error(`Line ${metaLine}: Unknown curve "${entries['curve'].value}" on edge "${item.id}".`);
+        }
+        edge.curve = mapped;
+      }
+      if (entries['animate']) {
+        edge.animate = entries['animate'].value.toLowerCase() === 'true';
+      }
+      if (entries['animation']) {
+        const anim = entries['animation'].value.toLowerCase();
+        if (anim === 'fast' || anim === 'slow') {
+          edge.animation = anim;
+          edge.animate = true;
+        }
+      }
+      if (entries['step']) {
+        const n = Number(entries['step'].value);
+        if (Number.isInteger(n) && n >= 1) {
+          edge.step = n;
+        }
+      }
+      continue;
+    }
+
+    const sg = subgraphMap.get(item.id);
+    if (sg) {
+      if (entries['view']) {
+        const viewVal = entries['view'].value.toLowerCase();
+        if (viewVal === 'collapsed') sg.collapsed = true;
+        else if (viewVal === 'expanded') sg.collapsed = false;
+        else {
+          throw new Error(`Line ${metaLine}: Unsupported subgraph view "${entries['view'].value}" on "${item.id}". Use "collapsed" or "expanded".`);
+        }
+      }
+      continue;
+    }
+
+    // If a node already exists with this id (e.g. metadata without shape/label), keep it; otherwise fail if unknown target.
+    if (!nodeMap.has(item.id)) {
+      if (entries['view']) {
+        throw new Error(`Line ${metaLine}: Subgraph "${item.id}" not found for "@{ view: ${entries['view'].value} }".`);
+      }
+      if (entries['curve'] || entries['animate'] || entries['animation'] || entries['step']) {
+        throw new Error(`Line ${metaLine}: Edge "${item.id}" not found (declare it with "${item.id}@-->" first).`);
+      }
+    }
   }
 
   // Reconcile edges whose endpoint matched a subgraph declared AFTER the edge appeared.
@@ -1044,12 +1973,16 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
     sg.nodeIds = sg.nodeIds.filter((id) => finalNodeMap.has(id));
   }
 
-  // Apply `class nodeA,nodeB className` statements.
+  // Apply `class id1,id2 className` statements to matching nodes AND named edges.
   for (const item of pendingClasses) {
-    for (const id of item.nodeIds) {
+    for (const id of item.targetIds) {
       const node = finalNodeMap.get(id);
       if (node && !node.classes.includes(item.className)) {
         node.classes.push(item.className);
+      }
+      const edge = edgeById.get(id);
+      if (edge && !edge.classes.includes(item.className)) {
+        edge.classes.push(item.className);
       }
     }
   }
@@ -1061,6 +1994,8 @@ export function parseFlowchart(src: string, limits?: Partial<FlowchartLimits>): 
   return {
     keyword,
     direction,
+    title,
+    config,
     nodes: finalNodes,
     edges,
     subgraphs,

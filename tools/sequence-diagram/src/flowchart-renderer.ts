@@ -1,7 +1,8 @@
 import { decode, esc } from './renderer.ts';
 import { parseFlowchart } from './flowchart-parser.ts';
 import { layoutFlowchart } from './flowchart-layout.ts';
-import type { CanvasStyle, EdgeHead, EdgeRoutingStyle, FlowchartLimits, FlowchartRenderOptions, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, OrbitTone, OutcomeLabelStyle, Point, RenderedFlowchart } from './flowchart-types.ts';
+import { renderNodeShape, toneVar } from './flowchart-shapes.ts';
+import type { CanvasStyle, EdgeHead, EdgeRoutingStyle, FlowchartLimits, FlowchartRenderOptions, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, OutcomeLabelStyle, Point, RenderedFlowchart } from './flowchart-types.ts';
 
 let patternCounter = 0;
 
@@ -13,134 +14,14 @@ function fmt(n: number): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, '');
 }
 
-function toneVar(tone: OrbitTone): string {
-  return `var(--${tone})`;
-}
-
-function nodeFillStyle(tone: OrbitTone): string {
-  if (tone === 'gray') return '';
-  const c = toneVar(tone);
-  return ` style="fill:color-mix(in srgb,${c} 11%,var(--card));stroke:color-mix(in srgb,${c} 58%,var(--border))"`;
-}
-
-function renderNodeShape(ln: LayoutNode): string {
-  const { x, y, width: w, height: h, node, tone, decisionKind } = ln;
-  const cx = x + w / 2;
-  const cy = y + h / 2;
-  const style = nodeFillStyle(tone);
-  const shapeClass = `fc-shape${tone !== 'gray' ? ' fc-toned' : ''}`;
-
-  if (decisionKind === 'card') {
-    const accent = tone === 'gray' ? 'var(--amber)' : toneVar(tone);
-    const pillW = 76;
-    const pillH = 16;
-    const pillX = cx - pillW / 2;
-    const pillY = y + 7;
-    const gx = pillX + 10;
-    const gy = pillY + pillH / 2;
-    return (
-      `<rect class="${shapeClass}" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="10"${style}/>` +
-      `<rect class="fc-dpill" x="${fmt(pillX)}" y="${fmt(pillY)}" width="${pillW}" height="${pillH}" rx="8" style="fill:color-mix(in srgb,${accent} 16%,var(--card));stroke:color-mix(in srgb,${accent} 50%,transparent)"/>` +
-      `<path class="fc-dglyph" d="M${fmt(gx)},${fmt(gy - 4)} L${fmt(gx + 4)},${fmt(gy)} L${fmt(gx)},${fmt(gy + 4)} L${fmt(gx - 4)},${fmt(gy)} Z" style="stroke:${accent};fill:color-mix(in srgb,${accent} 24%,transparent)"/>` +
-      `<text class="fc-dtag" x="${fmt(pillX + 45)}" y="${fmt(pillY + 11)}" text-anchor="middle" style="fill:${accent}">DECISION</text>`
-    );
-  }
-
-  if (decisionKind === 'diamond') {
-    const pts = `${fmt(cx)},${fmt(y)} ${fmt(x + w)},${fmt(cy)} ${fmt(cx)},${fmt(y + h)} ${fmt(x)},${fmt(cy)}`;
-    return `<polygon class="${shapeClass}" points="${pts}"${style}/>`;
-  }
-
-  switch (node.shape) {
-    case 'rounded':
-      return `<rect class="${shapeClass}" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="14"${style}/>`;
-    case 'stadium':
-      return `<rect class="${shapeClass}" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="${fmt(h / 2)}"${style}/>`;
-    case 'subroutine': {
-      const inset = 10;
-      const lineStyle = tone !== 'gray' ? ` style="stroke:color-mix(in srgb,${toneVar(tone)} 58%,var(--border))"` : '';
-      return (
-        `<rect class="${shapeClass}" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="7"${style}/>` +
-        `<line class="fc-inner" x1="${fmt(x + inset)}" y1="${fmt(y)}" x2="${fmt(x + inset)}" y2="${fmt(y + h)}"${lineStyle}/>` +
-        `<line class="fc-inner" x1="${fmt(x + w - inset)}" y1="${fmt(y)}" x2="${fmt(x + w - inset)}" y2="${fmt(y + h)}"${lineStyle}/>`
-      );
-    }
-    case 'cylinder': {
-      const rx = w / 2;
-      const ry = Math.min(10, h * 0.17);
-      const topY = y + ry;
-      const botY = y + h - ry;
-      const d =
-        `M${fmt(x)},${fmt(topY)} ` +
-        `A${fmt(rx)},${fmt(ry)} 0 0,1 ${fmt(x + w)},${fmt(topY)} ` +
-        `V${fmt(botY)} ` +
-        `A${fmt(rx)},${fmt(ry)} 0 0,1 ${fmt(x)},${fmt(botY)} Z`;
-      const rimStyle = tone !== 'gray' ? ` style="stroke:color-mix(in srgb,${toneVar(tone)} 58%,var(--border))"` : '';
-      return (
-        `<path class="${shapeClass}" d="${d}"${style}/>` +
-        `<path class="fc-inner" d="M${fmt(x)},${fmt(topY)} A${fmt(rx)},${fmt(ry)} 0 0,0 ${fmt(x + w)},${fmt(topY)}"${rimStyle}/>`
-      );
-    }
-    case 'circle':
-      return `<circle class="${shapeClass}" cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(w / 2)}"${style}/>`;
-    case 'double-circle': {
-      const r = w / 2;
-      const innerStyle = tone !== 'gray' ? ` style="stroke:color-mix(in srgb,${toneVar(tone)} 58%,var(--border))"` : '';
-      return (
-        `<circle class="${shapeClass}" cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(r)}"${style}/>` +
-        `<circle class="fc-inner" cx="${fmt(cx)}" cy="${fmt(cy)}" r="${fmt(Math.max(4, r - 5))}"${innerStyle}/>`
-      );
-    }
-    case 'hexagon': {
-      const cut = Math.min(16, h * 0.36);
-      const pts = [
-        `${fmt(x + cut)},${fmt(y)}`,
-        `${fmt(x + w - cut)},${fmt(y)}`,
-        `${fmt(x + w)},${fmt(cy)}`,
-        `${fmt(x + w - cut)},${fmt(y + h)}`,
-        `${fmt(x + cut)},${fmt(y + h)}`,
-        `${fmt(x)},${fmt(cy)}`,
-      ].join(' ');
-      return `<polygon class="${shapeClass}" points="${pts}"${style}/>`;
-    }
-    case 'parallelogram': {
-      const sk = Math.min(15, w * 0.16);
-      const pts = `${fmt(x + sk)},${fmt(y)} ${fmt(x + w)},${fmt(y)} ${fmt(x + w - sk)},${fmt(y + h)} ${fmt(x)},${fmt(y + h)}`;
-      return `<polygon class="${shapeClass}" points="${pts}"${style}/>`;
-    }
-    case 'parallelogram-alt': {
-      const sk = Math.min(15, w * 0.16);
-      const pts = `${fmt(x)},${fmt(y)} ${fmt(x + w - sk)},${fmt(y)} ${fmt(x + w)},${fmt(y + h)} ${fmt(x + sk)},${fmt(y + h)}`;
-      return `<polygon class="${shapeClass}" points="${pts}"${style}/>`;
-    }
-    case 'trapezoid': {
-      const sk = Math.min(15, w * 0.16);
-      const pts = `${fmt(x + sk)},${fmt(y)} ${fmt(x + w - sk)},${fmt(y)} ${fmt(x + w)},${fmt(y + h)} ${fmt(x)},${fmt(y + h)}`;
-      return `<polygon class="${shapeClass}" points="${pts}"${style}/>`;
-    }
-    case 'trapezoid-alt': {
-      const sk = Math.min(15, w * 0.16);
-      const pts = `${fmt(x)},${fmt(y)} ${fmt(x + w)},${fmt(y)} ${fmt(x + w - sk)},${fmt(y + h)} ${fmt(x + sk)},${fmt(y + h)}`;
-      return `<polygon class="${shapeClass}" points="${pts}"${style}/>`;
-    }
-    case 'asymmetric': {
-      const notch = Math.min(14, w * 0.16);
-      const pts = `${fmt(x)},${fmt(y)} ${fmt(x + w)},${fmt(y)} ${fmt(x + w)},${fmt(y + h)} ${fmt(x)},${fmt(y + h)} ${fmt(x + notch)},${fmt(cy)}`;
-      return `<polygon class="${shapeClass}" points="${pts}"${style}/>`;
-    }
-    case 'rect':
-    default:
-      return `<rect class="${shapeClass}" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="10"${style}/>`;
-  }
-}
-
 function renderNodeText(ln: LayoutNode): string {
-  const { x, y, width: w, height: h, lines, node, decisionKind } = ln;
+  const { x, y, width: w, height: h, lines, node, decisionKind, textBox } = ln;
+  if (lines.length === 0) return '';
   const lineH = 17.5;
-  const textX = x + w / 2;
-  const yOffset = node.shape === 'cylinder' ? 4 : decisionKind === 'card' ? 8 : 0;
+  const textX = textBox ? textBox.x + textBox.width / 2 : x + w / 2;
+  const textCy = textBox ? textBox.y + textBox.height / 2 : y + h / 2;
   const totalH = lines.length * lineH;
-  const startY = y + h / 2 - totalH / 2 + 13 + yOffset;
+  const startY = textCy - totalH / 2 + 13;
   const cls = decisionKind !== null || node.shape === 'stadium' ? 'fc-lbl fc-lbl-strong' : 'fc-lbl';
 
   return lines

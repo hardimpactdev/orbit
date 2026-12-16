@@ -1,6 +1,6 @@
 import { renderSequenceDiagramSvg } from './src/index.ts';
 import { renderFlowchartSvg } from './src/flowchart-renderer.ts';
-import { NICKS_CHART, SAMPLES } from './samples.js';
+import { NAMED_SHAPES_SAMPLES, NICKS_CHART, SAMPLES } from './samples.js';
 import {
   INSTALL_SEQUENCE_URL,
   renderElementCloseups,
@@ -174,12 +174,13 @@ function renderEditor() {
   }
 }
 
-function renderGallery() {
-  const list = document.getElementById('gallery-list');
+function renderSampleList(listId, samples) {
+  const list = document.getElementById(listId);
+  if (!list) return;
   list.replaceChildren();
   const opts = renderOptions();
 
-  for (const sample of SAMPLES) {
+  for (const sample of samples) {
     const card = document.createElement('article');
     card.className = 'sample-card';
     card.id = `sample-${sample.id}`;
@@ -261,6 +262,11 @@ function renderGallery() {
 
     list.append(card);
   }
+}
+
+function renderGallery() {
+  renderSampleList('gallery-list', SAMPLES);
+  renderSampleList('named-shapes-list', NAMED_SHAPES_SAMPLES);
 }
 
 function renderFamilySection() {
