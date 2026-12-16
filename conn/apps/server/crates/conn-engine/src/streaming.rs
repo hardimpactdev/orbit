@@ -247,6 +247,9 @@ struct Track {
     at: Option<u64>,
     /// The newest snapshot whose text has not all been delivered yet.
     held: Option<Draft>,
+    /// When undelivered text first began waiting in [`Self::held`]; bounds how far
+    /// continuous chunks can push [`Self::due_at`].
+    held_since: Option<u64>,
     due_at: u64,
     scan: Scan,
 }
@@ -285,6 +288,7 @@ fn with_text(mut draft: Draft, text: &str) -> Draft {
 pub(crate) struct AssistantStreaming {
     mode: ResponseStreamingMode,
     idle_flush_ms: u64,
+    max_hold_ms: u64,
     tracks: Vec<Track>,
 }
 
@@ -297,6 +301,9 @@ impl AssistantStreaming {
         Self {
             mode,
             idle_flush_ms,
+            // Bound continuous streaming inside an open fence or long paragraph so chunks
+            // arriving faster than `idle_flush_ms` cannot starve delivery indefinitely.
+            max_hold_ms: idle_flush_ms.saturating_add(THROTTLE_MS),
             tracks: Vec::new(),
         }
     }
@@ -349,16 +356,26 @@ impl AssistantStreaming {
             .map(|p| p.delivered.clone())
             .unwrap_or_default();
         let previous_at = previous.as_ref().and_then(|p| p.at);
-        let due_at = now.saturating_add(self.idle_flush_ms);
+        let previous_held_since = previous.as_ref().and_then(|p| p.held_since);
+        let bounded_due = |now: u64, held_since: Option<u64>| {
+            let idle = now.saturating_add(self.idle_flush_ms);
+            match held_since {
+                Some(since) => idle.min(since.saturating_add(self.max_hold_ms)),
+                None => idle,
+            }
+        };
         if previous_at.is_some_and(|at| now.saturating_sub(at) < THROTTLE_MS) {
             let scan = previous.map(|p| p.scan).unwrap_or_default();
             let held = (text != delivered).then_some(draft);
+            let held_since = held.as_ref().map(|_| previous_held_since.unwrap_or(now));
+            let due_at = bounded_due(now, held_since);
             self.track(Track {
                 key,
                 thread_id,
                 delivered,
                 at: previous_at,
                 held,
+                held_since,
                 due_at,
                 scan,
             });
@@ -379,12 +396,15 @@ impl AssistantStreaming {
         // provider rewrite or truncation is not a prefix and replaces it.
         if delivered.starts_with(ready.as_str()) {
             let held = (text != delivered).then_some(draft);
+            let held_since = held.as_ref().map(|_| previous_held_since.unwrap_or(now));
+            let due_at = bounded_due(now, held_since);
             self.track(Track {
                 key,
                 thread_id,
                 delivered,
                 at: previous_at,
                 held,
+                held_since,
                 due_at,
                 scan,
             });
@@ -392,12 +412,15 @@ impl AssistantStreaming {
         }
         let out = with_text(draft.clone(), &ready);
         let held = (ready != text).then_some(draft);
+        let held_since = held.as_ref().map(|_| now);
+        let due_at = bounded_due(now, held_since);
         self.track(Track {
             key,
             thread_id,
             delivered: ready,
             at: Some(now),
             held,
+            held_since,
             due_at,
             scan,
         });
@@ -423,6 +446,7 @@ impl AssistantStreaming {
             let Some(draft) = track.held.take() else {
                 continue;
             };
+            track.held_since = None;
             if let Some((_, _, text)) = streamed(&draft) {
                 track.delivered = text.to_owned();
             }
@@ -781,6 +805,38 @@ mod tests {
         filter.forget_thread("thread");
         assert_eq!(filter.next_idle_flush_at(), None);
         assert!(filter.take_idle_flushes(10_000).is_empty());
+    }
+
+    #[test]
+    fn continuous_chunks_in_open_fence_flush_at_max_hold() {
+        run(
+            P,
+            &[
+                Text(0, "```rs\nlet a = 1;\n", None),
+                Text(300, "```rs\nlet a = 1;\nlet b = 2;\n", None),
+                Text(600, "```rs\nlet a = 1;\nlet b = 2;\nlet c = 3;\n", None),
+                Text(
+                    900,
+                    "```rs\nlet a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n",
+                    None,
+                ),
+                // Without max_hold_ms, due_at would keep sliding to 900 + 800 = 1_700.
+                DueAt(Some(1_200)),
+                Idle(1_199, &[]),
+                Idle(
+                    1_200,
+                    &["```rs\nlet a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n"],
+                ),
+                DueAt(None),
+                // Next chunk starts a fresh window after the forced flush.
+                Text(
+                    1_300,
+                    "```rs\nlet a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\nlet e = 5;\n",
+                    None,
+                ),
+                DueAt(Some(2_100)),
+            ],
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ use super::schema::COLLECTIONS;
 use super::{Store, StoreRead, StoreResult, entities, err, keyed_rows, parse, thread};
 
 impl Store {
+    #[cfg(test)]
     pub(crate) fn thread_projection(&self, thread_id: &str) -> StoreResult<Option<Value>> {
         self.reader().thread_projection(thread_id)
     }
@@ -101,6 +102,10 @@ impl StoreRead<'_> {
             })
             .map_err(err)?;
         rows.map(|row| row.map_err(err)).collect()
+    }
+
+    pub(crate) fn thread(&self, thread_id: &str) -> StoreResult<Option<Value>> {
+        thread(self.conn, thread_id)
     }
 
     pub(crate) fn thread_exists(&self, thread_id: &str) -> StoreResult<bool> {

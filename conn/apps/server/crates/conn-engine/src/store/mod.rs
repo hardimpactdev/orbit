@@ -7,8 +7,9 @@
 //! `thread_outline`) run on [`ReadPool`] so they never block live streaming commits. Nothing here
 //! keeps a thread's history in memory; snapshots and replays read it back from SQLite.
 //!
-//! Settings: WAL, `synchronous=NORMAL` (no fsync per commit), 4 MiB writer / 2 MiB reader page
-//! cache, no mmap, and per-connection prepared statement caching (`prepare_cached`).
+//! Settings: WAL, `synchronous=NORMAL` (no fsync per commit), 16 MiB writer / 8 MiB reader page
+//! cache (allocated lazily), no mmap, 16 MiB WAL limit, and per-connection prepared statement
+//! caching (`prepare_cached`).
 
 use std::path::Path;
 
@@ -46,7 +47,7 @@ pub(crate) use timeline::TRANSCRIPT_INTERRUPTS_SQL;
 pub(crate) use timeline::TRANSCRIPT_ITEMS_SQL;
 pub(crate) use tx_read::CaptureFolder;
 pub(crate) use wakes::ThreadWakes;
-pub(crate) use write::{Draft, Instance};
+pub(crate) use write::{Draft, Instance, cap_inline_tool_output};
 
 use lease::Owner;
 use schema::{ROW_EVENT_TYPES, SCHEMA, migrate};
@@ -279,9 +280,9 @@ impl Store {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
-             PRAGMA cache_size=-4096;
+             PRAGMA cache_size=-16384;
              PRAGMA mmap_size=0;
-             PRAGMA journal_size_limit=4194304;",
+             PRAGMA journal_size_limit=16777216;",
         )
         .map_err(err)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
