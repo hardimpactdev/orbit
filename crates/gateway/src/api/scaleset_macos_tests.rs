@@ -3852,22 +3852,54 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
         assert_eq!(b_still_q["error"]["code"], "ci.scaleset_quarantined");
         assert!(!gh.state.lock().unwrap().runners[&runner_id_b].deleted);
 
-        // 3. Now simulate verified completion on BOTH Technician and GitHub:
-        //    - Technician's journal holds verified `RunOutcome::MacosNative { cleanup_verified: true }`
-        //    - `CancelOrder` for `order_b` returns `Finished`
-        //    - GitHub runner B is now offline/idle (`busy: false, status: "offline", assignedRequest: null`)
-        let verified_journal_receipt = orbit_proto::ActionResult::success(
-            Uuid::new_v4(),
-            serde_json::to_value(RunOutcome::MacosNative(MacosRunResult {
-                run_id: "nick-inflight-1".into(),
-                runner_name: "orbit-ci-nick-inflight-1".into(),
-                slot: "slot-1".into(),
-                exit_code: 0,
-                cleanup_verified: true,
-                output_tail: "finished cleanly".into(),
-            }))
-            .unwrap(),
-        );
+        // A recovered Technician answers the expired probe with the failed job plus cleanup
+        // proof. This fixture is also checked against a real post-restart agent journal answer.
+        let verified_journal_receipt: orbit_proto::ActionResult =
+            serde_json::from_str(include_str!(
+                "../../../../dev/fixtures/ci-scaleset-macos-native/recovered-interruption.json"
+            ))
+            .unwrap();
+        assert!(!verified_journal_receipt.ok);
+        cancel_replies
+            .lock()
+            .unwrap()
+            .insert(order_b.clone(), CancelOrderReply::Finished);
+        // Even while idle on GitHub, a stale, incomplete or unverified receipt cannot free B.
+        {
+            let mut gh_st = gh.state.lock().unwrap();
+            let rb = gh_st.runners.get_mut(&runner_id_b).unwrap();
+            rb.busy = false;
+            rb.status = Some("offline".into());
+            rb.assigned_request = None;
+        }
+        for (field, value) in [
+            ("run_id", json!("nick-inflight-0")),
+            ("runner_name", json!("orbit-ci-nick-inflight-0")),
+            ("cleanup_verified", json!(false)),
+            ("disposition", Value::Null),
+        ] {
+            let mut stale = verified_journal_receipt.clone();
+            stale.output[field] = value;
+            agent.restore_receipt(
+                orbit_proto::Receipt {
+                    order: order_b.clone(),
+                    result: stale,
+                },
+                action::CI_SCALESET_RUN,
+            );
+            let (status, body) = call(
+                &s,
+                Method::POST,
+                "/api/v1/ci/scaleset/macos-native",
+                Some(repo_a_body(5602, "macos-swift-b", 9699)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "ci.scaleset_quarantined");
+            let blocked = mdb::get_assignment(op_b_id).await.unwrap().unwrap();
+            assert!(!blocked.technician_cleanup_verified);
+            assert_eq!(blocked.phase, AssignmentPhase::Quarantined);
+        }
         agent.restore_receipt(
             orbit_proto::Receipt {
                 order: order_b.clone(),
@@ -3875,17 +3907,8 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
             },
             action::CI_SCALESET_RUN,
         );
-        cancel_replies
-            .lock()
-            .unwrap()
-            .insert(order_b.clone(), CancelOrderReply::Finished);
         {
             let mut gh_st = gh.state.lock().unwrap();
-            let rb = gh_st.runners.get_mut(&runner_id_b).unwrap();
-            rb.busy = false;
-            rb.status = Some("offline".into());
-            rb.assigned_request = None;
-
             // Prepare a fresh workflow run 5602 on label B so admission immediately runs after
             // pre-admission quarantine recovery deletes old Scale Set B and creates a fresh one!
             let a = gh_st.repos.get_mut(REPO_A_NAME).unwrap();
@@ -3936,6 +3959,10 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
             SetPhase::Cleaned
         );
         assert!(agent.resent().contains(&order_b));
+        let cleaned = mdb::get_assignment(op_b_id).await.unwrap().unwrap();
+        assert!(cleaned.technician_cleanup_verified && cleaned.hub_cleanup_verified);
+        let original = finished_within(&s, &op_b_id.to_string(), Duration::from_secs(10)).await;
+        assert_eq!(original["error_code"], "scaleset.quarantined");
         {
             let gh_st = gh.state.lock().unwrap();
             assert!(gh_st.runners[&runner_id_b].deleted);

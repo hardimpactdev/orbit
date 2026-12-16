@@ -271,14 +271,22 @@ impl rpc::Handler for MacRpcHandler {
     }
 
     fn cancel_order(&self, call: rpc::CancelOrder) -> Result<rpc::CancelOrderReply, String> {
-        let order_id = call.id.clone();
-        let reply = self.in_flight.cancel(&self.journal, call)?;
-        if reply == rpc::CancelOrderReply::Signaled {
-            // Wake any active or preflight native macOS CI Scale Set job immediately via its
-            // channel handle without touching host locks or disk.
-            let _ = self.ctx.scaleset.signal_active_order(&order_id);
+        if call.kind != action::CI_SCALESET_RUN {
+            return self.in_flight.cancel(&self.journal, call);
         }
-        Ok(reply)
+        if !orbit_proto::is_order_id(&call.id) {
+            return Err("validation.failed: invalid order id".into());
+        }
+        // Serialize journal recovery with delivery of this order only. Other orders remain
+        // cancellable while we check process and directory absence.
+        let Some(_claim) = self.in_flight.claim_or_signal(&call.id, true) else {
+            self.ctx.scaleset.signal_active_order(&call.id);
+            return Ok(rpc::CancelOrderReply::Signaled);
+        };
+        self.ctx
+            .scaleset
+            .cancel_idle_order(&self.journal, &call.id)
+            .map_err(|err| format!("operation.cancel_failed: {err}"))
     }
 
     fn process_logs(&self, _: rpc::ProcessLogs) -> Result<rpc::ProcessLogsReply, String> {
@@ -941,11 +949,18 @@ pub struct InFlight(Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
 
 impl InFlight {
     fn claim(&self, order: &str) -> Option<Claim> {
+        self.claim_or_signal(order, false)
+    }
+
+    fn claim_or_signal(&self, order: &str, signal: bool) -> Option<Claim> {
         let mut map = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map.contains_key(order) {
+        if let Some(cancel) = map.get(order) {
+            if signal {
+                cancel.store(true, Ordering::Release);
+            }
             return None;
         }
         let cancel = Arc::new(AtomicBool::new(false));

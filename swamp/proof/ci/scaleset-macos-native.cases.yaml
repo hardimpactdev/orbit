@@ -247,6 +247,7 @@ cases:
       - "A third assignment waits reactively until a running assignment completes verified Hub and Technician cleanup, then claims and reuses the freed slot"
       - "Independent cancellation cancels one assignment cleanly with verified MacosCleanupEvidence while the concurrent sibling completes unaffected"
       - "Lost replies, missing/mismatched MacosCleanupEvidence, or Gateway restart while in flight durably quarantine only that slot across restarts without replaying or admitting untrusted jobs"
+      - "After Technician restart or late helper exit, CancelOrder and expired journal recall keep the original job failed and allow reuse only with exact verified cleanup from both sides"
     summary: Prove concurrent 2-slot macos_native execution, third-assignment waiting and slot reuse, independent cancellation, denial controls, lost-reply quarantine, and restart recovery against an isolated synthetic fixture.
     act: []
     expect: []

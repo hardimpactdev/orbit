@@ -2084,14 +2084,12 @@ fn startup_recovery_handles_active_starting_uncertain_recycled_reboot_corrupt_an
             )
             .unwrap();
         store
-            .save_order(
+            .record_run_started(
+                "run-crashed-active",
                 "ord-crashed-active",
-                &LedgerRecord::Started {
-                    order_id: "ord-crashed-active".into(),
-                    run_id: "run-crashed-active".into(),
-                    slot: 0,
-                    started_at: Utc::now(),
-                },
+                "runner-crash",
+                SlotId::Slot0,
+                Utc::now(),
             )
             .unwrap();
 
@@ -2125,10 +2123,10 @@ fn startup_recovery_handles_active_starting_uncertain_recycled_reboot_corrupt_an
         let replay_err = runner
             .execute(sample_assignment("ord-crashed-active", "run-new-id", jit))
             .unwrap_err();
-        assert_eq!(replay_err.code(), "ci.scaleset_interrupted");
+        assert_eq!(replay_err.code(), "ci.scaleset_replay_refused");
         assert_eq!(
             runner.cancel_order("ord-crashed-active").unwrap(),
-            CancelOrderReply::Recovering
+            CancelOrderReply::Finished
         );
     }
 
@@ -2236,9 +2234,18 @@ fn startup_recovery_handles_active_starting_uncertain_recycled_reboot_corrupt_an
     // Case D: Active slot from previous boot -> zero signals sent, job_dir removed, slot freed.
     {
         let state_dir = root.join("case-d-state");
-        let job_dir = root.join("case-d-jobs/slot-0/run-old-boot");
+        let job_dir = root.join("jobs/slot-0/run-old-boot");
         fs::create_dir_all(&job_dir).unwrap();
         let store = DurableStore::new(&state_dir);
+        store
+            .record_run_started(
+                "run-old-boot",
+                "ord-old-boot",
+                "runner-old-boot",
+                SlotId::Slot0,
+                Utc::now(),
+            )
+            .unwrap();
         store
             .save_slot(
                 SlotId::Slot0,
@@ -2435,6 +2442,15 @@ fn starting_and_corrupt_quarantine_cannot_clear_on_same_boot_without_positive_ab
 
     let job_dir_0 = root.join("jobs/slot-0/run-starting");
     fs::create_dir_all(&job_dir_0).unwrap();
+    store
+        .record_run_started(
+            "run-starting",
+            "ord-starting",
+            "runner-start",
+            SlotId::Slot0,
+            Utc::now(),
+        )
+        .unwrap();
     store
         .save_slot(
             SlotId::Slot0,
@@ -3625,14 +3641,12 @@ exit 0
     let job_dir_2 = root.join("jobs/slot-0/run-both-fail");
     fs::create_dir_all(&job_dir_2).unwrap();
     store_2
-        .save_order(
+        .record_run_started(
+            "run-both-fail",
             "ord-both-fail",
-            &LedgerRecord::Started {
-                order_id: "ord-both-fail".into(),
-                run_id: "run-both-fail".into(),
-                slot: 0,
-                started_at: Utc::now(),
-            },
+            "runner-both-fail",
+            SlotId::Slot0,
+            Utc::now(),
         )
         .unwrap();
     store_2
@@ -3955,6 +3969,15 @@ fn darwin_zombie_only_and_eperm_signal_race_fail_closed_correctly() {
         let rec_dir_ok = root.join("jobs/slot-0/run-rec-eperm-ok");
         fs::create_dir_all(&rec_dir_ok).unwrap();
         let store_ok = DurableStore::new(&rec_state_ok);
+        store_ok
+            .record_run_started(
+                "run-rec-eperm-ok",
+                "ord-rec-eperm-ok",
+                "runner-rec",
+                SlotId::Slot0,
+                Utc::now(),
+            )
+            .unwrap();
         store_ok
             .save_slot(
                 SlotId::Slot0,
@@ -4361,6 +4384,15 @@ fn darwin_xnu_exiting_process_classification_and_post_signal_eperm_transitions()
         let rec_dir = root.join("jobs/slot-0/run-rec-eperm-exiting");
         fs::create_dir_all(&rec_dir).unwrap();
         let store = DurableStore::new(&rec_state);
+        store
+            .record_run_started(
+                "run-rec-eperm-exiting",
+                "ord-rec-eperm-exiting",
+                "runner-rec",
+                SlotId::Slot0,
+                Utc::now(),
+            )
+            .unwrap();
         store
             .save_slot(
                 SlotId::Slot0,
@@ -5446,6 +5478,7 @@ fn shared_cancellation_rpc_covers_fenced_signaled_unverified_recovering_and_inva
             &LedgerRecord::Started {
                 order_id: "ord.mac.recovering.1".into(),
                 run_id: "mac-recovering-1".into(),
+                runner_name: "runner-recovering-1".into(),
                 slot: 0,
                 started_at: Utc::now(),
             },
@@ -5556,17 +5589,12 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
         let store = DurableStore::new(&state_dir);
         let job_dir = root.join("jobs").join("slot-0").join("mac-int-1");
         store
-            .record_run_started("mac-int-1", "ord.ev.int.1", SlotId::Slot0, Utc::now())
-            .unwrap();
-        store
-            .save_order(
+            .record_run_started(
+                "mac-int-1",
                 "ord.ev.int.1",
-                &LedgerRecord::Started {
-                    order_id: "ord.ev.int.1".into(),
-                    run_id: "mac-int-1".into(),
-                    slot: 0,
-                    started_at: Utc::now(),
-                },
+                "runner-int-1",
+                SlotId::Slot0,
+                Utc::now(),
             )
             .unwrap();
         store
@@ -5639,17 +5667,12 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
         let state_rec = root.join("state-int-recovered");
         let store_rec = DurableStore::new(&state_rec);
         store_rec
-            .record_run_started("mac-rec-1", "ord.ev.rec.1", SlotId::Slot0, Utc::now())
-            .unwrap();
-        store_rec
-            .save_order(
+            .record_run_started(
+                "mac-rec-1",
                 "ord.ev.rec.1",
-                &LedgerRecord::Started {
-                    order_id: "ord.ev.rec.1".into(),
-                    run_id: "mac-rec-1".into(),
-                    slot: 0,
-                    started_at: Utc::now(),
-                },
+                "runner-rec-1",
+                SlotId::Slot0,
+                Utc::now(),
             )
             .unwrap();
         let host_rec = OfflineUnixHost::trusted_macos_arm64(root.join("ev-int-rec.lock"));
@@ -5882,7 +5905,13 @@ fn evidence_based_attestation_refuses_false_not_created_on_restart_quarantine_du
         //     emits NO cleanup evidence!
         let store = DurableStore::new(&state_dir);
         store
-            .record_run_started("mac-already-ran", "ord.ev.prior", SlotId::Slot0, Utc::now())
+            .record_run_started(
+                "mac-already-ran",
+                "ord.ev.prior",
+                "runner-prior",
+                SlotId::Slot0,
+                Utc::now(),
+            )
             .unwrap();
         assert_eq!(
             runner
@@ -7048,6 +7077,116 @@ exit 0
     );
 }
 
+#[tokio::test]
+async fn restarted_native_order_answers_expired_hub_probe_with_only_verified_cleanup() {
+    use orbit_proto::action::CI_SCALESET_RUN;
+
+    let tmp = TestTempDir::new();
+    let root = tmp.path();
+    let state_dir = root.join("state");
+    let store = DurableStore::new(&state_dir);
+    let journal = crate::journal::Journal::open(&state_dir.join("journal")).unwrap();
+    let order = "op.inflight.1";
+    let run = "nick-inflight-1";
+    let runner = "orbit-ci-nick-inflight-1";
+    let slot = SlotId::Slot1;
+    let job_dir = root.join("jobs/slot-1").join(run);
+    fs::create_dir_all(&job_dir).unwrap();
+    journal.start(order, CI_SCALESET_RUN).unwrap();
+    store
+        .record_run_started(run, order, runner, slot, Utc::now())
+        .unwrap();
+    store
+        .save_slot(
+            slot,
+            &SlotRecord::Active {
+                order_id: order.into(),
+                run_id: run.into(),
+                runner_name: runner.into(),
+                boot_id: "prior-boot".into(),
+                pid: 123,
+                pgid: 123,
+                process_start_time: None,
+                job_dir: job_dir.clone(),
+                started_at: Utc::now(),
+            },
+        )
+        .unwrap();
+    let host = OfflineUnixHost::trusted_macos_arm64(host_lock_path(root));
+    let cfg = test_config(
+        root,
+        write_script(root, "ok.sh", MACOS_BOOTSTRAP_CONTRACT),
+        create_pinned_runner_source(root, "#!/bin/sh\nexit 0\n"),
+    );
+    let restart = || NativeRunner::with_host(&state_dir, cfg.clone(), host.clone());
+    let first = restart();
+    first.recover_on_startup().unwrap();
+    assert_eq!(first.status().free_count(), 2);
+    assert!(!job_dir.exists());
+    drop(first);
+
+    // Reopen without slot state. Neither a missing journal nor a different run fence proves cleanup.
+    let second = restart();
+    second.recover_on_startup().unwrap();
+    let empty = crate::journal::Journal::open(&root.join("empty")).unwrap();
+    assert_eq!(
+        second.cancel_idle_order(&empty, order).unwrap(),
+        CancelOrderReply::Recovering
+    );
+    assert!(empty.get(order).unwrap().is_none());
+    let fence = state_dir.join("scaleset/runs").join(format!("{run}.json"));
+    let original = fs::read(&fence).unwrap();
+    fs::remove_file(&fence).unwrap();
+    assert_eq!(
+        second.cancel_idle_order(&journal, order).unwrap(),
+        CancelOrderReply::Recovering
+    );
+    store
+        .record_run_started(run, "other.order", runner, slot, Utc::now())
+        .unwrap();
+    assert_eq!(
+        second.cancel_idle_order(&journal, order).unwrap(),
+        CancelOrderReply::Recovering
+    );
+    assert!(journal.get(order).unwrap().unwrap().result.is_none());
+    fs::write(fence, original).unwrap();
+    fs::create_dir_all(&job_dir).unwrap();
+    assert_eq!(
+        second.cancel_idle_order(&journal, order).unwrap(),
+        CancelOrderReply::Recovering
+    );
+    fs::remove_dir(&job_dir).unwrap();
+
+    assert_eq!(
+        second.cancel_idle_order(&journal, order).unwrap(),
+        CancelOrderReply::Finished
+    );
+    let seal = orbit_proto::seal::SealKey::generate();
+    let probe = orbit_proto::Order::sealed(
+        order.into(),
+        CI_SCALESET_RUN.into(),
+        "nick",
+        &serde_json::json!({}),
+        Utc::now() - chrono::TimeDelta::minutes(1),
+        &seal.public(),
+    )
+    .unwrap();
+    let recall = journal.recall(order, CI_SCALESET_RUN).unwrap();
+    let answered =
+        crate::journal::answer::<(), _, _>(&journal, "nick", &seal, &probe, recall, |_| async {
+            panic!("recovery must never execute the order")
+        })
+        .await
+        .unwrap();
+    assert!(!answered.fresh);
+    let expected: orbit_proto::ActionResult = serde_json::from_str(include_str!(
+        "../../../../../dev/fixtures/ci-scaleset-macos-native/recovered-interruption.json"
+    ))
+    .unwrap();
+    assert_eq!(answered.result, expected);
+    assert_eq!(journal.get(order).unwrap().unwrap().result, Some(expected));
+}
+
 #[test]
 fn quarantined_slots_auto_recover_at_startup_and_before_later_admission_without_stranding_node() {
     let tmp = TestTempDir::new();
@@ -7081,23 +7220,26 @@ exit 0
 
     // 1. Two jobs finish while a lingering detached helper remains alive past cleanup grace:
     //    both slots quarantine fail-closed without signalling the unknown helper.
+    let journal = crate::journal::Journal::open(&state_dir.join("journal")).unwrap();
+    let kind = orbit_proto::action::CI_SCALESET_RUN;
     for (oid, rid) in [("ord-str-1", "run-str-1"), ("ord-str-2", "run-str-2")] {
-        let jit = ProtectedJitConfig::try_new("jit-strand").unwrap();
-        let err = runner
-            .execute(JobAssignment {
-                order_id: oid,
-                run_id: rid,
-                runner_name: "runner-strand",
-                jit_config: jit,
-                timeouts: JobTimeouts {
-                    run: Duration::from_secs(5),
-                    cleanup: Duration::from_secs(1),
-                },
-            })
-            .unwrap_err();
-        assert_eq!(err.code(), "ci.runner_cleanup_unverified");
-        assert!(!err.cleanup_verified());
+        journal.start(oid, kind).unwrap();
+        let assignment = sample_macos_wire_assignment(rid, "runner-strand", "jit-strand", 5, 1);
+        let mut params = serde_json::to_value(assignment).unwrap();
+        let result = runner.execute_order_action(oid, uuid::Uuid::new_v4(), &mut params);
+        assert_eq!(
+            result.error_code.as_deref(),
+            Some("ci.runner_cleanup_unverified")
+        );
+        assert!(!result.ok && result.output.is_null());
+        journal.put(oid, kind, &result).unwrap();
     }
+    let mut original = journal.get("ord-str-1").unwrap().unwrap().result.unwrap();
+    assert!(runner.cancel_idle_order(&journal, "ord-str-1").is_err());
+    assert_eq!(
+        journal.get("ord-str-1").unwrap().unwrap().result.as_ref(),
+        Some(&original)
+    );
     assert_eq!(runner.status().quarantined_count(), 2);
     assert_eq!(runner.status().free_count(), 0);
     let helper_id = lingering
@@ -7136,13 +7278,39 @@ exit 0
     assert!(blocked.output.is_null());
     assert_eq!(runner.status().quarantined_count(), 2);
 
-    // 3. Once the lingering helper exits naturally, the VERY NEXT job admission automatically
-    //    clears both quarantined slots via positive absence verification + dir cleanup and runs!
+    // 3. No new job can arrive while the Hub has both slots quarantined. An idle cancel
+    //    retries only its own slot. A subsequent admission can then clear the other one.
     lingering
         .stop_and_wait(Duration::from_secs(2))
         .expect("cooperatively stop lingering helper");
     assert_eq!(lingering.fallback_signals_sent(), 0);
 
+    assert_eq!(
+        runner.cancel_idle_order(&journal, "ord-str-1").unwrap(),
+        CancelOrderReply::Finished
+    );
+    assert_eq!(runner.status().quarantined_count(), 1);
+    original.output = serde_json::to_value(MacosCleanupEvidence {
+        run_id: "run-str-1".into(),
+        runner_name: "runner-strand".into(),
+        cleanup_verified: true,
+        disposition: CleanupDisposition::RemovedAndAbsent,
+    })
+    .unwrap();
+    assert_eq!(
+        journal.get("ord-str-1").unwrap().unwrap().result,
+        Some(original)
+    );
+    assert!(
+        journal
+            .get("ord-str-2")
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap()
+            .output
+            .is_null()
+    );
     let jit_next = ProtectedJitConfig::try_new("jit-after-clear").unwrap();
     let recovered = runner
         .execute(sample_assignment("ord-str-4", "run-str-4", jit_next))
@@ -7154,6 +7322,14 @@ exit 0
     assert_eq!(runner.status().quarantined_count(), 0);
     assert!(!root.join("jobs/slot-0/run-str-1").exists());
     assert!(!root.join("jobs/slot-1/run-str-2").exists());
+    assert_eq!(
+        runner.cancel_idle_order(&journal, "ord-str-2").unwrap(),
+        CancelOrderReply::Finished
+    );
+    let late = journal.get("ord-str-2").unwrap().unwrap().result.unwrap();
+    assert!(!late.ok);
+    let proof: MacosCleanupEvidence = serde_json::from_value(late.output).unwrap();
+    assert!(proof.matches_assignment("run-str-2", "runner-strand"));
 
     // 4. Startup recovery also clears pre-existing durable Quarantined + Starting slots once
     //    positive absence and cleanup succeed, while preserving them across restarts while blocked.
@@ -7164,6 +7340,15 @@ exit 0
     let dir1 = root.join("jobs/slot-1/run-pre-s1");
     fs::create_dir_all(&dir0).unwrap();
     fs::create_dir_all(&dir1).unwrap();
+    store
+        .record_run_started(
+            "run-pre-q0",
+            "ord-pre-q0",
+            "runner-pre-q0",
+            SlotId::Slot0,
+            Utc::now(),
+        )
+        .unwrap();
     store
         .save_slot(
             SlotId::Slot0,
@@ -7178,6 +7363,15 @@ exit 0
                 reason: "prior transient helper".into(),
                 quarantined_at: Utc::now(),
             },
+        )
+        .unwrap();
+    store
+        .record_run_started(
+            "run-pre-s1",
+            "ord-pre-s1",
+            "runner-pre-s1",
+            SlotId::Slot1,
+            Utc::now(),
         )
         .unwrap();
     store

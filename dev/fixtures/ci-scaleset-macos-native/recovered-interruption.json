@@ -1,0 +1,13 @@
+{
+  "id": "00000000-0000-0000-0000-000000000000",
+  "ok": false,
+  "error_code": "ci.scaleset_interrupted",
+  "error": "ci.scaleset_interrupted: the agent stopped while the ci.scaleset_run ran; the one-use JIT configuration cannot be replayed",
+  "output": {
+    "target": "macos_native",
+    "run_id": "nick-inflight-1",
+    "runner_name": "orbit-ci-nick-inflight-1",
+    "cleanup_verified": true,
+    "disposition": "removed_and_absent"
+  }
+}
