@@ -548,8 +548,14 @@ jobs:
         run: |
           set -euo pipefail
           archive="orbit-agent-$GITHUB_SHA-darwin-arm64.tar.gz"
-          [ -f "stage/$archive" ] && [ ! -L "stage/$archive" ] || { echo "::error::missing $archive"; exit 1; }
-          [ -f "stage/$archive.sha256" ] && [ ! -L "stage/$archive.sha256" ] || { echo "::error::missing $archive.sha256"; exit 1; }
+          if [[ ! -f "stage/$archive" || -L "stage/$archive" ]]; then
+            echo "::error::missing $archive"
+            exit 1
+          fi
+          if [[ ! -f "stage/$archive.sha256" || -L "stage/$archive.sha256" ]]; then
+            echo "::error::missing $archive.sha256"
+            exit 1
+          fi
           (cd stage && sha256sum --check --strict "$archive.sha256")
           mkdir -p unsigned
           cp "stage/$archive" "unsigned/$archive"
@@ -613,8 +619,14 @@ jobs:
         run: |
           set -euo pipefail
           archive="orbit-agent-$GITHUB_SHA-darwin-arm64.tar.gz"
-          [ -f "stage/$archive" ] && [ ! -L "stage/$archive" ] || { echo "::error::missing $archive"; exit 1; }
-          [ -f "stage/$archive.sha256" ] && [ ! -L "stage/$archive.sha256" ] || { echo "::error::missing $archive.sha256"; exit 1; }
+          if [[ ! -f "stage/$archive" || -L "stage/$archive" ]]; then
+            echo "::error::missing $archive"
+            exit 1
+          fi
+          if [[ ! -f "stage/$archive.sha256" || -L "stage/$archive.sha256" ]]; then
+            echo "::error::missing $archive.sha256"
+            exit 1
+          fi
           (cd stage && sha256sum --check --strict "$archive.sha256")
           mkdir -p verified
           cp "stage/$archive" "verified/$archive"
