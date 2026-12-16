@@ -27,15 +27,22 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | --- | --- |
 | `agent_question`, `approval` | An agent asks a question or asks for approval. Answer it in Conn. |
 | `missing_receipt`, `turn_failed` | An agent turn failed, its work settled twice (once after a nudge) without a valid receipt, or the Conn Server refused to report when the work settles (the message has Conn's text). Retry with `task:start`. |
-| `check_failed` | The Project check failed after three repairs in a row. |
+| `check_failed` | The Project check failed after three repairs in a row. A delivery that names the commit the reviewer last rejected counts as a failed check; after such a failure, `task:start` gives the implementer one new turn with the refusal and the reviewer's last findings instead of checking the same commit again. |
 | `start_failed` | An automatic resume of a waiting start failed. Start the task again with `task:start`. |
 | `publish_failed` | The approved commit could not be published. Retry with `task:start`. |
+| `review_limit` | The reviewer requested changes three times on the same piece of work. The implementer's next turn is held with the reviewer's last findings, shown in the message. `task:start` sends it for one more round. |
 | `ci_failed` | CI stayed red after three fixup rounds in a row on the open pull request. |
 | `cleanup_failed` | The pull request merged, but the teardown did not finish. Retry with `task:complete`. |
 
-<Note>
-A review round guard is being built. Each piece of work, meaning the current subtask or the task itself when it has none, gets at most three review rounds. A delivery that names the commit the reviewer last rejected is refused as a failed check because nothing changed since the review. The third time the reviewer requests changes on the same piece of work, the task stops with the new reason `review_limit` and keeps the reviewer's last findings. [`task:start`](/api/task/start) then runs one more round, and an approval or the next piece of work resets the count. Today the reviewer and the implementer can repeat rounds without a limit.
-</Note>
+### Review rounds have a limit
+
+Each piece of work, meaning the current subtask or the task itself when it has none, gets at most three review rounds before a person decides. A fixup round on the open pull request and a correction round from `task:request-changes` are each their own piece of work.
+
+- **An unchanged delivery is refused.** A delivery that names the commit the reviewer last rejected is refused without running the Project check, with the reason "Nothing changed since the review." The implementer gets the reason and the reviewer's findings again. The refusal counts as a failed check, so it ends in `check_failed` like any other failed check.
+- **The third rejection stops the task.** The third time the reviewer requests changes on the same piece of work, no implementer turn is sent. The task stays `running` with its task instance and is flagged `review_limit`; the message keeps the reviewer's last findings. [`task:start`](/api/task/start) sends the held turn for one more round. The count stays at three, so the next rejection stops the task again. An approval or the next piece of work resets the count.
+- **Interactive tasks** count only the reviews after [`task:finish`](/api/task/finish). The user's own edit turns before it are not review rounds.
+
+The count and the rejected commit are saved with the task's workflow, so a nudge, a retry through `task:start` and a Gateway restart keep them. A restart never sends a turn the limit holds.
 
 <div className="flow-at" data-chart="task/lifecycle"></div>
 

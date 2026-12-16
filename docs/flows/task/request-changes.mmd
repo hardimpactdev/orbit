@@ -78,7 +78,6 @@ sequenceDiagram
       G->>I: Fresh independent reviewer turn<br/>feedback · prior candidate · new candidate
       %%> What it does:
       %%> - a new reviewer agent, not the implementer and not an earlier reviewer, reviews the whole combined candidate against the feedback; on recovery it gets the same feedback and prior candidate
-      %% not built yet: the review round guard inside a correction round (see `task/lifecycle`); today the correction's reviewer can request changes without a count
       alt changes requested, first or second time in this correction
         I-->>G: Review receipt<br/>changes_requested · blocking findings
         G->>D: Back to running<br/>findings to the implementer · same round · round count +1

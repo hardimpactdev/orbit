@@ -84,7 +84,6 @@ sequenceDiagram
       %%> What it does:
       %%> - the implementer gets the feedback, the base to merge, or the failing checks; its delivery runs the Project check, and the reviewer reviews the new commit, as in the first round
       %%> - the task shows `running` while the implementer works and `reviewing` while the reviewer works; the pull request stays open
-      %% not built yet: the review round guard inside a fixup round (see `task/lifecycle`); today a fixup round's reviewer can request changes without a count
       %%> - the fixup subtask is its own piece of work for the review round guard: it starts at zero, a delivery that names the commit its reviewer last rejected is refused as a failed check, and its third `changes_requested` stops the round with `needs_attention` `review_limit` instead of a fourth implementer turn (see `task/lifecycle`); nothing is pushed and the pull request stays open
       I-->>G: Approved review receipt<br/>new commit
       G->>GH: Push the new commit to the same pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready

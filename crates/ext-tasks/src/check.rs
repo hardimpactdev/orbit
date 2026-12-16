@@ -122,7 +122,9 @@ pub(crate) fn start(
 /// Why the delivery is refused without running the check: it names a commit that cannot have changed.
 pub(crate) async fn refusal(task: i64, pending: &PendingCheck) -> HostResult<Option<&'static str>> {
     let commit = &pending.commit;
-    Ok(if let Some(base) = &pending.feedback_base {
+    Ok(if pending.rejected.as_ref() == Some(commit) {
+        Some(workflow::NOTHING_CHANGED)
+    } else if let Some(base) = &pending.feedback_base {
         (commit == base
             || publish::pull_request(task)
                 .await?

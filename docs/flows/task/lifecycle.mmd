@@ -7,7 +7,6 @@ sequenceDiagram
   %% not built yet: removing the unused `failed` status, so `completed` and `cancelled` are a task's only ends; today `failed` is still a stored status in the `Task` schema and the `status` filter of `task:list`, though no step moves a task to it
   %% not built yet: folding the `factory` extension into `tasks`, so the tasks extension owns every reaction to its own open pull request, with `auto_merge` and `maintenance` kept as separate per-Project settings (see `task/publish-and-merge`)
   %% not built yet: `task:cancel` closes an open pull request on GitHub (see `task/cancel`); today it leaves the pull request open
-  %% not built yet: the review round guard (task #138 looped 68 times between its implementer and its reviewer on 2026-12-16): a delivery that names the commit the reviewer last rejected is refused as a failed check, and the third `changes_requested` on one piece of work stops the loop with the new attention reason `review_limit` instead of queuing a fourth implementer turn
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -86,7 +85,6 @@ sequenceDiagram
   loop each subtask in position order, or the task's own deliverables
     G->>I: Implementer agent turn<br/>running
     I-->>G: Delivery receipt<br/>candidate commit
-    %% not built yet: the unchanged candidate refusal; today the check accepts a delivery whose candidate is the clean HEAD the reviewer just rejected (`crates/agent/src/executor/instance/check.rs` only requires candidate = HEAD and a clean tree), and only a fix-up or a correction refuses an unchanged commit (`crates/ext-tasks/src/check.rs`)
     alt delivery names the commit the reviewer last rejected on this work
       Note over G: Refuse without running the check<br/>nothing changed since the review
       %%> What it does:
@@ -100,7 +98,6 @@ sequenceDiagram
       %%> - a failed check sends the output back to the implementer; after three consecutive failed repairs the task needs attention with reason `check_failed`
       G->>I: Reviewer agent turn<br/>reviewing
       I-->>G: Review receipt<br/>verdict on the checked commit
-      %% not built yet: counting review rounds per piece of work and the third-round stop; today every `changes_requested` review queues the implementer again with no count (`apply_review` in `crates/ext-tasks/src/workflow.rs`), and `check_failures` counts failed checks only and resets with each queued turn
       alt changes requested, first or second time on this work
         G->>D: Back to running<br/>findings to the implementer · round count +1 · rejected commit kept
         %%> What it does:
@@ -130,7 +127,6 @@ sequenceDiagram
   end
   %%> What it does:
   %%> - an agent question, an approval request, a failed turn, or a turn that ends twice without a valid receipt flags `needs_attention` with its reason; the status stays, and the operator answers in Conn or retries with `task:start`
-  %% not built yet: the round count and the rejected commit kept across a nudge, a recovery through `task:start` and a Gateway restart
   Note over G,D: Round count and rejected commit<br/>kept across a nudge · task:start · Gateway restart
   %%> What it does:
   %%> - a nudge after a turn that ended without a valid receipt stays in the same implementer turn: the count and the rejected commit are unchanged, and a nudged delivery of the rejected commit is refused like any other

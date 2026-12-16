@@ -1449,6 +1449,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         publish_operation: None,
         review_approval_id: None,
         correction: None,
+        review: ReviewRounds::default(),
         interactive: Some(InteractiveWorkflow {
             turns: 1,
             last_request: Some(InteractiveRequest {
