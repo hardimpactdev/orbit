@@ -2898,18 +2898,20 @@ class WorkflowTests(unittest.TestCase):
             if s.get("name") == "Confirm verified Commander artifact record"
         )
 
-        def confirm_python_block(script: str) -> str:
-            start = script.index("python3 -I - <<'PY'\n")
-            end = script.index("\nPY\n", start)
-            return script[start:end]
-
-        self.assertEqual(confirm_python_block(station_confirm), confirm_python_block(tech_confirm))
-        self.assertEqual(confirm_python_block(station_confirm), confirm_python_block(cmd_confirm))
+        # Confirm uses a single YAML scalar run anchor (&confirm_verified_artifact) on Station
+        # aliased by Technician and Commander (never << merge keys), keeping all 3 step runs identical.
+        raw_wf = (WORKFLOWS / "apple-signing-inputs.yml").read_text(encoding="utf-8")
+        self.assertEqual(raw_wf.count("run: &confirm_verified_artifact |"), 1)
+        self.assertEqual(raw_wf.count("run: *confirm_verified_artifact"), 2)
+        self.assertNotRegex(raw_wf, r"(?m)^\s*<<\s*:")
+        self.assertEqual(station_confirm, tech_confirm)
+        self.assertEqual(station_confirm, cmd_confirm)
 
         confirm_targets = {
             "station": (
                 station_confirm,
                 "station-darwin-arm64",
+                "### Verified Station Signing Input",
                 {
                     "ZIP_NAME": "conn-server-0.7.7-macos-arm64-unsigned.zip",
                     "ZIP_SHA256": "c" * 64,
@@ -2922,6 +2924,7 @@ class WorkflowTests(unittest.TestCase):
             "technician": (
                 tech_confirm,
                 "technician-darwin-arm64",
+                "### Verified Darwin Technician Signing Input",
                 {
                     "ARCHIVE_NAME": f"orbit-agent-{sha}-darwin-arm64.tar.gz",
                     "ARCHIVE_SHA256": "c" * 64,
@@ -2931,6 +2934,7 @@ class WorkflowTests(unittest.TestCase):
             "commander": (
                 cmd_confirm,
                 "commander-darwin-arm64",
+                "### Verified Commander Signing Input (Pinned CEF Release)",
                 {
                     "ZIP_NAME": "conn-gpui-0.1.0-macos-arm64-unsigned.zip",
                     "ZIP_SHA256": "c" * 64,
@@ -2963,9 +2967,10 @@ class WorkflowTests(unittest.TestCase):
             artifact_responses=None,
             run_artifacts_responses=None,
             prior_attempt_artifact=False,
+            artifact_name_override=None,
             token="ghs_test_secret_token_never_echo",
         ):
-            script, target_slug, extra_env = confirm_targets[target]
+            script, target_slug, summary_heading, extra_env = confirm_targets[target]
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 runner_temp = tmp_path / "temp"
@@ -2975,7 +2980,7 @@ class WorkflowTests(unittest.TestCase):
                 bin_dir = tmp_path / "bin"
                 bin_dir.mkdir()
 
-                art_name = f"apple-signing-verified-{target_slug}-{run_id}-{run_attempt}"
+                art_name = artifact_name_override or f"apple-signing-verified-{target_slug}-{run_id}-{run_attempt}"
                 art_id = 424242
                 canonical_digest = "sha256:" + "b" * 64
                 record = {
@@ -3062,8 +3067,15 @@ class WorkflowTests(unittest.TestCase):
                 proc = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
                 calls = [line for line in (fixtures / "calls.log").read_text().splitlines() if line]
                 sleeps = [line for line in (fixtures / "sleeps.log").read_text().splitlines() if line]
+                summary = gh_sum.read_text()
                 self.assertNotIn(token, proc.stdout)
                 self.assertNotIn(token, proc.stderr)
+                self.assertNotIn(token, summary)
+                if proc.returncode == 0:
+                    self.assertIn(summary_heading, summary)
+                else:
+                    # Never write a verified summary after a failed confirm.
+                    self.assertEqual(summary, "")
                 return proc, gh_out.read_text(), calls, sleeps
 
         # Accepts both bare 64-hex (actions/upload-artifact output) and sha256:-prefixed digest with 0 sleeps.
@@ -3104,6 +3116,40 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(calls, ["artifact", "artifact", "artifact", "run-artifacts", "run-artifacts"])
                 self.assertEqual(sleeps, ["0.5", "1", "2"])
                 self.assertIn(f"artifact_name={art_name}\n", out)
+
+        # List-only transient HTTP 404 -> valid retries ONLY the run-artifacts endpoint (never re-fetches artifact by ID).
+        for target_key in ("station", "technician", "commander"):
+            target_slug = confirm_targets[target_key][1]
+            art_name = f"apple-signing-verified-{target_slug}-{run_id}-{run_attempt}"
+            valid_record = {
+                "id": 424242,
+                "name": art_name,
+                "expired": False,
+                "digest": "sha256:" + "b" * 64,
+                "workflow_run": {"id": int(run_id), "head_sha": sha, "head_branch": "main"},
+            }
+            with self.subTest(list_only_404_target=target_key):
+                proc, out, calls, sleeps = run_confirm(
+                    "b" * 64,
+                    target=target_key,
+                    run_artifacts_responses=[
+                        {"stdout": "", "stderr": "gh: Not Found (HTTP 404)\n", "rc": 1},
+                        {"stdout": json.dumps([{"artifacts": [valid_record]}]), "stderr": "", "rc": 0},
+                    ],
+                )
+                self.assertEqual(proc.returncode, 0, (target_key, proc.stdout, proc.stderr))
+                self.assertEqual(calls, ["artifact", "run-artifacts", "run-artifacts"])
+                self.assertEqual(sleeps, ["0.5"])
+                self.assertIn(f"artifact_name={art_name}\n", out)
+
+        # Unexpected artifact name prefix fails closed before writing any summary.
+        proc, _, calls, sleeps = run_confirm(
+            "b" * 64,
+            target="station",
+            artifact_name_override=f"apple-signing-verified-unknown-darwin-arm64-{run_id}-{run_attempt}",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(sleeps, [])
 
         # Full rerun (attempt 2): coexisting orphaned attempt-1 artifact in run-artifacts does not confuse attempt 2.
         proc, _, calls, sleeps = run_confirm("b" * 64, target="technician", prior_attempt_artifact=True)
