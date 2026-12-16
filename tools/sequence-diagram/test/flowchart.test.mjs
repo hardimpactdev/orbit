@@ -1541,3 +1541,61 @@ test('clamps extra edge length across all edge forms while preserving ----> > --
     assert.ok(elapsed < 500, `expected fast render for ${line.slice(0, 12)}, got ${elapsed.toFixed(0)} ms`);
   }
 });
+
+test('accepts accTitle, accDescr, and accDescr blocks and escapes them into SVG title/desc', () => {
+  const inlineSrc = [
+    'flowchart TD',
+    '  accTitle: Deploy pipeline',
+    '  accDescr: Builds; verifies & ships',
+    '  A --> B',
+  ].join('\n');
+  const inlineParsed = parseFlowchart(inlineSrc);
+  assert.equal(inlineParsed.accTitle, 'Deploy pipeline');
+  assert.equal(inlineParsed.accDescr, 'Builds; verifies & ships');
+  const inlineSvg = renderFlowchartSvg(inlineSrc).svg;
+  assert.ok(inlineSvg.includes('<title>Deploy pipeline</title><desc>Builds; verifies &amp; ships</desc>'));
+
+  const blockSrc = [
+    'flowchart TD',
+    '  accDescr {',
+    '    First line',
+    '    Second line with "quote" and semicolon; and %% text',
+    '  }',
+    '  A --> B',
+  ].join('\n');
+  const blockParsed = parseFlowchart(blockSrc);
+  assert.equal(blockParsed.accTitle, null);
+  assert.equal(blockParsed.accDescr, 'First line\nSecond line with "quote" and semicolon; and %% text');
+  assert.ok(renderFlowchartSvg('flowchart TD\n  accDescr { single line }\n  A --> B').svg.includes('<desc>single line</desc>'));
+
+  const hostileInline = [
+    'flowchart TD',
+    '  accTitle: </title><script>alert("t")</script> & "`@{',
+    '  accDescr: </desc><script>alert("d")</script>',
+    '  A --> B',
+  ].join('\n');
+  const hostileInlineSvg = renderFlowchartSvg(hostileInline).svg;
+  assert.doesNotMatch(hostileInlineSvg, /<script/i);
+  assert.ok(hostileInlineSvg.includes('<title>&lt;/title&gt;&lt;script&gt;alert("t")&lt;/script&gt; &amp; "`@{</title>'));
+  assert.ok(hostileInlineSvg.includes('<desc>&lt;/desc&gt;&lt;script&gt;alert("d")&lt;/script&gt;</desc>'));
+
+  const hostileBlock = [
+    'flowchart TD',
+    '  accDescr {',
+    '    </desc><script>alert(1)</script>',
+    '    line 2 & <img onerror=1>',
+    '  }',
+    '  A --> B',
+  ].join('\n');
+  const hostileBlockSvg = renderFlowchartSvg(hostileBlock).svg;
+  assert.doesNotMatch(hostileBlockSvg, /<(script|img)\b/i);
+  assert.ok(hostileBlockSvg.includes('<desc>&lt;/desc&gt;&lt;script&gt;alert(1)&lt;/script&gt;\nline 2 &amp; &lt;img onerror=1&gt;</desc>'));
+
+  assert.throws(() => parseFlowchart('flowchart TD\n  accDescr {\n    unclosed\n'), /Unclosed accDescr block/);
+  assert.throws(() => parseFlowchart('flowchart TD\n  accDescr { ok } junk\n  A --> B'), /Unexpected trailing text/);
+  assert.throws(() => parseFlowchart('accTitle: before header\nflowchart TD\n  A --> B'), /header first/);
+
+  // Without accTitle/accDescr, neither element is emitted.
+  const plainSvg = renderFlowchartSvg('flowchart TD\n  A --> B').svg;
+  assert.doesNotMatch(plainSvg, /<(title|desc)>/);
+});

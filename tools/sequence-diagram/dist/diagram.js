@@ -2089,10 +2089,39 @@ function coalesceLogicalLines(rawLines          , startIdx        )             
   let inMd = false;
   let metaDepth = 0;
   let inInit = false;
+  let inAccDescr = false;
 
   for (let idx = startIdx; idx < rawLines.length; idx++) {
     const lineNo = idx + 1;
     const raw = rawLines[idx] ;
+
+    if (inAccDescr) {
+      buf += '\n' + raw;
+      if (raw.includes('}')) {
+        inAccDescr = false;
+        result.push({ text: buf, lineNo: bufLineNo });
+        buf = '';
+      }
+      continue;
+    }
+
+    if (buf === '' && !inMd && metaDepth === 0 && !inInit) {
+      if (/^\s*acc(?:Title|Descr)\s*:(?!::)/.test(raw)) {
+        result.push({ text: raw, lineNo });
+        continue;
+      }
+      const accOpen = raw.match(/^\s*accDescr\s*\{/);
+      if (accOpen) {
+        if (raw.slice(accOpen[0].length).includes('}')) {
+          result.push({ text: raw, lineNo });
+        } else {
+          buf = raw;
+          bufLineNo = lineNo;
+          inAccDescr = true;
+        }
+        continue;
+      }
+    }
 
     if (buf === '') {
       bufLineNo = lineNo;
@@ -2159,6 +2188,9 @@ function coalesceLogicalLines(rawLines          , startIdx        )             
     }
   }
 
+  if (inAccDescr) {
+    throw new Error(`Line ${bufLineNo}: Unclosed accDescr block (expected "}").`);
+  }
   if (inInit) {
     throw new Error(`Line ${bufLineNo}: Unclosed %%{init: ...}%% directive (expected "}%%").`);
   }
@@ -2890,6 +2922,8 @@ function parseFlowchart(src        , limits                           )         
 
   const front = parseYamlFrontMatter(rawLines, config);
   let title                = front.title;
+  let accTitle                = null;
+  let accDescr                = null;
   const logicalLines = coalesceLogicalLines(rawLines, front.startIdx);
 
   let keyword                               = null;
@@ -2985,6 +3019,49 @@ function parseFlowchart(src        , limits                           )         
 
   for (const logical of logicalLines) {
     const lineNo = logical.lineNo;
+    const rawTrimmed = logical.text.trim();
+
+    const accTitleMatch = rawTrimmed.match(/^accTitle\s*:(?!::)([\s\S]*)$/);
+    if (accTitleMatch) {
+      if (keyword === null) {
+        throw new Error(`Line ${lineNo}: Expected a "flowchart" or "graph" header first (for example "flowchart TD").`);
+      }
+      accTitle = accTitleMatch[1] .trim() || null;
+      continue;
+    }
+
+    const accDescrLineMatch = rawTrimmed.match(/^accDescr\s*:(?!::)([\s\S]*)$/);
+    if (accDescrLineMatch) {
+      if (keyword === null) {
+        throw new Error(`Line ${lineNo}: Expected a "flowchart" or "graph" header first (for example "flowchart TD").`);
+      }
+      accDescr = accDescrLineMatch[1] .trim() || null;
+      continue;
+    }
+
+    const accDescrOpen = rawTrimmed.match(/^accDescr\s*\{/);
+    if (accDescrOpen) {
+      if (keyword === null) {
+        throw new Error(`Line ${lineNo}: Expected a "flowchart" or "graph" header first (for example "flowchart TD").`);
+      }
+      const closeIdx = rawTrimmed.indexOf('}', accDescrOpen[0].length);
+      if (closeIdx === -1) {
+        throw new Error(`Line ${lineNo}: Unclosed accDescr block (expected "}").`);
+      }
+      const trailing = stripLineComment(rawTrimmed.slice(closeIdx + 1)).replace(/;$/, '').trim();
+      if (trailing) {
+        throw new Error(`Line ${lineNo}: Unexpected trailing text "${trailing.slice(0, 24)}" after accDescr block.`);
+      }
+      const body = rawTrimmed
+        .slice(accDescrOpen[0].length, closeIdx)
+        .split('\n')
+        .map((line) => line.trim())
+        .join('\n')
+        .trim();
+      accDescr = body || null;
+      continue;
+    }
+
     let cleaned = stripLineComment(logical.text).trim();
     if (!cleaned) continue;
 
@@ -3387,6 +3464,8 @@ function parseFlowchart(src        , limits                           )         
     keyword,
     direction,
     title,
+    accTitle,
+    accDescr,
     config,
     nodes: finalNodes,
     edges,
@@ -6542,7 +6621,8 @@ function renderFlowchartSvg(
 
   const rootCls = `fc-svg${nodeStyle === 'flat' ? ' fc-flat' : ''}${canvasMode === 'transparent' ? ' fc-transparent' : ''}`;
   const ariaLabel = laid.title ? `Flowchart: ${escAttr(laid.title)}` : 'Flowchart diagram';
-  const svg = `<svg class="${rootCls}" viewBox="0 0 ${laid.width} ${laid.height}" width="${laid.width}" height="${laid.height}" role="img" aria-label="${ariaLabel}">${defs}${out.join('')}</svg>`;
+  const a11y = `${parsed.accTitle ? `<title>${esc(parsed.accTitle)}</title>` : ''}${parsed.accDescr ? `<desc>${esc(parsed.accDescr)}</desc>` : ''}`;
+  const svg = `<svg class="${rootCls}" viewBox="0 0 ${laid.width} ${laid.height}" width="${laid.width}" height="${laid.height}" role="img" aria-label="${ariaLabel}">${a11y}${defs}${out.join('')}</svg>`;
 
   return {
     svg,

@@ -387,7 +387,8 @@ export function renderFlowchartSvg(
 
   const rootCls = `fc-svg${nodeStyle === 'flat' ? ' fc-flat' : ''}${canvasMode === 'transparent' ? ' fc-transparent' : ''}`;
   const ariaLabel = laid.title ? `Flowchart: ${escAttr(laid.title)}` : 'Flowchart diagram';
-  const svg = `<svg class="${rootCls}" viewBox="0 0 ${laid.width} ${laid.height}" width="${laid.width}" height="${laid.height}" role="img" aria-label="${ariaLabel}">${defs}${out.join('')}</svg>`;
+  const a11y = `${parsed.accTitle ? `<title>${esc(parsed.accTitle)}</title>` : ''}${parsed.accDescr ? `<desc>${esc(parsed.accDescr)}</desc>` : ''}`;
+  const svg = `<svg class="${rootCls}" viewBox="0 0 ${laid.width} ${laid.height}" width="${laid.width}" height="${laid.height}" role="img" aria-label="${ariaLabel}">${a11y}${defs}${out.join('')}</svg>`;
 
   return {
     svg,

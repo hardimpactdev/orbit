@@ -186,6 +186,8 @@ export interface ParsedFlowchart {
   keyword: 'flowchart' | 'graph';
   direction: FlowchartDirection;
   title: string | null;
+  accTitle: string | null;
+  accDescr: string | null;
   config: FlowchartConfig;
   nodes: FlowNode[];
   edges: FlowEdge[];
