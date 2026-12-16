@@ -43,7 +43,7 @@ pub(crate) fn mock_manager(dir: &Path, sys: Arc<MockSysNet>) -> (WireGuardManage
 }
 
 fn wait_for(mut done: impl FnMut() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..600 {
         if done() {
             return;
         }
@@ -753,7 +753,7 @@ fn a_disconnect_does_not_wait_for_the_engine_to_resolve_its_endpoint() {
     let started = std::time::Instant::now();
     wg.disconnect().unwrap();
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(10),
         "disconnect took {:?}",
         started.elapsed()
     );

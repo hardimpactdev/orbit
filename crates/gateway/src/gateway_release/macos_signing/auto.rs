@@ -39,7 +39,7 @@ use orbit_gateway_core::macos_signing::{
     APPROVED_REPOSITORY, ApprovedArtifact, ApprovedBinaryRelease, ApprovedRelease, BinaryTarget,
     ReleaseTarget, RetainedOutcome, RetainedSignedArtifact, SignArtifactRequest, SignError,
     SignedCefRuntimeBinding, SigningTimeouts, error_code, hub_caller,
-    sign_artifact_retained_with_timeouts,
+    lookup_retained_darwin_technician, sign_artifact_retained_with_timeouts,
 };
 use orbit_proto::action;
 use orbit_proto::macos_signing::{
@@ -65,6 +65,29 @@ use crate::github::release::{
 
 /// Audit command recorded in `activities` for every automatic macOS signing reconciliation outcome.
 pub(crate) const AUDIT_COMMAND: &str = "gateway:auto-signing:reconcile";
+
+/// Audit command recorded in `activities` for durable macOS fixed-path migration outcomes.
+pub(crate) const MACOS_FIXED_PATH_AUDIT_COMMAND: &str = "gateway:auto-release:macos-fixed-path";
+
+/// Approved live `mini` Technician baseline commit (`13e0444d`) permitted solely for the initial
+/// transition to signed fixed-path Darwin Technician builds. Never re-admitted after `mini` has
+/// migrated to a confirmed signed Technician worker.
+pub(crate) const TRUSTED_BASELINE_SIGNER_COMMIT: &str = "13e0444dba5c539042b74e2bc3b59aec7cc6a32f";
+
+/// Confirmed observed running executable SHA-256 of the approved `13e0444d` baseline on both Macs.
+pub(crate) const TRUSTED_BASELINE_SIGNER_BINARY_SHA256: &str =
+    "58fa490ccb10ff8c426032d1fd98273a7aac1de31e39dd476c32e44f2a33c70c";
+
+/// Confirmed tarball SHA-256 of the approved `13e0444d` baseline bound by both Macs' successful
+/// `tool.update` receipts.
+pub(crate) const TRUSTED_BASELINE_SIGNER_TARBALL_SHA256: &str =
+    "e34410eba60c3c00946c6c1fe27fd66b6f9bf2e0e784e6b270604b0592f7822e";
+
+/// Exact stable Mac fixed-path Technician implementation commit required (or a proven
+/// descendant on protected `refs/heads/main`) before any unmigrated Mac performs its initial
+/// signed install.
+pub(crate) const DARWIN_FIXED_PATH_CAPABLE_COMMIT: &str =
+    "4397f0a3e78f52a436503c33f524f08c46c7cae3";
 
 /// Audit path recorded alongside [`AUDIT_COMMAND`].
 const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
@@ -1685,11 +1708,15 @@ pub(crate) enum SigningFleetReadiness {
 /// - **Agent Station:** preserves existing behavior (requires `mini` registered as a keyed macOS
 ///   agent with a fresh online heartbeat, not swapping, and no active `Node`/`MacosSigning` lock).
 /// - **Darwin Technician:** NEVER relies on `node.version` / `hb.version` (which both report
-///   `"0.1.0"` on live `mini` and `nick`) or stale `tool.installed_version`. Requires a fresh
-///   online heartbeat reporting a 40-char `runtime_version` proven on `main` to be
-///   `candidate.source_commit` (and any newer green published `target_agent_sha` on `main`) or a
-///   safe descendant on `main`, not swapping/updating, and matching `tool.confirmed_agent_binary()`
-///   when present.
+///   `"0.1.0"` on live `mini` and `nick`) or stale `tool.installed_version`, and NEVER admits
+///   arbitrary legacy workers. Requires a fresh online heartbeat with a 40-char `runtime_version`,
+///   observed binary SHA-256, and confirmed managed `orbit-agent` `Tool` intent matching either:
+///   1. The exact approved initial transition baseline (`13e0444d`) with exact confirmed binary
+///      and tarball digests, SOLELY before `mini` has ever migrated to a confirmed signed Darwin
+///      Technician worker (never re-admitted after migration); or
+///   2. A previously confirmed, durably retained signed Darwin Technician worker whose verified
+///      executable and tarball digests match live `mini` and whose provenance is on protected
+///      `refs/heads/main`.
 /// - **Commander Desktop:** independent of Commander's app `source_commit` (so GPUI-only commits
 ///   ahead of the last agent release never stall, and older first-proof inputs predating rollout
 ///   never dispatch to a pre-activation `mini`). Requires a fresh online heartbeat reporting a
@@ -1700,6 +1727,7 @@ pub(crate) enum SigningFleetReadiness {
 ///   when recorded).
 pub(crate) async fn check_signing_fleet_ready(
     gateway: &AppState,
+    database_path: &Path,
     target_agent_sha: Option<&str>,
     inspection: &SigningInspection,
     candidate: &VerifiedCiSigningInput,
@@ -1784,32 +1812,15 @@ pub(crate) async fn check_signing_fleet_ready(
     match candidate.product {
         SigningProduct::AgentStation => unreachable!("handled above"),
         SigningProduct::DarwinTechnician => {
-            // Running Technician revision must be `candidate.source_commit` or a safe descendant
-            // proven on `refs/heads/main`.
-            if !inspection.is_same_or_descendant_on_main(running_sha, &candidate.source_commit) {
-                return Ok(SigningFleetReadiness::WaitForPresence {
-                    code: "macos_signing.signer_outdated",
-                    message: format!(
-                        "waiting for signing node {SIGNING_HOST} to run Technician {} or a safe descendant on main (running={running_sha})",
-                        candidate.source_commit
-                    ),
-                });
-            }
-
-            // If fleet rollout knows a newer green published Darwin Technician commit on `main`,
-            // wait for `mini` to converge to that commit (or a safe descendant) as well.
-            if let Some(target_sha) = target_agent_sha
-                && is_valid_source_commit(target_sha)
-                && inspection.is_same_or_descendant_on_main(target_sha, &candidate.source_commit)
-                && !inspection.is_same_or_descendant_on_main(running_sha, target_sha)
-            {
-                return Ok(SigningFleetReadiness::WaitForPresence {
-                    code: "macos_signing.signer_outdated",
-                    message: format!(
-                        "waiting for signing node {SIGNING_HOST} to finish updating Technician to green release {target_sha} (running={running_sha})"
-                    ),
-                });
-            }
+            return check_darwin_technician_signer_ready(
+                gateway,
+                database_path,
+                inspection,
+                candidate,
+                running_sha,
+                hb.sha256.as_deref(),
+            )
+            .await;
         }
         SigningProduct::Commander => {
             // Commander capability depends strictly on the compatible Technician release selected
@@ -1840,81 +1851,341 @@ pub(crate) async fn check_signing_fleet_ready(
         }
     }
 
-    // Check managed agent Tool state and confirmed binary digest.
+    // Commander managed agent Tool state and confirmed binary digest check (unchanged).
     let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?;
-    if candidate.product == SigningProduct::Commander {
-        let Some(tool) = tool else {
+    let Some(tool) = tool else {
+        return Ok(SigningFleetReadiness::WaitForPresence {
+            code: "macos_signing.signer_outdated",
+            message: format!(
+                "waiting for signing node {SIGNING_HOST} managed orbit-agent tool registration"
+            ),
+        });
+    };
+    if matches!(tool.status.as_str(), "updating" | "installing") {
+        return Ok(SigningFleetReadiness::WaitForPresence {
+            code: "macos_signing.signer_updating",
+            message: format!(
+                "waiting for signing node {SIGNING_HOST} agent Tool status {:?} to finish",
+                tool.status
+            ),
+        });
+    }
+    let converged = tool.status == "installed"
+        && tool.release.is_some()
+        && tool.installed_version.as_deref() == Some(running_sha)
+        && tool.desired_version.as_deref() == Some(running_sha);
+    if !converged {
+        return Ok(SigningFleetReadiness::WaitForPresence {
+            code: "macos_signing.signer_outdated",
+            message: format!(
+                "waiting for signing node {SIGNING_HOST} orbit-agent tool convergence (status={:?}, running={running_sha}, installed={:?}, desired={:?})",
+                tool.status, tool.installed_version, tool.desired_version
+            ),
+        });
+    }
+    if let Some(expected_digest) = tool.confirmed_agent_binary() {
+        let matches_digest = hb.sha256.as_deref().is_some_and(|actual| {
+            constant_time_eq(
+                actual.to_ascii_lowercase().as_bytes(),
+                expected_digest.to_ascii_lowercase().as_bytes(),
+            )
+        });
+        if !matches_digest {
             return Ok(SigningFleetReadiness::WaitForPresence {
                 code: "macos_signing.signer_outdated",
                 message: format!(
-                    "waiting for signing node {SIGNING_HOST} managed orbit-agent tool registration"
-                ),
-            });
-        };
-        if matches!(tool.status.as_str(), "updating" | "installing") {
-            return Ok(SigningFleetReadiness::WaitForPresence {
-                code: "macos_signing.signer_updating",
-                message: format!(
-                    "waiting for signing node {SIGNING_HOST} agent Tool status {:?} to finish",
-                    tool.status
+                    "waiting for signing node {SIGNING_HOST} running binary digest to match confirmed Technician pin"
                 ),
             });
         }
-        let converged = tool.status == "installed"
-            && tool.release.is_some()
-            && tool.installed_version.as_deref() == Some(running_sha)
-            && tool.desired_version.as_deref() == Some(running_sha);
-        if !converged {
-            return Ok(SigningFleetReadiness::WaitForPresence {
-                code: "macos_signing.signer_outdated",
-                message: format!(
-                    "waiting for signing node {SIGNING_HOST} orbit-agent tool convergence (status={:?}, running={running_sha}, installed={:?}, desired={:?})",
-                    tool.status, tool.installed_version, tool.desired_version
-                ),
-            });
+    }
+
+    Ok(SigningFleetReadiness::Ready)
+}
+
+fn eq_hex_digest(actual: &str, expected: &str) -> bool {
+    let actual_lower = actual.to_ascii_lowercase();
+    let expected_lower = expected.to_ascii_lowercase();
+    Sha256Hex::parse(&actual_lower).is_some()
+        && Sha256Hex::parse(&expected_lower).is_some()
+        && constant_time_eq(actual_lower.as_bytes(), expected_lower.as_bytes())
+}
+
+/// Returns `true` once `mini` has durably installed/migrated to any confirmed signed Darwin
+/// Technician binary, permanently closing re-admission of the initial `13e0444d` baseline.
+pub(crate) async fn mini_has_migrated_to_signed_worker() -> db::Result<bool> {
+    let migrated_activity: Option<i64> = db::sql(
+        "SELECT 1
+         FROM activities a
+         JOIN operations o ON o.id = a.operation_id
+         WHERE a.command = ?1
+           AND a.target_type = 'macos_agent_migration'
+           AND a.target_node = ?2
+           AND json_extract(a.properties, '$.outcome') = 'migrated'
+           AND o.status = 'succeeded'
+         LIMIT 1",
+    )?
+    .bind(MACOS_FIXED_PATH_AUDIT_COMMAND)
+    .bind(SIGNING_HOST)
+    .scalar()
+    .await?;
+    if migrated_activity.is_some() {
+        return Ok(true);
+    }
+
+    let policy = BinaryTarget::DarwinTechnician.policy();
+    let signed_update: Option<i64> = db::sql(
+        "SELECT 1
+         FROM operations tu
+         JOIN operations ms
+           ON ms.kind = ?1
+          AND ms.status = 'succeeded'
+          AND json_extract(ms.result, '$.policy') = ?2
+          AND json_extract(ms.result, '$.receipt.source_commit') = json_extract(tu.result, '$.installed_version')
+          AND json_extract(ms.result, '$.receipt.sha256') = json_extract(tu.result, '$.source_sha256')
+          AND json_extract(ms.result, '$.receipt.binary_sha256') = json_extract(tu.result, '$.binary_sha256')
+         WHERE tu.node = ?3
+           AND tu.kind IN (?4, ?5)
+           AND tu.status = 'succeeded'
+           AND json_extract(tu.params, '$.manager') = ?6
+           AND json_extract(tu.params, '$.package') = ?7
+           AND json_extract(tu.result, '$.installed_version') != ?8
+           AND json_extract(tu.result, '$.binary_sha256') != json_extract(tu.result, '$.source_sha256')
+         LIMIT 1",
+    )?
+    .bind(action::MACOS_APP_SIGN)
+    .bind(policy.id)
+    .bind(SIGNING_HOST)
+    .bind(crate::operations::tools::UPDATE)
+    .bind(crate::operations::tools::INSTALL)
+    .bind(tools::AGENT_MANAGER)
+    .bind(tools::AGENT_PACKAGE)
+    .bind(TRUSTED_BASELINE_SIGNER_COMMIT)
+    .scalar()
+    .await?;
+    Ok(signed_update.is_some())
+}
+
+async fn has_verified_main_signing_audit(
+    source_commit: &str,
+    operation_id: Uuid,
+) -> db::Result<bool> {
+    let found: Option<i64> = db::sql(
+        "SELECT 1
+         FROM activities
+         WHERE command = ?1
+           AND target_type = 'macos_signing'
+           AND json_extract(properties, '$.product') = ?2
+           AND json_extract(properties, '$.source_commit') = ?3
+           AND json_extract(properties, '$.outcome') IN ('signed', 'replayed')
+           AND operation_id = ?4
+         LIMIT 1",
+    )?
+    .bind(AUDIT_COMMAND)
+    .bind(SigningProduct::DarwinTechnician.id())
+    .bind(source_commit)
+    .bind(operation_id.to_string())
+    .scalar()
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Strictly validates `mini` as an authorized Darwin Technician signing worker:
+/// - Initial transition ONLY: exact approved baseline commit (`13e0444d`) AND exact confirmed
+///   observed binary + tarball digests, solely while `mini` has never migrated to a signed worker.
+/// - Post-migration / steady state: previously confirmed, durably retained signed Darwin
+///   Technician worker with matching live + confirmed binary and tarball digests and verified
+///   `refs/heads/main` ancestry.
+/// - Never admits arbitrary legacy/unsigned workers and never re-admits the old baseline after
+///   migration.
+async fn check_darwin_technician_signer_ready(
+    gateway: &AppState,
+    database_path: &Path,
+    inspection: &SigningInspection,
+    candidate: &VerifiedCiSigningInput,
+    running_sha: &str,
+    observed_binary_sha: Option<&str>,
+) -> db::Result<SigningFleetReadiness> {
+    let outdated = |message: String| SigningFleetReadiness::WaitForPresence {
+        code: "macos_signing.signer_outdated",
+        message,
+    };
+
+    if !inspection
+        .main_commits
+        .iter()
+        .any(|sha| sha == &candidate.source_commit)
+    {
+        return Ok(outdated(format!(
+            "refusing Darwin Technician signing: candidate {} is not proven on refs/heads/main",
+            candidate.source_commit
+        )));
+    }
+
+    let Some(running_binary_sha) = observed_binary_sha.filter(|s| {
+        let lower = s.to_ascii_lowercase();
+        Sha256Hex::parse(&lower).is_some()
+    }) else {
+        return Ok(outdated(format!(
+            "waiting for signing node {SIGNING_HOST} to report a valid observed Technician binary SHA-256"
+        )));
+    };
+
+    let Some(tool) = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
+    else {
+        return Ok(outdated(format!(
+            "waiting for signing node {SIGNING_HOST} managed orbit-agent tool registration"
+        )));
+    };
+    if matches!(tool.status.as_str(), "updating" | "installing") {
+        return Ok(SigningFleetReadiness::WaitForPresence {
+            code: "macos_signing.signer_updating",
+            message: format!(
+                "waiting for signing node {SIGNING_HOST} agent Tool status {:?} to finish",
+                tool.status
+            ),
+        });
+    }
+    // Validate against the exact `confirmed_intent` of the running release (rather than
+    // `tool.status`, `tool.desired_version`, or `tool.confirmed_agent_binary()`), so a failed
+    // swap that rolled `mini` back onto a verified previous release (`status = "failed"`,
+    // `desired_version = N`) does not lock `mini` out from signing fix release `N+1`.
+    let Some(confirmed) = tool.confirmed_intent.as_ref() else {
+        return Ok(outdated(format!(
+            "waiting for signing node {SIGNING_HOST} confirmed orbit-agent intent"
+        )));
+    };
+    if confirmed.installed_version.as_deref() != Some(running_sha)
+        || confirmed.desired_version.as_deref() != Some(running_sha)
+    {
+        return Ok(outdated(format!(
+            "waiting for signing node {SIGNING_HOST} confirmed_intent version to match running Technician (running={running_sha}, confirmed_installed={:?}, confirmed_desired={:?})",
+            confirmed.installed_version, confirmed.desired_version
+        )));
+    }
+    let Some(confirmed_release) = confirmed
+        .release
+        .as_ref()
+        .filter(|rel| rel.source == tools::AGENT_PACKAGE && rel.unit.is_none())
+    else {
+        return Ok(outdated(format!(
+            "waiting for signing node {SIGNING_HOST} valid confirmed_intent release pin"
+        )));
+    };
+    let Some(confirmed_binary) = confirmed.binary_sha256.as_deref() else {
+        return Ok(outdated(format!(
+            "waiting for signing node {SIGNING_HOST} confirmed_intent binary digest"
+        )));
+    };
+    if !eq_hex_digest(running_binary_sha, confirmed_binary) {
+        return Ok(outdated(format!(
+            "waiting for signing node {SIGNING_HOST} running binary digest to match confirmed Technician intent"
+        )));
+    }
+
+    let migrated = mini_has_migrated_to_signed_worker().await?;
+
+    if running_sha == TRUSTED_BASELINE_SIGNER_COMMIT {
+        if migrated {
+            return Ok(outdated(format!(
+                "refusing legacy baseline Technician {TRUSTED_BASELINE_SIGNER_COMMIT} on {SIGNING_HOST} after migration to a signed worker"
+            )));
         }
-        if let Some(expected_digest) = tool.confirmed_agent_binary() {
-            let matches_digest = hb.sha256.as_deref().is_some_and(|actual| {
-                constant_time_eq(
-                    actual.to_ascii_lowercase().as_bytes(),
-                    expected_digest.to_ascii_lowercase().as_bytes(),
-                )
-            });
-            if !matches_digest {
-                return Ok(SigningFleetReadiness::WaitForPresence {
-                    code: "macos_signing.signer_outdated",
-                    message: format!(
-                        "waiting for signing node {SIGNING_HOST} running binary digest to match confirmed Technician pin"
-                    ),
-                });
-            }
+        if !eq_hex_digest(confirmed_binary, TRUSTED_BASELINE_SIGNER_BINARY_SHA256)
+            || !eq_hex_digest(
+                &confirmed_release.sha256,
+                TRUSTED_BASELINE_SIGNER_TARBALL_SHA256,
+            )
+        {
+            return Ok(outdated(format!(
+                "refusing baseline Technician {TRUSTED_BASELINE_SIGNER_COMMIT} on {SIGNING_HOST}: observed or confirmed digests do not match approved baseline"
+            )));
         }
-    } else if let Some(tool) = tool {
-        if matches!(tool.status.as_str(), "updating" | "installing") {
-            return Ok(SigningFleetReadiness::WaitForPresence {
-                code: "macos_signing.signer_updating",
-                message: format!(
-                    "waiting for signing node {SIGNING_HOST} agent Tool status {:?} to finish",
-                    tool.status
-                ),
-            });
+        if candidate.source_commit == TRUSTED_BASELINE_SIGNER_COMMIT {
+            return Ok(outdated(format!(
+                "refusing to re-sign baseline commit {TRUSTED_BASELINE_SIGNER_COMMIT} on {SIGNING_HOST}"
+            )));
         }
-        if let Some(expected_digest) = tool.confirmed_agent_binary() {
-            let matches_digest = hb.sha256.as_deref().is_some_and(|actual| {
-                constant_time_eq(
-                    actual.to_ascii_lowercase().as_bytes(),
-                    expected_digest.to_ascii_lowercase().as_bytes(),
-                )
-            });
-            if !matches_digest {
-                return Ok(SigningFleetReadiness::WaitForPresence {
-                    code: "macos_signing.signer_outdated",
-                    message: format!(
-                        "waiting for signing node {SIGNING_HOST} running binary digest to match confirmed Technician pin"
-                    ),
-                });
-            }
+        if inspection
+            .main_commits
+            .iter()
+            .any(|sha| sha == TRUSTED_BASELINE_SIGNER_COMMIT)
+            && !inspection.is_same_or_descendant_on_main(
+                &candidate.source_commit,
+                TRUSTED_BASELINE_SIGNER_COMMIT,
+            )
+        {
+            return Ok(outdated(format!(
+                "refusing Darwin Technician candidate {} that does not descend from baseline {TRUSTED_BASELINE_SIGNER_COMMIT} on main",
+                candidate.source_commit
+            )));
         }
+        return Ok(SigningFleetReadiness::Ready);
+    }
+
+    // Post-migration / non-baseline path: require a previously confirmed, durably retained signed
+    // Darwin Technician worker matching live observed + confirmed digests and trusted `main`
+    // provenance. Arbitrary legacy or unsigned workers are refused.
+    let hub = match hub_caller(gateway).await {
+        Ok(caller) => caller,
+        Err(err) => {
+            return Ok(outdated(format!(
+                "cannot verify signed Technician worker provenance on {SIGNING_HOST}: {err}"
+            )));
+        }
+    };
+    let storage_root = match retention_storage_root(database_path) {
+        Ok(root) => root,
+        Err(err) => {
+            return Ok(outdated(format!(
+                "cannot resolve retained signing storage while verifying {SIGNING_HOST}: {err}"
+            )));
+        }
+    };
+    let retained = match lookup_retained_darwin_technician(
+        gateway,
+        &hub,
+        running_sha,
+        &storage_root,
+    )
+    .await
+    {
+        Ok(Some(retained)) => retained,
+        Ok(None) => {
+            return Ok(outdated(format!(
+                "refusing unverified Technician worker {running_sha} on {SIGNING_HOST}: no confirmed retained signed Darwin Technician exists for running commit"
+            )));
+        }
+        Err(err) => {
+            return Ok(outdated(format!(
+                "refusing Technician worker {running_sha} on {SIGNING_HOST}: retained signed provenance verification failed ({err})"
+            )));
+        }
+    };
+
+    if retained.source_commit() != running_sha
+        || retained.repository() != APPROVED_REPOSITORY
+        || eq_hex_digest(
+            retained.binary_sha256().as_str(),
+            retained.archive_sha256().as_str(),
+        )
+        || !eq_hex_digest(confirmed_binary, retained.binary_sha256().as_str())
+        || !eq_hex_digest(
+            &confirmed_release.sha256,
+            retained.archive_sha256().as_str(),
+        )
+    {
+        return Ok(outdated(format!(
+            "refusing Technician worker {running_sha} on {SIGNING_HOST}: running or confirmed digests do not match confirmed signed worker"
+        )));
+    }
+
+    let on_main = inspection.main_commits.iter().any(|sha| sha == running_sha)
+        || has_verified_main_signing_audit(running_sha, retained.operation_id()).await?;
+    if !on_main {
+        return Ok(outdated(format!(
+            "refusing signed Technician worker {running_sha} on {SIGNING_HOST}: running commit lacks verified refs/heads/main provenance"
+        )));
     }
 
     Ok(SigningFleetReadiness::Ready)
@@ -1925,6 +2196,9 @@ pub(crate) async fn check_signing_fleet_ready(
 pub(crate) enum ReconcileOutcome {
     /// Nothing needed signing, or every eligible product settled (signed/replayed/recorded error).
     Idle,
+    /// A verified retained Darwin Technician signed artifact was just produced or replayed;
+    /// release automation should immediately recheck fleet rollout even when Linux is current.
+    RecheckFleet,
     /// `mini` has a running node operation (e.g. Technician `tool.update`); wait for `mini` lock.
     WaitForMiniNode,
     /// `mini` is currently running a signing operation; wait for `MacosSigning` lock release.
@@ -2073,6 +2347,7 @@ where
     D: FnMut(&VerifiedCiSigningInput, &Path) -> F + Send,
     F: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
 {
+    let mut recheck_fleet = false;
     let mut wait_mini_node = false;
     let mut wait_mini_signing = false;
     let mut wait_presence: Option<MiniPresenceSnapshot> = None;
@@ -2103,6 +2378,7 @@ where
                 .await?;
                 match outcome {
                     CandidateOutcome::Done => {}
+                    CandidateOutcome::DarwinTechnicianReady => recheck_fleet = true,
                     CandidateOutcome::WaitForMiniNode => wait_mini_node = true,
                     CandidateOutcome::WaitForMiniSigning => wait_mini_signing = true,
                     CandidateOutcome::WaitForMiniPresence(snapshot) => {
@@ -2119,7 +2395,9 @@ where
         }
     }
 
-    if wait_mini_signing {
+    if recheck_fleet {
+        Ok(ReconcileOutcome::RecheckFleet)
+    } else if wait_mini_signing {
         Ok(ReconcileOutcome::WaitForMiniSigning)
     } else if wait_mini_node {
         Ok(ReconcileOutcome::WaitForMiniNode)
@@ -2137,6 +2415,7 @@ where
 
 enum CandidateOutcome {
     Done,
+    DarwinTechnicianReady,
     WaitForMiniNode,
     WaitForMiniSigning,
     WaitForMiniPresence(MiniPresenceSnapshot),
@@ -2641,8 +2920,14 @@ where
             // Capture `mini`'s presence snapshot before readiness checks so `WaitForMiniPresence`
             // has zero race window if `mini` changes state concurrently.
             let presence = snapshot_mini_presence(gateway);
-            match check_signing_fleet_ready(gateway, target_agent_sha, inspection, candidate)
-                .await?
+            match check_signing_fleet_ready(
+                gateway,
+                database_path,
+                target_agent_sha,
+                inspection,
+                candidate,
+            )
+            .await?
             {
                 SigningFleetReadiness::Ready => {}
                 SigningFleetReadiness::BusyNode => return Ok(CandidateOutcome::WaitForMiniNode),
@@ -2925,7 +3210,11 @@ where
                 &retained,
             )
             .await?;
-            Ok(CandidateOutcome::Done)
+            if candidate.product == SigningProduct::DarwinTechnician {
+                Ok(CandidateOutcome::DarwinTechnicianReady)
+            } else {
+                Ok(CandidateOutcome::Done)
+            }
         }
         Err(SignError::Busy(_)) => Ok(CandidateOutcome::WaitForMiniSigning),
         Err(SignError::InProgress { .. }) => Ok(CandidateOutcome::WaitForMiniSigning),

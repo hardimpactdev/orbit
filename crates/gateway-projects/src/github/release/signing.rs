@@ -6,10 +6,12 @@
 //! - Only a completed, successful latest run and latest attempt of `.github/workflows/ci.yml`
 //!   triggered by a `push` to protected `refs/heads/main` on `hardimpactdev/orbit`.
 //! - Only commits on the current first-parent `refs/heads/main` ancestry.
-//! - Independent positive verification of `Checks verdict`, `Required checks`, the hosted macOS
-//!   producer job, the isolated no-checkout attestation job, and the isolated no-checkout
-//!   verification job (including its exact required `verify_steps`) in the SAME `(run_id,
-//!   run_attempt)`.
+//! - Independent positive verification of `Checks verdict`, `Required checks`, the macOS build
+//!   producer job (GitHub-hosted `xcode-27` or repo-level `orbit-nick` in the `Default` runner
+//!   group), the isolated no-checkout attestation job, and the isolated no-checkout verification
+//!   job (including its exact required `verify_steps`) in the SAME `(run_id, run_attempt)`, with
+//!   `Checks verdict`, `Required checks`, attestation, and verification strictly on GitHub-hosted
+//!   runners.
 //! - Consumes ONLY the final verified artifact `apple-signing-verified-<target>-<run_id>-<run_attempt>`
 //!   uploaded by the isolated verification job (never `apple-signing-stage-*` or `release-*`),
 //!   with non-expired status, immutable `sha256:` digest, exact `workflow_run` binding, and
@@ -1855,12 +1857,7 @@ fn is_trusted_self_hosted_macos_build_runner(job: &WorkflowJob) -> bool {
     if job.labels.len() != 1 || job.labels[0] != SELF_HOSTED_MACOS_BUILD_LABEL {
         return false;
     }
-    if let Some(group) = job.runner_group_name.as_deref()
-        && !group.eq_ignore_ascii_case("Default")
-    {
-        return false;
-    }
-    true
+    job.runner_group_name.as_deref() == Some("Default")
 }
 
 fn is_trusted_hosted_runner(job: &WorkflowJob, allowed_labels: &[&str]) -> bool {
@@ -4524,7 +4521,7 @@ mod tests {
             steps: vec![],
         };
 
-        // macOS build producer accepts hosted xcode-27 or repo-level orbit-nick.
+        // macOS build producer accepts hosted xcode-27 or repo-level orbit-nick in Default group.
         assert!(is_trusted_runner(
             &make_job(&["xcode-27"], Some("GitHub Actions")),
             RunnerPolicy::MacOsBuild
@@ -4533,15 +4530,13 @@ mod tests {
             &make_job(&["orbit-nick"], Some("Default")),
             RunnerPolicy::MacOsBuild
         ));
-        assert!(is_trusted_runner(
-            &make_job(&["orbit-nick"], None),
-            RunnerPolicy::MacOsBuild
-        ));
 
-        // Rejects wrong runner group, extra labels, orbit-mini-vm, or self-hosted tags.
+        // Rejects missing/wrong runner group, extra labels, orbit-mini-vm, or self-hosted tags.
         for (labels, group) in [
+            (&["orbit-nick"][..], None),
             (&["orbit-nick"][..], Some("GitHub Actions")),
             (&["orbit-nick"][..], Some("Custom Group")),
+            (&["orbit-nick"][..], Some("default")),
             (&["xcode-27"][..], Some("Default")),
             (&["self-hosted", "orbit-nick"][..], Some("Default")),
             (&["self-hosted", "xcode-27"][..], Some("GitHub Actions")),

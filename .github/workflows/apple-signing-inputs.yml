@@ -210,7 +210,6 @@ jobs:
             fi
           done
           {
-            echo "CARGO_BUILD_JOBS=4"
             echo "CARGO_TARGET_DIR=$work_root/target"
             echo "TMPDIR=$work_root/tmp"
             echo "ORBIT_RUNNER_WORK_DIR=$work_root"
@@ -243,13 +242,23 @@ jobs:
               need_install=1
             fi
             if [[ "$need_install" == "1" ]]; then
-              lock_dir="/tmp/orbit-nick-rustup.lock"
+              lock_dir="${HOME:?}/.orbit-ci-rustup.lock"
               acquired_lock=0
-              trap 'if [[ "$acquired_lock" == "1" ]]; then rmdir "$lock_dir" 2>/dev/null || true; fi' EXIT
+              trap 'if [[ "$acquired_lock" == "1" ]]; then rm -f "$lock_dir/pid" 2>/dev/null || true; rmdir "$lock_dir" 2>/dev/null || true; fi' EXIT
               for _ in $(seq 1 180); do
                 if mkdir "$lock_dir" 2>/dev/null; then
                   acquired_lock=1
+                  printf '%s\n' "$$" > "$lock_dir/pid"
                   break
+                fi
+                if [[ -d "$lock_dir" && ! -L "$lock_dir" && -O "$lock_dir" ]]; then
+                  lock_pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+                  if { [[ "$lock_pid" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_pid" 2>/dev/null; } \
+                    || [[ -n "$(find "$lock_dir" -maxdepth 0 -mmin +15 2>/dev/null)" ]]; then
+                    rm -f "$lock_dir/pid" 2>/dev/null || true
+                    rmdir "$lock_dir" 2>/dev/null || true
+                    continue
+                  fi
                 fi
                 sleep 1
               done
@@ -261,6 +270,7 @@ jobs:
               elif ! grep -qx 'aarch64-apple-darwin' <<<"$installed_targets"; then
                 rustup target add --toolchain "$expected" aarch64-apple-darwin
               fi
+              rm -f "$lock_dir/pid" 2>/dev/null || true
               rmdir "$lock_dir" 2>/dev/null || true
               acquired_lock=0
             fi
@@ -1165,7 +1175,6 @@ jobs:
             fi
           done
           {
-            echo "CARGO_BUILD_JOBS=4"
             echo "CARGO_TARGET_DIR=$work_root/target"
             echo "TMPDIR=$work_root/tmp"
             echo "BUN_INSTALL=$work_root/bun"
@@ -1200,13 +1209,23 @@ jobs:
               need_install=1
             fi
             if [[ "$need_install" == "1" ]]; then
-              lock_dir="/tmp/orbit-nick-rustup.lock"
+              lock_dir="${HOME:?}/.orbit-ci-rustup.lock"
               acquired_lock=0
-              trap 'if [[ "$acquired_lock" == "1" ]]; then rmdir "$lock_dir" 2>/dev/null || true; fi' EXIT
+              trap 'if [[ "$acquired_lock" == "1" ]]; then rm -f "$lock_dir/pid" 2>/dev/null || true; rmdir "$lock_dir" 2>/dev/null || true; fi' EXIT
               for _ in $(seq 1 180); do
                 if mkdir "$lock_dir" 2>/dev/null; then
                   acquired_lock=1
+                  printf '%s\n' "$$" > "$lock_dir/pid"
                   break
+                fi
+                if [[ -d "$lock_dir" && ! -L "$lock_dir" && -O "$lock_dir" ]]; then
+                  lock_pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+                  if { [[ "$lock_pid" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$lock_pid" 2>/dev/null; } \
+                    || [[ -n "$(find "$lock_dir" -maxdepth 0 -mmin +15 2>/dev/null)" ]]; then
+                    rm -f "$lock_dir/pid" 2>/dev/null || true
+                    rmdir "$lock_dir" 2>/dev/null || true
+                    continue
+                  fi
                 fi
                 sleep 1
               done
@@ -1218,6 +1237,7 @@ jobs:
               elif ! grep -qx 'aarch64-apple-darwin' <<<"$installed_targets"; then
                 rustup target add --toolchain "$expected" aarch64-apple-darwin
               fi
+              rm -f "$lock_dir/pid" 2>/dev/null || true
               rmdir "$lock_dir" 2>/dev/null || true
               acquired_lock=0
             fi

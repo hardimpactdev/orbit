@@ -149,13 +149,16 @@ impl FakeConn {
             occurred_at: Utc::now(),
             initial: false,
             event: Event::TurnFinished {
-                run_id: run,
-                receipt: ReceiptFile::Present(receipt.to_string()),
+                run_id: run.clone(),
             },
         };
-        crate::conn_relay::observed(NODE, &observation)
-            .await
-            .unwrap();
+        crate::api::tests::finish_run(
+            NODE,
+            &observation,
+            &run,
+            ReceiptFile::Present(receipt.to_string()),
+        )
+        .await;
     }
 }
 

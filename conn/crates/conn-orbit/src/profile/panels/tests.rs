@@ -510,3 +510,60 @@ async fn upserting_a_panel_preserves_unknown_array_rows() {
         [renamed]
     );
 }
+
+#[test]
+fn registered_origins_come_from_url_and_dev_url_never_from_a_preview_route() {
+    let section = parse_profile_panels(&json!({"schema":2,"items":[
+        {"id":"preview-only","driver":"orbit","previewUrl":"https://preview.orbit/route"},
+        {"id":"url","driver":"orbit","url":"https://panel.orbit/app","previewUrl":"https://panel.orbit/feature"},
+        {"id":"dev","driver":"orbit","dev":{"url":"http://localhost:5173/"},"previewUrl":"http://localhost:5173/feature"},
+        {"id":"both","driver":"orbit","url":"https://panel.orbit","dev":{"url":"http://127.0.0.1:5199"},"previewUrl":"https://elsewhere.orbit"},
+        {"id":"invalid","driver":"orbit","url":"http://panel.internal","previewUrl":"https://preview.orbit"},
+        {"id":"builtin","driver":"builtin"}
+    ]}))
+    .unwrap();
+    let origins: BTreeMap<_, _> = section
+        .items()
+        .filter_map(|row| match row {
+            ProfilePanelRow::Known(item) => Some((item.id, item.driver.registered_origins())),
+            ProfilePanelRow::Unknown(_) => None,
+        })
+        .collect();
+    let set = |items: &[&str]| {
+        items
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        origins["preview-only"],
+        set(&[]),
+        "a preview route registers nothing"
+    );
+    assert_eq!(origins["url"], set(&["https://panel.orbit"]));
+    assert_eq!(origins["dev"], set(&["http://localhost:5173"]));
+    assert_eq!(
+        origins["both"],
+        set(&["http://127.0.0.1:5199", "https://panel.orbit"])
+    );
+    assert_eq!(origins["invalid"], set(&[]));
+    assert_eq!(origins["builtin"], set(&[]));
+
+    // The decoder still loads each row's route, so a preview on a registered origin keeps working.
+    let routes: BTreeMap<_, _> = section
+        .orbit_descriptors()
+        .into_iter()
+        .map(|d| (d.id.clone(), d.effective_url().to_owned()))
+        .collect();
+    for id in ["url", "dev"] {
+        let route_origin = crate::panels::panel_url_origin(&routes[id]).unwrap();
+        assert!(
+            origins[id].contains(&route_origin),
+            "{id}: preview on its registered origin"
+        );
+    }
+    let preview_origin = crate::panels::panel_url_origin(&routes["preview-only"]).unwrap();
+    assert!(!origins["preview-only"].contains(&preview_origin));
+    let elsewhere = crate::panels::panel_url_origin(&routes["both"]).unwrap();
+    assert!(!origins["both"].contains(&elsewhere));
+}

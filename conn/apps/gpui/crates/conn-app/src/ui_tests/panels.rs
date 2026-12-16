@@ -1579,6 +1579,7 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
             preview_url: None,
             orbit_project: None,
             dev_url: None,
+            profile_origins: None,
             settings: None,
             order: None,
             capabilities: vec!["api.send".to_owned()],
@@ -3600,6 +3601,7 @@ fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut Te
             preview_url: None,
             orbit_project: None,
             dev_url: None,
+            profile_origins: None,
             settings: None,
             order: None,
             capabilities: vec![
@@ -3720,6 +3722,7 @@ fn pull_request_tab_routing_and_pending_command_transitions(cx: &mut TestAppCont
             preview_url: None,
             orbit_project: None,
             dev_url: None,
+            profile_origins: None,
             settings: None,
             order: None,
             capabilities: vec![
@@ -3833,6 +3836,7 @@ fn make_test_pr_addon(root: &std::path::Path) -> crate::panels::addons::PanelAdd
             preview_url: None,
             orbit_project: None,
             dev_url: None,
+            profile_origins: None,
             settings: None,
             order: None,
             capabilities: vec![

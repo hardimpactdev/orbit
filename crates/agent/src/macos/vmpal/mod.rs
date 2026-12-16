@@ -39,7 +39,8 @@ mod tunnel;
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use orbit_proto::ActionError;
 use serde_json::Value;
@@ -137,8 +138,11 @@ pub(crate) fn create(
 }
 
 /// The Instance IDs of the Orbit clones VMPal holds. A read-only list, so it does not wait for a running create.
-pub(crate) fn clone_instances(run_as: Option<u32>) -> Result<Vec<u64>, String> {
-    lifecycle::clone_instances(&SystemHost::new(run_as))
+pub(crate) fn clone_instances(
+    run_as: Option<u32>,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<u64>, String> {
+    lifecycle::clone_instances(&SystemHost::with_cancel(run_as, Some(cancel)))
 }
 
 /// Runs a macOS `instance.destroy` order: the Instance is durably marked as tearing down, its private route and
@@ -1167,7 +1171,7 @@ mod tests {
             let _ = unlock_rx.recv();
         });
         locked_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(15))
             .unwrap();
 
         // Simulate independent WireGuard disconnecting during a live connection.

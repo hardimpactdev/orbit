@@ -162,6 +162,8 @@ It takes the release Tools' pin: an exact `desired_version` and `release: {url, 
 
 The heartbeat reports the running version, the binary digest, and the swap outcome. The Gateway waits up to 80 seconds for a swap's result. It checks for drift using the running version and the binary digest confirmed when the release was applied or verified.
 
+On macOS Nodes (`platform: "macos"`), `orbit-agent` accepts only a 40-character lowercase Git commit SHA in `desired_version` and the Gateway's own verified retained signed `darwin-arm64` pin (`source: "orbit-agent"`, no `unit`), refusing external URLs, Linux URLs, unsigned digests, or unready retained archives before admitting an Operation (`422 tool.release_invalid`, `409 gateway.agent_asset_not_ready`, `502 gateway.agent_asset_unavailable`, or `503 gateway.agent_assets_disabled`). Dispatch re-verifies the retained signed archive, mints a node-bound `darwin-arm64` download grant, and settles only when the reported `binary_sha256` matches the verified signed executable digest (distinct from the signed tarball digest; mismatches fail with `tool.agent_runtime_drift`). See [macOS agent rollouts](/concepts/fleet-releases#macos-agent-rollouts).
+
 ## Agent actions
 
 The Gateway sends these actions to the node's agent. Each result reports the installed version, its source, and digests so a repeat with the same intent is `unchanged` and the Gateway can compare it with the observer.

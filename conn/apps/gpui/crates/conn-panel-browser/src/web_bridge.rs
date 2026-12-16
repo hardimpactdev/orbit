@@ -4,13 +4,18 @@
 //! - Static files for registered add-on directories are served under `GET /panels/<id>/<rel_path>`
 //!   (and `GET /panels/<id>/` -> `entry`), with strict canonical path containment inside the
 //!   add-on's root directory.
-//! - Bridge API endpoints (`/health`, `/api/send`) require a per-session 256-bit hex bearer token
-//!   (`Authorization: Bearer <token>`) and enforce the panel's declared capabilities (e.g.
-//!   `"api.send"`).
+//! - Bridge API endpoints (`/health`, `/api/send`, `/api/requests`, `/conn/*`, `/mcp`, the Nodes
+//!   relay) require a per-session 256-bit hex bearer token (`Authorization: Bearer <token>`) and
+//!   enforce the panel's declared capabilities (e.g. `"api.send"`).
+//! - Every bridge endpoint applies one origin rule: a request is served when it carries no
+//!   `Origin` (native callers and agent tools) or when its `Origin` is the panel's mounted origin,
+//!   the registered address the page runs at (the bridge's own origin for bundled files). Any
+//!   other origin is refused, even with a valid token. The Nodes relay additionally requires the
+//!   mounted origin explicitly.
 //! - `GET`/`POST /api/requests` read and write the saved requests of the host's current project,
 //!   only for a bridge the host gave a requests store (the bundled API Client).
-//! - CORS headers allow `http://localhost:*` and `http://127.0.0.1:*` so Vite HMR and standalone
-//!   browser tabs can talk to the bridge seamlessly while blocking arbitrary web origins.
+//! - CORS preflights admit `http://localhost:*`, `http://127.0.0.1:*` and the mounted origin while
+//!   blocking arbitrary web origins; the origin rule above decides the actual request.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -54,8 +59,9 @@ pub struct WebBridgeConfig {
     pub static_roots: HashMap<String, StaticAddonRoot>,
     /// Capabilities granted to callers holding this bridge's bearer token.
     pub capabilities: HashSet<String>,
-    /// Additional exact `Origin` values (e.g. `https://orbit-panel.test`) allowed by CORS
-    /// alongside loopback origins for this panel's isolated bridge.
+    /// The registered origin the panel is mounted at (e.g. `https://orbit-panel.test`), when it
+    /// is not the bridge's own loopback origin. It is the only `Origin` the bridge serves; CORS
+    /// also admits it. Empty means the bridge's own origin; more than one entry serves no origin.
     pub allowed_origins: HashSet<String>,
     /// The saved-requests file this bridge may read and write. Set by the host for the bundled
     /// API Client only, never from a manifest.
@@ -112,6 +118,8 @@ struct BridgeState {
     static_roots: HashMap<String, StaticAddonRoot>,
     capabilities: HashSet<String>,
     allowed_origins: HashSet<String>,
+    /// The one `Origin` this bridge serves; see [`mounted_origin`].
+    mounted_origin: Option<String>,
     #[cfg_attr(
         not(feature = "panel-api"),
         expect(dead_code, reason = "Saved-request routes require panel-api")
@@ -193,9 +201,10 @@ impl WebBridge {
         let nodes = (config.orbit_panel && config.capabilities.contains(CAPABILITY_API_SEND))
             .then(super::nodes_relay::Relay::default);
         let own_origin = format!("http://127.0.0.1:{port}");
+        let mounted_origin = mounted_origin(&config.allowed_origins, &own_origin);
         let host = config
             .host_runtime
-            .map(|rt| super::web_host_bridge::HostBridgeState::new(own_origin.clone(), rt));
+            .map(|rt| super::web_host_bridge::HostBridgeState::new(mounted_origin.clone(), rt));
         let requests = config.requests_store.map(|path| RequestsAccess {
             #[cfg(feature = "panel-api")]
             preceding_closes: CLOSING_REQUESTS
@@ -222,6 +231,7 @@ impl WebBridge {
             static_roots: config.static_roots,
             capabilities: config.capabilities,
             allowed_origins: config.allowed_origins,
+            mounted_origin,
             requests,
             #[cfg(feature = "panel-api")]
             api_response_tx: config.api_response_tx,
@@ -480,6 +490,24 @@ fn strip_orbit_gateway_routing_headers(headers: &mut Vec<conn_api_client::ApiHea
             "host" | ":authority" | "origin" | "referer" | "forwarded"
         ) && !name.starts_with("x-forwarded-")
     });
+}
+
+/// The one page origin a bridge serves: the registered origin the panel is mounted at, or the
+/// bridge's own loopback origin when the panel's files come from the bridge. A configuration naming
+/// several origins is ambiguous, so it serves none.
+fn mounted_origin(allowed_origins: &HashSet<String>, own_origin: &str) -> Option<String> {
+    let mut origins = allowed_origins.iter();
+    match (origins.next(), origins.next()) {
+        (None, _) => Some(own_origin.to_owned()),
+        (Some(origin), None) => Some(origin.clone()),
+        (Some(_), Some(_)) => None,
+    }
+}
+
+/// The bridge's origin rule: no `Origin` (a native caller or agent tool holding the token), or
+/// exactly the mounted origin. `Origin: null`, other ports and other hosts are refused.
+fn origin_served(origin: Option<&str>, mounted_origin: Option<&str>) -> bool {
+    origin.is_none_or(|origin| mounted_origin == Some(origin))
 }
 
 /// Returns `true` for `http://localhost[:port]`, `http://127.0.0.1[:port]`, `http://[::1][:port]`,
@@ -996,6 +1024,21 @@ async fn handle_connection(
         return;
     }
 
+    // One origin rule for every bridge endpoint: a page elsewhere gets nothing, even holding
+    // a leaked token.
+    if !origin_served(origin_ref, state.mounted_origin.as_deref()) {
+        let response = build_http_response(
+            403,
+            "Forbidden",
+            Some("application/json; charset=utf-8"),
+            &cors,
+            &json_error_body("Origin not allowed"),
+        );
+        let _ = stream.write_all(&response).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+
     if head.method == "GET" && head.path == "/conn/events" {
         if let Some(host) = state.host.as_ref() {
             super::web_host_bridge::handle_conn_events_sse(
@@ -1092,10 +1135,9 @@ async fn handle_connection(
                     .nodes
                     .as_ref()
                     .ok_or((403, "Orbit Panel capability required"))?;
-                if !origin_ref.is_some_and(|o| {
-                    state.allowed_origins.contains(o)
-                        || (state.allowed_origins.is_empty() && o == local)
-                }) {
+                // Stricter than the bridge-wide rule: the Nodes relay acts for the mounted Orbit
+                // Panel page only, so it also refuses a request that sends no `Origin`.
+                if !origin_ref.is_some_and(|o| state.mounted_origin.as_deref() == Some(o)) {
                     return Err((403, "Mounted Orbit Panel origin required"));
                 }
                 match (method, path) {
@@ -1454,6 +1496,7 @@ mod tests {
             mcp: Some(mcp.clone()),
             static_roots: HashMap::new(),
             allowed_origins: HashSet::new(),
+            mounted_origin: None,
             capabilities: HashSet::new(),
             requests: None,
             #[cfg(feature = "panel-api")]
@@ -1478,6 +1521,7 @@ mod tests {
                         static_roots: state.static_roots.clone(),
                         capabilities: state.capabilities.clone(),
                         allowed_origins: state.allowed_origins.clone(),
+                        mounted_origin: state.mounted_origin.clone(),
                         requests: None,
                         #[cfg(feature = "panel-api")]
                         api_response_tx: None,
@@ -2030,10 +2074,11 @@ mod tests {
                 }
             });
 
+            // The bridge serves its own page origin; another loopback port is refused.
             let send_res = client
                 .post(&send_url)
                 .header("Authorization", format!("Bearer {}", bridge.token()))
-                .header("Origin", "http://localhost:5181")
+                .header("Origin", bridge.url())
                 .json(&serde_json::json!({
                     "method": "GET",
                     "url": format!("http://127.0.0.1:{target_port}/ping"),
@@ -2696,5 +2741,288 @@ mod tests {
             result.is_ok(),
             "api_send toolbar trust test failed: {result:?}"
         );
+    }
+
+    /// Sends one request and returns its status code, reading only the status line so an
+    /// event stream need not end.
+    #[cfg(feature = "panel-api")]
+    async fn raw_status(
+        port: u16,
+        (method, path, body): (&str, &str, Option<&str>),
+        token: Option<&str>,
+        origin: Option<&str>,
+    ) -> u16 {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("connect bridge");
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+        if let Some(token) = token {
+            req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        if let Some(origin) = origin {
+            req.push_str(&format!("Origin: {origin}\r\n"));
+        }
+        let body = body.unwrap_or("");
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .expect("write request");
+        let mut head = Vec::new();
+        let mut chunk = [0_u8; 512];
+        while !head.windows(2).any(|w| w == b"\r\n") {
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .expect("bridge answers in time")
+                .expect("read response");
+            assert!(read > 0, "bridge closed before a status line");
+            head.extend_from_slice(&chunk[..read]);
+        }
+        let line = String::from_utf8_lossy(&head);
+        line.split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("no status in {line}"))
+    }
+
+    /// Every bridge endpoint follows one origin rule on the actual request: no `Origin` with a
+    /// valid token, or the registered HTTPS origin the panel is mounted at. The bridge holds every
+    /// grant, so only the origin decides.
+    #[cfg(all(feature = "panel-api", feature = "panel-mcp"))]
+    #[test]
+    fn every_bridge_endpoint_serves_only_the_mounted_registered_origin_or_no_origin() {
+        use crate::web_host_bridge::{
+            CAPABILITY_CONN_EVENTS_PULL_REQUESTS, CAPABILITY_CONN_HOST_ACTIONS,
+            CAPABILITY_CONN_RPC_LINKED_ITEMS, CAPABILITY_CONN_RPC_PULL_REQUESTS, HostBridgeRuntime,
+            HostBridgeState,
+        };
+        use conn_mcp_client::{
+            McpSessions,
+            bridge::{CAPABILITY_MCP_SERVERS, McpBridge},
+            store::McpServerStore,
+        };
+
+        const MOUNTED: &str = "https://panel.orbit.test";
+        let dir = tempfile::tempdir().expect("isolated stores");
+        let mcp_path = dir.path().join("mcp.json");
+        let (sessions, _events) = McpSessions::new();
+        let mcp = McpBridge::new(
+            sessions,
+            Arc::new(move || McpServerStore::load_from_file(&mcp_path).unwrap_or_default()),
+        );
+        let (_conn_tx, conn_rx) = watch::channel(None);
+        let (action_tx, _action_rx) = tokio::sync::mpsc::channel(32);
+        let token = random_token_hex().expect("test token");
+        let capabilities: HashSet<String> = [
+            CAPABILITY_API_SEND,
+            CAPABILITY_CONN_RPC_LINKED_ITEMS,
+            CAPABILITY_CONN_RPC_PULL_REQUESTS,
+            CAPABILITY_CONN_EVENTS_PULL_REQUESTS,
+            CAPABILITY_CONN_HOST_ACTIONS,
+            CAPABILITY_MCP_SERVERS,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let allowed_origins = HashSet::from([MOUNTED.to_owned()]);
+
+        conn_ui::RT.block_on(async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bridge listener");
+            let port = listener.local_addr().expect("bridge address").port();
+            let own_origin = format!("http://127.0.0.1:{port}");
+            let mounted = mounted_origin(&allowed_origins, &own_origin);
+            assert_eq!(mounted.as_deref(), Some(MOUNTED));
+            let state = Arc::new(BridgeState {
+                nodes: Some((super::super::nodes_relay::Relay::default(), own_origin)),
+                expected_token: Arc::from(token.as_str()),
+                mcp: Some(mcp),
+                static_roots: HashMap::new(),
+                capabilities,
+                allowed_origins: allowed_origins.clone(),
+                mounted_origin: mounted.clone(),
+                requests: Some(RequestsAccess {
+                    preceding_closes: Vec::new(),
+                    path: dir.path().join("api-requests.json"),
+                    origin: MOUNTED.to_owned(),
+                    scope: Arc::new(Mutex::new(RequestsScope::default())),
+                }),
+                api_response_tx: None,
+                host: Some(HostBridgeState::new(
+                    mounted,
+                    HostBridgeRuntime {
+                        connection: Some(conn_rx),
+                        orbit_tasks: None,
+                        host_action_tx: Some(action_tx),
+                    },
+                )),
+            });
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let server = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(handle_connection(
+                        stream,
+                        Arc::clone(&state),
+                        shutdown_rx.clone(),
+                    ));
+                }
+            });
+
+            let diff = r#"{"projectId":"p1","host":"github.com","repository":"nckrtl/conn","number":715,"page":0,"pageSize":25}"#;
+            // (request, status when served). Every endpoint serves a token holder that sends no
+            // Origin, except the Nodes relay, which requires the mounted origin explicitly.
+            let endpoints = [
+                (("GET", "/health", None), 200),
+                (("POST", "/api/send", Some("{")), 400),
+                (("GET", "/api/requests", None), 200),
+                (
+                    (
+                        "POST",
+                        "/conn/rpc",
+                        Some(r#"{"method":"server.getConfig","payload":{}}"#),
+                    ),
+                    503,
+                ),
+                (("POST", "/conn/pull-requests/diff", Some(diff)), 503),
+                (
+                    (
+                        "POST",
+                        "/conn/host-action",
+                        Some(r#"{"action":"openExternal","url":"https://github.com/nckrtl/conn/pull/1"}"#),
+                    ),
+                    200,
+                ),
+                (("GET", "/conn/events", None), 200),
+                (("POST", "/mcp", Some(r#"{"action":"servers"}"#)), 200),
+                (("GET", "/api/desktop-nodes/status", None), 200),
+            ];
+            let other_loopback = format!("http://127.0.0.1:{}", port.wrapping_add(1).max(1));
+            for (request, served) in endpoints {
+                let endpoint = request.1;
+                let no_origin = if endpoint.starts_with("/api/desktop-nodes/") {
+                    403
+                } else {
+                    served
+                };
+                for (label, token, origin, expected) in [
+                    ("mounted registered origin", Some(token.as_str()), Some(MOUNTED), served),
+                    ("no Origin, valid token", Some(token.as_str()), None, no_origin),
+                    (
+                        "different HTTPS origin",
+                        Some(token.as_str()),
+                        Some("https://other.orbit.test"),
+                        403,
+                    ),
+                    (
+                        "loopback on another port",
+                        Some(token.as_str()),
+                        Some(other_loopback.as_str()),
+                        403,
+                    ),
+                    ("Origin: null", Some(token.as_str()), Some("null"), 403),
+                    ("no Origin, missing token", None, None, 401),
+                    ("no Origin, wrong token", Some("0".repeat(64).as_str()), None, 401),
+                ] {
+                    assert_eq!(
+                        raw_status(port, request, token, origin).await,
+                        expected,
+                        "{endpoint}: {label}"
+                    );
+                }
+            }
+            server.abort();
+        });
+    }
+
+    /// A profile row registers both its `url` and its `dev.url`, but a mounted panel's bridge
+    /// serves only the one it is mounted at: a page at the other origin is refused.
+    #[cfg(feature = "panel-api")]
+    #[test]
+    fn a_panel_mounted_at_one_registered_origin_refuses_the_other() {
+        use crate::addons::{
+            load_profile_addons, set_test_bundled_panels_dir, set_test_panels_dir,
+        };
+        use crate::web_panel::WebPanelConfig;
+
+        const URL: &str = "https://panel.orbit.test";
+        const DEV: &str = "http://localhost:5173";
+        let temp = TempDir::new().expect("tempdir");
+        let _bundled = set_test_bundled_panels_dir(None);
+        let _user = set_test_panels_dir(temp.path().to_owned());
+        let row = |preview: Option<&str>| {
+            let mut row = serde_json::json!({
+                "id": "panel", "driver": "orbit", "url": URL,
+                "dev": { "url": DEV }, "capabilities": [CAPABILITY_API_SEND]
+            });
+            if let Some(preview) = preview {
+                row["previewUrl"] = preview.into();
+            }
+            let section = conn_desktop::orbit::parse_profile_panels(
+                &serde_json::json!({"schema":2,"items":[row]}),
+            )
+            .expect("profile panels");
+            load_profile_addons(Some(&section), &section.orbit_descriptors())
+                .into_iter()
+                .find(|addon| addon.manifest.id == "panel")
+                .expect("profile panel")
+        };
+        for (preview, mounted, other) in [(None, URL, DEV), (Some(DEV), DEV, URL)] {
+            let addon = row(preview);
+            assert_eq!(
+                addon.registered_origins(),
+                HashSet::from([URL.to_owned(), DEV.to_owned()])
+            );
+            let config = WebPanelConfig::for_addon(&addon);
+            assert_eq!(config.credential_origin(None).as_deref(), Some(mounted));
+            let bridge =
+                WebBridge::start_with_config(config.bridge_config()).expect("start bridge");
+            conn_ui::RT.block_on(async {
+                let send = ("POST", "/api/send", Some("{"));
+                let token = Some(bridge.token());
+                assert_eq!(
+                    raw_status(bridge.port(), send, token, Some(mounted)).await,
+                    400
+                );
+                assert_eq!(raw_status(bridge.port(), send, token, None).await, 400);
+                assert_eq!(
+                    raw_status(bridge.port(), send, token, Some(other)).await,
+                    403,
+                    "mounted at {mounted}, a page at {other} is refused"
+                );
+                assert_eq!(
+                    raw_status(bridge.port(), send, token, Some(&bridge.url())).await,
+                    403,
+                    "the bridge's own origin is not this panel's"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn mounted_origin_is_the_single_registered_origin_or_the_bridge_itself() {
+        let own = "http://127.0.0.1:4000";
+        assert_eq!(mounted_origin(&HashSet::new(), own).as_deref(), Some(own));
+        let one = HashSet::from(["https://panel.orbit.test".to_owned()]);
+        assert_eq!(
+            mounted_origin(&one, own).as_deref(),
+            Some("https://panel.orbit.test")
+        );
+        let two = HashSet::from(["https://a.test".to_owned(), "https://b.test".to_owned()]);
+        assert_eq!(mounted_origin(&two, own), None);
+        assert!(origin_served(None, None));
+        assert!(origin_served(Some(own), Some(own)));
+        for refused in [
+            "null",
+            "",
+            "http://127.0.0.1:4001",
+            "https://127.0.0.1:4000",
+        ] {
+            assert!(!origin_served(Some(refused), Some(own)), "{refused}");
+        }
+        assert!(!origin_served(Some(own), None));
     }
 }

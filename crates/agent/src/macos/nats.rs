@@ -18,6 +18,7 @@ use orbit_proto::{ActionError, ActionResult, Order, action, tool_pins};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::ai_forwarder;
@@ -929,14 +930,24 @@ fn vmpal_result(
 }
 
 /// Registers the Instances whose clones VMPal still lists, so a restart keeps their forwarder placeholders valid.
-pub async fn restore_ai_clones(ctx: &Arc<MacContext>) {
+pub async fn restore_ai_clones(ctx: &Arc<MacContext>, shutdown: &CancellationToken) {
     let user = ctx.primary_user.clone();
-    let listed = tokio::task::spawn_blocking(move || {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let mut list = tokio::task::spawn_blocking(move || {
         vmpal_run_as(user.as_deref())
             .map_err(|err| err.message().to_owned())
-            .and_then(vmpal::clone_instances)
-    })
-    .await;
+            .and_then(|uid| vmpal::clone_instances(uid, flag))
+    });
+    let listed = tokio::select! {
+        result = &mut list => result,
+        () = shutdown.cancelled() => {
+            // Dropping the blocking task would leave the CLI running until its two-minute timeout.
+            cancel.store(true, Ordering::Release);
+            let _ = list.await;
+            return;
+        }
+    };
     match listed {
         Ok(Ok(ids)) => ai_forwarder::restore(ids),
         Ok(Err(err)) => {
@@ -1809,6 +1820,10 @@ mod tests {
 
         async fn receipt(&self, _: u64, _: &str) -> orbit_proto::conn::ReceiptFile {
             orbit_proto::conn::ReceiptFile::Missing
+        }
+
+        async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
         }
     }
 
