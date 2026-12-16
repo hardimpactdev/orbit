@@ -641,27 +641,49 @@ pub(crate) mod fake {
         Ok(Claim { at })
     }
 
-    /// Starts a loopback holder with `start` and claims its port on `listen` for the route under test, once `before` has
-    /// checked the unclaimed endpoint. When another socket already holds that port on `listen`, the holder is dropped and
-    /// a new one started: only the test's own setup repeats, never the code under test.
+    /// Starts a loopback holder with `start` and claims its port on `listen` for the route under test, once `free` has
+    /// confirmed the unclaimed endpoint (it runs first: macOS drops connections to a socket that is bound and does not
+    /// listen, so a claimed endpoint no longer refuses). When `free` says no, or another socket holds the port on `listen`,
+    /// the holder is dropped and a new one started: only the test's own setup repeats, never the code under test. After
+    /// [`CLAIM_ATTEMPTS`] the test fails and says which.
     pub(crate) fn claimed<T>(
         listen: Ipv4Addr,
         mut start: impl FnMut() -> T,
         port: impl Fn(&T) -> u16,
-        before: impl Fn(SocketAddrV4),
+        free: impl Fn(SocketAddrV4) -> bool,
     ) -> (T, Claim) {
+        let (mut answering, mut taken) = (Vec::new(), Vec::new());
         for _ in 0..CLAIM_ATTEMPTS {
             let holder = start();
             let at = SocketAddrV4::new(listen, port(&holder));
-            before(at);
+            if !free(at) {
+                answering.push(at);
+                continue;
+            }
             match claim(at) {
                 Ok(claim) => return (holder, claim),
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => taken.push(at),
                 Err(e) => panic!("cannot claim {at}: {e}"),
             }
         }
-        panic!("no loopback port was also free on {listen} in {CLAIM_ATTEMPTS} attempts");
+        panic!(
+            "no endpoint on {listen} was free in {CLAIM_ATTEMPTS} attempts: already answering before the route opened \
+             {answering:?}, already bound {taken:?}"
+        );
     }
+
+    /// Whether `at` refuses a connection now. A test that has not claimed `at` yet asks it once: nothing of its own was
+    /// closed there, so [`refused`]'s wait for a released descriptor does not apply, and anything else (an answer, or a
+    /// connection macOS drops for a bound socket) is another holder. It takes at most [`FREE_WAIT`].
+    pub(crate) fn refuses_now(at: SocketAddrV4) -> bool {
+        matches!(
+            TcpStream::connect_timeout(&at.into(), FREE_WAIT),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused
+        )
+    }
+
+    /// How long [`refuses_now`] waits for a connection that is neither refused nor established.
+    const FREE_WAIT: Duration = Duration::from_millis(500);
 
     /// A fake guest on a loopback port that the test also holds on `listen` for the route under test.
     pub(crate) fn claimed_guest(
@@ -673,7 +695,7 @@ pub(crate) mod fake {
             listen,
             || FakeGuest::start(environment, tokens),
             |guest| guest.forward.port(),
-            |_| {},
+            |_| true,
         )
     }
 
@@ -1034,7 +1056,7 @@ mod tests {
             listen,
             || FakeGuest::start("env-7", &[TOKEN]),
             |guest| guest.forward.port(),
-            |at| assert!(refused(at)),
+            refuses_now,
         );
         let at = claim.at;
         let routes = routes_for(listen);

@@ -450,7 +450,7 @@ mod tests {
     use super::lifecycle::fake::{FakeHost, FakeOrigin, model_files, ok};
     use super::route::fake::{
         FakeGuest, bind_released, claim, claimed, claimed_guest, echo, ended, open_stream, refused,
-        retry_taken_port, routes_for, stand_in, status, unbound_port, unreachable,
+        refuses_now, retry_taken_port, routes_for, stand_in, status, unbound_port, unreachable,
     };
     use super::*;
     use serde_json::json;
@@ -543,7 +543,7 @@ mod tests {
             listen,
             || FakeGuest::start("env-1", &[HELD]),
             |guest| guest.forward.port(),
-            |at| assert!(refused(at)),
+            refuses_now,
         );
         let at = claim.at;
         let port = at.port();
@@ -737,7 +737,7 @@ mod tests {
 
         // A service that is no Conn Server at all.
         let ((port, unrelated), claim) =
-            claimed(listen, unrelated_listener, |(port, _)| *port, |_| {});
+            claimed(listen, unrelated_listener, |(port, _)| *port, |_| true);
         let at = claim.at;
         mac.probe.set(Some(at));
         let error = mac.create(&order(listen, port)).unwrap_err();
