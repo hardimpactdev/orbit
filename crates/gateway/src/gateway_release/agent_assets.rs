@@ -22,7 +22,7 @@ use orbit_gateway_core::{
     },
     locks::{Key, ResourceKind},
     macos_signing::{
-        APPROVED_REPOSITORY, RetainedDarwinTechnician, SignError, error_code, hub_caller,
+        RetainedDarwinTechnician, SignError, error_code, hub_caller,
         lookup_retained_darwin_technician,
     },
     release_assets::{AssetOrigin, DARWIN_ASSET_NOT_READY, Grant, VerifiedDarwinPin},
@@ -244,6 +244,11 @@ fn darwin_not_ready(reason: &'static str, retryable: bool, message: &'static str
 
 fn darwin_lookup_error(error: SignError) -> ApiError {
     match error {
+        SignError::InProgress { .. } => darwin_not_ready(
+            "in_progress",
+            true,
+            "A macOS agent signing operation for this commit is still in progress.",
+        ),
         SignError::BinaryArtifactNotRetained { .. }
         | SignError::ArtifactNotRetained { .. }
         | SignError::ChromiumArtifactNotRetained { .. } => darwin_not_ready(
@@ -267,49 +272,12 @@ fn darwin_lookup_error(error: SignError) -> ApiError {
         | SignError::PolicyViolation(_)
         | SignError::NodeUnavailable { .. }
         | SignError::Busy(_)
-        | SignError::InProgress { .. }
         | SignError::InputDigestMismatch { .. }
         | SignError::TimedOut(_)
         | SignError::TransferFailed { .. }
         | SignError::OperationFailed { .. }
         | SignError::Internal(_) => unavailable(),
     }
-}
-
-fn verify_retained_darwin_invariants(
-    retained: &RetainedDarwinTechnician,
-    commit: &str,
-) -> ApiResult<()> {
-    let corrupt = || {
-        darwin_not_ready(
-            "corrupt",
-            false,
-            "The retained signed macOS agent build failed integrity verification.",
-        )
-    };
-    if retained.source_commit() != commit
-        || retained.repository() != APPROVED_REPOSITORY
-        || retained.signature().binary_name() != AGENT_PACKAGE
-        || retained.archive_bytes() == 0
-        || retained.binary_bytes() == 0
-        || retained.archive().len() as u64 != retained.archive_bytes()
-    {
-        return Err(corrupt());
-    }
-    if constant_time_eq(
-        retained.binary_sha256().as_str().as_bytes(),
-        retained.archive_sha256().as_str().as_bytes(),
-    ) {
-        return Err(corrupt());
-    }
-    let actual_archive_sha = format!("{:x}", Sha256::digest(retained.archive()));
-    if !constant_time_eq(
-        actual_archive_sha.as_bytes(),
-        retained.archive_sha256().as_str().as_bytes(),
-    ) {
-        return Err(corrupt());
-    }
-    Ok(())
 }
 
 async fn load_verified_darwin_technician(
@@ -320,7 +288,7 @@ async fn load_verified_darwin_technician(
     let caller = hub_caller(state).await.map_err(darwin_lookup_error)?;
     let storage_root = super::macos_signing::auto::retention_storage_root(database_path)
         .map_err(darwin_lookup_error)?;
-    let retained = lookup_retained_darwin_technician(state, &caller, commit, &storage_root)
+    lookup_retained_darwin_technician(state, &caller, commit, &storage_root)
         .await
         .map_err(darwin_lookup_error)?
         .ok_or_else(|| {
@@ -329,9 +297,7 @@ async fn load_verified_darwin_technician(
                 true,
                 "No verified retained signed macOS agent build is ready for this commit.",
             )
-        })?;
-    verify_retained_darwin_invariants(&retained, commit)?;
-    Ok(retained)
+        })
 }
 
 async fn resolve_darwin_pin(
@@ -346,13 +312,6 @@ async fn resolve_darwin_pin(
         Platform::DarwinArm64,
         retained.archive_sha256().as_str().to_owned(),
     );
-    if release.source != retained.signature().binary_name() || release.unit.is_some() {
-        return Err(darwin_not_ready(
-            "corrupt",
-            false,
-            "The retained signed macOS agent pin metadata is invalid.",
-        ));
-    }
     Ok(VerifiedDarwinPin {
         commit: commit.to_owned(),
         release,
@@ -369,39 +328,7 @@ pub(crate) async fn verify_darwin_pin(
     desired_version: &str,
     release: &Release,
 ) -> ApiResult<VerifiedDarwinPin> {
-    if !super::is_hex(desired_version, 40) {
-        return Err(invalid_darwin_pin(
-            "macOS agent desired_version must be a 40-character lowercase Git commit SHA",
-        ));
-    }
-    if release.source != AGENT_PACKAGE {
-        return Err(invalid_darwin_pin(
-            "macOS agent release.source must be orbit-agent",
-        ));
-    }
-    if release.unit.is_some() {
-        return Err(invalid_darwin_pin(
-            "macOS agent release.unit must be omitted",
-        ));
-    }
-    if !super::is_hex(&release.sha256, 64) {
-        return Err(invalid_darwin_pin(
-            "macOS agent release.sha256 must be 64 lowercase hex characters",
-        ));
-    }
     let origin = release_origin()?;
-    let expected_url = origin
-        .pin(
-            desired_version,
-            Platform::DarwinArm64,
-            release.sha256.clone(),
-        )
-        .url;
-    if release.url != expected_url {
-        return Err(invalid_darwin_pin(
-            "macOS agent release.url must be the Gateway darwin-arm64 agent-asset download pin for desired_version",
-        ));
-    }
     let service = super::service().await?;
     let verified = resolve_darwin_pin(
         state,
@@ -410,12 +337,16 @@ pub(crate) async fn verify_darwin_pin(
         &origin,
     )
     .await?;
-    if !constant_time_eq(
-        release.sha256.as_bytes(),
-        verified.release.sha256.as_bytes(),
-    ) {
+    if release.url != verified.release.url
+        || release.source != verified.release.source
+        || release.unit != verified.release.unit
+        || !constant_time_eq(
+            release.sha256.as_bytes(),
+            verified.release.sha256.as_bytes(),
+        )
+    {
         return Err(invalid_darwin_pin(
-            "macOS agent release.sha256 does not match the verified retained signed archive",
+            "macOS agent pin does not match the verified retained signed archive",
         ));
     }
     Ok(verified)
@@ -604,13 +535,6 @@ pub(crate) async fn download(
             }
             let size = retained.archive_bytes();
             let bytes = retained.into_archive();
-            if bytes.len() as u64 != size {
-                return Err(darwin_not_ready(
-                    "corrupt",
-                    false,
-                    "The retained signed macOS agent build failed byte-length verification.",
-                ));
-            }
             Ok((
                 [
                     (header::CONTENT_TYPE, "application/gzip".to_owned()),
@@ -629,6 +553,7 @@ mod tests {
     use super::*;
     use crate::api::tests::{GatewayRequests as _, SERVING_IP, record_serving};
     use laravel::Application;
+    use orbit_gateway_core::macos_signing::APPROVED_REPOSITORY;
 
     fn tarball(entries: &[(&str, tar::EntryType)]) -> Download {
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -1427,7 +1352,68 @@ mod tests {
         assert_eq!(err.status(), StatusCode::CONFLICT);
         assert_eq!(err.code, DARWIN_ASSET_NOT_READY);
 
-        // 2. Ephemeral non-retained signing fails closed with not_retained.
+        // 2. Non-authoritative failed sibling alongside COMMIT_SIGNED still resolves 200 OK,
+        //    whereas an active `running` sibling returns retryable `in_progress`.
+        let failed_sibling = uuid::Uuid::new_v4();
+        db::sql(
+            "INSERT INTO operations (id, node, kind, params, status, error_code, error, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'failed', ?5, 'codesign failed', ?6)",
+        )
+        .unwrap()
+        .bind(failed_sibling.to_string())
+        .bind(orbit_proto::macos_signing::SIGNING_HOST)
+        .bind(orbit_proto::action::MACOS_APP_SIGN)
+        .bind(retained.signed.operation.input.to_string())
+        .bind(error_code::SIGN_FAILED)
+        .bind(db::ts(chrono::Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+        app.get(format!(
+            "/api/v1/gateway/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
+        ))
+        .with_ip(SERVING_IP)
+        .await
+        .assert_ok()
+        .assert_json_path("data.release.sha256", signed_archive_sha.as_str());
+        db::sql("DELETE FROM operations WHERE id = ?1")
+            .unwrap()
+            .bind(failed_sibling.to_string())
+            .update()
+            .await
+            .unwrap();
+
+        let running_sibling = uuid::Uuid::new_v4();
+        db::sql(
+            "INSERT INTO operations (id, node, kind, params, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
+        )
+        .unwrap()
+        .bind(running_sibling.to_string())
+        .bind(orbit_proto::macos_signing::SIGNING_HOST)
+        .bind(orbit_proto::action::MACOS_APP_SIGN)
+        .bind(retained.signed.operation.input.to_string())
+        .bind(db::ts(chrono::Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+        app.get(format!(
+            "/api/v1/gateway/agent-assets/{COMMIT_SIGNED}?platform=darwin-arm64"
+        ))
+        .with_ip(SERVING_IP)
+        .await
+        .assert_status(StatusCode::CONFLICT)
+        .assert_json_path("error.code", DARWIN_ASSET_NOT_READY)
+        .assert_json_path("error.details.reason", "in_progress")
+        .assert_json_path("error.details.retryable", true);
+        db::sql("DELETE FROM operations WHERE id = ?1")
+            .unwrap()
+            .bind(running_sibling.to_string())
+            .update()
+            .await
+            .unwrap();
+
+        // 3. Ephemeral non-retained signing fails closed with not_retained.
         app.get(format!(
             "/api/v1/gateway/agent-assets/{COMMIT_EPHEMERAL}?platform=darwin-arm64"
         ))

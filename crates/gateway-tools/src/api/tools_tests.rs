@@ -373,6 +373,261 @@ async fn darwin_agent_pin_fails_closed_without_verifier(app: Application) {
     assert_eq!(answer["error"]["code"], DARWIN_ASSET_NOT_READY);
 }
 
+fn testing_without_origin_with_agent() -> Application {
+    let agent = crate::bus::fake::Agent::new(|kind, params| {
+        let tool = if kind == action::TOOL_CONVERGE {
+            &params["tools"][0]
+        } else {
+            params
+        };
+        let result = json!({
+            "id": tool["id"], "status": "installed", "outcome": "unchanged",
+            "installed_version": tool["desired_version"],
+            "source_sha256": tool["release"]["sha256"], "binary_sha256": BINARY_SHA,
+        });
+        Ok(if kind == action::TOOL_CONVERGE {
+            json!({"tools": [result]})
+        } else {
+            result
+        })
+    });
+    crate::app::testing_builder(move |state| {
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                .with_agent(agent.clone()),
+        );
+    })
+    .create()
+}
+
+/// Dispatch fails closed on macOS when `AssetOrigin` is missing, while Linux stays unaffected.
+#[laravel::test(app = testing_without_origin_with_agent)]
+async fn darwin_dispatch_rejects_missing_asset_origin_and_preserves_linux(app: Application) {
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+
+    db::access::insert_operator_node("mac1", "10.44.0.6", "macos", Utc::now())
+        .await
+        .unwrap();
+    db::enable_node_agent("mac1", "UMACKEY").await.unwrap();
+    db::record_seal_key("mac1", &agent.seal_key("mac1"))
+        .await
+        .unwrap();
+    crate::presence::test_heartbeat("mac1", Utc::now())
+        .await
+        .unwrap();
+
+    let mac_tool = agent_tool("mac1").await;
+    let legacy = tdb::Release {
+        url: "https://evil.example/unsigned-darwin.tar.gz".into(),
+        sha256: SHA.into(),
+        source: "orbit-agent".into(),
+        unit: None,
+    };
+    tdb::set_intent(
+        mac_tool.id,
+        Some(DARWIN_COMMIT),
+        None,
+        Some(&legacy),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let mac_tool = tdb::get(mac_tool.id).await.unwrap().unwrap();
+    let held = vec![crate::locks::Key::new(
+        crate::locks::ResourceKind::Node,
+        "mac1",
+    )];
+
+    let err = crate::operations::tools::write_held(&state, &mac_tool, "update", &held)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "gateway.agent_assets_disabled");
+    let err = crate::operations::tools::converge_tools(
+        &state,
+        "mac1",
+        std::slice::from_ref(&mac_tool),
+        "darwin-no-origin".into(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), "gateway.agent_assets_disabled");
+    assert!(
+        agent.runs().is_empty(),
+        "no order may be dispatched to macOS when AssetOrigin is missing"
+    );
+
+    // Linux agent dispatch continues to work without AssetOrigin.
+    let _hb = release_node(&state, "n1", "v1").await;
+    let linux_tool = agent_tool("n1").await;
+    let linux_release: tdb::Release = serde_json::from_value(release()).unwrap();
+    tdb::set_intent(
+        linux_tool.id,
+        Some("v1"),
+        None,
+        Some(&linux_release),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let linux_tool = tdb::get(linux_tool.id).await.unwrap().unwrap();
+    let linux_held = vec![crate::locks::Key::new(
+        crate::locks::ResourceKind::Node,
+        "n1",
+    )];
+    crate::operations::tools::write_held(&state, &linux_tool, "update", &linux_held)
+        .await
+        .unwrap();
+    assert_eq!(agent.runs().len(), 1);
+}
+
+fn testing_with_darwin_verifier_and_agent() -> Application {
+    use orbit_gateway_core::release_assets::{
+        AssetOrigin, DARWIN_ASSET_NOT_READY, Platform, VerifiedDarwinPin,
+    };
+
+    let agent = crate::bus::fake::Agent::new(|kind, params| {
+        let tool = if kind == action::TOOL_CONVERGE {
+            &params["tools"][0]
+        } else {
+            params
+        };
+        let result = json!({
+            "id": tool["id"], "status": "installed", "outcome": "unchanged",
+            "installed_version": tool["desired_version"],
+            "source_sha256": tool["release"]["sha256"], "binary_sha256": BINARY_SHA,
+        });
+        Ok(if kind == action::TOOL_CONVERGE {
+            json!({"tools": [result]})
+        } else {
+            result
+        })
+    });
+    crate::app::testing_builder(move |state| {
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                .with_agent(agent.clone()),
+        );
+        state.hooks.verify_darwin_agent_pin = Some(|_, version, release| {
+            let version = version.to_owned();
+            let release = release.clone();
+            Box::pin(async move {
+                let origin = AssetOrigin::configured().expect("configured test origin");
+                let expected = origin.pin(DARWIN_COMMIT, Platform::DarwinArm64, SHA.into());
+                if version != DARWIN_COMMIT {
+                    return Err(crate::api::ApiError::conflict(
+                        DARWIN_ASSET_NOT_READY,
+                        "No verified retained signed macOS agent build is ready for this commit.",
+                    ));
+                }
+                if release != expected {
+                    return Err(crate::api::ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "tool.release_invalid",
+                        "macOS agent pin mismatch",
+                    ));
+                }
+                Ok(VerifiedDarwinPin {
+                    commit: DARWIN_COMMIT.into(),
+                    release: expected,
+                    archive_bytes: 128,
+                    binary_sha256: BINARY_SHA.into(),
+                    binary_bytes: 64,
+                })
+            })
+        });
+    })
+    .with_config(|config, _| {
+        config.set(AssetOrigin::parse("https://gateway.orbit").expect("test origin"));
+    })
+    .create()
+}
+
+/// Dispatch protects macOS even against a pre-existing legacy pin in SQLite, and dispatches a
+/// node-bound grant URL only for a verified retained signed Darwin pin.
+#[laravel::test(app = testing_with_darwin_verifier_and_agent)]
+async fn darwin_dispatch_blocks_legacy_pin_and_signs_node_bound_verified_pin(app: Application) {
+    use orbit_gateway_core::release_assets::{AssetOrigin, Platform};
+
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    db::access::insert_operator_node("mac1", "10.44.0.6", "macos", Utc::now())
+        .await
+        .unwrap();
+    db::enable_node_agent("mac1", "UMACKEY").await.unwrap();
+    db::record_seal_key("mac1", &agent.seal_key("mac1"))
+        .await
+        .unwrap();
+    crate::presence::test_heartbeat("mac1", Utc::now())
+        .await
+        .unwrap();
+
+    let tool_id = agent_tool("mac1").await.id;
+    let legacy = tdb::Release {
+        url: "https://evil.example/unsigned-darwin.tar.gz".into(),
+        sha256: SHA.into(),
+        source: "orbit-agent".into(),
+        unit: None,
+    };
+    tdb::set_intent(
+        tool_id,
+        Some(DARWIN_COMMIT),
+        None,
+        Some(&legacy),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let legacy_tool = tdb::get(tool_id).await.unwrap().unwrap();
+    let held = vec![crate::locks::Key::new(
+        crate::locks::ResourceKind::Node,
+        "mac1",
+    )];
+
+    let err = crate::operations::tools::write_held(&state, &legacy_tool, "update", &held)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "tool.release_invalid");
+    let err = crate::operations::tools::converge_tools(
+        &state,
+        "mac1",
+        std::slice::from_ref(&legacy_tool),
+        "darwin-legacy".into(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), "tool.release_invalid");
+    assert!(agent.runs().is_empty());
+
+    // Valid verified pin dispatches with a node-bound grant and confirms BINARY_SHA.
+    let valid_pin =
+        AssetOrigin::configured()
+            .unwrap()
+            .pin(DARWIN_COMMIT, Platform::DarwinArm64, SHA.into());
+    tdb::set_intent(
+        tool_id,
+        Some(DARWIN_COMMIT),
+        None,
+        Some(&valid_pin),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let valid_tool = tdb::get(tool_id).await.unwrap().unwrap();
+    crate::operations::tools::write_held(&state, &valid_tool, "update", &held)
+        .await
+        .unwrap();
+    let runs = agent.runs();
+    assert_eq!(runs.len(), 1);
+    let url = runs[0].params["release"]["url"].as_str().unwrap();
+    assert!(url.contains("platform=darwin-arm64"));
+    assert!(url.contains("node=mac1"));
+}
+
 /// macOS agent pins require a 40-char commit, the configured Gateway `darwin-arm64` download URL
 /// for that commit, `source = "orbit-agent"`, and a verified retained signed archive; Linux agent
 /// pins keep their existing URL rules, and `release` Tools admit no query at all.

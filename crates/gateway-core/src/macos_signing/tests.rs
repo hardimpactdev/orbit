@@ -3753,20 +3753,20 @@ async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_sig
     assert_eq!(found.binary_sha256(), &sha256_hex(SIGNED_AGENT_BIN));
     assert_ne!(found.archive_sha256(), found.binary_sha256());
 
-    // Signature identity binds team, identifier, binary name, certificate class, OIDs, and DR.
-    let sig = found.signature();
-    assert_eq!(sig.binary(), ApprovedBinary::DarwinTechnician);
-    assert_eq!(sig.binary_name(), "orbit-agent");
-    assert_eq!(sig.identifier(), "dev.hardimpact.orbit-agent");
-    assert_eq!(sig.team_id(), TRUSTED_TEAM_ID);
-    assert_eq!(sig.certificate_class(), APPROVED_CERTIFICATE_CLASS);
-    assert_eq!(sig.developer_id_ca_oid(), APPROVED_DEVELOPER_ID_CA_OID);
+    // Static policy binds team, identifier, binary name, certificate class, OIDs, and DR.
+    let policy = found.policy();
+    assert_eq!(policy.binary, ApprovedBinary::DarwinTechnician);
+    assert_eq!(policy.binary_name(), "orbit-agent");
+    assert_eq!(policy.identifier(), "dev.hardimpact.orbit-agent");
+    assert_eq!(policy.team_id, TRUSTED_TEAM_ID);
+    assert_eq!(policy.certificate_class, APPROVED_CERTIFICATE_CLASS);
+    assert_eq!(policy.developer_id_ca_oid, APPROVED_DEVELOPER_ID_CA_OID);
     assert_eq!(
-        sig.developer_id_application_oid(),
+        policy.developer_id_application_oid,
         APPROVED_DEVELOPER_ID_APPLICATION_OID
     );
     assert_eq!(
-        sig.designated_requirement(),
+        policy.designated_requirement(),
         BinaryTarget::DarwinTechnician
             .policy()
             .designated_requirement()
@@ -4405,87 +4405,129 @@ async fn lookup_retained_darwin_technician_rejects_conflicting_records_for_same_
             .is_some()
     );
 
-    // 1. Conflicting `running` sibling for the same commit -> IdempotencyConflict.
-    let running_id = Uuid::new_v4();
-    db::sql(
-        "INSERT INTO operations (id, node, kind, params, status, created_at)
-         VALUES (?1, ?2, ?3, ?4, 'running', ?5)",
-    )
-    .expect("insert running sibling")
-    .bind(running_id.to_string())
-    .bind(SIGNING_HOST)
-    .bind(action::MACOS_APP_SIGN)
-    .bind(retained_1.signed.operation.input.to_string())
-    .bind(db::ts(Utc::now()))
-    .statement()
-    .await
-    .expect("insert running");
-    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+    // 1. In-progress (`running` or `queued`) sibling for the same commit -> retryable InProgress.
+    for status in ["running", "queued"] {
+        let active_id = Uuid::new_v4();
+        db::sql(
+            "INSERT INTO operations (id, node, kind, params, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .expect("insert active sibling")
+        .bind(active_id.to_string())
+        .bind(SIGNING_HOST)
+        .bind(action::MACOS_APP_SIGN)
+        .bind(retained_1.signed.operation.input.to_string())
+        .bind(status)
+        .bind(db::ts(Utc::now()))
+        .statement()
         .await
-        .unwrap_err();
-    assert_eq!(err.code(), "operation.idempotency_conflict");
-    db::sql("DELETE FROM operations WHERE id = ?1")
-        .expect("cleanup running")
-        .bind(running_id.to_string())
-        .update()
-        .await
-        .expect("delete running");
+        .expect("insert active");
+        let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "operation.in_progress", "status={status}");
+        assert!(
+            matches!(
+                err,
+                SignError::InProgress {
+                    operation_id: Some(id),
+                    ..
+                } if id == active_id
+            ),
+            "expected SignError::InProgress({active_id}) for {status}, got {err:?}"
+        );
+        db::sql("DELETE FROM operations WHERE id = ?1")
+            .expect("cleanup active")
+            .bind(active_id.to_string())
+            .update()
+            .await
+            .expect("delete active");
+    }
 
-    // 2. Conflicting non-recoverable failed sibling (`sign_failed`) -> IdempotencyConflict.
-    let failed_id = Uuid::new_v4();
-    db::sql(
-        "INSERT INTO operations (id, node, kind, params, status, error_code, error, created_at)
-         VALUES (?1, ?2, ?3, ?4, 'failed', ?5, 'codesign failed', ?6)",
-    )
-    .expect("insert non-recoverable failed sibling")
-    .bind(failed_id.to_string())
-    .bind(SIGNING_HOST)
-    .bind(action::MACOS_APP_SIGN)
-    .bind(retained_1.signed.operation.input.to_string())
-    .bind(error_code::SIGN_FAILED)
-    .bind(db::ts(Utc::now()))
-    .statement()
-    .await
-    .expect("insert failed");
-    let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), "operation.idempotency_conflict");
-    db::sql("DELETE FROM operations WHERE id = ?1")
-        .expect("cleanup failed")
-        .bind(failed_id.to_string())
-        .update()
-        .await
-        .expect("delete failed");
-
-    // 3. Conflicting `session_unavailable` sibling with DIFFERENT input bytes -> IdempotencyConflict.
-    let diff_input_id = Uuid::new_v4();
+    // 2. Non-authoritative failed/cancelled siblings (no retained/receipt metadata) are ignored
+    //    when a fully verified unique `Status::Succeeded` retained operation exists.
     let mut diff_params = retained_1.signed.operation.input.clone();
     diff_params["input"]["sha256"] = json!("b".repeat(64));
+    for (status, err_code, params) in [
+        (
+            "failed",
+            error_code::SIGN_FAILED,
+            retained_1.signed.operation.input.clone(),
+        ),
+        (
+            "cancelled",
+            orbit_proto::rpc::CANCELLED,
+            retained_1.signed.operation.input.clone(),
+        ),
+        ("failed", error_code::SESSION_UNAVAILABLE, diff_params),
+    ] {
+        let non_auth_id = Uuid::new_v4();
+        db::sql(
+            "INSERT INTO operations (id, node, kind, params, status, error_code, error, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'prior failed attempt', ?7)",
+        )
+        .expect("insert non-authoritative sibling")
+        .bind(non_auth_id.to_string())
+        .bind(SIGNING_HOST)
+        .bind(action::MACOS_APP_SIGN)
+        .bind(params.to_string())
+        .bind(status)
+        .bind(err_code)
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .expect("insert non-authoritative");
+        let found = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
+            .await
+            .expect("non-authoritative failed sibling must be ignored")
+            .expect("unique verified succeeded record returned");
+        assert_eq!(found.operation_id(), retained_1.signed.operation.id);
+        db::sql("DELETE FROM operations WHERE id = ?1")
+            .expect("cleanup non-authoritative")
+            .bind(non_auth_id.to_string())
+            .update()
+            .await
+            .expect("delete non-authoritative");
+    }
+
+    // 3. Ambiguous failed sibling carrying recoverable `retained_pending` or receipt metadata
+    //    fails closed with IdempotencyConflict.
+    let mut pending_result = retained_1
+        .signed
+        .operation
+        .result
+        .clone()
+        .expect("retained result");
+    let obj = pending_result.as_object_mut().expect("result object");
+    obj.remove("retained");
+    obj.insert("retained_pending".into(), json!(true));
+    let ambiguous_id = Uuid::new_v4();
     db::sql(
-        "INSERT INTO operations (id, node, kind, params, status, error_code, error, created_at)
-         VALUES (?1, ?2, ?3, ?4, 'failed', ?5, 'logged out', ?6)",
+        "INSERT INTO operations (id, node, kind, params, status, result, error_code, error, created_at)
+         VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?6, ?7, ?8)",
     )
-    .expect("insert different-input sibling")
-    .bind(diff_input_id.to_string())
+    .expect("insert ambiguous recoverable sibling")
+    .bind(ambiguous_id.to_string())
     .bind(SIGNING_HOST)
     .bind(action::MACOS_APP_SIGN)
-    .bind(diff_params.to_string())
-    .bind(error_code::SESSION_UNAVAILABLE)
+    .bind(retained_1.signed.operation.input.to_string())
+    .bind(pending_result.to_string())
+    .bind(operations::interrupt::CODE)
+    .bind(operations::interrupt::ERROR)
     .bind(db::ts(Utc::now()))
     .statement()
     .await
-    .expect("insert different input");
+    .expect("insert ambiguous");
     let err = lookup_retained_darwin_technician(&s, &caller, SAMPLE_COMMIT, &store)
         .await
         .unwrap_err();
     assert_eq!(err.code(), "operation.idempotency_conflict");
     db::sql("DELETE FROM operations WHERE id = ?1")
-        .expect("cleanup diff input")
-        .bind(diff_input_id.to_string())
+        .expect("cleanup ambiguous")
+        .bind(ambiguous_id.to_string())
         .update()
         .await
-        .expect("delete diff input");
+        .expect("delete ambiguous");
 
     // 4. Two `Status::Succeeded` retained Darwin Technician operations for the same commit ->
     //    IdempotencyConflict.

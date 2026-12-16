@@ -28,7 +28,9 @@ use crate::{
     },
     locks::Key,
 };
-use orbit_gateway_core::release_assets::{AssetOrigin, DARWIN_ASSET_NOT_READY, VerifiedDarwinPin};
+use orbit_gateway_core::release_assets::{
+    AssetOrigin, DARWIN_ASSET_NOT_READY, Platform, VerifiedDarwinPin,
+};
 
 pub use orbit_gateway_core::operations::kinds::tools::APT_REPOSITORY_ADD;
 pub use orbit_gateway_core::operations::kinds::tools::APT_REPOSITORY_REMOVE;
@@ -170,12 +172,92 @@ pub async fn write(state: AppState, id: i64, verb: &'static str, held: Vec<Key>)
     write_held(&state, &tool, verb, &held).await
 }
 
-/// Re-verifies a macOS core agent Tool pin at dispatch when a Gateway asset origin is configured.
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Validates a macOS `agent` (`orbit-agent`) Tool pin: requires a 40-char commit SHA,
+/// `source = "orbit-agent"`, no `unit`, configured Gateway `AssetOrigin` with the exact
+/// `darwin-arm64` download URL for that commit, and a confirmed retained signed Darwin Technician
+/// match via `Hooks::verify_darwin_agent_pin`.
+pub(crate) async fn verify_darwin_pin(
+    state: &AppState,
+    desired_version: Option<&str>,
+    release: Option<&tdb::Release>,
+) -> crate::api::ApiResult<VerifiedDarwinPin> {
+    let invalid = |message: &'static str| {
+        crate::api::ApiError::new(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "tool.release_invalid",
+            message,
+        )
+    };
+    let (Some(version), Some(release)) = (desired_version, release) else {
+        return Err(invalid(
+            "the macOS agent Tool needs a 40-character desired_version and a signed Gateway release pin",
+        ));
+    };
+    if !is_lower_hex(version, 40) {
+        return Err(invalid(
+            "macOS agent desired_version must be a 40-character lowercase Git commit SHA",
+        ));
+    }
+    if release.source != tdb::AGENT_PACKAGE {
+        return Err(invalid("macOS agent release.source must be orbit-agent"));
+    }
+    if release.unit.is_some() {
+        return Err(invalid("macOS agent release.unit must be omitted"));
+    }
+    if !is_lower_hex(&release.sha256, 64) {
+        return Err(invalid(
+            "macOS agent release.sha256 must be 64 lowercase hex characters",
+        ));
+    }
+    let origin = AssetOrigin::configured().ok_or_else(|| {
+        crate::api::ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "gateway.agent_assets_disabled",
+            "The Gateway has no HTTPS release origin.",
+        )
+    })?;
+    let expected_url = origin
+        .pin(version, Platform::DarwinArm64, release.sha256.clone())
+        .url;
+    if release.url != expected_url {
+        return Err(invalid(
+            "macOS agent release.url must be the Gateway darwin-arm64 agent-asset download pin for desired_version",
+        ));
+    }
+    let Some(verify) = state.hooks.verify_darwin_agent_pin else {
+        return Err(crate::api::ApiError::conflict(
+            DARWIN_ASSET_NOT_READY,
+            "Verified retained signed macOS agent verification is unavailable.",
+        )
+        .with_details(json!({
+            "platform": Platform::DarwinArm64.as_str(),
+            "reason": "unconfigured",
+            "retryable": false,
+        })));
+    };
+    let verified = verify(state, version, release).await?;
+    if verified.commit != version || verified.release != *release {
+        return Err(invalid(
+            "macOS agent pin does not match the verified retained signed archive",
+        ));
+    }
+    Ok(verified)
+}
+
+/// Re-verifies a macOS core agent Tool pin at dispatch, failing closed on missing `AssetOrigin`,
+/// stored legacy/external pins, or missing/corrupt/unverified retained signed archives.
 async fn verify_darwin_dispatch(
     state: &AppState,
     tool: &Tool,
 ) -> Result<Option<VerifiedDarwinPin>, JobError> {
-    if !tool.is_core() || AssetOrigin::configured().is_none() {
+    if !tool.is_core() {
         return Ok(None);
     }
     let Some(node) = db::get_node(&tool.node).await.map_err(db_err)? else {
@@ -184,32 +266,14 @@ async fn verify_darwin_dispatch(
     if node.platform != "macos" {
         return Ok(None);
     }
-    let (Some(version), Some(release)) = (tool.desired_version.as_deref(), tool.release.as_ref())
-    else {
-        return Err(JobError::coded(
-            "tool.release_invalid",
-            "the macOS agent Tool has no pin",
-        ));
-    };
-    let Some(verify) = state.hooks.verify_darwin_agent_pin else {
-        return Err(JobError::coded(
-            DARWIN_ASSET_NOT_READY,
-            "verified retained signed macOS agent verification is unavailable",
-        ));
-    };
-    let verified = verify(state, version, release)
-        .await
-        .map_err(|error| JobError::coded(error.code, error.message))?;
-    if verified.commit != version
-        || verified.release != *release
-        || verified.binary_sha256 == release.sha256
-    {
-        return Err(JobError::coded(
-            "tool.release_invalid",
-            "macOS agent pin does not match the verified retained signed archive",
-        ));
-    }
-    Ok(Some(verified))
+    verify_darwin_pin(
+        state,
+        tool.desired_version.as_deref(),
+        tool.release.as_ref(),
+    )
+    .await
+    .map(Some)
+    .map_err(|error| JobError::coded(error.code, error.message))
 }
 
 /// Runs the normal Tool write while the calling Operation holds the node across multiple phases.

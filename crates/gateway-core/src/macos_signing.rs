@@ -1558,88 +1558,13 @@ pub struct RetainedSignedArtifact {
     pub retained: RetainedArtifactPaths,
 }
 
-/// Verified static Apple Developer ID signature identity bound to a retained signed standalone
-/// macOS binary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SignedBinaryIdentity {
-    binary: ApprovedBinary,
-    binary_name: &'static str,
-    identifier: &'static str,
-    team_id: &'static str,
-    certificate_class: &'static str,
-    developer_id_ca_oid: &'static str,
-    developer_id_application_oid: &'static str,
-}
-
-impl SignedBinaryIdentity {
-    const fn from_policy(policy: &'static ApprovedBinaryPolicy) -> Self {
-        Self {
-            binary: policy.binary,
-            binary_name: policy.binary_name(),
-            identifier: policy.identifier(),
-            team_id: policy.team_id,
-            certificate_class: policy.certificate_class,
-            developer_id_ca_oid: policy.developer_id_ca_oid,
-            developer_id_application_oid: policy.developer_id_application_oid,
-        }
-    }
-
-    /// Approved standalone binary target (`ApprovedBinary::DarwinTechnician`).
-    #[must_use]
-    pub const fn binary(self) -> ApprovedBinary {
-        self.binary
-    }
-
-    /// Exact executable entry filename inside the signed `tar.gz` (`"orbit-agent"`).
-    #[must_use]
-    pub const fn binary_name(self) -> &'static str {
-        self.binary_name
-    }
-
-    /// Exact signed CodeDirectory identifier (`"dev.hardimpact.orbit-agent"`).
-    #[must_use]
-    pub const fn identifier(self) -> &'static str {
-        self.identifier
-    }
-
-    /// Exact Apple Developer TeamIdentifier (`"9SVJ4SYB9B"`).
-    #[must_use]
-    pub const fn team_id(self) -> &'static str {
-        self.team_id
-    }
-
-    /// Required Apple certificate class (`"Developer ID Application"`).
-    #[must_use]
-    pub const fn certificate_class(self) -> &'static str {
-        self.certificate_class
-    }
-
-    /// Required Apple Developer ID Certification Authority intermediate OID.
-    #[must_use]
-    pub const fn developer_id_ca_oid(self) -> &'static str {
-        self.developer_id_ca_oid
-    }
-
-    /// Required Apple Developer ID Application leaf certificate OID.
-    #[must_use]
-    pub const fn developer_id_application_oid(self) -> &'static str {
-        self.developer_id_application_oid
-    }
-
-    /// Strict Apple Developer ID designated requirement for this standalone executable.
-    #[must_use]
-    pub fn designated_requirement(self) -> String {
-        self.binary.designated_requirement()
-    }
-}
-
 /// Confirmed, cryptographically verified, durably retained signed Darwin Technician (`orbit-agent`)
 /// archive resolved strictly from local Hub SQLite state and private retained storage.
 ///
 /// Constructible only through [`lookup_retained_darwin_technician`] and
 /// [`lookup_retained_darwin_technician_with_timeout`]. Intentionally omits private storage
 /// filesystem paths so callers outside the retention trust boundary receive only verified archive
-/// bytes, exact archive/binary digests and sizes, source commit binding, and signature identity.
+/// bytes, exact archive/binary digests and sizes, source commit binding, and static signing policy.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RetainedDarwinTechnician {
     operation_id: Uuid,
@@ -1650,7 +1575,6 @@ pub struct RetainedDarwinTechnician {
     archive_bytes: u64,
     binary_sha256: Sha256Hex,
     binary_bytes: u64,
-    signature: SignedBinaryIdentity,
 }
 
 impl fmt::Debug for RetainedDarwinTechnician {
@@ -1664,7 +1588,6 @@ impl fmt::Debug for RetainedDarwinTechnician {
             .field("archive_bytes", &self.archive_bytes)
             .field("binary_sha256", &self.binary_sha256)
             .field("binary_bytes", &self.binary_bytes)
-            .field("signature", &self.signature)
             .finish_non_exhaustive()
     }
 }
@@ -1676,7 +1599,8 @@ impl RetainedDarwinTechnician {
         self.operation_id
     }
 
-    /// Static Hub policy enforced for Darwin Technician signing.
+    /// Static Hub policy enforced for Darwin Technician signing (binary name, identifier, Team ID,
+    /// certificate class, OIDs, and designated requirement).
     #[must_use]
     pub const fn policy(&self) -> &'static ApprovedBinaryPolicy {
         self.policy
@@ -1731,12 +1655,6 @@ impl RetainedDarwinTechnician {
     #[must_use]
     pub const fn binary_bytes(&self) -> u64 {
         self.binary_bytes
-    }
-
-    /// Verified Developer ID Application signature identity bound to this binary.
-    #[must_use]
-    pub const fn signature(&self) -> SignedBinaryIdentity {
-        self.signature
     }
 }
 
@@ -2723,14 +2641,17 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
         ));
     }
 
-    if others
+    if let Some(in_progress) = others
         .iter()
-        .any(|op| matches!(op.status, Status::Queued | Status::Running))
+        .find(|op| matches!(op.status, Status::Queued | Status::Running))
     {
-        return Err(SignError::IdempotencyConflict(
-            "conflicting in-progress Darwin Technician signing operation exists for this source commit"
-                .into(),
-        ));
+        return Err(SignError::InProgress {
+            operation_id: Some(in_progress.id),
+            message: format!(
+                "in-progress Darwin Technician signing operation {} exists for this source commit",
+                in_progress.id
+            ),
+        });
     }
 
     let op = succeeded
@@ -2852,15 +2773,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
             .await?;
 
     for other in &others {
-        validate_recovery_sibling_operation(
-            other,
-            &artifact,
-            &caller.idempotency_scope,
-            input_sha256.as_str(),
-            input_bytes,
-            &expected_fingerprint,
-        )
-        .await?;
+        ensure_no_authoritative_sibling_conflict(other)?;
     }
 
     let format = artifact.archive_format();
@@ -2896,7 +2809,6 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
         archive_bytes: binary_receipt.bytes,
         binary_sha256: binary_receipt.binary_sha256,
         binary_bytes: binary_receipt.binary_bytes,
-        signature: SignedBinaryIdentity::from_policy(policy),
     }))
 }
 
@@ -3021,45 +2933,38 @@ async fn verify_operation_idempotency(
     Ok(rec)
 }
 
-async fn validate_recovery_sibling_operation(
-    other: &Operation,
-    artifact: &ApprovedArtifact,
-    caller_scope: &str,
-    input_sha256: &str,
-    input_bytes: u64,
-    expected_fingerprint: &str,
-) -> Result<(), SignError> {
-    if other.status != Status::Failed {
+/// Refuses a failed or cancelled sibling Operation when it carries recoverable retention state or
+/// authoritative retained/receipt metadata; ignores non-authoritative failures/cancellations when a
+/// unique fully verified `Status::Succeeded` retained record exists.
+fn ensure_no_authoritative_sibling_conflict(other: &Operation) -> Result<(), SignError> {
+    if !matches!(other.status, Status::Failed | Status::Cancelled) {
         return Err(SignError::IdempotencyConflict(format!(
             "conflicting Darwin Technician signing operation {} has status {:?}",
             other.id, other.status
         )));
     }
-    if !matches!(
-        other.error_code.as_deref(),
-        Some(error_code::SESSION_UNAVAILABLE | error_code::IDENTITY_UNAVAILABLE)
-    ) {
+    if is_recoverable_interrupted_retained(other) {
         return Err(SignError::IdempotencyConflict(format!(
-            "conflicting non-recoverable failed Darwin Technician signing operation {} ({:?}) exists for this source commit",
-            other.id, other.error_code
+            "ambiguous recoverable interrupted retained Darwin Technician signing operation {} exists alongside a succeeded operation",
+            other.id
         )));
     }
-    ensure_no_foreign_product_fields(&other.input, "prior Operation input")
-        .map_err(SignError::IdempotencyConflict)?;
-    validate_operation_input(artifact, other, input_sha256, input_bytes).map_err(|_| {
-        SignError::IdempotencyConflict(format!(
-            "prior Darwin Technician signing operation {} disagreed on input or policy for this source commit",
-            other.id
-        ))
-    })?;
-    verify_operation_idempotency(other.id, caller_scope, expected_fingerprint)
-        .await
-        .map_err(|_| {
-            SignError::IdempotencyConflict(format!(
-                "prior Darwin Technician signing operation {} failed idempotency consistency checks",
-                other.id
-            ))
-        })?;
+    if other
+        .result
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|res| {
+            res.contains_key("retained")
+                || res.contains_key("retained_pending")
+                || res.contains_key("retained_artifact")
+                || res.contains_key("receipt")
+        })
+    {
+        return Err(SignError::IdempotencyConflict(format!(
+            "ambiguous Darwin Technician signing operation {} ({:?}) carries retained or receipt metadata alongside a succeeded operation",
+            other.id, other.status
+        )));
+    }
     Ok(())
 }
 
