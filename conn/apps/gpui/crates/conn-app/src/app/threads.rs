@@ -310,7 +310,9 @@ impl ConnApp {
         item: ThreadStreamItem,
     ) {
         self.threads.subagents_changed |= conn_state::touches_subagents(&item);
+        let current_generation = self.is_current_thread_generation(env, id, generation);
         let live = matches!(item, ThreadStreamItem::Synchronized(_));
+        let is_snapshot = matches!(item, ThreadStreamItem::Snapshot(_));
         if let Some(slot) = env.and_then(|env| self.threads.engines.get_mut(env)) {
             slot.engine.handle_for(id, generation, item);
         } else {
@@ -319,6 +321,9 @@ impl ConnApp {
                 .entry(id.to_owned())
                 .or_insert_with(|| ThreadState::new(id))
                 .apply(item);
+        }
+        if current_generation && (live || is_snapshot) {
+            self.note_thread_stream_progress(env, id, is_snapshot);
         }
         if self.opened_before_shell(id) && self.thread(id).is_some_and(|thread| thread.deleted) {
             self.forget_unlisted_thread(env, id);
@@ -433,6 +438,39 @@ impl ConnApp {
     /// lists the thread.
     pub(super) fn keeps_stream(&self, id: &str) -> bool {
         self.threads.open.keys().any(|(_, open)| open == id) || self.thread(id).is_some()
+    }
+
+    /// Whether `id` is currently opened in `env` (selected, approval child, prefetch, or sidebar).
+    pub(super) fn is_thread_open_in_env(&self, env: &str, id: &str) -> bool {
+        self.threads
+            .open
+            .contains_key(&(env.to_owned(), id.to_owned()))
+    }
+
+    /// Requests a fresh authoritative snapshot for `id` on `env` (engine reset or plain refresh).
+    pub(super) fn refresh_thread_in_env(&mut self, env: &str, id: &str) -> bool {
+        if let Some(slot) = self.threads.engines.get_mut(env)
+            && slot.engine.refresh_thread(id)
+        {
+            return true;
+        }
+        if let Some(connection) = self.connection_for_thread(id) {
+            connection.refresh_thread(id);
+            return true;
+        }
+        false
+    }
+
+    /// Re-opens `id`'s stream on `env` after a non-not-found stream error. Plain fallback requests
+    /// a fresh authoritative snapshot so any completion missed around the failure is healed.
+    pub(super) fn resubscribe_thread_after_error(&mut self, env: &str, id: &str) {
+        if let Some(slot) = self.threads.engines.get_mut(env) {
+            slot.engine.resubscribe(id);
+            return;
+        }
+        if let Some(connection) = self.connection_for_thread(id) {
+            connection.refresh_thread(id);
+        }
     }
 
     /// Asks again for a stream the server ended.

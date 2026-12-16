@@ -695,7 +695,7 @@ impl Engine {
         let Some(rank) = self.subscribed.get(id).copied() else {
             return false;
         };
-        let after = if self.resetting.contains(id) {
+        let after = if self.resetting.contains(id) || self.stale.contains(id) {
             None
         } else {
             self.cursor(id)
@@ -704,6 +704,16 @@ impl Engine {
         self.connection
             .subscribe_thread_from(id, after, rank, generation);
         self.catching_up.insert(id.to_owned());
+        true
+    }
+
+    /// Requests a fresh authoritative snapshot for `id` without changing which threads the
+    /// engine keeps. Returns `false` when `id` is not currently subscribed.
+    pub fn refresh_thread(&mut self, id: &str) -> bool {
+        if !self.subscribed.contains_key(id) {
+            return false;
+        }
+        self.reset(id);
         true
     }
 
@@ -738,7 +748,7 @@ impl Engine {
             ix.opened_at = now_ms();
         }
         // The open thread catches up first.
-        let after = if self.resetting.contains(id) {
+        let after = if self.resetting.contains(id) || self.stale.contains(id) {
             None
         } else {
             self.cursor(id)

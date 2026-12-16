@@ -376,3 +376,257 @@ async fn fails_a_call_that_is_unsafe_to_repeat_when_the_session_drops()
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     Ok(())
 }
+
+/// Failure (6) end-to-end over WebSocket: malformed seq 21 followed by valid seq 24 on a plain
+/// thread stream does NOT advance the cursor to 24; reconnect requests a fresh authoritative
+/// snapshot and recovers the completion. Also verifies `refresh_thread` requests a fresh snapshot
+/// and in-flight user-input answer/dismiss commands are never blindly replayed on reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "test uses assert! for diffs while propagating setup errors with ?"
+)]
+async fn malformed_seq_reconnect_recovers_snapshot_and_user_input_never_replays()
+-> Result<(), Box<dyn std::error::Error>> {
+    use conn_state_testkit::{SyntheticThread, synthetic_thread_snapshot_json};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+
+    let snapshot_at = |seq: i64| -> Value {
+        let mut snap: Value =
+            serde_json::from_str(&synthetic_thread_snapshot_json(SyntheticThread {
+                turns: 1,
+                commands_per_turn: 0,
+                command_output_bytes: 0,
+                assistant_bytes: 20,
+            }))
+            .unwrap_or_else(|e| panic!("{e}"));
+        snap["snapshotSequence"] = json!(seq);
+        snap["projection"]["thread"]["id"] = json!("thread-malformed");
+        snap
+    };
+
+    let server = tokio::spawn(async move {
+        // Session 1: sends snapshot(20), malformed seq 21, valid seq 24, then drops on dispatch.
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+            return;
+        };
+        'session1: while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let Ok(frames) = conn_ws::decode_client_message(&text) else {
+                continue;
+            };
+            for frame in frames {
+                let FromClient::Request(req) = frame else {
+                    continue;
+                };
+                let _ = seen_tx.send(Seen::Request {
+                    session: 1,
+                    tag: req.tag.clone(),
+                    payload: req.payload.clone(),
+                });
+                match req.tag.as_str() {
+                    SUBSCRIBE_THREAD => {
+                        let chunk = FromServer::Chunk {
+                            request_id: req.id,
+                            values: vec![
+                                snapshot_at(20),
+                                json!({ "kind": "event", "sequence": "malformed-21" }),
+                                json!({
+                                    "kind": "event",
+                                    "sequence": 24,
+                                    "event": { "type": "custom.noop", "payload": null }
+                                }),
+                                json!({ "kind": "synchronized" }),
+                            ],
+                        };
+                        if !send(&mut ws, &chunk).await {
+                            return;
+                        }
+                    }
+                    DISPATCH => break 'session1,
+                    _ => {}
+                }
+            }
+        }
+        drop(ws);
+
+        // Session 2: answers fresh subscribeThread with snapshot(24) and refresh_thread with snapshot(25).
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+            return;
+        };
+        let mut sub_calls = 0_i64;
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let Ok(frames) = conn_ws::decode_client_message(&text) else {
+                continue;
+            };
+            for frame in frames {
+                let reply = match frame {
+                    FromClient::Ping => Some(FromServer::Pong),
+                    FromClient::Request(req) => {
+                        let _ = seen_tx.send(Seen::Request {
+                            session: 2,
+                            tag: req.tag.clone(),
+                            payload: req.payload.clone(),
+                        });
+                        match req.tag.as_str() {
+                            SUBSCRIBE_THREAD => {
+                                sub_calls += 1;
+                                Some(FromServer::Chunk {
+                                    request_id: req.id,
+                                    values: vec![
+                                        snapshot_at(23 + sub_calls),
+                                        json!({ "kind": "synchronized" }),
+                                    ],
+                                })
+                            }
+                            DISPATCH => Some(dispatch_reply(&req)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(reply) = reply
+                    && !send(&mut ws, &reply).await
+                {
+                    return;
+                }
+            }
+        }
+    });
+
+    let config = ServerConfig {
+        http_base_url: url::Url::parse(&format!("http://{addr}"))?,
+        credential: Credential::Bearer("test-bearer".to_owned()),
+    };
+    let (conn, mut events) = Connection::start(config, &tokio::runtime::Handle::current());
+    assert!(
+        wait_for_status(&mut events, |s| matches!(s, ConnectionStatus::Connected)).await,
+        "client connects on session 1"
+    );
+
+    conn.subscribe_thread("thread-malformed");
+    assert!(
+        wait_for_thread_sequence(&mut events, "thread-malformed", 24).await,
+        "valid seq 24 arrives after malformed seq 21"
+    );
+
+    // Send an answer command while session 1 drops -> must fail (no blind replay on reconnect).
+    let answer_res = tokio::time::timeout(
+        Duration::from_secs(10),
+        conn.call_json(
+            DISPATCH,
+            json!({
+                "type": "runtime-request.respond",
+                "commandId": "cmd-answer-no-replay",
+                "threadId": "thread-malformed",
+                "requestId": "req-q-1",
+                "answers": { "q1": "choice-a" }
+            }),
+        ),
+    )
+    .await?;
+    assert!(
+        matches!(answer_res, Err(ClientError::Connection(_))),
+        "lost-ACK question answer fails rather than replaying blindly, got {answer_res:?}"
+    );
+
+    assert!(
+        wait_for_status(&mut events, |s| matches!(s, ConnectionStatus::Connected)).await,
+        "client reconnects on session 2"
+    );
+
+    // Wait for the fresh authoritative snapshot (seq 24) on session 2.
+    let mut saw_snap_24 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ClientEvent::Thread {
+            thread_id,
+            item: Item::Snapshot(snap),
+            ..
+        })) = tokio::time::timeout(Duration::from_secs(1), events.recv()).await
+            && thread_id == "thread-malformed"
+            && snap.snapshot_sequence == 24
+        {
+            saw_snap_24 = true;
+            break;
+        }
+    }
+    assert!(
+        saw_snap_24,
+        "reconnect must deliver authoritative snapshot after malformed seq 21"
+    );
+
+    // Targeted `refresh_thread` also requests a fresh snapshot (seq 25) without `afterSequence`.
+    conn.refresh_thread("thread-malformed");
+    let mut saw_snap_25 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ClientEvent::Thread {
+            thread_id,
+            item: Item::Snapshot(snap),
+            ..
+        })) = tokio::time::timeout(Duration::from_secs(1), events.recv()).await
+            && thread_id == "thread-malformed"
+            && snap.snapshot_sequence == 25
+        {
+            saw_snap_25 = true;
+            break;
+        }
+    }
+    assert!(
+        saw_snap_25,
+        "refresh_thread must deliver fresh authoritative snapshot"
+    );
+
+    let mut session2 = Vec::new();
+    while let Ok(Seen::Request {
+        session,
+        tag,
+        payload,
+    }) = seen_rx.try_recv()
+    {
+        if session == 2 {
+            session2.push((tag, payload));
+        }
+    }
+    let subs: Vec<&Value> = session2
+        .iter()
+        .filter(|(tag, payload)| {
+            tag == SUBSCRIBE_THREAD && payload["threadId"] == "thread-malformed"
+        })
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(
+        subs.len(),
+        2,
+        "expected reconnect subscribe + explicit refresh subscribe, got {subs:?}"
+    );
+    assert!(
+        subs[0].get("afterSequence").is_none(),
+        "reconnect after malformed seq 21 must omit afterSequence instead of resuming at 24: {:?}",
+        subs[0]
+    );
+    assert!(
+        subs[1].get("afterSequence").is_none(),
+        "refresh_thread must omit afterSequence: {:?}",
+        subs[1]
+    );
+    assert!(
+        !session2
+            .iter()
+            .any(|(tag, payload)| tag == DISPATCH && payload["commandId"] == "cmd-answer-no-replay"),
+        "question answer must never be blindly replayed on reconnect: {session2:?}"
+    );
+
+    conn.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    Ok(())
+}

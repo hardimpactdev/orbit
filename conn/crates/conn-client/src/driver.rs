@@ -51,6 +51,8 @@ pub(crate) enum Command {
     },
     SubscribeServerConfig,
     SubscribeThread(String),
+    /// Replaces a thread subscription with a fresh authoritative snapshot (`afterSequence: None`).
+    RefreshThread(String),
     /// A thread whose rows a local store keeps: it owns the resume cursor (`wire.md`).
     SubscribeThreadFrom {
         thread_id: String,
@@ -113,6 +115,9 @@ struct ThreadSubState {
     /// Subscription generation assigned by the store (`subscribe_thread_from`), stamped onto
     /// every `ClientEvent` emitted by this stream so stale in-flight items are ignored.
     generation: Option<u64>,
+    /// Set when a stream chunk failed to decode: freezes cursor advancement on subsequent events
+    /// and forces the next subscribe/reconnect to request a fresh authoritative snapshot.
+    stale: bool,
 }
 
 impl ThreadSubState {
@@ -127,6 +132,7 @@ impl ThreadSubState {
             opening: false,
             waiting: true,
             generation: None,
+            stale: false,
         }
     }
 }
@@ -155,11 +161,23 @@ struct PendingCall {
 }
 
 impl PendingCall {
+    /// User-input answer and dismissal commands are reconciled from authoritative server state
+    /// after transport loss rather than blindly replayed (and their payloads are never kept).
+    fn is_user_input_command(payload: &Value) -> bool {
+        match payload.get("type").and_then(Value::as_str) {
+            Some("thread.user-input.dismiss") => true,
+            Some("runtime-request.respond") => payload.get("answers").is_some(),
+            _ => false,
+        }
+    }
+
     /// Whether sending this call again after a lost session cannot do its work twice.
     /// `dispatchCommand` is deduplicated by `commandId` on the server: a repeat returns the
-    /// first receipt.
+    /// first receipt. User-input question answers/dismissals are excluded so ambiguous outcomes
+    /// reconcile from authoritative status without replaying or retaining user answers.
     fn retry_safe(&self) -> bool {
         self.tag == TAG_DISPATCH_COMMAND
+            && !Self::is_user_input_command(&self.payload)
             && self
                 .payload
                 .get("commandId")
@@ -345,6 +363,9 @@ impl DriverState {
         match self.thread_subs.get_mut(&thread_id) {
             Some(sub) if sub.store_owned => {
                 sub.after_sequence = after;
+                if after.is_none() {
+                    sub.stale = false;
+                }
                 sub.priority = priority;
                 sub.touched = touched;
                 if sub.request_id.is_none() {
@@ -440,6 +461,30 @@ impl DriverState {
         }
     }
 
+    /// Clears any remembered cursor for `thread_id` and marks it ready to request a fresh
+    /// authoritative snapshot, returning any live stream request id to interrupt.
+    fn refresh_thread(&mut self, thread_id: &str) -> Option<RequestId> {
+        let touched = self.next_touch();
+        self.thread_last_sequences.remove(thread_id);
+        if let Some(sub) = self.thread_subs.get_mut(thread_id) {
+            let replaced = sub.request_id.take();
+            if let Some(ref request_id) = replaced {
+                self.in_flight_streams.remove(request_id);
+            }
+            if std::mem::take(&mut sub.opening) {
+                self.admit_due = true;
+            }
+            sub.after_sequence = None;
+            sub.stale = false;
+            sub.touched = touched;
+            sub.waiting = true;
+            return replaced;
+        }
+        self.thread_subs
+            .insert(thread_id.to_owned(), ThreadSubState::new(None, touched));
+        None
+    }
+
     fn handle_offline_command(&mut self, cmd: Command) {
         match cmd {
             Command::SubscribeShell {
@@ -453,6 +498,9 @@ impl DriverState {
             }
             Command::SubscribeThread(thread_id) => {
                 self.touch_thread(&thread_id);
+            }
+            Command::RefreshThread(thread_id) => {
+                let _ = self.refresh_thread(&thread_id);
             }
             Command::SubscribeThreadFrom {
                 thread_id,
@@ -472,9 +520,12 @@ impl DriverState {
             Command::UnsubscribeThread(thread_id) => {
                 if let Some(sub) = self.thread_subs.remove(&thread_id)
                     && !sub.store_owned
-                    && let Some(seq) = sub.after_sequence
                 {
-                    self.thread_last_sequences.insert(thread_id, seq);
+                    if sub.stale {
+                        self.thread_last_sequences.remove(&thread_id);
+                    } else if let Some(seq) = sub.after_sequence {
+                        self.thread_last_sequences.insert(thread_id, seq);
+                    }
                 }
             }
             Command::SubscribePanelRequests(subscription) => {
@@ -1049,6 +1100,17 @@ where
                 send_thread_subscribe(state, &thread_id, ws_write).await?;
             }
         }
+        Command::RefreshThread(thread_id) => {
+            if let Some(request_id) = state.refresh_thread(&thread_id) {
+                send_client_frame(ws_write, &FromClient::Interrupt { request_id }).await?;
+            }
+            if state.may_open(&thread_id) {
+                send_thread_subscribe(state, &thread_id, ws_write).await?;
+            }
+            if std::mem::take(&mut state.admit_due) {
+                admit_threads(state, ws_write).await?;
+            }
+        }
         Command::SubscribeThreadFrom {
             thread_id,
             after,
@@ -1080,10 +1142,12 @@ where
         }
         Command::UnsubscribeThread(thread_id) => {
             if let Some(sub) = state.thread_subs.remove(&thread_id) {
-                if !sub.store_owned
-                    && let Some(seq) = sub.after_sequence
-                {
-                    state.thread_last_sequences.insert(thread_id, seq);
+                if !sub.store_owned {
+                    if sub.stale {
+                        state.thread_last_sequences.remove(&thread_id);
+                    } else if let Some(seq) = sub.after_sequence {
+                        state.thread_last_sequences.insert(thread_id, seq);
+                    }
                 }
                 if let Some(request_id) = sub.request_id {
                     state.in_flight_streams.remove(&request_id);
@@ -1246,15 +1310,20 @@ where
         .thread_subs
         .get(thread_id)
         .is_some_and(|s| s.store_owned);
-    let after_sequence = state
-        .thread_subs
-        .get(thread_id)
-        .and_then(|s| s.after_sequence)
-        .or_else(|| {
-            (!store_owned)
-                .then(|| state.thread_last_sequences.get(thread_id).copied())
-                .flatten()
-        });
+    let stale = state.thread_subs.get(thread_id).is_some_and(|s| s.stale);
+    let after_sequence = if stale {
+        None
+    } else {
+        state
+            .thread_subs
+            .get(thread_id)
+            .and_then(|s| s.after_sequence)
+            .or_else(|| {
+                (!store_owned)
+                    .then(|| state.thread_last_sequences.get(thread_id).copied())
+                    .flatten()
+            })
+    };
     let (after_sequence, changes_after_sequence) = if store_owned {
         (None, after_sequence)
     } else {
@@ -1575,12 +1644,21 @@ where
                             .thread_subs
                             .get(&thread_id)
                             .is_some_and(|s| s.store_owned);
+                        let is_snapshot =
+                            matches!(item, OrchestrationV2ThreadStreamItem::Snapshot(_));
+                        if is_snapshot && let Some(sub) = state.thread_subs.get_mut(&thread_id) {
+                            sub.stale = false;
+                        }
                         if store_owned
                             && matches!(item, OrchestrationV2ThreadStreamItem::Synchronized(_))
                         {
                             state.opened(&thread_id);
                         }
-                        if !store_owned && let Some(seq) = extract_thread_sequence(&item) {
+                        let stale = state.thread_subs.get(&thread_id).is_some_and(|s| s.stale);
+                        if !store_owned
+                            && (is_snapshot || !stale)
+                            && let Some(seq) = extract_thread_sequence(&item)
+                        {
                             state.thread_last_sequences.insert(thread_id.clone(), seq);
                             if let Some(sub) = state.thread_subs.get_mut(&thread_id) {
                                 sub.after_sequence = Some(seq);
@@ -1603,18 +1681,22 @@ where
                             "conn-client failed to decode thread stream item ({thread_id}): {err}"
                         );
                         warn!("conn-client failed to decode thread stream item: {err}");
-                        // A store must not move its cursor past a change it never saw.
-                        if state
-                            .thread_subs
-                            .get(&thread_id)
-                            .is_some_and(|s| s.store_owned)
-                            && events_tx
-                                .send(ClientEvent::ThreadStale {
-                                    thread_id: thread_id.clone(),
-                                    generation,
-                                })
-                                .await
-                                .is_err()
+                        // Never advance the resume cursor past an undecodable item; force the next
+                        // reconnect/resubscribe to fetch an authoritative snapshot instead.
+                        if let Some(sub) = state.thread_subs.get_mut(&thread_id) {
+                            sub.stale = true;
+                            if !sub.store_owned {
+                                sub.after_sequence = None;
+                            }
+                        }
+                        state.thread_last_sequences.remove(&thread_id);
+                        if events_tx
+                            .send(ClientEvent::ThreadStale {
+                                thread_id: thread_id.clone(),
+                                generation,
+                            })
+                            .await
+                            .is_err()
                         {
                             return Err(SessionOutcome::Closed);
                         }
@@ -2167,6 +2249,201 @@ mod tests {
         assert_eq!(
             state.thread_ids_by_recency(),
             ["open", "background", "plain"]
+        );
+    }
+
+    /// Failure (6): a decode error on a plain thread stream marks it stale, prevents later valid
+    /// events from advancing its cursor, and forces the next subscribe/reconnect to omit
+    /// `afterSequence` until an authoritative snapshot arrives.
+    #[tokio::test]
+    async fn malformed_plain_stream_item_freezes_cursor_until_authoritative_snapshot() {
+        let mut state = state();
+        let mut frames = Vec::new();
+        let sink = futures::sink::unfold(&mut frames, |frames, frame: Frame| async move {
+            frames.push(frame);
+            Ok::<_, WebSocketError>(frames)
+        });
+        let mut sink = std::pin::pin!(sink);
+        let (events_tx, mut events_rx) = mpsc::channel(16);
+
+        handle_online_command(
+            &mut state,
+            Command::SubscribeThread("t-malformed".into()),
+            &mut sink,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        let req_id = state
+            .thread_subs
+            .get("t-malformed")
+            .and_then(|s| s.request_id.clone())
+            .unwrap_or_else(|| panic!("request id"));
+
+        let timing = MessageTiming {
+            started_at: std::time::Instant::now(),
+            bytes: 0,
+        };
+        let mut missed = 0;
+
+        // Valid seq 20 advances cursor to 20.
+        let seq20 = RawValue::from_string(
+            r#"{"kind":"event","sequence":20,"event":{"type":"custom.noop","payload":null}}"#
+                .into(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            handle_incoming_frame(
+                &mut state,
+                IncomingServerFrame::Chunk {
+                    request_id: req_id.clone(),
+                    values: vec![seq20],
+                },
+                &mut sink,
+                &events_tx,
+                &mut missed,
+                timing,
+            )
+            .await
+            .is_ok(),
+            "seq 20 handled"
+        );
+        assert_eq!(
+            state
+                .thread_subs
+                .get("t-malformed")
+                .and_then(|s| s.after_sequence),
+            Some(20),
+            "cursor advances on valid event before decode error"
+        );
+
+        // Malformed seq 21 fails decode, clears cursor, marks stale, and emits ThreadStale.
+        let malformed21 = RawValue::from_string(r#"{"kind":"event","sequence":"bad"}"#.into())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let valid24 = RawValue::from_string(
+            r#"{"kind":"event","sequence":24,"event":{"type":"custom.noop","payload":null}}"#
+                .into(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            handle_incoming_frame(
+                &mut state,
+                IncomingServerFrame::Chunk {
+                    request_id: req_id,
+                    values: vec![malformed21, valid24],
+                },
+                &mut sink,
+                &events_tx,
+                &mut missed,
+                timing,
+            )
+            .await
+            .is_ok(),
+            "chunk with malformed 21 and valid 24 handled"
+        );
+        let sub = state
+            .thread_subs
+            .get("t-malformed")
+            .unwrap_or_else(|| panic!("sub"));
+        assert!(sub.stale, "malformed item must mark stream stale");
+        assert_eq!(
+            sub.after_sequence, None,
+            "valid seq 24 after malformed seq 21 must not advance cursor to 24"
+        );
+        assert!(
+            !state.thread_last_sequences.contains_key("t-malformed"),
+            "last sequence cache cleared while stale"
+        );
+
+        let mut saw_stale = false;
+        let mut saw_24 = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            match ev {
+                ClientEvent::ThreadStale { thread_id, .. } if thread_id == "t-malformed" => {
+                    saw_stale = true;
+                }
+                ClientEvent::Thread {
+                    thread_id,
+                    item: OrchestrationV2ThreadStreamItem::Event2(ev),
+                    ..
+                } if thread_id == "t-malformed" && ev.sequence == 24 => {
+                    saw_24 = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_stale, "ThreadStale emitted for plain stream");
+        assert!(saw_24, "valid seq 24 still delivered");
+
+        // Reconnect requests a fresh snapshot (afterSequence omitted), not afterSequence: 24.
+        state.clear_active_streams();
+        frames.clear();
+        restore_subscriptions_and_pending(&mut state, &mut sink)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let sent: Vec<Value> = frames
+            .iter()
+            .filter_map(|f| serde_json::from_slice(f.payload()).ok())
+            .collect();
+        let resub = sent
+            .iter()
+            .find(|v| v["tag"] == TAG_SUBSCRIBE_THREAD)
+            .unwrap_or_else(|| panic!("resubscribe sent: {sent:?}"));
+        assert!(
+            resub["payload"].get("afterSequence").is_none(),
+            "reconnect after decode error must request fresh snapshot, got {resub}"
+        );
+    }
+
+    /// Question answer and dismissal commands are never marked retry-safe for blind replay, while
+    /// message sends and approval responses retain their existing behavior.
+    #[test]
+    fn user_input_commands_are_not_blindly_retried_after_transport_loss() {
+        let make = |payload: Value| PendingCall {
+            tag: TAG_DISPATCH_COMMAND.to_owned(),
+            payload,
+            reply: oneshot::channel().0,
+            attempts: 0,
+        };
+        assert!(
+            !make(serde_json::json!({
+                "type": "runtime-request.respond",
+                "commandId": "cmd-q-ans",
+                "threadId": "t-1",
+                "requestId": "req-q-1",
+                "answers": { "q1": "synthetic-choice" }
+            }))
+            .retry_safe(),
+            "question answers must not be blindly replayed"
+        );
+        assert!(
+            !make(serde_json::json!({
+                "type": "thread.user-input.dismiss",
+                "commandId": "cmd-q-skip",
+                "threadId": "t-1",
+                "requestId": "req-q-1"
+            }))
+            .retry_safe(),
+            "question dismissals must not be blindly replayed"
+        );
+        assert!(
+            make(serde_json::json!({
+                "type": "runtime-request.respond",
+                "commandId": "cmd-appr",
+                "threadId": "t-1",
+                "requestId": "req-a-1",
+                "decision": "accept"
+            }))
+            .retry_safe(),
+            "approval decisions keep independent behavior"
+        );
+        assert!(
+            make(serde_json::json!({
+                "type": "message.dispatch",
+                "commandId": "cmd-msg",
+                "threadId": "t-1"
+            }))
+            .retry_safe(),
+            "message sends remain retry-safe"
         );
     }
 }

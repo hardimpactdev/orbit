@@ -54,6 +54,12 @@ pub(super) fn subagent_summary_key(entry_id: &str) -> String {
 
 /// Conn's single-select auto-advance delay after picking an option.
 const AUTO_ADVANCE_DELAY: Duration = Duration::from_millis(200);
+/// Grace period after a successful question answer/dismiss RPC before reconciling from
+/// authoritative thread status if the stream has not settled the card yet.
+const POST_OK_RECONCILE_DELAY: Duration = Duration::from_millis(250);
+/// Bound on how long a question card waits for an in-flight RPC ACK with no stream update
+/// before reconciling from authoritative status so the user is never locked awaiting an ACK.
+const IN_FLIGHT_ACK_RECONCILE_DELAY: Duration = Duration::from_secs(2);
 /// Conn's `ANCHORED_COPY_TOAST_TIMEOUT_MS`: how long a Copy button shows its check.
 const COPY_CONFIRM_DURATION: Duration = Duration::from_millis(1_000);
 
@@ -79,6 +85,11 @@ pub(super) struct UserInputCardState {
     /// The agent's lead-in shows in full (`Show more`) instead of three lines.
     pub(super) context_expanded: bool,
     pub(super) _auto_advance: Option<Task<()>>,
+    /// Monotonic attempt counter per card so late callbacks from superseded or already-reconciled
+    /// attempts cannot re-lock the card or clobber a newer prompt's state.
+    pub(super) attempt: u64,
+    /// Pending authoritative reconciliation timer, cancelled automatically when the card settles.
+    pub(super) _reconcile: Option<Task<()>>,
 }
 
 impl UserInputCardState {
@@ -90,6 +101,8 @@ impl UserInputCardState {
             error: None,
             context_expanded: false,
             _auto_advance: None,
+            attempt: 0,
+            _reconcile: None,
         }
     }
 }
@@ -1242,6 +1255,181 @@ impl ChatView {
         }
     }
 
+    fn matches_user_input_attempt(
+        &self,
+        epoch: u64,
+        environment_key: Option<&str>,
+        thread_id: &str,
+        entry_id: &str,
+        request_id: &str,
+        attempt: u64,
+    ) -> bool {
+        self.card_epoch == epoch
+            && self.environment_key.as_deref() == environment_key
+            && self.thread_id.as_deref() == Some(thread_id)
+            && self.pending_card_ids.contains(entry_id)
+            && self
+                .user_input_questions(entry_id)
+                .is_some_and(|(current_request_id, _)| current_request_id == request_id)
+            && self
+                .user_input_cards
+                .get(entry_id)
+                .is_some_and(|state| state.attempt == attempt)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scoped to owning environment, thread, entry, request and attempt"
+    )]
+    fn schedule_user_input_reconcile(
+        &mut self,
+        delay: Duration,
+        epoch: u64,
+        environment_key: Option<String>,
+        thread_id: String,
+        entry_id: String,
+        request_id: String,
+        attempt: u64,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let target_entry = entry_id.clone();
+        let task = cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let _ = this.update(cx, |view, cx| {
+                if !view.matches_user_input_attempt(
+                    epoch,
+                    environment_key.as_deref(),
+                    &thread_id,
+                    &entry_id,
+                    &request_id,
+                    attempt,
+                ) {
+                    return;
+                }
+                if let Some(state) = view.user_input_cards.get_mut(&entry_id) {
+                    state._reconcile = None;
+                }
+                cx.emit(ChatEvent::ReconcileUserInput {
+                    environment_key,
+                    thread_id,
+                    entry_id,
+                    request_id,
+                    attempt,
+                });
+            });
+        });
+        if let Some(state) = self.user_input_cards.get_mut(&target_entry) {
+            state._reconcile = Some(task);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scoped to owning environment, thread, entry, request and attempt"
+    )]
+    fn finish_user_input_dispatch(
+        &mut self,
+        epoch: u64,
+        environment_key: Option<String>,
+        thread_id: String,
+        entry_id: String,
+        request_id: String,
+        attempt: u64,
+        result: Result<serde_json::Value, conn_client::ClientError>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.matches_user_input_attempt(
+            epoch,
+            environment_key.as_deref(),
+            &thread_id,
+            &entry_id,
+            &request_id,
+            attempt,
+        ) {
+            return;
+        }
+        match result {
+            Ok(_) => {
+                // Never treat command success alone as proof that the question settled: keep the
+                // card briefly locked while normal stream deltas arrive, then reconcile from
+                // authoritative status if the card is still pending (e.g. silent stale Skip).
+                self.schedule_user_input_reconcile(
+                    POST_OK_RECONCILE_DELAY,
+                    epoch,
+                    environment_key,
+                    thread_id,
+                    entry_id,
+                    request_id,
+                    attempt,
+                    cx,
+                );
+            }
+            Err(err) => {
+                if let Some(state) = self.user_input_cards.get_mut(&entry_id) {
+                    state.responding = false;
+                    state._reconcile = None;
+                    state.error = Some(crate::commands::format_client_error(&err));
+                }
+                // Reconcile immediately: if the server rejected because the request was already
+                // closed, authoritative status clears the stale card; if it is still pending, the
+                // card stays unlocked with its drafts and error intact.
+                cx.emit(ChatEvent::ReconcileUserInput {
+                    environment_key,
+                    thread_id,
+                    entry_id,
+                    request_id,
+                    attempt,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// Completes an authoritative reconciliation for one pending question card. If the server
+    /// settled the request, [`Self::set_thread`] already dropped the card; if it is still
+    /// pending, unlock it and advance `attempt` so a late earlier ACK cannot re-lock it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scoped to owning environment, thread, entry, request and attempt"
+    )]
+    pub(crate) fn finish_user_input_reconcile(
+        &mut self,
+        environment_key: Option<&str>,
+        thread_id: &str,
+        entry_id: &str,
+        request_id: &str,
+        attempt: u64,
+        error: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.environment_key.as_deref() != environment_key
+            || self.thread_id.as_deref() != Some(thread_id)
+            || !self.pending_card_ids.contains(entry_id)
+            || !self
+                .user_input_questions(entry_id)
+                .is_some_and(|(current_request_id, _)| current_request_id == request_id)
+        {
+            return;
+        }
+        if let Some(state) = self.user_input_cards.get_mut(entry_id)
+            && state.attempt == attempt
+        {
+            state._reconcile = None;
+            if state.responding {
+                state.attempt = state.attempt.wrapping_add(1);
+                state.responding = false;
+            }
+            if let Some(err) = error
+                && state.error.is_none()
+            {
+                state.error = Some(err);
+            }
+            cx.notify();
+        }
+    }
+
     /// Sends every answer with `runtime-request.respond`.
     fn submit_user_input(&mut self, entry_id: &str, cx: &mut Context<'_, Self>) {
         let Some((request_id, questions)) = self.user_input_questions(entry_id) else {
@@ -1272,25 +1460,36 @@ impl ChatView {
                 return;
             }
         };
+        state.attempt = state.attempt.wrapping_add(1);
+        let attempt = state.attempt;
         state.responding = true;
         state.error = None;
         let entry_id = entry_id.to_owned();
         let epoch = self.card_epoch;
+        let environment_key = self.environment_key.clone();
+        self.schedule_user_input_reconcile(
+            IN_FLIGHT_ACK_RECONCILE_DELAY,
+            epoch,
+            environment_key.clone(),
+            thread_id.clone(),
+            entry_id.clone(),
+            request_id.clone(),
+            attempt,
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let result = connection.dispatch_command(command).await;
             let _ = this.update(cx, |view, cx| {
-                if view.card_epoch != epoch {
-                    return;
-                }
-                if let Some(state) = view.user_input_cards.get_mut(&entry_id) {
-                    // An answered question stays locked until its entry settles, so a second
-                    // click cannot answer it twice.
-                    state.responding = result.is_ok();
-                    if let Err(err) = result {
-                        state.error = Some(crate::commands::format_client_error(&err));
-                    }
-                }
-                cx.notify();
+                view.finish_user_input_dispatch(
+                    epoch,
+                    environment_key,
+                    thread_id,
+                    entry_id,
+                    request_id,
+                    attempt,
+                    result,
+                    cx,
+                );
             });
         })
         .detach();
@@ -1355,27 +1554,43 @@ impl ChatView {
         let Ok(command) = crate::commands::dismiss_user_input(&thread_id, &request_id) else {
             return;
         };
-        if let Some(state) = self.user_input_cards.get_mut(entry_id) {
-            if state.responding {
-                return;
-            }
-            state.responding = true;
+        let state = self
+            .user_input_cards
+            .entry(entry_id.to_owned())
+            .or_insert_with(UserInputCardState::new);
+        if state.responding {
+            return;
         }
+        state.attempt = state.attempt.wrapping_add(1);
+        let attempt = state.attempt;
+        state.responding = true;
+        state.error = None;
         let entry_id = entry_id.to_owned();
         let epoch = self.card_epoch;
+        let environment_key = self.environment_key.clone();
+        self.schedule_user_input_reconcile(
+            IN_FLIGHT_ACK_RECONCILE_DELAY,
+            epoch,
+            environment_key.clone(),
+            thread_id.clone(),
+            entry_id.clone(),
+            request_id.clone(),
+            attempt,
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let result = connection.dispatch_command(command).await;
             let _ = this.update(cx, |view, cx| {
-                if view.card_epoch != epoch {
-                    return;
-                }
-                if let Some(state) = view.user_input_cards.get_mut(&entry_id) {
-                    state.responding = result.is_ok();
-                    if let Err(err) = result {
-                        state.error = Some(crate::commands::format_client_error(&err));
-                    }
-                }
-                cx.notify();
+                view.finish_user_input_dispatch(
+                    epoch,
+                    environment_key,
+                    thread_id,
+                    entry_id,
+                    request_id,
+                    attempt,
+                    result,
+                    cx,
+                );
             });
         })
         .detach();

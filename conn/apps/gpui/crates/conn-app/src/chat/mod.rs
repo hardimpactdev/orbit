@@ -249,6 +249,15 @@ pub(crate) enum ChatEvent {
         request_id: String,
         decision: String,
     },
+    /// Reconcile a pending question card against authoritative server status scoped to its owning
+    /// environment, thread, entry, request ID, and submission attempt.
+    ReconcileUserInput {
+        environment_key: Option<String>,
+        thread_id: String,
+        entry_id: String,
+        request_id: String,
+        attempt: u64,
+    },
     ModelSelected {
         instance_id: String,
         model: String,
